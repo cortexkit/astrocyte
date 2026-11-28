@@ -173,7 +173,7 @@ impl CursorHome {
                     cursor.consumed_ordinal,
                     cursor.high_water_ordinal,
                     recorded_at_ms,
-                    i64::from(cursor.consumed_ordinal < cursor.high_water_ordinal),
+                    i64::from(cursor.has_more || cursor.consumed_ordinal < cursor.high_water_ordinal),
                     cursor.file_identity,
                 ],
             ),
@@ -1015,6 +1015,7 @@ impl OpenCodeSource {
                 consumed_ordinal: page.consumed_ordinal,
                 high_water_ordinal: page.high_water_ordinal,
                 file_identity: identity.as_deref(),
+                has_more: false,
             }),
             recorded_at_ms,
             &|| stop.load(Ordering::Relaxed),
@@ -1162,6 +1163,7 @@ pub(crate) fn stamp_work_class(
 
 /// Where a fully ingested page moves the durable cursor.
 pub(crate) struct PageCursor<'a> {
+    pub has_more: bool,
     pub lineage: &'a str,
     pub consumed_ordinal: i64,
     pub high_water_ordinal: i64,
@@ -2046,6 +2048,7 @@ mod tests {
             DrainMode::Full
                 .write(&state, |tx| {
                     let mut cursor = PageCursor {
+                        has_more: false,
                         lineage: "front",
                         consumed_ordinal: 10,
                         high_water_ordinal: 10,
@@ -2884,6 +2887,7 @@ mod tests {
         let before = opencode_runtime_row(&state);
         let page = read_opencode_page(&path, None, 100, &NEVER_STOP).unwrap();
         let cursor = PageCursor {
+            has_more: false,
             lineage: &page.lineage,
             consumed_ordinal: page.consumed_ordinal,
             high_water_ordinal: page.high_water_ordinal,

@@ -384,6 +384,7 @@ impl OpenCodeV2Source {
             &self.home,
             Some(&page),
             full.then_some(PageCursor {
+                has_more: page.continuation.is_some(),
                 lineage: &page.lineage,
                 consumed_ordinal: page.consumed,
                 high_water_ordinal: page.high_water,
@@ -1253,6 +1254,95 @@ mod tests {
         );
         assert_eq!(runtime(&state).1, 20);
         assert_eq!(count(&state, "quarantine_evidence"), 0);
+    }
+
+    #[test]
+    fn v2_coverage_shows_pending_for_unread_rows_at_highest_timestamp() {
+        let (_temp, path, conn) = database();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
+             INSERT INTO session_message SELECT 'tie-'||x,'session','user',x,10,10,'{}' FROM n",
+            [PAGE_LIMIT + 1],
+        )
+        .unwrap();
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        let pending =
+            || {
+                state
+                    .with_conn(|conn| {
+                        conn.query_row(
+                    "SELECT pending_unknown FROM source_runtime WHERE source_key='opencode-v2'",
+                    [], |r| r.get::<_, bool>(0),
+                ).map_err(|e| e.to_string())
+                    })
+                    .unwrap()
+            };
+        source.drain(&state, 100, &STOP).unwrap();
+        assert_eq!(runtime(&state).1, 10);
+        assert!(pending());
+        source.drain(&state, 101, &STOP).unwrap();
+        assert!(!pending());
+    }
+
+    #[test]
+    fn v2_full_scan_bounds_vm_steps_across_pages_at_one_timestamp() {
+        const LIMIT: usize = 64;
+        let measure = |pages: usize| {
+            let (_temp, path, conn) = database();
+            conn.execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
+                 INSERT INTO session_message SELECT 'tie-'||x,'session','assistant',x,10,10,?2 FROM n",
+                params![LIMIT * pages, payload(10, true).to_string()],
+            )
+            .unwrap();
+            let mut costs = Vec::new();
+            let mut progress = None;
+            loop {
+                let page = opencode_v2::read_page_continuing(
+                    &path,
+                    &opencode_v2::FullPageRequest {
+                        cursor: None,
+                        open_row_floor: None,
+                        progress: progress.as_ref(),
+                        limit: LIMIT,
+                    },
+                    100,
+                    &STOP,
+                    &|_| opencode_v2::SessionPolicy::default(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(page.messages.len(), LIMIT);
+                costs.push(page.cost.vm_steps);
+                progress = page.continuation;
+                if progress.is_none() {
+                    break;
+                }
+                assert!(costs.len() <= pages, "sweep did not finish");
+            }
+            assert_eq!(costs.len(), pages);
+            costs
+        };
+        let short = measure(4);
+        let long = measure(32);
+        let regular_pages = short[1];
+        assert!(regular_pages > 100, "must exercise payload reads");
+        for costs in [&short, &long] {
+            assert!(
+                costs[1..costs.len() - 1]
+                    .iter()
+                    .all(|cost| *cost == regular_pages),
+                "resumed pages depend on total history"
+            );
+        }
+        let total = |steps: &[u64]| steps.iter().sum::<u64>();
+        println!("V2 SQLite VM steps, interior pages {regular_pages}; total: {} (4 pages), {} (32 pages)",
+            total(&short), total(&long));
+        assert!(
+            total(&long) <= 8 * total(&short),
+            "total VM steps grew faster than the rows"
+        );
     }
 
     #[test]

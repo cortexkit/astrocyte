@@ -1034,6 +1034,60 @@ fn declared_opencode_retarget_preserves_pending_payer_calls() {
 }
 
 #[test]
+fn declared_opencode_v2_revisits_completed_update_between_full_pages() {
+    let f = Fixture::new();
+    let path = f.database(ONE);
+    let layout = Layout::V2;
+    let updated = T0 + 1;
+    insert(
+        &path,
+        layout,
+        "rewrite",
+        "user",
+        T0,
+        &json!({"type":"user"}),
+    );
+    f.declare(vec![f.entry(ONE, false)]);
+    f.tick(T0);
+    f.tick(T0 + 1);
+
+    let conn = store(&path, layout);
+    conn.execute(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
+         INSERT INTO session_message SELECT 'tie-'||x,'session','user',x+1,?2,?2,'{}' FROM n",
+        params![page_limit(layout), updated],
+    )
+    .unwrap();
+    insert(
+        &path,
+        layout,
+        "later",
+        "assistant",
+        updated + 1,
+        &payload(layout, true),
+    );
+    let folder = path.parent().unwrap();
+    f.source.cache.lock().unwrap().folders[folder]
+        .v2
+        .require_full_pass();
+    f.tick(T0 + 2);
+    assert_eq!(f.v2_progress(folder).unwrap().0, updated);
+    assert!(f.refs().is_empty());
+
+    rewrite(
+        &path,
+        layout,
+        "rewrite",
+        "assistant",
+        updated,
+        &payload(layout, true),
+    );
+    f.tick(T0 + 3);
+    assert_eq!(f.refs(), ["later", "rewrite"]);
+    assert_eq!(f.v2_progress(folder).unwrap().0, updated + 1);
+}
+
+#[test]
 fn opencode_payer_join_timeout_uses_completion_or_durable_first_seen() {
     for layout in LAYOUTS {
         for completed in [true, false] {
