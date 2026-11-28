@@ -440,6 +440,7 @@ impl PiSource {
         }
         let mut observations = Vec::new();
         let mut observed_identities: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        let mut reread_files = Vec::new();
         let mut set_aside = Vec::new();
         for path in files.iter().cloned() {
             // Nothing has been written yet and the caches below are replaced
@@ -517,6 +518,9 @@ impl PiSource {
                     .insert(path.clone(), parse.skipped_lines);
             }
             outcome.files_read += 1;
+            if resumable && !parse.resumed && parse.resume.is_some() && !read.has_unread_tail {
+                reread_files.push(path.clone());
+            }
             if parse.messages.is_empty() {
                 // The verified prefix only grew, so the earlier header-search
                 // result still holds under the new resume point.
@@ -618,6 +622,12 @@ impl PiSource {
             }
         }
         cache.identities.extend(additions);
+        // A complete reread replaces this path's inventory. Include files
+        // that no longer contain any requests, but leave partial reads alone.
+        let mut prune = false;
+        for path in reread_files {
+            prune |= cache.identities_by_file.remove(&path).is_some();
+        }
         for (path, ids) in observed_identities {
             cache
                 .identities_by_file
@@ -627,15 +637,16 @@ impl PiSource {
         }
         if mode.is_full() {
             let files: HashSet<_> = files.iter().collect();
-            let cache = &mut *cache;
             let before = cache.identities_by_file.len();
             cache
                 .identities_by_file
                 .retain(|path, _| files.contains(path));
-            if cache.identities_by_file.len() != before {
-                let live_ids: HashSet<_> = cache.identities_by_file.values().flatten().collect();
-                cache.identities.retain(|id, _| live_ids.contains(id));
-            }
+            prune |= cache.identities_by_file.len() != before;
+        }
+        if prune {
+            let cache = &mut *cache;
+            let live_ids: HashSet<_> = cache.identities_by_file.values().flatten().collect();
+            cache.identities.retain(|id, _| live_ids.contains(id));
         }
         cache.payer_wait = next_payer_wait;
         state.set_payer_waiting(PI_SOURCE_KEY, cache.payer_wait.len());
@@ -1683,6 +1694,65 @@ mod tests {
         fs::remove_file(child).unwrap();
         source.drain(&state, 102, &NEVER_STOP).unwrap();
         assert!(source.cache.lock().unwrap().identities.is_empty());
+    }
+
+    #[test]
+    fn pi_replacement_prunes_old_ids_and_keeps_ids_from_other_files() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let original = format!(
+            "{}{}\n",
+            fixture("parent", "/source", Some("shared")),
+            message_line("entry-2", "obsolete", 11)
+        );
+        let path = write_fixture(root, "a", &original);
+        let copy = write_fixture(root, "b", &fixture("fork", "/fork", Some("shared")));
+        let source = PiSource::at(root);
+        let state = test_state();
+        assert_eq!(
+            source
+                .drain(&state, 100, &NEVER_STOP)
+                .unwrap()
+                .rows_recorded,
+            2
+        );
+
+        let replacement = fixture("parent", "/source", Some("new"));
+        fs::write(&path, &replacement).unwrap();
+        assert_eq!(
+            source
+                .drain(&state, 101, &NEVER_STOP)
+                .unwrap()
+                .rows_recorded,
+            1
+        );
+        {
+            let cache = source.cache.lock().unwrap();
+            assert_eq!(cache.identities_by_file[&path].len(), 1);
+            assert_eq!(cache.identities.len(), 2);
+            assert!(cache.identities_by_file[&copy]
+                .iter()
+                .all(|id| cache.identities.contains_key(id)));
+        }
+
+        let header = replacement.lines().next().unwrap();
+        fs::write(&path, format!("{header}\n")).unwrap();
+        assert_eq!(
+            source
+                .drain(&state, 102, &NEVER_STOP)
+                .unwrap()
+                .rows_recorded,
+            0
+        );
+        let cache = source.cache.lock().unwrap();
+        assert!(cache
+            .identities_by_file
+            .get(&path)
+            .is_none_or(HashSet::is_empty));
+        assert_eq!(cache.identities.len(), 1);
+        assert!(cache.identities_by_file[&copy]
+            .iter()
+            .all(|id| cache.identities.contains_key(id)));
     }
 
     #[test]
