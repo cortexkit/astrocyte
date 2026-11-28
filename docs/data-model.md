@@ -109,10 +109,11 @@ keeps attempt identities across incarnations to prevent duplicate calls.
 The attribution tuple is (alfonso, parent_alfonso, workload, project_id, workspace).
 `alfonso` identifies the owning agent; `parent_alfonso` identifies the agent that
 owns the launching subject, which can differ from the child's owner.
-Calls with no matching fact write the all-null tuple, represented by value id
-zero. Task remains in publisher facts but is not
-part of this projection because it can be unique per run. Ordinary summary and
-valuation keys and summary format 6 are unchanged. Migration 58 only adds tables:
+Calls write the all-null tuple, represented by value id zero, only when no
+publisher fact, BROCA stamp or media caller record supplies attribution. Task
+remains in publisher facts but is not part of this projection because it can
+be unique per run. Ordinary summary and valuation keys and summary format 6
+are unchanged. Migration 58 only adds tables:
 it preserves every existing row, including ordinary report caches. The summary
 and valuation backlog builders fill the new projections. When an hour's ordinary
 summary or valuation is stale, its pass builds both projections from one ledger
@@ -462,8 +463,9 @@ when they are the only measurements on an event, or in runs' unpriced counts.
 | `subscription_included` | Covered by a subscription plan | `covered` at zero when a plan is in force at the event's instant; else `unpriced` with `no_subscription_in_force`. An event with an account matches account plans by that account. An event whose `account_ref` is NULL matches credential plans on its provider by its paying credential, `resolved_credential` when recorded and otherwise `auth_selection`, compared exactly; an event with neither is never covered. |
 | `unknown` | The producer cannot say who paid | `unpriced` with `charge_basis_unknown` |
 
-Every harness reader records `unknown`, because no transcript says how the
-call was paid for. A pricing act that examines an event with no `occurred_at_ms`
+Transcripts alone leave the basis `unknown`, because they do not say how the
+call was paid for. A matching payer fact can set the basis before the first
+write. A pricing act that examines an event with no `occurred_at_ms`
 records `undated_event`. The automatic pass skips calls whose basis is unknown.
 A metered event whose model the catalog does not cover is stored `unpriced` with
 `no_catalog_coverage`, including when the catalog refuses the historical read as

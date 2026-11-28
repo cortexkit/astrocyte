@@ -55,11 +55,14 @@ Astrocyte calls Fusiform and insula after the daemon accepts its startup
 handshake. Pricing waits while Fusiform's catalog is unreachable. Insula serves
 `usage.get` snapshots and `events_get` quota bodies. A separate reader binds the
 existing durable quota consumer without creating it. Bus failures retain one
-snapshot per tick; a healthy reader backs up event delivery with snapshots at the earlier of ten minutes or the
-freshness horizon minus one cadence. At the default 30-second cadence, the horizon
-stays 120 seconds and quiet readings are refreshed after 90 seconds. Events update
+snapshot per tick; a healthy reader backs up event delivery with snapshots at
+the earlier of ten minutes or the freshness horizon minus one cadence. At the
+[production example](prod-config/astrocyte-v2.jsonc)'s 30-second cadence, the
+horizon is 120 seconds and quiet readings are refreshed after 90 seconds.
+Without a configuration file, the default cadence is 60 seconds. Events update
 accounts between ticks and reset freshness; empty pulls do not. Owed recovery
-snapshots run on the next tick. Capacity is advisory and never blocks spend recording.
+snapshots run on the next tick. Capacity is advisory and never blocks spend
+recording.
 
 ## Members
 

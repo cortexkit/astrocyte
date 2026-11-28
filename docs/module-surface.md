@@ -60,8 +60,11 @@ see [operations](operations.md).
 The manifest advertises the operation list and a versioned params schema per
 operation (`operation_schemas`, `OPERATION_SCHEMA_VERSION` = 2). Every params
 object is closed (`additionalProperties: false`). A field is required exactly
-when the request type has no default for it; an optional field also accepts
-`null`. Integer bounds are the Rust type's range. Tests:
+when the request type has no default for it. Optional fields can be omitted,
+but only nullable fields accept explicit `null`. For example, `spend.report`
+defaults an omitted `where` to an empty object, and `spend.event.ingest`
+defaults omitted `measurements` to an empty array. Neither field accepts `null`.
+Integer bounds are the Rust type's range. Tests:
 `operation_surface_is_set_equal_to_the_versioned_artifact`,
 `every_operation_schema_agrees_with_its_decoder`.
 
@@ -154,7 +157,7 @@ Reply: `event_id`, `disposition`, `transitions_written`,
 
 | Disposition | Meaning |
 |---|---|
-| `recorded` | A new event; its measurements are queued for pricing. |
+| `recorded` | A new event. Astrocyte queues it for pricing only if its charge basis is known and at least one billed measurement has no charge head. |
 | `exact_redelivery` | The identity exists with the same payload. Nothing changes except one `redelivery_log` row. |
 | `quarantined_redelivery` | The identity exists with a different payload. The stored event is kept; the incoming payload goes to `rejected_delivery`. |
 
@@ -261,10 +264,11 @@ plan already priced as covered. See [operations](operations.md#2-subscriptions).
 
 ### 3.6 `spend.event.reprice` and `spend.basis.correct`
 
-`spend.event.reprice` re-resolves an event's measurements whose current head is unpriced
-or missing, and keeps priced and covered heads. `spend.basis.correct` changes the
-event's charge basis to `corrected_basis` and supersedes every head. Both
-resolve against the catalog (or the subscription in force) before the write
+`spend.event.reprice` re-resolves an event's billed measurements whose current
+head is unpriced or missing, and keeps priced and covered heads.
+`spend.basis.correct` changes the event's charge basis to `corrected_basis` and
+appends a new head for every billed measurement, replacing any existing head.
+Both resolve against the catalog (or the subscription in force) before the write
 transaction, then re-check that nothing moved. Reply: `event_id`,
 `pricing_generation`, `measurements_repriced`, `measurements_preserved`.
 
@@ -273,8 +277,8 @@ transaction, then re-check that nothing moved. Reply: `event_id`,
 | `malformed` | An empty `event_id`, or (correction) a blank `reason`. |
 | `not_found` | No event has `event_id`. |
 | `basis_unchanged` | (correction) `corrected_basis` equals the current basis. |
-| `no_measurements_to_price` | The event has no measurements. |
-| `already_priced` | (reprice) Every measurement already has a priced or covered head. |
+| `no_measurements_to_price` | The event has no billed measurements, including events with only `observed` measurements. |
+| `already_priced` | (reprice) Every billed measurement already has a priced or covered head. |
 | `pricing_superseded` | Another pricing act committed between resolve and commit. |
 | `subscription_coverage_superseded` | The subscription in force changed between resolve and commit. |
 | `catalog_currency_mismatch` | A resolved price's currency differs from the event's currency or from another measurement's. |
@@ -288,8 +292,9 @@ Tests: `op_event_reprice_routes_subscription_included_through_coverage`,
 
 Recomputes the seven days ending at `observation_day` (`YYYY-MM-DD`) at 00:00Z.
 Name a `quota_provider` or omit it to recompute providers with readings in
-that interval or a record for that day. Each new row supersedes its own
-provider/plan/pool head for the day, or starts a chain if none exists. For a
+that interval or a provider-day marker on or before the requested day. A
+marker qualifies even when it has no observations. Each new row supersedes its
+own provider/plan/pool head for the day or starts a chain if none exists. For a
 pool that drops out, recompute appends a `pool_retired` row: the old head no
 longer appears in the report. Pre-migration chains are not superseded.
 All rows and provider-day records commit in one transaction or none does.
@@ -300,7 +305,7 @@ observation_id, supersedes, multiplier, fee_multiplier}]}`.
 |---|---|
 | `malformed` | `observation_day` is not a date. |
 | `unknown_quota_provider` | The named provider has no readings, observations or provider-day record, or no providers qualify when the name is omitted. |
-| `catalog_unavailable` | No fusiform catalog is connected, or a catalog call failed. |
+| `catalog_unavailable` | A catalog read was needed, but no Fusiform catalog is connected or the call failed. |
 | `plan_prices_unavailable` | Plan prices were needed and could not be read. |
 | `rate_fact_unrecognized` | The catalog served a rate this build cannot read. |
 | `source_reads_pending` | A pool may be measurable, but a tracked source is stale or has backlog and two hours have not passed since the interval ended. Recompute checks this even for an existing day. After the bound, measured rows with `source_backlog` are routing-ineligible. |
@@ -1235,7 +1240,8 @@ ledger's closed set, including `no_rate`, `no_catalog_coverage`, `rate_tiered`,
 `rate_inherited`, and `stated_zero_requires_policy`.
 Observed measurements count as unpriced under `unpriced_by_reason.observed_only`,
 never as pending or free.
-A billed measurement with no charge head is pending.
+A billed measurement with no charge head is `unpriced` with reason
+`charge_basis_unknown` if the event's basis is unknown, and `pending` otherwise.
 All-zero counts plus empty `priced` means no measurements.
 
 Each detail measurement is `{role, unit, quantity, state, amount_nanos?,
@@ -1382,9 +1388,10 @@ Colliculus uses the module's daemon connection file while its source is ingested
 HELLO always declares Colliculus as a peer and `astrocyte-colliculus-usage-read`
 as a conditional self-signal. A reload changes whether astrocyte ingests
 Colliculus usage, not what the connection declares.
-The signal describes `usage.read` as an observe poller on the refresher tick cadence;
-its note records that `usage.ack` follows each committed page and retries acknowledge
-the durable watermark before reading.
+The signal declares that the refresher polls `usage.read` to observe the feed
+on each full tick. `usage.ack` follows each committed page. Before retrying a failed
+acknowledgment, Astrocyte reads again and checks that the feed identity and
+committed sequence match the pending acknowledgment.
 
 The manifest always declares the four attribution publishers as service clients.
 Its `self_signals` also describe each periodic read as a poller with an observe

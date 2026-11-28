@@ -12,8 +12,9 @@ An observation day ends a trailing seven-day UTC interval at midnight. Daily
 rows overlap; never add them to recover a week's consumption. List valuation
 uses catalog rates, not recorded charges. The readings, calls, measurements
 and vault plan history for a provider day are captured together before catalog
-calls; late inputs affect that day only on recompute. The spend ledger is not
-changed. Coverage and pricing do not come from configuration: the only
+calls. Recompute can incorporate late inputs. The daily stage can also replace
+observations after a source backlog clears. Neither changes the spend ledger.
+Coverage and pricing do not come from configuration: the only
 configuration members are `poll_interval_secs` and `harness_ingest`.
 
 ## Account and credential identities

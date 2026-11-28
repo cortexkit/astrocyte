@@ -897,12 +897,12 @@ fn op_multiplier_pace(state: &SharedState, params: Value) -> OpResult {
     })
 }
 
-/// Computes a multiplier day, superseding its head or creating its first row.
+/// Reconciles the observation set for each selected quota provider and day.
 ///
 /// The daily stage's plan-price source lives on the refresher thread, so this
-/// operation opens its own fusiform client with the module's attested access.
-/// Construction reads no socket; a call is made only when some account has no
-/// configured price override. The client is dropped here, inside the
+/// operation opens its own Fusiform client with the module's attested access.
+/// Construction reads no socket. Recompute fetches dated `plan.prices` only
+/// when there are candidate pools. The client is dropped here, inside the
 /// blocking section the transport runs dispatch in.
 fn op_multiplier_recompute(state: &SharedState, params: Value) -> OpResult {
     let request: astrocyte_core::multiplier::MultiplierRecomputeRequest =

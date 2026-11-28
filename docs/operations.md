@@ -196,7 +196,7 @@ spend_drive <connection-file> spend.basis.correct '{"event_id":"<event_id>","cor
 
 `corrected_basis` is `metered_api`, `subscription_included` or `unknown`.
 This advances the event's `pricing_generation`, changes its `charge_basis`,
-and appends a new head for every measurement with origin `basis_correction`,
+and appends a new head for every billed measurement with origin `basis_correction`,
 replacing priced and covered heads too. `basis_unchanged` means the event
 already has that basis.
 
@@ -213,28 +213,31 @@ refused `catalog_currency_mismatch` without a write.
 
 ## 5. Recompute a multiplier day
 
-The refresher's daily multiplier stage records one row per quota provider per
-UTC day.
-To recompute a day with the current configuration and catalog, for example
-after fixing a scope rule or a plan price:
+The daily multiplier stage records a set of observations for each quota
+provider and UTC day. The set can be empty. To recompute a day using stored
+readings and dated catalog facts, for example after a correction to the
+catalog's pool coverage or plan price:
 
 ```sh
 spend_drive <connection-file> spend.multiplier.recompute '{"observation_day":"2026-10-01","quota_provider":"claude"}'
 ```
 
-Omit `quota_provider` to recompute every configured provider in one
-transaction. Each new row supersedes the day's newest observation; a day
-that had no observation gets its first one, superseding nothing. Recompute needs a connected fusiform price catalog.
+Omit `quota_provider` to recompute all providers with readings in the interval
+or a provider-day marker on or before the requested day, in one transaction.
+Each new observation replaces the current head for its plan and pool on that
+day, or starts a chain if no head exists. Heads for pools that drop out are
+retired. Recompute needs dated Fusiform plan prices when there are candidate
+pools, but it can commit an empty set without Fusiform when there are none.
 
 Verify with `spend.multiplier.report` over a range that includes the day:
-the day's entry in `series` is the new row, and the reply's `observation_id`
-and `supersedes` name the new and replaced rows. Test:
+`series` shows the current pool observations, not the retired ones. For each
+change, the recompute reply's `observation_id` and `supersedes` identify the
+appended row and any replaced row. Test:
 `a_recompute_supersedes_the_day_and_the_report_serves_it`.
 
-Reversing: one-way. A superseded row can never become the head again, and
-the daily multiplier stage never writes a second row for a day that has one.
-Restoring the earlier result means restoring the earlier configuration and
-recomputing again, which appends another row.
+Reversing: one-way. A superseded row can never become the head again. A later
+recompute appends new rows rather than restoring old heads. The daily stage
+can also replace observations automatically after a source backlog clears.
 
 ## 6. Check ledger coverage
 

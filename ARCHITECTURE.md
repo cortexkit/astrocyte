@@ -112,8 +112,8 @@ every tick while events are not flowing. The same reader follows runners' live
 
 Pricing uses the catalog entry in force at the call. `parse_rate_key` in
 `catalog_client.rs` is the rate-key grammar shared with the multiplier.
-Providers in `reasoning_billed_as_output` price reasoning at the output rate;
-otherwise reasoning needs its own rate.
+Reasoning tokens use the output rate only when the model's catalog rule
+applies and no reasoning variant is selected. Otherwise they need their own rate.
 
 A charge records which catalog fact priced it, or why the measurement is
 unpriced. A call with an unknown basis records no charge rows; its measurements
@@ -147,13 +147,13 @@ explains how served quota coverage determines which calls count.
 
 ## Cache diagnostics and the step feed
 
-`usage.cache.sessions` and `usage.cache.steps` give each harness step a cache
-verdict (cold start, stable, warning, bust, full bust or unknown, plus a
-dropped-prompt flag) in session order, from the ledger and `step_detail`; recent
-sessions come from memory (`recent_steps.rs`). The live step feed keeps a day of
-normalised steps in `step_feed`, merging recorded steps with runner
-announcements; a recorded row always wins. Subscribers get cursor notices and
-page rows themselves. Only local apps and the person's phones and desktops via Callosum may read it.
+Cache diagnostics report session summaries and step verdicts, including
+dropped prompts. `usage.cache.sessions` reads the store; only
+`usage.cache.steps` can answer from memory (`recent_steps.rs`) when it covers
+the window. The live step feed keeps a day of normalised steps in `step_feed`,
+merging recorded steps with runner announcements; a recorded row always wins.
+Subscribers get notices with the latest feed cursor and fetch rows themselves.
+Only local apps and the person's phones and desktops via Callosum may read it.
 
 ## Serving and write ordering
 

@@ -114,9 +114,12 @@ Astrocyte reads every session in each shared store, whether listed or not.
 A listed session's calls use its `owner_principal` verbatim as `work_class`.
 An unlisted session's calls have no work class and use the active-session
 quiet window. The harness module writes a session's item before its first
-send so that its first calls have the right owner. Missing ownership never
-holds back recording a call, and a later item cannot change an already
-recorded call.
+send so that its first calls have the right owner. Astrocyte does not wait for
+ownership, and a later item cannot change an already recorded call. A call
+from a session absent from the payer mirror can still wait for a payer
+snapshot if snapshot waiting is enabled and no completed payer pass started
+after the call began. The [payer wait timeout](harness-readers.md#thalamus-payer-facts)
+bounds this wait too.
 
 The roots file remains `version: 1`; runner-head paths and shared entries
 extend the accepted declarations without changing existing folder entries.
@@ -223,13 +226,19 @@ Astrocyte provides `log-read-watermark/v1` from the llm-runner contract
 `capabilities.provides`. `watermark.get {}` returns `{watermark_ms: T}`;
 a request with any member is refused `invalid_params`:
 
-- T is the start of astrocyte's most recent complete read pass over every
-  declared folder and shared store, minus 60 seconds, reported only after
-  that pass's recording transaction has committed. There is one watermark
-  for the `opencode-thalamus` source, not one per store or session. Every call
-  in a folder or shared session whose `done_at_ms` is at or before T has been
-  recorded. Every complete pass includes unlisted sessions in each shared store.
-- T is stored and never goes backwards, including across restarts.
+- The `opencode-thalamus` watermark is the start of the most recent complete
+  pass over all declared folders and shared stores, minus 60 seconds. It
+  advances only after the pass commits. There is one watermark for this
+  source, not one per store or session. Every complete pass includes unlisted
+  sessions in each shared store. Every call in a folder or shared session
+  whose `done_at_ms` is at or before this watermark has been recorded.
+- The `thalamus-payer` watermark is the start of its most recent complete
+  payer pass, minus 60 seconds. It advances only after all pages commit.
+  The two source watermarks are stored separately and never move backwards,
+  including across restarts.
+- T is the lower of these two watermarks when payer ingest is enabled, or
+  `null` if either is missing. If payer ingest is off, T is the
+  `opencode-thalamus` watermark alone.
 - A record astrocyte cannot parse counts as read once it has been set aside
   as evidence, so one bad record cannot hold T back.
 - A declared folder or shared store that cannot be read (its `opencode.db`
@@ -242,7 +251,8 @@ a request with any member is refused `invalid_params`:
   seconds in the shipped configuration). A `done` folder or shared session
   can therefore normally be erased about two to three minutes after its
   `done_at_ms`.
-- `{watermark_ms: null}` means no complete pass yet: erase nothing.
+- `{watermark_ms: null}` means at least one required watermark is missing:
+  erase nothing.
 - Astrocyte answers only the `thalamus-harness` principal the daemon attested
   when the route was bound. Any other caller, and every caller while
   `opencode-thalamus` is excluded in `harness_ingest` (or `enabled` is
@@ -269,7 +279,8 @@ does not prevent later calls from being read.
 
 - The OpenCode agent name is not recorded for these sessions in v1;
   `work_class` carries `owner_principal` instead.
-- `session_ref` is not stored in v1.
+- `session_ref` is not used for call identity. For a declared shared session,
+  Astrocyte stores it as an attribution alias.
 - While `opencode-thalamus` is excluded, nothing is read and every
   `watermark.get` is refused, so the harness module keeps those folders and
   rows until the exclusion is removed or an operator decides otherwise.

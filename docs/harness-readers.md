@@ -677,8 +677,10 @@ identity prevents duplicates. Declared-session readers hold deletion
 acknowledgements and durable cursor progress past waiting calls. Successful
 full drains still refresh source health while calls wait. Timeout and overflow
 calls record unknown without a payer and count in coverage; waits do not degrade
-health. Sessions absent from the mirror do not wait and preserve their original
-ledger rows byte for byte.
+health. A call with a session ID that is absent from the mirror can also wait
+within the same bounds. If snapshot waiting is enabled, the call waits while
+no completed payer pass started after the call began. This wait is for a payer
+snapshot, not for ownership.
 
 Conflicting payer facts for one step set both rows aside and record the call
 unknown. A `payer_record` with `request_kind='main'` and no `step_ref` records
