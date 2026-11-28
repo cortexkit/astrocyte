@@ -95,7 +95,11 @@ midnight ending the observation day, including on recompute.
 The multiplier needs Fusiform to serve dated `plan.prices`. This currently
 requires Fusiform's store mode: in models.dev mode, Fusiform refuses dated
 plan-price requests. The multiplier records no observations until Fusiform can
-serve those requests, and the refusal is shown in health metrics.
+serve those requests. A dated `bad_request` pauses automatic requests across
+provider-days for one minute; repeated identical refusals double the delay up
+to ten minutes. A different refusal reason resets the delay and logs a new
+warning; replies other than `bad_request` clear the backoff. The refusal is
+shown in health metrics without changing overall health status.
 
 A subset includes a call whose recorded `provider/model` exactly matches a
 served list entry, even if `catalog.get` has no dated rate facts for it.
@@ -117,9 +121,14 @@ as sets. Two equally long candidates for the same coverage both get
 a call can count in both an all-models pool and a narrower pool. Excluding
 the call's login from one pool does not exclude it from a sibling pool.
 
-A window with no stated duration anywhere gets no row. Missing or differing
-scopes, inconsistent durations, and missing or empty subset lists produce
-diagnostic rows instead of measurements. A subset list is also treated as
+A window with no positive duration anywhere gets no row. The row uses the
+newest positive duration (the larger duration at a shared instant). Named and
+extra windows for the same login and pool ID share one counter and use the
+named key; identical readings at the same fetched instant count only once.
+Disagreeing readings at the same instant make that pool unmeasured with
+`pool_reading_conflict` without suppressing other pools. Missing or differing
+scopes, inconsistent durations, and missing or empty subset lists also produce
+diagnostic rows instead of measurements. A subset list is treated as
 missing when any reading lacks the catalog provider or the readings disagree
 about it. A `plan.prices` reply without `quota_pools` leaves subset lists
 missing but does not prevent measurement of `all` pools.
@@ -165,8 +174,10 @@ points are excluded. Equal percentage endpoints in the same known period,
 within reset tolerance, instead certify quiet time even across a longer gap.
 Saturated quiet time remains unclean; missing reset metadata cannot certify
 quiet time. The scan reads through 15 minutes after the end plus one later
-candidate. A later changed value/reset cannot certify the tail; an unchanged
-quiet pair can. Both boundaries are clipped to the requested interval.
+candidate. If the first reading at or after midnight is stale, it does not
+hide a later valid closer in the same plan run within 15 minutes of the last
+accepted opener. A later changed value/reset cannot certify a long tail; an
+unchanged quiet pair can. Both boundaries are clipped to the requested interval.
 
 This reflects event-driven ingestion: insula publishes on change, and the
 backstop reads at most ten minutes apart (or earlier for freshness). History
@@ -201,7 +212,9 @@ only if its login's readings for that pool enter the denominator. The report
 retains unpriced diagnostics from excluded hours even though `tokens` and
 `api_nanos` describe retained hours. Readings without a vault plan do not
 veto other logins' rows. If no readings qualify for any plan, the provider
-day is recorded with no rows. A known plan with no resolved monthly price is
+day is normally recorded with no rows. When readings exist but the vault has
+not supplied any plan history yet, the provider-day stays open instead. A
+known plan with no resolved monthly price is
 ineligible and has null ratios. Normalizing fees does not make different
 plans' quota points interchangeable.
 
@@ -326,6 +339,10 @@ For pools that can be measured, every tracked source must have
 daily stage retries until two hours after the later of the interval end and
 process start. After that deadline it may append a routing-ineligible row
 with `source_backlog` so a failing source does not leave a permanent gap.
+If readings exist but the first vault plan history is missing, the daily stage
+defers quietly until the same two-hour deadline. Then it warns once for the
+provider-day and continues checking for vault plan history within the seven-day
+lookback, without marking the day complete.
 When the sources catch up, the daily stage can append one superseding
 recomputation per provider and observation day within its seven-day look-back.
 A source listed in `source_backlog` must have a successful drain before that

@@ -60,9 +60,9 @@ the earlier of ten minutes or the freshness horizon minus one cadence. At the
 [production example](prod-config/astrocyte-v2.jsonc)'s 30-second cadence, the
 horizon is 120 seconds and quiet readings are refreshed after 90 seconds.
 Without a configuration file, the default cadence is 60 seconds. Events update
-accounts between ticks and reset freshness; empty pulls do not. Owed recovery
-snapshots run on the next tick. Capacity is advisory and never blocks spend
-recording.
+accounts between ticks and reset freshness; empty pulls do not. A gap, a new
+epoch or a bad digest in the quota event stream triggers a full `usage.get`
+snapshot on the next tick. Capacity is advisory and never blocks spend recording.
 
 ## Members
 
@@ -107,8 +107,10 @@ Fusiform supplies plan prices and model lists for subset pools at the UTC
 midnight ending the observation day. The multiplier needs Fusiform to serve
 dated `plan.prices`, which currently requires Fusiform's store mode. In
 models.dev mode Fusiform refuses these requests, and the multiplier records no
-observations until Fusiform can serve them. The refusal is shown in health
-metrics.
+observations until Fusiform can serve them. For a `bad_request` on a dated
+plan-price request, automatic retries back off from one minute up to ten
+minutes. The refusal is shown in health metrics without changing overall
+health status.
 
 A subset list is keyed by the catalog provider agreed on by the pool's
 readings and the pool ID, not by the quota provider's name. If the readings do

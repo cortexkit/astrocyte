@@ -900,7 +900,8 @@ fn op_multiplier_pace(state: &SharedState, params: Value) -> OpResult {
 /// Reconciles the observation set for each selected quota provider and day.
 ///
 /// The daily stage's plan-price source lives on the refresher thread, so this
-/// operation opens its own Fusiform client with the module's attested access.
+/// operation opens its own Fusiform client using the module identity that the
+/// daemon verified at launch.
 /// Construction reads no socket. Recompute fetches dated `plan.prices` only
 /// when there are candidate pools. The client is dropped here, inside the
 /// blocking section the transport runs dispatch in.

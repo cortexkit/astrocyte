@@ -46,7 +46,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 73; an older
+5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 75; an older
 binary refuses a newer store. Immutable-table triggers reject rewrites even
 through `INSERT OR REPLACE`. Integer keys are never served. The
 [data model](docs/data-model.md#tables) describes the tables.
@@ -213,8 +213,8 @@ contract.
 
 ## Health
 
-`PublicProjection::health` reads only the in-memory projection, never the store.
-It degrades when the configuration is degraded, the last projection refresh
-failed, a source's last drain failed, or any source has had no successful drain
-within four poll intervals (Colliculus, read on bus wakes, gets two 10-minute
-backstops). Quota freshness is reported beside it and does not change status.
+Health reads the in-memory projection, not the store. Degraded configuration,
+a failed projection refresh or source drain, or no successful drain for a source
+within four poll intervals degrades health. Colliculus goes stale after 20
+minutes while the bus reader is attached. Quota freshness and multiplier retry
+reasons are reported without changing health status.

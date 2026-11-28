@@ -291,6 +291,7 @@ Tests: `op_event_reprice_routes_subscription_included_through_coverage`,
 ### 3.7 `spend.multiplier.recompute`
 
 Recomputes the seven days ending at `observation_day` (`YYYY-MM-DD`) at 00:00Z.
+The interval must already have ended.
 Name a `quota_provider` or omit it to recompute providers with readings in
 that interval or a provider-day marker on or before the requested day. A
 marker qualifies even when it has no observations. Each new row supersedes its
@@ -298,13 +299,18 @@ own provider/plan/pool head for the day or starts a chain if none exists. For a
 pool that drops out, recompute appends a `pool_retired` row: the old head no
 longer appears in the report. Pre-migration chains are not superseded.
 All rows and provider-day records commit in one transaction or none does.
+If a provider-day marker or pool head changed while recompute read its inputs,
+Astrocyte retries the entire operation once with fresh inputs.
 Reply: `{"recomputed": [{quota_provider, plan, observation_day,
 observation_id, supersedes, multiplier, fee_multiplier}]}`.
 
 | Code | Condition |
 |---|---|
 | `malformed` | `observation_day` is not a date. |
+| `invalid_range` | The requested interval has not ended. |
 | `unknown_quota_provider` | The named provider has no readings, observations or provider-day record, or no providers qualify when the name is omitted. |
+| `provider_day_changed` | Both attempts found a changed provider-day marker or pool head. |
+| `vault_plans_pending` | The provider-day has quota readings but no vault plan history has arrived yet. |
 | `catalog_unavailable` | A catalog read was needed, but no Fusiform catalog is connected or the call failed. |
 | `plan_prices_unavailable` | Plan prices were needed and could not be read. |
 | `rate_fact_unrecognized` | The catalog served a rate this build cannot read. |
@@ -658,15 +664,18 @@ Reads never write. A refusal on a read is one of the codes below.
   `plan.prices` lookup instant for a subset, even if its list is missing;
   otherwise it is null. `pool_member_models` records raw IDs admitted through
   suffix removal or alias resolution; it is null if `pool_models` is null.
-  `window_minutes` is the newest stated duration (the larger duration if
-  readings share that instant).
+  `window_minutes` is the newest positive duration (the larger duration if
+  readings share that instant). Named and extra windows for the same login
+  and pool ID are treated as one pool.
 
-  Reasons `scope_unstated`, `scope_changed`, `window_changed` and
-  `pool_list_missing` mark rows whose ratios are null and whose
-  `routing_eligible` is false. Their zero token counts, `api_nanos`,
+  Reasons `scope_unstated`, `scope_changed`, `window_changed`,
+  `pool_list_missing` and `pool_reading_conflict` mark rows whose ratios are
+  null and whose `routing_eligible` is false. Their zero token counts, `api_nanos`,
   `subscription_nanos`, `fee_paid_nanos`, `delta_percent`, quality shares and
   usage and login counts, and empty usage and login diagnostics are
-  placeholders, not measured zero usage. `window_tie` also has null ratios and
+  placeholders, not measured zero usage. `pool_reading_conflict` means readings
+  for the same instant disagree between aliases of the same pool. It does not
+  suppress other pools. `window_tie` also has null ratios and
   is ineligible, but its other measurements are computed normally. A recompute
   uses `pool_retired` to supersede a pool that dropped out of that day. Retirement
   heads are not served in `latest`, `series`, `last_eligible`, pace or the bus.
@@ -1389,9 +1398,10 @@ HELLO always declares Colliculus as a peer and `astrocyte-colliculus-usage-read`
 as a conditional self-signal. A reload changes whether astrocyte ingests
 Colliculus usage, not what the connection declares.
 The signal declares that the refresher polls `usage.read` to observe the feed
-on each full tick. `usage.ack` follows each committed page. Before retrying a failed
-acknowledgment, Astrocyte reads again and checks that the feed identity and
-committed sequence match the pending acknowledgment.
+on each full tick. `usage.ack` follows each committed page. For feeds with an
+ID, pending acknowledgments survive restart. Before retrying one, Astrocyte
+reads again and checks that the feed ID matches and its head is at or beyond
+the committed sequence.
 
 The manifest always declares the four attribution publishers as service clients.
 Its `self_signals` also describe each periodic read as a poller with an observe

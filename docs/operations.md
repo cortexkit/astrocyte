@@ -226,8 +226,10 @@ Omit `quota_provider` to recompute all providers with readings in the interval
 or a provider-day marker on or before the requested day, in one transaction.
 Each new observation replaces the current head for its plan and pool on that
 day, or starts a chain if no head exists. Heads for pools that drop out are
-retired. Recompute needs dated Fusiform plan prices when there are candidate
-pools, but it can commit an empty set without Fusiform when there are none.
+retired. Recompute accepts only completed intervals. It needs dated Fusiform
+plan prices when there are candidate pools, but it can commit an empty set
+without Fusiform when there are none. A day with readings and no vault plan
+history yet is refused with `vault_plans_pending` instead.
 
 Verify with `spend.multiplier.report` over a range that includes the day:
 `series` shows the current pool observations, not the retired ones. For each

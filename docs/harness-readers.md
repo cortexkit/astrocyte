@@ -23,6 +23,11 @@ a changed prefix makes the file be read again from the start. Events already
 recorded then come back as exact redeliveries, because each event's identity
 and content come from the file alone.
 
+Pi replaces its in-memory identity inventory for a file after a complete
+reread commits, even if the file now contains no calls. A partial reread does
+not discard the previous inventory. Full discovery removes files that are no
+longer present and drops identities that no remaining file reports.
+
 Claude Code and Codex resume snapshots share retained call and turn history.
 Each read journals the previous values of keys it changes, rather than copying
 all historical entries. A successful ledger transaction publishes those changes;
@@ -52,9 +57,11 @@ are detected on the next tick for active files, or within five minutes for
 quiet files. Rewrites before the window are detected within 24 hours. Add
 full-drain latency to these bounds. Changed payloads with existing event identities
 reach quarantine rather than replacing ledger facts. Even an entirely deferred
-full drain commits and advances `source_runtime.last_success_ms`; stopped or rolled
-back drains do not consume scheduled checks. Gemini JSON documents retain
-their separate hourly verification policy. Goose stays on full ticks.
+full drain commits and advances `source_runtime.last_success_ms`. A partial
+Kimi or Oh My Pi full drain preserves the previous success time and sets
+`pending_unknown` in the same transaction as the records it did read. Stopped
+or rolled back drains do not consume scheduled checks. Gemini JSON documents
+retain their separate hourly verification policy. Goose stays on full ticks.
 
 Between full ticks, the refresher's single writer runs a fast lane every two
 seconds (`FAST_LANE_INTERVAL`). It reads OpenCode 1 and 2 rowid tails and BROCA's
@@ -114,10 +121,11 @@ the `opencode` ingestion configuration key.
 OpenCode 2 full reads commit an open-row floor alongside the timestamp cursor,
 in `source_runtime` or the declared store's `declared_store_cursor` row. The
 floor bounds JSON discovery of older incomplete calls even after a restart;
-a null floor requires one complete discovery after upgrade. Scalar timestamp
-and page-boundary scans remain unbounded because the source has no update-time
-index. The floor includes intervening completed rows until the oldest open
-call completes, becomes quiet for an hour, or its session settles.
+a null floor requires one complete discovery after upgrade. Each sweep takes
+a snapshot of scalar row keys (update time, row ID and assistant flag) rather
+than scanning the unindexed update-time range again for each page. The floor
+includes intervening completed rows until the oldest open call completes,
+becomes quiet for an hour, or its session settles.
 
 Codex `.jsonl.zst` archives are immutable snapshots, not appendable streams.
 After a verified read, unchanged size, modification time and file identity skip
@@ -251,7 +259,11 @@ Rules that affect what is recorded:
   Only the periodic full pass advances its own durable update-time cursor. Full
   passes run on startup, while backlogged, after detected replacement, and hourly;
   they also revisit incomplete rows below the cursor because aging alone does not
-  update them. Evicted pending rows wait for that pass. Idle tail SQLite virtual-machine work is
+  update them. After a paginated sweep, one catch-up scan compares the scalar
+  keys again to find rows that moved into an already-read timestamp range or
+  became assistant rows. The cursor stays at an inclusive replay boundary and
+  coverage stays pending until the continuation finishes. Evicted pending rows
+  wait for a full pass. Idle tail SQLite virtual-machine work is
   independent of message history; schema probes contribute a fixed cost for a
   given schema. Neither reader adds indexes or writes to OpenCode's database.
 - V2-only `project_root` is null. At OpenCode commit `68bc26b7`, the assistant
@@ -552,8 +564,11 @@ The `colliculus` source is enabled by default and can be excluded through
 and pages `usage.read` with a limit of 1,000. Each page commits events, evidence
 set aside because it could not be accepted as valid usage, and the durable cursor
 and last seen feed id in one ingest transaction before `usage.ack` is called.
-A failed acknowledgement leaves committed facts intact. The reader retries it only
-after reading again and confirming that the sequence belongs to the current feed.
+For an identified feed, the same commit records an acknowledgment due. If the
+acknowledgment fails or Astrocyte restarts before clearing it, the reader retries
+only after `usage.read` confirms the same feed ID and a head at or beyond the
+committed sequence. An untagged legacy reply can leave only a process-local
+pending acknowledgment.
 The media feed and event-bus readers share a staged launch identity released only after
 the daemon accepts HELLO. The media route uses the SDK's separate consumer
 connection and implicit identity from the process's cached launch nonce, so the
@@ -576,7 +591,9 @@ The `m_astrocyte_media_usage` durable wakes this drain between full ticks. While
 attached and pulling, full ticks only run its ten-minute backstop; without that
 durable, full-tick polling and absence backoff remain unchanged. A wake bypasses
 absence backoff. The backstop also finds records too large for Colliculus's bus
-publication limit. Bus bodies are ignored: only `usage.read` supplies evidence.
+publication limit. If a drain reaches its page or time limit before the feed is
+empty, it schedules another drain without waiting for a fresh notice or backstop.
+Bus bodies are ignored: only `usage.read` supplies evidence.
 
 The reader decodes the published `cortexkit-role-media` 0.1.13 types. The first
 `usage.read` reply carrying `feed` adopts its `id` without resetting progress from
@@ -664,23 +681,25 @@ OpenCode's message id or Pi's shared `pi_step_ref`. Only `subscription_included`
 are known bases; other values and NULL stay unknown. A matching row supplies
 `auth_selection` and `account_ref` without guessing from the login's type.
 On first recording, an exact two-part `main` cache-write split replaces the transcript's total with 5-minute and 1-hour measurements only when their sum matches that total; otherwise the original measurements remain, with mismatches counted in payer coverage (see the [contract amendment](thalamus-payer-records-contract.md#amendment-2026-11-15-cache-write-lifetimes-on-main-rows)).
-Without a matching row, the parsed call waits in the reader's bounded queue
-until ten minutes after completion. If completion is undated, its first observed
-time is persisted so a restart does not reset the wait. Queues are checked before
+Without a matching row, the parsed call can wait in the reader's bounded queue
+up to ten minutes after completion. If completion is undated or in the future,
+the reader uses the persisted first observed time; a later usable completion
+time does not extend the wait. Queues are checked before
 new candidates on full and incremental drains, including when no file changed.
 They hold at most 10,000 calls per reader. Beyond the bound, new calls record
 unknown immediately, with one warning per overflow episode.
 
 Only committed records remove waits. Pi keeps its parsed waits beside its
 process-local resume state; restarting re-reads the files and stable event
-identity prevents duplicates. Declared-session readers hold deletion
+identity prevents duplicates. The OpenCode 2 source keeps queued calls when
+it reopens a database that was replaced. Declared-session readers hold deletion
 acknowledgements and durable cursor progress past waiting calls. Successful
 full drains still refresh source health while calls wait. Timeout and overflow
 calls record unknown without a payer and count in coverage; waits do not degrade
-health. A call with a session ID that is absent from the mirror can also wait
-within the same bounds. If snapshot waiting is enabled, the call waits while
-no completed payer pass started after the call began. This wait is for a payer
-snapshot, not for ownership.
+health. A call with a session ID absent from the mirror can also wait up to
+ten minutes, subject to the reader's 10,000-call queue limit. If snapshot
+waiting is enabled, the call waits while no completed payer pass started after
+the call began. This wait is for a payer snapshot, not for ownership.
 
 Conflicting payer facts for one step set both rows aside and record the call
 unknown. A `payer_record` with `request_kind='main'` and no `step_ref` records

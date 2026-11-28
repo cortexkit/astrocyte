@@ -2,7 +2,7 @@
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
 The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`,
-currently version 73. A schema change appends a migration; an applied
+currently version 75. A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
 
@@ -22,14 +22,14 @@ copies that timeout without running the table-creating probes.
 | `broca_empty_attempt` | Each row reserves the fact ID of an attempt with no eligible shares; there is no ledger event for it. | insert only, once per attempt |
 | `broca_empty_attempt_conflict` | Each row preserves a distinct redelivery that would add a share to a previously all-skipped attempt. | insert only, once per contradiction |
 | `broca_scope_stamp` | Each row preserves the daemon-stamped agent, agent run or flow and the BROCA export fact kind for an existing ledger call. Unstamped calls have no row. The stamp is attribution evidence, not a ledger or pricing field. | insert only, once per call; dirties the attribution hour |
-| `broca_scope_backfill` | The singleton tracks how far a one-time read of retained BROCA exports has filled stamps for existing calls, and whether it caught up to the reader's committed cursor. | advances with each backfill page; stops on completion |
+| `broca_scope_backfill` | The singleton tracks how far a one-time read of retained BROCA exports has filled stamps for accepted ledger deliveries, and whether it caught up to the reader's committed cursor. Rejected or conflicting deliveries do not supply stamps. | advances with each backfill page; stops on completion |
 | `media_caller` | Each row holds caller evidence for a Colliculus ledger call: the app's stated `agent_id` and the daemon-relayed `device` as JSON. Either may be absent, but not both. Without a matching publisher fact, the stated agent supplies only `alfonso`. Device is not a grouping dimension, and neither value changes pricing or permissions. | insert only, once per call; dirties the attribution hour |
-| `broca_segment_check_state` | The singleton stores the insertion cursor of the last segment checked against its attempt shares. | advances with each checked batch |
+| `broca_segment_check_state` | The singleton stores the last segment checked against its attempt shares, plus a separate cursor and ceiling for the one-time upgrade recheck. | advances with checked batches |
 | `broca_segment_mismatch` | Each row preserves a differing segment and attempt quantity (including whether each side reported it), the role and unit, and the check time. When the attempt sum exceeds the integer range, `over_range` is set and the sum is NULL. | insert only, once per segment, role and unit |
 | `broca_segment_recheck` | Queues already-checked segments whose attempt shares have changed. | derived queue |
 | `broca_segment_current_mismatch` | Lists the segments still differing at their most recent comparison. The original differences remain in `broca_segment_mismatch`. | derived |
 | `step_detail` | Each row records the finish reason or context window a harness reader saw for one event, for cache diagnostics. | insert only, once per event |
-| `step_detail_late` | Each row queues detail for a previously recorded event. Entries remain pending until the feed advances `step_feed_state.late_detail_high_water` in the same transaction as its append. | insert only, once per event |
+| `step_detail_late` | Each row queues detail for a previously recorded event using an increasing ID that is not reused when the queue empties. | insert; delete completed entries in the transaction that appends to the feed and advances `step_feed_state.late_detail_high_water` |
 | `step_message` | Each row records the host's own message id for a newly recorded event, for joining live feed rows within their harness and session. Old events are not backfilled. | insert only, once per event |
 | `cache_step_sequence` | Each row maps a ledger event to a durable cache cursor. | insert |
 | `cache_read_session` | Each row names a producer's session with a dated cache-read step and records the cursor of its first positive read. | derived; a measurement trigger inserts it and lowers the cursor |
@@ -57,7 +57,7 @@ copies that timeout without running the table-creating probes.
 | `statement_import` | Each row records CSV import provenance and its content digest for idempotency. | insert only |
 | `desired_config` | The row records the committed desired-configuration generation. | one row |
 | `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and pending disclosure. OpenCode stores its file identity in `file_identity`. | upsert |
-| `media_feed_cursor` | The row records colliculus's committed unsigned feed sequence, last seen feed id, and skipped-local count. | upsert with each page or feed reset |
+| `media_feed_cursor` | The row records colliculus's committed unsigned feed sequence, last seen feed id, skipped-local count and `pending_ack` flag for an identified feed. | upsert with each page or feed reset; clear the flag after acknowledgment |
 | `thalamus_payer_cursor` | The row records the payer store incarnation and committed sequence. | upsert with each mirror page |
 | `thalamus_payer_session` | Each row preserves the declared owner of a THALAMUS session. | insert once per harness and session |
 | `thalamus_payer_record` | Each row preserves one payer attempt, including its original usage JSON, after THALAMUS deletes its copy. | insert only |
@@ -279,6 +279,11 @@ keep their stop reason in `usage_event.terminal_status`. Schema 27 also adds
 the index `usage_event_session_time` on `(session, occurred_at_ms)` for the
 cache-diagnostics reads. Tests: `step_detail_refuses_update_and_delete`,
 `a_redelivery_adds_missing_step_detail_but_never_changes_it`.
+
+When an exact re-read adds detail for an already published call, the feed
+consumes the queue entry as it appends the updated step and advances its
+late-detail cursor. A failed append leaves the entry for retry. The underlying
+`step_detail` row remains when the queue entry is deleted.
 
 `cache_step_sequence` supplies a durable commit-order cursor for ledger events.
 Migration 28 seeds existing events with `cursor = event_key`. The event insert
@@ -919,3 +924,27 @@ Migration 73 adds nullable `media_feed_cursor.feed_id`. The reader adopts the
 first reported identity without moving existing progress. Later resets update
 the id and zero the cursor in the same transaction, before reading the feed
 from zero. Legacy replies leave the last known id intact.
+
+## Schema 74: durable media acknowledgment
+
+When a page from an identified feed needs acknowledgment, migration 74 lets
+the reader commit `media_feed_cursor.pending_ack` with `through_seq` and
+`feed_id`. The flag survives a restart. The reader retries only after a new
+read confirms the same feed id and a head at or beyond `through_seq`. Success
+clears the flag for that id and sequence; a feed reset discards it. Legacy
+replies without a feed identity have no durable pending acknowledgment.
+
+## Schema 75: upgrade recheck, late details and media valuation
+
+Migration 75 saves the already-checked BROCA segment cursor as the ceiling for
+a one-time recheck. Maintenance revisits that prefix in bounded batches with
+a separate cursor, without adding its segments to `broca_segment_recheck`.
+The ordinary queue still processes late attempts independently. The recheck
+can disclose a missed mismatch without rewriting recorded quantities.
+
+The migration rebuilds `step_detail_late` with `AUTOINCREMENT`, preserving
+pending entries above the saved late-detail cursor and never reusing IDs when
+the queue empties. It also marks built valuation hours dirty if they contain
+dated Colliculus usage with stored selectors and a positive token quantity.
+Rebuilding those hours refreshes valuations and attribution without changing
+ordinary spend summaries or recorded charges.
