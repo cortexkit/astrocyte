@@ -718,6 +718,29 @@ pub(crate) fn record_requests_and_evidence_in_lane(
     stop_requested: &dyn Fn() -> bool,
     mode: DrainMode,
 ) -> Result<RecordTally, SourceDrainError> {
+    record_requests_and_progress(
+        state,
+        key,
+        requests,
+        evidence,
+        recorded_at_ms,
+        stop_requested,
+        mode,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_requests_and_progress(
+    state: &SharedState,
+    key: &str,
+    requests: &[EventRecordRequest],
+    evidence: &[super::SetAsideRecord],
+    recorded_at_ms: i64,
+    stop_requested: &dyn Fn() -> bool,
+    mode: DrainMode,
+    incomplete: bool,
+) -> Result<RecordTally, SourceDrainError> {
     if !mode.has_work(requests.len(), evidence.len()) {
         return Ok(RecordTally::default());
     }
@@ -736,7 +759,11 @@ pub(crate) fn record_requests_and_evidence_in_lane(
             &mut stopped,
         )?;
         if mode.is_full() {
-            mark_current_in_tx(tx, key, key, recorded_at_ms)?;
+            if incomplete {
+                mark_pending_unknown_in_tx(tx, key)?;
+            } else {
+                mark_current_in_tx(tx, key, key, recorded_at_ms)?;
+            }
         }
         let newly_seen = record_set_aside_in_tx(tx, key, evidence, recorded_at_ms)?;
         Ok(((dispositions, newly_seen), true))
@@ -755,17 +782,7 @@ pub(crate) fn record_requests_and_evidence_in_lane(
 /// not known.
 pub(crate) fn mark_drain_failed(state: &SharedState, key: &str, reason: String) {
     let degraded = state.ordered_write(|tx| {
-        let changed = tx
-            .execute(
-                "UPDATE source_runtime SET pending_unknown=1 WHERE source_key=?1",
-                [key],
-            )
-            .map_err(|error| error.to_string())?;
-        if changed != 1 {
-            return Err(format!(
-                "{key} source runtime row missing while marking drain failed"
-            ));
-        }
+        mark_pending_unknown_in_tx(tx, key)?;
         Ok(((), true))
     });
     let health_reason = match &degraded {
@@ -774,6 +791,21 @@ pub(crate) fn mark_drain_failed(state: &SharedState, key: &str, reason: String) 
     };
     state.mark_producer_degraded(key, health_reason);
     tracing::warn!(target: "drain", producer = key, %reason, ?degraded, "producer drain failed");
+}
+
+fn mark_pending_unknown_in_tx(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<(), String> {
+    let changed = tx
+        .execute(
+            "UPDATE source_runtime SET pending_unknown=1 WHERE source_key=?1",
+            [key],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed != 1 {
+        return Err(format!(
+            "{key} source runtime row missing while marking work pending"
+        ));
+    }
+    Ok(())
 }
 
 /// The health reason for a committed drain, or `None` when healthy.
@@ -964,7 +996,7 @@ pub(crate) fn drain_jsonl<P, C: Default, Call>(
             }
         }
     }
-    let tally = record_requests_and_evidence_in_lane(
+    let tally = record_requests_and_progress(
         state,
         key,
         &requests,
@@ -972,6 +1004,7 @@ pub(crate) fn drain_jsonl<P, C: Default, Call>(
         recorded_at_ms,
         &|| stop.load(std::sync::atomic::Ordering::Relaxed),
         mode,
+        !outcome.read_errors.is_empty(),
     )?;
     outcome.rows_recorded = tally.recorded;
     outcome.exact_redeliveries = tally.exact_redeliveries;
@@ -985,4 +1018,71 @@ pub(crate) fn drain_jsonl<P, C: Default, Call>(
         cache.extend(next);
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_jsonl_drain_keeps_last_success_and_marks_pending_in_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let good = root.path().join("good.jsonl");
+        std::fs::write(&good, "{}\n").unwrap();
+        std::fs::write(root.path().join("unreadable.jsonl"), "{}\n").unwrap();
+        let state = crate::test_support::test_state();
+        let key = "omp";
+        ensure_runtime_row(&state, key).unwrap();
+        state
+            .ordered_write(|tx| {
+                mark_current_in_tx(tx, key, key, 100)?;
+                Ok(((), true))
+            })
+            .unwrap();
+        let outcome = drain_jsonl(
+            &state,
+            key,
+            "Oh My Pi",
+            &SourceRoot::Path(root.path().to_path_buf()),
+            &std::sync::Mutex::new(ResumeCache::<u64>::default()),
+            200,
+            &AtomicBool::new(false),
+            &|_| true,
+            |path, _, _| {
+                if path != good {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(JsonlRead {
+                    calls: vec!["usable"],
+                    counts: (),
+                    hashed_bytes: 0,
+                    resumed: false,
+                    resume: None,
+                })
+            },
+            |id| id,
+            |id| {
+                Ok(serde_json::from_value(serde_json::json!({
+                    "producer": key, "producer_ref": id, "charge_basis": "unknown",
+                    "occurred_at_ms": 50, "measurements": [{"role":"input", "unit":"token",
+                    "kind":"raw", "source":"usage", "quantity_units":7, "quantity_exponent":0}]
+                }))
+                .unwrap())
+            },
+            |_, _| 0,
+            |offset| *offset,
+            DrainMode::Full,
+        )
+        .unwrap();
+        assert_eq!(outcome.rows_recorded, 1);
+        assert_eq!(outcome.read_errors.len(), 1);
+        let committed = state.with_conn(|conn| {
+            conn.query_row(
+                "SELECT last_success_ms,pending_unknown,quantity_units FROM source_runtime,measurement
+                 JOIN usage_event USING(event_key) WHERE source_key=?1 AND producer_ref='usable'",
+                [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?)),
+            ).map_err(|err| err.to_string())
+        }).unwrap();
+        assert_eq!(committed, (100, true, 7));
+    }
 }
