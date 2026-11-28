@@ -691,6 +691,11 @@ Reads never write. A refusal on a read is one of the codes below.
   login-hours under consideration for the row's plan and pool; unpriced
   diagnostics also include excluded hours. Historical rows retain their old
   values, including a null plan on older rows pooled across plans.
+  `fee_api_nanos` is the `fee_multiplier` numerator: API list value of the
+  pool's calls in every hour of the interval, where `api_nanos` covers clean
+  hours only. It has no per-model split, and it's omitted on rows recorded
+  before it was stored, which never means zero. The bus copy of each row
+  carries it too.
   `api_nanos_by_model[].rates` may include an optional `conditional` map for
   complete token condition sets, including lifetime-only rows and combined
   lifetime, mode and context-tier rows. Its keys are rate keys with selectors

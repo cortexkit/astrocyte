@@ -2,7 +2,7 @@
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
 The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`,
-currently version 75. A schema change appends a migration; an applied
+currently version 76. A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
 
@@ -474,7 +474,12 @@ write. A pricing act that examines an event with no `occurred_at_ms`
 records `undated_event`. The automatic pass skips calls whose basis is unknown.
 A metered event whose model the catalog does not cover is stored `unpriced` with
 `no_catalog_coverage`, including when the catalog refuses the historical read as
-outside its coverage. BROCA states a basis per fact, and callers of
+outside its coverage. An event older than the start of Fusiform's price
+history is stored `unpriced` with `catalog_pre_history`. Fusiform can extend
+its history backwards, so before the first such charge in a refresher pass,
+astrocyte rereads `catalog.status` once, outside the ledger transaction, and
+prices that pass against the fresh start. If the read fails, those events stay
+queued for the next pass. BROCA states a basis per fact, and callers of
 `spend.event.ingest` state it in the request. An operator changes an event's basis with
 `spend.basis.correct`; see [operations](operations.md).
 

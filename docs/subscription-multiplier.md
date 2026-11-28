@@ -279,7 +279,9 @@ the aggregate. Subscription/fee shares also round after aggregation.
 interval** for priced accounts of the plan, not the price of clean exposure.
 `api_nanos` and `api_nanos_by_model` describe clean hours only, while the
 ancillary `fee_multiplier` uses the pool's calls from every hour in the
-observation interval. Routing uses the quota multiplier based on clean hours.
+observation interval. Its numerator, the API list value of those calls, is
+served as `fee_api_nanos`, a total only. It's absent on rows recorded
+before it was stored. Routing uses the quota multiplier based on clean hours.
 
 ## Eligibility policy
 
