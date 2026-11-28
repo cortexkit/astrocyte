@@ -2082,6 +2082,125 @@ mod multiplier_stage_tests {
             .unwrap()
     }
 
+    #[test]
+    fn provider_day_uses_valid_closer_after_stale_midnight_sample() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state, &directory);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        add_vault_plan(&state, "fixture:acct", Some("acct"), "pro_20x");
+        seed_final_hour(&state, true);
+
+        MultiplierStage::new(Some(fusiform)).tick(&state, false, NOW);
+        let heads = day_heads(&state);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0]["input_tokens"], 1000, "{heads:?}");
+        assert_eq!(heads[0]["api_nanos"], 10_000_000);
+        assert_eq!(heads[0]["delta_percent"], json!(12.0));
+    }
+
+    fn seed_final_hour(state: &SharedState, stale_midnight: bool) {
+        state.ordered_write(|tx| {
+            tx.execute("DELETE FROM source_runtime", []).unwrap();
+            for minute in (0..=60).step_by(5) {
+                let stale = minute == 60 && stale_midnight;
+                let reset = if stale { "2024-10-05T00:00:00Z" } else { "2024-10-10T00:00:00Z" };
+                tx.execute(
+                    "INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at,model_scope,api_provider)
+                     VALUES ('codex','acct','primary',?1,?2,10080,?3,'all','openai')",
+                    params![(DAY_START - 3_600_000 + minute * 60_000) * 1_000_000, minute / 5, reset],
+                ).unwrap();
+            }
+            if stale_midnight {
+                tx.execute(
+                    "INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at,model_scope,api_provider)
+                     VALUES ('codex','acct','primary',?1,13,10080,'2024-10-10T00:00:00Z','all','openai')",
+                    [(DAY_START + 5 * 60_000) * 1_000_000],
+                ).unwrap();
+            }
+            tx.execute(
+                "INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref)
+                 VALUES ('final-hour','opencode','final-hour',?1,?1,'openai','m','subscription_included','acct')",
+                [DAY_START - 60_000],
+            ).unwrap();
+            tx.execute(
+                "INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+                 SELECT event_key,'input','token','billed','usage.input',1000,0 FROM usage_event WHERE event_id='final-hour'",
+                [],
+            ).unwrap();
+            Ok(((), true))
+        }).unwrap();
+    }
+
+    #[test]
+    fn provider_day_counts_named_and_extra_pool_once_for_same_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state, &directory);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        seed_usage(&state);
+        add_pool(&state, "extra:7:primary", Some("all"), Some(10080));
+
+        MultiplierStage::new(Some(fusiform)).tick(&state, false, NOW);
+        let heads = day_heads(&state);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0]["pool_id"], "primary");
+        assert_eq!(heads[0]["input_tokens"], 1000);
+        assert_eq!(heads[0]["api_nanos"], 10_000_000);
+    }
+
+    #[test]
+    fn provider_day_discloses_conflicting_alias_readings_without_losing_other_pools() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state, &directory);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        seed_usage(&state);
+        add_pool(&state, "secondary", Some("all"), Some(10080));
+        state.ordered_write(|tx| {
+            tx.execute("INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at,model_scope,api_provider)
+                        SELECT provider,account_ref,'extra:7:primary',fetched_at_instant,used_percent+1,window_minutes,resets_at,model_scope,api_provider
+                        FROM window_sample WHERE pool_key='primary' AND fetched_at_instant=?1",
+                       [DAY_START * 1_000_000]).unwrap();
+            Ok(((), true))
+        }).unwrap();
+
+        MultiplierStage::new(Some(fusiform)).tick(&state, false, NOW);
+        let heads = day_heads(&state);
+        assert_eq!(heads.len(), 2);
+        let conflict = heads.iter().find(|r| r["pool_id"] == "primary").unwrap();
+        assert_eq!(
+            conflict["eligibility_reasons"],
+            json!(["pool_reading_conflict"])
+        );
+        assert_eq!(conflict["routing_eligible"], false);
+        assert!(conflict["multiplier"].is_null());
+        assert!(conflict["fee_multiplier"].is_null());
+        let measured = heads.iter().find(|r| r["pool_id"] == "secondary").unwrap();
+        assert_eq!(measured["input_tokens"], 1000);
+        assert_eq!(measured["api_nanos"], 10_000_000);
+    }
+
+    #[test]
+    fn provider_day_records_valid_pool_alongside_zero_minute_pool() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state, &directory);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        seed_usage(&state);
+        add_pool(&state, "extra:4:Faux", Some("subset"), Some(0));
+
+        MultiplierStage::new(Some(fusiform)).tick(&state, false, NOW);
+        let heads = day_heads(&state);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0]["pool_id"], "primary");
+        assert_eq!(heads[0]["api_nanos"], 10_000_000);
+    }
+
     /// A recompute appends a row superseding the day's head, priced with the
     /// catalog as it is now. The report then serves that row in the day's
     /// slot, and the daily stage does not add another row for the day.

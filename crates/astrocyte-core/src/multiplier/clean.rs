@@ -59,6 +59,25 @@ pub(crate) fn reset_tolerance_ms(window_minutes: i64) -> i64 {
     RESET_TOLERANCE_MS.min(window_minutes.saturating_mul(60_000) / 2)
 }
 
+#[derive(Default)]
+pub(super) struct ResetHorizon(Option<i64>);
+
+impl ResetHorizon {
+    pub(super) fn accept(&mut self, reset: Option<&str>, tolerance: i64) -> Option<Option<i64>> {
+        let reset = reset
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+            .map(|at| at.timestamp_millis());
+        if matches!((self.0, reset), (Some(latest), Some(at)) if latest.saturating_sub(at) > tolerance)
+        {
+            // A cached reading from the previous allowance cannot raise the
+            // current period's high-water mark or certify current coverage.
+            return None;
+        }
+        self.0 = self.0.max(reset);
+        Some(reset)
+    }
+}
+
 // Six-hour bins reduce sensitivity to integer-point rounding and the mismatch
 // between quota-consumption times and completed-run timestamps in hourly bins.
 const CALIBRATION_BIN_MS: i64 = 6 * HOUR_MS;
@@ -88,27 +107,17 @@ pub(super) fn measure_run<'a>(
     (start, end): (i64, i64),
 ) -> AccountDelta {
     let mut samples = Vec::new();
-    let mut latest_reset: Option<i64> = None;
+    let mut latest_reset = ResetHorizon::default();
     let mut stale_reset_readings = 0_u64;
     for (at_ns, used, reset) in readings {
-        let reset = reset
-            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-            .map(|at| at.timestamp_millis());
-        if let (Some(latest), Some(reset)) = (latest_reset, reset) {
-            // A cached reading from the previous allowance cannot raise the
-            // current period's high-water mark or certify current coverage.
-            if latest.saturating_sub(reset) > tolerance {
-                if at_ns >= clamp_nanos(millis_to_nanos(start))
-                    && at_ns < clamp_nanos(millis_to_nanos(end))
-                {
-                    stale_reset_readings += 1;
-                }
-                continue;
+        let Some(reset) = latest_reset.accept(reset, tolerance) else {
+            if at_ns >= clamp_nanos(millis_to_nanos(start))
+                && at_ns < clamp_nanos(millis_to_nanos(end))
+            {
+                stale_reset_readings += 1;
             }
-        }
-        if let Some(reset) = reset {
-            latest_reset = Some(latest_reset.map_or(reset, |latest| latest.max(reset)));
-        }
+            continue;
+        };
         samples.push(Sample {
             at: at_ns / NANOS_PER_MS,
             used,

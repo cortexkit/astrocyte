@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use rusqlite::{params, Connection, Row};
 
 use crate::capacity::{pool_identity, WindowModelScope};
@@ -85,9 +87,54 @@ pub fn capture_pool_readings(
         quota_provider: quota_provider.into(),
         interval_start_ms,
         interval_end_ms,
-        streams,
+        streams: merge_pool_aliases(streams),
         history,
     })
+}
+
+fn merge_pool_aliases(streams: Vec<Stream>) -> Vec<Stream> {
+    let mut pools = BTreeMap::<_, Stream>::new();
+    for stream in streams {
+        let key = (stream.login.clone(), stream.pool_id.clone());
+        match pools.entry(key) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(stream);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let current = entry.get_mut();
+                // The named slot and the additional-pool list can both report
+                // the same counter for one login and pool ID. Use the named key
+                // but do not certify coverage if simultaneous readings disagree.
+                let prefer_alias = stream.window_pool_key > current.window_pool_key;
+                let mut readings: BTreeMap<_, _> = std::mem::take(&mut current.readings)
+                    .into_iter()
+                    .map(|reading| (reading.fetched_at_instant_ns, reading))
+                    .collect();
+                for reading in stream.readings {
+                    let instant = reading.fetched_at_instant_ns;
+                    match readings.entry(instant) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(reading);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            if entry.get() != &reading {
+                                current.reading_conflicts.insert(instant);
+                            }
+                            if prefer_alias {
+                                entry.insert(reading);
+                            }
+                        }
+                    }
+                }
+                current.readings = readings.into_values().collect();
+                current.scope_conflicts.extend(stream.scope_conflicts);
+                if prefer_alias {
+                    current.window_pool_key = stream.window_pool_key;
+                }
+            }
+        }
+    }
+    pools.into_values().collect()
 }
 
 fn capture_namespace(
@@ -152,7 +199,7 @@ fn capture_namespace(
             // The pre-start seed was only used to discover the duration.
             readings.remove(0);
         }
-        if readings.len() < 2 {
+        if readings.is_empty() {
             continue;
         }
         streams.push(Stream {
@@ -164,6 +211,7 @@ fn capture_namespace(
             window_pool_key: key.clone(),
             readings,
             scope_conflicts: Default::default(),
+            reading_conflicts: Default::default(),
         });
     }
 

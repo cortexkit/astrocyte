@@ -6,7 +6,7 @@ use fusiform_protocol::QuotaPoolWire;
 
 use crate::{capacity::WindowModelScope, subscription::PlanLedger};
 
-use super::PoolScope;
+use super::{clean, PoolScope};
 
 mod calls;
 mod capture;
@@ -56,6 +56,7 @@ struct Stream {
     window_pool_key: String,
     readings: Vec<PoolReading>,
     scope_conflicts: BTreeSet<i64>,
+    reading_conflicts: BTreeSet<i64>,
 }
 
 /// Owned inputs from the provider day's read transaction. No catalog facts
@@ -84,6 +85,7 @@ pub enum PoolDiagnostic {
     WindowChanged,
     PoolListMissing,
     WindowTie,
+    ReadingConflict,
 }
 
 impl PoolDiagnostic {
@@ -94,6 +96,7 @@ impl PoolDiagnostic {
             Self::WindowChanged => "window_changed",
             Self::PoolListMissing => "pool_list_missing",
             Self::WindowTie => "window_tie",
+            Self::ReadingConflict => "pool_reading_conflict",
         }
     }
 }
@@ -160,6 +163,7 @@ struct PoolShape<'a> {
     runs: Vec<PoolReadingRun<'a>>,
     scopes: [bool; 3],
     scope_conflict: bool,
+    reading_conflict: bool,
     minutes: BTreeSet<Option<i64>>,
     api_providers: BTreeSet<Option<&'a str>>,
     newest_duration: Option<(i64, i64)>,
@@ -175,10 +179,11 @@ impl<'a> PoolShape<'a> {
             Some(WindowModelScope::All) => 1,
             Some(WindowModelScope::Subset) => 2,
         }] = true;
-        self.minutes.insert(reading.window_minutes);
+        let minutes = reading.window_minutes.filter(|minutes| *minutes > 0);
+        self.minutes.insert(minutes);
         self.api_providers
             .insert(reading.api_provider.as_deref().filter(|id| !id.is_empty()));
-        if let Some(minutes) = reading.window_minutes {
+        if let Some(minutes) = minutes {
             self.newest_duration = self.newest_duration.max(Some((instant, minutes)));
         }
         self.newest_key = self
@@ -193,11 +198,14 @@ impl<'a> PoolShape<'a> {
         pool_id: &'a str,
         lists: &BTreeMap<(&str, &str), &'a [String]>,
     ) -> Option<PlannedPool<'a>> {
-        use PoolDiagnostic::{PoolListMissing, ScopeChanged, ScopeUnstated, WindowChanged};
+        use PoolDiagnostic::{
+            PoolListMissing, ReadingConflict, ScopeChanged, ScopeUnstated, WindowChanged,
+        };
 
         let (_, window_minutes) = self.newest_duration?;
         let (_, window_pool_key) = self.newest_key?;
         let (pool_scope, mut diagnostic) = match self.scopes {
+            _ if self.reading_conflict => (PoolScope::Unknown, Some(ReadingConflict)),
             _ if self.scope_conflict => (PoolScope::Unknown, Some(ScopeChanged)),
             [true, _, _] => (PoolScope::Unknown, Some(ScopeUnstated)),
             [false, true, true] => (PoolScope::Unknown, Some(ScopeChanged)),
@@ -242,6 +250,36 @@ impl<'a> PoolShape<'a> {
 enum CoverageKey<'a> {
     All,
     Subset(BTreeSet<&'a str>),
+}
+
+fn closing_reading(readings: &[PoolReading], end: usize) -> Option<usize> {
+    readings.get(end)?;
+    let opener = readings.get(end.checked_sub(1)?)?;
+    let Some(minutes) = opener.window_minutes.filter(|minutes| *minutes > 0) else {
+        return Some(end);
+    };
+    let tolerance = clean::reset_tolerance_ms(minutes);
+    let mut horizon = clean::ResetHorizon::default();
+    let mut last_accepted = opener;
+    let mut accept = |r: &PoolReading| horizon.accept(r.resets_at.as_deref(), tolerance).is_some();
+    for reading in &readings[..end] {
+        if accept(reading) {
+            last_accepted = reading;
+        }
+    }
+    // An unchanged counter in the same reset period can certify a long gap.
+    // After rejecting a stale closer, only look within the ordinary gap.
+    if accept(&readings[end]) {
+        return Some(end);
+    }
+    let deadline = last_accepted
+        .fetched_at_instant_ns
+        .saturating_add(clean::MAX_GAP_MS * super::NANOS_PER_MS);
+    readings[end + 1..]
+        .iter()
+        .take_while(|r| r.fetched_at_instant_ns <= deadline)
+        .position(accept)
+        .map(|offset| end + 1 + offset)
 }
 
 /// Select pool rows using the quota lists returned for `interval_end_ms`.
@@ -289,12 +327,24 @@ pub fn plan_pools<'a>(
             // A pair needs an opener before the end and a closer at or after
             // the start. A reset exactly at the start still enters the counter.
             let pair_start = from.saturating_sub(1);
-            let pair_end = to.saturating_add(1).min(readings.len());
+            let closer = closing_reading(readings, to);
+            let pair_end = closer.map_or(to, |index| index + 1);
             if pair_end.saturating_sub(pair_start) < 2 {
                 continue;
             }
             let shape = shapes.entry((plan, &stream.pool_id)).or_default();
-            for reading in &readings[pair_start..pair_end] {
+            shape.reading_conflict |= stream
+                .reading_conflicts
+                .range(
+                    readings[0].fetched_at_instant_ns
+                        ..=readings[pair_end - 1].fetched_at_instant_ns,
+                )
+                .next()
+                .is_some();
+            for reading in readings[pair_start..to]
+                .iter()
+                .chain(closer.map(|index| &readings[index]))
+            {
                 shape.observe(reading, stream);
             }
             shape.runs.push(PoolReadingRun {
