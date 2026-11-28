@@ -458,8 +458,9 @@ impl FullSweep<'_> {
                 } else {
                     FullPosition::Current(end)
                 };
-                // Only advance to the first inclusive boundary until the
-                // catch-up check has covered rows that moved behind later pages.
+                // Save the update time of the first page's last key and keep it
+                // as the consumed time for every later page, until the catch-up
+                // check has covered rows that changed behind those pages.
                 if let Some(last) = keys.last() {
                     page.consumed = *progress.replay_from.get_or_insert(last.updated);
                 }
@@ -469,8 +470,9 @@ impl FullSweep<'_> {
                 return Ok(true);
             }
 
-            // Other pages read older snapshots. A row may have become an
-            // assistant or moved into the saved timestamp since those reads.
+            // Earlier pages read older snapshots. Since then a row may have
+            // become an assistant reply, or had its update time moved to the
+            // consumed time saved above (`replay_from`).
             // Compare keys once, not the whole unindexed range on each page.
             let lower = progress.replay_from.unwrap_or(progress.lower);
             let (keys, high_water) = self.keys(&mut page.cost, lower, Some(progress))?;

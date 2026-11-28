@@ -174,9 +174,10 @@ points are excluded. Equal percentage endpoints in the same known period,
 within reset tolerance, instead certify quiet time even across a longer gap.
 Saturated quiet time remains unclean; missing reset metadata cannot certify
 quiet time. The scan reads through 15 minutes after the end plus one later
-candidate. If the first reading at or after midnight is stale, it does not
-hide a later valid closer in the same plan run within 15 minutes of the last
-accepted opener. A later changed value/reset cannot certify a long tail; an
+candidate. If the first reading at or after midnight is stale (its reset
+time is older than the current period's), the scan skips it and closes the last
+hour with the next usable reading. That reading must be under the same plan and
+within 15 minutes of the last usable reading before midnight. A later changed value/reset cannot certify a long tail; an
 unchanged quiet pair can. Both boundaries are clipped to the requested interval.
 
 This reflects event-driven ingestion: insula publishes on change, and the

@@ -157,7 +157,7 @@ Reply: `event_id`, `disposition`, `transitions_written`,
 
 | Disposition | Meaning |
 |---|---|
-| `recorded` | A new event. Astrocyte queues it for pricing only if its charge basis is known and at least one billed measurement has no charge head. |
+| `recorded` | A new event. Astrocyte queues it for pricing only if its charge basis is known and at least one billed measurement has no current charge (a charge row that no newer charge replaces). |
 | `exact_redelivery` | The identity exists with the same payload. Nothing changes except one `redelivery_log` row. |
 | `quarantined_redelivery` | The identity exists with a different payload. The stored event is kept; the incoming payload goes to `rejected_delivery`. |
 

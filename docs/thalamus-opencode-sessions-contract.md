@@ -115,10 +115,10 @@ A listed session's calls use its `owner_principal` verbatim as `work_class`.
 An unlisted session's calls have no work class and use the active-session
 quiet window. The harness module writes a session's item before its first
 send so that its first calls have the right owner. Astrocyte does not wait for
-ownership, and a later item cannot change an already recorded call. A call
-from a session absent from the payer mirror can still wait for a payer
-snapshot if snapshot waiting is enabled and no completed payer pass started
-after the call began. The [payer wait timeout](harness-readers.md#thalamus-payer-facts)
+ownership, and a later item cannot change an already recorded call. Astrocyte copies THALAMUS's payer records into
+its own ledger (its payer mirror) on each payer pass. A call from a session
+with no records in that copy can still wait, if snapshot waiting is enabled,
+until a complete payer pass starts after the call began. The [payer wait timeout](harness-readers.md#thalamus-payer-facts)
 bounds this wait too.
 
 The roots file remains `version: 1`; runner-head paths and shared entries
