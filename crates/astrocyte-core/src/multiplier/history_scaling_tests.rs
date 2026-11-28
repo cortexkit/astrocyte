@@ -26,6 +26,7 @@ fn observation_history(days: u64, scoped: bool) -> Connection {
         observation.token_interval_end_ms = Some(start + DAY);
         observation.observation_day = (first + chrono::Days::new(day + 1)).to_string();
         if scoped {
+            observation.snapshot_at_ms = observation.interval_end_ms;
             record_one(&tx, &observation);
         } else {
             insert_observation_in_tx(&tx, &observation).unwrap();

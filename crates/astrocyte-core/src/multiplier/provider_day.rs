@@ -15,6 +15,22 @@ pub struct ProviderDay<'a> {
     pub interval_end_ms: i64,
 }
 
+#[derive(PartialEq, Eq)]
+pub struct ProviderDayVersion {
+    recorded: bool,
+    heads: BTreeMap<(String, String), i64>,
+}
+
+pub fn check_complete(interval_end_ms: i64, snapshot_at_ms: i64) -> Result<(), MultiplierError> {
+    if interval_end_ms > snapshot_at_ms {
+        return Err(MultiplierError::Refused {
+            code: "invalid_range",
+            message: "the multiplier interval has not ended".into(),
+        });
+    }
+    Ok(())
+}
+
 fn interval_ns(start: i64, end: i64) -> (i64, i64) {
     (
         clamp_nanos(millis_to_nanos(start)),
@@ -178,6 +194,7 @@ impl ProviderDay<'_> {
         snapshot_at_ms: i64,
         rows: &[Observation],
     ) -> Result<bool, MultiplierError> {
+        check_complete(self.interval_end_ms, snapshot_at_ms)?;
         if self.recorded(tx)? {
             return Ok(false);
         }
@@ -189,16 +206,25 @@ impl ProviderDay<'_> {
         Ok(true)
     }
 
-    /// Recheck heads under the writer transaction: the daily stage or another
-    /// recompute could have written a day while this one's facts were in flight.
+    /// Only reconcile against the marker and heads captured with the inputs.
+    /// A concurrent writer can otherwise cause stale results to retire a pool.
     pub fn reconcile(
         self,
         tx: &Transaction<'_>,
         snapshot_at_ms: i64,
         rows: &[Observation],
-    ) -> Result<Vec<Recomputed>, MultiplierError> {
+        expected: &ProviderDayVersion,
+    ) -> Result<Option<Vec<Recomputed>>, MultiplierError> {
+        check_complete(self.interval_end_ms, snapshot_at_ms)?;
         self.check_rows(rows)?;
-        let mut heads = self.heads(tx)?;
+        let current = self.version(tx)?;
+        if current != *expected {
+            return Ok(None);
+        }
+        let ProviderDayVersion {
+            recorded,
+            mut heads,
+        } = current;
         let mut appended = Vec::new();
         for row in rows {
             let key = (
@@ -219,10 +245,10 @@ impl ProviderDay<'_> {
             let id = retire(tx, head, snapshot_at_ms)?;
             appended.push(self.recomputed(plan, id, Some(head), None, None));
         }
-        if !self.recorded(tx)? {
+        if !recorded {
             self.mark_recorded(tx, snapshot_at_ms)?;
         }
-        Ok(appended)
+        Ok(Some(appended))
     }
 
     fn check_rows(self, rows: &[Observation]) -> Result<(), MultiplierError> {
@@ -253,11 +279,10 @@ impl ProviderDay<'_> {
         Ok(())
     }
 
-    fn heads(
-        self,
-        tx: &Transaction<'_>,
-    ) -> Result<BTreeMap<(String, String), i64>, MultiplierError> {
-        let mut statement = tx.prepare_cached(
+    /// Read the version in the same transaction as the facts being computed.
+    pub fn version(self, conn: &Connection) -> Result<ProviderDayVersion, MultiplierError> {
+        let recorded = self.recorded(conn)?;
+        let mut statement = conn.prepare_cached(
             "SELECT o.plan, o.window_pool_key, o.observation_id
              FROM multiplier_observation o
              WHERE o.quota_provider=?1 AND o.observation_day=?2 AND o.pool_scope IS NOT NULL
@@ -266,7 +291,10 @@ impl ProviderDay<'_> {
         let rows = statement.query_map(params![self.provider, self.day], |row| {
             Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        Ok(ProviderDayVersion {
+            recorded,
+            heads: rows.collect::<rusqlite::Result<_>>()?,
+        })
     }
 
     fn recomputed(

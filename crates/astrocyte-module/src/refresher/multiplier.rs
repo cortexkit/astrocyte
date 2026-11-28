@@ -391,15 +391,9 @@ fn multiplier_stale_sources(
         );
         sources.sort_unstable();
     }
-    let wait_from_ms = match mode {
-        DayMode::Original {
-            process_started_at_ms,
-        } => day.interval_end_ms.max(process_started_at_ms),
-        DayMode::Recompute | DayMode::SourceRepair => day.interval_end_ms,
-    };
     if !sources.is_empty()
         && (matches!(mode, DayMode::SourceRepair)
-            || snapshot_at_ms < wait_from_ms.saturating_add(MULTIPLIER_SOURCE_WAIT_MS))
+            || snapshot_at_ms < mode.catch_up_deadline(day.interval_end_ms))
     {
         return Err((
             "source_reads_pending".into(),
@@ -548,18 +542,26 @@ fn record_multiplier_day(
     catalog_pending: bool,
     stop: &AtomicBool,
 ) -> Result<DailyOutcome, DayFailure> {
-    let observations = match compute_multiplier_day(state, plan_prices, day, snapshot_at_ms, mode) {
-        Ok(observations) => observations,
-        Err(error) if catalog_pending && error.code == "catalog_unavailable" => {
-            return Ok(DailyOutcome::Deferred);
-        }
-        Err(error)
-            if matches!(mode, DayMode::SourceRepair) && error.code == "source_reads_pending" =>
-        {
-            return Ok(DailyOutcome::Deferred);
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let (version, observations) =
+        match compute_multiplier_day(state, plan_prices, day, snapshot_at_ms, mode) {
+            Ok(calculation) => calculation,
+            Err(error) if catalog_pending && error.code == "catalog_unavailable" => {
+                return Ok(DailyOutcome::Deferred);
+            }
+            Err(error)
+                if matches!(mode, DayMode::SourceRepair)
+                    && error.code == "source_reads_pending" =>
+            {
+                return Ok(DailyOutcome::Deferred);
+            }
+            Err(error)
+                if error.code == "vault_plans_pending"
+                    && snapshot_at_ms < mode.catch_up_deadline(day.interval_end_ms) =>
+            {
+                return Ok(DailyOutcome::Deferred);
+            }
+            Err(error) => return Err(error.into()),
+        };
     // A plan-price or catalog read may finish after shutdown starts. Leave the
     // complete day for the next refresher instead of committing part of it.
     if stop.load(Ordering::Relaxed) {
@@ -579,9 +581,9 @@ fn record_multiplier_day(
                 Err((code, _)) if code == "source_reads_pending" => return Ok((false, false)),
                 Err((code, message)) => return Err(format!("{code}: {message}")),
             }
-            !day.reconcile(tx, snapshot_at_ms, &observations)
+            day.reconcile(tx, snapshot_at_ms, &observations, &version)
                 .map_err(format_error)?
-                .is_empty()
+                .is_some_and(|rows| !rows.is_empty())
         } else {
             day.record(tx, snapshot_at_ms, &observations)
                 .map_err(format_error)?
@@ -612,6 +614,18 @@ enum DayMode {
     Recompute,
 }
 
+impl DayMode {
+    fn catch_up_deadline(self, interval_end_ms: i64) -> i64 {
+        let wait_from_ms = match self {
+            Self::Original {
+                process_started_at_ms,
+            } => interval_end_ms.max(process_started_at_ms),
+            Self::SourceRepair | Self::Recompute => interval_end_ms,
+        };
+        wait_from_ms.saturating_add(MULTIPLIER_SOURCE_WAIT_MS)
+    }
+}
+
 /// Capture the whole provider day before reading any served facts. Every pool
 /// uses the same readings, vault plans and traffic, including the measurements.
 fn compute_multiplier_day(
@@ -620,15 +634,41 @@ fn compute_multiplier_day(
     day: ProviderDay<'_>,
     snapshot_at_ms: i64,
     mode: DayMode,
-) -> Result<Vec<multiplier::Observation>, DayError> {
-    let (capture, stale_sources) = state
+) -> Result<
+    (
+        provider_day::ProviderDayVersion,
+        Vec<multiplier::Observation>,
+    ),
+    DayError,
+> {
+    let (version, capture, stale_sources) = state
         .with_read_op(|conn| {
             if matches!(mode, DayMode::SourceRepair) {
                 multiplier_stale_sources(conn, day, snapshot_at_ms, mode)?;
             }
             if !day.has_readings(conn).map_err(multiplier_refusal)? {
-                return Ok((None, Vec::new()));
+                return Ok((
+                    day.version(conn).map_err(multiplier_refusal)?,
+                    None,
+                    Vec::new(),
+                ));
             }
+            // The first vault list can arrive after stored samples. Until it
+            // does, leave the day open and skip reading its full inputs.
+            if !conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM vault_plan_history)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|error| ("internal".into(), error.to_string()))?
+            {
+                return Err((
+                    "vault_plans_pending".into(),
+                    "waiting for the first vault plan history".into(),
+                ));
+            }
+            let version = day.version(conn).map_err(multiplier_refusal)?;
             let capture = pools::capture_pool_day(
                 conn,
                 day.provider,
@@ -638,7 +678,7 @@ fn compute_multiplier_day(
             .map_err(multiplier_refusal)?;
             let potential_pools = pools::plan_pools(&capture.readings, &[]);
             if potential_pools.is_empty() {
-                return Ok((None, Vec::new()));
+                return Ok((version, None, Vec::new()));
             }
             let might_measure = potential_pools.iter().any(|pool| {
                 matches!(
@@ -653,11 +693,11 @@ fn compute_multiplier_day(
             } else {
                 Vec::new()
             };
-            Ok((Some(capture), stale_sources))
+            Ok((version, Some(capture), stale_sources))
         })
         .map_err(DayError::from)?;
     let Some(capture) = capture else {
-        return Ok(Vec::new());
+        return Ok((version, Vec::new()));
     };
     let plan_prices = plan_prices.ok_or_else(|| DayError {
         code: "plan_prices_unavailable".into(),
@@ -730,7 +770,7 @@ fn compute_multiplier_day(
             disclose_stale_sources(row, &stale_sources, pool.diagnostic.is_none());
         }
     }
-    Ok(observations)
+    Ok((version, observations))
 }
 
 /// Recompute the same seven-day interval as the daily stage. Fusiform's
@@ -749,6 +789,24 @@ pub(crate) fn recompute_multiplier_day(
             format!("observation_day {day:?} is not a YYYY-MM-DD date"),
         )
     })?;
+    provider_day::check_complete(interval_end_ms, now_ms).map_err(multiplier_refusal)?;
+    let attempt = || recompute_completed_day(state, plan_prices, request, now_ms, interval_end_ms);
+    let reply = match attempt() {
+        Err((code, _)) if code == "provider_day_changed" => attempt(),
+        result => result,
+    }?;
+    crate::bus_publications::publish_multiplier(state);
+    Ok(reply)
+}
+
+fn recompute_completed_day(
+    state: &SharedState,
+    plan_prices: Option<&dyn PlanPriceSource>,
+    request: &multiplier::MultiplierRecomputeRequest,
+    now_ms: i64,
+    interval_end_ms: i64,
+) -> Result<serde_json::Value, (String, String)> {
+    let day = &request.observation_day;
     let interval_start_ms = interval_end_ms - MULTIPLIER_INTERVAL_MS;
     let quota_providers = state.with_read_op(|conn| {
         if let Some(provider) = &request.quota_provider {
@@ -778,22 +836,30 @@ pub(crate) fn recompute_multiplier_day(
             interval_start_ms,
             interval_end_ms,
         };
-        let rows = compute_multiplier_day(state, plan_prices, day, now_ms, DayMode::Recompute)
-            .map_err(|error| (error.code, error.message))?;
-        calculations.push((day, rows));
+        let (version, rows) =
+            compute_multiplier_day(state, plan_prices, day, now_ms, DayMode::Recompute)
+                .map_err(|error| (error.code, error.message))?;
+        calculations.push((day, version, rows));
     }
-    let reply = state.ordered_op_write(|tx| {
+    state.ordered_op_write(|tx| {
         let mut recomputed = Vec::new();
-        for (day, rows) in &calculations {
-            recomputed.extend(
-                day.reconcile(tx, now_ms, rows)
-                    .map_err(multiplier_refusal)?,
-            );
+        for (day, version, rows) in &calculations {
+            let appended = day
+                .reconcile(tx, now_ms, rows, version)
+                .map_err(multiplier_refusal)?
+                .ok_or_else(|| {
+                    (
+                        "provider_day_changed".into(),
+                        format!(
+                            "{} {} changed while recompute was reading its inputs",
+                            day.provider, day.day
+                        ),
+                    )
+                })?;
+            recomputed.extend(appended);
         }
         Ok((serde_json::json!({ "recomputed": recomputed }), true))
-    })?;
-    crate::bus_publications::publish_multiplier(state);
-    Ok(reply)
+    })
 }
 
 #[cfg(test)]
@@ -2199,6 +2265,171 @@ mod multiplier_stage_tests {
         assert_eq!(heads.len(), 1);
         assert_eq!(heads[0]["pool_id"], "primary");
         assert_eq!(heads[0]["api_nanos"], 10_000_000);
+    }
+
+    #[test]
+    fn provider_day_waits_for_delayed_first_vault_plan() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state, &directory);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        seed_final_hour(&state, false);
+
+        let mut stage = MultiplierStage::starting_at(Some(fusiform.clone()), NOW);
+        stage.tick(&state, false, NOW);
+        assert!(
+            recorded_provider_days(&state).is_empty(),
+            "no empty marker before vault catch-up"
+        );
+        assert!(stage.failure_logged.is_empty());
+
+        let deadline = NOW + MULTIPLIER_SOURCE_WAIT_MS;
+        stage.tick(&state, false, deadline);
+        assert!(
+            recorded_provider_days(&state).is_empty(),
+            "deadline must not mark the day complete"
+        );
+        assert_eq!(stage.failure_logged.len(), 1);
+        stage.tick(&state, false, deadline + 1);
+        assert_eq!(stage.failure_logged.len(), 1);
+        assert_eq!(fusiform.plan_calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(
+            recompute(&state, &fusiform, DAY, Some("codex"), deadline + 1)
+                .unwrap_err()
+                .0,
+            "vault_plans_pending"
+        );
+        assert!(recorded_provider_days(&state).is_empty());
+        MultiplierStage::starting_at(Some(fusiform), deadline + 1).tick(
+            &state,
+            false,
+            deadline + 1,
+        );
+        assert!(recorded_provider_days(&state).is_empty());
+        add_vault_plan(&state, "fixture:acct", Some("acct"), "pro_20x");
+        stage.tick(&state, false, deadline + 2);
+        let heads = day_heads(&state);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0]["input_tokens"], 1000);
+        assert_eq!(heads[0]["api_nanos"], 10_000_000);
+    }
+
+    #[test]
+    fn recompute_rejects_future_day_and_preserves_latest() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state, &directory);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        seed_usage(&state);
+        let mut stage = MultiplierStage::new(Some(fusiform.clone()));
+        stage.tick(&state, false, NOW);
+        let previous = recorded_provider_days(&state);
+        let tomorrow = multiplier::utc_day(DAY_START + DAY_MS).unwrap();
+        let result = recompute(&state, &fusiform, &tomorrow, Some("codex"), NOW);
+        let latest = crate::ops::dispatch(
+            &state,
+            crate::ops::OP_MULTIPLIER_REPORT,
+            json!({"from_ms": DAY_START - 1, "to_ms": DAY_START + DAY_MS + 1}),
+        )
+        .unwrap();
+        assert_eq!(latest["latest"][0]["observation_day"], DAY);
+        assert_eq!(result.unwrap_err().0, "invalid_range");
+        assert_eq!(recorded_provider_days(&state), previous);
+        stage.tick(&state, false, DAY_START + DAY_MS);
+        assert!(recorded_provider_days(&state).contains(&(
+            "codex".into(),
+            tomorrow,
+            DAY_START + DAY_MS
+        )));
+    }
+
+    #[test]
+    fn recompute_preserves_newer_pool_heads_for_provider_and_all_provider_requests() {
+        struct BeforePlanPrices<'a> {
+            inner: &'a FakeFusiform,
+            before: std::sync::Mutex<Option<Box<dyn FnOnce() + Send + 'a>>>,
+        }
+        impl PlanPriceSource for BeforePlanPrices<'_> {
+            fn plan_prices(
+                &self,
+                request: PlanPricesRequest,
+            ) -> Result<PlanPricesResponse, CatalogCallError> {
+                let before = self.before.lock().unwrap().take();
+                if let Some(before) = before {
+                    before();
+                }
+                self.inner.plan_prices(request)
+            }
+        }
+
+        let mut results = Vec::new();
+        for only_provider in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let state = state::leased_test_state(&directory);
+            let fusiform = FakeFusiform::new(false);
+            install_catalog(&state, &fusiform);
+            seed_usage(&state);
+            let newer_provider = if only_provider { "codex" } else { "alpha" };
+            let newer_pool = if only_provider {
+                "extra:5:Fable"
+            } else {
+                "primary"
+            };
+            let scope = if only_provider { "subset" } else { "all" };
+            fusiform.quota_pools.lock().unwrap().push(
+                serde_json::from_value(json!({
+                    "provider_id":"openai", "pool_id":"Fable", "models":["openai/m"],
+                    "source_ref":"https://example.invalid/pools", "quote":"test coverage",
+                    "established_at_ms":0, "review_by_ms":i64::MAX
+                }))
+                .unwrap(),
+            );
+            let append = |first: bool| {
+                state.ordered_write(|tx| {
+                    tx.execute("INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at,model_scope,api_provider)
+                                SELECT ?1,account_ref,?2,fetched_at_instant,used_percent,window_minutes,resets_at,?3,api_provider
+                                FROM window_sample WHERE provider='codex' AND pool_key='primary' AND (fetched_at_instant=?4)=?5",
+                               params![newer_provider, newer_pool, scope, DAY_START * 1_000_000, first]).unwrap();
+                    Ok(((), true))
+                }).unwrap();
+            };
+            append(true);
+            let delayed = BeforePlanPrices {
+                inner: &fusiform,
+                before: std::sync::Mutex::new(Some(Box::new(|| {
+                    append(false);
+                    recompute(&state, &fusiform, DAY, Some(newer_provider), NOW + 1).unwrap();
+                }))),
+            };
+            let result = recompute_multiplier_day(
+                &state,
+                Some(&delayed),
+                &multiplier::MultiplierRecomputeRequest {
+                    observation_day: DAY.into(),
+                    quota_provider: only_provider.then(|| "codex".into()),
+                },
+                NOW,
+            )
+            .unwrap();
+            let measured = day_heads(&state).into_iter().find(|row| {
+                row["quota_provider"] == newer_provider && row["window_pool_key"] == newer_pool
+            });
+            results.push((
+                only_provider,
+                measured.map(|row| row["api_nanos"].clone()),
+                result["recomputed"].as_array().unwrap().len(),
+            ));
+        }
+        assert_eq!(
+            results,
+            [
+                (true, Some(json!(10_000_000)), 2),
+                (false, Some(json!(10_000_000)), 2)
+            ]
+        );
     }
 
     /// A recompute appends a row superseding the day's head, priced with the

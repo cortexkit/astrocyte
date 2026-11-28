@@ -367,6 +367,7 @@ fn provider_day_recompute_keeps_the_pre_cut_chain_unchanged() {
         DayMode::Recompute,
     )
     .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message))
+    .1
     .remove(0);
     legacy.pool_scope = None;
     legacy.catalog_provider = None;
