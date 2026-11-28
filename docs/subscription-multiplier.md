@@ -91,6 +91,11 @@ known only by its position in an array, so it cannot produce a row or compete
 with other windows. Plan prices and subset lists are requested as of the UTC
 midnight ending the observation day, including on recompute.
 
+The multiplier needs Fusiform to serve dated `plan.prices`. This currently
+requires Fusiform's store mode: in models.dev mode, Fusiform refuses dated
+plan-price requests. The multiplier records no observations until Fusiform can
+serve those requests, and the refusal is shown in health metrics.
+
 A subset includes a call whose recorded `provider/model` exactly matches a
 served list entry, even if `catalog.get` has no dated rate facts for it.
 Otherwise membership uses the call's own catalog model ID: try an exact row,

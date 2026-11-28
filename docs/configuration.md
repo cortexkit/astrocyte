@@ -101,10 +101,16 @@ documents and stored generations remain compatible without naming it.
 There are no settings for quota providers, pools, model lists, plan prices or
 reasoning billing. Insula supplies the quota windows and their model scope.
 Fusiform supplies plan prices and model lists for subset pools at the UTC
-midnight ending the observation day. A subset list is keyed by the catalog
-provider agreed on by the pool's readings and the pool ID, not by the quota
-provider's name. If the readings do not agree on a catalog provider or there is
-no nonempty list for that pair, the pool is unmeasured. Vault plan history
+midnight ending the observation day. The multiplier needs Fusiform to serve
+dated `plan.prices`, which currently requires Fusiform's store mode. In
+models.dev mode Fusiform refuses these requests, and the multiplier records no
+observations until Fusiform can serve them. The refusal is shown in health
+metrics.
+
+A subset list is keyed by the catalog provider agreed on by the pool's
+readings and the pool ID, not by the quota provider's name. If the readings do
+not agree on a catalog provider or there is no nonempty list for that pair,
+the pool is unmeasured. Vault plan history
 attributes subscription calls and quota readings by account or paying credential.
 See [Subscription multiplier](subscription-multiplier.md) for coverage,
 matching rules and eligibility.
