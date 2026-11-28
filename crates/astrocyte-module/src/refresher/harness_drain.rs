@@ -156,6 +156,13 @@ use rusqlite::params;
 use super::SourceDrainError;
 use crate::state::SharedState;
 
+#[derive(Default)]
+pub(crate) struct WakeDrainOutcome {
+    pub health_reason: Option<String>,
+    /// The read reached a page or time limit before finding the end.
+    pub more: bool,
+}
+
 /// A harness store drained once per refresher tick.
 pub(crate) trait HarnessSource: Send + Sync {
     /// The `source_runtime` key and the ledger's `producer`.
@@ -179,6 +186,24 @@ pub(crate) trait HarnessSource: Send + Sync {
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
         self.drain_for_health(state, recorded_at_ms, stop)
+    }
+
+    fn drain_wake(
+        &self,
+        state: &SharedState,
+        recorded_at_ms: i64,
+        stop: &AtomicBool,
+        notice: bool,
+    ) -> Result<WakeDrainOutcome, SourceDrainError> {
+        let health_reason = if notice {
+            self.drain_after_notice(state, recorded_at_ms, stop)
+        } else {
+            self.drain_for_health(state, recorded_at_ms, stop)
+        }?;
+        Ok(WakeDrainOutcome {
+            health_reason,
+            more: false,
+        })
     }
 
     /// Read only cheap tails. Sources without an incremental path stay on full ticks.

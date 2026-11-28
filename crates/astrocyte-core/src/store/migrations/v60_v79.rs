@@ -636,3 +636,8 @@ ALTER TABLE step_feed_state ADD COLUMN late_detail_high_water INTEGER NOT NULL D
 pub(in crate::store) const V73: &str = r#"
 ALTER TABLE media_feed_cursor ADD COLUMN feed_id TEXT;
 "#;
+
+pub(in crate::store) const V74: &str = r#"
+ALTER TABLE media_feed_cursor ADD COLUMN pending_ack INTEGER
+    CHECK (pending_ack IS NULL OR (pending_ack=1 AND feed_id IS NOT NULL));
+"#;

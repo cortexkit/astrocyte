@@ -401,6 +401,43 @@ fn media_drain_yields_with_advancing_backlog_and_resumes_from_committed_cursor()
 }
 
 #[test]
+fn attached_media_consumer_continues_after_page_limit_without_new_notice() {
+    use crate::event_wakes::Source;
+    use crate::refresher::source_drain::drain_media_if_due;
+
+    let state = test_state();
+    let peer = Peer::start(Arc::new(move |value| {
+        if value["op"] == "route.open" {
+            return opened();
+        }
+        if value["method"] == "usage.ack" {
+            return result(json!({"acked_through_seq":value["params"]["through_seq"]}));
+        }
+        let after = value["params"]["after_seq"].as_u64().unwrap();
+        result(page(if after < 9 {
+            vec![vendor_entry(after + 1)]
+        } else {
+            vec![]
+        }))
+    }));
+    let source = peer.source();
+    let stop = AtomicBool::new(false);
+    state.event_wakes().attached(&[Source::Media], true);
+    let mut wake = state.event_wakes().wake(Source::Media);
+    drain_media_if_due(&state, &source, &stop, false);
+    assert!(wake.try_recv().unwrap());
+    assert_eq!(cursor(&state).as_deref(), Some("8"));
+
+    drain_media_if_due(&state, &source, &stop, false);
+    assert_eq!(cursor(&state).as_deref(), Some("9"));
+    assert_eq!(peer.calls("usage.read")[8]["params"]["after_seq"], 8);
+    assert_eq!(count(&state, "usage_event"), 9);
+    let reads = peer.calls("usage.read").len();
+    drain_media_if_due(&state, &source, &stop, false);
+    assert_eq!(peer.calls("usage.read").len(), reads);
+}
+
+#[test]
 fn media_fresh_source_reads_before_acknowledging_any_saved_cursor() {
     let state = test_state();
     let peer = Peer::start(fixed_page(vec![vendor_entry(1)]));

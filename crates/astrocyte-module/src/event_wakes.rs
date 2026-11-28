@@ -35,6 +35,7 @@ struct Lane {
     /// the producer is still starting (for example after a daemon restart)
     /// waits out the whole backstop, and the source shows stale until then.
     failed: bool,
+    more: bool,
     absent: AbsentBackoff,
     waiting: Vec<oneshot::Sender<bool>>,
 }
@@ -54,14 +55,18 @@ impl Ticket<'_> {
     }
 
     pub(crate) fn finish(self, committed: bool) {
-        self.finish_with_absence(committed, None);
+        self.finish_with_more(committed, false);
+    }
+
+    pub(crate) fn finish_with_more(self, committed: bool, more: bool) {
+        self.finish_read(committed, more, None);
     }
 
     pub(crate) fn finish_absent(self, now: i64) {
-        self.finish_with_absence(false, Some(now));
+        self.finish_read(false, false, Some(now));
     }
 
-    fn finish_with_absence(self, committed: bool, absent_at: Option<i64>) {
+    fn finish_read(self, committed: bool, more: bool, absent_at: Option<i64>) {
         let was_absent = {
             let mut lanes = self
                 .control
@@ -70,6 +75,7 @@ impl Ticket<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let lane = lanes.entry(self.source).or_default();
             lane.failed = !committed;
+            lane.more = more;
             let was_absent = lane.absent.is_waiting();
             if let Some(now) = absent_at {
                 // A notice bypasses the wait. If the publisher is still absent,
@@ -164,9 +170,10 @@ impl Control {
                 || lane
                     .last_started
                     .is_none_or(|last| now.saturating_sub(last) >= source.backstop()));
-        if lane.waiting.is_empty() && !due {
+        if lane.waiting.is_empty() && !lane.more && !due {
             return None;
         }
+        lane.more = false;
         lane.last_started = Some(now);
         Some(Ticket {
             control: self,

@@ -21,7 +21,10 @@ use subc_protocol::{error_codes, RouteTarget};
 
 use crate::absent_backoff::AbsentBackoff;
 use crate::peer_exchange::{open_route, PeerAccess};
-use crate::refresher::{harness_drain, SetAsideRecord, SourceDrainError};
+use crate::refresher::{
+    harness_drain::{self, WakeDrainOutcome},
+    SetAsideRecord, SourceDrainError,
+};
 use crate::state::SharedState;
 
 pub(crate) const SOURCE_KEY: &str = "colliculus";
@@ -265,22 +268,37 @@ impl Route {
     }
 }
 
-fn load_cursor(state: &SharedState) -> Result<(u64, Option<String>), String> {
+#[derive(Default)]
+struct MediaCursor {
+    seq: u64,
+    feed_id: Option<String>,
+    pending_ack: bool,
+}
+
+fn load_cursor(state: &SharedState) -> Result<MediaCursor, String> {
     state.with_conn(|conn| {
-        let row: Option<(String, Option<String>)> = conn
+        let row: Option<(String, Option<String>, bool)> = conn
             .query_row(
-                "SELECT through_seq,feed_id FROM media_feed_cursor WHERE source_key=?1",
+                "SELECT through_seq,feed_id,pending_ack IS NOT NULL
+                 FROM media_feed_cursor WHERE source_key=?1",
                 [SOURCE_KEY],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        row.map_or(Ok((0, None)), |(text, feed_id)| {
-            let seq = text
-                .parse::<u64>()
-                .map_err(|error| format!("invalid media cursor: {error}"))?;
-            Ok((seq, feed_id))
-        })
+        row.map_or(
+            Ok(MediaCursor::default()),
+            |(text, feed_id, pending_ack)| {
+                let seq = text
+                    .parse::<u64>()
+                    .map_err(|error| format!("invalid media cursor: {error}"))?;
+                Ok(MediaCursor {
+                    seq,
+                    feed_id,
+                    pending_ack,
+                })
+            },
+        )
     })
 }
 
@@ -289,29 +307,32 @@ fn write_cursor(
     seq: u64,
     feed_id: Option<&str>,
     skipped_local: i64,
+    pending_ack: bool,
 ) -> Result<(), String> {
     tx.execute(
-        "INSERT INTO media_feed_cursor(source_key,through_seq,feed_id,skipped_local)
-         VALUES(?1,?2,?3,?4) ON CONFLICT(source_key) DO UPDATE SET
+        "INSERT INTO media_feed_cursor(source_key,through_seq,feed_id,skipped_local,pending_ack)
+         VALUES(?1,?2,?3,?4,?5) ON CONFLICT(source_key) DO UPDATE SET
          through_seq=excluded.through_seq,
          feed_id=COALESCE(excluded.feed_id,media_feed_cursor.feed_id),
-         skipped_local=media_feed_cursor.skipped_local+excluded.skipped_local",
-        params![SOURCE_KEY, seq.to_string(), feed_id, skipped_local],
+         skipped_local=media_feed_cursor.skipped_local+excluded.skipped_local,
+         pending_ack=excluded.pending_ack",
+        params![
+            SOURCE_KEY,
+            seq.to_string(),
+            feed_id,
+            skipped_local,
+            pending_ack.then_some(1)
+        ],
     )
     .map_err(|error| error.to_string())?;
     Ok(())
-}
-
-struct PendingAck {
-    through_seq: u64,
-    feed_id: Option<String>,
 }
 
 pub(crate) struct ColliculusSource {
     #[cfg(test)]
     fixture_connection: Option<PathBuf>,
     transient_logged: AtomicBool,
-    pending_ack: Mutex<Option<PendingAck>>,
+    legacy_ack: Mutex<Option<u64>>,
     absent: Mutex<AbsentBackoff>,
 }
 
@@ -321,7 +342,7 @@ impl ColliculusSource {
             #[cfg(test)]
             fixture_connection: None,
             transient_logged: AtomicBool::new(false),
-            pending_ack: Mutex::new(None),
+            legacy_ack: Mutex::new(None),
             absent: Mutex::new(AbsentBackoff::default()),
         }
     }
@@ -337,25 +358,39 @@ impl ColliculusSource {
         Route::open(&access, stop).await
     }
 
-    fn pending_ack(&self) -> MutexGuard<'_, Option<PendingAck>> {
-        self.pending_ack
+    fn legacy_ack(&self) -> MutexGuard<'_, Option<u64>> {
+        self.legacy_ack
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn acknowledge(
         &self,
+        state: &SharedState,
         route: &mut Route,
-        ack: PendingAck,
+        through_seq: u64,
+        feed_id: Option<&str>,
         stop: &AtomicBool,
     ) -> Result<(), FeedError> {
-        let through_seq = ack.through_seq;
-        *self.pending_ack() = Some(ack);
+        if feed_id.is_none() {
+            *self.legacy_ack() = Some(through_seq);
+        }
         if stop.load(Ordering::Relaxed) {
             return Err(FeedError::Stopped);
         }
         route.ack(through_seq).await?;
-        *self.pending_ack() = None;
+        if let Some(feed_id) = feed_id {
+            state.ordered_write(|tx| {
+                let changed = tx.execute(
+                    "UPDATE media_feed_cursor SET pending_ack=NULL
+                     WHERE source_key=?1 AND through_seq=?2 AND feed_id=?3 AND pending_ack IS NOT NULL",
+                    params![SOURCE_KEY, through_seq.to_string(), feed_id],
+                ).map_err(|error| error.to_string())?;
+                Ok(((), changed != 0))
+            })?;
+        } else {
+            *self.legacy_ack() = None;
+        }
         Ok(())
     }
 
@@ -364,9 +399,13 @@ impl ColliculusSource {
         state: &SharedState,
         now: i64,
         stop: &AtomicBool,
-    ) -> Result<Option<String>, FeedError> {
+    ) -> Result<WakeDrainOutcome, FeedError> {
         let started = Instant::now();
-        let (mut cursor, mut feed_id) = load_cursor(state)?;
+        let MediaCursor {
+            seq: mut cursor,
+            mut feed_id,
+            mut pending_ack,
+        } = load_cursor(state)?;
         if stop.load(Ordering::Relaxed) {
             return Err(FeedError::Stopped);
         }
@@ -375,6 +414,7 @@ impl ColliculusSource {
             return Err(FeedError::Stopped);
         }
         let mut unhealthy = false;
+        let mut more = true;
         let mut replayed = false;
         for _ in 0..PAGES_PER_DRAIN {
             if stop.load(Ordering::Relaxed) {
@@ -397,24 +437,28 @@ impl ColliculusSource {
             }) {
                 // The probe used the old cursor, so its entries may start after
                 // unseen records in the replacement feed. Discard it and go to zero.
-                *self.pending_ack() = None;
+                *self.legacy_ack() = None;
                 state.ordered_write(|tx| {
-                    write_cursor(tx, 0, Some(&feed.id), 0)?;
+                    write_cursor(tx, 0, Some(&feed.id), 0, false)?;
                     Ok(((), true))
                 })?;
                 feed_id = Some(feed.id.clone());
                 cursor = 0;
+                pending_ack = false;
                 replayed = false;
                 continue;
             }
             let page_feed_id = page.feed.map(|feed| feed.id);
             // A saved cursor does not prove that a fresh route serves the same
             // feed. Retry a committed ack only after a read confirms its identity.
-            let pending = self.pending_ack().take();
-            if let Some(ack) =
-                pending.filter(|ack| ack.through_seq == cursor && ack.feed_id == page_feed_id)
-            {
-                self.acknowledge(&mut route, ack, stop).await?;
+            let legacy_ack = self.legacy_ack().take();
+            if pending_ack && page_feed_id.is_some() && page_feed_id == feed_id {
+                self.acknowledge(state, &mut route, cursor, page_feed_id.as_deref(), stop)
+                    .await?;
+                pending_ack = false;
+            } else if page_feed_id.is_none() && legacy_ack == Some(cursor) {
+                self.acknowledge(state, &mut route, cursor, None, stop)
+                    .await?;
             }
             let observed_cursor = page.last_seq.is_some_and(|last| last >= cursor);
             let next = page.last_seq.unwrap_or(cursor).max(cursor);
@@ -427,6 +471,8 @@ impl ColliculusSource {
                 replayed = false;
             }
             let has_entries = !page.entries.is_empty();
+            let should_ack = has_entries && observed_cursor;
+            pending_ack = (should_ack && page_feed_id.is_some()) || (pending_ack && next == cursor);
             let mut stopped = false;
             let committed = state.ordered_write(|tx| {
                 let mut local = 0_i64;
@@ -485,7 +531,13 @@ impl ColliculusSource {
                     return Err("media ingest stopped".into());
                 }
                 let new = harness_drain::record_set_aside_in_tx(tx, SOURCE_KEY, &evidence, now)?;
-                write_cursor(tx, next, page_feed_id.as_deref(), local)?;
+                write_cursor(
+                    tx,
+                    next,
+                    page_feed_id.as_deref().or(feed_id.as_deref()),
+                    local,
+                    pending_ack,
+                )?;
                 harness_drain::ensure_runtime_row_in_tx(tx, SOURCE_KEY)
                     .map_err(|error| error.to_string())?;
                 harness_drain::mark_current_in_tx(tx, SOURCE_KEY, SOURCE_KEY, now)?;
@@ -507,20 +559,17 @@ impl ColliculusSource {
                 feed_id = Some(id.clone());
             }
             if !has_entries {
+                more = false;
                 break;
             }
             // ordered_write returns only after SQLite commits events, evidence,
             // coverage and the cursor. No acknowledgement can precede that act.
-            if observed_cursor {
-                self.acknowledge(
-                    &mut route,
-                    PendingAck {
-                        through_seq: cursor,
-                        feed_id: page_feed_id,
-                    },
-                    stop,
-                )
-                .await?;
+            if should_ack {
+                self.acknowledge(state, &mut route, cursor, page_feed_id.as_deref(), stop)
+                    .await?;
+                if page_feed_id.is_some() {
+                    pending_ack = false;
+                }
             }
             // Yield between pages, leaving the committed cursor and pending
             // coverage for the next wake even when the feed never becomes quiet.
@@ -528,7 +577,10 @@ impl ColliculusSource {
                 break;
             }
         }
-        Ok(unhealthy.then(|| "colliculus deliveries were quarantined".into()))
+        Ok(WakeDrainOutcome {
+            health_reason: unhealthy.then(|| "colliculus deliveries were quarantined".into()),
+            more,
+        })
     }
 }
 
@@ -539,7 +591,7 @@ impl ColliculusSource {
         now: i64,
         stop: &AtomicBool,
         notice: bool,
-    ) -> Result<Option<String>, SourceDrainError> {
+    ) -> Result<WakeDrainOutcome, SourceDrainError> {
         #[cfg(not(test))]
         let wait_for_hello = true;
         #[cfg(test)]
@@ -554,7 +606,7 @@ impl ColliculusSource {
         if !notice && !absent.may_try(now) {
             // Still waiting after colliculus was found absent: treat it as
             // absent again, which leaves health and runtime rows untouched.
-            return Ok(None);
+            return Ok(WakeDrainOutcome::default());
         }
         // The blocking refresher owns this runtime. Consumer tasks and their
         // connections are dropped with it after the drain ends.
@@ -584,13 +636,13 @@ impl ColliculusSource {
         }
         self.transient_logged.store(false, Ordering::Relaxed);
         match outcome {
-            Ok(reason) => Ok(reason),
+            Ok(outcome) => Ok(outcome),
             Err(FeedError::Absent) => {
                 harness_drain::remove_runtime_row(state, SOURCE_KEY)?;
                 if notice {
                     Err(SourceDrainError::Deferred)
                 } else {
-                    Ok(None)
+                    Ok(WakeDrainOutcome::default())
                 }
             }
             Err(FeedError::Stopped) => Err(SourceDrainError::Stopped),
@@ -615,6 +667,7 @@ impl harness_drain::HarnessSource for ColliculusSource {
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
         self.read_for_health(state, now, stop, false)
+            .map(|outcome| outcome.health_reason)
     }
 
     fn drain_after_notice(
@@ -624,6 +677,17 @@ impl harness_drain::HarnessSource for ColliculusSource {
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
         self.read_for_health(state, now, stop, true)
+            .map(|outcome| outcome.health_reason)
+    }
+
+    fn drain_wake(
+        &self,
+        state: &SharedState,
+        now: i64,
+        stop: &AtomicBool,
+        notice: bool,
+    ) -> Result<WakeDrainOutcome, SourceDrainError> {
+        self.read_for_health(state, now, stop, notice)
     }
 }
 

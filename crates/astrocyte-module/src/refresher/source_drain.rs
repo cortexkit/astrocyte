@@ -332,13 +332,16 @@ pub(super) fn drain_media_if_due(
     };
     let now_ms = current_time_ms();
     state.note_spend_drain_attempt(now_ms);
-    let result = if ticket.has_notice() {
-        harness.drain_after_notice(state, now_ms, stop)
-    } else {
-        harness.drain_for_health(state, now_ms, stop)
-    };
-    ticket.finish(result.is_ok());
-    finish_harness_drain(state, harness.source_key(), result);
+    let result = harness.drain_wake(state, now_ms, stop, ticket.has_notice());
+    ticket.finish_with_more(
+        result.is_ok(),
+        result.as_ref().is_ok_and(|drain| drain.more),
+    );
+    finish_harness_drain(
+        state,
+        harness.source_key(),
+        result.map(|drain| drain.health_reason),
+    );
 }
 
 fn finish_harness_drain(

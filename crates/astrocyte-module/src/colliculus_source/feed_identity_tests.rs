@@ -325,6 +325,32 @@ fn media_feed_identity_retries_only_after_confirming_the_pending_ack_feed() {
 }
 
 #[test]
+fn media_ack_retries_after_restart_on_empty_same_feed() {
+    let state = test_state();
+    let mut original = FeedFixture::new(Some("original"), named_entries(&["shared"]));
+    original.fail_ack_once = true;
+    let (peer, _) = original.serve();
+    tick(&state, &peer.source());
+    assert_feed_cursor(&state, 1, Some("original"));
+    assert!(state.producer_degraded_reason(SOURCE_KEY).is_some());
+
+    tick(&state, &peer.source());
+    tick(&state, &peer.source());
+    assert_eq!(state.producer_degraded_reason(SOURCE_KEY), None);
+    assert_eq!(count(&state, "usage_event"), 1);
+    assert_feed_calls(
+        &peer,
+        &[
+            ("usage.read", 0),
+            ("usage.ack", 1),
+            ("usage.read", 1),
+            ("usage.ack", 1),
+            ("usage.read", 1),
+        ],
+    );
+}
+
+#[test]
 fn media_feed_identity_adopts_first_id_without_reset_or_retrying_legacy_ack() {
     let state = test_state();
     let mut legacy = FeedFixture::new(None, named_entries(&["legacy"]));
