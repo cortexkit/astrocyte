@@ -1881,6 +1881,90 @@ mod tests {
         );
     }
 
+    #[test]
+    fn broca_scope_backfill_ignores_preupgrade_rejected_flow() {
+        use astrocyte_core::ingest::{record_event_in_tx, DeliveryPath};
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "instance-a", 1);
+        let id = "batch-flow";
+        let state = test_state();
+        let BrocaFact::Event(original, _, _) =
+            decode_store_row(1, id, &flow_segment(id, "flow-a")).unwrap()
+        else {
+            panic!("fixture must decode to a System One event");
+        };
+        // The old reader recorded the event, but did not yet store scope stamps.
+        state
+            .ordered_write(|tx| {
+                record_event_in_tx(tx, &original, 100, DeliveryPath::Read)
+                    .map_err(|error| format!("{error:?}"))?;
+                Ok(((), true))
+            })
+            .unwrap();
+        let events = stored_events(&state);
+        let measurements = stored_measurements(&state);
+
+        // Only the rejected delivery is still available in the export.
+        add_segment(&path, 2, id, &flow_segment(id, "flow-b"));
+        let reader = source(&path);
+        let rejected = drain_once(&state, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 200).unwrap();
+        assert_eq!(rejected.quarantined_redeliveries, 1);
+        assert_eq!(runtime(&state).unwrap().1, Some(2));
+        assert_eq!(count(&state, "broca_scope_stamp"), 0);
+
+        let upgraded = source(&path);
+        drain_once(&state, &upgraded, BROCA_SOURCE_KEY, PAGE_LIMIT, 300).unwrap();
+        upgraded.backfill_scope_stamps(&state).unwrap();
+        assert_eq!(count(&state, "broca_scope_stamp"), 0);
+        assert_eq!(stored_events(&state), events);
+        assert_eq!(stored_measurements(&state), measurements);
+        assert_eq!(count(&state, "rejected_delivery"), 1);
+        assert_eq!(
+            count(&state, "broca_scope_backfill WHERE ordinal=2 AND done=1"),
+            1
+        );
+    }
+
+    #[test]
+    fn broca_scope_backfill_requires_every_recorded_attempt_share_to_match() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "instance-a", 1);
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../test-vectors/broca-fact-owners-v1/agent-attempt.json"
+        ))
+        .unwrap();
+        let id = body["fact_id"].as_str().unwrap().to_owned();
+        let shares = body["usage_by_model"].as_array_mut().unwrap();
+        shares.push(shares[0].clone());
+        let BrocaFact::Attempt(original, _) = decode_store_row(1, &id, &body.to_string()).unwrap()
+        else {
+            panic!("fixture must decode to an attempt");
+        };
+        let state = test_state();
+        state
+            .ordered_write(|tx| {
+                astrocyte_core::broca::record_attempt_in_tx(tx, &original, 100)
+                    .map_err(|error| format!("{error:?}"))?;
+                Ok(((), true))
+            })
+            .unwrap();
+        assert_eq!(count(&state, "broca_attempt_detail"), 2);
+
+        body["agent_id"] = "rejected-owner".into();
+        body["usage_by_model"][1]["usage"]["input_tokens"] = 999.into();
+        add_segment(&path, 2, &id, &body.to_string());
+        let reader = source(&path);
+        let rejected = drain_once(&state, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 200).unwrap();
+        assert_eq!(rejected.quarantined_redeliveries, 1);
+        assert_eq!(reader.backfill_scope_page(&state, PAGE_LIMIT).unwrap(), 0);
+        assert_eq!(count(&state, "broca_scope_stamp"), 0);
+        assert_eq!(count(&state, "usage_event"), 2);
+        assert_eq!(count(&state, "rejected_delivery"), 1);
+    }
+
     /// Reconciles this reader against a ledger the `usage.export` pull filled.
     /// Needs backup copies of BOTH live stores: BROCA's `run-index.db` in
     /// `BROCA_RECONCILE_STORE` and astrocyte's `store.db` in

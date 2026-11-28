@@ -994,6 +994,15 @@ pub(crate) fn incoming_payload_value(
     payload
 }
 
+/// Whether a retained non-media delivery agrees with an already recorded event.
+pub fn restates_recorded_event(
+    tx: &Transaction<'_>,
+    request: &EventRecordRequest,
+) -> Result<bool, IngestError> {
+    Ok(load_event_payload(tx, request, false)?
+        .is_some_and(|(_, _, stored)| stored.restated_by(request, None)))
+}
+
 /// For calls first recorded by a reader that already stores credential and
 /// charge-basis provenance and separates reasoning from output, require those
 /// fields and the measurements to match exactly.

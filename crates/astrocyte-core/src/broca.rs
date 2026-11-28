@@ -176,26 +176,34 @@ fn attempt_redelivery<'a>(same: bool) -> AttemptRecordOutcome<'a> {
     }
 }
 
-/// Compare all eligible shares before inserting any of them. Changes confined
-/// to skipped shares are immaterial; any change to a recorded call, its
-/// detail, or the set of eligible positions quarantines the delivery.
-pub fn record_attempt_in_tx<'a>(
+struct AttemptShares<'a> {
+    eligible: Vec<(usize, &'a AttemptCall)>,
+    skipped: Vec<(usize, &'a str)>,
+}
+
+fn attempt_shares<'a>(
     tx: &Transaction<'_>,
     attempt: &'a Attempt,
-    recorded_at_ms: i64,
-) -> Result<AttemptRecordOutcome<'a>, IngestError> {
-    let mut skipped_shares = Vec::new();
+) -> Result<AttemptShares<'a>, IngestError> {
+    let mut skipped = Vec::new();
     let mut eligible = Vec::new();
     for (index, call) in attempt.calls.iter().enumerate() {
         if let Some(segment) = &call.segment_fact_id {
             if segment_already_billed(tx, segment)? {
-                skipped_shares.push((index, segment.as_str()));
+                skipped.push((index, segment.as_str()));
                 continue;
             }
         }
         eligible.push((index, call));
     }
+    Ok(AttemptShares { eligible, skipped })
+}
 
+fn compare_recorded_attempt(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    eligible: &[(usize, &AttemptCall)],
+) -> Result<Option<(i64, bool)>, IngestError> {
     let mut lookup = tx.prepare_cached(
         "SELECT event_key,share_index,attempt_id,step_id,attempt,outcome,http_status,
                 content_received,response_bytes,recorded_at_ms,requested_service_tier,
@@ -217,7 +225,7 @@ pub fn record_attempt_in_tx<'a>(
         };
         let mut same = true;
         let mut row = Some(first);
-        for &(index, call) in &eligible {
+        for &(index, call) in eligible {
             if let Some(current) = row {
                 if matches(current, index, call)? {
                     row = stored.next()?;
@@ -228,7 +236,33 @@ pub fn record_attempt_in_tx<'a>(
             break;
         }
         same &= row.is_none();
-        drop(stored);
+        return Ok(Some((event_key, same)));
+    }
+    Ok(None)
+}
+
+/// Read-only check for a retained delivery of an attempt with recorded shares.
+pub fn restates_recorded_attempt(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+) -> Result<bool, IngestError> {
+    let shares = attempt_shares(tx, attempt)?;
+    Ok(compare_recorded_attempt(tx, attempt, &shares.eligible)?.is_some_and(|(_, same)| same))
+}
+
+/// Compare all eligible shares before inserting any of them. Changes confined
+/// to skipped shares are immaterial; any change to a recorded call, its
+/// detail, or the set of eligible positions quarantines the delivery.
+pub fn record_attempt_in_tx<'a>(
+    tx: &Transaction<'_>,
+    attempt: &'a Attempt,
+    recorded_at_ms: i64,
+) -> Result<AttemptRecordOutcome<'a>, IngestError> {
+    let AttemptShares {
+        eligible,
+        skipped: skipped_shares,
+    } = attempt_shares(tx, attempt)?;
+    if let Some((event_key, same)) = compare_recorded_attempt(tx, attempt, &eligible)? {
         if !same {
             ingest::record_rejected_delivery_in_tx(
                 tx,
@@ -239,7 +273,6 @@ pub fn record_attempt_in_tx<'a>(
         }
         return Ok(attempt_redelivery(same));
     }
-    drop(stored);
 
     // An attempt skipped in full still claims its fact ID. There is no ledger
     // event to identify it or to anchor the evidence when a share becomes eligible.

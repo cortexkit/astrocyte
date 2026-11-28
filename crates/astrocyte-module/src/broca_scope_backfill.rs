@@ -1,7 +1,7 @@
-use astrocyte_core::broca::record_scope_in_tx;
+use astrocyte_core::{broca, ingest};
 use rusqlite::{params, OptionalExtension};
 
-use super::{BrocaSource, PullError, SourceClient, SourceCursor, BROCA_SOURCE_KEY};
+use super::{BrocaFact, BrocaSource, PullError, SourceClient, SourceCursor, BROCA_SOURCE_KEY};
 use crate::state::SharedState;
 
 impl BrocaSource {
@@ -58,7 +58,26 @@ impl BrocaSource {
                 let mut recorded = 0;
                 for (ordinal, fact) in page.broca_facts.iter().take_while(|(n, _)| *n <= through) {
                     let (id, kind, stamp) = fact.scope();
-                    recorded += record_scope_in_tx(tx, id, kind, stamp)
+                    if stamp.agent_id.is_none()
+                        && stamp.agent_run_id.is_none()
+                        && stamp.flow_id.is_none()
+                    {
+                        continue;
+                    }
+                    // The export cursor includes rejected deliveries too. A
+                    // fact ID alone does not prove its scope belongs to the call.
+                    let agrees = match fact {
+                        BrocaFact::Event(event, _, _) => ingest::restates_recorded_event(tx, event),
+                        BrocaFact::Attempt(attempt, _) => {
+                            broca::restates_recorded_attempt(tx, attempt)
+                        }
+                        BrocaFact::MarkedSegment(_, _) => Ok(false),
+                    }
+                    .map_err(|error| format!("compare BROCA delivery at {ordinal}: {error:?}"))?;
+                    if !agrees {
+                        continue;
+                    }
+                    recorded += broca::record_scope_in_tx(tx, id, kind, stamp)
                         .map_err(|error| format!("backfill BROCA scope at {ordinal}: {error:?}"))?;
                 }
                 tx.execute(
