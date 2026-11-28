@@ -667,13 +667,17 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(stored, (5, "catalog_pre_history".into()));
+        // The startup status read finds the boundary. Before recording the
+        // first pre-history charge, the pass rereads status once, because
+        // fusiform may have extended its history backwards since then. No
+        // rate is ever resolved for a call before the boundary.
         let requests = peer.finish();
+        let names: Vec<_> = requests.iter().map(|r| r["name"].clone()).collect();
         assert_eq!(
-            requests.len(),
-            1,
-            "pre-history pricing must not resolve against the peer"
+            names,
+            [OP_CATALOG_STATUS, OP_CATALOG_STATUS],
+            "pre-history pricing must not resolve rates against the peer"
         );
-        assert_eq!(requests[0]["name"], OP_CATALOG_STATUS);
     }
 
     /// A timeout spends the call's entire budget. The following call must
