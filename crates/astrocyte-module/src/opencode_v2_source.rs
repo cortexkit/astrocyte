@@ -104,6 +104,11 @@ impl OpenCodeV2Source {
         }
     }
 
+    pub(crate) fn retarget_declared(&mut self, database: PathBuf) {
+        self.root = Ok(database);
+        self.cache = Mutex::new(Cache::default());
+    }
+
     /// Make the next scheduled drain continue or start a full sweep.
     pub(crate) fn require_full_pass(&self) {
         self.cache

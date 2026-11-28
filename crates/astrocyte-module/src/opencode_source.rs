@@ -606,6 +606,11 @@ impl OpenCodeSource {
         }
     }
 
+    pub(crate) fn retarget_declared(&mut self, database: PathBuf) {
+        self.root = OpenCodeRoot::Path(database);
+        self.cache = Mutex::new(OpenCodeCache::default());
+    }
+
     /// Make the next full drain a full pass from the durable cursor, whatever
     /// the cadence says.
     pub(crate) fn require_full_pass(&self) {

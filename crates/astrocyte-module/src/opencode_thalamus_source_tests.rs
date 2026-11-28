@@ -1002,6 +1002,37 @@ fn opencode_payer_join_later_empty_full_or_fast_pass_records_once() {
     assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&0));
 }
 
+#[cfg(unix)]
+#[test]
+fn declared_opencode_retarget_preserves_pending_payer_calls() {
+    for layout in LAYOUTS {
+        let f = Fixture::new();
+        f.manage_payer_session();
+        f.payer_call(layout, "waiting", true, CREATED);
+        f.declare(vec![f.entry(ONE, false)]);
+        let link = f.database(ONE);
+        let old = link.with_file_name("old.db");
+        let new = link.with_file_name("new.db");
+        fs::rename(&link, &old).unwrap();
+        drop(store(&new, layout));
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+
+        f.tick(T0);
+        assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&1));
+        assert!(f.refs().is_empty());
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&new, &link).unwrap();
+        f.tick(T0 + 1);
+
+        f.payer_row("waiting", "metered_api");
+        f.tick(T0 + 2);
+        f.tick(T0 + 3);
+        assert_eq!(f.refs(), ["waiting"], "{layout:?}");
+        assert_eq!(f.payer_facts("waiting").0, "metered_api");
+        assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&0));
+    }
+}
+
 #[test]
 fn opencode_payer_join_timeout_uses_completion_or_durable_first_seen() {
     for layout in LAYOUTS {

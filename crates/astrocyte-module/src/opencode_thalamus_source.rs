@@ -344,20 +344,18 @@ impl OpenCodeThalamusSource {
                     continue;
                 }
             };
-            // A link retargeted within the approved folder must not leave the
-            // cached readers pointed at the previously resolved file.
-            if present
-                && cache
-                    .folders
-                    .get(&canonical)
-                    .is_some_and(|reader| reader.database != database)
-            {
-                cache.folders.remove(&canonical);
-            }
             let reader = cache
                 .folders
                 .entry(canonical.clone())
                 .or_insert_with(|| Folder::new(&canonical, &database));
+            if present && reader.database != database {
+                // The new store may not contain calls already parsed from the
+                // old one that are still waiting for their billing records.
+                reader.v1.retarget_declared(database.clone());
+                reader.v2.retarget_declared(database.clone());
+                reader.database = database.clone();
+                reader.settled = false;
+            }
             let other_waiting = payer_waiting.saturating_sub(reader.payer_waiting());
             if !present {
                 payer_waiting = other_waiting + reader.payer_waiting();
