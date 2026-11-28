@@ -641,3 +641,42 @@ pub(in crate::store) const V74: &str = r#"
 ALTER TABLE media_feed_cursor ADD COLUMN pending_ack INTEGER
     CHECK (pending_ack IS NULL OR (pending_ack=1 AND feed_id IS NOT NULL));
 "#;
+
+pub(in crate::store) const V75: &str = r#"
+-- A matched segment checked before late attempts could queue a recheck may
+-- have changed without leaving a mismatch. Revisit the checked prefix in
+-- maintenance batches without materializing a queue of its keys.
+ALTER TABLE broca_segment_check_state ADD COLUMN repair_through INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE broca_segment_check_state ADD COLUMN repair_ceiling INTEGER NOT NULL DEFAULT 0;
+UPDATE broca_segment_check_state SET repair_ceiling=checked_through WHERE id=1;
+
+-- Published entries are disposable, but their IDs must not be reused even
+-- if the queue is empty after the upgrade or after a successful publication.
+ALTER TABLE step_detail_late RENAME TO step_detail_late_old;
+CREATE TABLE step_detail_late (
+    pending_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_key INTEGER NOT NULL UNIQUE REFERENCES step_detail(event_key) ON DELETE RESTRICT
+) STRICT;
+INSERT INTO step_detail_late(pending_id,event_key)
+SELECT pending_id,event_key FROM step_detail_late_old
+WHERE pending_id>(SELECT late_detail_high_water FROM step_feed_state WHERE id=1);
+DROP TABLE step_detail_late_old;
+UPDATE sqlite_sequence
+   SET seq=MAX(seq,(SELECT late_detail_high_water FROM step_feed_state WHERE id=1))
+ WHERE name='step_detail_late';
+INSERT INTO sqlite_sequence(name,seq)
+SELECT 'step_detail_late',late_detail_high_water FROM step_feed_state WHERE id=1
+   AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='step_detail_late');
+
+-- Older list values ignored media selectors on tokens. Rebuild only the
+-- valuation and attribution payloads for affected hours, not spend summaries.
+UPDATE valuation_hour SET state='dirty',revision=revision+1
+WHERE state='built' AND kind=0 AND hour_number IN (
+    SELECT DISTINCT e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0)
+    FROM usage_event e INDEXED BY usage_event_multiplier_scope_time
+    WHERE e.producer='colliculus' AND e.occurred_at_ms IS NOT NULL
+        AND EXISTS (SELECT 1 FROM json_each(e.media_facts,'$.selectors'))
+        AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=e.event_key
+                    AND m.unit='token' AND m.quantity_units>0)
+);
+"#;

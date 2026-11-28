@@ -636,6 +636,12 @@ pub fn append_changes(
          WHERE id=1",
         params![newest, detail_through],
     )?;
+    if let Some(detail_through) = detail_through {
+        conn.execute(
+            "DELETE FROM step_detail_late WHERE pending_id<=?1",
+            [detail_through],
+        )?;
+    }
     prune(conn, window_start)?;
     evidence::prune(conn, now_ms)?;
     Ok(appended)
@@ -783,6 +789,143 @@ pub fn read(conn: &Connection, request: FeedReadRequest) -> Result<FeedPage, Fee
 mod tests {
     use super::*;
     use crate::test_support::conn;
+
+    #[test]
+    fn step_feed_removes_published_late_detail_queue_entries() {
+        use crate::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest};
+
+        let now = 2 * FEED_WINDOW_MS;
+        for history in [2, 64] {
+            let conn = conn();
+            let record = |event: &EventRecordRequest| {
+                let tx = conn.unchecked_transaction().unwrap();
+                record_event_in_tx(&tx, event, now, DeliveryPath::Read).unwrap();
+                tx.commit().unwrap();
+            };
+            let publish = || {
+                let tx = conn.unchecked_transaction()?;
+                let appended = append_changes(&tx, now, &[])?;
+                tx.commit()?;
+                Ok::<_, rusqlite::Error>(appended)
+            };
+            let count = |sql| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+            let mut previous_pending = 0;
+            for step in 0..history {
+                let mut event: EventRecordRequest = serde_json::from_value(serde_json::json!({
+                    "producer":"pi", "producer_ref":step.to_string(), "session":step.to_string(),
+                    "charge_basis":"unknown", "occurred_at_ms":now, "measurements":[]
+                }))
+                .unwrap();
+                record(&event);
+                assert_eq!(publish().unwrap(), 1);
+                let before = through(&conn).unwrap();
+                event.step_detail.finish = Some("tool-calls".into());
+                record(&event);
+                let pending = count("SELECT max(pending_id) FROM step_detail_late");
+                assert!(
+                    pending > previous_pending,
+                    "the saved cursor must not hide new work"
+                );
+                previous_pending = pending;
+                if step == 0 {
+                    conn.execute_batch(
+                        "CREATE TEMP TRIGGER fail_feed BEFORE INSERT ON main.step_feed
+                         BEGIN SELECT RAISE(ABORT, 'injected feed failure'); END;",
+                    )
+                    .unwrap();
+                    assert!(publish().is_err());
+                    assert_eq!(count("SELECT count(*) FROM step_detail_late"), 1);
+                    assert_eq!(through(&conn).unwrap(), before);
+                    conn.execute_batch("DROP TRIGGER fail_feed").unwrap();
+                }
+                assert_eq!(publish().unwrap(), 1);
+                assert_eq!(count("SELECT count(*) FROM step_detail_late"), 0);
+                let finish: String = conn
+                    .query_row(
+                        "SELECT json_extract(row_json,'$.finish') FROM step_feed WHERE feed_cursor>?1",
+                        [before],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(finish, "tool-calls");
+            }
+            assert_eq!(
+                count("SELECT count(*) FROM step_detail"),
+                i64::from(history)
+            );
+            assert_eq!(publish().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn step_feed_queue_upgrade_preserves_pending_ids_and_the_saved_cursor() {
+        use crate::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest};
+        use crate::store::{initialize_connection, MIGRATIONS};
+
+        for pending in [false, true] {
+            let conn = Connection::open_in_memory().unwrap();
+            initialize_connection(&conn).unwrap();
+            let mut migrations = MIGRATIONS.iter();
+            let upgrade = loop {
+                let migration = migrations.next().unwrap();
+                if migration
+                    .statements
+                    .contains("RENAME TO step_detail_late_old")
+                {
+                    break migration;
+                }
+                conn.execute_batch(migration.statements).unwrap();
+            };
+            let event = |name| {
+                let event: EventRecordRequest = serde_json::from_value(serde_json::json!({
+                    "producer":"pi", "producer_ref":name, "session":"s",
+                    "charge_basis":"unknown", "occurred_at_ms":100, "measurements":[]
+                }))
+                .unwrap();
+                let tx = conn.unchecked_transaction().unwrap();
+                record_event_in_tx(&tx, &event, 100, DeliveryPath::Read).unwrap();
+                tx.commit().unwrap();
+                event
+            };
+            let mut published = event("published");
+            let mut retained = event("pending");
+            let mut next = event("next");
+            conn.execute("UPDATE step_feed_state SET cache_high_water=3", [])
+                .unwrap();
+            let add_detail = |event: &mut EventRecordRequest| {
+                event.step_detail.finish = Some("tool-calls".into());
+                let tx = conn.unchecked_transaction().unwrap();
+                record_event_in_tx(&tx, event, 100, DeliveryPath::Read).unwrap();
+                tx.commit().unwrap();
+            };
+            add_detail(&mut published);
+            conn.execute("UPDATE step_detail_late SET pending_id=100", [])
+                .unwrap();
+            conn.execute("UPDATE step_feed_state SET late_detail_high_water=100", [])
+                .unwrap();
+            if pending {
+                add_detail(&mut retained);
+            }
+            conn.execute_batch(upgrade.statements).unwrap();
+            add_detail(&mut next);
+            let ids = conn
+                .prepare("SELECT pending_id FROM step_detail_late ORDER BY pending_id")
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(ids, if pending { vec![101, 102] } else { vec![101] });
+            let preserved: String = conn
+                .query_row(
+                    "SELECT finish FROM step_detail WHERE event_key=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(preserved, "tool-calls");
+        }
+    }
 
     fn runner_step(step_ref: &str, at: i64) -> RunnerStep {
         RunnerStep {

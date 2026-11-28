@@ -353,6 +353,7 @@ pub(crate) struct CoverageIdentity<'a> {
 enum ChargeDecision {
     Priced {
         charge_nanos: i64,
+        priced_quantity: (i128, i32),
         amount: Amount,
         floor: Floor,
         catalog_source: String,
@@ -849,6 +850,7 @@ impl<'a> ChargeColumns<'a> {
                 catalog_source,
                 resolved_at_ms,
                 catalog_entry,
+                ..
             } => {
                 let (floor_state, floor_units) = match floor {
                     Floor::Unknown => ("unknown", None),
@@ -1234,15 +1236,18 @@ fn has_selected_variant(
             }))
 }
 
-pub(crate) fn unit_list_nanos(
+pub(crate) fn measurement_list_numerator(
     snapshot: &CatalogSnapshot,
     role: &str,
     unit: &str,
     (units, exponent): (i64, i32),
     facts: Option<&crate::media::MediaFacts>,
     recorded_mode: Option<&str>,
-) -> Result<i64, crate::valuation::UnvaluedReason> {
+) -> Result<i128, crate::valuation::UnvaluedReason> {
     use crate::valuation::UnvaluedReason;
+    if unit == "token" && exponent != 0 {
+        return Err(UnvaluedReason::NoRate);
+    }
     let mut selectors = facts
         .map(|facts| facts.selectors.clone())
         .unwrap_or_default();
@@ -1268,8 +1273,20 @@ pub(crate) fn unit_list_nanos(
         Ok(ChargeDecision::Priced {
             amount,
             charge_nanos,
+            priced_quantity,
             ..
-        }) if amount.currency.as_str() == "USD" => Ok(charge_nanos),
+        }) if amount.currency.as_str() == "USD" => {
+            if unit == "token" {
+                // A whole token count stays whole even after a quantum or
+                // minimum. Keep sub-nano token value until the report rounds.
+                debug_assert_eq!(priced_quantity.1, 0);
+                i128::from(amount.units)
+                    .checked_mul(priced_quantity.0)
+                    .ok_or(UnvaluedReason::ValuationError)
+            } else {
+                Ok(i128::from(charge_nanos) * NUMERATOR_SCALE)
+            }
+        }
         Ok(ChargeDecision::Priced { .. }) => Err(UnvaluedReason::NonUsd),
         Ok(ChargeDecision::Unpriced {
             reason: UnpricedReason::RateWithheld | UnpricedReason::RateUncertain,
@@ -1455,13 +1472,16 @@ fn resolve_measurement(
                 .and_then(|(units, exponent)| {
                     provenance["priced_quantity"] = json!({"units":units,"exponent":exponent});
                     price_unit_exact(&amount, units, exponent, per.unwrap_or(TOKEN_RATE_PER))
+                        .map(|price| (price, (i128::from(units), exponent)))
                 })
             } else {
                 price_exact(&amount, quantity_units, quantity_exponent)
+                    .map(|price| (price, (i128::from(quantity_units), quantity_exponent)))
             };
             match price {
-                Ok(charge_nanos) => Ok(ChargeDecision::Priced {
+                Ok((charge_nanos, priced_quantity)) => Ok(ChargeDecision::Priced {
                     charge_nanos,
+                    priced_quantity,
                     amount,
                     floor,
                     catalog_source: snapshot.source.clone(),

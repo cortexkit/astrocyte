@@ -210,6 +210,15 @@ fn reduce_both(
         };
         let measured = measurements.remove(&event.key).unwrap_or_default();
         let (payer, broca_attempt, mode, media) = payers.remove(&event.key).unwrap_or_default();
+        // The generic token valuer knows prompt tiers, modes and cache lifetimes,
+        // but not the exact selectors recorded by a media producer.
+        let uses_measurement_rate = |unit: &str| {
+            crate::catalog_client::RATE_UNITS.contains(&unit)
+                || (unit == "token"
+                    && media
+                        .as_ref()
+                        .is_some_and(|facts| !facts.selectors.is_empty()))
+        };
         let tokens = EventTokens {
             producer: key.0[Grouping::Producer as usize]
                 .clone()
@@ -222,9 +231,7 @@ fn reduce_both(
             broca_attempt,
             roles: measured
                 .iter()
-                .filter(|((_, unit, _, _, _), _, _)| {
-                    !crate::catalog_client::RATE_UNITS.contains(&unit.as_str())
-                })
+                .filter(|((_, unit, _, _, _), _, _)| !uses_measurement_rate(unit))
                 .map(|(role, _, _)| role.clone())
                 .collect(),
         };
@@ -267,9 +274,9 @@ fn reduce_both(
             .model
             .as_ref()
             .and_then(|model| timelines.get(&(tokens.provider.clone(), model.clone())));
-        let (resolution, unit_rates) = match (timeline, event.occurred_at_ms) {
+        let (resolution, catalog) = match (timeline, event.occurred_at_ms) {
             (Some(Ok(Some(timeline))), Some(at)) => {
-                (Some(timeline.at(at)), Some(timeline.unit_rates_at(at)))
+                (Some(timeline.at(at)), Some(timeline.catalog_at(at)))
             }
             (Some(Err(_)), Some(_)) => (Some(&valuation_error), None),
             _ => (None, None),
@@ -286,18 +293,18 @@ fn reduce_both(
             else {
                 continue;
             };
-            if !crate::catalog_client::RATE_UNITS.contains(&unit.as_str()) {
+            if !uses_measurement_rate(&unit) {
                 continue;
             }
             use crate::valuation::UnvaluedReason;
-            let result = unit_rates
+            let result = catalog
                 .ok_or(if tokens.model.is_none() {
                     UnvaluedReason::MissingModel
                 } else {
                     UnvaluedReason::ValuationError
                 })
                 .and_then(|rates| {
-                    crate::pricing::unit_list_nanos(
+                    crate::pricing::measurement_list_numerator(
                         rates,
                         &role,
                         &unit,
@@ -307,10 +314,7 @@ fn reduce_both(
                     )
                 });
             match result {
-                Ok(nanos) => sum(
-                    &mut value.numerator,
-                    i128::from(nanos) * crate::money::NUMERATOR_SCALE,
-                )?,
+                Ok(numerator) => sum(&mut value.numerator, numerator)?,
                 Err(reason) => value
                     .unvalued
                     .count(&unit, units, reason)

@@ -229,6 +229,100 @@ fn ledger_regression_media_list_value_uses_unit_pricing_and_dated_rates() {
 }
 
 #[test]
+fn spend_report_values_media_tokens_with_exact_quality_selector() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::store::initialize_connection(&conn).unwrap();
+    let (previous, upgrade) = crate::store::MIGRATIONS.split_at(
+        crate::store::MIGRATIONS
+            .iter()
+            .position(|m| {
+                m.statements
+                    .contains("Older list values ignored media selectors")
+            })
+            .unwrap(),
+    );
+    for step in previous {
+        conn.execute_batch(step.statements).unwrap();
+    }
+    let token_rate = |units| json!({"state":"priced","units":units,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}});
+    let history = serde_json::from_value(json!({"source":"test","provider_id":"provider","model_id":"media","fact_prefix":"rate.","eras":[],"served_by_key":{
+        "rate.output_image":[{"from_ms":0,"until_ms":null,"state":"value","value":token_rate(2_000_000)}],
+        "rate.output_image.quality.high":[{"from_ms":0,"until_ms":2,"state":"value","value":token_rate(250_000)}, {"from_ms":2,"until_ms":null,"state":"value","value":token_rate(500_000)}]
+    }})).unwrap();
+    publish(
+        &conn,
+        &fetched(history, "provider", "media", None).unwrap(),
+        1,
+    )
+    .unwrap();
+    for (at, quality) in [(1, "high"), (2, "high"), (3, "low")] {
+        let record = serde_json::from_value(json!({
+            "record_id":format!("image-{at}"), "principal":"person", "job_id":"job",
+            "provider":"provider", "model":"media", "charge_basis":"vendor",
+            "started_at_ms":at, "finished_at_ms":at, "status":"done",
+            "selectors":{"quality":quality},
+            "measurements":[{"role":"output_image","unit":"token","quantity":"2","measure":"billed","source":"vendor_reply"}]
+        })).unwrap();
+        let (event, evidence) = crate::media::map_record(&record).unwrap().unwrap();
+        let tx = conn.transaction().unwrap();
+        ingest::record_media_event_in_tx(&tx, &event, &evidence, at).unwrap();
+        tx.commit().unwrap();
+    }
+    let request = ReportRequest {
+        from_ms: Some(0),
+        to_ms: Some(fees::DAY_MS),
+        grain: "day".into(),
+        timezone: "UTC".into(),
+        ..ReportRequest::default()
+    };
+    for built in [false, true] {
+        if built {
+            summaries(&mut conn);
+            assert_eq!(drain(&mut conn), [0]);
+            assert_eq!(state(&conn, 0), "built");
+        }
+        let value = spend_report(&conn, &request, 2 * fees::DAY_MS)
+            .unwrap()
+            .rows
+            .remove(0)
+            .valuation
+            .list_value;
+        // Two high-quality calls contribute 0.5 and 1 nano; only their sum rounds.
+        assert_eq!(value.nanos, 2);
+        assert_eq!(value.unvalued.measurements, 1);
+        assert_eq!(value.unvalued.tokens, 2);
+        assert_eq!(
+            value.unvalued.by_reason,
+            BTreeMap::from([(crate::valuation::UnvaluedReason::NoRate, 1)])
+        );
+    }
+    rate(&conn, "ordinary", 1_000_000_000);
+    event(
+        &mut conn, "ordinary", HOUR_MS, "ordinary", None, None, "unknown", 100,
+    );
+    summaries(&mut conn);
+    assert_eq!(drain(&mut conn), [1]);
+    conn.execute(
+        "UPDATE valuation_cell SET list_numerator='12000000' WHERE hour_number=0",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch(upgrade[0].statements).unwrap();
+    assert_eq!(state(&conn, 0), "dirty");
+    assert_eq!(state(&conn, 1), "built");
+    assert_eq!(drain(&mut conn), [0]);
+    let value = spend_report(&conn, &request, 2 * fees::DAY_MS)
+        .unwrap()
+        .rows
+        .remove(0)
+        .valuation
+        .list_value;
+    // The ordinary call's 100 input and 50 output tokens add 200,000 nanos.
+    assert_eq!(value.nanos, 200_002);
+    assert_eq!(value.unvalued.measurements, 1);
+}
+
+#[test]
 fn broca_attempt_migration_dirties_only_its_valuation_and_attribution_hours() {
     let conn = Connection::open_in_memory().unwrap();
     crate::store::initialize_connection(&conn).unwrap();

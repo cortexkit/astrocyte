@@ -158,12 +158,13 @@ fn refresh_segment(
 /// Compare at most one batch of mature segments. The caller commits the
 /// cursor and queued rechecks with the evidence, so a failed batch is safe to retry.
 pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Result<usize> {
-    let after: i64 = tx.query_row(
-        "SELECT checked_through FROM broca_segment_check_state WHERE id=1",
+    let (after, mut repair_through, repair_ceiling): (i64, i64, i64) = tx.query_row(
+        "SELECT checked_through,repair_through,repair_ceiling FROM broca_segment_check_state WHERE id=1",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    // Give both streams room to progress even if late or new deliveries never stop.
+    let repair_after = repair_through;
+    // Give late and new deliveries room to progress even during upgrade repair.
     let mut queued = tx.prepare_cached(
         "SELECT q.segment_key,e.fact_id FROM broca_segment_recheck q
          CROSS JOIN broca_segment_evidence e USING(segment_key)
@@ -180,6 +181,25 @@ pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Resu
         clear.execute([key])?;
     }
     let mut checked = queued.len();
+    if repair_through < repair_ceiling {
+        let mut repair = tx.prepare_cached(
+            "SELECT segment_key,fact_id FROM broca_segment_evidence
+             WHERE segment_key>?1 AND segment_key<=?2 ORDER BY segment_key LIMIT ?3",
+        )?;
+        let limit = usize::try_from(CHECK_BATCH / 4).expect("repair batch fits usize");
+        let mut repairs = repair.query(params![repair_through, repair_ceiling, limit])?;
+        let mut repaired = 0;
+        while let Some(row) = repairs.next()? {
+            repair_through = row.get(0)?;
+            let fact_id: String = row.get(1)?;
+            refresh_segment(tx, repair_through, &fact_id, now_ms)?;
+            repaired += 1;
+        }
+        checked += repaired;
+        if repaired < limit {
+            repair_through = repair_ceiling;
+        }
+    }
     let remaining = CHECK_BATCH - u32::try_from(checked).expect("rechecks fit batch limit");
     let mut next = tx.prepare_cached(NEXT_SEGMENTS)?;
     let mut candidates = next.query(params![after, remaining])?;
@@ -197,10 +217,10 @@ pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Resu
         through = key;
         checked += 1;
     }
-    if through != after {
+    if through != after || repair_through != repair_after {
         tx.execute(
-            "UPDATE broca_segment_check_state SET checked_through=?1 WHERE id=1",
-            [through],
+            "UPDATE broca_segment_check_state SET checked_through=?1,repair_through=?2 WHERE id=1",
+            params![through, repair_through],
         )?;
     }
     Ok(checked)
@@ -219,11 +239,16 @@ mod tests {
     use super::*;
     use crate::store::{initialize_connection, VmCounter, MIGRATIONS};
 
-    fn check_with_history(older: i64) -> u64 {
+    fn check_with_history(older: i64, upgrading: bool) -> u64 {
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_connection(&conn).unwrap();
+        let mut repair_migration = None;
         for migration in MIGRATIONS {
-            conn.execute_batch(migration.statements).unwrap();
+            if upgrading && migration.statements.contains("ADD COLUMN repair_ceiling") {
+                repair_migration = Some(migration.statements);
+            } else {
+                conn.execute_batch(migration.statements).unwrap();
+            }
         }
         let tx = conn.transaction().unwrap();
         let end = older + i64::from(CHECK_BATCH) + 1;
@@ -265,6 +290,23 @@ mod tests {
             [older],
         ).unwrap();
         tx.commit().unwrap();
+        let repair_batch = if let Some(migration) = repair_migration {
+            conn.execute_batch(migration).unwrap();
+            let (ceiling, queue): (i64, i64) = conn
+                .query_row(
+                    "SELECT repair_ceiling,(SELECT count(*) FROM broca_segment_recheck)
+                     FROM broca_segment_check_state WHERE id=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((ceiling, queue), (older, 0));
+            println!("BROCA upgrade: {ceiling} checked segments to reread, {queue} queued rows");
+            i64::from(CHECK_BATCH / 4)
+        } else {
+            assert!(!upgrading, "expected the repair migration");
+            0
+        };
 
         let vm = VmCounter::start(&conn);
         let tx = conn.unchecked_transaction().unwrap();
@@ -277,22 +319,91 @@ mod tests {
         assert_eq!(segment_usage_mismatches(&conn).unwrap(), 1);
         assert_eq!(
             conn.query_row(
-                "SELECT checked_through FROM broca_segment_check_state",
+                "SELECT checked_through,repair_through FROM broca_segment_check_state",
                 [],
-                |r| r.get::<_, i64>(0)
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
             )
             .unwrap(),
-            end - 1
+            (end - 1 - repair_batch, repair_batch)
         );
         steps
     }
 
     #[test]
     fn broca_segment_check_tick_steps_stay_flat_after_tenfold_history_growth() {
-        let small = check_with_history(1_000);
-        let large = check_with_history(10_000);
+        let small = check_with_history(1_000, false);
+        let large = check_with_history(10_000, false);
         println!("BROCA_SEGMENT_CHECK_128: 1000 prior segments={small}, 10000 prior segments={large} VM steps");
         assert_eq!(small, large);
+    }
+
+    #[test]
+    fn broca_segment_check_upgrade_repair_steps_stay_flat_as_history_grows() {
+        let small = check_with_history(1_000, true);
+        let large = check_with_history(10_000, true);
+        println!("BROCA upgrade batch: 1000 prior segments={small}, 10000 prior segments={large} VM steps");
+        assert_eq!(small, large);
+    }
+
+    #[test]
+    fn v71_rechecks_previously_matched_segment_with_late_attempt() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_connection(&conn).unwrap();
+        let v71 = MIGRATIONS
+            .iter()
+            .position(|migration| {
+                migration
+                    .statements
+                    .contains("CREATE TABLE broca_segment_recheck")
+            })
+            .unwrap();
+        let (earlier, later) = MIGRATIONS.split_at(v71);
+        for migration in earlier {
+            conn.execute_batch(migration.statements).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO broca_segment_evidence VALUES(1,'matched','run',1);
+             INSERT INTO broca_segment_measurement VALUES(1,'input','token',42);
+             INSERT INTO usage_event(event_key,event_id,producer,producer_ref,recorded_at_ms,charge_basis)
+                 VALUES (1,'first','broca','attempt-1',1,'metered_api');
+             INSERT INTO broca_attempt_detail(event_key,fact_id,share_index,attempt_id,step_id,attempt,
+                 outcome,content_received,response_bytes,recorded_at_ms,requested_service_tier,segment_fact_id)
+                 VALUES (1,'attempt-1',0,'first',1,1,'complete',1,42,1,'standard','matched');
+             INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+                 VALUES (1,'input','token','billed','usage.input_tokens',42,0);",
+        ).unwrap();
+        assert!(!conn
+            .prepare(CHECK_SEGMENT)
+            .unwrap()
+            .exists(params![1, "matched"])
+            .unwrap());
+        // Before rechecks existed, maintenance saved just the cursor for a match.
+        conn.execute_batch(
+            "UPDATE broca_segment_check_state SET checked_through=1;
+             INSERT INTO usage_event(event_key,event_id,producer,producer_ref,recorded_at_ms,charge_basis)
+                 VALUES (2,'late','broca','attempt-2',3600003,'metered_api');
+             INSERT INTO broca_attempt_detail(event_key,fact_id,share_index,attempt_id,step_id,attempt,
+                 outcome,content_received,response_bytes,recorded_at_ms,requested_service_tier,segment_fact_id)
+                 VALUES (2,'attempt-2',0,'late',1,2,'complete',1,1,3600003,'standard','matched');
+             INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+                 VALUES (2,'input','token','billed','usage.input_tokens',1,0);",
+        ).unwrap();
+        for migration in later {
+            conn.execute_batch(migration.statements).unwrap();
+        }
+        let tx = conn.unchecked_transaction().unwrap();
+        check_segments_in_tx(&tx, GRACE_MS + 4).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(segment_usage_mismatches(&conn).unwrap(), 1);
+        let counts: (i64, i64) = conn
+            .query_row(
+                "SELECT segment_quantity,attempts_quantity FROM broca_segment_mismatch
+                 WHERE fact_id='matched' AND role='input'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (42, 43));
     }
 
     #[test]

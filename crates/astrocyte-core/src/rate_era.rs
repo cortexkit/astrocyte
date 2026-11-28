@@ -440,17 +440,11 @@ impl ModelTimeline {
                         .iter()
                         .enumerate()
                         .map(|(index, from)| {
-                            let mut snapshot = snapshot_at(&segments, *from);
+                            let snapshot = snapshot_at(&segments, *from);
                             let mut resolved = resolution(&snapshot);
                             if let ModelResolution::Rates(rates) = &mut resolved {
                                 rates.reference_model = reference.clone();
                             }
-                            let is_unit = |key: &String, _: &mut Value| {
-                                crate::catalog_client::parse_rate_key(key)
-                                    .is_ok_and(|parsed| parsed.unit.is_some())
-                            };
-                            snapshot.facts.retain(is_unit);
-                            snapshot.withheld_facts.retain(is_unit);
                             (
                                 ResolvedEra {
                                     from_ms: *from,
@@ -470,7 +464,7 @@ impl ModelTimeline {
         &self.entry_at(at_ms).0.resolution
     }
 
-    pub(crate) fn unit_rates_at(&self, at_ms: i64) -> &CatalogSnapshot {
+    pub(crate) fn catalog_at(&self, at_ms: i64) -> &CatalogSnapshot {
         &self.entry_at(at_ms).1
     }
 
