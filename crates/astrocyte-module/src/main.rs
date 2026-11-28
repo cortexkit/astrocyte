@@ -1048,6 +1048,12 @@ fn health_metrics(health: &astrocyte_module::state::Health) -> Value {
     if let Some(reason) = &health.degraded_reason {
         metrics.insert("degradedReason".into(), json!(reason));
     }
+    if let Some(reason) = &health.multiplier_plan_refusal {
+        metrics.insert(
+            "multiplier".into(),
+            json!({"state": "retrying", "reason": reason}),
+        );
+    }
     metrics.insert("capacityRuntime".into(), health.capacity_runtime.clone());
     metrics.insert(
         "spendLastAttemptMs".into(),
@@ -1638,19 +1644,26 @@ mod tests {
             degraded_reason: None,
             capacity_runtime: Value::Null,
             spend_last_attempt_ms: Some(1),
+            multiplier_plan_refusal: Some("plan.prices refused".into()),
         });
         assert!(
             healthy.get("degradedReason").is_none(),
             "a healthy report must omit degradedReason, not send null: {healthy}"
         );
         assert_eq!(healthy["spendLastAttemptMs"], 1);
+        assert_eq!(
+            healthy["multiplier"],
+            json!({"state":"retrying","reason":"plan.prices refused"})
+        );
         let degraded = health_metrics(&Health {
             status: SpendHealth::Degraded,
             degraded_reason: Some("ingest_freshness_unavailable".into()),
             capacity_runtime: Value::Null,
             spend_last_attempt_ms: None,
+            multiplier_plan_refusal: None,
         });
         assert_eq!(degraded["degradedReason"], "ingest_freshness_unavailable");
+        assert!(degraded.get("multiplier").is_none());
     }
     use cortexkit_role_llm_runner::watermark::{WatermarkReply, NOT_A_READ_SOURCE};
     use subc_protocol::{

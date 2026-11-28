@@ -64,6 +64,7 @@ struct Inner {
     projection: RwLock<ProjectionSnapshot>,
     projection_degraded: RwLock<Option<String>>,
     spend_last_attempt_ms: Mutex<Option<i64>>,
+    multiplier_plan_refusal: Mutex<Option<String>>,
     crash: tokio::sync::watch::Sender<Option<String>>,
     /// Last observed store presence per source, kept after an absent store deletes
     /// its runtime row so the change is logged only once.
@@ -334,6 +335,7 @@ impl SharedState {
             producer_degraded: RwLock::new(BTreeMap::new()),
             projection_degraded: RwLock::new(None),
             spend_last_attempt_ms: Mutex::new(None),
+            multiplier_plan_refusal: Mutex::new(None),
             projection: RwLock::new(ProjectionSnapshot {
                 source_runtime: Vec::new(),
                 capacity_runtime: None,
@@ -835,6 +837,14 @@ impl SharedState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(at_ms);
     }
 
+    pub(crate) fn note_multiplier_plan_refusal(&self, reason: Option<String>) {
+        *self
+            .0
+            .multiplier_plan_refusal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = reason;
+    }
+
     pub(crate) fn mark_producer_degraded(&self, source_key: &str, reason: String) {
         self.0
             .producer_degraded
@@ -1089,6 +1099,7 @@ pub struct Health {
     pub degraded_reason: Option<String>,
     pub capacity_runtime: Value,
     pub spend_last_attempt_ms: Option<i64>,
+    pub multiplier_plan_refusal: Option<String>,
 }
 
 /// PublicProjection::health distinguishes healthy spend ingestion from
@@ -1233,6 +1244,13 @@ impl PublicProjection {
                         .filter_map(|source| source.last_success_ms)
                         .max()
                 }),
+            multiplier_plan_refusal: self
+                .0
+                 .0
+                .multiplier_plan_refusal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
         }
     }
 }

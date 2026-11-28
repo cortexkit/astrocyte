@@ -1,12 +1,14 @@
 //! Daily multiplier observations and rate timeline retries are separate from loop scheduling.
 
 use super::*;
+use astrocyte_core::catalog_client::CatalogCallError;
 use astrocyte_core::multiplier::{
     pools,
     provider_day::{self, ProviderDay},
 };
-use fusiform_protocol::PlanPricesRequest;
+use fusiform_protocol::{PlanPricesRequest, PlanPricesResponse};
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 pub(super) const DAY_MS: i64 = 86_400_000;
 /// Each observation covers the seven UTC days that end at the day boundary.
@@ -20,10 +22,10 @@ const MULTIPLIER_SOURCE_WAIT_MS: i64 = 2 * 3_600_000;
 /// over the trailing seven days. Missing provider days are retried for the seven
 /// most recent completed UTC days, oldest first.
 ///
-/// A computation failure writes nothing and is retried on every later tick
-/// until recorded or outside the look-back. The provider-day row makes retries
-/// idempotent, even across restarts or for a day with no pools. A failure is
-/// logged once per day and reason; a configuration-only failure once per reason.
+/// A computation failure writes nothing. A refusal of the dated plan-price
+/// request backs off for all days; other failures are retried on later ticks.
+/// The provider-day row makes retries idempotent, even across restarts or for
+/// a day with no pools.
 pub(crate) struct MultiplierStage {
     pub(super) plan_prices: Option<Arc<dyn PlanPriceSource>>,
     process_started_at_ms: i64,
@@ -32,12 +34,55 @@ pub(crate) struct MultiplierStage {
     /// Provider, day (`None` for configuration-only failures), and reason.
     /// Keep every reason so interleaved retries of missed days do not repeat logs.
     failure_logged: BTreeSet<(String, Option<String>, String)>,
+    dated_plan_backoff: Option<DatedPlanBackoff>,
     /// The rates version whose model timelines are still being read, set
     /// when a full tick's pass ran out of time. Passes then continue between
     /// ticks until every model is read.
     pub(super) rates_pending: Option<i64>,
     /// Models whose last timeline read failed, and when to try them again.
     pub(super) rate_backoff: RateBackoff,
+}
+
+struct DatedPlanBackoff {
+    reason: String,
+    delay: Duration,
+    retry_at: Instant,
+}
+
+impl DatedPlanBackoff {
+    const FIRST: Duration = Duration::from_secs(60);
+    const MAX: Duration = Duration::from_secs(10 * 60);
+
+    /// A `bad_request` refusal from Fusiform applies to every day because the
+    /// dated request is well-formed. Classify it by code, not by message text.
+    fn observe(
+        backoff: &mut Option<Self>,
+        state: &SharedState,
+        now: Instant,
+        error: Option<&CatalogCallError>,
+    ) -> bool {
+        let Some(error) = error.filter(|error| error.code == "bad_request") else {
+            if backoff.take().is_some() {
+                state.note_multiplier_plan_refusal(None);
+            }
+            return false;
+        };
+        let reason = format!("plan.prices: {}: {}", error.code, error.message);
+        let delay = match backoff {
+            Some(old) if old.reason == reason => (old.delay * 2).min(Self::MAX),
+            _ => {
+                tracing::warn!(target: "multiplier", %reason, "dated plan prices refused; retrying with backoff");
+                state.note_multiplier_plan_refusal(Some(reason.clone()));
+                Self::FIRST
+            }
+        };
+        *backoff = Some(Self {
+            reason,
+            delay,
+            retry_at: now + delay,
+        });
+        true
+    }
 }
 
 /// Failed timeline reads wait before they are tried again. The price catalog
@@ -106,6 +151,7 @@ impl MultiplierStage {
             process_started_at_ms,
             recorded: BTreeSet::new(),
             failure_logged: BTreeSet::new(),
+            dated_plan_backoff: None,
             rates_pending: None,
             rate_backoff: RateBackoff::default(),
         }
@@ -168,6 +214,17 @@ impl MultiplierStage {
         now_ms: i64,
         stop: &AtomicBool,
     ) {
+        self.tick_days_at(state, catalog_pending, now_ms, stop, Instant::now());
+    }
+
+    fn tick_days_at(
+        &mut self,
+        state: &SharedState,
+        catalog_pending: bool,
+        now_ms: i64,
+        stop: &AtomicBool,
+        now: Instant,
+    ) {
         // A newly ingested model needs a timeline even when the catalog has
         // not moved. Only status RPCs are wake/backstop-driven; local model
         // discovery and unread timelines still advance on every full tick.
@@ -179,6 +236,13 @@ impl MultiplierStage {
                     None
                 }
             };
+        }
+        if self
+            .dated_plan_backoff
+            .as_ref()
+            .is_some_and(|wait| wait.retry_at > now)
+        {
+            return;
         }
         let interval_end_ms = now_ms - now_ms.rem_euclid(DAY_MS);
         // The seven days the look-back covers, oldest first, each with the
@@ -269,15 +333,29 @@ impl MultiplierStage {
                         continue;
                     }
                 };
-                match record_multiplier_day(
+                let mut blocked = false;
+                let outcome = record_multiplier_day(
                     state,
-                    self.plan_prices.as_deref(),
+                    |request| {
+                        read_plan_prices(self.plan_prices.as_deref(), request, |error| {
+                            blocked = DatedPlanBackoff::observe(
+                                &mut self.dated_plan_backoff,
+                                state,
+                                now,
+                                error,
+                            );
+                        })
+                    },
                     provider_day,
                     now_ms,
                     mode,
                     catalog_pending,
                     stop,
-                ) {
+                );
+                if blocked {
+                    return;
+                }
+                match outcome {
                     Ok(DailyOutcome::Stopped) => return,
                     Ok(DailyOutcome::Deferred) => continue,
                     Ok(DailyOutcome::Recorded(observations)) => {
@@ -535,7 +613,7 @@ enum DailyOutcome {
 
 fn record_multiplier_day(
     state: &SharedState,
-    plan_prices: Option<&dyn PlanPriceSource>,
+    plan_prices: impl FnOnce(PlanPricesRequest) -> Result<PlanPricesResponse, DayError>,
     day: ProviderDay<'_>,
     snapshot_at_ms: i64,
     mode: DayMode,
@@ -543,7 +621,7 @@ fn record_multiplier_day(
     stop: &AtomicBool,
 ) -> Result<DailyOutcome, DayFailure> {
     let (version, observations) =
-        match compute_multiplier_day(state, plan_prices, day, snapshot_at_ms, mode) {
+        match compute_multiplier_day_with(state, plan_prices, day, snapshot_at_ms, mode) {
             Ok(calculation) => calculation,
             Err(error) if catalog_pending && error.code == "catalog_unavailable" => {
                 return Ok(DailyOutcome::Deferred);
@@ -626,21 +704,55 @@ impl DayMode {
     }
 }
 
-/// Capture the whole provider day before reading any served facts. Every pool
-/// uses the same readings, vault plans and traffic, including the measurements.
+fn read_plan_prices(
+    source: Option<&dyn PlanPriceSource>,
+    request: PlanPricesRequest,
+    observe: impl FnOnce(Option<&CatalogCallError>),
+) -> Result<PlanPricesResponse, DayError> {
+    let source = source.ok_or_else(|| DayError {
+        code: "plan_prices_unavailable".into(),
+        message: "plan prices are needed and fusiform is not configured".into(),
+        needs_config: true,
+    })?;
+    let reply = source.plan_prices(request);
+    observe(reply.as_ref().err());
+    reply.map_err(|error| {
+        DayError::from(multiplier_refusal(multiplier::MultiplierError::PlanPrices(
+            format!("plan.prices: {}: {}", error.code, error.message),
+        )))
+    })
+}
+
+type DayCalculation = (
+    provider_day::ProviderDayVersion,
+    Vec<multiplier::Observation>,
+);
+
 fn compute_multiplier_day(
     state: &SharedState,
     plan_prices: Option<&dyn PlanPriceSource>,
     day: ProviderDay<'_>,
     snapshot_at_ms: i64,
     mode: DayMode,
-) -> Result<
-    (
-        provider_day::ProviderDayVersion,
-        Vec<multiplier::Observation>,
-    ),
-    DayError,
-> {
+) -> Result<DayCalculation, DayError> {
+    compute_multiplier_day_with(
+        state,
+        |request| read_plan_prices(plan_prices, request, |_| {}),
+        day,
+        snapshot_at_ms,
+        mode,
+    )
+}
+
+/// Capture the whole provider day before asking the catalog for plan prices and
+/// model rates. All pools use the same quota readings, plans and usage records.
+fn compute_multiplier_day_with(
+    state: &SharedState,
+    plan_prices: impl FnOnce(PlanPricesRequest) -> Result<PlanPricesResponse, DayError>,
+    day: ProviderDay<'_>,
+    snapshot_at_ms: i64,
+    mode: DayMode,
+) -> Result<DayCalculation, DayError> {
     let (version, capture, stale_sources) = state
         .with_read_op(|conn| {
             if matches!(mode, DayMode::SourceRepair) {
@@ -699,21 +811,10 @@ fn compute_multiplier_day(
     let Some(capture) = capture else {
         return Ok((version, Vec::new()));
     };
-    let plan_prices = plan_prices.ok_or_else(|| DayError {
-        code: "plan_prices_unavailable".into(),
-        message: "plan prices are needed and fusiform is not configured".into(),
-        needs_config: true,
+    let served = plan_prices(PlanPricesRequest {
+        provider_id: None,
+        at_ms: Some(day.interval_end_ms),
     })?;
-    let served = plan_prices
-        .plan_prices(PlanPricesRequest {
-            provider_id: None,
-            at_ms: Some(day.interval_end_ms),
-        })
-        .map_err(|error| {
-            DayError::from(multiplier_refusal(multiplier::MultiplierError::PlanPrices(
-                format!("plan.prices: {}: {}", error.code, error.message),
-            )))
-        })?;
     let planned = pools::plan_pools(&capture.readings, &served.quota_pools);
     let models = capture.models_for_pools(&planned);
     let subset_models = capture.models_for_subsets(&planned);
@@ -898,6 +999,7 @@ mod multiplier_stage_tests {
         plan_instants: std::sync::Mutex<Vec<Option<i64>>>,
         quota_pools: std::sync::Mutex<Vec<QuotaPoolWire>>,
         future_plan_price: AtomicBool,
+        dated_plan_refusal: std::sync::Mutex<Option<&'static str>>,
         plan_prices_fail: std::sync::atomic::AtomicBool,
         input_rate_units: std::sync::atomic::AtomicI64,
         unrecognized_key: std::sync::atomic::AtomicBool,
@@ -923,6 +1025,7 @@ mod multiplier_stage_tests {
                 plan_instants: std::sync::Mutex::default(),
                 quota_pools: std::sync::Mutex::default(),
                 future_plan_price: AtomicBool::new(false),
+                dated_plan_refusal: std::sync::Mutex::default(),
                 plan_prices_fail: std::sync::atomic::AtomicBool::new(plan_prices_fail),
                 input_rate_units: std::sync::atomic::AtomicI64::new(10_000_000_000),
                 unrecognized_key: std::sync::atomic::AtomicBool::new(false),
@@ -1098,6 +1201,13 @@ mod multiplier_stage_tests {
         ) -> Result<PlanPricesResponse, CatalogCallError> {
             self.plan_calls.fetch_add(1, Ordering::SeqCst);
             self.plan_instants.lock().unwrap().push(request.at_ms);
+            if let Some(message) = *self.dated_plan_refusal.lock().unwrap() {
+                assert!(request.at_ms.is_some());
+                return Err(CatalogCallError {
+                    code: "bad_request".into(),
+                    message: message.into(),
+                });
+            }
             if self.plan_prices_fail.load(Ordering::SeqCst) {
                 return Err(CatalogCallError {
                     code: "unavailable".into(),
@@ -1912,6 +2022,104 @@ mod multiplier_stage_tests {
             fusiform.plan_calls.load(Ordering::SeqCst),
             21,
             "recorded days are not recomputed"
+        );
+    }
+
+    #[test]
+    fn dated_plan_price_bad_request_backs_off_across_provider_days() {
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        struct Warnings(Arc<AtomicUsize>);
+        impl Subscriber for Warnings {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.target() == "multiplier" && *metadata.level() == Level::WARN
+            }
+            fn event(&self, event: &Event<'_>) {
+                if self.enabled(event.metadata()) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state, &directory);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        seed_usage(&state);
+        *fusiform.dated_plan_refusal.lock().unwrap() =
+            Some("dated plan.prices requires store mode");
+        let mut stage = MultiplierStage::new(Some(fusiform.clone()));
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(Warnings(warnings.clone()));
+        let health_status = state.public_projection().health(NOW).status;
+        stage.tick(&state, false, NOW);
+        let stop = AtomicBool::new(false);
+        let wait = stage.dated_plan_backoff.as_ref().unwrap();
+        stage.tick_days_at(
+            &state,
+            false,
+            NOW,
+            &stop,
+            wait.retry_at - Duration::from_secs(1),
+        );
+        assert_eq!(fusiform.plan_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(warnings.load(Ordering::SeqCst), 1);
+        let health = state.public_projection().health(NOW);
+        assert_eq!(health.status, health_status);
+        assert_eq!(
+            health.multiplier_plan_refusal.as_deref(),
+            Some("plan.prices: bad_request: dated plan.prices requires store mode")
+        );
+        assert!(current_day_observations(&state).is_empty());
+
+        for seconds in [120, 240, 480, 600, 600] {
+            let retry_at = stage.dated_plan_backoff.as_ref().unwrap().retry_at;
+            stage.tick_days_at(&state, false, NOW, &stop, retry_at);
+            assert_eq!(
+                stage.dated_plan_backoff.as_ref().unwrap().delay,
+                Duration::from_secs(seconds)
+            );
+        }
+        assert_eq!(fusiform.plan_calls.load(Ordering::SeqCst), 6);
+        assert_eq!(warnings.load(Ordering::SeqCst), 1);
+
+        *fusiform.dated_plan_refusal.lock().unwrap() =
+            Some("server cannot serve this dated request");
+        let retry_at = stage.dated_plan_backoff.as_ref().unwrap().retry_at;
+        stage.tick_days_at(&state, false, NOW, &stop, retry_at);
+        assert_eq!(warnings.load(Ordering::SeqCst), 2);
+        let wait = stage.dated_plan_backoff.as_ref().unwrap();
+        assert_eq!(wait.delay, DatedPlanBackoff::FIRST);
+        assert_eq!(
+            state
+                .public_projection()
+                .health(NOW)
+                .multiplier_plan_refusal
+                .as_deref(),
+            Some("plan.prices: bad_request: server cannot serve this dated request")
+        );
+
+        *fusiform.dated_plan_refusal.lock().unwrap() = None;
+        stage.tick_days_at(&state, false, NOW, &stop, wait.retry_at);
+        assert!(stage.dated_plan_backoff.is_none());
+        assert_eq!(warnings.load(Ordering::SeqCst), 2);
+        assert!(state
+            .public_projection()
+            .health(NOW)
+            .multiplier_plan_refusal
+            .is_none());
+        assert_eq!(
+            current_day_observations(&state),
+            [("codex".into(), DAY.into(), 10_000_000)]
         );
     }
 
