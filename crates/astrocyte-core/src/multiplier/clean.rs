@@ -414,8 +414,9 @@ pub(super) fn measure_pool(
         }),
     )?;
     row.multiplier = usage.ratio(quota.subscription_nanos);
-    row.fee_multiplier =
-        measure_usage(fee_calls, token_interval, &lookup)?.ratio(quota.fee_paid_nanos);
+    let fee_usage = measure_usage(fee_calls, token_interval, &lookup)?;
+    row.fee_api_nanos = Some(fee_usage.api_nanos);
+    row.fee_multiplier = fee_usage.ratio(quota.fee_paid_nanos);
     row.tokens = usage.tokens;
     row.api_nanos = usage.api_nanos;
     row.api_nanos_by_model = usage.api_nanos_by_model;

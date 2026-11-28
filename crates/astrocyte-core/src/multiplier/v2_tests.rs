@@ -617,12 +617,10 @@ fn v2_antigravity_drops_only_the_frozen_wrong_vault_history() {
     assert_eq!(measured.readings, 3);
 }
 
-#[test]
-fn v2_fee_ratio_counts_calls_in_every_hour_but_quota_ratio_only_clean_ones() {
-    let conn = conn();
+fn pool_with_calls_in_clean_and_excluded_hours(conn: &Connection) -> Observation {
     for minute in (0..=48 * 60).step_by(5) {
         reset_reading(
-            &conn,
+            conn,
             "acct",
             minute * 60_000,
             f64::from(i32::try_from(minute).unwrap()) / 60.0,
@@ -630,7 +628,7 @@ fn v2_fee_ratio_counts_calls_in_every_hour_but_quota_ratio_only_clean_ones() {
         );
     }
     v2_event(
-        &conn,
+        conn,
         "priced",
         Some("acct"),
         "m",
@@ -645,18 +643,24 @@ fn v2_fee_ratio_counts_calls_in_every_hour_but_quota_ratio_only_clean_ones() {
     )
     .unwrap();
     v2_event(
-        &conn,
+        conn,
         "unclean",
         Some("acct"),
-        "m",
+        "excluded-model",
         21 * HOUR_MS,
         Some(1_000_000),
     );
-    let row = calibration_pool_row(
-        &conn,
+    calibration_pool_row(
+        conn,
         48 * HOUR_MS,
-        &rates_for(&[("openai", "m")], 100, None),
-    );
+        &rates_for(&[("openai", "m"), ("openai", "excluded-model")], 100, None),
+    )
+}
+
+#[test]
+fn v2_fee_ratio_counts_calls_in_every_hour_but_quota_ratio_only_clean_ones() {
+    let conn = conn();
+    let row = pool_with_calls_in_clean_and_excluded_hours(&conn);
     assert_eq!(
         row.api_nanos, 100,
         "the quota side counts only the clean call"
@@ -666,6 +670,27 @@ fn v2_fee_ratio_counts_calls_in_every_hour_but_quota_ratio_only_clean_ones() {
         (fee - 200.0 / row.fee_paid_nanos as f64).abs() < 1e-12,
         "fee ratio {fee} must count both calls against {} nanos",
         row.fee_paid_nanos
+    );
+}
+
+#[test]
+fn v2_report_shows_fee_ratio_api_nanos() {
+    let mut conn = conn();
+    let row = pool_with_calls_in_clean_and_excluded_hours(&conn);
+    let tx = conn.transaction().unwrap();
+    record_one(&tx, &row);
+    tx.commit().unwrap();
+
+    let report = latest_report(&conn);
+    let row = &report["series"][0];
+    assert_eq!(row["api_nanos"], 100);
+    let fee = row["fee_multiplier"].as_f64().expect("fee ratio");
+    let paid = row["fee_paid_nanos"].as_f64().expect("fee paid");
+    assert!((fee * paid - 200.0).abs() < 1e-9);
+    assert_eq!(
+        row["fee_api_nanos"], 200,
+        "the reported clean-hour value ({}) is not the fee ratio numerator",
+        row["api_nanos"]
     );
 }
 

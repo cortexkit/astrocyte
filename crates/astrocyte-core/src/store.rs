@@ -540,6 +540,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 75,
         statements: migrations::v60_v79::V75,
     },
+    Migration {
+        version: 76,
+        statements: migrations::v60_v79::V76,
+    },
 ];
 
 #[cfg(test)]
@@ -3363,6 +3367,40 @@ mod tests {
             )?,
         };
         Ok(conn.last_insert_rowid())
+    }
+
+    #[test]
+    fn schema_v76_leaves_existing_fee_api_nanos_unrecorded() {
+        let (_directory, store) = migration_store();
+        let (previous, _) = migration_parts(76);
+        store.migrate("astrocyte", previous).unwrap();
+        let before = store
+            .with_conn(|conn| {
+                insert_multiplier_row(conn, "codex", "2026-09-25", Some(None))?;
+                Ok(table_rows(conn, "multiplier_observation"))
+            })
+            .unwrap();
+
+        let outcome = store
+            .migrate("astrocyte", &MIGRATIONS[..=previous.len()])
+            .unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, 76));
+        store
+            .with_conn(|conn| {
+                let after = table_rows(conn, "multiplier_observation");
+                assert_eq!(before.len(), 1);
+                assert_eq!(after.len(), 1);
+                assert_eq!(after[0].len(), before[0].len() + 1);
+                assert_eq!(&after[0][..before[0].len()], &before[0]);
+                let fee_api_nanos = conn.query_row(
+                    "SELECT fee_api_nanos FROM multiplier_observation",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?;
+                assert_eq!(fee_api_nanos, None);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// Version 16 rebuilds multiplier_observation with a `supersedes` column.

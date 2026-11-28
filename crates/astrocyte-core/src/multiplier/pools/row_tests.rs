@@ -367,6 +367,7 @@ fn unmeasured_pools_store_placeholders_even_with_rising_counters_and_unpriced_ca
             .find(|row| row["window_pool_key"] == key)
             .unwrap();
         let mut expected = measured.clone();
+        expected.as_object_mut().unwrap().remove("fee_api_nanos");
         expected["observation_id"] = actual["observation_id"].clone();
         expected["window_pool_key"] = json!(key);
         expected["pool_id"] = json!(id);

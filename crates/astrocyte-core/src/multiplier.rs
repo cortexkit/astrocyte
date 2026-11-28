@@ -1034,6 +1034,10 @@ pub struct Observation {
     /// Unsupported units are listed in `unpriced_tokens`.
     pub tokens: RoleTokens,
     pub api_nanos: i64,
+    /// What the pool's calls would cost at API list rates across the whole fee
+    /// window, including hours excluded from the quota ratio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_api_nanos: Option<i64>,
     pub api_nanos_by_model: Vec<ModelLine>,
     pub unpriced_tokens: Vec<UnpricedTokens>,
     /// In-scope tokens outside the span of quota readings: no measured quota
@@ -1561,10 +1565,10 @@ fn insert_row(
             fee_multiplier, supersedes, plan, routing_eligible, eligibility_reasons,
             clean_hours_share, saturated_share, gap_share, unpriced_share, unconfigured_accounts, source_backlog,
             unattributed_event_share, zero_measurement_events, missing_quantity_events,
-            pool_scope, pool_models, pool_models_at_ms, pool_member_models, catalog_provider
+            pool_scope, pool_models, pool_models_at_ms, pool_member_models, catalog_provider, fee_api_nanos
         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,
                   ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,
-                   ?50,?51,?52,?53,?54)",
+                   ?50,?51,?52,?53,?54,?55)",
         params![
             observation.quota_provider,
             observation.observation_day,
@@ -1620,6 +1624,7 @@ fn insert_row(
             observation.pool_models_at_ms,
             observation.pool_member_models.as_ref().map(to_json).transpose()?,
             observation.catalog_provider,
+            observation.fee_api_nanos,
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -1821,6 +1826,7 @@ fn observation_rows(
         for (index, name) in names.iter().enumerate() {
             use rusqlite::types::ValueRef;
             let value = match row.get_ref(index)? {
+                ValueRef::Null if name == "fee_api_nanos" => continue,
                 ValueRef::Null => Value::Null,
                 ValueRef::Integer(value)
                     if name == "low_resolution" || name == "routing_eligible" =>

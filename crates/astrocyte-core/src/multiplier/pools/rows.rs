@@ -144,6 +144,7 @@ pub(in crate::multiplier) fn empty_row(
         catalog_provider: pool.catalog_provider.map(str::to_owned),
         tokens: RoleTokens::default(),
         api_nanos: 0,
+        fee_api_nanos: None,
         api_nanos_by_model: Vec::new(),
         unpriced_tokens: Vec::new(),
         tokens_outside_quota_coverage: 0,

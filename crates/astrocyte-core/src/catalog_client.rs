@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use fusiform_protocol::{
@@ -195,6 +195,7 @@ pub struct CatalogClient {
     connection: Arc<dyn CatalogConnection>,
     history_start_ms: Arc<AtomicI64>,
     deadline: Option<Instant>,
+    pricing_history_check: Option<Arc<OnceLock<Result<(), CatalogClientError>>>>,
 }
 
 impl CatalogClientError {
@@ -232,11 +233,37 @@ impl CatalogClient {
             connection,
             history_start_ms: Arc::new(AtomicI64::new(history_start_ms)),
             deadline: None,
+            pricing_history_check: None,
         }
     }
 
     pub fn history_start_ms(&self) -> i64 {
         self.history_start_ms.load(Ordering::Relaxed)
+    }
+
+    /// Share one on-demand history check across a ledger pricing pass. A failed
+    /// check is also shared so the pass cannot record charges from a stale cutoff.
+    pub fn for_pricing_pass(&self) -> Self {
+        Self {
+            pricing_history_check: Some(Arc::new(OnceLock::new())),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn get_for_pricing(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        at_ms: i64,
+    ) -> Result<CatalogLookup, CatalogClientError> {
+        if at_ms < self.history_start_ms() {
+            let refresh = || self.read_status().map(|_| ());
+            match &self.pricing_history_check {
+                Some(check) => check.get_or_init(refresh).clone()?,
+                None => refresh()?,
+            }
+        }
+        self.get(provider_id, model_id, at_ms)
     }
 
     /// All calls through this clone share one deadline, including retries.
@@ -268,20 +295,24 @@ impl CatalogClient {
     /// timeline after each one. A fusiform too old to serve `rates_version`
     /// reports 0, so then this falls back to `catalog_version`.
     pub fn rates_version(&self) -> Result<i64, CatalogClientError> {
-        self.connection
+        let status = self.read_status()?;
+        Ok(i64::try_from(status.rates_version)
+            .ok()
+            .filter(|version| *version > 0)
+            .unwrap_or(status.catalog_version))
+    }
+
+    fn read_status(&self) -> Result<StatusResponse, CatalogClientError> {
+        let status = self
+            .connection
             .catalog_status_with_timeout(StatusRequest::default(), self.remaining()?)
-            .map(|status| {
-                // A catalog may backfill history while this client stays connected.
-                // Share the refreshed cutoff with pricing and deadline-scoped clones.
-                if let Some(boundary) = status.history_begins_at_ms {
-                    self.history_start_ms.store(boundary, Ordering::Relaxed);
-                }
-                i64::try_from(status.rates_version)
-                    .ok()
-                    .filter(|version| *version > 0)
-                    .unwrap_or(status.catalog_version)
-            })
-            .map_err(CatalogClientError::Call)
+            .map_err(CatalogClientError::Call)?;
+        // A catalog can backfill history while this client stays connected.
+        // Keep the discovered cutoff when an older catalog omits the boundary.
+        if let Some(boundary) = status.history_begins_at_ms {
+            self.history_start_ms.store(boundary, Ordering::Relaxed);
+        }
+        Ok(status)
     }
 
     pub fn history(

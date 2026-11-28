@@ -18,6 +18,10 @@ use std::{
 
 const DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
+    "/test-vectors/spend-multiplier-report-v3"
+);
+const V2_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
     "/test-vectors/spend-multiplier-report-v2"
 );
 const HOUR: i64 = 3_600_000;
@@ -195,6 +199,7 @@ fn seed(state: &SharedState, plan: &Plan, ends: &[i64], legacy: bool) {
                 assert_eq!(rows.len(), 1);
                 rows[0].pool_scope = None;
                 rows[0].catalog_provider = None;
+                rows[0].fee_api_nanos = None;
                 insert_observation_in_tx(&tx, &rows[0]).unwrap();
             } else {
                 let day = utc_day(end).unwrap();
@@ -235,6 +240,20 @@ fn pin_or_export(name: &str, bytes: &[u8], export_to: Option<&Path>) {
     }
 }
 
+#[test]
+fn multiplier_report_vectors_keep_published_v2_checksums() {
+    let manifest = std::fs::read_to_string(format!("{V2_DIR}/SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(manifest.as_bytes())),
+        "d7c7cba095cfe8da67352de2e9c8cad60383542f6888faf7039e32386373114c"
+    );
+    for line in manifest.lines() {
+        let (hash, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(format!("{V2_DIR}/{name}")).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), hash, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn multiplier_report_vectors_pin_real_dispatch_and_checksums() {
     use futures_util::TryStreamExt;
@@ -266,6 +285,7 @@ async fn multiplier_report_vectors_pin_real_dispatch_and_checksums() {
     assert_eq!(legacy_row["pool_id"], "primary");
     assert!(legacy_row["pool_scope"].is_null());
     assert!(legacy_row["catalog_provider"].is_null());
+    assert!(legacy_row.get("fee_api_nanos").is_none());
 
     bus_publications::publish_multiplier(&state);
     let bus = bus_publications::tests::TestBus::start(&state).await;
@@ -371,6 +391,7 @@ async fn multiplier_report_vectors_pin_real_dispatch_and_checksums() {
             assert_eq!(row["pool_scope"], "subset");
             assert!(row["pool_models"].is_null());
             assert!(row["multiplier"].is_null());
+            assert!(row.get("fee_api_nanos").is_none());
             assert!(last_eligible.is_none());
         } else {
             assert_eq!(
@@ -381,6 +402,8 @@ async fn multiplier_report_vectors_pin_real_dispatch_and_checksums() {
             let eligible = last_eligible.unwrap();
             assert_eq!(eligible["day"], row["observation_day"]);
             assert_eq!(eligible["multiplier"], row["multiplier"]);
+            assert!(row["fee_api_nanos"].as_i64().unwrap() > 0);
+            assert!(row.get("fee_api_nanos_by_model").is_none());
         }
     }
     let mut vectors = BTreeMap::from([

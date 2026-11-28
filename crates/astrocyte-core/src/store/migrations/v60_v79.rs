@@ -680,3 +680,7 @@ WHERE state='built' AND kind=0 AND hour_number IN (
                     AND m.unit='token' AND m.quantity_units>0)
 );
 "#;
+
+pub(in crate::store) const V76: &str = r#"
+ALTER TABLE multiplier_observation ADD COLUMN fee_api_nanos INTEGER;
+"#;

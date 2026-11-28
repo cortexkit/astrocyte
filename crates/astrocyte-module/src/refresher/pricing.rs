@@ -491,7 +491,9 @@ fn run_pricing_walk_with_clock(
     walk: &mut PricingWalk,
     now: &dyn Fn() -> std::time::Instant,
 ) -> Result<PricingPass, String> {
-    let catalog = state.catalog_client();
+    let catalog = state
+        .catalog_client()
+        .map(|catalog| catalog.for_pricing_pass());
     let budget = walk.budget;
     let group_events = budget.group_events.max(1);
     let mut pass = PricingPass::default();
@@ -775,7 +777,7 @@ pub(super) mod tests {
     use crate::state::test_state;
     use astrocyte_core::catalog_client::CatalogCallError;
     use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicI64, AtomicUsize};
 
     fn assert_path_origin(operator: bool, expected: &str) {
         let state = test_state();
@@ -1677,6 +1679,120 @@ pub(super) mod tests {
         assert_eq!(price_unpriced_events(&state, 2, &NEVER_STOP).unwrap(), 1);
         assert!(priced_charge_rows(&state) > 0);
         assert!(queued_event_ids(&state).is_empty());
+    }
+
+    struct CatalogWithHistoryBoundary {
+        boundary: AtomicI64,
+        status_calls: AtomicUsize,
+        refuse_status: AtomicBool,
+        rates: LateCatalog,
+    }
+
+    impl CatalogWithHistoryBoundary {
+        fn install(state: &SharedState) -> Arc<Self> {
+            let fake = Arc::new(Self {
+                boundary: AtomicI64::new(500),
+                status_calls: AtomicUsize::new(0),
+                refuse_status: AtomicBool::new(false),
+                rates: LateCatalog::warming(0),
+            });
+            let catalog = CatalogClient::connect(fake.clone()).unwrap();
+            state.install_catalog(Some(catalog)).unwrap();
+            fake.status_calls.store(0, Ordering::SeqCst);
+            fake
+        }
+    }
+
+    impl CatalogConnection for CatalogWithHistoryBoundary {
+        fn catalog_status(
+            &self,
+            _: fusiform_protocol::StatusRequest,
+        ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
+            self.status_calls.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_status.load(Ordering::SeqCst) {
+                return Err(CatalogCallError {
+                    code: "unavailable".into(),
+                    message: "catalog status unavailable".into(),
+                });
+            }
+            Ok(serde_json::from_value(serde_json::json!({
+                "source": "fake", "catalog_version": 1, "model_count": 0, "era_count": 0,
+                "recent_polls": [], "history_begins_at_ms": self.boundary.load(Ordering::SeqCst),
+            }))
+            .unwrap())
+        }
+
+        fn catalog_get(
+            &self,
+            request: CatalogGetRequest,
+        ) -> Result<CatalogGetResponse, CatalogCallError> {
+            let mut response = self.rates.catalog_get(request)?;
+            response
+                .models
+                .get_mut("anthropic/claude")
+                .unwrap()
+                .get_mut("rate.input")
+                .unwrap()["units"] = serde_json::json!(3_000_000);
+            Ok(response)
+        }
+    }
+
+    #[test]
+    fn pricing_pass_checks_catalog_history_once_across_commit_groups() {
+        let state = test_state();
+        let fake = CatalogWithHistoryBoundary::install(&state);
+        let mut walk = PricingWalk::new(PricingBudget {
+            group_events: 2,
+            ..PricingBudget::WHOLE_QUEUE
+        });
+
+        for pass in 1..=2 {
+            let ids: Vec<_> = (0..5).map(|event| format!("old-{pass}-{event}")).collect();
+            for id in &ids {
+                seed_account_event(&state, id, 400, "metered_api", "claude");
+            }
+            let result = run_pricing_walk(&state, 1_000, &NEVER_STOP, &mut walk).unwrap();
+            assert_eq!(result.priced, ids.len());
+            assert_eq!(fake.status_calls.load(Ordering::SeqCst), pass);
+            assert_eq!(fake.rates.calls.load(Ordering::SeqCst), 0);
+            assert!(queued_event_ids(&state).is_empty());
+            for id in ids {
+                let stored = head(&state, &id);
+                assert_eq!(stored.reason.as_deref(), Some("catalog_pre_history"));
+                assert_eq!(stored.charge_nanos, None);
+            }
+        }
+    }
+
+    #[test]
+    fn pricing_pass_retries_pre_history_events_after_status_failure() {
+        let state = test_state();
+        let fake = CatalogWithHistoryBoundary::install(&state);
+        for id in ["deferred-a", "deferred-b"] {
+            seed_account_event(&state, id, 400, "metered_api", "claude");
+        }
+        seed_account_event(&state, "in-history", 600, "metered_api", "claude");
+        fake.boundary.store(300, Ordering::SeqCst);
+        fake.refuse_status.store(true, Ordering::SeqCst);
+        let error = run_pricing_pass(&state, 1_000, &NEVER_STOP).unwrap_err();
+        assert!(error.contains("catalog status unavailable"), "{error}");
+        assert_eq!(fake.status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(priced_charge_rows(&state), 1);
+        assert_eq!(queued_event_ids(&state), ["deferred-a", "deferred-b"]);
+        assert_eq!(head(&state, "in-history").outcome, "priced");
+
+        fake.refuse_status.store(false, Ordering::SeqCst);
+        assert_eq!(
+            run_pricing_pass(&state, 1_001, &NEVER_STOP).unwrap().priced,
+            2
+        );
+        assert_eq!(fake.status_calls.load(Ordering::SeqCst), 2);
+        assert!(queued_event_ids(&state).is_empty());
+        for id in ["deferred-a", "deferred-b"] {
+            let stored = head(&state, id);
+            assert_eq!(stored.outcome, "priced");
+            assert_eq!(stored.charge_nanos, Some(30));
+        }
     }
 
     /// A catalog that runs `action` once, during the lookup for the event that

@@ -671,7 +671,7 @@ fn resolve_reprice_with_catalog(
             None,
         ));
     };
-    match catalog.get(provider, model, occurred_at_ms)? {
+    match catalog.get_for_pricing(provider, model, occurred_at_ms)? {
         CatalogLookup::PreHistory { .. } => Ok(unpriced_all(
             plan,
             UnpricedReason::CatalogPreHistory,
@@ -4386,7 +4386,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_history_event_records_catalog_pre_history_without_network_io() {
+    fn pre_history_event_records_catalog_pre_history_without_a_rate_lookup() {
         let mut conn = conn();
         let event_id = record(
             &mut conn,

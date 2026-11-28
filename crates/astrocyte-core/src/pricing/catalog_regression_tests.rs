@@ -194,6 +194,40 @@ fn catalog_regression_prices_newly_covered_history_after_status_poll() {
 }
 
 #[test]
+fn catalog_regression_prices_newly_covered_history_before_status_poll() {
+    let mut conn = conn();
+    let fake = FakeCatalog::new(BTreeMap::from([("rate.input".into(), rate(9_000_000))]));
+    let catalog = CatalogClient::connect(fake.clone()).unwrap();
+    assert_eq!(catalog.history_start_ms(), 500);
+
+    fake.history_begins_at_ms.store(300, Ordering::SeqCst);
+    let id = record(
+        &mut conn,
+        "newly-covered-history",
+        ChargeBasis::MeteredApi,
+        Some(400),
+        vec![measurement("input", Some(2))],
+    );
+    reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
+
+    let (charge, reason): (Option<i64>, Option<String>) = conn
+        .query_row(
+            "SELECT charge_nanos,unpriced_reason FROM priced_charge",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let dates: Vec<_> = fake
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.at_ms)
+        .collect();
+    assert_eq!((charge, reason, dates), (Some(18), None, vec![Some(400)]));
+}
+
+#[test]
 fn catalog_regression_token_rates_apply_stated_quantity_rules() {
     for (measured, increment, minimum, billed, nanos) in [
         (
