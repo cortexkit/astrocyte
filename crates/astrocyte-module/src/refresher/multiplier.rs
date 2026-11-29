@@ -214,16 +214,19 @@ impl MultiplierStage {
         now_ms: i64,
         stop: &AtomicBool,
     ) {
-        self.tick_days_at(state, catalog_pending, now_ms, stop, Instant::now());
+        self.tick_days_at(state, catalog_pending, now_ms, stop, &Instant::now);
     }
 
+    /// `now` is read when it is needed, not once per tick: the rate refresh
+    /// and earlier days can take long enough that a dated-plan back-off timed
+    /// from the start of the tick would end early.
     fn tick_days_at(
         &mut self,
         state: &SharedState,
         catalog_pending: bool,
         now_ms: i64,
         stop: &AtomicBool,
-        now: Instant,
+        now: &dyn Fn() -> Instant,
     ) {
         // A newly ingested model needs a timeline even when the catalog has
         // not moved. Only status RPCs are wake/backstop-driven; local model
@@ -240,7 +243,7 @@ impl MultiplierStage {
         if self
             .dated_plan_backoff
             .as_ref()
-            .is_some_and(|wait| wait.retry_at > now)
+            .is_some_and(|wait| wait.retry_at > now())
         {
             return;
         }
@@ -341,7 +344,7 @@ impl MultiplierStage {
                             blocked = DatedPlanBackoff::observe(
                                 &mut self.dated_plan_backoff,
                                 state,
-                                now,
+                                now(),
                                 error,
                             );
                         })
@@ -2063,14 +2066,8 @@ mod multiplier_stage_tests {
         let health_status = state.public_projection().health(NOW).status;
         stage.tick(&state, false, NOW);
         let stop = AtomicBool::new(false);
-        let wait = stage.dated_plan_backoff.as_ref().unwrap();
-        stage.tick_days_at(
-            &state,
-            false,
-            NOW,
-            &stop,
-            wait.retry_at - Duration::from_secs(1),
-        );
+        let early = stage.dated_plan_backoff.as_ref().unwrap().retry_at - Duration::from_secs(1);
+        stage.tick_days_at(&state, false, NOW, &stop, &|| early);
         assert_eq!(fusiform.plan_calls.load(Ordering::SeqCst), 1);
         assert_eq!(warnings.load(Ordering::SeqCst), 1);
         let health = state.public_projection().health(NOW);
@@ -2083,7 +2080,7 @@ mod multiplier_stage_tests {
 
         for seconds in [120, 240, 480, 600, 600] {
             let retry_at = stage.dated_plan_backoff.as_ref().unwrap().retry_at;
-            stage.tick_days_at(&state, false, NOW, &stop, retry_at);
+            stage.tick_days_at(&state, false, NOW, &stop, &|| retry_at);
             assert_eq!(
                 stage.dated_plan_backoff.as_ref().unwrap().delay,
                 Duration::from_secs(seconds)
@@ -2095,7 +2092,7 @@ mod multiplier_stage_tests {
         *fusiform.dated_plan_refusal.lock().unwrap() =
             Some("server cannot serve this dated request");
         let retry_at = stage.dated_plan_backoff.as_ref().unwrap().retry_at;
-        stage.tick_days_at(&state, false, NOW, &stop, retry_at);
+        stage.tick_days_at(&state, false, NOW, &stop, &|| retry_at);
         assert_eq!(warnings.load(Ordering::SeqCst), 2);
         let wait = stage.dated_plan_backoff.as_ref().unwrap();
         assert_eq!(wait.delay, DatedPlanBackoff::FIRST);
@@ -2109,7 +2106,8 @@ mod multiplier_stage_tests {
         );
 
         *fusiform.dated_plan_refusal.lock().unwrap() = None;
-        stage.tick_days_at(&state, false, NOW, &stop, wait.retry_at);
+        let retry_at = wait.retry_at;
+        stage.tick_days_at(&state, false, NOW, &stop, &|| retry_at);
         assert!(stage.dated_plan_backoff.is_none());
         assert_eq!(warnings.load(Ordering::SeqCst), 2);
         assert!(state
@@ -2121,6 +2119,38 @@ mod multiplier_stage_tests {
             current_day_observations(&state),
             [("codex".into(), DAY.into(), 10_000_000)]
         );
+    }
+
+    #[test]
+    fn dated_plan_backoff_is_timed_from_the_refusal_not_the_tick_start() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state, &directory);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        seed_usage(&state);
+        *fusiform.dated_plan_refusal.lock().unwrap() =
+            Some("dated plan.prices requires store mode");
+        let mut stage = MultiplierStage::new(Some(fusiform.clone()));
+        let stop = AtomicBool::new(false);
+        // The tick starts at `origin`; the refused plan call finishes 30
+        // seconds later, standing in for a slow rate refresh or earlier days.
+        let origin = Instant::now();
+        let refused_at = origin + Duration::from_secs(30);
+        let clock = || match fusiform.plan_calls.load(Ordering::SeqCst) {
+            0 => origin,
+            _ => refused_at,
+        };
+        stage.tick_days_at(&state, false, NOW, &stop, &clock);
+        assert_eq!(fusiform.plan_calls.load(Ordering::SeqCst), 1);
+        let wait = stage.dated_plan_backoff.as_ref().unwrap();
+        assert_eq!(wait.delay, DatedPlanBackoff::FIRST);
+        assert_eq!(wait.retry_at, refused_at + DatedPlanBackoff::FIRST);
+
+        // One second short of the full delay after the refusal, no retry.
+        let early = refused_at + DatedPlanBackoff::FIRST - Duration::from_secs(1);
+        stage.tick_days_at(&state, false, NOW, &stop, &|| early);
+        assert_eq!(fusiform.plan_calls.load(Ordering::SeqCst), 1);
     }
 
     /// A failure is logged once per day and reason, and a failure only the
