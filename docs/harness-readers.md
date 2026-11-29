@@ -120,12 +120,15 @@ the `opencode` ingestion configuration key.
 
 OpenCode 2 full reads commit an open-row floor alongside the timestamp cursor,
 in `source_runtime` or the declared store's `declared_store_cursor` row. The
-floor bounds JSON discovery of older incomplete calls even after a restart;
-a null floor requires one complete discovery after upgrade. Each sweep takes
-a snapshot of scalar row keys (update time, row ID and assistant flag) rather
-than scanning the unindexed update-time range again for each page. The floor
-includes intervening completed rows until the oldest open call completes,
-becomes quiet for an hour, or its session settles.
+floor is the oldest tracked open call's row ID, or the latest row ID when none
+is open. A partial scan below the cursor keeps the previous floor. The sweep
+pages through assistant rows below the timestamp cursor at
+or above that floor, including completed rows. This picks up calls that finish
+behind the cursor between pages or across a restart; the ledger skips calls it
+has already recorded. A null floor requires one discovery of older incomplete
+calls after upgrade. At and above the cursor, each sweep takes a snapshot of
+scalar row keys (update time, row ID and assistant flag) rather than scanning
+the unindexed update-time range again for each page.
 
 Codex `.jsonl.zst` archives are immutable snapshots, not appendable streams.
 After a verified read, unchanged size, modification time and file identity skip
@@ -258,11 +261,13 @@ Rules that affect what is recorded:
 - OpenCode 2 uses a cheap rowid tail and bounded point lookups for pending rows.
   Only the periodic full pass advances its own durable update-time cursor. Full
   passes run on startup, while backlogged, after detected replacement, and hourly;
-  they also revisit incomplete rows below the cursor because aging alone does not
-  update them. After a paginated sweep, one catch-up scan from the pass's lower
-  bound compares the scalar keys again to find rows that moved into an
-  already-read timestamp range or became assistant rows. The cursor stays at an
-  inclusive replay boundary until those pages are read. If a point lookup in
+  they also revisit assistant rows below the cursor from the open-row floor
+  because aging alone does not update an incomplete row, and a completion can
+  still leave its update time below the cursor. After a paginated sweep, one
+  catch-up scan from the pass's lower bound compares the scalar keys again to
+  find rows that moved into an already-read timestamp range or became assistant
+  rows. The cursor stays at an inclusive replay boundary until those pages are
+  read. If a point lookup in
   catch-up can't find a listed key, the pass leaves coverage pending and saves
   the cursor at or before that key's listed update time, below the high water.
   The next full pass can find the moved row because update times only move

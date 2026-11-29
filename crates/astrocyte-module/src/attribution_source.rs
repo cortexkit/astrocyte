@@ -65,19 +65,9 @@ impl From<CallError> for OpenError {
 
 async fn open_publisher<T, F: Future<Output = Result<T, CallError>>>(
     publisher: Publisher,
-    mut open: impl FnMut(&'static str) -> F,
+    open: impl FnOnce(&'static str) -> F,
 ) -> Result<T, OpenError> {
-    // Prefrontal answers under its new id after its rename and its old id
-    // before it. Try both before concluding that the publisher is absent.
-    let mut failure = OpenError::Absent;
-    for &module in publisher.modules() {
-        match open(module).await.map_err(OpenError::from) {
-            Ok(handle) => return Ok(handle),
-            Err(OpenError::Other) => failure = OpenError::Other,
-            Err(OpenError::Absent) => {}
-        }
-    }
-    Err(failure)
+    open(publisher.module()).await.map_err(OpenError::from)
 }
 
 impl Route {

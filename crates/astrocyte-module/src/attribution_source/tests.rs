@@ -153,27 +153,24 @@ fn attribution_reader_wake_and_open_reset_absence_backoff() {
 }
 
 #[tokio::test]
-async fn attribution_reader_prefrontal_absence_requires_every_module_id() {
+async fn attribution_reader_only_opens_the_current_prefrontal_module_id() {
     let refusal = |code| {
         CallError::Module(
             serde_json::from_value(json!({"code": code, "message": "fixture refusal"})).unwrap(),
         )
     };
-    for (second, expected) in [
-        (Err(error_codes::TARGET_UNAVAILABLE), Err(OpenError::Absent)),
+    for (reply, expected) in [
+        (Err(error_codes::UNKNOWN_MODULE), Err(OpenError::Absent)),
         (Err(error_codes::MODULE_RELOADING), Err(OpenError::Other)),
-        (Ok("legacy route"), Ok("legacy route")),
+        (Ok("current route"), Ok("current route")),
     ] {
         let mut attempted = Vec::new();
         let route = open_publisher(Publisher::Prefrontal, |module| {
             attempted.push(module);
-            std::future::ready(match module {
-                "prefrontal" => Err(refusal(error_codes::UNKNOWN_MODULE)),
-                _ => second.map_err(refusal),
-            })
+            std::future::ready(reply.map_err(refusal))
         })
         .await;
-        assert_eq!(attempted, ["prefrontal", "prefrontal-core"]);
+        assert_eq!(attempted, ["prefrontal"]);
         assert_eq!(route, expected);
     }
 }

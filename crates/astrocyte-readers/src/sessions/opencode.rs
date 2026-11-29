@@ -322,12 +322,16 @@ mod tests {
                     .map(|message| (message.completed_at_ms, message.tokens.output)),
             );
             cursor.ordinal = page.consumed;
-            if finished.is_empty() && cursor.ordinal > 70 {
+            if completed_sweeps == 0 && finished.is_empty() && cursor.ordinal > 70 {
                 crossed_unread_at.get_or_insert(cursor.ordinal);
             }
             floor = page.open_row_floor;
             progress = page.continuation;
             if progress.is_none() {
+                // The follow-up sweep reads the completed row from the open-row
+                // floor again. Only the ledger, not the reader, deduplicates it.
+                assert_eq!(finished, [(Some(70), Some(13))]);
+                finished.clear();
                 completed_sweeps += 1;
                 if completed_sweeps == 2 {
                     break;
@@ -336,10 +340,10 @@ mod tests {
         }
         assert_eq!(completed_sweeps, 2, "include one fresh follow-up sweep");
         assert_eq!(
-            (finished, crossed_unread_at, cursor.ordinal),
-            (vec![(Some(70), Some(13))], None, 200),
-            "expected one finished call and no cursor advance past it before it was read"
+            crossed_unread_at, None,
+            "cursor advanced before the first read"
         );
+        assert_eq!(cursor.ordinal, 200);
     }
 
     #[test]

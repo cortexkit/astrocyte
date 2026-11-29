@@ -18,8 +18,6 @@ use serde_json::Value;
 
 pub const RATE_FACT_PREFIX: &str = "rate.";
 const HISTORY_START_MARKER: &str = "fusiform's history begins at ";
-// Allow for the default 60-second interval plus work between pricing passes.
-const PRICING_HISTORY_REUSE: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogCallError {
@@ -208,7 +206,7 @@ pub struct CatalogClient {
 struct HistoryStatus {
     start_ms: i64,
     rates_version: Option<i64>,
-    pricing_checked_at: Option<Instant>,
+    pricing_checked: bool,
 }
 
 impl CatalogClientError {
@@ -247,7 +245,7 @@ impl CatalogClient {
             history_status: Arc::new(Mutex::new(HistoryStatus {
                 start_ms: history_start_ms,
                 rates_version: None,
-                pricing_checked_at: None,
+                pricing_checked: false,
             })),
             deadline: None,
             pricing_history_check: None,
@@ -266,8 +264,8 @@ impl CatalogClient {
 
     /// Share one on-demand history check across a ledger pricing pass. A failed
     /// check is also shared so the pass cannot record charges from a stale cutoff.
-    /// Later passes reuse a success within `PRICING_HISTORY_REUSE` unless a
-    /// status read finds a different history start or rates version.
+    /// Later passes reuse a success until a status poll finds a different
+    /// history start or rates version.
     /// The lookup that runs the check returns
     /// [`CatalogClientError::PricingHistoryRechecked`] instead of continuing;
     /// the pass resolves that event again once its budget allows another call.
@@ -290,11 +288,7 @@ impl CatalogClient {
                     let mut reread = false;
                     check
                         .get_or_init(|| {
-                            if self
-                                .history_status()
-                                .pricing_checked_at
-                                .is_some_and(|checked| checked.elapsed() < PRICING_HISTORY_REUSE)
-                            {
+                            if self.history_status().pricing_checked {
                                 return Ok(());
                             }
                             reread = true;
@@ -363,12 +357,9 @@ impl CatalogClient {
         if start_ms != history.start_ms || history.rates_version != Some(rates_version) {
             history.start_ms = start_ms;
             history.rates_version = Some(rates_version);
-            history.pricing_checked_at = None;
+            history.pricing_checked = false;
         }
-        if remember_pricing_check {
-            // Start the reuse window after the reply, not before a slow call.
-            history.pricing_checked_at = Some(Instant::now());
-        }
+        history.pricing_checked |= remember_pricing_check;
         Ok(rates_version)
     }
 

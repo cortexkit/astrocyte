@@ -319,25 +319,21 @@ async fn event_wakes_real_nats_denied_catalog_preserves_other_consumers_and_rede
     .unwrap_or_else(|_| panic!("isolated consumers did not finish {}", stage.get()));
 }
 
-/// Prefrontal publishes under `prefrontal-core` until its rename and under
-/// `prefrontal` after it. Either subject wakes the one prefrontal read, whose
-/// stored identity stays `prefrontal-core`.
 #[test]
-fn either_prefrontal_subject_wakes_the_prefrontal_read() {
+fn only_the_current_prefrontal_subject_wakes_the_prefrontal_read() {
     let names = AccountNames::derive("rename").unwrap();
     let sources = PUBLISHERS.map(|publisher| Source::Attribution(publisher.key()));
-    for module in ["prefrontal", "prefrontal-core"] {
-        let subject = names.event_subject(module, "attribution_fact", 1).unwrap();
-        assert_eq!(
-            subject_source(&names, &subject, &sources),
-            Some(Source::Attribution("prefrontal-core")),
-            "{module}"
-        );
-    }
-    let stranger = names
-        .event_subject("prefrontal-corex", "attribution_fact", 1)
+    let subject = names
+        .event_subject("prefrontal", "attribution_fact", 1)
         .unwrap();
-    assert_eq!(subject_source(&names, &stranger, &sources), None);
+    assert_eq!(
+        subject_source(&names, &subject, &sources),
+        Some(Source::Attribution("prefrontal-core"))
+    );
+    for module in ["prefrontal-core", "prefrontal-corex"] {
+        let subject = names.event_subject(module, "attribution_fact", 1).unwrap();
+        assert_eq!(subject_source(&names, &subject, &sources), None, "{module}");
+    }
 }
 
 /// A failed read must not wait out the backstop. After a daemon restart the

@@ -237,15 +237,18 @@ async fn follow_one(
 
 fn subject_source(names: &AccountNames, subject: &str, sources: &[Source]) -> Option<Source> {
     sources.iter().copied().find(|source| {
-        let (modules, event): (&[&str], _) = match source {
-            Source::Media => (&["colliculus"], "usage_recorded"),
-            Source::Catalog => (&["fusiform"], "catalog_changed"),
+        let (module, event) = match source {
+            Source::Media => ("colliculus", "usage_recorded"),
+            Source::Catalog => ("fusiform", "catalog_changed"),
             Source::Attribution(key) => {
-                let publisher = PUBLISHERS
+                let Some(publisher) = PUBLISHERS
                     .into_iter()
-                    .find(|publisher| publisher.key() == *key);
+                    .find(|publisher| publisher.key() == *key)
+                else {
+                    return false;
+                };
                 (
-                    publisher.map_or(&[], |publisher| publisher.modules()),
+                    publisher.module(),
                     if *key == "entorhinal" {
                         "placement_fact"
                     } else {
@@ -254,13 +257,9 @@ fn subject_source(names: &AccountNames, subject: &str, sources: &[Source]) -> Op
                 )
             }
         };
-        // A publisher renamed in place (prefrontal) publishes under either id
-        // during the change; both subjects wake the same read.
-        modules.iter().any(|module| {
-            names
-                .event_subject(module, event, 1)
-                .is_ok_and(|expected| expected == subject)
-        })
+        names
+            .event_subject(module, event, 1)
+            .is_ok_and(|expected| expected == subject)
     })
 }
 

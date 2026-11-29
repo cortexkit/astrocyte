@@ -1373,7 +1373,6 @@ fn declared_consumers() -> Vec<ConsumerRole> {
         "claustrum",
         "colliculus",
         "prefrontal",
-        "prefrontal-core",
         "basal",
         "magic-context",
         "entorhinal",
@@ -1547,10 +1546,10 @@ fn self_signal_declarations() -> Vec<SelfSignalDeclaration> {
     });
     for publisher in astrocyte_core::attribution::Publisher::ALL {
         declarations.push(SelfSignalDeclaration{
-            name:format!("astrocyte-{}-{}",publisher.modules()[0],publisher.read_name().replace('.',"-")),
+            name:format!("astrocyte-{}-{}",publisher.module(),publisher.read_name().replace('.',"-")),
             kind:SelfSignalKind::Poller,effect:SelfSignalEffect::Observe,
             anchored_to:SignalAnchor::FixedInterval,cadence:Some(tick_cadence()),
-            domain:Some(publisher.modules()[0].into()),
+            domain:Some(publisher.module().into()),
             note:Some(format!("{} on each full refresher tick, paging from the durable cursor. Terminal suffixes replay without writes; refusals retry next tick without changing health.",publisher.read_name())),
         });
     }
@@ -2499,16 +2498,7 @@ mod tests {
 
     fn expected_modules(base: &[&str]) -> Vec<String> {
         base.iter()
-            .chain(
-                [
-                    "prefrontal",
-                    "prefrontal-core",
-                    "basal",
-                    "magic-context",
-                    "entorhinal",
-                ]
-                .iter(),
-            )
+            .chain(["prefrontal", "basal", "magic-context", "entorhinal"].iter())
             .map(|name| (*name).into())
             .collect()
     }

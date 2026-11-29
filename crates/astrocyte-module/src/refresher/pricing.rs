@@ -1875,6 +1875,47 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn pricing_makes_progress_when_poll_interval_exceeds_history_reuse() {
+        let state = test_state();
+        let fake = CatalogWithHistoryBoundary::install(&state);
+        let catalog = state.catalog_client().unwrap();
+        seed_account_event(&state, "a-old", 400, "metered_api", "claude");
+        seed_account_event(&state, "b-current", 600, "metered_api", "claude");
+        assert_eq!(queued_event_ids(&state), ["a-old", "b-current"]);
+        let mut walk = PricingWalk::new(PricingBudget::PER_TICK);
+        let poll_interval = Duration::from_secs(180);
+        let origin = std::time::Instant::now();
+        let mut commits = Vec::new();
+
+        for tick in 0..3 {
+            // The regular full-tick status poll still sees the same boundary and version.
+            assert_eq!(catalog.rates_version().unwrap(), 1);
+            let started = origin + poll_interval * tick;
+            let status_before = fake.status_calls.load(Ordering::SeqCst);
+            let now = || {
+                if fake.status_calls.load(Ordering::SeqCst) == status_before {
+                    started
+                } else {
+                    started + Duration::from_secs(6)
+                }
+            };
+            let pass =
+                run_pricing_walk_with_clock(&state, 1_000, &NEVER_STOP, &mut walk, &now).unwrap();
+            commits.push(pass.priced);
+        }
+
+        assert_eq!(
+            queued_event_ids(&state),
+            Vec::<String>::new(),
+            "expected both events to leave the queue; commits={commits:?}, status calls={}, dated calls={}",
+            fake.status_calls.load(Ordering::SeqCst),
+            fake.rates.calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(commits[0], 0, "the first reread spent the tick budget");
+        assert_eq!(fake.status_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
     fn pricing_pass_retries_pre_history_events_after_status_failure() {
         let state = test_state();
         let fake = CatalogWithHistoryBoundary::install(&state);

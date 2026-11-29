@@ -130,7 +130,9 @@ stale, leaving ordinary report rows and keys unchanged. The public attribution p
 
 Scheduled full refreshes page prefrontal, basal and magic-context's
 `attribution.read` and entorhinal's `placement.read`, committing each page with
-its opaque cursor. A terminal null `next` retains the request cursor; unchanged
+its opaque cursor. Routes and event wakes use the current `prefrontal` module
+ID; facts and cursors keep the stored publisher key `prefrontal-core`. A terminal
+null `next` retains the request cursor; unchanged
 replays open no write transaction. Refusals and missing publishers leave cursor
 and health unchanged. Invalid facts, naming violations, cross-publisher subject
 claims and changed bodies for known identifiers go to `set_aside_record`, whose
@@ -482,12 +484,12 @@ A metered event whose model the catalog does not cover is stored `unpriced` with
 `no_catalog_coverage`, including when the catalog refuses the historical read as
 outside its coverage. An event older than the start of Fusiform's price
 history is stored `unpriced` with `catalog_pre_history`. Fusiform can extend
-its history backwards, so before the first such charge in a refresher pass,
-astrocyte checks the history start outside the ledger transaction. A successful
-`catalog.status` reread is reused for up to two minutes, or until a later status
-read sees a different history start or rates version. If a reread fails or
-spends the pass's time budget, the events stay queued; after a slow success the
-next pass can use the result without making the same request. BROCA states a
+its history backwards, so astrocyte checks the history start outside the ledger
+transaction before recording such a charge. It reuses a successful
+`catalog.status` reread until a status poll sees a different history start or
+rates version, regardless of the poll interval. If a reread fails or spends
+the pass's time budget, the events stay queued; after a slow success the next
+pass can use the result without making the same request. BROCA states a
 basis per fact, and callers of `spend.event.ingest` state it in the request. An
 operator changes an event's basis with `spend.basis.correct`; see
 [operations](operations.md).

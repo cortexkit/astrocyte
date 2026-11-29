@@ -43,15 +43,11 @@ impl Publisher {
             Self::Entorhinal => "entorhinal",
         }
     }
-    /// The module ids this publisher may run under, preferred first. Routes
-    /// and bus subjects try each, so one build reads prefrontal before and
-    /// after its rename.
-    pub fn modules(self) -> &'static [&'static str] {
+    /// The current module ID for routes and bus subjects, not the stored key.
+    pub fn module(self) -> &'static str {
         match self {
-            Self::Prefrontal => &["prefrontal", "prefrontal-core"],
-            Self::Basal => &["basal"],
-            Self::MagicContext => &["magic-context"],
-            Self::Entorhinal => &["entorhinal"],
+            Self::Prefrontal => "prefrontal",
+            other => other.key(),
         }
     }
     pub fn read_name(self) -> &'static str {

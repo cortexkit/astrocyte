@@ -41,8 +41,8 @@ pub struct Page {
     pub start_rowid: i64,
     pub through_rowid: i64,
     pub cost: OpenCodeScanCost,
-    /// Work spent discovering incomplete rows below the timestamp cursor.
-    pub incomplete_cost: OpenCodeScanCost,
+    /// Work spent scanning assistant rows below the timestamp cursor.
+    pub below_cursor_cost: OpenCodeScanCost,
     pub open_row_floor: i64,
     pub continuation: Option<FullProgress>,
 }
@@ -81,7 +81,7 @@ impl FullProgress {
 #[derive(Debug, Clone, Copy)]
 enum FullPosition {
     Malformed(Option<i64>),
-    OldIncomplete(Option<i64>),
+    OldAssistant(Option<i64>),
     Current(usize),
     CatchUp(usize),
 }
@@ -374,15 +374,20 @@ impl FullSweep<'_> {
                     "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
                      WHERE rowid>=?1 AND (?2 IS NULL OR rowid>?2) AND typeof(time_updated)!='integer'
                      ORDER BY rowid LIMIT ?3"),
-                    [Some(rowid_start(after, i64::MIN)), after, Some(remaining), None]),
-                FullPosition::OldIncomplete(after) => (self.connection.prepare(
+                    [Some(rowid_start(after, i64::MIN)), after, Some(remaining), None, None]),
+                // A tracked open row may have finished below the timestamp cursor
+                // while the reader was stopped. Revisit the floor's whole assistant
+                // suffix; the ledger deduplicates already-recorded calls. With no
+                // floor yet, discover only incomplete calls to seed it, as on upgrade.
+                FullPosition::OldAssistant(after) => (self.connection.prepare(
                     "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
                      WHERE rowid>=?1 AND (?2 IS NULL OR rowid>?2) AND type='assistant'
                        AND typeof(time_updated)='integer' AND time_updated<?4
-                       AND CASE WHEN typeof(data)='text' AND json_valid(data)
-                         THEN json_extract(data,'$.time.completed') IS NULL ELSE 0 END
+                       AND (?5=0 OR CASE WHEN typeof(data)='text' AND json_valid(data)
+                         THEN json_extract(data,'$.time.completed') IS NULL ELSE 0 END)
                      ORDER BY rowid LIMIT ?3"),
-                    [Some(rowid_start(after, progress.floor)), after, Some(remaining), Some(progress.lower)]),
+                    [Some(rowid_start(after, progress.floor)), after, Some(remaining),
+                        Some(progress.lower), Some(i64::from(progress.floor == i64::MIN))]),
                 FullPosition::Current(_) | FullPosition::CatchUp(_) => unreachable!("older rows only"),
             };
             let mut statement = statement
@@ -404,10 +409,10 @@ impl FullSweep<'_> {
                 remaining -= 1;
             }
             drop(rows);
-            if matches!(progress.position, FullPosition::OldIncomplete(_)) {
+            if matches!(progress.position, FullPosition::OldAssistant(_)) {
                 let mut cost = OpenCodeScanCost::default();
                 cost.add_statement(&statement);
-                page.incomplete_cost.add_assign_saturating(&cost);
+                page.below_cursor_cost.add_assign_saturating(&cost);
                 page.cost.add_assign_saturating(&cost);
             } else {
                 page.cost.add_statement(&statement);
@@ -416,11 +421,11 @@ impl FullSweep<'_> {
                 (FullPosition::Malformed(_), Some(rowid), 0) => {
                     FullPosition::Malformed(Some(rowid))
                 }
-                (FullPosition::Malformed(_), _, _) => FullPosition::OldIncomplete(None),
-                (FullPosition::OldIncomplete(_), Some(rowid), 0) => {
-                    FullPosition::OldIncomplete(Some(rowid))
+                (FullPosition::Malformed(_), _, _) => FullPosition::OldAssistant(None),
+                (FullPosition::OldAssistant(_), Some(rowid), 0) => {
+                    FullPosition::OldAssistant(Some(rowid))
                 }
-                (FullPosition::OldIncomplete(_), _, _) => FullPosition::Current(0),
+                (FullPosition::OldAssistant(_), _, _) => FullPosition::Current(0),
                 _ => unreachable!("older rows only"),
             };
         }

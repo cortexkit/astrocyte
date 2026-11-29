@@ -53,7 +53,7 @@ pub(crate) struct Outcome {
     pub full: bool,
     pub cost: OpenCodeScanCost,
     #[cfg(test)]
-    pub incomplete_cost: OpenCodeScanCost,
+    pub below_cursor_cost: OpenCodeScanCost,
 }
 
 pub(crate) struct OpenCodeV2Source {
@@ -498,7 +498,7 @@ fn commit(
         full: cursor.is_some(),
         cost: page.map(|page| page.cost).unwrap_or_default(),
         #[cfg(test)]
-        incomplete_cost: page.map(|page| page.incomplete_cost).unwrap_or_default(),
+        below_cursor_cost: page.map(|page| page.below_cursor_cost).unwrap_or_default(),
         skipped_legacy: page.map(|page| page.skipped_legacy).unwrap_or_default(),
         skipped_imported: page.map(|page| page.skipped_imported).unwrap_or_default(),
         ..Outcome::default()
@@ -785,12 +785,70 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn v2_restart_during_paginated_full_sweep_records_call_completed_behind_cursor() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "early", 60, &payload(60, false));
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
+             INSERT INTO session_message
+             SELECT 'user-'||x,'session','user',x+1,100,100,'{}' FROM n
+             UNION ALL SELECT 'last','session','user',?1+2,200,200,'{}'",
+            [i64::try_from(2 * PAGE_LIMIT).unwrap()],
+        )
+        .unwrap();
+
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        let first = source.drain(&state, 300, &STOP).unwrap();
+        assert!(first.full);
+        assert_eq!(first.recorded, 0);
+        assert!(!source.full_pass_reached_high_water());
+        assert_eq!(source.cache.lock().unwrap().open.get(&1), Some(&60));
+        assert_eq!(stored_floor(&state), Some(1));
+        let saved = runtime(&state);
+        assert_eq!(saved.2, 200);
+        assert_eq!(
+            conn.execute(
+                "UPDATE session_message SET time_updated=80,
+                 data=json_set(data,'$.time.completed',80) WHERE id='early'",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        drop(source);
+
+        let restarted = OpenCodeV2Source::at(&path);
+        let mut recorded = 0;
+        for now in 400..404 {
+            let outcome = restarted.drain(&state, now, &STOP).unwrap();
+            assert!(outcome.full);
+            recorded += outcome.recorded;
+            if restarted.full_pass_reached_high_water() {
+                break;
+            }
+        }
+        assert!(restarted.full_pass_reached_high_water());
+        let tail = restarted.drain(&state, 404, &STOP).unwrap();
+        assert!(!tail.full);
+        recorded += tail.recorded;
+
+        assert_eq!(
+            (recorded, count(&state, "usage_event")),
+            (1, 1),
+            "expected one record for the completed call after restart; saved cursor={saved:?}"
+        );
+        assert_eq!(quantity(&state, "output"), 13);
+    }
+
     fn restarted_full_pass_cost(history: i64) -> Outcome {
         let (_temp, path, conn) = database();
         conn.execute(
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
              INSERT INTO session_message
-             SELECT 'history-'||x,'session','assistant',x,10,10,?2 FROM n",
+             SELECT 'history-'||x,'session','assistant',x,10,10,?2 FROM n
+             UNION ALL SELECT 'history-end','session','user',?1+1,100,100,'{}'",
             params![history, payload(10, true).to_string()],
         )
         .unwrap();
@@ -815,8 +873,15 @@ mod tests {
         for index in 0..64 {
             insert(&conn, &format!("tail-{index}"), 120, &payload(120, true));
         }
+        conn.execute(
+            "INSERT INTO session_message
+             SELECT 'cursor','session','user',MAX(seq)+1,125,125,'{}' FROM session_message",
+            [],
+        )
+        .unwrap();
         source.require_full_pass();
         assert_eq!(source.drain(&state, 210, &STOP).unwrap().recorded, 64);
+        assert_eq!(runtime(&state).1, 125);
         drop(source);
         insert(&conn, "new-open", 130, &payload(130, false));
         insert(&conn, "new-complete", 140, &payload(140, true));
@@ -824,13 +889,14 @@ mod tests {
         let start = std::time::Instant::now();
         let outcome = restarted.drain(&state, 220, &STOP).unwrap();
         println!(
-            "v2 full restart history={history}: total={:?}, incomplete={:?}, wall={:?}",
+            "v2 full restart history={history}: total={:?}, below cursor={:?}, wall={:?}",
             outcome.cost,
-            outcome.incomplete_cost,
+            outcome.below_cursor_cost,
             start.elapsed()
         );
         assert!(outcome.full);
         assert_eq!(outcome.recorded, 1);
+        assert_eq!(outcome.skipped_recorded, 64);
         assert_eq!(count(&state, "usage_event"), 65);
         assert_eq!(quantity(&state, "output"), 65 * 13);
         assert_eq!(runtime(&state).1, 140);
@@ -841,10 +907,55 @@ mod tests {
     fn v2_restart_full_pass_bounds_incomplete_json_work() {
         let outcome = restarted_full_pass_cost(20_000);
         assert!(
-            outcome.incomplete_cost.vm_steps < 3_000,
-            "historical JSON must not be examined after restart: {:?}",
-            outcome.incomplete_cost
+            outcome.below_cursor_cost.vm_steps < 3_000,
+            "rows before the floor must not be examined after restart: {:?}",
+            outcome.below_cursor_cost
         );
+    }
+
+    #[test]
+    fn v2_floor_scan_does_flat_work_per_full_page_of_completed_rows() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "open", 10, &payload(10, false));
+        conn.execute(
+            "INSERT INTO session_message VALUES ('cursor','session','user',2,100,100,'{}')",
+            [],
+        )
+        .unwrap();
+        let state = test_state();
+        OpenCodeV2Source::at(&path)
+            .drain(&state, 200, &STOP)
+            .unwrap();
+        assert_eq!(stored_floor(&state), Some(1));
+        assert_eq!(runtime(&state).1, 100);
+        // Terminal rows without tokens exercise the scan without writing usage.
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
+             INSERT INTO session_message
+             SELECT 'terminal-'||x,'session','assistant',x+2,20,20,?2 FROM n",
+            params![
+                i64::try_from(3 * PAGE_LIMIT).unwrap(),
+                r#"{"time":{"completed":20}}"#
+            ],
+        )
+        .unwrap();
+
+        let source = OpenCodeV2Source::at(&path);
+        let full_page = |now| {
+            let outcome = source.drain(&state, now, &STOP).unwrap();
+            assert!(outcome.full);
+            assert!(!source.full_pass_reached_high_water());
+            assert_eq!(stored_floor(&state), Some(1));
+            outcome.below_cursor_cost.vm_steps
+        };
+        full_page(210);
+        let second_cost = full_page(220);
+        let third_cost = full_page(230);
+        assert!(second_cost > 0);
+        assert_eq!(second_cost, third_cost, "older pages must not be rescanned");
+        assert!(source.drain(&state, 240, &STOP).unwrap().full);
+        assert!(source.full_pass_reached_high_water());
+        assert_eq!(count(&state, "usage_event"), 0);
     }
 
     #[test]
@@ -1050,8 +1161,11 @@ mod tests {
         let source = OpenCodeV2Source::at(&path);
         let outcome = source.drain(&state, 200, &STOP).unwrap();
         assert!(outcome.full);
-        assert_eq!(outcome.recorded, 0);
+        // The legacy cursor still excludes rows below the floor, but the
+        // completed row above that floor is new to the ledger.
+        assert_eq!(outcome.recorded, 1);
         assert_eq!(outcome.skipped_recorded, 1);
+        assert_eq!(count(&state, "usage_event"), 3);
         assert_eq!(runtime(&state).1, 30);
         assert!(source.cache.lock().unwrap().open.is_empty());
         assert_eq!(stored_floor(&state), Some(4));
