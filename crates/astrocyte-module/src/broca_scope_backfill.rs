@@ -67,7 +67,9 @@ impl BrocaSource {
                     // The export cursor includes rejected deliveries too. A
                     // fact ID alone does not prove its scope belongs to the call.
                     let agrees = match fact {
-                        BrocaFact::Event(event, _, _) => ingest::restates_recorded_event(tx, event),
+                        BrocaFact::Event(event, _, _) => {
+                            restates_before_basis_correction(tx, event)
+                        }
                         BrocaFact::Attempt(attempt, _) => {
                             broca::restates_recorded_attempt(tx, attempt)
                         }
@@ -91,4 +93,56 @@ impl BrocaSource {
             })
             .map_err(PullError::Store)
     }
+}
+
+/// Whether a retained BROCA delivery restates the event it recorded, judged
+/// against the charge basis the event was recorded with.
+///
+/// `spend.basis.correct` overwrites `usage_event.charge_basis`, so the
+/// original delivery no longer matches the event's current basis. The scope
+/// stamp is attribution only and never changes money, so an operator's
+/// correction must not keep the call from its agent, run and flow scope. Only
+/// an event that carries a `basis_correction` head is compared this way; an
+/// uncorrected event still needs an exact basis match. The basis in force
+/// before the first correction survives only on a priced-charge head written
+/// before it. When no such head exists (the event was corrected before it was
+/// priced, or was never priced because its basis was unknown), that basis was
+/// never recorded, and the charge basis is left out of the comparison. Every
+/// other field must still match.
+fn restates_before_basis_correction(
+    tx: &rusqlite::Transaction<'_>,
+    event: &ingest::EventRecordRequest,
+) -> Result<bool, ingest::IngestError> {
+    if ingest::restates_recorded_event(tx, event)? {
+        return Ok(true);
+    }
+    let corrected = tx
+        .query_row(
+            "SELECT e.charge_basis,(
+                 SELECT pc.charge_basis FROM priced_charge pc
+                 WHERE pc.event_key=e.event_key AND pc.origin<>'basis_correction'
+                   AND pc.pricing_generation<(
+                       SELECT MIN(first.pricing_generation) FROM priced_charge first
+                       WHERE first.event_key=e.event_key AND first.origin='basis_correction')
+                 ORDER BY pc.pricing_generation,pc.charge_key LIMIT 1)
+             FROM usage_event e
+             WHERE e.producer=?1 AND e.producer_lineage IS ?2 AND e.producer_ref=?3
+               AND EXISTS (SELECT 1 FROM priced_charge pc
+                           WHERE pc.event_key=e.event_key AND pc.origin='basis_correction')",
+            params![event.producer, event.producer_lineage, event.producer_ref],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let Some((current, original)) = corrected else {
+        return Ok(false);
+    };
+    if original.is_some_and(|original| original != event.charge_basis.as_str()) {
+        return Ok(false);
+    }
+    let Some(current) = astrocyte_core::fact::ChargeBasis::parse(&current) else {
+        return Ok(false);
+    };
+    let mut at_current_basis = event.clone();
+    at_current_basis.charge_basis = current;
+    ingest::restates_recorded_event(tx, &at_current_basis)
 }

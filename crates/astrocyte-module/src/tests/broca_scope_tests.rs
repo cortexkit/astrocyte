@@ -250,3 +250,205 @@ fn broca_scope_backfill_resumes_by_fact_identity_and_is_idempotent() {
         before
     );
 }
+
+#[test]
+fn broca_scope_backfill_preserves_corrected_basis() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-index.db");
+    create_store(&path, "instance-a", 1);
+    let id = "historical";
+    let original = stamped_segment(id, "historical-owner");
+    add_fact(&path, 1, id);
+    add_fact(&path, 2, "later");
+    let state = test_state();
+    let reader = source(&path);
+    drain_once(&state, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 100).unwrap();
+    assert_eq!(runtime(&state).unwrap().1, Some(2));
+    assert_eq!(count(&state, "broca_scope_stamp"), 0);
+
+    let event = || {
+        state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT e.event_id,e.charge_basis,s.agent_id,s.agent_run_id
+                     FROM usage_event e LEFT JOIN broca_scope_stamp s USING(event_key)
+                     WHERE e.producer='broca' AND e.producer_ref=?1",
+                    [id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    };
+    let (event_id, original_basis, _, _) = event();
+    assert_eq!(original_basis, "metered_api");
+    crate::ops::dispatch(
+        &state,
+        crate::ops::OP_BASIS_CORRECT,
+        serde_json::json!({
+            "event_id": event_id,
+            "corrected_basis": "unknown",
+            "reason": "Original billing basis was not verified"
+        }),
+    )
+    .unwrap();
+    assert_eq!(event().1, "unknown");
+
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE export_facts SET segment_json=?1 WHERE export_seq=1",
+            [original.to_string()],
+        )
+        .unwrap();
+    reader.backfill_scope_page(&state, PAGE_LIMIT).unwrap();
+    assert_eq!(
+        count(&state, "broca_scope_backfill WHERE ordinal=2 AND done=1"),
+        1
+    );
+    let (_, basis, agent, run) = event();
+    assert_eq!(basis, "unknown");
+    assert_eq!(
+        (agent.as_deref(), run.as_deref()),
+        (Some("historical-owner"), Some("run-owner")),
+        "completed backfill must stamp the original scope after a basis correction"
+    );
+}
+
+/// Store the two facts, drain them, and return the event id of `id`.
+fn recorded_pair(path: &std::path::Path, state: &SharedState, id: &str, other: &str) -> String {
+    create_store(path, "instance-a", 1);
+    add_fact(path, 1, id);
+    add_fact(path, 2, other);
+    drain_once(state, &source(path), BROCA_SOURCE_KEY, PAGE_LIMIT, 100).unwrap();
+    assert_eq!(runtime(state).unwrap().1, Some(2));
+    assert_eq!(count(state, "broca_scope_stamp"), 0);
+    state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT event_id FROM usage_event WHERE producer='broca' AND producer_ref=?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap()
+}
+
+fn stamped_with_basis(id: &str, basis: &str) -> String {
+    let mut body = stamped_segment(id, "historical-owner");
+    body["charge_basis"] = basis.into();
+    body.to_string()
+}
+
+fn retain_export(path: &std::path::Path, seq: i64, json: &str) {
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE export_facts SET segment_json=?2 WHERE export_seq=?1",
+            rusqlite::params![seq, json],
+        )
+        .unwrap();
+}
+
+fn stamped_refs(state: &SharedState) -> Vec<String> {
+    state
+        .with_conn(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT e.producer_ref FROM broca_scope_stamp s
+                     JOIN usage_event e USING(event_key) ORDER BY e.producer_ref",
+                )
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap())
+        })
+        .unwrap()
+}
+
+#[test]
+fn broca_scope_backfill_requires_exact_basis_for_uncorrected_event() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-index.db");
+    let state = test_state();
+    recorded_pair(&path, &state, "historical", "later");
+    // The stored event says metered_api and was never corrected, so a
+    // delivery that names another basis does not restate it.
+    retain_export(
+        &path,
+        1,
+        &stamped_with_basis("historical", "subscription_included"),
+    );
+    source(&path)
+        .backfill_scope_page(&state, PAGE_LIMIT)
+        .unwrap();
+    assert_eq!(
+        count(&state, "broca_scope_backfill WHERE ordinal=2 AND done=1"),
+        1
+    );
+    assert_eq!(stamped_refs(&state), Vec::<String>::new());
+}
+
+#[test]
+fn broca_scope_backfill_compares_with_basis_priced_before_correction() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-index.db");
+    let state = test_state();
+    let first = recorded_pair(&path, &state, "historical", "second");
+    let second = state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT event_id FROM usage_event WHERE producer='broca' AND producer_ref='second'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    // A head priced before the correction keeps the original basis.
+    for event_id in [&first, &second] {
+        crate::ops::dispatch(
+            &state,
+            crate::ops::OP_EVENT_REPRICE,
+            serde_json::json!({ "event_id": event_id }),
+        )
+        .unwrap();
+        crate::ops::dispatch(
+            &state,
+            crate::ops::OP_BASIS_CORRECT,
+            serde_json::json!({
+                "event_id": event_id,
+                "corrected_basis": "unknown",
+                "reason": "Original billing basis was not verified"
+            }),
+        )
+        .unwrap();
+    }
+    retain_export(
+        &path,
+        1,
+        &stamped_with_basis("historical", "subscription_included"),
+    );
+    retain_export(&path, 2, &stamped_with_basis("second", "metered_api"));
+    source(&path)
+        .backfill_scope_page(&state, PAGE_LIMIT)
+        .unwrap();
+    assert_eq!(
+        count(&state, "broca_scope_backfill WHERE ordinal=2 AND done=1"),
+        1
+    );
+    assert_eq!(
+        stamped_refs(&state),
+        ["second".to_owned()],
+        "only the delivery that names the basis recorded before the correction is stamped"
+    );
+}
