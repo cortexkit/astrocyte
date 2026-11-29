@@ -265,7 +265,7 @@ mod tests {
                  UNION ALL SELECT 'current-'||x,'session','user',?1+1+x,100,100,'{}' FROM n
                  UNION ALL SELECT 'last','session','user',2*?1+2,200,200,'{}'",
                 rusqlite::params![
-                    LIMIT,
+                    i64::try_from(LIMIT).unwrap(),
                     r#"{"time":{"created":60},"model":{"providerID":"anthropic","id":"claude-sonnet-4"},"tokens":{"output":1}}"#,
                 ],
             )
