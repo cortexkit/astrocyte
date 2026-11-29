@@ -6,7 +6,9 @@ use crate::catalog_client::CatalogClient;
 use crate::subscription::plan_lookup_key;
 use crate::valuation::EventTokens;
 
-use super::super::{for_events, resolve_rate_inputs, MultiplierError, ResolvedRates};
+use super::super::{
+    for_events, resolve_rate_inputs, MultiplierError, ResolvedRates, PLAN_CALL_BASIS_PREDICATE,
+};
 use super::{capture_pool_readings, PlannedPool, PoolCoverage, PoolLogin, PoolReadingCapture};
 
 #[derive(Debug)]
@@ -106,7 +108,7 @@ pub fn capture_pool_day(
     }
     for_events(
         tx,
-        "e.charge_basis='subscription_included'",
+        PLAN_CALL_BASIS_PREDICATE,
         &[
             Value::Integer(interval_start_ms),
             Value::Integer(interval_end_ms),

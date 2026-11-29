@@ -58,7 +58,7 @@ fn selected_ids(day: &PoolDayCapture, pool: &PlannedPool<'_>) -> Vec<i64> {
 }
 
 #[test]
-fn corrected_basis_and_vault_plan_at_call_instant_decide_provider_day_traffic() {
+fn unknown_basis_and_vault_plan_at_call_instant_decide_provider_day_traffic() {
     let conn = fixture();
     pair(&conn, "primary", WEEK, ALL);
     let planless = (PlanLedger::Account, "planless");
@@ -84,7 +84,13 @@ fn corrected_basis_and_vault_plan_at_call_instant_decide_provider_day_traffic() 
     };
     let account = (Some(ACCOUNT.1), None, None);
     let included = event("included", "any-model", account, START, INCLUDED);
-    let corrected = event("corrected", "corrected-model", account, START + 1, INCLUDED);
+    let corrected = event(
+        "corrected",
+        "corrected-model",
+        account,
+        START + 1,
+        "metered_api",
+    );
     event("metered", "metered-model", account, START, "metered_api");
     event(
         "no-login",
@@ -98,7 +104,7 @@ fn corrected_basis_and_vault_plan_at_call_instant_decide_provider_day_traffic() 
         "planless-model",
         (Some(planless.1), None, None),
         START,
-        INCLUDED,
+        "unknown",
     );
     event(
         "not-yet",
@@ -137,7 +143,7 @@ fn corrected_basis_and_vault_plan_at_call_instant_decide_provider_day_traffic() 
     assert_eq!(pool.quota_provider, PROVIDER);
     assert_eq!(
         selected_ids(&before, pool),
-        [included, corrected, starts_now, resolved]
+        [included, starts_now, resolved]
     );
 
     let request = BasisCorrectRequest {
@@ -182,9 +188,9 @@ fn corrected_basis_and_vault_plan_at_call_instant_decide_provider_day_traffic() 
             .iter()
             .map(|call| call.id)
             .collect::<Vec<_>>(),
-        [included, starts_now, resolved]
+        [included, corrected, starts_now, resolved]
     );
-    assert_eq!(selection.calls[2].login.ledger, PlanLedger::Credential);
+    assert_eq!(selection.calls[3].login.ledger, PlanLedger::Credential);
     assert_eq!(selection.calls[0].tokens.roles[0].3, Some(MATERIAL));
     assert_eq!(
         selected_ids(
@@ -198,15 +204,13 @@ fn corrected_basis_and_vault_plan_at_call_instant_decide_provider_day_traffic() 
         BTreeSet::from([
             (CATALOG_PROVIDER.into(), "any-model".into()),
             (CATALOG_PROVIDER.into(), "at-boundary".into()),
+            (CATALOG_PROVIDER.into(), "corrected-model".into()),
         ])
     );
     // The older owned snapshot stays unchanged after a correction.
     let old_pools = plan_pools(&before.readings, &[]);
     let old = old_pools.iter().find(|pool| pool.plan == PLAN).unwrap();
-    assert_eq!(
-        selected_ids(&before, old),
-        [included, corrected, starts_now, resolved]
-    );
+    assert_eq!(selected_ids(&before, old), [included, starts_now, resolved]);
 }
 
 struct Catalog;

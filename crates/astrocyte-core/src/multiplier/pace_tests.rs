@@ -22,6 +22,38 @@ fn pace_request(to_ms: i64, plan: Option<&str>, pool: Option<&str>) -> Multiplie
 }
 
 #[test]
+fn pace_counts_unknown_basis_only_on_a_plan_login() {
+    let mut conn = conn();
+    pace_fixture(&mut conn);
+    pace_call(&conn, "included", "opencode", "large", "input");
+    for (id, account, basis, tokens) in [
+        ("unknown-on-plan", "acct", "unknown", 20),
+        ("unknown-without-plan", "planless", "unknown", 30),
+        ("metered-on-plan", "acct", "metered_api", 40),
+    ] {
+        conn.execute(
+            "INSERT INTO usage_event (event_id, producer, producer_lineage, producer_ref,
+                 occurred_at_ms, recorded_at_ms, provider, model, charge_basis, account_ref)
+             VALUES (?1, 'opencode', 'lineage', ?1, 100, 100, 'openai', 'large', ?2, ?3)",
+            params![id, basis, account],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO measurement (event_key, role, unit, kind, source, quantity_units,
+                 quantity_exponent) VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),
+                 'input', 'token', 'billed', 'usage', ?2, 0)",
+            params![id, tokens],
+        )
+        .unwrap();
+    }
+
+    let reply = multiplier_pace(&conn, &pace_request(3 * HOUR_MS, None, None)).unwrap();
+    let usage = &reply["hours"][0]["producers"]["opencode"];
+    assert_eq!(usage["events"], 2);
+    assert_eq!(usage["list_nanos"], 300_000);
+}
+
+#[test]
 fn pace_pool_choice_uses_frozen_coverage_in_either_insertion_order() {
     for reverse in [false, true] {
         let mut conn = conn();

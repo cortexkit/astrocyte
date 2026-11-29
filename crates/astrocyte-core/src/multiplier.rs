@@ -1109,6 +1109,8 @@ fn decode_role(row: &Row<'_>) -> rusqlite::Result<MeasuredRole> {
     ))
 }
 
+const PLAN_CALL_BASIS_PREDICATE: &str = "e.charge_basis IN ('subscription_included', 'unknown')";
+
 /// Stream each event once with all its measurements. Time bounds and scope
 /// are shared by valuation, outside-coverage counts and pace; pace alone uses
 /// the event's occurrence time and work class to place it in an hourly bucket.

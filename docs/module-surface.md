@@ -718,9 +718,11 @@ Reads never write. A refusal on a read is one of the codes below.
   candidate of the selected plan and pool supplies the estimate; the reply
   names `plan` and `pool_id` and sets `routing_eligible: true`.
 
-  Pace counts only subscription-included calls attributed to the selected
-  plan. An `all` pool includes every such call. A `subset` pool includes only
-  raw `provider/model` IDs in the head's `pool_models` or `pool_member_models`.
+  Pace counts calls with charge basis `subscription_included` or `unknown`
+  only when the login held the selected plan at the time of the call. Calls
+  marked `metered_api` do not count. An `all` pool includes every qualifying
+  call. A `subset` pool includes only raw `provider/model` IDs in the head's
+  `pool_models` or `pool_member_models`.
   Pace cannot resolve new aliases or strip suffixes offline: a raw ID that
   only matches by such a step must already be in `pool_member_models`.
   Other refusals: `unknown_quota_provider` (no observation since migration

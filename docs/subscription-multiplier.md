@@ -29,10 +29,13 @@ credential history.
 
 Plans come from `vault_plan_history`. A quota-reading pair counts toward a plan
 only if the login holds that plan at both readings. A call counts toward a plan
-only if its current charge basis is `subscription_included` and its login held
-the plan at the call's instant. The call joins by account, or when there is no
-account, by paying credential (resolved credential first, then selected
-credential). No usable login or no plan means the call counts toward no pool.
+only if its login held the plan when the call occurred and its current charge
+basis is `subscription_included` or `unknown`. Reporting tools do not always
+identify the payer. Calls marked `metered_api` never count.
+This rule does not change recorded spend. The call joins by account, or when
+there is no account, by paying credential (resolved credential first, then
+selected credential). No usable login or no plan means the call counts toward
+no pool.
 There are no producer, provider or model-prefix filters for plan attribution.
 The insula quota provider's name need not match the vault or catalog provider.
 
