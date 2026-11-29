@@ -1135,8 +1135,20 @@ pub(crate) fn record_calls(
             return Err("Pi ingest stopped".into());
         }
         let mut newly_seen = record_set_aside_in_tx(tx, source_key, set_aside, recorded_at_ms)?;
-        let payer =
+        let mut payer =
             payer_wait.resolve_in_tx(tx, "pi", calls, recorded_at_ms, await_session_snapshot)?;
+        let mut fork_copies = 0;
+        if source_key == PI_SOURCE_KEY {
+            let mut kept = Vec::with_capacity(payer.ready.len());
+            for request in std::mem::take(&mut payer.ready) {
+                if is_recorded_fork_copy(tx, &request)? {
+                    fork_copies += 1;
+                } else {
+                    kept.push(request);
+                }
+            }
+            payer.ready = kept;
+        }
         let mut dispositions = record_events_in_tx(
             tx,
             "Pi",
@@ -1206,11 +1218,19 @@ pub(crate) fn record_calls(
             .map_err(|e| e.to_string())?;
         }
         Ok((
-            (dispositions, newly_seen, payer, copied, conflicting_copies),
+            (
+                dispositions,
+                newly_seen,
+                payer,
+                copied,
+                conflicting_copies,
+                fork_copies,
+            ),
             true,
         ))
     });
-    let (dispositions, newly_seen, payer, copied, conflicting_copies) = match committed {
+    let (dispositions, newly_seen, payer, copied, conflicting_copies, fork_copies) = match committed
+    {
         Ok(committed) => committed,
         Err(_) if stopped => return Err(SourceDrainError::Stopped),
         Err(reason) => return Err(SourceDrainError::Failed(reason)),
@@ -1220,9 +1240,57 @@ pub(crate) fn record_calls(
     outcome.rows_recorded = tally.recorded;
     outcome.exact_redeliveries = tally.exact_redeliveries + payer.already_recorded + copied;
     outcome.quarantined_redeliveries = tally.quarantined_redeliveries;
+    outcome.observations_deduplicated += fork_copies;
     outcome.conflicting_copies = conflicting_copies;
     super::thalamus_payer_join::warn_overflow(source_key, payer.overflow_started);
     Ok(payer.next)
+}
+
+/// Whether `request` is a copy of an already recorded call that differs only
+/// in its observation coordinates (session and project root, see `same_call`).
+///
+/// The identity cache settles fork copies only while it still remembers the
+/// first copy. After a restart, or after the transcript that held the first
+/// copy was replaced and its identities were pruned, a later fork copy reaches
+/// recording as a new request. Comparing it with the recorded event at that
+/// event's own coordinates keeps such a copy from being refused as a
+/// contradiction. Any other difference still goes to ingest and is refused.
+fn is_recorded_fork_copy(
+    tx: &rusqlite::Transaction<'_>,
+    request: &EventRecordRequest,
+) -> Result<bool, String> {
+    let id = astrocyte_core::fact::event_id(
+        &request.producer,
+        request.producer_lineage.as_deref(),
+        &request.producer_ref,
+    )
+    .map_err(|e| format!("derive Pi identity: {e:?}"))?;
+    let stored = tx
+        .query_row(
+            "SELECT session,project_root FROM usage_event WHERE event_id=?1",
+            [&id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((session, project_root)) = stored else {
+        return Ok(false);
+    };
+    if session == request.session && project_root == request.project_root {
+        // Same coordinates: an exact redelivery or a contradiction, which
+        // ingest already tells apart.
+        return Ok(false);
+    }
+    let mut copy = request.clone();
+    copy.session = session;
+    copy.project_root = project_root;
+    astrocyte_core::ingest::restates_recorded_event(tx, &copy)
+        .map_err(|error| format!("compare Pi copy with recorded call: {error:?}"))
 }
 
 fn copy_tokens_match(
@@ -1753,6 +1821,44 @@ mod tests {
         assert!(cache.identities_by_file[&copy]
             .iter()
             .all(|id| cache.identities.contains_key(id)));
+    }
+
+    #[test]
+    fn pi_late_fork_copy_after_replacement_is_not_quarantined() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let path = write_fixture(root, "a", &fixture("parent", "/source", Some("shared")));
+        let source = PiSource::at(root);
+        let state = test_state();
+        let drain = || run_iteration_with_pi(&state, &[], &source, &NEVER_STOP);
+
+        drain();
+        assert_eq!(table_count(&state, "usage_event"), 1);
+        assert_eq!(table_count(&state, "rejected_delivery"), 0);
+        assert_eq!(state.producer_degraded_reason(PI_SOURCE_KEY), None);
+
+        fs::write(&path, fixture("parent", "/source", Some("replacement"))).unwrap();
+        drain();
+        assert_eq!(table_count(&state, "usage_event"), 2);
+        assert_eq!(table_count(&state, "rejected_delivery"), 0);
+        assert_eq!(state.producer_degraded_reason(PI_SOURCE_KEY), None);
+
+        let fork = format!(
+            "{}{}\n",
+            fixture("fork", "/fork", Some("shared")),
+            message_line("entry-2", "fork-only", 11)
+        );
+        write_fixture(root, "b", &fork);
+        drain();
+        assert_eq!(table_count(&state, "usage_event"), 3);
+        assert_eq!(
+            (
+                table_count(&state, "rejected_delivery"),
+                state.producer_degraded_reason(PI_SOURCE_KEY),
+            ),
+            (0, None),
+            "a late fork copy must not be refused or degrade Pi health"
+        );
     }
 
     #[test]
