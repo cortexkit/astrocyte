@@ -859,6 +859,7 @@ fn run_loop_full_with_clock(
 ) {
     let interval = Duration::from_secs(poll_secs.max(1));
     let mut reconciler = QueueReconciler::new(QUEUE_RECONCILE_CHUNK, QUEUE_RECONCILE_TICK_BUDGET);
+    let mut quota_retention = astrocyte_core::quota_retention::QuotaRetention::default();
     let mut pricing = PricingWalk::new(PricingBudget::PER_TICK);
     let mut summaries = astrocyte_core::report::SummaryMaintenance::default();
     let mut valuations = astrocyte_core::report::valuation::ValuationMaintenance::default();
@@ -877,6 +878,7 @@ fn run_loop_full_with_clock(
             &mut reconciler,
             &stop,
         );
+        quota_retention_tick(&state, &mut quota_retention, &stop);
         let mut summaries_behind = summary_tick(&state, &mut summaries, &stop);
         valuation_tick(&state, &mut valuations, &stop, Duration::from_millis(1_500));
         if !stop.load(Ordering::Relaxed) {
@@ -1078,6 +1080,24 @@ fn run_tick(
         if !stop.load(Ordering::Relaxed) {
             tracing::warn!(%error, "BROCA segment coverage check failed");
         }
+    }
+}
+
+fn quota_retention_tick(
+    state: &SharedState,
+    retention: &mut astrocyte_core::quota_retention::QuotaRetention,
+    stop: &AtomicBool,
+) {
+    let result = retention.tick(current_time_ms(), stop, |walk, now_ms| {
+        state.ordered_tail_write(|tx| {
+            let batch = walk
+                .batch_in_tx(tx, now_ms)
+                .map_err(|error| error.to_string())?;
+            Ok((batch, false))
+        })
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error, "quota sample retention failed");
     }
 }
 
@@ -1877,6 +1897,57 @@ mod loop_tests {
     }
 
     struct PricingSource;
+
+    #[test]
+    fn quota_retention_runs_on_full_ticks_but_not_in_the_fast_lane() {
+        let state = Arc::new(test_state());
+        state
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO window_sample
+                (provider,account_ref,pool_key,fetched_at_instant,used_percent)
+                VALUES ('claude','account','primary',1,10), ('claude','account','primary',2,20)",
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let historical = || {
+            state
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT count(*), max(fetched_at_instant) FROM window_sample",
+                        [],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .unwrap()
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        run_fast_lane(
+            &state,
+            &[],
+            &FileSources::default(),
+            current_time_ms(),
+            &stop,
+        );
+        assert_eq!(historical(), (2, 2));
+
+        run_loop_full_with_clock(
+            state.clone(),
+            Vec::new(),
+            FileSources::default(),
+            None,
+            None,
+            MultiplierStage::new(None),
+            30,
+            stop.clone(),
+            || Duration::ZERO,
+            |_| stop.store(true, Ordering::Relaxed),
+        );
+        assert_eq!(historical(), (1, 2));
+    }
 
     #[test]
     fn overdue_fast_lane_tails_broca_before_waiting_after_a_long_full_tick() {

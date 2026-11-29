@@ -684,3 +684,32 @@ WHERE state='built' AND kind=0 AND hour_number IN (
 pub(in crate::store) const V76: &str = r#"
 ALTER TABLE multiplier_observation ADD COLUMN fee_api_nanos INTEGER;
 "#;
+pub(in crate::store) const V77: &str = r#"
+-- Match a reading to a period by its instant without walking the stream's periods.
+CREATE INDEX quota_reset_period_first_fetched
+    ON quota_reset_period(credential,provider,identity,pool_key,first_fetched);
+
+CREATE TABLE quota_retention_cursor (
+    credential INTEGER NOT NULL CHECK(credential IN (0,1)),
+    provider TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    pool_key TEXT NOT NULL,
+    thinned_before INTEGER NOT NULL,
+    PRIMARY KEY(credential,provider,identity,pool_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER window_sample_guard_delete BEFORE DELETE ON window_sample
+WHEN OLD.fetched_at_instant >= (CAST(round(unixepoch('subsec')*1000) AS INTEGER)-2592000000)*1000000
+ OR EXISTS (SELECT 1 FROM quota_reset_period
+            WHERE credential=0 AND provider=OLD.provider AND identity=OLD.account_ref
+              AND pool_key=OLD.pool_key AND first_fetched=OLD.fetched_at_instant)
+BEGIN SELECT RAISE(ABORT,'window_sample retention protects recent and period-first readings'); END;
+
+DROP TRIGGER credential_window_sample_no_delete;
+CREATE TRIGGER credential_window_sample_guard_delete BEFORE DELETE ON credential_window_sample
+WHEN OLD.fetched_at_instant >= (CAST(round(unixepoch('subsec')*1000) AS INTEGER)-2592000000)*1000000
+ OR EXISTS (SELECT 1 FROM quota_reset_period
+            WHERE credential=1 AND provider=OLD.provider AND identity=OLD.credential_ref
+              AND pool_key=OLD.pool_key AND first_fetched=OLD.fetched_at_instant)
+BEGIN SELECT RAISE(ABORT,'credential_window_sample retention protects recent and period-first readings'); END;
+"#;

@@ -286,13 +286,9 @@ fn apply_readings_in_tx(
         }
     }
 
-    // RETENTION: none, by decision. window_sample is append-only and nothing
-    // deletes from it, so it grows for the life of the store. Measured on the
-    // production store on 2026-09-24: 269,153 rows over 12.9 days, about 20,800
-    // rows and 4 MB a day, so roughly 1.5 GB a year. A bound would destroy
-    // readings nobody can fetch again, and a fitted curve needs its oldest points
-    // as much as its newest. Revisit if the daily rate changes materially, for
-    // example when more providers or accounts are polled.
+    // The refresher keeps every reading for 30 days. After that it keeps the
+    // last reading of each whole UTC hour and each period's first reading, in
+    // both the account and credential histories.
     {
         let mut sample = tx.prepare(
             "INSERT INTO window_sample

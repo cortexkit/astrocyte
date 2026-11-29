@@ -2,7 +2,7 @@
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
 The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`,
-currently version 76. A schema change appends a migration; an applied
+currently version 77. A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
 
@@ -70,11 +70,12 @@ copies that timeout without running the table-creating probes.
 | `capacity_window` | Each row records a provider account's latest QTA quota window. | upsert |
 | `capacity_observation` | Each row records the latest capacity observation for an identity. | upsert |
 | `capacity_provider_reading` | Each row records the latest capacity reading for a provider without account attribution. | upsert |
-| `window_sample` | Each row preserves a capacity-window observation and its breakdown in the append-only history. | insert |
+| `window_sample` | Each row preserves a capacity-window observation and its breakdown for a provider, account and pool. | insert; delete only under the quota retention rule |
 | `multiplier_observation` | Each row records a daily subscription multiplier observation or an operator recompute that supersedes an earlier observation. | insert only |
 | `multiplier_provider_day` | Records that a quota provider's complete set of multiplier observations for a UTC day was written, even if the set was empty. | insert only |
-| `credential_window_sample` | Source-instant quota history for readings without an account, identified by provider, vault credential and pool. | insert only |
+| `credential_window_sample` | Source-instant quota history for readings without an account, identified by provider, vault credential and pool. | insert; delete only under the quota retention rule |
 | `quota_reset_period` | Rebuildable quota history index: for each provider, account or credential, and pool, stores each reset as a UTC epoch millisecond and the earliest reading that reported it. | insert or lower earliest instant |
+| `quota_retention_cursor` | Each row records the exclusive end of the latest UTC hour thinned for one quota stream. | upsert with a completed stream-hour |
 | `attribution_fact` | Each row preserves one publisher's verbatim fact and indexed subject, parent, workload, task and project evidence. | insert only; corrections append with `supersedes` |
 | `placement_fact` | Each row preserves entorhinal's dated project-to-workspace placement and verbatim fact. | insert only; corrections append with `supersedes` |
 | `attribution_cursor` | Each row checkpoints one publisher's read name, opaque cursor, through position and last committed read time. | upsert with a changed committed page |
@@ -526,6 +527,17 @@ the check immediately. An interrupted pass leaves the last completion unchanged
 and starts again from the beginning after a restart.
 
 ## Quota readings and multiplier observations
+
+For each account or credential stream, retention keeps every quota reading
+until its UTC hour has been over for more than 30 days. It then keeps the last
+reading of that hour and every reading referenced by `quota_reset_period` as a
+period's first reading. The refresher thins older hours in small transactions
+on full ticks; a late reading inserted behind the stream's cursor is left as
+is. Older quota-history buckets therefore count retained readings and show the
+peak among them, and a multiplier recompute uses the same thinned history.
+Recorded multiplier observations are not changed. Deleted rows free pages for
+reuse within the SQLite file, but do not shrink it. Shrinking the file would
+require an offline `VACUUM`, which retention does not run.
 
 `window_sample` and `credential_window_sample` store nullable `model_scope`
 (`all` or `subset`) with each new reading. After migration 68, a null value

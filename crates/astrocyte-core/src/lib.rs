@@ -18,6 +18,7 @@ pub mod money;
 pub mod multiplier;
 pub mod pricing;
 pub mod quota_history;
+pub mod quota_retention;
 pub mod rate_era;
 pub mod reconcile;
 pub mod report;
