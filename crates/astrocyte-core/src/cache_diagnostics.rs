@@ -394,6 +394,26 @@ const ACTIVE_SESSIONS_SQL: &str = concat!(
     " AND (?2 IS NULL OR +producer=?2)",
     " GROUP BY producer,session ORDER BY 3 DESC, producer, session LIMIT ?3"
 );
+
+// The fixed-width prefix lets MAX select the newest value of each field in
+// the same scan. The sign flags keep signed integers in numeric order.
+const ACTIVE_SESSION_SUMMARIES_SQL: &str = concat!(
+    "WITH recent AS (
+       SELECT e.producer,e.session,e.occurred_at_ms,e.project_root,d.context_limit,
+         printf('%d%016llx%d%016llx',e.occurred_at_ms>=0,e.occurred_at_ms,
+                e.event_key>=0,e.event_key) AS recency
+       FROM usage_event e LEFT JOIN step_detail d ON d.event_key=e.event_key
+       WHERE e.occurred_at_ms>=?1 AND +e.session IS NOT NULL AND +e.producer IN ",
+    harnesses_sql!(),
+    " AND (?2 IS NULL OR +e.producer=?2)
+     )
+     SELECT producer,session,MAX(occurred_at_ms),COUNT(*),
+       CAST(substr(MAX(CAST(recency || project_root AS BLOB))
+                   FILTER (WHERE project_root IS NOT NULL),35) AS TEXT),
+       CAST(substr(MAX(recency || context_limit)
+                   FILTER (WHERE context_limit>0),35) AS INTEGER)
+     FROM recent GROUP BY producer,session ORDER BY 3 DESC,producer,session LIMIT ?3"
+);
 /// The `+` keeps the scan on the shared cursor range rather than a producer's
 /// full history, as for [`ACTIVE_SESSIONS_SQL`].
 const RECORDED_AFTER_SQL: &str = concat!(
@@ -416,22 +436,19 @@ const SINCE_SQL: &str = concat!(
     " WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms>=?3",
     " ORDER BY e.occurred_at_ms, e.event_key"
 );
-// The session summary needs only cache counts and the newest context limit.
-const SESSION_SUMMARY_STEPS_SQL: &str = concat!(
-    "SELECT s.cursor,e.occurred_at_ms,d.context_limit,",
+// Steps without a cache read cannot contribute to busts or the hit ratio.
+const SESSION_SUMMARY_CACHE_SQL: &str = concat!(
+    "SELECT r.cursor,r.occurred_at_ms,",
     token_count!("input"),
     ",",
     token_count!("cache_read"),
     ",",
     token_count!("cache_write"),
-    " FROM usage_event e LEFT JOIN step_detail d ON d.event_key=e.event_key",
-    " JOIN cache_step_sequence s ON s.event_key=e.event_key",
-    " WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms>=?3",
-    " ORDER BY e.occurred_at_ms, e.event_key"
+    " FROM cache_read_session c CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
+    " CROSS JOIN usage_event e ON e.event_key=r.event_key",
+    " WHERE c.session=?1 AND c.producer=?2 AND r.occurred_at_ms>=?3",
+    " ORDER BY r.occurred_at_ms,r.event_key"
 );
-const PROJECT_ROOT_SQL: &str = "SELECT project_root FROM usage_event
-     WHERE session=?1 AND producer=?2 AND occurred_at_ms>=?3 AND project_root IS NOT NULL
-      ORDER BY occurred_at_ms DESC, event_key DESC LIMIT 1";
 
 /// The statement a cache-read projection read runs. Under test it can be
 /// switched back to the ledger walk it replaced (`tests::LEDGER_WALK`), so
@@ -683,6 +700,29 @@ pub fn active_sessions(
         })?
         .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()?;
     Ok(sessions)
+}
+
+fn active_session_summaries(
+    conn: &Connection,
+    since_ms: i64,
+    producer: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<CacheSession>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare_cached(ACTIVE_SESSION_SUMMARIES_SQL)?;
+    let rows = statement.query_map(params![since_ms, producer, limit], |row| {
+        Ok(CacheSession {
+            harness: row.get(0)?,
+            session: row.get(1)?,
+            last_activity_ms: row.get(2)?,
+            steps: crate::store::read_sql_integer(row, 3)?,
+            project_root: row.get(4)?,
+            context_limit: row.get(5)?,
+            busts: 0,
+            hit_ratio: None,
+        })
+    })?;
+    rows.collect()
 }
 
 /// Every harness step recorded after `after_event_key`, in key order.
@@ -1194,76 +1234,54 @@ pub fn cache_sessions(
         ))
         .into());
     }
-    let mut sessions = Vec::new();
-    for (producer, session, last_activity_ms) in
-        active_sessions(conn, since_ms, request.harness.as_deref(), limit)?
-    {
-        sessions.push(session_summary(
-            conn,
-            producer,
-            session,
-            since_ms,
-            last_activity_ms,
-        )?);
+    let mut sessions = active_session_summaries(conn, since_ms, request.harness.as_deref(), limit)?;
+    for session in &mut sessions {
+        summarize_session_cache(conn, since_ms, session)?;
     }
     Ok(SessionsReply { since_ms, sessions })
 }
 
-fn session_summary(
+fn summarize_session_cache(
     conn: &Connection,
-    producer: String,
-    session: String,
     since_ms: i64,
-    last_activity_ms: i64,
-) -> rusqlite::Result<CacheSession> {
-    let model = CacheModel::of(&producer);
-    let reads_cache = session_reads_cache(conn, &producer, &session)?;
-    let mut statement = conn.prepare_cached(SESSION_SUMMARY_STEPS_SQL)?;
+    summary: &mut CacheSession,
+) -> rusqlite::Result<()> {
+    let (producer, session) = (&summary.harness, &summary.session);
+    let model = CacheModel::of(producer);
+    let reads_cache = session_reads_cache(conn, producer, session)?;
+    let mut statement = conn.prepare_cached(SESSION_SUMMARY_CACHE_SQL)?;
     let mut rows = statement.query(params![session, producer, since_ms])?;
-    let mut lead = Lead::default();
-    let (mut steps, mut busts, mut read, mut prompt) = (0_u64, 0_u64, 0_u64, 0_u64);
-    let mut context_limit = None;
-    while let Some(row) = rows.next()? {
+    let Some(mut row) = rows.next()? else {
+        return Ok(());
+    };
+    let mut lead = lead_before(conn, producer, session, row.get(1)?, row.get(0)?)?;
+    let (mut read, mut prompt) = (0_u64, 0_u64);
+    loop {
         #[cfg(test)]
         tests::note_step_batch(1);
-        if steps == 0 {
-            lead = lead_before(conn, &producer, &session, row.get(1)?, row.get(0)?)?;
-        }
-        steps = steps.saturating_add(1);
-        if let Some(limit) = row.get::<_, Option<i64>>(2)?.filter(|&limit| limit > 0) {
-            context_limit = Some(limit);
-        }
         let counts = StepCounts {
-            input: count(row, 3)?,
-            cache_read: count(row, 4)?,
-            cache_write: count(row, 5)?,
+            input: count(row, 2)?,
+            cache_read: count(row, 3)?,
+            cache_write: count(row, 4)?,
         };
         let verdict = derive_step(model, reads_cache, &lead, &counts).verdict;
         if matches!(verdict, Verdict::Bust | Verdict::FullBust) {
-            busts = busts.saturating_add(1);
+            summary.busts = summary.busts.saturating_add(1);
         }
         if let Some(cache_read) = counts.cache_read {
             read = read.saturating_add(cache_read);
             prompt = prompt.saturating_add(counts.prompt());
         }
         lead.advance(&counts);
+        let Some(next) = rows.next()? else {
+            break;
+        };
+        row = next;
     }
     #[allow(clippy::cast_precision_loss)] // A ratio of token counts; rounding is harmless.
     let hit_ratio = (prompt > 0).then(|| read as f64 / prompt as f64);
-    let project_root = conn
-        .prepare_cached(PROJECT_ROOT_SQL)?
-        .query_row(params![session, producer, since_ms], |row| row.get(0))
-        .optional()?;
-    Ok(CacheSession {
-        project_root,
-        steps,
-        hit_ratio,
-        busts,
-        last_activity_ms,
-        context_limit,
-        harness: producer,
-        session,
-    })
+    summary.hit_ratio = hit_ratio;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1897,11 +1915,13 @@ mod tests {
         let conn = long_session_store();
         // The session list walks the recent time range and the memory's
         // catch-up the new keys, never a producer's whole history.
-        let active_plan = plan(&conn, ACTIVE_SESSIONS_SQL);
-        assert!(
-            active_plan.contains("USING INDEX usage_event_summary_time"),
-            "{active_plan}"
-        );
+        for sql in [ACTIVE_SESSIONS_SQL, ACTIVE_SESSION_SUMMARIES_SQL] {
+            let active_plan = plan(&conn, sql);
+            assert!(
+                active_plan.contains("USING INDEX usage_event_summary_time"),
+                "{active_plan}"
+            );
+        }
         let recorded_plan = plan(&conn, RECORDED_AFTER_SQL);
         assert!(
             recorded_plan.contains("USING INTEGER PRIMARY KEY (rowid>?)"),
@@ -2105,7 +2125,7 @@ mod tests {
 
     /// Every statement the cache-diagnostics reads prepare, including the
     /// ledger walks the cache-read projection replaced.
-    const ALL_SQL: [&str; 14] = [
+    const ALL_SQL: [&str; 15] = [
         WINDOW_SQL,
         EARLIER_SQL,
         BASELINE_SQL,
@@ -2116,8 +2136,9 @@ mod tests {
         WALK_READ_CACHE_THROUGH_SQL,
         UNDATED_SQL,
         SINCE_SQL,
-        PROJECT_ROOT_SQL,
+        SESSION_SUMMARY_CACHE_SQL,
         ACTIVE_SESSIONS_SQL,
+        ACTIVE_SESSION_SUMMARIES_SQL,
         RECORDED_AFTER_SQL,
         BY_KEY_SQL,
     ];
@@ -2252,8 +2273,9 @@ mod tests {
             ("session read cache through", READ_CACHE_THROUGH_SQL),
             ("undated count", UNDATED_SQL),
             ("sessions window", SINCE_SQL),
-            ("project root", PROJECT_ROOT_SQL),
+            ("session cache summary", SESSION_SUMMARY_CACHE_SQL),
             ("active sessions", ACTIVE_SESSIONS_SQL),
+            ("active session summaries", ACTIVE_SESSION_SUMMARIES_SQL),
             ("steps recorded after", RECORDED_AFTER_SQL),
             ("step by key", BY_KEY_SQL),
         ] {
@@ -2715,7 +2737,8 @@ mod tests {
         let report_cost = |history| {
             let conn = cache_free_history(history);
             let counter = crate::store::VmCounter::start(&conn);
-            let active = active_sessions(&conn, FIXTURE_BASE_MS, Some("claude-code"), 1).unwrap();
+            let active =
+                active_session_summaries(&conn, FIXTURE_BASE_MS, Some("claude-code"), 1).unwrap();
             let selection_steps = counter.steps();
             assert_eq!(active.len(), 1);
             let counter = crate::store::VmCounter::start(&conn);
