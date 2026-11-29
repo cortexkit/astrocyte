@@ -80,6 +80,11 @@ pub enum CatalogClientError {
         entry: Value,
     },
     ProtocolEncoding(String),
+    /// A pricing pass reread the catalog status for an event before the
+    /// catalog's history start and stopped before the dated lookup. The
+    /// reread's result is kept for the rest of the pass, so the caller can
+    /// check its own time budget and then resolve the same event again.
+    PricingHistoryRechecked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +248,9 @@ impl CatalogClient {
 
     /// Share one on-demand history check across a ledger pricing pass. A failed
     /// check is also shared so the pass cannot record charges from a stale cutoff.
+    /// The lookup that runs the check returns
+    /// [`CatalogClientError::PricingHistoryRechecked`] instead of continuing;
+    /// the pass resolves that event again once its budget allows another call.
     pub fn for_pricing_pass(&self) -> Self {
         Self {
             pricing_history_check: Some(Arc::new(OnceLock::new())),
@@ -259,7 +267,21 @@ impl CatalogClient {
         if at_ms < self.history_start_ms() {
             let refresh = || self.read_status().map(|_| ());
             match &self.pricing_history_check {
-                Some(check) => check.get_or_init(refresh).clone()?,
+                Some(check) => {
+                    let mut reread = false;
+                    check
+                        .get_or_init(|| {
+                            reread = true;
+                            refresh()
+                        })
+                        .clone()?;
+                    // The status call can use up the pass's time budget, which
+                    // only the caller can check; it must do so before another
+                    // catalog call starts.
+                    if reread {
+                        return Err(CatalogClientError::PricingHistoryRechecked);
+                    }
+                }
                 None => refresh()?,
             }
         }

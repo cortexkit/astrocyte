@@ -272,11 +272,28 @@ fn resolve_event<'a>(
     }
     // Plan reading committed above; catalog resolution therefore never
     // runs while a SQLite transaction or store mutex is held.
-    let resolved = match catalog {
+    let resolve = || match catalog {
         Some(catalog) => astrocyte_core::subscription::resolve_reprice(&plan, catalog),
         None => astrocyte_core::subscription::resolve_reprice_without_catalog(&plan),
+    };
+    let mut resolved = resolve();
+    if matches!(
+        resolved,
+        Err(astrocyte_core::subscription::SubscriptionError::Pricing(
+            astrocyte_core::pricing::PricingError::Catalog(
+                astrocyte_core::catalog_client::CatalogClientError::PricingHistoryRechecked
+            )
+        ))
+    ) {
+        // The pass's catalog status reread ran for this event and may have
+        // used the rest of the budget. The event stays queued for the next
+        // pass rather than starting its dated lookup late.
+        if deadline.is_some_and(|deadline| now() >= deadline) {
+            return Ok(None);
+        }
+        resolved = resolve();
     }
-    .map_err(|error| {
+    let resolved = resolved.map_err(|error| {
         EventResolutionError::Failed(format!("{}: {}", error.code(), error.message()))
     })?;
     Ok(Some(ResolvedEvent {
@@ -1762,6 +1779,31 @@ pub(super) mod tests {
                 assert_eq!(stored.charge_nanos, None);
             }
         }
+    }
+
+    #[test]
+    fn pricing_tick_does_not_start_dated_lookup_after_history_check_expires_budget() {
+        let state = test_state();
+        let fake = CatalogWithHistoryBoundary::install(&state);
+        seed_account_event(&state, "old-event", 400, "metered_api", "claude");
+        fake.boundary.store(300, Ordering::SeqCst);
+        let origin = std::time::Instant::now();
+        let now = || match fake.status_calls.load(Ordering::SeqCst) {
+            0 => origin,
+            _ => origin + Duration::from_secs(9),
+        };
+        let mut walk = PricingWalk::new(PricingBudget::PER_TICK);
+
+        let pass = run_pricing_walk_with_clock(&state, 1_000, &NEVER_STOP, &mut walk, &now);
+
+        assert_eq!(fake.status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.rates.calls.load(Ordering::SeqCst),
+            0,
+            "a dated rate lookup must not start after the history check exceeds the tick budget"
+        );
+        assert_eq!(pass.unwrap().priced, 0);
+        assert_eq!(queued_event_ids(&state), ["old-event"]);
     }
 
     #[test]
