@@ -1532,6 +1532,31 @@ mod health_tests {
     }
 
     #[test]
+    fn stale_configured_capacity_degrades_health_with_fresh_spend() {
+        let state = test_state();
+        let now = 10_000;
+        drain_broca(&state, now - 1, 5, 5);
+        let before = state.public_projection().health(now);
+        assert_eq!(before.capacity_runtime["runtimeVariant"], "disabled");
+        assert_eq!(before.status, "ok");
+
+        state
+            .configure_capacity_runtime(true, 1_000, 1_000)
+            .unwrap();
+        let health = state.public_projection().health(now);
+        assert_eq!(
+            health.capacity_runtime["runtimeVariant"],
+            "configured_unavailable"
+        );
+        assert_eq!(health.capacity_runtime["stale"], true);
+        assert_eq!(
+            health.status, "degraded",
+            "configured capacity is stale: {}",
+            health.capacity_runtime
+        );
+    }
+
+    #[test]
     fn config_publication_marks_a_retained_projection_stale() {
         let state = test_state();
         drain_broca(&state, 9_000, 5, 5);
