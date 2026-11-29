@@ -323,6 +323,61 @@ fn spend_report_values_media_tokens_with_exact_quality_selector() {
 }
 
 #[test]
+fn spend_report_values_media_cache_writes_billed_as_base_input() {
+    let mut conn = conn();
+    let history = serde_json::from_value(json!({"source":"test","provider_id":"provider","model_id":"media","fact_prefix":"rate.","eras":[],"served_by_key":{
+        "rate.input":[{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"priced","units":1_000_000,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}],
+        "rate.cache_write":[{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"billed_as","key":"rate.input"}}]
+    }})).unwrap();
+    publish(
+        &conn,
+        &fetched(history, "provider", "media", None).unwrap(),
+        1,
+    )
+    .unwrap();
+    let record = serde_json::from_value(json!({
+        "record_id":"cache-write", "principal":"person", "job_id":"job",
+        "provider":"provider", "model":"media", "charge_basis":"vendor",
+        "started_at_ms":1, "finished_at_ms":1, "status":"done",
+        "selectors":{"speed_mode":"standard"},
+        "measurements":[
+            {"role":"input","unit":"token","quantity":"2","measure":"billed","source":"vendor_reply"},
+            {"role":"cache_write","unit":"token","quantity":"1","measure":"billed","source":"vendor_reply"}
+        ]
+    }))
+    .unwrap();
+    let (event, evidence) = crate::media::map_record(&record).unwrap().unwrap();
+    let tx = conn.transaction().unwrap();
+    ingest::record_media_event_in_tx(&tx, &event, &evidence, 1).unwrap();
+    tx.commit().unwrap();
+    let request = ReportRequest {
+        from_ms: Some(0),
+        to_ms: Some(fees::DAY_MS),
+        grain: "day".into(),
+        timezone: "UTC".into(),
+        ..ReportRequest::default()
+    };
+    for built in [false, true] {
+        if built {
+            summaries(&mut conn);
+            assert_eq!(drain(&mut conn), [0]);
+            assert_eq!(state(&conn, 0), "built");
+        }
+        let value = spend_report(&conn, &request, 2 * fees::DAY_MS)
+            .unwrap()
+            .rows
+            .remove(0)
+            .valuation
+            .list_value;
+        // The catalog bills a plain cache write at the input rate of one nano
+        // per token, so the two input tokens and the write are all valued.
+        assert_eq!(value.nanos, 3, "built={built}");
+        assert_eq!(value.unvalued.measurements, 0, "built={built}");
+        assert_eq!(value.unvalued.tokens, 0, "built={built}");
+    }
+}
+
+#[test]
 fn broca_attempt_migration_dirties_only_its_valuation_and_attribution_hours() {
     let conn = Connection::open_in_memory().unwrap();
     crate::store::initialize_connection(&conn).unwrap();

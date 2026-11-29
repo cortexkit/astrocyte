@@ -1269,7 +1269,19 @@ pub(crate) fn measurement_list_numerator(
         quantity_exponent: Some(exponent),
         current_head: None,
     };
-    match resolve_measurement(snapshot, &measurement, role, mode, units, exponent) {
+    // As in ledger pricing, a plain cache-write token with no price of its own
+    // for these selectors is billed at the input rate the catalog's base rule
+    // names. The input rate is still selected with the record's exact selectors.
+    let rate_role = if role == "cache_write"
+        && unit == "token"
+        && snapshot.has_base_billing_rule("cache_write")
+        && !has_selected_variant(snapshot, &measurement, mode)
+    {
+        "input"
+    } else {
+        role
+    };
+    match resolve_measurement(snapshot, &measurement, rate_role, mode, units, exponent) {
         Ok(ChargeDecision::Priced {
             amount,
             charge_nanos,
