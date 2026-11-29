@@ -1271,15 +1271,23 @@ pub(crate) fn measurement_list_numerator(
     };
     // As in ledger pricing, a plain cache-write token with no price of its own
     // for these selectors is billed at the input rate the catalog's base rule
-    // names. The input rate is still selected with the record's exact selectors.
-    let rate_role = if role == "cache_write"
-        && unit == "token"
-        && snapshot.has_base_billing_rule("cache_write")
-        && !has_selected_variant(snapshot, &measurement, mode)
-    {
-        "input"
-    } else {
-        role
+    // names, and a reasoning token likewise at the output rate. The target
+    // rate is still selected with the record's exact selectors, and a served
+    // verdict for the measured role and selectors wins over the rule.
+    let billed_as = match role {
+        "cache_write" => Some("input"),
+        "reasoning" => Some("output"),
+        _ => None,
+    };
+    let rate_role = match billed_as {
+        Some(target)
+            if unit == "token"
+                && snapshot.has_base_billing_rule(role)
+                && !has_selected_variant(snapshot, &measurement, mode) =>
+        {
+            target
+        }
+        _ => role,
     };
     match resolve_measurement(snapshot, &measurement, rate_role, mode, units, exponent) {
         Ok(ChargeDecision::Priced {

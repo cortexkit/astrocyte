@@ -378,6 +378,87 @@ fn spend_report_values_media_cache_writes_billed_as_base_input() {
 }
 
 #[test]
+fn spend_report_values_media_reasoning_billed_as_base_output() {
+    let mut conn = conn();
+    let priced = |units: i64| json!({"from_ms":0,"until_ms":null,"state":"value","value":{"state":"priced","units":units,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}});
+    let history = serde_json::from_value(json!({"source":"test","provider_id":"provider","model_id":"media","fact_prefix":"rate.","eras":[],"served_by_key":{
+        "rate.output":[priced(1_000_000)],
+        "rate.output.quality.high":[priced(3_000_000)],
+        "rate.output.size.large":[priced(5_000_000)],
+        "rate.reasoning":[{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"billed_as","key":"rate.output"}}],
+        "rate.reasoning.quality.high":[{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"unpriced","reason":"unknown_charge_basis"}}]
+    }})).unwrap();
+    publish(
+        &conn,
+        &fetched(history, "provider", "media", None).unwrap(),
+        1,
+    )
+    .unwrap();
+    // (selectors, output tokens, reasoning tokens)
+    let records = [
+        // Plain: reasoning is billed at the base output rate.
+        (json!({"speed_mode":"standard"}), Some(1), 2),
+        // A served reasoning verdict for these selectors wins over the rule.
+        (json!({"quality":"high"}), Some(1), 2),
+        // With no output rate for exactly these selectors, the base output
+        // rate is not used either.
+        (json!({"quality":"low"}), None, 1),
+        // The record's exact selectors choose the output rate.
+        (json!({"size":"large"}), None, 1),
+    ];
+    for (at, (selectors, output, reasoning)) in (1_i64..).zip(records) {
+        let mut measurements = vec![
+            json!({"role":"reasoning","unit":"token","quantity":reasoning.to_string(),"measure":"billed","source":"vendor_reply"}),
+        ];
+        if let Some(output) = output {
+            measurements.push(json!({"role":"output","unit":"token","quantity":output.to_string(),"measure":"billed","source":"vendor_reply"}));
+        }
+        let record = serde_json::from_value(json!({
+            "record_id":format!("reasoning-{at}"), "principal":"person", "job_id":"job",
+            "provider":"provider", "model":"media", "charge_basis":"vendor",
+            "started_at_ms":at, "finished_at_ms":at, "status":"done",
+            "selectors":selectors, "measurements":measurements
+        }))
+        .unwrap();
+        let (event, evidence) = crate::media::map_record(&record).unwrap().unwrap();
+        let tx = conn.transaction().unwrap();
+        ingest::record_media_event_in_tx(&tx, &event, &evidence, at).unwrap();
+        tx.commit().unwrap();
+    }
+    let request = ReportRequest {
+        from_ms: Some(0),
+        to_ms: Some(fees::DAY_MS),
+        grain: "day".into(),
+        timezone: "UTC".into(),
+        ..ReportRequest::default()
+    };
+    for built in [false, true] {
+        if built {
+            summaries(&mut conn);
+            assert_eq!(drain(&mut conn), [0]);
+            assert_eq!(state(&conn, 0), "built");
+        }
+        let value = spend_report(&conn, &request, 2 * fees::DAY_MS)
+            .unwrap()
+            .rows
+            .remove(0)
+            .valuation
+            .list_value;
+        // Plain: 1 output + 2 reasoning at 1 nano. High quality: 1 output at
+        // 3 nanos, its reasoning unvalued. Low quality: unvalued. Large size:
+        // 1 reasoning token at the large-size output rate of 5 nanos.
+        assert_eq!(value.nanos, 11, "built={built}");
+        assert_eq!(value.unvalued.measurements, 2, "built={built}");
+        assert_eq!(value.unvalued.tokens, 3, "built={built}");
+        assert_eq!(
+            value.unvalued.by_reason,
+            BTreeMap::from([(crate::valuation::UnvaluedReason::NoRate, 2)]),
+            "built={built}"
+        );
+    }
+}
+
+#[test]
 fn broca_attempt_migration_dirties_only_its_valuation_and_attribution_hours() {
     let conn = Connection::open_in_memory().unwrap();
     crate::store::initialize_connection(&conn).unwrap();
