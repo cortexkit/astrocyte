@@ -414,7 +414,7 @@ fn broca_scope_backfill_compares_with_basis_priced_before_correction() {
             .map_err(|error| error.to_string())
         })
         .unwrap();
-    // A head priced before the correction keeps the original basis.
+    // A priced_charge row written before the correction keeps the original basis.
     for event_id in [&first, &second] {
         crate::ops::dispatch(
             &state,

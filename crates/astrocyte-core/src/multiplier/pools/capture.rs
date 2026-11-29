@@ -135,6 +135,7 @@ fn merge_pool_aliases(streams: Vec<Stream>) -> Vec<Stream> {
                 }
                 current.readings = readings.into_values().collect();
                 current.scope_conflicts.extend(stream.scope_conflicts);
+                current.reading_conflicts.extend(stream.reading_conflicts);
                 if prefer_alias {
                     current.window_pool_key = stream.window_pool_key;
                 }

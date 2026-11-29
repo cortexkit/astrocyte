@@ -102,12 +102,13 @@ impl BrocaSource {
 /// original delivery no longer matches the event's current basis. The scope
 /// stamp is attribution only and never changes money, so an operator's
 /// correction must not keep the call from its agent, run and flow scope. Only
-/// an event that carries a `basis_correction` head is compared this way; an
-/// uncorrected event still needs an exact basis match. The basis in force
-/// before the first correction survives only on a priced-charge head written
-/// before it. When no such head exists (the event was corrected before it was
-/// priced, or was never priced because its basis was unknown), that basis was
-/// never recorded, and the charge basis is left out of the comparison. Every
+/// an event with a `priced_charge` row whose origin is `basis_correction` is
+/// compared this way; an uncorrected event still needs an exact basis match.
+/// The basis in force before the first correction survives only on a
+/// `priced_charge` row written before that correction. When no such row exists
+/// (the event was corrected before it was priced, or was never priced because
+/// its basis was unknown), that basis was never recorded, and the charge basis
+/// is left out of the comparison. Every
 /// other field must still match.
 fn restates_before_basis_correction(
     tx: &rusqlite::Transaction<'_>,
