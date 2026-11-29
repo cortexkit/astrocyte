@@ -1514,7 +1514,10 @@ mod tests {
             .drain(&state, 300, &STOP)
             .unwrap();
 
-        // A row initially listed as a user is not tracked in the open-row floor.
+        // The reader saves the rowid of the oldest assistant reply still open as
+        // a floor, and rereads rows from there after a restart. A row first
+        // listed as a user message isn't an open reply, so it doesn't hold the
+        // floor down; only the timestamp replay can recover it.
         insert(&conn, "late-finish", 110, &payload(110, false));
         conn.execute(
             "UPDATE session_message SET type='user' WHERE id='late-finish'",

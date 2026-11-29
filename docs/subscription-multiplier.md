@@ -35,8 +35,9 @@ identify the payer. Calls marked `metered_api` never count.
 This rule does not change recorded spend. The call joins by account, or when
 there is no account, by paying credential (resolved credential first, then
 selected credential). No usable login or no plan means the call counts toward
-no pool. The provider-day and pace queries skip calls without a usable login
-before decoding their measurements.
+no pool. Both readers of plan calls, the daily multiplier for one provider and
+the pace estimate, skip calls without a usable login before decoding their
+measurements.
 There are no producer, provider or model-prefix filters for plan attribution.
 The insula quota provider's name need not match the vault or catalog provider.
 
