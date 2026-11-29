@@ -38,6 +38,46 @@ fn day_heads(state: &SharedState) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn provider_day_retains_extra_pool_duration_for_same_instant_conflicts() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state, &directory);
+    let fusiform = FakeFusiform::new(false);
+    install_catalog(&state, &fusiform);
+    add_vault_plan(&state, "fixture:acct", Some("acct"), "pro_20x");
+    state
+        .ordered_write(|tx| {
+            tx.execute("DELETE FROM source_runtime", []).unwrap();
+            for (minutes_ago, used_percent) in [(10, 1), (5, 2), (0, 3)] {
+                tx.execute(
+                    "INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at,model_scope,api_provider)
+                     VALUES ('codex','acct','primary',?1,?2,NULL,'2024-10-10T00:00:00Z','all','openai')",
+                    params![(DAY_START - minutes_ago * 60_000) * 1_000_000, used_percent],
+                ).unwrap();
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+    add_pool(&state, "extra:7:primary", Some("all"), Some(10080));
+
+    MultiplierStage::new(Some(fusiform)).tick(&state, false, NOW);
+    assert!(recorded_provider_days(&state).contains(&("codex".into(), DAY.into(), NOW)));
+    let heads = day_heads(&state);
+    assert_eq!(
+        heads.len(),
+        1,
+        "the completed day must contain a conflict row"
+    );
+    let row = &heads[0];
+    assert_eq!(row["pool_id"], "primary");
+    assert_eq!(row["window_pool_key"], "primary");
+    assert_eq!(row["window_minutes"], 10080);
+    assert_eq!(row["eligibility_reasons"], json!(["pool_reading_conflict"]));
+    assert!(row["multiplier"].is_null());
+    assert!(row["fee_multiplier"].is_null());
+}
+
+#[test]
 fn provider_day_snapshot_keeps_late_usage_out_of_both_pools_until_recompute() {
     use std::sync::{mpsc, Mutex};
 
@@ -200,8 +240,11 @@ fn provider_day_recompute_retires_a_shorter_head_when_late_readings_supply_the_l
     assert_eq!(heads[0]["pool_id"], "secondary");
     assert_eq!(heads[0]["input_tokens"], 1000);
     let report = crate::ops::dispatch(
-        &state, crate::ops::OP_MULTIPLIER_REPORT, json!({"from_ms":0,"to_ms":1})
-    ).unwrap();
+        &state,
+        crate::ops::OP_MULTIPLIER_REPORT,
+        json!({"from_ms":0,"to_ms":1}),
+    )
+    .unwrap();
     assert_eq!(report["latest"].as_array().unwrap().len(), 1);
     assert_eq!(report["latest"][0]["pool_id"], "secondary");
 }

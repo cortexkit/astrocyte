@@ -105,6 +105,9 @@ fn merge_pool_aliases(streams: Vec<Stream>) -> Vec<Stream> {
                 // The named slot and the additional-pool list can both report
                 // the same counter for one login and pool ID. Use the named key
                 // but do not certify coverage if simultaneous readings disagree.
+                // A duration that only one of the two readings states is kept,
+                // so a disagreeing day still records its unmeasured pool row
+                // with the conflict diagnostic instead of no row at all.
                 let prefer_alias = stream.window_pool_key > current.window_pool_key;
                 let mut readings: BTreeMap<_, _> = std::mem::take(&mut current.readings)
                     .into_iter()
@@ -120,8 +123,13 @@ fn merge_pool_aliases(streams: Vec<Stream>) -> Vec<Stream> {
                             if entry.get() != &reading {
                                 current.reading_conflicts.insert(instant);
                             }
+                            let kept = entry.get_mut();
                             if prefer_alias {
-                                entry.insert(reading);
+                                let other = std::mem::replace(kept, reading);
+                                kept.window_minutes = kept.window_minutes.or(other.window_minutes);
+                            } else {
+                                kept.window_minutes =
+                                    kept.window_minutes.or(reading.window_minutes);
                             }
                         }
                     }
