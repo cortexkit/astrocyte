@@ -239,4 +239,106 @@ mod tests {
         let page = read_opencode_page(&path, None, 100, &NEVER_STOP).unwrap();
         assert_eq!(page.messages.len(), 1);
     }
+
+    #[test]
+    fn v2_full_sweep_reads_a_call_finished_before_the_first_current_page() {
+        use crate::sessions::opencode_v2::{
+            read_page_continuing, FullPageRequest, FullProgress, SessionPolicy,
+        };
+
+        const LIMIT: usize = 2_000;
+        let (_temp, path, connection) = database();
+        connection
+            .execute_batch(
+                "CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+                 CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                     type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+                     time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
+                 INSERT INTO session_message
+                 SELECT 'old-'||x,'session','assistant',x,5,5,'{}' FROM n
+                 UNION ALL SELECT 'r','session','assistant',?1+1,60,60,?2
+                 UNION ALL SELECT 'current-'||x,'session','user',?1+1+x,100,100,'{}' FROM n
+                 UNION ALL SELECT 'last','session','user',2*?1+2,200,200,'{}'",
+                rusqlite::params![
+                    LIMIT,
+                    r#"{"time":{"created":60},"model":{"providerID":"anthropic","id":"claude-sonnet-4"},"tokens":{"output":1}}"#,
+                ],
+            )
+            .unwrap();
+
+        let mut cursor = OpenCodeCursor {
+            lineage: "old-1".into(),
+            ordinal: 10,
+        };
+        let read = |cursor: &OpenCodeCursor, floor, progress: Option<&FullProgress>| {
+            read_page_continuing(
+                &path,
+                &FullPageRequest {
+                    cursor: Some(cursor),
+                    open_row_floor: Some(floor),
+                    progress,
+                    limit: LIMIT,
+                },
+                300,
+                &NEVER_STOP,
+                &|_| SessionPolicy::default(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let first = read(&cursor, 1, None);
+        assert_eq!(first.open_rows.len(), LIMIT);
+        assert!(first.messages.is_empty());
+        assert_eq!(first.consumed, cursor.ordinal);
+        let mut progress = first.continuation;
+        assert!(progress.is_some());
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE session_message SET time_updated=70,
+                     data=json_set(data,'$.time.completed',70,'$.tokens.output',13) WHERE id='r'",
+                    [],
+                )
+                .unwrap(),
+            1
+        );
+
+        let mut floor = first.open_row_floor;
+        let mut finished = Vec::new();
+        let mut crossed_unread_at = None;
+        let mut completed_sweeps = 0;
+        for _ in 0..8 {
+            let page = read(&cursor, floor, progress.as_ref());
+            assert!(page.set_aside.is_empty());
+            finished.extend(
+                page.messages
+                    .iter()
+                    .filter(|message| message.id == "r")
+                    .map(|message| (message.completed_at_ms, message.tokens.output)),
+            );
+            cursor.ordinal = page.consumed;
+            if finished.is_empty() && cursor.ordinal > 70 {
+                crossed_unread_at.get_or_insert(cursor.ordinal);
+            }
+            floor = page.open_row_floor;
+            progress = page.continuation;
+            if progress.is_none() {
+                completed_sweeps += 1;
+                if completed_sweeps == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(completed_sweeps, 2, "include one fresh follow-up sweep");
+        assert_eq!(
+            (finished, crossed_unread_at, cursor.ordinal),
+            (vec![(Some(70), Some(13))], None, 200),
+            "expected one finished call and no cursor advance past it before it was read"
+        );
+    }
 }

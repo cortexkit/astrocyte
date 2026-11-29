@@ -59,7 +59,23 @@ pub struct FullProgress {
     keys: Arc<Vec<FullKey>>,
     high_water: i64,
     replay_from: Option<i64>,
+    /// Listed update time of the earliest key whose point lookup found no row,
+    /// because the row moved or was deleted after the key list was taken.
+    missed_from: Option<i64>,
     observed_high_water: i64,
+}
+
+impl FullProgress {
+    /// The inclusive update time a restart may resume from before this pass
+    /// finishes. Update times only move forward (the reader already assumes no
+    /// backward clock steps), so a row that moved after the key list was taken
+    /// now sits at or above its listed time. Resuming at or below the earliest
+    /// listed time of a missed key therefore finds that row again.
+    fn resume_at(&self) -> i64 {
+        let consumed = self.replay_from.unwrap_or(self.lower);
+        self.missed_from
+            .map_or(consumed, |missed| missed.min(consumed))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -274,9 +290,10 @@ pub fn read_page_continuing(
                 high_water,
                 observed_high_water: high_water,
                 replay_from: None,
+                missed_from: None,
             }
         };
-        page.consumed = progress.replay_from.unwrap_or(progress.lower);
+        page.consumed = progress.resume_at();
         page.high_water = progress.observed_high_water;
         sweep.read(&mut page, progress, continued.is_some(), limit)?;
         Ok(Some(page))
@@ -450,7 +467,9 @@ impl FullSweep<'_> {
             };
             let end = offset.saturating_add(remaining).min(progress.keys.len());
             let keys = &progress.keys[offset..end];
-            self.read_keys(page, keys)?;
+            if let Some(missed) = self.read_keys(page, keys)? {
+                progress.missed_from = Some(progress.missed_from.map_or(missed, |m| m.min(missed)));
+            }
             remaining -= keys.len();
             if end < progress.keys.len() {
                 progress.position = if replaying {
@@ -462,8 +481,9 @@ impl FullSweep<'_> {
                 // as the consumed time for every later page, until the catch-up
                 // check has covered rows that changed behind those pages.
                 if let Some(last) = keys.last() {
-                    page.consumed = *progress.replay_from.get_or_insert(last.updated);
+                    progress.replay_from.get_or_insert(last.updated);
                 }
+                page.consumed = progress.resume_at();
                 return Ok(false);
             }
             if replaying || !continued {
@@ -471,11 +491,11 @@ impl FullSweep<'_> {
             }
 
             // Earlier pages read older snapshots. Since then a row may have
-            // become an assistant reply, or had its update time moved to the
-            // consumed time saved above (`replay_from`).
-            // Compare keys once, not the whole unindexed range on each page.
-            let lower = progress.replay_from.unwrap_or(progress.lower);
-            let (keys, high_water) = self.keys(&mut page.cost, lower, Some(progress))?;
+            // become an assistant reply, or had its update time moved anywhere
+            // inside the range this pass has already read, so compare from the
+            // pass's lower bound. Compare keys once, not the whole unindexed
+            // range on each page.
+            let (keys, high_water) = self.keys(&mut page.cost, progress.lower, Some(progress))?;
             progress.keys = Arc::new(keys);
             progress.observed_high_water = high_water.max(progress.high_water);
             page.high_water = progress.observed_high_water;
@@ -483,9 +503,16 @@ impl FullSweep<'_> {
         }
     }
 
-    fn read_keys(&self, page: &mut Page, keys: &[FullKey]) -> Result<(), OpenCodeReadError> {
+    /// Read the listed assistant rows that still have their listed update time.
+    /// Returns the earliest listed update time among keys that found no row.
+    fn read_keys(
+        &self,
+        page: &mut Page,
+        keys: &[FullKey],
+    ) -> Result<Option<i64>, OpenCodeReadError> {
+        let mut missed = None;
         if !keys.iter().any(|key| key.assistant) {
-            return Ok(());
+            return Ok(missed);
         }
         let mut statement = self
             .connection
@@ -503,11 +530,14 @@ impl FullSweep<'_> {
                 .map_err(|e| sqlite_error(self.stop, "read OpenCode 2 current row", e))?
             {
                 self.read_row(page, row)?;
+            } else {
+                // Keys are sorted, so the first miss has the earliest time.
+                missed.get_or_insert(key.updated);
             }
             drop(rows);
             page.cost.add_statement(&statement);
         }
-        Ok(())
+        Ok(missed)
     }
 
     fn read_row(&self, page: &mut Page, row: &rusqlite::Row<'_>) -> Result<(), OpenCodeReadError> {
