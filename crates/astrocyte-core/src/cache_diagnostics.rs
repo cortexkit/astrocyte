@@ -2711,6 +2711,40 @@ mod tests {
     }
 
     #[test]
+    fn cache_sessions_limit_one_bounds_work_for_one_busy_session() {
+        let report_cost = |history| {
+            let conn = cache_free_history(history);
+            let counter = crate::store::VmCounter::start(&conn);
+            let active = active_sessions(&conn, FIXTURE_BASE_MS, Some("claude-code"), 1).unwrap();
+            let selection_steps = counter.steps();
+            assert_eq!(active.len(), 1);
+            let counter = crate::store::VmCounter::start(&conn);
+            let reply = cache_sessions(
+                &conn,
+                CacheSessionsRequest {
+                    limit: Some(1),
+                    since_ms: Some(FIXTURE_BASE_MS),
+                    harness: Some("claude-code".into()),
+                },
+                FIXTURE_BASE_MS + 5_000_000,
+            )
+            .unwrap();
+            let steps = counter.steps();
+            assert_eq!(reply.sessions.len(), 1);
+            assert_eq!(reply.sessions[0].steps, history + 1);
+            steps.checked_sub(selection_steps).unwrap()
+        };
+
+        let short = report_cost(100);
+        let long = report_cost(2_000);
+        let bound = short + 10_000;
+        assert!(
+            (1..=bound).contains(&long),
+            "limit-one summary ran {short} VM steps at 100 rows and {long} at 2,000 rows; bound {bound}"
+        );
+    }
+
+    #[test]
     fn a_busy_cache_session_streams_its_summary_and_first_positive_feed_replay() {
         let history = 2_000;
         let mut conn = cache_free_history(history);
