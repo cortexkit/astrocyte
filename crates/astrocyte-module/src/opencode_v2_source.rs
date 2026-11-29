@@ -1506,6 +1506,90 @@ mod tests {
     }
 
     #[test]
+    fn v2_restart_during_paged_key_list_replays_a_completion_behind_payload_pages() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "front", 100, &payload(100, true));
+        let state = test_state();
+        OpenCodeV2Source::at(&path)
+            .drain(&state, 300, &STOP)
+            .unwrap();
+
+        // A row initially listed as a user is not tracked in the open-row floor.
+        insert(&conn, "late-finish", 110, &payload(110, false));
+        conn.execute(
+            "UPDATE session_message SET type='user' WHERE id='late-finish'",
+            [],
+        )
+        .unwrap();
+        insert(&conn, "page-one", 150, &payload(150, true));
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000)
+             INSERT INTO session_message
+             SELECT 'user-'||x,'session','user',x+3,200+x,200+x,'{}' FROM n",
+            [],
+        )
+        .unwrap();
+        insert(&conn, "page-two", 2_500, &payload(2_500, true));
+
+        let source = OpenCodeV2Source::at(&path);
+        let first_payload_at = (11_000..11_016)
+            .find(|&now| source.drain(&state, now, &STOP).unwrap().recorded == 1)
+            .expect("the first payload page must record its marker");
+        assert!(first_payload_at > 11_000, "the key list must span windows");
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='page-one'"),
+            1
+        );
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='page-two'"),
+            0
+        );
+
+        // The first payload page has already passed this row's completion time.
+        assert_eq!(
+            conn.execute(
+                "UPDATE session_message SET type='assistant',time_updated=120,
+                 data=json_set(data,'$.time.completed',120) WHERE id='late-finish'",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            source
+                .drain(&state, first_payload_at + 1, &STOP)
+                .unwrap()
+                .recorded,
+            1
+        );
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='page-two'"),
+            1
+        );
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='late-finish'"),
+            0
+        );
+        assert!(!source.full_pass_reached_high_water());
+        assert!(stored_floor(&state).is_some_and(|floor| floor > 2));
+        let saved = runtime(&state);
+        drop(source);
+
+        let restarted = OpenCodeV2Source::at(&path);
+        let replay = drain_full_sweep(&restarted, &state, 12_000);
+        assert_eq!(
+            replay.recorded, 1,
+            "durable cursor before restart: {saved:?}"
+        );
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='late-finish'"),
+            1
+        );
+        assert_eq!(count(&state, "usage_event"), 4);
+        assert_eq!((saved.1, saved.2), (100, 10_200));
+    }
+
+    #[test]
     fn v2_full_scan_bounds_vm_steps_across_pages_at_one_timestamp() {
         const LIMIT: usize = 64;
         let measure = |pages: usize| {

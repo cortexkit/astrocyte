@@ -613,9 +613,10 @@ impl FullSweep<'_> {
                 } else {
                     FullPosition::Current(end)
                 };
-                // Save the update time of the first page's last key and keep it
-                // as the consumed time for every later page, until the catch-up
-                // check has covered rows that changed behind those pages.
+                // With one key window, the first payload page can save its
+                // last timestamp for replay. A multi-window list keeps the
+                // sweep's original lower bound: resuming at the first page's
+                // last key could skip a row that changed behind that page.
                 if !progress.paged_key_list {
                     if let Some(last) = keys.last() {
                         progress.replay_from.get_or_insert(last.updated);

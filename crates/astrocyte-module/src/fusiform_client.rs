@@ -500,10 +500,9 @@ pub(crate) mod tests {
         // `run_one_iteration`, so the event is drained there and priced by a
         // direct `price_unpriced_events` call, which the hold does not affect.
         // That is the same pricing pass the loop runs, against the catalog
-        // the refresher's startup probe installed. That probe's first catalog
-        // call was refused by the fake peer with "history begins at
-        // <boundary>", so the `catalog_pre_history` rows below still come
-        // from the boundary the startup probe learned from that refusal.
+        // the refresher's startup probe installed. The peer supplies its
+        // boundary in the probe refusal; pricing then confirms that the
+        // event is still before that boundary with the dated read.
         let _pricing_hold = refresher::hold_pricing_pass_for_test(&state);
         let refresher_stop = Arc::clone(&stop);
         let refresher = Background::new(
@@ -534,8 +533,8 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(stored, (5, "catalog_pre_history".into()));
         refresher.stop_and_join().unwrap();
-        // Timeline maintenance may make current identity and history reads, but
-        // ledger pricing must never ask for a dated pre-history resolution.
+        // The only dated reads are discovery at time zero and pricing at the
+        // event's time. The cached cutoff alone cannot finish the event.
         let requests = peer.finish();
         assert_eq!(requests[0]["name"], OP_CATALOG_STATUS);
         let dated: Vec<_> = requests
@@ -546,12 +545,16 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             dated.len(),
-            1,
-            "only discovery may make a dated read: {requests:?}"
+            2,
+            "expected one dated discovery and one dated confirmation: {requests:?}"
         );
         assert_eq!(
             dated[0]["arguments"]["at_ms"], 0,
-            "only the pre-history probe (at_ms 0) may reach the peer: {requests:?}"
+            "the first dated read must be the discovery probe: {requests:?}"
+        );
+        assert_eq!(
+            dated[1]["arguments"]["at_ms"], event_at,
+            "pricing must confirm coverage at the event's own time: {requests:?}"
         );
     }
 
