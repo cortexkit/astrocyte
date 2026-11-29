@@ -1184,6 +1184,11 @@ impl PublicProjection {
                 .last_success_ms
                 .is_none_or(|last_success_ms| now_ms.saturating_sub(last_success_ms) > horizon_ms)
         });
+        let capacity = projection.capacity_runtime.as_ref().map(|freshness| {
+            let horizon_ms = freshness.horizon_ms();
+            let stale = astrocyte_core::capacity::is_stale(freshness, now_ms, horizon_ms);
+            (freshness, horizon_ms, stale)
+        });
         let degraded_reason = desired
             .degraded
             .clone()
@@ -1205,7 +1210,12 @@ impl PublicProjection {
                     .next()
                     .map(|(source, reason)| format!("producer {source} degraded: {reason}"))
             })
-            .or_else(|| cold.then_some("ingest_freshness_unavailable".into()));
+            .or_else(|| cold.then_some("ingest_freshness_unavailable".into()))
+            .or_else(|| {
+                capacity
+                    .is_some_and(|(_, _, stale)| stale)
+                    .then(|| "capacity_freshness_unavailable".into())
+            });
         Health {
             status: if degraded_reason.is_some() {
                 SpendHealth::Degraded
@@ -1213,11 +1223,8 @@ impl PublicProjection {
                 SpendHealth::Ok
             },
             degraded_reason,
-            capacity_runtime: projection
-                .capacity_runtime
-                .as_ref()
-                .map(|freshness| {
-                    let horizon_ms = freshness.horizon_ms();
+            capacity_runtime: capacity
+                .map(|(freshness, horizon_ms, stale)| {
                     json!({
                         "runtimeVariant": freshness.runtime_variant,
                         "changedAtMs": freshness.changed_at_ms,
@@ -1227,7 +1234,7 @@ impl PublicProjection {
                         "degradedEntries": freshness.degraded_entries,
                         "detail": freshness.detail,
                         "effectiveHorizonMs": horizon_ms,
-                        "stale": astrocyte_core::capacity::is_stale(freshness, now_ms, horizon_ms),
+                        "stale": stale,
                     })
                 })
                 .unwrap_or_else(|| json!({})),
