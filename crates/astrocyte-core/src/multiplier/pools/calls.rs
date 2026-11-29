@@ -7,7 +7,7 @@ use crate::subscription::plan_lookup_key;
 use crate::valuation::EventTokens;
 
 use super::super::{
-    for_events, resolve_rate_inputs, MultiplierError, ResolvedRates, PLAN_CALL_BASIS_PREDICATE,
+    for_events, resolve_rate_inputs, MultiplierError, ResolvedRates, PLAN_CALL_PREDICATE,
 };
 use super::{capture_pool_readings, PlannedPool, PoolCoverage, PoolLogin, PoolReadingCapture};
 
@@ -108,7 +108,7 @@ pub fn capture_pool_day(
     }
     for_events(
         tx,
-        PLAN_CALL_BASIS_PREDICATE,
+        PLAN_CALL_PREDICATE,
         &[
             Value::Integer(interval_start_ms),
             Value::Integer(interval_end_ms),

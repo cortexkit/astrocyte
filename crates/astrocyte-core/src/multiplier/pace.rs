@@ -290,7 +290,7 @@ pub fn multiplier_pace(
         .collect();
     for_events(
         conn,
-        PLAN_CALL_BASIS_PREDICATE,
+        PLAN_CALL_PREDICATE,
         &[SqlValue::Integer(from), SqlValue::Integer(to)],
         |event, paying_credential| {
             let Some((ledger, login)) = crate::subscription::plan_lookup_key(

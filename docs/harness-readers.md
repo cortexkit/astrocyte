@@ -125,10 +125,11 @@ is open. A partial scan below the cursor keeps the previous floor. The sweep
 pages through assistant rows below the timestamp cursor at
 or above that floor, including completed rows. This picks up calls that finish
 behind the cursor between pages or across a restart; the ledger skips calls it
-has already recorded. A null floor requires one discovery of older incomplete
-calls after upgrade. At and above the cursor, each sweep takes a snapshot of
-scalar row keys (update time, row ID and assistant flag) rather than scanning
-the unindexed update-time range again for each page.
+has already recorded. When the floor is missing or rowids were invalidated,
+the sweep replays older assistant rows in bounded pages and saves the floor
+only after replaying them. At and above the cursor, each sweep lists scalar row
+keys (update time, row ID and assistant flag) in bounded rowid windows rather
+than scanning the unindexed update-time range again for each payload page.
 
 Codex `.jsonl.zst` archives are immutable snapshots, not appendable streams.
 After a verified read, unchanged size, modification time and file identity skip
@@ -263,13 +264,15 @@ Rules that affect what is recorded:
   passes run on startup, while backlogged, after detected replacement, and hourly;
   they also revisit assistant rows below the cursor from the open-row floor
   because aging alone does not update an incomplete row, and a completion can
-  still leave its update time below the cursor. After a paginated sweep, one
-  catch-up scan from the pass's lower bound compares the scalar keys again to
-  find rows that moved into an already-read timestamp range or became assistant
-  rows. The cursor stays at an inclusive replay boundary until those pages are
-  read. If a point lookup in
-  catch-up can't find a listed key, the pass leaves coverage pending and saves
-  the cursor at or before that key's listed update time, below the high water.
+  still leave its update time below the cursor. Rowid windows also bound the
+  scan for malformed timestamps and the catch-up scan that finds rows that
+  moved into an already-read timestamp range or became assistant rows. A large
+  sweep reports the highest timestamp seen so far while listing keys; coverage
+  remains pending and normal freshness still follows successful reads. The
+  cursor stays at an inclusive replay boundary until those pages are read. If
+  a catch-up point lookup can't find a listed key, the pass leaves coverage
+  pending and saves the cursor at or before that key's listed update time,
+  below the high water.
   The next full pass can find the moved row because update times only move
   forward. Evicted pending rows wait for a full pass. Idle tail SQLite
   virtual-machine work is

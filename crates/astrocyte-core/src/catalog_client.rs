@@ -200,8 +200,10 @@ pub struct CatalogClient {
     connection: Arc<dyn CatalogConnection>,
     history_status: Arc<Mutex<HistoryStatus>>,
     deadline: Option<Instant>,
-    pricing_history_check: Option<Arc<OnceLock<Result<(), CatalogClientError>>>>,
+    pricing_history_check: Option<Arc<OnceLock<PricingHistoryCheck>>>,
 }
+
+type PricingHistoryCheck = Result<Option<i64>, CatalogClientError>;
 
 struct HistoryStatus {
     start_ms: i64,
@@ -264,8 +266,8 @@ impl CatalogClient {
 
     /// Share one on-demand history check across a ledger pricing pass. A failed
     /// check is also shared so the pass cannot record charges from a stale cutoff.
-    /// Later passes reuse a success until a status poll finds a different
-    /// history start or rates version.
+    /// Later passes skip the reread until a status poll finds a different
+    /// history start or rates version, but use a dated read to confirm coverage.
     /// The lookup that runs the check returns
     /// [`CatalogClientError::PricingHistoryRechecked`] instead of continuing;
     /// the pass resolves that event again once its budget allows another call.
@@ -283,16 +285,16 @@ impl CatalogClient {
         at_ms: i64,
     ) -> Result<CatalogLookup, CatalogClientError> {
         if at_ms < self.history_start_ms() {
-            match &self.pricing_history_check {
+            let checked_boundary = match &self.pricing_history_check {
                 Some(check) => {
                     let mut reread = false;
-                    check
+                    let boundary = check
                         .get_or_init(|| {
                             if self.history_status().pricing_checked {
-                                return Ok(());
+                                return Ok(None);
                             }
                             reread = true;
-                            self.read_status(true).map(|_| ())
+                            self.read_status(true).map(|(_, boundary)| boundary)
                         })
                         .clone()?;
                     // The status call can use up the pass's time budget, which
@@ -301,13 +303,15 @@ impl CatalogClient {
                     if reread {
                         return Err(CatalogClientError::PricingHistoryRechecked);
                     }
+                    boundary
                 }
-                None => {
-                    self.read_status(false)?;
-                }
+                None => self.read_status(false)?.1,
+            };
+            if let Some(history_start_ms) = checked_boundary.filter(|&start| at_ms < start) {
+                return Ok(CatalogLookup::PreHistory { history_start_ms });
             }
         }
-        self.get(provider_id, model_id, at_ms)
+        self.get_at(provider_id, model_id, Some(at_ms), None, true)
     }
 
     /// All calls through this clone share one deadline, including retries.
@@ -339,10 +343,13 @@ impl CatalogClient {
     /// timeline after each one. A fusiform too old to serve `rates_version`
     /// reports 0, so then this falls back to `catalog_version`.
     pub fn rates_version(&self) -> Result<i64, CatalogClientError> {
-        self.read_status(false)
+        self.read_status(false).map(|(version, _)| version)
     }
 
-    fn read_status(&self, remember_pricing_check: bool) -> Result<i64, CatalogClientError> {
+    fn read_status(
+        &self,
+        remember_pricing_check: bool,
+    ) -> Result<(i64, Option<i64>), CatalogClientError> {
         let status = self
             .connection
             .catalog_status_with_timeout(StatusRequest::default(), self.remaining()?)
@@ -360,7 +367,7 @@ impl CatalogClient {
             history.pricing_checked = false;
         }
         history.pricing_checked |= remember_pricing_check;
-        Ok(rates_version)
+        Ok((rates_version, status.history_begins_at_ms))
     }
 
     pub fn history(
@@ -491,7 +498,7 @@ impl CatalogClient {
         if at_ms < history_start_ms {
             return Ok(CatalogLookup::PreHistory { history_start_ms });
         }
-        self.get_at(provider_id, model_id, Some(at_ms), None)
+        self.get_at(provider_id, model_id, Some(at_ms), None, false)
     }
 
     /// Current reads expose curated aliases that have no historical identity.
@@ -500,7 +507,7 @@ impl CatalogClient {
         provider_id: &str,
         model_id: &str,
     ) -> Result<CatalogLookup, CatalogClientError> {
-        self.get_at(provider_id, model_id, None, None)
+        self.get_at(provider_id, model_id, None, None, false)
     }
 
     /// A current lookup with `auth_method: apikey` can identify the public API
@@ -510,7 +517,7 @@ impl CatalogClient {
         provider_id: &str,
         model_id: &str,
     ) -> Result<CatalogLookup, CatalogClientError> {
-        self.get_at(provider_id, model_id, None, Some("apikey"))
+        self.get_at(provider_id, model_id, None, Some("apikey"), false)
     }
 
     fn get_at(
@@ -519,6 +526,7 @@ impl CatalogClient {
         model_id: &str,
         at_ms: Option<i64>,
         auth_method: Option<&str>,
+        confirm_pre_history: bool,
     ) -> Result<CatalogLookup, CatalogClientError> {
         let response = match self.connection.catalog_get_with_timeout(
             CatalogGetRequest {
@@ -535,17 +543,23 @@ impl CatalogClient {
             self.remaining()?,
         ) {
             Ok(response) => response,
-            // A historical read refused as outside coverage is an answer, not
-            // a failure: the request was fine and the catalog has no row for
-            // the model. Current reads keep the refusal as an error, as today,
-            // so alias discovery sees the same refusal it always has.
-            Err(error)
-                if at_ms.is_some()
-                    && RefusalKind::of(&error.code) == RefusalKind::OutsideCoverage =>
-            {
-                return Ok(CatalogLookup::NoCoverage);
+            Err(error) => {
+                let kind = RefusalKind::of(&error.code);
+                let boundary = (confirm_pre_history
+                    && matches!(kind, RefusalKind::OutsideCoverage | RefusalKind::Malformed))
+                .then(|| parse_history_start_ms(&error.message))
+                .flatten();
+                if let Some(history_start_ms) =
+                    boundary.filter(|&start| at_ms.is_some_and(|at| at < start))
+                {
+                    return Ok(CatalogLookup::PreHistory { history_start_ms });
+                }
+                // A generic dated coverage refusal says nothing about the history start.
+                if at_ms.is_some() && kind == RefusalKind::OutsideCoverage {
+                    return Ok(CatalogLookup::NoCoverage);
+                }
+                return Err(CatalogClientError::Call(error));
             }
-            Err(error) => return Err(CatalogClientError::Call(error)),
         };
         let model_key = format!("{provider_id}/{model_id}");
         // Each fact key appears at most once per model. Fusiform builds `models` as a

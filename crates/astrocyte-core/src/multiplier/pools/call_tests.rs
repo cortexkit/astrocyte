@@ -58,6 +58,46 @@ fn selected_ids(day: &PoolDayCapture, pool: &PlannedPool<'_>) -> Vec<i64> {
 }
 
 #[test]
+fn sql_plan_login_filter_matches_plan_lookup_key() {
+    use crate::multiplier::{for_events, PLAN_CALL_PREDICATE};
+
+    let conn = fixture();
+    let states = [None, Some(""), Some("login")];
+    let mut expected = Vec::new();
+    for (a, account) in states.into_iter().enumerate() {
+        for (r, resolved) in states.into_iter().enumerate() {
+            for (s, selected) in states.into_iter().enumerate() {
+                let id = call(
+                    &conn,
+                    &format!("login-{a}-{r}-{s}"),
+                    (Some(CATALOG_PROVIDER), Some("model")),
+                    (account, resolved, selected),
+                    (START, "unknown"),
+                );
+                if subscription::plan_lookup_key(account, resolved.or(selected)).is_some() {
+                    expected.push(id);
+                }
+            }
+        }
+    }
+    let mut actual = Vec::new();
+    for_events(
+        &conn,
+        PLAN_CALL_PREDICATE,
+        &[
+            rusqlite::types::Value::Integer(START),
+            rusqlite::types::Value::Integer(END),
+        ],
+        |event, _| {
+            actual.push(event.id);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn unknown_basis_and_vault_plan_at_call_instant_decide_provider_day_traffic() {
     let conn = fixture();
     pair(&conn, "primary", WEEK, ALL);

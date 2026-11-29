@@ -27,9 +27,10 @@ fn pace_counts_unknown_basis_only_on_a_plan_login() {
     pace_fixture(&mut conn);
     pace_call(&conn, "included", "opencode", "large", "input");
     for (id, account, basis, tokens) in [
-        ("unknown-on-plan", "acct", "unknown", 20),
-        ("unknown-without-plan", "planless", "unknown", 30),
-        ("metered-on-plan", "acct", "metered_api", 40),
+        ("unknown-on-plan", Some("acct"), "unknown", 20),
+        ("unknown-without-plan", Some("planless"), "unknown", 30),
+        ("unknown-without-login", None, "unknown", 50),
+        ("metered-on-plan", Some("acct"), "metered_api", 40),
     ] {
         conn.execute(
             "INSERT INTO usage_event (event_id, producer, producer_lineage, producer_ref,
@@ -47,7 +48,9 @@ fn pace_counts_unknown_basis_only_on_a_plan_login() {
         .unwrap();
     }
 
+    DECODED_ROLES.with(|count| count.set(0));
     let reply = multiplier_pace(&conn, &pace_request(3 * HOUR_MS, None, None)).unwrap();
+    assert_eq!(DECODED_ROLES.with(std::cell::Cell::get), 3);
     let usage = &reply["hours"][0]["producers"]["opencode"];
     assert_eq!(usage["events"], 2);
     assert_eq!(usage["list_nanos"], 300_000);

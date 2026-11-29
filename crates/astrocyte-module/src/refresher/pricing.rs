@@ -1746,6 +1746,14 @@ pub(super) mod tests {
             &self,
             request: CatalogGetRequest,
         ) -> Result<CatalogGetResponse, CatalogCallError> {
+            let boundary = self.boundary.load(Ordering::SeqCst);
+            if request.at_ms.is_some_and(|at| at < boundary) {
+                self.rates.calls.fetch_add(1, Ordering::SeqCst);
+                return Err(CatalogCallError {
+                    code: "no_coverage".into(),
+                    message: format!("fusiform's history begins at {boundary}"),
+                });
+            }
             let mut response = self.rates.catalog_get(request)?;
             response
                 .models
@@ -1774,7 +1782,11 @@ pub(super) mod tests {
             let result = run_pricing_walk(&state, 1_000, &NEVER_STOP, &mut walk).unwrap();
             assert_eq!(result.priced, ids.len());
             assert_eq!(fake.status_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(fake.rates.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                fake.rates.calls.load(Ordering::SeqCst),
+                if pass == 1 { 0 } else { ids.len() },
+                "only the pass that read the boundary can skip dated confirmation"
+            );
             assert!(queued_event_ids(&state).is_empty());
             for id in ids {
                 let stored = head(&state, &id);
@@ -1913,6 +1925,46 @@ pub(super) mod tests {
         );
         assert_eq!(commits[0], 0, "the first reread spent the tick budget");
         assert_eq!(fake.status_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn pricing_keeps_newly_covered_event_priceable_before_next_status_poll() {
+        let state = test_state();
+        let fake = CatalogWithHistoryBoundary::install(&state);
+        seed_account_event(&state, "warm-history-check", 200, "metered_api", "claude");
+        assert_eq!(
+            run_pricing_pass(&state, 1_000, &NEVER_STOP).unwrap().priced,
+            1
+        );
+        assert_eq!(fake.status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.rates.calls.load(Ordering::SeqCst), 0);
+        assert!(queued_event_ids(&state).is_empty());
+
+        fake.boundary.store(300, Ordering::SeqCst);
+        fake.rates_version.store(2, Ordering::SeqCst);
+        let id = "newly-covered";
+        seed_account_event(&state, id, 400, "metered_api", "claude");
+        assert_eq!(queued_event_ids(&state), [id]);
+        run_pricing_pass(&state, 1_001, &NEVER_STOP).unwrap();
+
+        let queued = queued_event_ids(&state);
+        let verdict = if queued.iter().any(|event| event == id) {
+            Ok(())
+        } else {
+            let stored = head(&state, id);
+            if stored.outcome == "priced" && stored.charge_nanos == Some(30) {
+                Ok(())
+            } else {
+                Err((stored.outcome, stored.reason, stored.charge_nanos))
+            }
+        };
+        assert_eq!(
+            verdict,
+            Ok(()),
+            "expected the dated charge or a queued event; queue={queued:?}, status calls={}, dated calls={}",
+            fake.status_calls.load(Ordering::SeqCst),
+            fake.rates.calls.load(Ordering::SeqCst)
+        );
     }
 
     #[test]

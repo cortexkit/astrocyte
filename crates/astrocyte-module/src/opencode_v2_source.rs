@@ -787,6 +787,15 @@ mod tests {
 
     #[test]
     fn v2_restart_during_paginated_full_sweep_records_call_completed_behind_cursor() {
+        restart_records_completion_behind_cursor(false);
+    }
+
+    #[test]
+    fn v2_restart_without_persisted_floor_records_completion_behind_cursor() {
+        restart_records_completion_behind_cursor(true);
+    }
+
+    fn restart_records_completion_behind_cursor(clear_floor: bool) {
         let (_temp, path, conn) = database();
         insert(&conn, "early", 60, &payload(60, false));
         conn.execute(
@@ -808,6 +817,17 @@ mod tests {
         assert_eq!(stored_floor(&state), Some(1));
         let saved = runtime(&state);
         assert_eq!(saved.2, 200);
+        if clear_floor {
+            state
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE source_runtime SET open_row_floor=NULL WHERE source_key='opencode-v2'",
+                        [],
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap();
+        }
         assert_eq!(
             conn.execute(
                 "UPDATE session_message SET time_updated=80,
@@ -840,6 +860,25 @@ mod tests {
             "expected one record for the completed call after restart; saved cursor={saved:?}"
         );
         assert_eq!(quantity(&state, "output"), 13);
+        assert!(stored_floor(&state).is_some_and(|floor| floor > 1));
+    }
+
+    fn drain_full_sweep(source: &OpenCodeV2Source, state: &SharedState, now: i64) -> Outcome {
+        let mut total = Outcome::default();
+        for _ in 0..256 {
+            let page = source.drain(state, now, &STOP).unwrap();
+            assert!(page.full);
+            total.recorded += page.recorded;
+            total.skipped_recorded += page.skipped_recorded;
+            total.cost.add_assign_saturating(&page.cost);
+            total
+                .below_cursor_cost
+                .add_assign_saturating(&page.below_cursor_cost);
+            if source.full_pass_reached_high_water() {
+                return total;
+            }
+        }
+        panic!("full sweep did not finish");
     }
 
     fn restarted_full_pass_cost(history: i64) -> Outcome {
@@ -854,20 +893,21 @@ mod tests {
         .unwrap();
         let state = test_state();
         DrainMode::Full.ensure_runtime(&state, SOURCE_KEY).unwrap();
-        // Represent a history that was ingested before this process started.
+        // Represent fully ingested history and its saved floor, not an upgrade
+        // that still needs the one-time replay below the timestamp cursor.
         state
             .with_conn(|conn| {
                 conn.execute(
                     "UPDATE source_runtime SET lineage='history-1',consumed_ordinal=100,
-                     high_water_ordinal=100,last_success_ms=100,pending_unknown=0
+                     high_water_ordinal=100,last_success_ms=100,pending_unknown=0,open_row_floor=?1
                      WHERE source_key='opencode-v2'",
-                    [],
+                    [history + 1],
                 )
                 .map_err(|e| e.to_string())
             })
             .unwrap();
         let source = OpenCodeV2Source::at(&path);
-        source.drain(&state, 200, &STOP).unwrap();
+        drain_full_sweep(&source, &state, 200);
         insert(&conn, "open-before-tail", 110, &payload(110, false));
         // An open row retains the intervening completed rows, not just itself.
         for index in 0..64 {
@@ -880,21 +920,20 @@ mod tests {
         )
         .unwrap();
         source.require_full_pass();
-        assert_eq!(source.drain(&state, 210, &STOP).unwrap().recorded, 64);
+        assert_eq!(drain_full_sweep(&source, &state, 210).recorded, 64);
         assert_eq!(runtime(&state).1, 125);
         drop(source);
         insert(&conn, "new-open", 130, &payload(130, false));
         insert(&conn, "new-complete", 140, &payload(140, true));
         let restarted = OpenCodeV2Source::at(&path);
         let start = std::time::Instant::now();
-        let outcome = restarted.drain(&state, 220, &STOP).unwrap();
+        let outcome = drain_full_sweep(&restarted, &state, 220);
         println!(
             "v2 full restart history={history}: total={:?}, below cursor={:?}, wall={:?}",
             outcome.cost,
             outcome.below_cursor_cost,
             start.elapsed()
         );
-        assert!(outcome.full);
         assert_eq!(outcome.recorded, 1);
         assert_eq!(outcome.skipped_recorded, 64);
         assert_eq!(count(&state, "usage_event"), 65);
@@ -1216,12 +1255,12 @@ mod tests {
                 .drain(&state, 20 + QUIET_WINDOW, &STOP)
                 .unwrap()
                 .recorded,
-            1
+            2
         );
         assert_eq!(runtime(&state).1, 30);
         assert_eq!(stored_floor(&state), Some(4));
-        assert_eq!(count(&state, "usage_event"), 3);
-        assert_eq!(quantity(&state, "output"), 39);
+        assert_eq!(count(&state, "usage_event"), 4);
+        assert_eq!(quantity(&state, "output"), 52);
     }
 
     #[test]
@@ -1397,6 +1436,73 @@ mod tests {
         assert!(pending());
         source.drain(&state, 101, &STOP).unwrap();
         assert!(!pending());
+    }
+
+    #[test]
+    fn v2_sparse_sweep_bounds_sqlite_work_and_pins_cursor_until_read() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "front", 100, &payload(100, true));
+        let state = test_state();
+        OpenCodeV2Source::at(&path)
+            .drain(&state, 200, &STOP)
+            .unwrap();
+        let initial = runtime(&state);
+        assert_eq!((initial.1, initial.2), (100, 100));
+        state
+            .ordered_write(|tx| {
+                tx.execute_batch(
+                    "UPDATE source_runtime SET open_row_floor=NULL WHERE source_key='opencode-v2';
+                     UPDATE source_runtime SET last_success_ms=200 WHERE source_key='broca'",
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(((), true))
+            })
+            .unwrap();
+        let projection = state.public_projection();
+        let health = projection.health(200);
+        assert_eq!(health.status, "ok", "{:?}", health.degraded_reason);
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100000)
+             INSERT INTO session_message
+             SELECT 'old-'||x,'session','user',x+1,50,50,'{}' FROM n",
+            [],
+        )
+        .unwrap();
+        insert(&conn, "older-finished", 90, &payload(90, true));
+        insert(&conn, "unread", 110, &payload(110, true));
+        insert(&conn, "latest", 120, &payload(120, true));
+
+        let source = OpenCodeV2Source::at(&path);
+        let mut finished = false;
+        let mut recorded = 0;
+        for tick in 300..400 {
+            let outcome = source.drain(&state, tick, &STOP).unwrap();
+            assert!(outcome.full);
+            assert!(
+                outcome.cost.vm_steps < 200_000,
+                "one sparse page must not visit all 100,000 rows: {:?}",
+                outcome.cost
+            );
+            recorded += outcome.recorded;
+            let saved = runtime(&state);
+            assert_eq!(projection.health(tick).status, "ok");
+            if recorded == 0 {
+                assert_eq!(saved.1, 100, "cursor passed an unread key: {saved:?}");
+                assert_eq!(stored_floor(&state), None);
+            }
+            if tick == 300 {
+                assert_eq!(recorded, 0);
+                assert!(!source.full_pass_reached_high_water());
+            }
+            if source.full_pass_reached_high_water() {
+                finished = true;
+                assert_eq!((saved.1, saved.2), (120, 120));
+                break;
+            }
+        }
+        assert!(finished, "the bounded sparse sweep must finish");
+        assert_eq!((recorded, count(&state, "usage_event")), (3, 4));
+        assert!(stored_floor(&state).is_some());
     }
 
     #[test]

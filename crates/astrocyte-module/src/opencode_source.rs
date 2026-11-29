@@ -128,7 +128,7 @@ impl CursorHome {
     pub(crate) fn record_open_row_floor_in_tx(
         &self,
         tx: &rusqlite::Transaction<'_>,
-        floor: i64,
+        floor: Option<i64>,
     ) -> rusqlite::Result<usize> {
         match self {
             Self::Runtime(key) => tx.execute(

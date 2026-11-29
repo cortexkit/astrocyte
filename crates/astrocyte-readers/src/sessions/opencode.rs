@@ -280,7 +280,7 @@ mod tests {
                 &path,
                 &FullPageRequest {
                     cursor: Some(cursor),
-                    open_row_floor: Some(floor),
+                    open_row_floor: floor,
                     progress,
                     limit: LIMIT,
                 },
@@ -291,7 +291,7 @@ mod tests {
             .unwrap()
             .unwrap()
         };
-        let first = read(&cursor, 1, None);
+        let first = read(&cursor, Some(1), None);
         assert_eq!(first.open_rows.len(), LIMIT);
         assert!(first.messages.is_empty());
         assert_eq!(first.consumed, cursor.ordinal);
@@ -380,7 +380,7 @@ mod tests {
                 &path,
                 &FullPageRequest {
                     cursor: Some(cursor),
-                    open_row_floor: Some(floor),
+                    open_row_floor: floor,
                     progress,
                     limit: 1,
                 },
@@ -391,7 +391,7 @@ mod tests {
             .unwrap()
             .unwrap()
         };
-        let first = read(&cursor, 1, None);
+        let first = read(&cursor, Some(1), None);
         assert!(first.messages.is_empty());
         assert_eq!(first.high_water, 200);
         connection

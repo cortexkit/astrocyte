@@ -1100,6 +1100,8 @@ struct ScopedEvent {
 }
 
 fn decode_role(row: &Row<'_>) -> rusqlite::Result<MeasuredRole> {
+    #[cfg(test)]
+    DECODED_ROLES.with(|count| count.set(count.get() + 1));
     Ok((
         row.get(4)?,
         row.get(5)?,
@@ -1109,7 +1111,15 @@ fn decode_role(row: &Row<'_>) -> rusqlite::Result<MeasuredRole> {
     ))
 }
 
-const PLAN_CALL_BASIS_PREDICATE: &str = "e.charge_basis IN ('subscription_included', 'unknown')";
+// Match subscription::plan_lookup_key before joining and decoding measurements.
+const PLAN_CALL_PREDICATE: &str = "e.charge_basis IN ('subscription_included', 'unknown')
+    AND (e.account_ref <> '' OR (e.account_ref IS NULL
+         AND COALESCE(e.resolved_credential,e.auth_selection) <> ''))";
+
+#[cfg(test)]
+thread_local! {
+    static DECODED_ROLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Stream each event once with all its measurements. Time bounds and scope
 /// are shared by valuation, outside-coverage counts and pace; pace alone uses

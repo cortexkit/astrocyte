@@ -481,17 +481,17 @@ call was paid for. A matching payer fact can set the basis before the first
 write. A pricing act that examines an event with no `occurred_at_ms`
 records `undated_event`. The automatic pass skips calls whose basis is unknown.
 A metered event whose model the catalog does not cover is stored `unpriced` with
-`no_catalog_coverage`, including when the catalog refuses the historical read as
-outside its coverage. An event older than the start of Fusiform's price
-history is stored `unpriced` with `catalog_pre_history`. Fusiform can extend
-its history backwards, so astrocyte checks the history start outside the ledger
-transaction before recording such a charge. It reuses a successful
-`catalog.status` reread until a status poll sees a different history start or
-rates version, regardless of the poll interval. If a reread fails or spends
-the pass's time budget, the events stay queued; after a slow success the next
-pass can use the result without making the same request. BROCA states a
-basis per fact, and callers of `spend.event.ingest` state it in the request. An
-operator changes an event's basis with `spend.basis.correct`; see
+`no_catalog_coverage`, including when the catalog refuses the dated read
+without identifying a history boundary. Fusiform can extend its history
+backwards, so `catalog_pre_history` requires a status read in the pricing pass
+or a dated refusal that puts the event before the history start. A cached
+boundary by itself cannot finish the event. The pass checks outside the ledger
+transaction and can share one `catalog.status` reread across events. If the
+reread fails or spends the pass's time budget, the events stay queued. After a
+successful reread, later passes use dated reads without repeating the status
+request until a status poll sees a changed history start or rates version.
+BROCA states a basis per fact, and callers of `spend.event.ingest` state it in
+the request. An operator changes an event's basis with `spend.basis.correct`; see
 [operations](operations.md).
 
 ## The priced-charge chain

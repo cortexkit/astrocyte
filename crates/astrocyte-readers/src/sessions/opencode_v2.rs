@@ -19,6 +19,9 @@ use crate::TokenBreakdown;
 /// process died before settlement. Recent incomplete token snapshots are not final.
 pub const QUIET_WINDOW: i64 = 60 * 60 * 1_000;
 
+// Unindexed predicates must only inspect a bounded window of the rowid tree.
+const SWEEP_ROWID_WINDOW: i64 = 8_192;
+
 /// Per-session finality and copied-history boundary for a shared store.
 #[derive(Clone, Copy, Default)]
 pub struct SessionPolicy {
@@ -43,19 +46,24 @@ pub struct Page {
     pub cost: OpenCodeScanCost,
     /// Work spent scanning assistant rows below the timestamp cursor.
     pub below_cursor_cost: OpenCodeScanCost,
-    pub open_row_floor: i64,
+    pub open_row_floor: Option<i64>,
     pub continuation: Option<FullProgress>,
 }
 
-/// In-memory position within a full sweep. The ledger still stores only the
-/// inclusive timestamp, so a restart replays its entire last timestamp.
+/// In-memory position within a full sweep. The ledger stores the inclusive
+/// timestamp and open-row floor, not the position within a key list.
 #[derive(Debug, Clone)]
 pub struct FullProgress {
     lineage: String,
     lower: i64,
-    floor: i64,
+    floor: Option<i64>,
     oldest_open: Option<i64>,
     position: FullPosition,
+    scan_max: i64,
+    key_chunks: Option<Arc<KeyChunk>>,
+    /// Key windows can come from different snapshots. Keep the original
+    /// timestamp until catch-up has compared all of them.
+    paged_key_list: bool,
     keys: Arc<Vec<FullKey>>,
     high_water: i64,
     replay_from: Option<i64>,
@@ -80,10 +88,19 @@ impl FullProgress {
 
 #[derive(Debug, Clone, Copy)]
 enum FullPosition {
+    ListCurrent(Option<i64>),
     Malformed(Option<i64>),
     OldAssistant(Option<i64>),
     Current(usize),
+    ListCatchUp { after: Option<i64>, max: i64 },
     CatchUp(usize),
+}
+
+#[derive(Debug)]
+struct KeyChunk {
+    // A continuation can share prior windows without copying a growing list.
+    previous: Option<Arc<Self>>,
+    keys: Vec<FullKey>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -279,16 +296,18 @@ pub fn read_page_continuing(
             previous.clone()
         } else {
             let lower = represented.map_or(0, |cursor| cursor.ordinal);
-            let (keys, high_water) = sweep.keys(&mut page.cost, lower, None)?;
             FullProgress {
                 lineage: page.lineage.clone(),
                 lower,
-                floor: represented.and(request.open_row_floor).unwrap_or(i64::MIN),
+                floor: represented.and(request.open_row_floor),
                 oldest_open: None,
-                position: FullPosition::Malformed(None),
-                keys: Arc::new(keys),
-                high_water,
-                observed_high_water: high_water,
+                position: FullPosition::ListCurrent(None),
+                scan_max: page.max_rowid,
+                key_chunks: None,
+                paged_key_list: false,
+                keys: Arc::new(Vec::new()),
+                high_water: lower,
+                observed_high_water: lower,
                 replay_from: None,
                 missed_from: None,
             }
@@ -309,25 +328,119 @@ struct FullSweep<'a> {
 }
 
 impl FullSweep<'_> {
-    fn keys(
+    fn rowid_window(
         &self,
         cost: &mut OpenCodeScanCost,
-        lower: i64,
-        replay: Option<&FullProgress>,
+        after: Option<i64>,
+        floor: Option<i64>,
+        max: i64,
+    ) -> Result<Option<(i64, i64)>, OpenCodeReadError> {
+        let mut start = floor.unwrap_or(i64::MIN);
+        if let Some(after) = after {
+            if after >= max {
+                return Ok(None);
+            }
+            start = start.max(after + 1);
+        }
+        // Seek across gaps before taking the next window, so sparse rowids
+        // do not require a scan step for every empty range.
+        let first: Option<i64> = counted_query_row(
+            self.connection,
+            cost,
+            "SELECT MIN(rowid) FROM session_message WHERE rowid BETWEEN ?1 AND ?2",
+            params![start, max],
+            |row| row.get(0),
+        )
+        .map_err(|e| sqlite_error(self.stop, "seek OpenCode 2 sweep window", e))?;
+        Ok(first.map(|first| (first, first.saturating_add(SWEEP_ROWID_WINDOW - 1).min(max))))
+    }
+
+    fn list_keys(
+        &self,
+        page: &mut Page,
+        progress: &mut FullProgress,
+        after: Option<i64>,
+        replay_max: Option<i64>,
+    ) -> Result<bool, OpenCodeReadError> {
+        let max = replay_max.unwrap_or(progress.scan_max);
+        let window = self.rowid_window(&mut page.cost, after, None, max)?;
+        let (keys, high_water) = if let Some((start, end)) = window {
+            self.keys_in_window(&mut page.cost, progress, start, end, replay_max.is_some())?
+        } else {
+            (Vec::new(), progress.lower)
+        };
+        progress.observed_high_water = progress.observed_high_water.max(high_water);
+        page.high_water = progress.observed_high_water;
+        if !keys.is_empty() {
+            progress.key_chunks = Some(Arc::new(KeyChunk {
+                previous: progress.key_chunks.take(),
+                keys,
+            }));
+        }
+        if let Some((_, end)) = window.filter(|&(_, end)| end < max) {
+            progress.paged_key_list = true;
+            progress.position = if replay_max.is_some() {
+                FullPosition::ListCatchUp {
+                    after: Some(end),
+                    max,
+                }
+            } else {
+                FullPosition::ListCurrent(Some(end))
+            };
+            return Ok(false);
+        }
+
+        let mut keys = Vec::new();
+        let mut chunk = progress.key_chunks.take();
+        while let Some(current) = chunk {
+            match Arc::try_unwrap(current) {
+                Ok(mut owned) => {
+                    keys.append(&mut owned.keys);
+                    chunk = owned.previous;
+                }
+                Err(shared) => {
+                    keys.extend_from_slice(&shared.keys);
+                    chunk = shared.previous.clone();
+                }
+            }
+        }
+        keys.sort_unstable();
+        progress.position = if replay_max.is_some() {
+            // A catch-up key can precede the prior replay boundary.
+            if let Some(first) = keys.first() {
+                progress.replay_from = Some(progress.resume_at().min(first.updated));
+            }
+            progress.missed_from = None;
+            FullPosition::CatchUp(0)
+        } else {
+            progress.high_water = progress.observed_high_water;
+            FullPosition::Malformed(None)
+        };
+        progress.keys = Arc::new(keys);
+        Ok(true)
+    }
+
+    fn keys_in_window(
+        &self,
+        cost: &mut OpenCodeScanCost,
+        progress: &FullProgress,
+        start: i64,
+        end: i64,
+        replaying: bool,
     ) -> Result<(Vec<FullKey>, i64), OpenCodeReadError> {
         let mut statement = self
             .connection
             .prepare(
                 "SELECT time_updated,rowid,CASE WHEN type='assistant' THEN 1 ELSE 0 END
-             FROM session_message WHERE typeof(time_updated)='integer' AND time_updated>=?1
-             ORDER BY time_updated,rowid",
+                 FROM session_message WHERE rowid BETWEEN ?1 AND ?2
+                   AND typeof(time_updated)='integer' AND time_updated>=?3",
             )
             .map_err(|e| sqlite_error(self.stop, "prepare OpenCode 2 sweep keys", e))?;
         let mut rows = statement
-            .query([lower])
+            .query(params![start, end, progress.lower])
             .map_err(|e| sqlite_error(self.stop, "query OpenCode 2 sweep keys", e))?;
         let mut keys = Vec::new();
-        let mut high_water = lower;
+        let mut high_water = progress.lower;
         while let Some(row) = rows
             .next()
             .map_err(|e| sqlite_error(self.stop, "step OpenCode 2 sweep keys", e))?
@@ -340,12 +453,12 @@ impl FullSweep<'_> {
                 })
             })()
             .map_err(|e| sqlite_error(self.stop, "read OpenCode 2 sweep key", e))?;
-            high_water = key.updated;
-            if replay.is_none_or(|sweep| {
-                key.updated <= sweep.high_water
+            high_water = high_water.max(key.updated);
+            if !replaying
+                || (key.updated <= progress.high_water
                     && key.assistant
-                    && sweep.keys.binary_search(&key).is_err()
-            }) {
+                    && progress.keys.binary_search(&key).is_err())
+            {
                 keys.push(key);
             }
         }
@@ -361,73 +474,24 @@ impl FullSweep<'_> {
         continued: bool,
         mut remaining: i64,
     ) -> Result<(), OpenCodeReadError> {
-        let rowid_start =
-            |after: Option<i64>, floor| after.map_or(floor, |id| id.saturating_add(1).max(floor));
-        while remaining > 0
-            && !matches!(
-                progress.position,
-                FullPosition::Current(_) | FullPosition::CatchUp(_)
-            )
-        {
-            let (statement, bindings) = match progress.position {
-                FullPosition::Malformed(after) => (self.connection.prepare(
-                    "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
-                     WHERE rowid>=?1 AND (?2 IS NULL OR rowid>?2) AND typeof(time_updated)!='integer'
-                     ORDER BY rowid LIMIT ?3"),
-                    [Some(rowid_start(after, i64::MIN)), after, Some(remaining), None, None]),
-                // A tracked open row may have finished below the timestamp cursor
-                // while the reader was stopped. Revisit the floor's whole assistant
-                // suffix; the ledger deduplicates already-recorded calls. With no
-                // floor yet, discover only incomplete calls to seed it, as on upgrade.
-                FullPosition::OldAssistant(after) => (self.connection.prepare(
-                    "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
-                     WHERE rowid>=?1 AND (?2 IS NULL OR rowid>?2) AND type='assistant'
-                       AND typeof(time_updated)='integer' AND time_updated<?4
-                       AND (?5=0 OR CASE WHEN typeof(data)='text' AND json_valid(data)
-                         THEN json_extract(data,'$.time.completed') IS NULL ELSE 0 END)
-                     ORDER BY rowid LIMIT ?3"),
-                    [Some(rowid_start(after, progress.floor)), after, Some(remaining),
-                        Some(progress.lower), Some(i64::from(progress.floor == i64::MIN))]),
-                FullPosition::Current(_) | FullPosition::CatchUp(_) => unreachable!("older rows only"),
-            };
-            let mut statement = statement
-                .map_err(|e| sqlite_error(self.stop, "prepare OpenCode 2 full batch", e))?;
-            let count = statement.parameter_count();
-            let mut rows = statement
-                .query(rusqlite::params_from_iter(bindings.into_iter().take(count)))
-                .map_err(|e| sqlite_error(self.stop, "query OpenCode 2 full batch", e))?;
-            let mut last = None;
-            while let Some(row) = rows
-                .next()
-                .map_err(|e| sqlite_error(self.stop, "step OpenCode 2 full batch", e))?
-            {
-                self.read_row(page, row)?;
-                last = Some(
-                    row.get::<_, i64>(0)
-                        .map_err(|e| format!("read OpenCode 2 rowid: {e}"))?,
-                );
-                remaining -= 1;
+        if let FullPosition::ListCurrent(after) = progress.position {
+            self.list_keys(page, &mut progress, after, None)?;
+        }
+        if let FullPosition::Malformed(after) = progress.position {
+            progress.position = self
+                .read_older_window(page, &progress, after, true, &mut remaining)?
+                .map_or(FullPosition::OldAssistant(None), |end| {
+                    FullPosition::Malformed(Some(end))
+                });
+        }
+        if let FullPosition::OldAssistant(after) = progress.position {
+            if remaining > 0 {
+                progress.position = self
+                    .read_older_window(page, &progress, after, false, &mut remaining)?
+                    .map_or(FullPosition::Current(0), |end| {
+                        FullPosition::OldAssistant(Some(end))
+                    });
             }
-            drop(rows);
-            if matches!(progress.position, FullPosition::OldAssistant(_)) {
-                let mut cost = OpenCodeScanCost::default();
-                cost.add_statement(&statement);
-                page.below_cursor_cost.add_assign_saturating(&cost);
-                page.cost.add_assign_saturating(&cost);
-            } else {
-                page.cost.add_statement(&statement);
-            }
-            progress.position = match (progress.position, last, remaining) {
-                (FullPosition::Malformed(_), Some(rowid), 0) => {
-                    FullPosition::Malformed(Some(rowid))
-                }
-                (FullPosition::Malformed(_), _, _) => FullPosition::OldAssistant(None),
-                (FullPosition::OldAssistant(_), Some(rowid), 0) => {
-                    FullPosition::OldAssistant(Some(rowid))
-                }
-                (FullPosition::OldAssistant(_), _, _) => FullPosition::Current(0),
-                _ => unreachable!("older rows only"),
-            };
         }
         let done = self.read_current(page, &mut progress, continued, remaining)?;
         progress.oldest_open = progress
@@ -435,17 +499,15 @@ impl FullSweep<'_> {
             .into_iter()
             .chain(page.open_rows.iter().map(|row| row.rowid))
             .min();
-        // Until the older rows have been checked, a restart must keep the
-        // original floor. The inclusive cursor covers the remaining new rows.
+        // A restart must replay the unfinished older scan from the original
+        // floor, including when it was missing and all older rows are eligible.
         page.open_row_floor = if matches!(
             progress.position,
-            FullPosition::Current(_) | FullPosition::CatchUp(_)
+            FullPosition::Current(_) | FullPosition::ListCatchUp { .. } | FullPosition::CatchUp(_)
         ) {
-            progress.oldest_open.unwrap_or(page.max_rowid)
+            Some(progress.oldest_open.unwrap_or(progress.scan_max))
         } else {
-            progress
-                .oldest_open
-                .map_or(progress.floor, |open| open.min(progress.floor))
+            progress.floor
         };
         if done {
             // An inclusive cursor at the last key would still replay it, but
@@ -457,6 +519,64 @@ impl FullSweep<'_> {
             page.continuation = Some(progress);
         }
         Ok(())
+    }
+
+    fn read_older_window(
+        &self,
+        page: &mut Page,
+        progress: &FullProgress,
+        after: Option<i64>,
+        malformed: bool,
+        remaining: &mut i64,
+    ) -> Result<Option<i64>, OpenCodeReadError> {
+        let mut cost = OpenCodeScanCost::default();
+        let floor = if malformed { None } else { progress.floor };
+        let window = self.rowid_window(&mut cost, after, floor, progress.scan_max)?;
+        let mut resume = None;
+        if let Some((start, end)) = window {
+            // Without a saved floor, replay completed rows too: a call may
+            // have finished while the reader was down. The ledger skips calls
+            // it already recorded, so replay need not distinguish those here.
+            let sql = if malformed {
+                "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
+                 WHERE rowid BETWEEN ?1 AND ?2 AND typeof(time_updated)!='integer'
+                 ORDER BY rowid LIMIT ?3"
+            } else {
+                "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
+                 WHERE rowid BETWEEN ?1 AND ?2 AND type='assistant'
+                   AND typeof(time_updated)='integer' AND time_updated<?4
+                 ORDER BY rowid LIMIT ?3"
+            };
+            let mut statement = self
+                .connection
+                .prepare(sql)
+                .map_err(|e| sqlite_error(self.stop, "prepare OpenCode 2 full batch", e))?;
+            let bindings = [start, end, *remaining, progress.lower];
+            let count = statement.parameter_count();
+            let mut rows = statement
+                .query(rusqlite::params_from_iter(bindings.into_iter().take(count)))
+                .map_err(|e| sqlite_error(self.stop, "query OpenCode 2 full batch", e))?;
+            let mut last = end;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| sqlite_error(self.stop, "step OpenCode 2 full batch", e))?
+            {
+                self.read_row(page, row)?;
+                last = row
+                    .get(0)
+                    .map_err(|e| format!("read OpenCode 2 rowid: {e}"))?;
+                *remaining -= 1;
+            }
+            drop(rows);
+            cost.add_statement(&statement);
+            let through = if *remaining == 0 { last } else { end };
+            resume = (through < progress.scan_max).then_some(through);
+        }
+        if !malformed {
+            page.below_cursor_cost.add_assign_saturating(&cost);
+        }
+        page.cost.add_assign_saturating(&cost);
+        Ok(resume)
     }
 
     fn read_current(
@@ -472,6 +592,13 @@ impl FullSweep<'_> {
             let (offset, replaying) = match progress.position {
                 FullPosition::Current(offset) => (offset, false),
                 FullPosition::CatchUp(offset) => (offset, true),
+                FullPosition::ListCatchUp { after, max } => {
+                    if self.list_keys(page, progress, after, Some(max))? {
+                        page.consumed = progress.resume_at();
+                        continue;
+                    }
+                    return Ok(false);
+                }
                 _ => return Ok(false),
             };
             let end = offset.saturating_add(remaining).min(progress.keys.len());
@@ -489,8 +616,10 @@ impl FullSweep<'_> {
                 // Save the update time of the first page's last key and keep it
                 // as the consumed time for every later page, until the catch-up
                 // check has covered rows that changed behind those pages.
-                if let Some(last) = keys.last() {
-                    progress.replay_from.get_or_insert(last.updated);
+                if !progress.paged_key_list {
+                    if let Some(last) = keys.last() {
+                        progress.replay_from.get_or_insert(last.updated);
+                    }
                 }
                 page.consumed = progress.resume_at();
                 return Ok(false);
@@ -501,21 +630,12 @@ impl FullSweep<'_> {
 
             // Earlier pages read older snapshots. Since then a row may have
             // become an assistant reply, or had its update time moved anywhere
-            // inside the range this pass has already read, so compare from the
-            // pass's lower bound. Compare keys once, not the whole unindexed
-            // range on each page.
-            let (keys, high_water) = self.keys(&mut page.cost, progress.lower, Some(progress))?;
-            // The catch-up list includes any missed assistant rows from the
-            // initial list that are still in range. Pin the cursor to cover
-            // the catch-up list, then track misses against that list.
-            if let Some(first) = keys.first() {
-                progress.replay_from = Some(progress.resume_at().min(first.updated));
-            }
-            progress.missed_from = None;
-            progress.keys = Arc::new(keys);
-            progress.observed_high_water = high_water.max(progress.high_water);
-            page.high_water = progress.observed_high_water;
-            progress.position = FullPosition::CatchUp(0);
+            // inside the range this pass has already read. Compare the keys
+            // once in bounded windows, starting at the pass's lower bound.
+            progress.position = FullPosition::ListCatchUp {
+                after: None,
+                max: page.max_rowid,
+            };
         }
     }
 
