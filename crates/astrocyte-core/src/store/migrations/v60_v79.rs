@@ -713,3 +713,17 @@ WHEN OLD.fetched_at_instant >= (CAST(round(unixepoch('subsec')*1000) AS INTEGER)
               AND pool_key=OLD.pool_key AND first_fetched=OLD.fetched_at_instant)
 BEGIN SELECT RAISE(ABORT,'credential_window_sample retention protects recent and period-first readings'); END;
 "#;
+
+pub(in crate::store) const V78: &str = r#"
+-- Older media list values did not apply the base billing rules for cache
+-- writes and reasoning. Rebuild the affected cache hours, not spend summaries.
+UPDATE valuation_hour SET state='dirty',revision=revision+1
+WHERE state='built' AND kind=0 AND hour_number IN (
+    SELECT DISTINCT e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0)
+    FROM usage_event e INDEXED BY usage_event_multiplier_scope_time
+    WHERE e.producer='colliculus' AND e.occurred_at_ms IS NOT NULL
+        AND EXISTS (SELECT 1 FROM json_each(e.media_facts,'$.selectors'))
+        AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=e.event_key
+                    AND m.unit='token' AND m.role IN ('cache_write','reasoning'))
+);
+"#;

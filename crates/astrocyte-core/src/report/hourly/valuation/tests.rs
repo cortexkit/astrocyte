@@ -322,41 +322,63 @@ fn spend_report_values_media_tokens_with_exact_quality_selector() {
     assert_eq!(value.unvalued.measurements, 1);
 }
 
-#[test]
-fn spend_report_values_media_cache_writes_billed_as_base_input() {
-    let mut conn = conn();
+fn record_media_cache_write(conn: &mut Connection) {
     let history = serde_json::from_value(json!({"source":"test","provider_id":"provider","model_id":"media","fact_prefix":"rate.","eras":[],"served_by_key":{
         "rate.input":[{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"priced","units":1_000_000,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}],
         "rate.cache_write":[{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"billed_as","key":"rate.input"}}]
     }})).unwrap();
     publish(
-        &conn,
+        conn,
         &fetched(history, "provider", "media", None).unwrap(),
         1,
     )
     .unwrap();
+    record_media_token_usage(
+        conn,
+        1,
+        json!({"speed_mode":"standard"}),
+        &[("input", "2"), ("cache_write", "1")],
+    );
+}
+
+fn record_media_token_usage(
+    conn: &mut Connection,
+    at: i64,
+    selectors: serde_json::Value,
+    tokens: &[(&str, &str)],
+) {
+    let measurements: Vec<_> = tokens
+        .iter()
+        .map(|(role, quantity)| json!({"role":role,"unit":"token","quantity":quantity,"measure":"billed","source":"vendor_reply"}))
+        .collect();
     let record = serde_json::from_value(json!({
-        "record_id":"cache-write", "principal":"person", "job_id":"job",
+        "record_id":format!("media-{at}"), "principal":"person", "job_id":"job",
         "provider":"provider", "model":"media", "charge_basis":"vendor",
-        "started_at_ms":1, "finished_at_ms":1, "status":"done",
-        "selectors":{"speed_mode":"standard"},
-        "measurements":[
-            {"role":"input","unit":"token","quantity":"2","measure":"billed","source":"vendor_reply"},
-            {"role":"cache_write","unit":"token","quantity":"1","measure":"billed","source":"vendor_reply"}
-        ]
+        "started_at_ms":at, "finished_at_ms":at, "status":"done",
+        "selectors":selectors, "measurements":measurements,
     }))
     .unwrap();
     let (event, evidence) = crate::media::map_record(&record).unwrap().unwrap();
     let tx = conn.transaction().unwrap();
-    ingest::record_media_event_in_tx(&tx, &event, &evidence, 1).unwrap();
+    ingest::record_media_event_in_tx(&tx, &event, &evidence, at).unwrap();
     tx.commit().unwrap();
-    let request = ReportRequest {
+}
+
+fn media_cache_write_report_request() -> ReportRequest {
+    ReportRequest {
         from_ms: Some(0),
         to_ms: Some(fees::DAY_MS),
         grain: "day".into(),
         timezone: "UTC".into(),
         ..ReportRequest::default()
-    };
+    }
+}
+
+#[test]
+fn spend_report_values_media_cache_writes_billed_as_base_input() {
+    let mut conn = conn();
+    record_media_cache_write(&mut conn);
+    let request = media_cache_write_report_request();
     for built in [false, true] {
         if built {
             summaries(&mut conn);
@@ -375,6 +397,76 @@ fn spend_report_values_media_cache_writes_billed_as_base_input() {
         assert_eq!(value.unvalued.measurements, 0, "built={built}");
         assert_eq!(value.unvalued.tokens, 0, "built={built}");
     }
+}
+
+#[test]
+fn spend_report_revalues_media_cache_writes_in_preupgrade_hour() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::store::initialize_connection(&conn).unwrap();
+    let (previous, upgrade) = crate::store::MIGRATIONS
+        .split_at(crate::store::MIGRATIONS.partition_point(|migration| migration.version <= 77));
+    for step in previous {
+        conn.execute_batch(step.statements).unwrap();
+    }
+    record_media_cache_write(&mut conn);
+    let following_day = fees::DAY_MS / HOUR_MS;
+    for (offset, role, selectors) in [
+        (0, "reasoning", json!({"speed_mode":"standard"})),
+        (1, "cache_write", json!({})),
+        (2, "input", json!({"speed_mode":"standard"})),
+    ] {
+        record_media_token_usage(
+            &mut conn,
+            (following_day + offset) * HOUR_MS + 1,
+            selectors,
+            &[(role, "1")],
+        );
+    }
+    summaries(&mut conn);
+    assert_eq!(
+        drain(&mut conn),
+        [0, following_day, following_day + 1, following_day + 2]
+    );
+    assert_eq!(state(&conn, 0), "built");
+
+    // Before cache-write tokens inherited the input rate, only the two
+    // ordinary input tokens contributed to the stored list value.
+    assert_eq!(
+        conn.execute(
+            "UPDATE valuation_cell SET list_numerator='2000000', unvalued=?1 WHERE kind=0 AND hour_number=0",
+            [json!({"measurements": 1, "tokens": 1, "by_reason": {"no_rate": 1}}).to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    let request = media_cache_write_report_request();
+    let totals = |conn: &Connection| {
+        let value = spend_report(conn, &request, 2 * fees::DAY_MS)
+            .unwrap()
+            .rows
+            .remove(0)
+            .valuation
+            .list_value;
+        (
+            value.nanos,
+            value.unvalued.measurements,
+            value.unvalued.tokens,
+        )
+    };
+    assert_eq!(totals(&conn), (2, 1, 1));
+
+    for step in upgrade {
+        conn.execute_batch(step.statements).unwrap();
+    }
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM summary_dirty_hour", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0,
+    );
+    let rebuilt = drain(&mut conn);
+    assert_eq!(totals(&conn), (3, 0, 0));
+    assert_eq!(rebuilt, [0, following_day]);
 }
 
 #[test]

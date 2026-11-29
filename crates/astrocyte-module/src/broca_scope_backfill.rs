@@ -108,15 +108,12 @@ impl BrocaSource {
 /// `priced_charge` row written before that correction. When no such row exists
 /// (the event was corrected before it was priced, or was never priced because
 /// its basis was unknown), that basis was never recorded, and the charge basis
-/// is left out of the comparison. Every
-/// other field must still match.
+/// is left out of the comparison. The delivery cannot match on the corrected
+/// basis alone; every other field must still match.
 fn restates_before_basis_correction(
     tx: &rusqlite::Transaction<'_>,
     event: &ingest::EventRecordRequest,
 ) -> Result<bool, ingest::IngestError> {
-    if ingest::restates_recorded_event(tx, event)? {
-        return Ok(true);
-    }
     let corrected = tx
         .query_row(
             "SELECT e.charge_basis,(
@@ -135,7 +132,7 @@ fn restates_before_basis_correction(
         )
         .optional()?;
     let Some((current, original)) = corrected else {
-        return Ok(false);
+        return ingest::restates_recorded_event(tx, event);
     };
     if original.is_some_and(|original| original != event.charge_basis.as_str()) {
         return Ok(false);
@@ -143,6 +140,7 @@ fn restates_before_basis_correction(
     let Some(current) = astrocyte_core::fact::ChargeBasis::parse(&current) else {
         return Ok(false);
     };
+    // Use the stored basis on both sides so this check compares the other fields.
     let mut at_current_basis = event.clone();
     at_current_basis.charge_basis = current;
     ingest::restates_recorded_event(tx, &at_current_basis)

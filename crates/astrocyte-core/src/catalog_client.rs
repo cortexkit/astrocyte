@@ -5,8 +5,8 @@
 //! pricing sees them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use fusiform_protocol::{
@@ -18,6 +18,8 @@ use serde_json::Value;
 
 pub const RATE_FACT_PREFIX: &str = "rate.";
 const HISTORY_START_MARKER: &str = "fusiform's history begins at ";
+// Allow for the default 60-second interval plus work between pricing passes.
+const PRICING_HISTORY_REUSE: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogCallError {
@@ -198,9 +200,15 @@ pub enum CatalogLookup {
 #[derive(Clone)]
 pub struct CatalogClient {
     connection: Arc<dyn CatalogConnection>,
-    history_start_ms: Arc<AtomicI64>,
+    history_status: Arc<Mutex<HistoryStatus>>,
     deadline: Option<Instant>,
     pricing_history_check: Option<Arc<OnceLock<Result<(), CatalogClientError>>>>,
+}
+
+struct HistoryStatus {
+    start_ms: i64,
+    rates_version: Option<i64>,
+    pricing_checked_at: Option<Instant>,
 }
 
 impl CatalogClientError {
@@ -236,18 +244,30 @@ impl CatalogClient {
     pub(crate) fn new(connection: Arc<dyn CatalogConnection>, history_start_ms: i64) -> Self {
         Self {
             connection,
-            history_start_ms: Arc::new(AtomicI64::new(history_start_ms)),
+            history_status: Arc::new(Mutex::new(HistoryStatus {
+                start_ms: history_start_ms,
+                rates_version: None,
+                pricing_checked_at: None,
+            })),
             deadline: None,
             pricing_history_check: None,
         }
     }
 
     pub fn history_start_ms(&self) -> i64 {
-        self.history_start_ms.load(Ordering::Relaxed)
+        self.history_status().start_ms
+    }
+
+    fn history_status(&self) -> MutexGuard<'_, HistoryStatus> {
+        self.history_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Share one on-demand history check across a ledger pricing pass. A failed
     /// check is also shared so the pass cannot record charges from a stale cutoff.
+    /// Later passes reuse a success within `PRICING_HISTORY_REUSE` unless a
+    /// status read finds a different history start or rates version.
     /// The lookup that runs the check returns
     /// [`CatalogClientError::PricingHistoryRechecked`] instead of continuing;
     /// the pass resolves that event again once its budget allows another call.
@@ -265,14 +285,20 @@ impl CatalogClient {
         at_ms: i64,
     ) -> Result<CatalogLookup, CatalogClientError> {
         if at_ms < self.history_start_ms() {
-            let refresh = || self.read_status().map(|_| ());
             match &self.pricing_history_check {
                 Some(check) => {
                     let mut reread = false;
                     check
                         .get_or_init(|| {
+                            if self
+                                .history_status()
+                                .pricing_checked_at
+                                .is_some_and(|checked| checked.elapsed() < PRICING_HISTORY_REUSE)
+                            {
+                                return Ok(());
+                            }
                             reread = true;
-                            refresh()
+                            self.read_status(true).map(|_| ())
                         })
                         .clone()?;
                     // The status call can use up the pass's time budget, which
@@ -282,7 +308,9 @@ impl CatalogClient {
                         return Err(CatalogClientError::PricingHistoryRechecked);
                     }
                 }
-                None => refresh()?,
+                None => {
+                    self.read_status(false)?;
+                }
             }
         }
         self.get(provider_id, model_id, at_ms)
@@ -317,24 +345,31 @@ impl CatalogClient {
     /// timeline after each one. A fusiform too old to serve `rates_version`
     /// reports 0, so then this falls back to `catalog_version`.
     pub fn rates_version(&self) -> Result<i64, CatalogClientError> {
-        let status = self.read_status()?;
-        Ok(i64::try_from(status.rates_version)
-            .ok()
-            .filter(|version| *version > 0)
-            .unwrap_or(status.catalog_version))
+        self.read_status(false)
     }
 
-    fn read_status(&self) -> Result<StatusResponse, CatalogClientError> {
+    fn read_status(&self, remember_pricing_check: bool) -> Result<i64, CatalogClientError> {
         let status = self
             .connection
             .catalog_status_with_timeout(StatusRequest::default(), self.remaining()?)
             .map_err(CatalogClientError::Call)?;
-        // A catalog can backfill history while this client stays connected.
-        // Keep the discovered cutoff when an older catalog omits the boundary.
-        if let Some(boundary) = status.history_begins_at_ms {
-            self.history_start_ms.store(boundary, Ordering::Relaxed);
+        let rates_version = i64::try_from(status.rates_version)
+            .ok()
+            .filter(|version| *version > 0)
+            .unwrap_or(status.catalog_version);
+        let mut history = self.history_status();
+        // Keep the discovered cutoff when the status omits its boundary.
+        let start_ms = status.history_begins_at_ms.unwrap_or(history.start_ms);
+        if start_ms != history.start_ms || history.rates_version != Some(rates_version) {
+            history.start_ms = start_ms;
+            history.rates_version = Some(rates_version);
+            history.pricing_checked_at = None;
         }
-        Ok(status)
+        if remember_pricing_check {
+            // Start the reuse window after the reply, not before a slow call.
+            history.pricing_checked_at = Some(Instant::now());
+        }
+        Ok(rates_version)
     }
 
     pub fn history(

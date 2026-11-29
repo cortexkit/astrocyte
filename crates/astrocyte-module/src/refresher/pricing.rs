@@ -1700,6 +1700,7 @@ pub(super) mod tests {
 
     struct CatalogWithHistoryBoundary {
         boundary: AtomicI64,
+        rates_version: AtomicUsize,
         status_calls: AtomicUsize,
         refuse_status: AtomicBool,
         rates: LateCatalog,
@@ -1709,6 +1710,7 @@ pub(super) mod tests {
         fn install(state: &SharedState) -> Arc<Self> {
             let fake = Arc::new(Self {
                 boundary: AtomicI64::new(500),
+                rates_version: AtomicUsize::new(1),
                 status_calls: AtomicUsize::new(0),
                 refuse_status: AtomicBool::new(false),
                 rates: LateCatalog::warming(0),
@@ -1735,6 +1737,7 @@ pub(super) mod tests {
             Ok(serde_json::from_value(serde_json::json!({
                 "source": "fake", "catalog_version": 1, "model_count": 0, "era_count": 0,
                 "recent_polls": [], "history_begins_at_ms": self.boundary.load(Ordering::SeqCst),
+                "rates_version": self.rates_version.load(Ordering::SeqCst),
             }))
             .unwrap())
         }
@@ -1755,7 +1758,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn pricing_pass_checks_catalog_history_once_across_commit_groups() {
+    fn pricing_reuses_catalog_history_check_across_groups_and_passes() {
         let state = test_state();
         let fake = CatalogWithHistoryBoundary::install(&state);
         let mut walk = PricingWalk::new(PricingBudget {
@@ -1770,7 +1773,7 @@ pub(super) mod tests {
             }
             let result = run_pricing_walk(&state, 1_000, &NEVER_STOP, &mut walk).unwrap();
             assert_eq!(result.priced, ids.len());
-            assert_eq!(fake.status_calls.load(Ordering::SeqCst), pass);
+            assert_eq!(fake.status_calls.load(Ordering::SeqCst), 1);
             assert_eq!(fake.rates.calls.load(Ordering::SeqCst), 0);
             assert!(queued_event_ids(&state).is_empty());
             for id in ids {
@@ -1778,6 +1781,32 @@ pub(super) mod tests {
                 assert_eq!(stored.reason.as_deref(), Some("catalog_pre_history"));
                 assert_eq!(stored.charge_nanos, None);
             }
+        }
+    }
+
+    #[test]
+    fn pricing_rechecks_catalog_history_after_status_changes() {
+        let state = test_state();
+        let fake = CatalogWithHistoryBoundary::install(&state);
+        let mut walk = PricingWalk::new(PricingBudget::WHOLE_QUEUE);
+        let catalog = state.catalog_client().unwrap();
+        for (version, boundary, calls) in [(1, 500, 1), (2, 500, 3), (2, 450, 5)] {
+            if calls > 1 {
+                fake.rates_version
+                    .store(usize::try_from(version).unwrap(), Ordering::SeqCst);
+                fake.boundary.store(boundary, Ordering::SeqCst);
+                // Rate maintenance observes the changed status on the shared client.
+                assert_eq!(catalog.rates_version().unwrap(), version);
+            }
+            let id = format!("old-{calls}");
+            seed_account_event(&state, &id, 400, "metered_api", "claude");
+            let result = run_pricing_walk(&state, 1_000, &NEVER_STOP, &mut walk).unwrap();
+            assert_eq!(result.priced, 1);
+            assert_eq!(fake.status_calls.load(Ordering::SeqCst), calls);
+            assert_eq!(
+                head(&state, &id).reason.as_deref(),
+                Some("catalog_pre_history")
+            );
         }
     }
 
@@ -1804,6 +1833,45 @@ pub(super) mod tests {
         );
         assert_eq!(pass.unwrap().priced, 0);
         assert_eq!(queued_event_ids(&state), ["old-event"]);
+    }
+
+    #[test]
+    fn pricing_makes_progress_across_two_slow_successful_history_checks() {
+        let state = test_state();
+        let fake = CatalogWithHistoryBoundary::install(&state);
+        seed_account_event(&state, "a-old", 400, "metered_api", "claude");
+        seed_account_event(&state, "b-current", 600, "metered_api", "claude");
+        assert_eq!(queued_event_ids(&state), ["a-old", "b-current"]);
+        let mut walk = PricingWalk::new(PricingBudget::PER_TICK);
+        let origin = std::time::Instant::now();
+        let mut commits = Vec::new();
+        let mut cursors = Vec::new();
+
+        for tick in 0..2 {
+            let started = origin + Duration::from_secs(tick * 10);
+            let status_before = fake.status_calls.load(Ordering::SeqCst);
+            let now = || {
+                if fake.status_calls.load(Ordering::SeqCst) == status_before {
+                    started
+                } else {
+                    started + Duration::from_secs(6)
+                }
+            };
+            let pass =
+                run_pricing_walk_with_clock(&state, 1_000, &NEVER_STOP, &mut walk, &now).unwrap();
+            commits.push(pass.priced);
+            cursors.push(walk.after.clone());
+        }
+
+        let queued = queued_event_ids(&state);
+        assert!(
+            queued.len() < 2,
+            "expected at least one queued event to resolve; queue={queued:?}, commits={commits:?}, cursors={cursors:?}, status calls={}, dated calls={}",
+            fake.status_calls.load(Ordering::SeqCst),
+            fake.rates.calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(commits[0], 0, "the first reread spent the tick budget");
+        assert_eq!(fake.status_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

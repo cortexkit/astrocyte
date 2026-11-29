@@ -2,7 +2,7 @@
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
 The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`,
-currently version 77. A schema change appends a migration; an applied
+currently version 78. A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
 
@@ -22,7 +22,7 @@ copies that timeout without running the table-creating probes.
 | `broca_empty_attempt` | Each row reserves the fact ID of an attempt with no eligible shares; there is no ledger event for it. | insert only, once per attempt |
 | `broca_empty_attempt_conflict` | Each row preserves a distinct redelivery that would add a share to a previously all-skipped attempt. | insert only, once per contradiction |
 | `broca_scope_stamp` | Each row preserves the daemon-stamped agent, agent run or flow and the BROCA export fact kind for an existing ledger call. Unstamped calls have no row. The stamp is attribution evidence, not a ledger or pricing field. | insert only, once per call; dirties the attribution hour |
-| `broca_scope_backfill` | The singleton tracks how far a one-time read of retained BROCA exports has filled stamps for accepted ledger deliveries, and whether it caught up to the reader's committed cursor. Rejected or conflicting deliveries do not supply stamps. For a call changed by `spend.basis.correct`, the comparison uses the basis recorded before the first correction, and leaves the basis out when none was recorded. | advances with each backfill page; stops on completion |
+| `broca_scope_backfill` | The singleton tracks how far a one-time read of retained BROCA exports has filled stamps for accepted ledger deliveries, and whether it caught up to the reader's committed cursor. Rejected or conflicting deliveries do not supply stamps. An uncorrected call requires an exact basis match. When a call has a `basis_correction` charge row, the delivery must match the basis recorded before the first correction, not the corrected basis. If no earlier basis was recorded, the backfill compares the delivery without its basis. | advances with each backfill page; stops on completion |
 | `media_caller` | Each row holds caller evidence for a Colliculus ledger call: the app's stated `agent_id` and the daemon-relayed `device` as JSON. Either may be absent, but not both. Without a matching publisher fact, the stated agent supplies only `alfonso`. Device is not a grouping dimension, and neither value changes pricing or permissions. | insert only, once per call; dirties the attribution hour |
 | `broca_segment_check_state` | The singleton stores the last segment checked against its attempt shares, plus a separate cursor and ceiling for the one-time upgrade recheck. | advances with checked batches |
 | `broca_segment_mismatch` | Each row preserves a differing segment and attempt quantity (including whether each side reported it), the role and unit, and the check time. When the attempt sum exceeds the integer range, `over_range` is set and the sum is NULL. | insert only, once per segment, role and unit |
@@ -101,6 +101,11 @@ copies that timeout without running the table-creating probes.
 | `attribution_hour` | Each row tracks an independent attribution revision and completion marks for that revision and the existing summary/valuation hour revisions. | Builders publish completion marks; attribution changes can invalidate only these projections. |
 | `attribution_cell` | Each row aggregates an hour, currency, attribution tuple, provider and model, retaining counters, exact quantities with presence counts, recorded currency sums and the exact metered subtotal before charge bases are combined. | The summary pass replaces these rows from its existing ledger read. |
 | `attribution_valuation_cell` | Each row adds the plan member and immutable plan record to an attribution key and retains the recorded payload, exact list numerator and unvalued reasons. | The valuation pass replaces these rows from its existing ledger read. |
+
+Migration 78 marks built valuation hours for rebuild if they contain a
+Colliculus call with media selectors and a cache-write or reasoning token
+measurement. The rebuild applies the corrected list valuation for those tokens.
+The migration leaves ledger facts and spend summaries unchanged.
 
 The payer store's incarnation identifies one database history. THALAMUS changes
 it when the database is replaced or restored, so a reader starts again at the
@@ -478,11 +483,14 @@ A metered event whose model the catalog does not cover is stored `unpriced` with
 outside its coverage. An event older than the start of Fusiform's price
 history is stored `unpriced` with `catalog_pre_history`. Fusiform can extend
 its history backwards, so before the first such charge in a refresher pass,
-astrocyte rereads `catalog.status` once, outside the ledger transaction, and
-prices that pass against the fresh start. If the read fails, or the pass's time
-budget is spent after it, those events stay queued for the next pass. BROCA states a basis per fact, and callers of
-`spend.event.ingest` state it in the request. An operator changes an event's basis with
-`spend.basis.correct`; see [operations](operations.md).
+astrocyte checks the history start outside the ledger transaction. A successful
+`catalog.status` reread is reused for up to two minutes, or until a later status
+read sees a different history start or rates version. If a reread fails or
+spends the pass's time budget, the events stay queued; after a slow success the
+next pass can use the result without making the same request. BROCA states a
+basis per fact, and callers of `spend.event.ingest` state it in the request. An
+operator changes an event's basis with `spend.basis.correct`; see
+[operations](operations.md).
 
 ## The priced-charge chain
 

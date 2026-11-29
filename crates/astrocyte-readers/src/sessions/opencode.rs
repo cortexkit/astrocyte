@@ -341,4 +341,106 @@ mod tests {
             "expected one finished call and no cursor advance past it before it was read"
         );
     }
+
+    #[test]
+    fn v2_full_sweep_reads_a_call_that_moves_again_during_paginated_catch_up() {
+        use crate::sessions::opencode_v2::{
+            read_page_continuing, FullPageRequest, FullProgress, SessionPolicy,
+        };
+
+        let (_temp, path, connection) = database();
+        connection
+            .execute_batch(
+                "CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+                 CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                     type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+                     time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_message VALUES
+                 ('r','session','assistant',1,60,60,?1),
+                 ('first','session','user',2,40,40,'{}'),
+                 ('last','session','user',3,200,200,'{}')",
+                [r#"{"time":{"created":60},"model":{"providerID":"anthropic","id":"claude-sonnet-4"},"tokens":{"output":1}}"#],
+            )
+            .unwrap();
+
+        let mut cursor = OpenCodeCursor {
+            lineage: "r".into(),
+            ordinal: 10,
+        };
+        let read = |cursor: &OpenCodeCursor, floor, progress: Option<&FullProgress>| {
+            read_page_continuing(
+                &path,
+                &FullPageRequest {
+                    cursor: Some(cursor),
+                    open_row_floor: Some(floor),
+                    progress,
+                    limit: 1,
+                },
+                300,
+                &NEVER_STOP,
+                &|_| SessionPolicy::default(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let first = read(&cursor, 1, None);
+        assert!(first.messages.is_empty());
+        assert_eq!(first.high_water, 200);
+        connection
+            .execute_batch(
+                "UPDATE session_message SET time_updated=70 WHERE id='r';
+                 INSERT INTO session_message
+                 SELECT 'witness',session_id,'assistant',4,65,65,
+                        json_set(data,'$.time.completed',65) FROM session_message WHERE id='r';",
+            )
+            .unwrap();
+
+        let mut page = first;
+        for _ in 0..3 {
+            cursor.ordinal = page.consumed;
+            page = read(&cursor, page.open_row_floor, page.continuation.as_ref());
+            assert!(page.set_aside.is_empty());
+            assert!(page.messages.iter().all(|message| message.id != "r"));
+        }
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].id, "witness");
+        assert!(page.continuation.is_some());
+        connection
+            .execute(
+                "UPDATE session_message SET time_updated=80,
+                 data=json_set(data,'$.time.completed',80,'$.tokens.output',13) WHERE id='r'",
+                [],
+            )
+            .unwrap();
+
+        let mut finished = Vec::new();
+        let mut completed_sweeps = 0;
+        for _ in 0..12 {
+            cursor.ordinal = page.consumed;
+            page = read(&cursor, page.open_row_floor, page.continuation.as_ref());
+            assert!(page.set_aside.is_empty());
+            finished.extend(
+                page.messages
+                    .iter()
+                    .filter(|message| message.id == "r")
+                    .map(|message| (message.completed_at_ms, message.tokens.output)),
+            );
+            if finished.is_empty() {
+                assert!(page.consumed <= 70, "cursor passed the unread catch-up key");
+                assert!(page.consumed < page.high_water);
+            }
+            if page.continuation.is_none() {
+                completed_sweeps += 1;
+                if completed_sweeps == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(completed_sweeps, 2);
+        assert_eq!((finished, page.consumed), (vec![(Some(80), Some(13))], 200));
+    }
 }

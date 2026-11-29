@@ -262,11 +262,12 @@ Rules that affect what is recorded:
   update them. After a paginated sweep, one catch-up scan from the pass's lower
   bound compares the scalar keys again to find rows that moved into an
   already-read timestamp range or became assistant rows. The cursor stays at an
-  inclusive replay boundary, and while the pass is unfinished it never passes
-  the listed update time of the earliest key that a point lookup could not find.
-  A restart is safe because update times only move forward. Coverage stays
-  pending until the continuation finishes. Evicted pending rows
-  wait for a full pass. Idle tail SQLite virtual-machine work is
+  inclusive replay boundary until those pages are read. If a point lookup in
+  catch-up can't find a listed key, the pass leaves coverage pending and saves
+  the cursor at or before that key's listed update time, below the high water.
+  The next full pass can find the moved row because update times only move
+  forward. Evicted pending rows wait for a full pass. Idle tail SQLite
+  virtual-machine work is
   independent of message history; schema probes contribute a fixed cost for a
   given schema. Neither reader adds indexes or writes to OpenCode's database.
 - V2-only `project_root` is null. At OpenCode commit `68bc26b7`, the assistant

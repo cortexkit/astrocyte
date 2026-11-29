@@ -452,3 +452,37 @@ fn broca_scope_backfill_compares_with_basis_priced_before_correction() {
         "only the delivery that names the basis recorded before the correction is stamped"
     );
 }
+
+#[test]
+fn broca_scope_backfill_rejects_delivery_that_only_matches_corrected_basis() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-index.db");
+    let state = test_state();
+    let event_id = recorded_pair(&path, &state, "historical", "later");
+    crate::ops::dispatch(
+        &state,
+        crate::ops::OP_EVENT_REPRICE,
+        serde_json::json!({ "event_id": &event_id }),
+    )
+    .unwrap();
+    crate::ops::dispatch(
+        &state,
+        crate::ops::OP_BASIS_CORRECT,
+        serde_json::json!({
+            "event_id": &event_id,
+            "corrected_basis": "unknown",
+            "reason": "Original billing basis was not verified"
+        }),
+    )
+    .unwrap();
+
+    retain_export(&path, 1, &stamped_with_basis("historical", "unknown"));
+    source(&path)
+        .backfill_scope_page(&state, PAGE_LIMIT)
+        .unwrap();
+    assert_eq!(
+        count(&state, "broca_scope_backfill WHERE ordinal=2 AND done=1"),
+        1
+    );
+    assert_eq!(stamped_refs(&state), Vec::<String>::new());
+}

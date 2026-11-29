@@ -443,7 +443,11 @@ impl FullSweep<'_> {
                 .map_or(progress.floor, |open| open.min(progress.floor))
         };
         if done {
-            page.consumed = progress.high_water;
+            // An inclusive cursor at the last key would still replay it, but
+            // reporting the high water as consumed would hide the pending work.
+            page.consumed = progress.missed_from.map_or(progress.high_water, |missed| {
+                missed.min(progress.high_water.saturating_sub(1))
+            });
         } else {
             page.continuation = Some(progress);
         }
@@ -496,6 +500,13 @@ impl FullSweep<'_> {
             // pass's lower bound. Compare keys once, not the whole unindexed
             // range on each page.
             let (keys, high_water) = self.keys(&mut page.cost, progress.lower, Some(progress))?;
+            // The catch-up list includes any missed assistant rows from the
+            // initial list that are still in range. Pin the cursor to cover
+            // the catch-up list, then track misses against that list.
+            if let Some(first) = keys.first() {
+                progress.replay_from = Some(progress.resume_at().min(first.updated));
+            }
+            progress.missed_from = None;
             progress.keys = Arc::new(keys);
             progress.observed_high_water = high_water.max(progress.high_water);
             page.high_water = progress.observed_high_water;
