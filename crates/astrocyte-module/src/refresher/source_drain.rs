@@ -1195,19 +1195,13 @@ mod harness_ingest_tests {
     /// included, exactly as before the member existed.
     #[test]
     fn a_generation_without_the_member_drains_every_producer() {
-        use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
+        use astrocyte_core::store::storage_descriptor_at_store;
+        use cortexkit_store::open_sqlite;
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("ledger.db");
         {
-            let store = open_sqlite(&StorageDescriptor {
-                module_id: "ck-astrocyte-leased-test".to_string(),
-                storage_namespace: "astrocyte".to_string(),
-                isolation: Isolation::Module,
-                backend: StorageBackend::Sqlite {
-                    path: database.to_string_lossy().into_owned(),
-                },
-            })
-            .unwrap();
+            let store =
+                open_sqlite(&storage_descriptor_at_store(&database.to_string_lossy())).unwrap();
             let before_ingest = MIGRATIONS
                 .iter()
                 .position(|migration| migration.version == 17)
@@ -1215,19 +1209,17 @@ mod harness_ingest_tests {
             store
                 .migrate("astrocyte", &MIGRATIONS[..before_ingest])
                 .unwrap();
-        }
-        {
-            let conn = rusqlite::Connection::open(&database).unwrap();
-            conn.execute(
+            store.with_conn(|conn| {
+                conn.execute(
                 "UPDATE desired_config SET generation=3, poll_interval_secs=45,
                      subscription_multiplier='{\"api_twins\":{},\"plan_price_overrides\":{},\"quota_providers\":{},\"reasoning_billed_as_output\":[]}',
                      content_hash='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
                  WHERE id=1",
                 [],
-            )
-            .unwrap();
-            conn.execute("UPDATE source_runtime SET desired_generation=(SELECT generation FROM desired_config WHERE id=1)", [])
-                .unwrap();
+                )?;
+                conn.execute("UPDATE source_runtime SET desired_generation=(SELECT generation FROM desired_config WHERE id=1)", [])?;
+                Ok(())
+            }).unwrap();
         }
         let state = state::leased_test_state(&directory);
         assert_eq!(state.desired_generation(), 3);
@@ -1263,10 +1255,15 @@ mod harness_ingest_tests {
     #[test]
     #[ignore]
     fn ingest_rehearsal_on_a_store_copy() {
-        use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
+        use astrocyte_core::store::storage_descriptor_at_store;
+        use cortexkit_store::open_sqlite;
         let database = std::env::var("INGEST_REHEARSAL_DB").expect("INGEST_REHEARSAL_DB");
         let before: (i64, i64) = {
-            let conn = rusqlite::Connection::open(&database).unwrap();
+            let conn = rusqlite::Connection::open_with_flags(
+                &database,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
             conn.query_row(
                 "SELECT (SELECT generation FROM desired_config WHERE id=1),
                         (SELECT COUNT(*) FROM source_runtime)",
@@ -1275,13 +1272,7 @@ mod harness_ingest_tests {
             )
             .unwrap()
         };
-        let store = open_sqlite(&StorageDescriptor {
-            module_id: "ck-astrocyte-rehearsal".to_string(),
-            storage_namespace: "astrocyte".to_string(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite { path: database },
-        })
-        .unwrap();
+        let store = open_sqlite(&storage_descriptor_at_store(&database)).unwrap();
         astrocyte_core::store::migrate_store(&store).unwrap();
         let state = SharedState::from_store(store).unwrap();
         assert_eq!(state.desired_generation(), u64::try_from(before.0).unwrap());

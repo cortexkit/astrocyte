@@ -20,9 +20,9 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use astrocyte_core::store::MIGRATIONS;
+use astrocyte_core::store::{storage_descriptor_at_store, MIGRATIONS};
 use cortexkit_role_llm_runner::watermark::LOG_READ_WATERMARK_V1;
-use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
+use cortexkit_store::open_sqlite;
 use cortexkit_store_types::module_store_path;
 use futures_util::{future::BoxFuture, FutureExt};
 use serde::Deserialize;
@@ -256,17 +256,6 @@ fn check_config(config_path: &Path, output: &mut dyn Write) -> Result<(), Module
 
 fn open_state() -> Result<Arc<SharedState>, ModuleError> {
     open_state_at_store(&module_store_path(DEFAULT_MODULE_ID))
-}
-
-fn storage_descriptor_at_store(store_path: &str) -> StorageDescriptor {
-    StorageDescriptor {
-        module_id: DEFAULT_MODULE_ID.to_string(),
-        storage_namespace: "astrocyte".to_string(),
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite {
-            path: store_path.to_string(),
-        },
-    }
 }
 
 fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError> {
@@ -4510,6 +4499,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn store_refuses_a_different_owner_and_reopens_for_the_daemon() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.sqlite");
+        let path = path.to_str().unwrap();
+        drop(open_state_at_store(path).unwrap());
+
+        for (module_id, storage_namespace) in [
+            ("another-module", "astrocyte"),
+            ("astrocyte", "another-namespace"),
+        ] {
+            let mut other = storage_descriptor_at_store(path);
+            other.module_id = module_id.into();
+            other.storage_namespace = storage_namespace.into();
+            assert!(
+                matches!(
+                    open_sqlite(&other),
+                    Err(cortexkit_store::StoreError::OwnershipMismatch { .. })
+                ),
+                "store accepted a writer owned by ({module_id}, {storage_namespace})"
+            );
+        }
+
+        assert!(open_state_at_store(path).is_ok());
+    }
+
+    #[test]
+    fn store_sqlite_version_includes_wal_reset_fix() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.sqlite");
+        let store = open_sqlite(&storage_descriptor_at_store(path.to_str().unwrap())).unwrap();
+        let mut version = String::new();
+        store
+            .with_conn(|conn| {
+                version = conn.query_row("SELECT sqlite_version()", [], |row| row.get(0))?;
+                Ok(())
+            })
+            .unwrap();
+        let parts: Vec<u32> = version
+            .split('.')
+            .map(|part| part.parse().unwrap())
+            .collect();
+        assert!(
+            parts.len() == 3 && parts.as_slice() >= [3, 51, 3].as_slice(),
+            "store SQLite {version} is older than the WAL-reset fix (3.51.3)"
+        );
+    }
+
     /// A relative data home is refused with the reason, and an absolute one is
     /// kept unchanged. The startup integration test checks that the refusal
     /// leaves no files behind in the launch directory.
@@ -4541,12 +4578,16 @@ mod tests {
             .version;
         let ahead_version = i64::from(expected_highest) + 1;
         {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute(
-                "INSERT INTO cortexkit_schema_version (namespace,version,applied_at_unix) VALUES ('astrocyte',?1,0)",
-                [ahead_version],
-            )
-            .unwrap();
+            let store = open_sqlite(&storage_descriptor_at_store(&path)).unwrap();
+            store
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO cortexkit_schema_version (namespace,version,applied_at_unix) VALUES ('astrocyte',?1,0)",
+                        [ahead_version],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
         }
         let error = match open_state_at_store(&path) {
             Ok(_) => panic!("a store ahead of the binary must not open"),

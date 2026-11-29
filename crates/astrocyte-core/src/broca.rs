@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::ingest::{self, DeliveryPath, EventRecordRequest, IngestError, RecordDisposition};
+use crate::store::{read_sql_integer, sql_integer};
 
 mod scope;
 pub use scope::{record_scope_in_tx, CallKind, ScopeStamp};
@@ -215,7 +216,7 @@ fn compare_recorded_attempt(
         let event_key = first.get::<_, i64>(0)?;
         let matches = |row: &Row<'_>, index: usize, call: &AttemptCall| {
             Ok::<_, IngestError>(
-                row.get::<_, usize>(1)? == index
+                read_sql_integer::<usize>(row, 1)? == index
                     && AttemptDetail::read(row)? == attempt.detail
                     && row.get::<_, Option<String>>(13)? == call.served_service_tier
                     && row.get::<_, Option<String>>(14)? == call.mode
@@ -325,7 +326,7 @@ pub fn record_attempt_in_tx<'a>(
         insert.execute(params![
             outcome.event_id,
             attempt.fact_id,
-            index,
+            sql_integer(index)?,
             detail.attempt_id,
             detail.step_id,
             detail.attempt,

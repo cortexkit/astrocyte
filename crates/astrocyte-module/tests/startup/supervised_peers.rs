@@ -5,8 +5,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use astrocyte_core::ingest::{record_event, EventRecordRequest};
-use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
+use astrocyte_core::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest};
+use astrocyte_core::store::storage_descriptor_at_store;
+use cortexkit_store::open_sqlite;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -38,16 +39,9 @@ impl Drop for ChildGuard {
 
 fn seed_event(data_home: &Path, event_at: i64) -> Connection {
     let path = cortexkit_store_types::sqlite_store_path(data_home.to_str().unwrap(), "astrocyte");
-    let descriptor = StorageDescriptor {
-        module_id: "astrocyte".into(),
-        storage_namespace: "astrocyte".into(),
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite { path: path.clone() },
-    };
+    let descriptor = storage_descriptor_at_store(&path);
     let store = open_sqlite(&descriptor).unwrap();
     astrocyte_core::store::migrate_store(&store).unwrap();
-    drop(store);
-    let mut conn = Connection::open(&path).unwrap();
     let event: EventRecordRequest = serde_json::from_value(json!({
         "producer":"pi", "producer_ref":"attested-pricing", "session":"session",
         "provider":"anthropic", "model":"claude", "occurred_at_ms":event_at,
@@ -56,7 +50,14 @@ fn seed_event(data_home: &Path, event_at: i64) -> Connection {
             "quantity_units":2000000, "quantity_exponent":0}]
     }))
     .unwrap();
-    record_event(&mut conn, &event, event_at).unwrap();
+    store
+        .with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            record_event_in_tx(&tx, &event, event_at, DeliveryPath::Pushed).unwrap();
+            tx.commit()
+        })
+        .unwrap();
+    drop(store);
     Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
 }
 

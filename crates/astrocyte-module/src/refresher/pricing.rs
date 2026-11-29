@@ -2246,20 +2246,13 @@ pub(super) mod tests {
     #[test]
     #[ignore]
     fn pricing_rehearsal_on_a_store_copy() {
-        use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
+        use astrocyte_core::store::storage_descriptor_at_store;
+        use cortexkit_store::open_sqlite;
         let database = std::env::var("PRICING_REHEARSAL_DB").expect("PRICING_REHEARSAL_DB");
         let group = std::env::var("PRICING_REHEARSAL_GROUP")
             .map(|group| group.parse::<usize>().expect("PRICING_REHEARSAL_GROUP"))
             .unwrap_or(PRICING_COMMIT_GROUP);
-        let store = open_sqlite(&StorageDescriptor {
-            module_id: "ck-astrocyte-pricing-rehearsal".to_string(),
-            storage_namespace: "astrocyte".to_string(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: database.clone(),
-            },
-        })
-        .unwrap();
+        let store = open_sqlite(&storage_descriptor_at_store(&database)).unwrap();
         astrocyte_core::store::migrate_store(&store).unwrap();
         let state = SharedState::from_store(store).unwrap();
         let synchronous: i64 = state

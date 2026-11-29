@@ -341,7 +341,7 @@ pub(crate) fn report(
         } else {
             None
         };
-        let expected = row.get::<_, u64>(7)?;
+        let expected: u64 = read_sql_integer(row, 7)?;
         let (cells, fetched) = match cached {
             Some(cells) if population(&cells)? == expected => (cells, true),
             _ => live.cells(&hour.filter())?,

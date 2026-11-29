@@ -1884,19 +1884,13 @@ mod multiplier_stage_tests {
 
     #[test]
     fn a_pre_multiplier_generation_does_not_gate_the_provider_day() {
-        use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
+        use astrocyte_core::store::storage_descriptor_at_store;
+        use cortexkit_store::open_sqlite;
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("ledger.db");
         {
-            let store = open_sqlite(&StorageDescriptor {
-                module_id: "ck-astrocyte-leased-test".to_string(),
-                storage_namespace: "astrocyte".to_string(),
-                isolation: Isolation::Module,
-                backend: StorageBackend::Sqlite {
-                    path: database.to_string_lossy().into_owned(),
-                },
-            })
-            .unwrap();
+            let store =
+                open_sqlite(&storage_descriptor_at_store(&database.to_string_lossy())).unwrap();
             let before_multiplier = MIGRATIONS
                 .iter()
                 .position(|migration| migration.version == 15)
@@ -1904,18 +1898,16 @@ mod multiplier_stage_tests {
             store
                 .migrate("astrocyte", &MIGRATIONS[..before_multiplier])
                 .unwrap();
-        }
-        {
-            let conn = rusqlite::Connection::open(&database).unwrap();
-            conn.execute(
-                "UPDATE desired_config SET generation=3, poll_interval_secs=45,
+            store.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE desired_config SET generation=3, poll_interval_secs=45,
                      content_hash='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-                 WHERE id=1",
-                [],
-            )
-            .unwrap();
-            conn.execute("UPDATE source_runtime SET desired_generation=(SELECT generation FROM desired_config WHERE id=1)", [])
-                .unwrap();
+                     WHERE id=1",
+                    [],
+                )?;
+                conn.execute("UPDATE source_runtime SET desired_generation=(SELECT generation FROM desired_config WHERE id=1)", [])?;
+                Ok(())
+            }).unwrap();
         }
         let state = Arc::new(state::leased_test_state(&directory));
         assert_eq!(state.desired_generation(), 3);

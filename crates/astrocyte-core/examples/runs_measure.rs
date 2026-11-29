@@ -3,8 +3,8 @@
 use std::{path::Path, time::Instant};
 
 use astrocyte_core::{ingest, report::SummaryMaintenance, runs, store};
-use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
-use rusqlite::{params, Connection};
+use cortexkit_store::open_sqlite;
+use rusqlite::{params, Connection, OpenFlags};
 use serde_json::json;
 
 fn emit(value: serde_json::Value) {
@@ -15,15 +15,7 @@ fn count(c: &Connection, table: &str) -> i64 {
         .unwrap()
 }
 fn fill(path: &Path) {
-    let store = open_sqlite(&StorageDescriptor {
-        module_id: "astrocyte-runs-measure".into(),
-        storage_namespace: "astrocyte".into(),
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite {
-            path: path.to_string_lossy().into_owned(),
-        },
-    })
-    .unwrap();
+    let store = open_sqlite(&store::storage_descriptor_at_store(&path.to_string_lossy())).unwrap();
     store
         .with_conn(|c| {
             store::initialize_connection(c).unwrap();
@@ -33,7 +25,10 @@ fn fill(path: &Path) {
     let start = Instant::now();
     store::migrate_store(&store).unwrap();
     emit(json!({"check":"migration","seconds":start.elapsed().as_secs_f64()}));
-    let c = Connection::open(path).unwrap();
+    store.with_conn(fill_summaries).unwrap();
+}
+
+fn fill_summaries(c: &Connection) -> rusqlite::Result<()> {
     c.execute(
         "UPDATE summary_audit_state SET next_due_ms=9223372036854775807 WHERE id=1",
         [],
@@ -42,7 +37,7 @@ fn fill(path: &Path) {
     let mut maintenance = SummaryMaintenance::default();
     let start = Instant::now();
     let mut chunks = 0_u64;
-    while count(&c, "summary_dirty_hour") != 0 {
+    while count(c, "summary_dirty_hour") != 0 {
         let tx = c.unchecked_transaction().unwrap();
         let ready = maintenance.read_chunk(&tx, 1).unwrap();
         tx.commit().unwrap();
@@ -58,7 +53,7 @@ fn fill(path: &Path) {
         chunks += 1;
         if chunks.is_multiple_of(100) {
             emit(
-                json!({"check":"backfill_progress","chunks":chunks,"dirty_hours":count(&c,"summary_dirty_hour"),"seconds":start.elapsed().as_secs_f64()}),
+                json!({"check":"backfill_progress","chunks":chunks,"dirty_hours":count(c,"summary_dirty_hour"),"seconds":start.elapsed().as_secs_f64()}),
             );
         }
     }
@@ -71,12 +66,12 @@ fn fill(path: &Path) {
         )
         .unwrap();
     emit(
-        json!({"check":"backfill","seconds":seconds,"cells":count(&c,"summary_run_cell"),"bytes":size,"chunks":chunks}),
+        json!({"check":"backfill","seconds":seconds,"cells":count(c,"summary_run_cell"),"bytes":size,"chunks":chunks}),
     );
-    c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
 }
 fn reads(path: &Path) {
-    let c = Connection::open(path).unwrap();
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let latest: i64 = c
         .query_row("SELECT max(occurred_at_ms) FROM usage_event", [], |r| {
             r.get(0)
@@ -156,7 +151,7 @@ unsafe extern "C" fn tick(p: *mut std::ffi::c_void) -> std::ffi::c_int {
     }
     0
 }
-fn measured(c: &mut Connection, work: impl FnOnce(&mut Connection)) -> (u64, i64) {
+fn measured(c: &Connection, work: impl FnOnce(&Connection)) -> (u64, i64) {
     c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;")
         .unwrap();
     let mut steps = 0_u64;
@@ -178,10 +173,18 @@ fn measured(c: &mut Connection, work: impl FnOnce(&mut Connection)) -> (u64, i64
     (steps, frames)
 }
 fn writes(path: &Path, kind: &str) {
-    let mut c = Connection::open(path).unwrap();
-    store::initialize_connection(&c).unwrap();
-    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+    let store = open_sqlite(&store::storage_descriptor_at_store(&path.to_string_lossy())).unwrap();
+    store
+        .with_conn(|c| {
+            store::initialize_connection(c).unwrap();
+            c.pragma_update(None, "synchronous", "FULL")?;
+            measure_writes(c, kind);
+            Ok(())
+        })
         .unwrap();
+}
+
+fn measure_writes(c: &Connection, kind: &str) {
     let latest: i64 = c
         .query_row("SELECT max(occurred_at_ms) FROM usage_event", [], |r| {
             r.get(0)
@@ -195,17 +198,22 @@ fn writes(path: &Path, kind: &str) {
             "measurements":(["input","output","reasoning","cache_read","cache_write"].map(|role|json!({"role":role,"unit":"token","kind":"billed","source":"synthetic","quantity_units":100,"quantity_exponent":0})))
         })).unwrap()).collect();
         let mut ids = Vec::new();
-        let (steps, frames) = measured(&mut c, |c| {
+        let (steps, frames) = measured(c, |c| {
             for request in &requests {
-                ids.push(ingest::record_event(c, request, latest).unwrap().event_id);
+                let tx = c.unchecked_transaction().unwrap();
+                let outcome =
+                    ingest::record_event_in_tx(&tx, request, latest, ingest::DeliveryPath::Pushed)
+                        .unwrap();
+                tx.commit().unwrap();
+                ids.push(outcome.event_id);
             }
         });
         emit(
             json!({"check":"ingest","schema":kind,"producer":producer,"events":requests.len(),"vm_steps":steps,"wal_frames":frames}),
         );
-        let (steps, frames) = measured(&mut c, |c| {
+        let (steps, frames) = measured(c, |c| {
             for id in &ids {
-                let tx = c.transaction().unwrap();
+                let tx = c.unchecked_transaction().unwrap();
                 tx.execute(
                     "UPDATE usage_event SET pricing_generation=1,currency='USD' WHERE event_id=?1",
                     [id],
@@ -249,7 +257,7 @@ fn main() {
 }
 
 fn compare_key_ranges(path: &Path) {
-    let c = Connection::open(path).unwrap();
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let latest: i64 = c
         .query_row("SELECT max(occurred_at_ms) FROM usage_event", [], |r| {
             r.get(0)

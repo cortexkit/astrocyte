@@ -5,10 +5,42 @@
 
 mod migrations;
 
-use std::time::Duration;
+use std::{num::TryFromIntError, time::Duration};
 
-use cortexkit_store::{Migration, MigrationOutcome, SqliteStore, StoreError};
-use rusqlite::Connection;
+use cortexkit_store::{
+    Isolation, Migration, MigrationOutcome, SqliteStore, StorageBackend, StorageDescriptor,
+    StoreError,
+};
+use rusqlite::{Connection, Row};
+
+pub const MODULE_ID: &str = "astrocyte";
+
+pub fn storage_descriptor_at_store(store_path: &str) -> StorageDescriptor {
+    StorageDescriptor {
+        module_id: MODULE_ID.to_owned(),
+        storage_namespace: "astrocyte".to_owned(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: store_path.to_owned(),
+        },
+    }
+}
+
+pub(crate) fn read_sql_integer<T: TryFrom<i64>>(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<T> {
+    let value: i64 = row.get(index)?;
+    T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
+pub(crate) fn sql_integer(
+    value: impl TryInto<i64, Error = TryFromIntError>,
+) -> rusqlite::Result<i64> {
+    value
+        .try_into()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
 
 const STORE_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// The size the write-ahead log is cut back to after a checkpoint.
@@ -58,7 +90,11 @@ impl From<rusqlite::Error> for StoreInitError {
 pub fn initialize_connection(conn: &Connection) -> Result<(), StoreInitError> {
     conn.busy_timeout(Duration::from_millis(STORE_BUSY_TIMEOUT_MS))?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    conn.pragma_update(None, "journal_size_limit", STORE_WAL_SIZE_LIMIT_BYTES)?;
+    conn.pragma_update(
+        None,
+        "journal_size_limit",
+        sql_integer(STORE_WAL_SIZE_LIMIT_BYTES)?,
+    )?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
     if foreign_keys != 1 {
@@ -829,19 +865,8 @@ mod tests {
 
     fn migration_store() -> (TempStoreDirectory, SqliteStore) {
         let directory = TempStoreDirectory::new();
-        let store = open_sqlite(&StorageDescriptor {
-            module_id: "astrocyte-v23-test".into(),
-            storage_namespace: "astrocyte".into(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: directory
-                    .path()
-                    .join("store.sqlite")
-                    .to_string_lossy()
-                    .into_owned(),
-            },
-        })
-        .unwrap();
+        let path = directory.path().join("store.sqlite");
+        let store = open_sqlite(&storage_descriptor_at_store(&path.to_string_lossy())).unwrap();
         (directory, store)
     }
 
@@ -2651,19 +2676,16 @@ mod tests {
     fn schema_v19_runner_refusal_preserves_schema_rows_and_version() {
         let directory = TempStoreDirectory::new();
         let path = directory.path().join("store.sqlite");
-        let store = open_sqlite(&StorageDescriptor {
-            module_id: "astrocyte-v19-test".into(),
-            storage_namespace: "astrocyte".into(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: path.to_string_lossy().into_owned(),
-            },
-        })
-        .unwrap();
+        let store = open_sqlite(&storage_descriptor_at_store(&path.to_string_lossy())).unwrap();
         store.migrate("astrocyte", &MIGRATIONS[..18]).unwrap();
-        let conn = Connection::open(&path).unwrap();
-        conn.execute("UPDATE source_runtime SET source_key=''", [])
+        store
+            .with_conn(|conn| {
+                conn.execute("UPDATE source_runtime SET source_key=''", [])?;
+                Ok(())
+            })
             .unwrap();
+        let conn =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let before = all_rows(&conn);
         let schema = table_rows(&conn, "sqlite_schema");
         let error = store
@@ -3143,7 +3165,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
+    use cortexkit_store::open_sqlite;
     use rusqlite::params;
 
     use super::*;
@@ -4485,20 +4507,14 @@ mod tests {
 
         let directory = TempStoreDirectory::new();
         let path = directory.path().join("store.sqlite");
-        let descriptor = StorageDescriptor {
-            module_id: "astrocyte-v2-test".into(),
-            storage_namespace: "astrocyte".into(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: path.to_string_lossy().into_owned(),
-            },
-        };
+        let descriptor = storage_descriptor_at_store(&path.to_string_lossy());
         let store = open_sqlite(&descriptor).unwrap();
         migrate_store(&store).unwrap();
         migrate_store(&store).unwrap();
         drop(store);
 
-        let conn = Connection::open(path).unwrap();
+        let conn =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM pragma_table_info('valuation_cell') WHERE name='plan_record'",

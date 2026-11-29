@@ -2514,7 +2514,7 @@ mod tests {
         );
         state
             .with_read_op(|conn| {
-                assert!(conn.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+                assert!(conn.is_readonly("main").unwrap());
                 assert_eq!(
                     conn.query_row("SELECT COUNT(*) FROM multiplier_observation", [], |row| row
                         .get::<_, i64>(0))

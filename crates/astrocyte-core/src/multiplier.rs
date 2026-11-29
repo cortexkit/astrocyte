@@ -1814,11 +1814,7 @@ fn observation_rows(
     bounds: &[i64],
 ) -> Result<Vec<Value>, MultiplierError> {
     let mut statement = conn.prepare(sql)?;
-    let names: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let names: Vec<String> = statement.column_names().map(str::to_string).collect();
     let mut rows = statement.query(params_from_iter(bounds.iter()))?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {

@@ -2004,6 +2004,8 @@ mod tests {
         }
         let full_cursor = cursor.unwrap();
 
+        // The replay always rolls back. A leased store open could persist an owner
+        // row before replay begins, changing the backup this probe must preserve.
         let mut ledger = Connection::open(&ledger_path).unwrap();
         let stored_cursor: (String, i64, i64) = ledger
             .query_row(

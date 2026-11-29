@@ -1603,7 +1603,7 @@ mod tests {
                 let status = unsafe {
                     rusqlite::ffi::sqlite3_trace_v2(
                         counter.conn.handle(),
-                        rusqlite::ffi::SQLITE_TRACE_PROFILE as u32,
+                        rusqlite::ffi::SQLITE_TRACE_PROFILE,
                         Some(profile),
                         (&mut *counter.steps as *mut u64).cast(),
                     )

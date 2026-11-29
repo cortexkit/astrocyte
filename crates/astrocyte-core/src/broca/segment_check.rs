@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use rusqlite::{params, Connection, Error, ErrorCode, Statement, Transaction};
 
 use crate::report::ReportError;
+use crate::store::read_sql_integer;
 
 const GRACE_MS: i64 = 3_600_000;
 const CHECK_BATCH: u32 = 128;
@@ -186,9 +187,9 @@ pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Resu
             "SELECT segment_key,fact_id FROM broca_segment_evidence
              WHERE segment_key>?1 AND segment_key<=?2 ORDER BY segment_key LIMIT ?3",
         )?;
-        let limit = usize::try_from(CHECK_BATCH / 4).expect("repair batch fits usize");
+        let limit = CHECK_BATCH / 4;
         let mut repairs = repair.query(params![repair_through, repair_ceiling, limit])?;
-        let mut repaired = 0;
+        let mut repaired = 0_usize;
         while let Some(row) = repairs.next()? {
             repair_through = row.get(0)?;
             let fact_id: String = row.get(1)?;
@@ -196,7 +197,7 @@ pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Resu
             repaired += 1;
         }
         checked += repaired;
-        if repaired < limit {
+        if repaired < usize::try_from(limit).expect("repair batch fits usize") {
             repair_through = repair_ceiling;
         }
     }
@@ -230,7 +231,7 @@ pub(crate) fn segment_usage_mismatches(conn: &Connection) -> Result<u64, ReportE
     Ok(conn.query_row(
         "SELECT count(*) FROM broca_segment_current_mismatch",
         [],
-        |row| row.get(0),
+        |row| read_sql_integer(row, 0),
     )?)
 }
 

@@ -1265,13 +1265,15 @@ pub fn now_ms() -> i64 {
 }
 
 fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
-    let (generation, poll_interval_secs, ingest_column): (i64, u64, Option<String>) = conn
+    let (generation, poll_interval_secs, ingest_column): (i64, i64, Option<String>) = conn
         .query_row(
             "SELECT generation,poll_interval_secs,harness_ingest FROM desired_config WHERE id=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|error| error.to_string())?;
+    let poll_interval_secs = u64::try_from(poll_interval_secs)
+        .map_err(|error| format!("invalid stored poll interval: {error}"))?;
     if generation == 0 {
         return Ok((config::intentional_empty().config, 0));
     }
@@ -1346,19 +1348,10 @@ pub fn test_state() -> SharedState {
 /// database cannot be opened twice.
 #[cfg(any(test, feature = "test-support"))]
 pub fn leased_test_state(directory: &tempfile::TempDir) -> SharedState {
-    use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
-    let descriptor = StorageDescriptor {
-        module_id: "ck-astrocyte-leased-test".to_string(),
-        storage_namespace: "astrocyte".to_string(),
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite {
-            path: directory
-                .path()
-                .join("ledger.db")
-                .to_string_lossy()
-                .into_owned(),
-        },
-    };
+    use astrocyte_core::store::storage_descriptor_at_store;
+    use cortexkit_store::open_sqlite;
+    let path = directory.path().join("ledger.db");
+    let descriptor = storage_descriptor_at_store(&path.to_string_lossy());
     let store = open_sqlite(&descriptor).unwrap();
     astrocyte_core::store::migrate_store(&store).unwrap();
     let state = SharedState::from_store(store).unwrap();

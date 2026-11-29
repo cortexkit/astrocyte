@@ -524,10 +524,10 @@ fn stored_recorded(
             (key, (row.get(1)?, row.get(2)?, row.get(3)?)),
             Quantity {
                 units: parse_exact(row.get(4)?)?,
-                observations: row.get(5)?,
-                stated_observations: row.get(8)?,
+                observations: read_sql_integer(row, 5)?,
+                stated_observations: read_sql_integer(row, 8)?,
                 covered_units: parse_exact(row.get(6)?)?,
-                covered_observations: row.get(7)?,
+                covered_observations: read_sql_integer(row, 7)?,
             },
         );
     }
@@ -548,7 +548,7 @@ fn stored(conn: &Connection, hour: Hour) -> Result<Data, ReportError> {
             (key, row.get(1)?, row.get(2)?),
             Money {
                 nanos: parse_exact(row.get(3)?)?,
-                contributions: row.get(4)?,
+                contributions: read_sql_integer(row, 4)?,
             },
         );
     }
@@ -566,7 +566,7 @@ fn stored(conn: &Connection, hour: Hour) -> Result<Data, ReportError> {
                 currency,
                 row.get(3)?,
             ),
-            row.get(4)?,
+            read_sql_integer(row, 4)?,
         );
     }
     data.runs = crate::runs::stored(conn, hour.kind, hour.number)?;
@@ -608,10 +608,10 @@ fn replace(
                 role,
                 exponent,
                 quantity.units.to_string(),
-                quantity.observations,
+                sql_integer(quantity.observations)?,
                 quantity.covered_units.to_string(),
-                quantity.covered_observations,
-                quantity.stated_observations
+                sql_integer(quantity.covered_observations)?,
+                sql_integer(quantity.stated_observations)?
             ],
         )?;
     }
@@ -624,7 +624,7 @@ fn replace(
                 kind,
                 currency,
                 money.nanos.to_string(),
-                money.contributions
+                sql_integer(money.contributions)?
             ],
         )?;
     }
@@ -641,12 +641,12 @@ fn replace(
                 class,
                 currency,
                 nanos,
-                samples
+                sql_integer(*samples)?
             ],
         )?;
     }
     crate::runs::replace(tx, hour.kind, hour.number, &data.runs)?;
-    tx.execute("UPDATE summary_hour SET built_revision=?3,format_version=?4,events_total=?5,first_ms=?6,last_ms=?7 WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,revision,FORMAT,data.events,data.first,data.last])?;
+    tx.execute("UPDATE summary_hour SET built_revision=?3,format_version=?4,events_total=?5,first_ms=?6,last_ms=?7 WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,revision,FORMAT,sql_integer(data.events)?,data.first,data.last])?;
     tx.execute(
         "DELETE FROM summary_dirty_hour WHERE kind=?1 AND hour_number=?2",
         params![hour.kind, hour.number],
@@ -980,7 +980,7 @@ impl SummaryMaintenance {
             let (examined, mismatches, hours,chunks,spent_ms,max_chunk_ms,started_at) = tx.query_row(
                 "SELECT examined,mismatches,hours,chunks,spent_ms,max_chunk_ms,started_at_ms FROM summary_audit_state WHERE id=1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_,Option<i64>>(6)?)),
+                |row| Ok((read_sql_integer(row, 0)?, read_sql_integer(row, 1)?, read_sql_integer(row, 2)?,read_sql_integer(row, 3)?,read_sql_integer(row, 4)?,read_sql_integer(row, 5)?,row.get::<_,Option<i64>>(6)?)),
             )?;
             tx.execute("UPDATE summary_audit_state SET after_kind=NULL,after_hour=NULL,next_due_ms=?1,examined=0,mismatches=0,hours=0,chunks=0,spent_ms=0,max_chunk_ms=0,started_at_ms=NULL WHERE id=1",[now_ms.saturating_add(AUDIT_INTERVAL_MS)])?;
             return Ok(SummaryOutcome {
@@ -1026,7 +1026,7 @@ impl SummaryMaintenance {
                 params![build.hour.kind, build.hour.number],
                 |row| row.get::<_, bool>(0),
             )?;
-            let metadata=tx.query_row("SELECT built_revision,format_version,events_total FROM summary_hour WHERE kind=?1 AND hour_number=?2",params![build.hour.kind,build.hour.number],|row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<i64>>(1)?,row.get::<_,u64>(2)?))).optional().ok().flatten();
+            let metadata=tx.query_row("SELECT built_revision,format_version,events_total FROM summary_hour WHERE kind=?1 AND hour_number=?2",params![build.hour.kind,build.hour.number],|row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<i64>>(1)?,read_sql_integer::<u64>(row, 2)?))).optional().ok().flatten();
             // A malformed derived payload is a rebuild request, never a zero total.
             let cache_matches = metadata
                 == Some((Some(build.revision), Some(FORMAT), build.data.events))
@@ -1052,7 +1052,7 @@ impl SummaryMaintenance {
                 .map_err(|_| ReportError::Arithmetic)?;
             add_count(&mut outcome.spent_ms, spent)?;
             outcome.max_chunk_ms = outcome.max_chunk_ms.max(spent);
-            tx.execute("UPDATE summary_audit_state SET after_kind=?1,after_hour=?2,examined=examined+?3,mismatches=mismatches+?4,hours=hours+1,chunks=chunks+?5,spent_ms=spent_ms+?6,max_chunk_ms=MAX(max_chunk_ms,?7),started_at_ms=COALESCE(started_at_ms,?8) WHERE id=1",params![build.hour.kind,build.hour.number,build.data.events,i64::from(outcome.mismatch),outcome.chunks,outcome.spent_ms,outcome.max_chunk_ms,build.started_at_ms])?;
+            tx.execute("UPDATE summary_audit_state SET after_kind=?1,after_hour=?2,examined=examined+?3,mismatches=mismatches+?4,hours=hours+1,chunks=chunks+?5,spent_ms=spent_ms+?6,max_chunk_ms=MAX(max_chunk_ms,?7),started_at_ms=COALESCE(started_at_ms,?8) WHERE id=1",params![build.hour.kind,build.hour.number,sql_integer(build.data.events)?,i64::from(outcome.mismatch),sql_integer(outcome.chunks)?,sql_integer(outcome.spent_ms)?,sql_integer(outcome.max_chunk_ms)?,build.started_at_ms])?;
             outcome.audited = true;
             self.prefer_audit = false;
         } else {
@@ -1191,7 +1191,7 @@ fn scoped_frame<'c>(
             kind: row.get(0)?,
             number: row.get(1)?,
         };
-        hours.insert(hour, row.get::<_, u64>(2)?);
+        hours.insert(hour, read_sql_integer::<u64>(row, 2)?);
         if eligible(
             row.get(3)?,
             row.get(4)?,
@@ -1273,7 +1273,7 @@ fn scoped_frame<'c>(
         let dirty_events = conn.query_row(
             &format!("SELECT COUNT(*) FROM usage_event WHERE {dirty}"),
             [],
-            |row| row.get::<_, u64>(0),
+            |row| read_sql_integer::<u64>(row, 0),
         )?;
         let clean_events = clean.iter().try_fold(0_u64, |sum, hour| {
             sum.checked_add(hours[hour]).ok_or(ReportError::Arithmetic)
@@ -1329,7 +1329,7 @@ pub(super) fn coverage(
                 frame.dirty
             ),
             [],
-            |row| row.get::<_, u64>(0),
+            |row| read_sql_integer::<u64>(row, 0),
         )?
     };
     Ok(Some(LedgerCoverage {
@@ -1438,7 +1438,7 @@ pub(super) fn workclass(conn: &Connection) -> Result<Option<WorkClassReport>, Re
                     currency,
                     row.get(5)?,
                 ),
-                row.get(6)?,
+                read_sql_integer(row, 6)?,
             )?;
         }
     }
@@ -1618,8 +1618,8 @@ pub(super) fn spend(
                     role: row.get(2)?,
                     exponent: row.get(3)?,
                     units: row.get(4)?,
-                    observations: row.get(5)?,
-                    stated: row.get(6)?,
+                    observations: read_sql_integer(row, 5)?,
+                    stated: read_sql_integer(row, 6)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2061,7 +2061,7 @@ pub(super) fn verdict(
                     money.entry(currency).or_default(),
                     parse_exact(row.get(1)?)?,
                 )?;
-                add_count(&mut contributions, row.get(2)?)?;
+                add_count(&mut contributions, read_sql_integer(row, 2)?)?;
             }
         }
     } else {
@@ -2078,7 +2078,7 @@ pub(super) fn verdict(
                     money.entry(currency).or_default(),
                     parse_exact(row.get(2)?)?,
                 )?;
-                add_count(&mut contributions, row.get(3)?)?;
+                add_count(&mut contributions, read_sql_integer(row, 3)?)?;
             }
         }
     }

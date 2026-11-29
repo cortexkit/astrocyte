@@ -1098,7 +1098,7 @@ mod tests {
         let result = unsafe {
             rusqlite::ffi::sqlite3_trace_v2(
                 conn.handle(),
-                rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                rusqlite::ffi::SQLITE_TRACE_STMT,
                 Some(capture_sql_statement),
                 (statements as *mut Vec<String>).cast(),
             )

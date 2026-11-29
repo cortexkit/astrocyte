@@ -1055,7 +1055,7 @@ fn declared_opencode_v2_revisits_completed_update_between_full_pages() {
     conn.execute(
         "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
          INSERT INTO session_message SELECT 'tie-'||x,'session','user',x+1,?2,?2,'{}' FROM n",
-        params![page_limit(layout), updated],
+        params![i64::try_from(page_limit(layout)).unwrap(), updated],
     )
     .unwrap();
     insert(

@@ -3417,6 +3417,8 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
     }
 
     fn ledger_totals(state: &SharedState, start_ms: i64, end_ms: i64) -> LedgerTotals {
+        use crate::test_support::read_count;
+
         state
             .with_conn(|conn| {
                 conn.query_row(
@@ -3433,13 +3435,13 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
                     params![start_ms, end_ms],
                     |row| {
                         Ok(LedgerTotals {
-                            events: row.get(0)?,
-                            input: row.get(1)?,
-                            source_output: row.get(2)?,
-                            output: row.get(3)?,
-                            cache_read: row.get(4)?,
-                            cache_write: row.get(5)?,
-                            reasoning: row.get(6)?,
+                            events: read_count(row, 0)?,
+                            input: read_count(row, 1)?,
+                            source_output: read_count(row, 2)?,
+                            output: read_count(row, 3)?,
+                            cache_read: read_count(row, 4)?,
+                            cache_write: read_count(row, 5)?,
+                            reasoning: read_count(row, 6)?,
                         })
                     },
                 )

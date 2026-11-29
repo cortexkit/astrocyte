@@ -3,7 +3,7 @@
 use astrocyte_core::canon::{canonical_hash, jcs_serialize};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_MODULE_ID: &str = "astrocyte";
+pub use astrocyte_core::store::MODULE_ID as DEFAULT_MODULE_ID;
 
 pub(crate) const MAX_POLL_INTERVAL_SECS: u64 = 2_305_843_009_213_693;
 

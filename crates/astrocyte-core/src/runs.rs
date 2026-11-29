@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::report::ReportError;
+use crate::store::{read_sql_integer, sql_integer};
 
 // Format 6 separates runner and host harness in spend cells. Run and spend
 // cells are republished together when a migration dirties an affected hour.
@@ -571,14 +572,14 @@ fn cell_row(row: &rusqlite::Row<'_>) -> Result<(CellKey, Cell), ReportError> {
         Cell {
             first: row.get(3)?,
             last: row.get(4)?,
-            steps: row.get(5)?,
+            steps: read_sql_integer(row, 5)?,
             totals: Aggregate {
                 tokens: TokenSums::read(row, 6)?,
                 cost: Cost {
                     priced: parsed(row, 11)?,
-                    covered_measurements: row.get(12)?,
-                    unpriced_measurements: row.get(13)?,
-                    pending_measurements: row.get(14)?,
+                    covered_measurements: read_sql_integer(row, 12)?,
+                    unpriced_measurements: read_sql_integer(row, 13)?,
+                    pending_measurements: read_sql_integer(row, 14)?,
                     unpriced_by_reason: parsed(row, 15)?,
                 },
             },
@@ -624,16 +625,16 @@ pub(crate) fn replace(
             serde_json::to_string(model).unwrap(),
             cell.first,
             cell.last,
-            cell.steps,
+            sql_integer(cell.steps)?,
             count_value(tokens.input),
             count_value(tokens.output),
             count_value(tokens.reasoning),
             count_value(tokens.cache_read),
             count_value(tokens.cache_write),
             serde_json::to_string(&cost.priced).unwrap(),
-            cost.covered_measurements,
-            cost.unpriced_measurements,
-            cost.pending_measurements,
+            sql_integer(cost.covered_measurements)?,
+            sql_integer(cost.unpriced_measurements)?,
+            sql_integer(cost.pending_measurements)?,
             serde_json::to_string(&cost.unpriced_by_reason).unwrap(),
             cell.session,
             cell.work_class
@@ -762,14 +763,14 @@ fn summed(conn: &Connection, filter: &str) -> Result<(u64, Aggregate), ReportErr
     let mut steps = 0;
     let mut totals = Aggregate::default();
     while let Some(row) = rows.next()? {
-        count(&mut steps, row.get(0)?)?;
+        count(&mut steps, read_sql_integer(row, 0)?)?;
         totals.merge(&Aggregate {
             tokens: TokenSums::read(row, 1)?,
             cost: Cost {
                 priced: parsed(row, 6)?,
-                covered_measurements: row.get(7)?,
-                unpriced_measurements: row.get(8)?,
-                pending_measurements: row.get(9)?,
+                covered_measurements: read_sql_integer(row, 7)?,
+                unpriced_measurements: read_sql_integer(row, 8)?,
+                pending_measurements: read_sql_integer(row, 9)?,
                 unpriced_by_reason: parsed(row, 10)?,
             },
         })?;
@@ -894,7 +895,9 @@ pub fn list(conn: &Connection, request: &ListRequest) -> Result<ListReply, Error
     // (kind,hour_number) range and groups them in a temporary B-tree; the run
     // key index would give the grouping order for free but has to be walked
     // across every hour ever summarised to find the range's cells.
-    let mut row_count: u64 = conn.query_row(&distinct_runs_sql(&frame.clean), [], |r| r.get(0))?;
+    let mut row_count: u64 = conn.query_row(&distinct_runs_sql(&frame.clean), [], |r| {
+        read_sql_integer(r, 0)
+    })?;
     probe.phase("distinct_keys");
     let mut fallback_last: BTreeMap<String, i64> = BTreeMap::new();
     for ((key, _, _), cell) in &frame.fallback {

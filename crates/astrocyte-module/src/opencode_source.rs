@@ -2920,6 +2920,8 @@ mod tests {
     }
 
     fn ledger_totals(state: &SharedState) -> OpenCodeTotals {
+        use crate::test_support::read_count;
+
         state
             .with_conn(|connection| {
                 connection
@@ -2938,12 +2940,12 @@ mod tests {
                         [],
                         |row| {
                             Ok(OpenCodeTotals {
-                                records: row.get(0)?,
-                                input: row.get(1)?,
-                                output: row.get(2)?,
-                                cache_read: row.get(3)?,
-                                cache_write: row.get(4)?,
-                                reasoning: row.get(5)?,
+                                records: read_count(row, 0)?,
+                                input: read_count(row, 1)?,
+                                output: read_count(row, 2)?,
+                                cache_read: read_count(row, 3)?,
+                                cache_write: read_count(row, 4)?,
+                                reasoning: read_count(row, 5)?,
                             })
                         },
                     )
@@ -2955,7 +2957,8 @@ mod tests {
     #[test]
     #[ignore = "reads and temporarily ingests the mutable ~/.local/share/opencode/opencode.db corpus"]
     fn live_opencode_raw_reader_and_ledger_populations_match_without_quarantine() {
-        use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
+        use astrocyte_core::store::storage_descriptor_at_store;
+        use cortexkit_store::open_sqlite;
 
         let root = std::env::var_os("OPENCODE_DB")
             .map(PathBuf::from)
@@ -2965,14 +2968,7 @@ mod tests {
             });
         let temporary = TempDir::new().unwrap();
         let ledger_path = temporary.path().join("ledger.db");
-        let descriptor = StorageDescriptor {
-            module_id: "ck-astrocyte-opencode-live-test".to_string(),
-            storage_namespace: "astrocyte".to_string(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: ledger_path.to_string_lossy().into_owned(),
-            },
-        };
+        let descriptor = storage_descriptor_at_store(&ledger_path.to_string_lossy());
         let store = open_sqlite(&descriptor).unwrap();
         astrocyte_core::store::migrate_store(&store).unwrap();
         let state = SharedState::from_store(store).unwrap();
@@ -3094,7 +3090,8 @@ mod tests {
     #[test]
     #[ignore = "reads the live ~/.local/share/opencode/opencode.db read-only and prints per-tick cost"]
     fn live_steady_state_tick_cost() {
-        use cortexkit_store::{open_sqlite, Isolation, StorageBackend, StorageDescriptor};
+        use astrocyte_core::store::storage_descriptor_at_store;
+        use cortexkit_store::open_sqlite;
 
         let root = std::env::var_os("OPENCODE_DB")
             .map(PathBuf::from)
@@ -3109,18 +3106,8 @@ mod tests {
             .map(|value| value.parse().unwrap())
             .unwrap_or(5_000);
         let temporary = TempDir::new().unwrap();
-        let descriptor = StorageDescriptor {
-            module_id: "ck-astrocyte-opencode-cost-test".to_string(),
-            storage_namespace: "astrocyte".to_string(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: temporary
-                    .path()
-                    .join("ledger.db")
-                    .to_string_lossy()
-                    .into_owned(),
-            },
-        };
+        let ledger_path = temporary.path().join("ledger.db");
+        let descriptor = storage_descriptor_at_store(&ledger_path.to_string_lossy());
         let store = open_sqlite(&descriptor).unwrap();
         astrocyte_core::store::migrate_store(&store).unwrap();
         let state = SharedState::from_store(store).unwrap();

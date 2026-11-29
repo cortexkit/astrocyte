@@ -5,6 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::store::{read_sql_integer, sql_integer};
+
 pub const EVIDENCE_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const PRUNE_BATCH: i64 = 1_000;
 
@@ -157,7 +159,7 @@ pub fn hydrate_cache_steps(
         now_ms.saturating_sub(EVIDENCE_WINDOW_MS)
     ])?;
     while let Some(row) = rows.next()? {
-        let index: usize = row.get(0)?;
+        let index: usize = read_sql_integer(row, 0)?;
         let cause: Option<String> = row.get(1)?;
         let facts: Option<String> = row.get(2)?;
         let mut evidence = match facts {
@@ -235,7 +237,7 @@ pub(crate) fn position(
     .query_row(params![harness, step_ref], |row| {
         Ok(Position {
             runner: row.get(0)?,
-            order: (row.get(1)?, row.get(2)?),
+            order: (read_sql_integer(row, 1)?, row.get(2)?),
         })
     })
     .optional()
@@ -276,7 +278,7 @@ fn neighbour(
                 session,
                 position.runner,
                 excluded,
-                position.order.0,
+                sql_integer(position.order.0)?,
                 position.order.1
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
@@ -368,7 +370,7 @@ fn previous_evidence(
                 session,
                 position.runner.as_deref(),
                 excluded,
-                position.order.0,
+                sql_integer(position.order.0)?,
                 position.order.1,
                 now_ms.saturating_sub(EVIDENCE_WINDOW_MS)
             ],
@@ -382,7 +384,7 @@ fn previous_evidence(
                     tools: row.get(5)?,
                     system: row.get(6)?,
                     first_cursor: row.get(7)?,
-                    order_ms: row.get(8)?,
+                    order_ms: read_sql_integer(row, 8)?,
                 })
             },
         )
@@ -437,7 +439,7 @@ pub(crate) fn compute(
         "INSERT INTO step_evidence(harness,step_ref,recorded_at_ms,facts_json,first_feed_cursor,session,order_ms)
         VALUES (?1,?2,?3,'{}',?4,?5,?6) ON CONFLICT(harness,step_ref) DO UPDATE
         SET first_feed_cursor=excluded.first_feed_cursor,session=excluded.session,order_ms=excluded.order_ms",
-        params![harness, step_ref, now_ms, first_cursor,session,order(&current).0],
+        params![harness, step_ref, now_ms, first_cursor,session,sql_integer(order(&current).0)?],
     )?;
     let new_position = Position {
         runner: current.runner.clone(),

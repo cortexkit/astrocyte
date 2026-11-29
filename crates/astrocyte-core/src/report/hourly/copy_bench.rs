@@ -2,7 +2,7 @@
 //! Replies are compared in memory; artifacts contain hashes, never account/project values.
 use super::*;
 use crate::{store, verdict};
-use cortexkit_store::{open_sqlite, Isolation, SqliteStore, StorageBackend, StorageDescriptor};
+use cortexkit_store::{open_sqlite, SqliteStore};
 use rusqlite::OpenFlags;
 use sha2::{Digest, Sha256};
 use std::{
@@ -101,7 +101,7 @@ fn analytics_report_copy_measurement() {
     let conn = reader(&path);
     let stale = measure(&conn, "all_stale");
     let stale_count = || {
-        conn.query_row(&format!("SELECT COUNT(*) FROM summary_hour WHERE built_revision IS NOT revision OR format_version IS NOT {FORMAT} OR EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=summary_hour.kind AND d.hour_number=summary_hour.hour_number)"),[],|r|r.get::<_,u64>(0)).unwrap()
+        conn.query_row(&format!("SELECT COUNT(*) FROM summary_hour WHERE built_revision IS NOT revision OR format_version IS NOT {FORMAT} OR EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=summary_hour.kind AND d.hour_number=summary_hour.hour_number)"),[],|r|read_sql_integer::<u64>(r, 0)).unwrap()
     };
     let started = Instant::now();
     let deadline = started + std::time::Duration::from_secs(30 * 60);
@@ -189,15 +189,7 @@ fn cpu_since(start: Option<std::time::Duration>) -> Option<f64> {
 }
 
 fn writer(path: &Path) -> SqliteStore {
-    let store = open_sqlite(&StorageDescriptor {
-        module_id: "astrocyte-summary-benchmark".into(),
-        storage_namespace: "astrocyte".into(),
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite {
-            path: path.to_string_lossy().into_owned(),
-        },
-    })
-    .unwrap();
+    let store = open_sqlite(&store::storage_descriptor_at_store(&path.to_string_lossy())).unwrap();
     store
         .with_conn(|conn| {
             store::initialize_connection(conn).unwrap();
@@ -221,16 +213,16 @@ fn reader(path: &Path) -> Connection {
 }
 fn count(conn: &Connection, table: &str) -> u64 {
     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-        row.get(0)
+        read_sql_integer(row, 0)
     })
     .unwrap()
 }
 fn bytes(conn: &Connection) -> u64 {
     let pages: u64 = conn
-        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .query_row("PRAGMA page_count", [], |row| read_sql_integer(row, 0))
         .unwrap();
     let size: u64 = conn
-        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .query_row("PRAGMA page_size", [], |row| read_sql_integer(row, 0))
         .unwrap();
     pages.checked_mul(size).unwrap()
 }

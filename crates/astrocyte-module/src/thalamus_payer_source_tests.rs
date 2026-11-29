@@ -56,10 +56,10 @@ fn thalamus_payer_late_main_lookup_does_not_walk_unrelated_producer_events() {
         .with_conn(|conn| {
             assert_eq!(
                 conn.query_row("SELECT COUNT(*) FROM usage_event", [], |row| {
-                    row.get::<_, usize>(0)
+                    row.get::<_, i64>(0)
                 })
                 .unwrap(),
-                UNRELATED
+                i64::try_from(UNRELATED).unwrap()
             );
             assert_eq!(
                 conn.query_row(

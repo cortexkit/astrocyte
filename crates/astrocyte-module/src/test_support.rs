@@ -22,6 +22,12 @@ pub const HANG_GUARD: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(10);
 
 #[cfg(test)]
+pub(crate) fn read_count(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
+#[cfg(test)]
 pub(crate) mod thalamus_payer {
     use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
     use crate::state::{test_state, SharedState};

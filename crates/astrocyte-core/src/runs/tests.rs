@@ -313,7 +313,9 @@ fn oracle(c: &Connection, q: &ListRequest) -> Value {
         };
         let mut s=c.prepare("SELECT role,SUM(quantity_units) FROM measurement WHERE event_key=?1 AND quantity_exponent=0 AND (unit='token' OR unit GLOB 'token_cache_*') GROUP BY role").unwrap();
         for pair in s
-            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))
+            .query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, read_sql_integer::<u64>(r, 1)?))
+            })
             .unwrap()
         {
             let (k, v) = pair.unwrap();
@@ -566,7 +568,7 @@ fn runs_cursors_cover_every_row_and_item_once_and_bind_the_request() {
         after: None,
     };
     let mut refs = std::collections::BTreeSet::new();
-    let whole_measurements:u64=c.query_row("SELECT count(*) FROM measurement m JOIN usage_event e USING(event_key) WHERE e.producer='opencode' AND e.session='ses_synthetic_3'",[],|r|r.get(0)).unwrap();
+    let whole_measurements:u64=c.query_row("SELECT count(*) FROM measurement m JOIN usage_event e USING(event_key) WHERE e.producer='opencode' AND e.session='ses_synthetic_3'",[],|r|read_sql_integer(r, 0)).unwrap();
     assert!(whole_measurements > 5);
     loop {
         let page = detail(&c, &req).unwrap();
@@ -896,7 +898,7 @@ fn runs_actual_list_and_detail_queries_never_scan_base_events_or_measurements() 
     unsafe {
         rusqlite::ffi::sqlite3_trace_v2(
             c.handle(),
-            u32::try_from(rusqlite::ffi::SQLITE_TRACE_STMT).unwrap(),
+            rusqlite::ffi::SQLITE_TRACE_STMT,
             Some(trace_sql),
             std::ptr::from_mut(statements.as_mut()).cast(),
         );

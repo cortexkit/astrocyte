@@ -1262,7 +1262,7 @@ mod tests {
         conn.execute(
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
              INSERT INTO session_message SELECT 'tie-'||x,'session','user',x,10,10,'{}' FROM n",
-            [PAGE_LIMIT + 1],
+            [i64::try_from(PAGE_LIMIT + 1).unwrap()],
         )
         .unwrap();
         let state = test_state();
@@ -1293,7 +1293,7 @@ mod tests {
             conn.execute(
                 "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
                  INSERT INTO session_message SELECT 'tie-'||x,'session','assistant',x,10,10,?2 FROM n",
-                params![LIMIT * pages, payload(10, true).to_string()],
+                params![i64::try_from(LIMIT * pages).unwrap(), payload(10, true).to_string()],
             )
             .unwrap();
             let mut costs = Vec::new();

@@ -30,6 +30,7 @@ use serde_json::Value;
 
 use crate::capacity::CapacityWindow;
 use crate::fact::{ChargeBasis, Measurement, UsageEvent};
+use crate::store::{read_sql_integer, sql_integer};
 use crate::subscription::{plan_lookup_key, recurring_cost_nanos, PlanLedger, SubscriptionPeriod};
 
 const INGEST_FRESHNESS_REASON: &str = "producer_relationship_state_unavailable";
@@ -2446,7 +2447,7 @@ fn load_thalamus_payer_coverage(
     let mut statement =
         conn.prepare("SELECT kind,COUNT(*) FROM thalamus_payer_coverage GROUP BY kind")?;
     for row in statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+        Ok((row.get::<_, String>(0)?, read_sql_integer::<u64>(row, 1)?))
     })? {
         let (kind, count) = row?;
         match kind.as_str() {
@@ -2525,7 +2526,7 @@ fn ledger_coverage_base(
 
 fn load_skipped_local_coverage(conn: &Connection) -> Result<BTreeMap<String, u64>, ReportError> {
     let mut statement = conn.prepare("SELECT source_key,skipped_local FROM media_feed_cursor WHERE skipped_local > 0 ORDER BY source_key")?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, read_sql_integer(row, 1)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -2540,7 +2541,7 @@ fn load_set_aside_coverage(
         Ok((
             row.get::<_, String>(0)?,
             SetAsideCoverage {
-                records: row.get(1)?,
+                records: read_sql_integer(row, 1)?,
                 newest_last_seen_ms: row.get(2)?,
             },
         ))
@@ -3394,12 +3395,7 @@ mod tests {
             "metered_api",
         );
         measurement(&conn, "explain", "input", "token", 2);
-        measurement(&conn, "explain", "output", "token", 3);
-        priced_heads(
-            &conn,
-            "explain",
-            &[("input", "token", 20), ("output", "token", 30)],
-        );
+        priced_heads(&conn, "explain", &[("input", "token", 20)]);
         unsafe extern "C" fn count_selects(
             data: *mut std::ffi::c_void,
             action: std::ffi::c_int,
@@ -3415,27 +3411,39 @@ mod tests {
             }
             rusqlite::ffi::SQLITE_OK
         }
-        let prepares = std::cell::Cell::new(0_usize);
-        // SQLite authorizes SELECTs while compiling, not while stepping a rebound
-        // statement. The connection and counter stay on this thread throughout.
-        let handle = unsafe { conn.handle() };
-        let registered = unsafe {
-            rusqlite::ffi::sqlite3_set_authorizer(
-                handle,
-                Some(count_selects),
-                (&prepares as *const std::cell::Cell<usize>)
-                    .cast_mut()
-                    .cast(),
-            )
+        let explain = || {
+            let selects = std::cell::Cell::new(0_usize);
+            // SQLite authorizes SELECTs while compiling, not while stepping a rebound
+            // statement. The connection and counter stay on this thread throughout.
+            let handle = unsafe { conn.handle() };
+            let registered = unsafe {
+                rusqlite::ffi::sqlite3_set_authorizer(
+                    handle,
+                    Some(count_selects),
+                    (&selects as *const std::cell::Cell<usize>)
+                        .cast_mut()
+                        .cast(),
+                )
+            };
+            assert_eq!(registered, rusqlite::ffi::SQLITE_OK);
+            let measurements =
+                load_explained_measurements(&conn, "explain", ChargeBasis::MeteredApi);
+            let removed = unsafe {
+                rusqlite::ffi::sqlite3_set_authorizer(handle, None, std::ptr::null_mut())
+            };
+            assert_eq!(removed, rusqlite::ffi::SQLITE_OK);
+            (selects.get(), measurements.unwrap())
         };
-        assert_eq!(registered, rusqlite::ffi::SQLITE_OK);
-        let measurements = load_explained_measurements(&conn, "explain", ChargeBasis::MeteredApi);
-        let removed =
-            unsafe { rusqlite::ffi::sqlite3_set_authorizer(handle, None, std::ptr::null_mut()) };
-        assert_eq!(removed, rusqlite::ffi::SQLITE_OK);
-        let measurements = measurements.unwrap();
-        // One measurement SELECT plus the charge SELECT and its head subquery.
-        assert_eq!(prepares.get(), 3);
+        let (one_select_count, one_measurement) = explain();
+        assert_eq!(one_measurement.len(), 1);
+        assert!(one_select_count > 0);
+
+        measurement(&conn, "explain", "output", "token", 3);
+        priced_heads(&conn, "explain", &[("output", "token", 30)]);
+        // SQLite versions can authorize different numbers of SELECTs within a
+        // statement. A second measurement must not require any extra prepares.
+        let (two_select_count, measurements) = explain();
+        assert_eq!(two_select_count, one_select_count);
         assert_eq!(measurements.len(), 2);
         assert_eq!(measurements[0].measurement.role, "input");
         assert_eq!(measurements[1].measurement.role, "output");

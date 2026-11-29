@@ -231,7 +231,7 @@ fn captured<T>(conn: &Connection, read: impl FnOnce() -> T) -> (T, Vec<String>, 
     unsafe {
         rusqlite::ffi::sqlite3_trace_v2(
             conn.handle(),
-            u32::try_from(rusqlite::ffi::SQLITE_TRACE_STMT).unwrap(),
+            rusqlite::ffi::SQLITE_TRACE_STMT,
             Some(trace),
             std::ptr::from_mut(statements.as_mut()).cast(),
         );

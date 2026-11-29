@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+use crate::store::read_sql_integer;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerdictRequest {
@@ -123,8 +125,8 @@ pub(crate) fn evaluate_base(
                 row.get::<_, Option<String>>(0)?,
                 row.get::<_, Option<i64>>(1)?,
                 row.get::<_, Option<i64>>(2)?,
-                row.get::<_, u64>(3)?,
-                row.get::<_, u64>(4)?,
+                read_sql_integer::<u64>(row, 3)?,
+                read_sql_integer::<u64>(row, 4)?,
             ))
         },
     )?;
