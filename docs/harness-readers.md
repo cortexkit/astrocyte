@@ -259,10 +259,13 @@ Rules that affect what is recorded:
   Only the periodic full pass advances its own durable update-time cursor. Full
   passes run on startup, while backlogged, after detected replacement, and hourly;
   they also revisit incomplete rows below the cursor because aging alone does not
-  update them. After a paginated sweep, one catch-up scan compares the scalar
-  keys again to find rows that moved into an already-read timestamp range or
-  became assistant rows. The cursor stays at an inclusive replay boundary and
-  coverage stays pending until the continuation finishes. Evicted pending rows
+  update them. After a paginated sweep, one catch-up scan from the pass's lower
+  bound compares the scalar keys again to find rows that moved into an
+  already-read timestamp range or became assistant rows. The cursor stays at an
+  inclusive replay boundary, and while the pass is unfinished it never passes
+  the listed update time of the earliest key that a point lookup could not find.
+  A restart is safe because update times only move forward. Coverage stays
+  pending until the continuation finishes. Evicted pending rows
   wait for a full pass. Idle tail SQLite virtual-machine work is
   independent of message history; schema probes contribute a fixed cost for a
   given schema. Neither reader adds indexes or writes to OpenCode's database.

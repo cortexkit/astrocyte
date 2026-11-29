@@ -105,11 +105,11 @@ There are no settings for quota providers, pools, model lists, plan prices or
 reasoning billing. Insula supplies the quota windows and their model scope.
 Fusiform supplies plan prices and model lists for subset pools at the UTC
 midnight ending the observation day. The multiplier needs Fusiform to serve
-dated `plan.prices`, which currently requires Fusiform's store mode. In
-models.dev mode Fusiform refuses these requests, and the multiplier records no
-observations until Fusiform can serve them. For a `bad_request` on a dated
+dated `plan.prices`. Fusiform builds before `c478bb11` answer these only in
+store mode and refuse them in models.dev mode; until Fusiform can serve them,
+the multiplier records no observations. For a `bad_request` on a dated
 plan-price request, automatic retries back off from one minute up to ten
-minutes. The refusal is shown in health metrics without changing overall
+minutes, timed from the refusal. The refusal is shown in health metrics without changing overall
 health status.
 
 A subset list is keyed by the catalog provider agreed on by the pool's

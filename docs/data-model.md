@@ -22,7 +22,7 @@ copies that timeout without running the table-creating probes.
 | `broca_empty_attempt` | Each row reserves the fact ID of an attempt with no eligible shares; there is no ledger event for it. | insert only, once per attempt |
 | `broca_empty_attempt_conflict` | Each row preserves a distinct redelivery that would add a share to a previously all-skipped attempt. | insert only, once per contradiction |
 | `broca_scope_stamp` | Each row preserves the daemon-stamped agent, agent run or flow and the BROCA export fact kind for an existing ledger call. Unstamped calls have no row. The stamp is attribution evidence, not a ledger or pricing field. | insert only, once per call; dirties the attribution hour |
-| `broca_scope_backfill` | The singleton tracks how far a one-time read of retained BROCA exports has filled stamps for accepted ledger deliveries, and whether it caught up to the reader's committed cursor. Rejected or conflicting deliveries do not supply stamps. | advances with each backfill page; stops on completion |
+| `broca_scope_backfill` | The singleton tracks how far a one-time read of retained BROCA exports has filled stamps for accepted ledger deliveries, and whether it caught up to the reader's committed cursor. Rejected or conflicting deliveries do not supply stamps. For a call changed by `spend.basis.correct`, the comparison uses the basis recorded before the first correction, and leaves the basis out when none was recorded. | advances with each backfill page; stops on completion |
 | `media_caller` | Each row holds caller evidence for a Colliculus ledger call: the app's stated `agent_id` and the daemon-relayed `device` as JSON. Either may be absent, but not both. Without a matching publisher fact, the stated agent supplies only `alfonso`. Device is not a grouping dimension, and neither value changes pricing or permissions. | insert only, once per call; dirties the attribution hour |
 | `broca_segment_check_state` | The singleton stores the last segment checked against its attempt shares, plus a separate cursor and ceiling for the one-time upgrade recheck. | advances with checked batches |
 | `broca_segment_mismatch` | Each row preserves a differing segment and attempt quantity (including whether each side reported it), the role and unit, and the check time. When the attempt sum exceeds the integer range, `over_range` is set and the sum is NULL. | insert only, once per segment, role and unit |
@@ -478,8 +478,8 @@ outside its coverage. An event older than the start of Fusiform's price
 history is stored `unpriced` with `catalog_pre_history`. Fusiform can extend
 its history backwards, so before the first such charge in a refresher pass,
 astrocyte rereads `catalog.status` once, outside the ledger transaction, and
-prices that pass against the fresh start. If the read fails, those events stay
-queued for the next pass. BROCA states a basis per fact, and callers of
+prices that pass against the fresh start. If the read fails, or the pass's time
+budget is spent after it, those events stay queued for the next pass. BROCA states a basis per fact, and callers of
 `spend.event.ingest` state it in the request. An operator changes an event's basis with
 `spend.basis.correct`; see [operations](operations.md).
 

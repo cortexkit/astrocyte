@@ -92,11 +92,11 @@ known only by its position in an array, so it cannot produce a row or compete
 with other windows. Plan prices and subset lists are requested as of the UTC
 midnight ending the observation day, including on recompute.
 
-The multiplier needs Fusiform to serve dated `plan.prices`. This currently
-requires Fusiform's store mode: in models.dev mode, Fusiform refuses dated
-plan-price requests. The multiplier records no observations until Fusiform can
-serve those requests. A dated `bad_request` pauses automatic requests across
-provider-days for one minute; repeated identical refusals double the delay up
+The multiplier needs Fusiform to serve dated `plan.prices`. Fusiform builds
+before `c478bb11` serve them only in store mode and refuse them in models.dev
+mode. The multiplier records no observations until Fusiform can serve those
+requests. A dated `bad_request` pauses automatic requests across provider-days
+for one minute, timed from the refusal; repeated identical refusals double the delay up
 to ten minutes. A different refusal reason resets the delay and logs a new
 warning; replies other than `bad_request` clear the backoff. The refusal is
 shown in health metrics without changing overall health status.
