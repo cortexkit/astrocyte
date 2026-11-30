@@ -130,6 +130,10 @@ pub struct OpenCodeTailRequest<'a> {
     /// read has happened yet: start `seed_rows` below the largest rowid.
     pub after_rowid: Option<i64>,
     pub seed_rows: i64,
+    /// With no `after_rowid`, start no higher than this rowid either, so a
+    /// first read leaves no unread rowid above where a completed full read
+    /// ended. OpenCode 1 reads pass `None`.
+    pub seed_at_most: Option<i64>,
     /// Rowids of assistant rows an earlier tail read saw with tokens that
     /// were not final yet. Each is looked up again by rowid.
     pub open_rowids: &'a [i64],
@@ -949,6 +953,7 @@ mod tests {
         let mut request = OpenCodeTailRequest {
             after_rowid: Some(0),
             seed_rows: 0,
+            seed_at_most: None,
             open_rowids: &[],
             limit: 8,
         };

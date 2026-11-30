@@ -184,6 +184,58 @@ fn multiplier_cutoff_waits_for_in_place_completion_in_unscanned_window() {
 }
 
 #[test]
+fn v2_cutoff_publishes_when_a_row_lands_before_each_full_snapshot() {
+    use crate::refresher::harness_drain::HarnessSource;
+    use crate::refresher::opencode_v2_source::tests::consumed_sweep_fixture;
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state, &directory);
+    let fusiform = FakeFusiform::new(false);
+    install_catalog(&state, &fusiform);
+    seed_sweep_plan_calls(&state);
+    let (store, source) = consumed_sweep_fixture(&state, 500_000, DAY_START - 120_000);
+    let db = rusqlite::Connection::open(store.path().join("opencode.db")).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut stage = MultiplierStage::new(Some(fusiform));
+    let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
+    // As in the eligibility control: a sweep starts on the first minute
+    // after the interval end.
+    source.require_full_pass();
+    for minute in 1..=130 {
+        let tick = DAY_START + minute * 60_000;
+        source.drain_fast(&state, tick, &stop).unwrap();
+        // The scheduler reads the fast lane and drains maintenance on
+        // different ticks, and OpenCode finishes a call in between.
+        let data = json!({"type":"assistant", "agent":"build", "finish":"stop",
+            "model":{"providerID":"openai", "id":"m"}, "tokens":{"input":1000},
+            "time":{"created":tick - 1_000, "completed":tick}});
+        db.execute(
+            "INSERT INTO session_message VALUES (?1,'session','assistant',?2,?3,?3,?4)",
+            params![format!("late-{minute}"), 1_000_000 + minute, tick, data.to_string()],
+        )
+        .unwrap();
+        source.drain(&state, tick, &stop).unwrap();
+        stage.tick(&state, false, tick);
+        let report = crate::ops::dispatch(
+            &state,
+            crate::ops::OP_MULTIPLIER_REPORT,
+            json!({"from_ms": DAY_START - 1, "to_ms": DAY_START + 1}),
+        )
+        .unwrap();
+        let row = &report["series"][0];
+        if row["routing_eligible"] == json!(true) {
+            assert_eq!(row["source_backlog"], json!([]));
+            assert_eq!(row["api_nanos"], 400_000_000);
+            assert!(tick < deadline, "eligible only at minute {minute}");
+            eprintln!("a row before each full snapshot: the day was eligible at minute {minute}");
+            return;
+        }
+    }
+    panic!("the provider-day was still ineligible 130 minutes after the interval end");
+}
+
+#[test]
 #[ignore = "synthetic provider-day hold measurement, run explicitly"]
 fn v2_maintenance_sweep_measures_provider_day_hold_with_appends() {
     sweep_day_with_in_place_completion(true);
@@ -353,6 +405,118 @@ fn sweep_day_with_in_place_completion(append_each_drain: bool) {
         assert!(cutoff.is_none_or(|cutoff| cutoff < DAY_START));
     }
     panic!("provider-day still held after ten maintenance drains");
+}
+
+#[test]
+fn multiplier_declared_tail_reads_rows_added_during_first_sweep() {
+    use crate::refresher::harness_drain::HarnessSource;
+    use crate::refresher::opencode_thalamus_source::OpenCodeThalamusSource;
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state, &directory);
+    let fusiform = FakeFusiform::new(false);
+    install_catalog(&state, &fusiform);
+    seed_sweep_plan_calls(&state);
+
+    let home = std::fs::canonicalize(directory.path()).unwrap();
+    let roots = home.join("cortexkit/thalamus-harness/opencode-sessions");
+    let folder = roots.join("session");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        roots.join("roots.json"),
+        json!({"version": 1, "roots": [{"path": folder, "session_ref": "session",
+            "owner_principal": "owner", "state": "active", "done_at_ms": null}]})
+        .to_string(),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(folder.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,path TEXT);
+         CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,
+             type TEXT NOT NULL,seq INTEGER NOT NULL,time_created INTEGER NOT NULL,
+             time_updated INTEGER NOT NULL,data TEXT NOT NULL);",
+    )
+    .unwrap();
+    let created = DAY_START - 3 * 3_600_000;
+    db.execute(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<20000)
+         INSERT INTO session_message SELECT 'user-'||x,'session','user',x,?1,?1,'{}' FROM n",
+        [created],
+    )
+    .unwrap();
+    let source = OpenCodeThalamusSource::from_data_home(home);
+    let stop = AtomicBool::new(false);
+    let drain = |tick| assert_eq!(source.drain_for_health(&state, tick, &stop).unwrap(), None);
+    let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
+    drain(deadline);
+
+    // During the first sweep, a finished plan call arrives, followed by more
+    // rows than a tail seeded from the top would read back.
+    let step = "plan-step";
+    let settled = DAY_START - 60_000;
+    let data = json!({"type":"assistant", "agent":"build", "finish":"stop",
+        "model":{"providerID":"openai", "id":"m"}, "tokens":{"input":1000},
+        "time":{"created":DAY_START - 2 * 3_600_000, "completed":settled}});
+    db.execute(
+        "INSERT INTO session_message VALUES (?1,'session','assistant',20001,?2,?2,?3)",
+        params![step, settled, data.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2500)
+         INSERT INTO session_message SELECT 'later-'||x,'session','user',20001+x,?1,?1,'{}' FROM n",
+        [deadline],
+    )
+    .unwrap();
+    state
+        .ordered_write(|tx| {
+            tx.execute(
+                "INSERT INTO thalamus_payer_session VALUES ('opencode','session','owner',0)",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "INSERT INTO thalamus_payer_record
+                (attempt_id,seq,incarnation,harness,session,request_kind,step_ref,
+                 recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref)
+             VALUES (?1,1,'first','opencode','session','main',?1,?2,
+                     'openai','m','subscription_included','vault-login','acct')",
+                params![step, settled],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(((), true))
+        })
+        .unwrap();
+    let recorded = || {
+        state.with_conn(|conn| conn.query_row(
+            "SELECT COUNT(*) FROM usage_event WHERE producer_ref=?1 AND charge_basis='subscription_included'",
+            [step], |row| row.get::<_, i64>(0),
+        ).map_err(|error| error.to_string())).unwrap()
+    };
+
+    let mut stage = MultiplierStage::new(Some(fusiform));
+    for minute in 1..30 {
+        let tick = deadline + minute * 60_000;
+        drain(tick);
+        stage.tick(&state, false, tick);
+        let row = sweep_day_report(&state);
+        if recorded() == 0 {
+            assert_eq!(
+                (&row["source_backlog"], &row["routing_eligible"]),
+                (&json!(["opencode-thalamus"]), &json!(false)),
+                "drain {minute}: the day is released before the plan call is read"
+            );
+            continue;
+        }
+        if row["routing_eligible"] == json!(true) {
+            assert_eq!(row["source_backlog"], json!([]));
+            assert_eq!(row["api_nanos"], 410_000_000);
+            eprintln!("the provider-day was released on drain {minute}, after the call was read");
+            return;
+        }
+    }
+    panic!("the plan call was not read, or its day not released, within 30 drains");
 }
 
 #[test]

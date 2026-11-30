@@ -346,9 +346,18 @@ For pools that can be measured, every tracked source must have
 the interval. A known backlog always counts. During an OpenCode 2 maintenance
 sweep, an interval is covered only if it ended by the start of the last
 completed sweep and the reader can account for newer rows with the sweep or
-the rowid tail that reads appends. The tail cannot move the cutoff forward
-because it cannot rule out changes to older rows. An unfinished sweep does not
-advance the cutoff, and first reads and missing-floor replays do not inherit it.
+the rowid tail that reads appends. The tail cannot move the cutoff past that
+start because it cannot rule out changes to older rows. It can publish that
+start, though: once a tail has read every rowid up to the largest one, starting
+at or below the last completed sweep's verified mark with no open call left,
+the cutoff is that sweep's start, even when rows keep arriving between the fast
+read and each maintenance drain. That holds even if the sweep met calls in
+flight or rows that changed while it ran, because the tail looks each of them
+up again first. A tail that starts above the mark, or with no mark, claims
+nothing; the rowids it skipped stay pending until a sweep or a contiguous tail
+reads them. An unfinished sweep does not advance the cutoff. A first read of a
+store, and a replay after its saved open-row floor went missing, do not
+inherit the cutoff of a sweep before them.
 For declared stores, this backlog is tracked separately from the settlement
 watermark. The next sweep picks up in-place changes made to old rows between
 sweeps, but automatic repair does not revisit a day recorded without a source

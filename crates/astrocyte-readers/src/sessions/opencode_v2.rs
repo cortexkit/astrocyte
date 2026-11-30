@@ -25,6 +25,36 @@ const SWEEP_ROWID_WINDOW: i64 = 8_192;
 // starting another window once it has used this many SQLite instructions.
 const MAINTENANCE_VM_STEPS: u64 = 3_000_000;
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SWEEP_LIMITS: std::cell::Cell<Option<(i64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Shrink the sweep's rowid window and per-drain instruction budget on this
+/// thread, so a small test store needs as many windows as a large real one.
+/// `None` restores the production values.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_sweep_limits_for_tests(limits: Option<(i64, u64)>) {
+    assert!(limits.is_none_or(|(window, steps)| window > 0 && steps > 0));
+    SWEEP_LIMITS.with(|cell| cell.set(limits));
+}
+
+fn sweep_rowid_window() -> i64 {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some((window, _)) = SWEEP_LIMITS.with(std::cell::Cell::get) {
+        return window;
+    }
+    SWEEP_ROWID_WINDOW
+}
+
+fn maintenance_vm_steps() -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some((_, steps)) = SWEEP_LIMITS.with(std::cell::Cell::get) {
+        return steps;
+    }
+    MAINTENANCE_VM_STEPS
+}
+
 /// Per-session finality and copied-history boundary for a shared store.
 #[derive(Clone, Copy, Default)]
 pub struct SessionPolicy {
@@ -51,6 +81,24 @@ pub struct Page {
     pub below_cursor_cost: OpenCodeScanCost,
     pub open_row_floor: Option<i64>,
     pub open_row_floor_id: Option<String>,
+    /// The verified sweep mark after this page: every rowid at or below it
+    /// was listed by a completed sweep. During a sweep it is the mark the
+    /// sweep started from, if that is still valid; when a sweep completes it
+    /// is the highest row at or below the sweep's snapshot. The caller stores
+    /// it with the cursor and passes it back to start the next sweep.
+    pub verified_mark: Option<SweepMark<String>>,
+    /// Assistant rows this page saw change after the sweep listed them. Their
+    /// new state is beyond this sweep, so the caller looks them up again by
+    /// rowid, like rows still in flight, instead of waiting for the next sweep.
+    pub recheck_rowids: Vec<i64>,
+    /// Set on the page that finishes a sweep: when that sweep started. Every
+    /// row it listed was read, and each call it saw still in flight or
+    /// changed after listing is in `open_rows` or `recheck_rowids`. Once the
+    /// caller has looked those up again and none is still open, every call
+    /// that finished before this time has been read. Unlike
+    /// [`SweepCoverage::Completed`], this holds even when the sweep met calls
+    /// in flight or rows that changed while it ran.
+    pub swept_from_ms: Option<i64>,
     /// The pinned snapshot was read, even if newer rowids appeared during catch-up.
     pub reached_sweep_high_water: bool,
     pub sweep_coverage: SweepCoverage,
@@ -67,6 +115,15 @@ pub enum SweepCoverage {
     Completed { started_at_ms: i64 },
 }
 
+/// A rowid and the message id stored there. A stored mark is trusted only if
+/// the same message still has that rowid, which rejects a store whose rowids
+/// were renumbered since the mark was taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepMark<Id> {
+    pub rowid: i64,
+    pub message_id: Id,
+}
+
 /// In-memory position within a full sweep. The ledger stores the inclusive
 /// timestamp and open-row floor, not the position within a key list.
 #[derive(Debug, Clone)]
@@ -78,7 +135,12 @@ pub struct FullProgress {
     catch_up_floor: Option<i64>,
     catch_up_yielded: bool,
     started_at_ms: i64,
+    /// Windows ending at or below this rowid are history and may be batched.
     batch_through_rowid: Option<i64>,
+    /// The verified mark this sweep started from, while it remains valid.
+    verified: Option<SweepMark<String>>,
+    /// Changed rows found since the last page, for [`Page::recheck_rowids`].
+    recheck: Vec<i64>,
     position: FullPosition,
     scan_max: i64,
     key_chunks: Option<Arc<KeyChunk>>,
@@ -141,8 +203,12 @@ pub struct FullPageRequest<'a> {
     /// A saved floor must resolve on startup, when no active reader can
     /// distinguish an ordinary deletion from an offline compaction.
     pub cold_start: bool,
-    /// The highest rowid the running reader has already fully read.
-    pub maintenance_through_rowid: Option<i64>,
+    /// The verified mark stored by the last completed sweep (see
+    /// [`Page::verified_mark`]). Windows at or below it hold history that a
+    /// completed sweep has listed, so a drain may batch several of them.
+    /// Only the mark decides that; an in-place change seen by an earlier
+    /// sweep does not withdraw it.
+    pub maintenance_through_rowid: Option<SweepMark<&'a str>>,
     pub progress: Option<&'a FullProgress>,
     pub limit: usize,
 }
@@ -330,6 +396,7 @@ pub fn read_page_continuing(
         } else {
             let lower = represented.map_or(0, |cursor| cursor.ordinal);
             let mut floor = represented.and(request.open_row_floor);
+            let mut renumbered = false;
             if let Some(rowid) = floor {
                 let actual = sweep.floor_id(&mut page.cost, rowid)?;
                 if (actual.is_none() && request.cold_start)
@@ -339,8 +406,24 @@ pub fn read_page_continuing(
                         .is_some_and(|(actual, expected)| actual != expected)
                 {
                     floor = None;
+                    renumbered = true;
                 }
             }
+            // A rejected floor is evidence that rowids moved, so the mark
+            // taken in the same numbering is not trusted either.
+            let verified = match represented
+                .and(request.maintenance_through_rowid.as_ref())
+                .filter(|mark| !renumbered && mark.rowid <= page.max_rowid)
+            {
+                Some(mark) => sweep
+                    .floor_id(&mut page.cost, mark.rowid)?
+                    .filter(|actual| actual == mark.message_id)
+                    .map(|message_id| SweepMark {
+                        rowid: mark.rowid,
+                        message_id,
+                    }),
+                None => None,
+            };
             FullProgress {
                 lineage: page.lineage.clone(),
                 lower,
@@ -349,11 +432,15 @@ pub fn read_page_continuing(
                 catch_up_floor: None,
                 catch_up_yielded: false,
                 started_at_ms: now_ms,
-                batch_through_rowid: floor.and(
-                    request
-                        .maintenance_through_rowid
-                        .or_else(|| floor.filter(|&rowid| rowid == page.max_rowid)),
-                ),
+                // A store upgraded before marks were kept has none until its
+                // first completed sweep. Until then, a floor at the largest
+                // rowid shows that the previous sweep left nothing unread.
+                batch_through_rowid: verified
+                    .as_ref()
+                    .map(|mark| mark.rowid)
+                    .or_else(|| floor.filter(|&rowid| rowid == page.max_rowid)),
+                verified,
+                recheck: Vec::new(),
                 position: FullPosition::ListCurrent(None),
                 scan_max: page.max_rowid,
                 key_chunks: None,
@@ -399,6 +486,27 @@ impl FullSweep<'_> {
         .map_err(|error| sqlite_error(self.stop, "read OpenCode 2 floor row", error))
     }
 
+    fn highest_row_through(
+        &self,
+        cost: &mut OpenCodeScanCost,
+        rowid: i64,
+    ) -> Result<Option<SweepMark<String>>, OpenCodeReadError> {
+        counted_query_row(
+            self.connection,
+            cost,
+            "SELECT rowid,id FROM session_message WHERE rowid<=?1 ORDER BY rowid DESC LIMIT 1",
+            [rowid],
+            |row| {
+                Ok(SweepMark {
+                    rowid: row.get(0)?,
+                    message_id: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| sqlite_error(self.stop, "read OpenCode 2 sweep mark", error))
+    }
+
     fn rowid_window(
         &self,
         cost: &mut OpenCodeScanCost,
@@ -423,7 +531,12 @@ impl FullSweep<'_> {
             |row| row.get(0),
         )
         .map_err(|e| sqlite_error(self.stop, "seek OpenCode 2 sweep window", e))?;
-        Ok(first.map(|first| (first, first.saturating_add(SWEEP_ROWID_WINDOW - 1).min(max))))
+        Ok(first.map(|first| {
+            (
+                first,
+                first.saturating_add(sweep_rowid_window() - 1).min(max),
+            )
+        }))
     }
 
     fn list_keys(
@@ -557,6 +670,14 @@ impl FullSweep<'_> {
                             .map_or(key.rowid, |floor| floor.min(key.rowid)),
                     );
                 }
+                if replaying
+                    && key.assistant
+                    && updated > progress.high_water
+                    && key.rowid <= progress.scan_max
+                {
+                    // Changed after this sweep's listing; read it again soon.
+                    progress.recheck.push(key.rowid);
+                }
             }
             let keep_current =
                 !replaying && (key.assistant || !historical || key.updated != Some(progress.lower));
@@ -586,6 +707,7 @@ impl FullSweep<'_> {
                 .is_some_and(|through| page.max_rowid < through)
         {
             progress.batch_through_rowid = None;
+            progress.verified = None;
         }
         let mut done;
         let mut read_new_window = false;
@@ -627,7 +749,7 @@ impl FullSweep<'_> {
                 || remaining == 0
                 || progress.batch_through_rowid.is_none()
                 || read_new_window
-                || page.cost.vm_steps >= MAINTENANCE_VM_STEPS
+                || page.cost.vm_steps >= maintenance_vm_steps()
             {
                 break;
             }
@@ -637,6 +759,7 @@ impl FullSweep<'_> {
             .into_iter()
             .chain(page.open_rows.iter().map(|row| row.rowid))
             .min();
+        page.recheck_rowids.append(&mut progress.recheck);
         // A restart must replay the unfinished older scan from the original
         // floor, including when it was missing and all older rows are eligible.
         page.open_row_floor = if matches!(
@@ -677,7 +800,16 @@ impl FullSweep<'_> {
                     started_at_ms: progress.started_at_ms,
                 };
             }
+            // Every rowid up to the snapshot was listed, so the next sweep
+            // may batch them. That holds even when catch-up saw a newer
+            // update: the next sweep lists that row by its update time. A
+            // store that lost its largest rowids may have been renumbered.
+            if page.max_rowid >= progress.scan_max {
+                page.verified_mark = self.highest_row_through(&mut page.cost, progress.scan_max)?;
+                page.swept_from_ms = Some(progress.started_at_ms);
+            }
         } else {
+            page.verified_mark.clone_from(&progress.verified);
             // The early windows say nothing about a change to an old row in
             // a later window. Keep the preceding sweep's cutoff until done.
             if progress.oldest_open.is_none() && progress.batch_through_rowid.is_some() {
@@ -874,6 +1006,7 @@ impl FullSweep<'_> {
                 if let Some(updated) = key.updated {
                     missed.get_or_insert(updated);
                 }
+                page.recheck_rowids.push(key.rowid);
             }
             drop(rows);
             page.cost.add_statement(&statement);
@@ -1007,9 +1140,12 @@ fn read_tail_snapshot(
     let Some(mut page) = begin_page(connection, stop, check_marker)? else {
         return Ok(None);
     };
-    page.start_rowid = request
-        .after_rowid
-        .unwrap_or_else(|| page.max_rowid.saturating_sub(request.seed_rows).max(0));
+    page.start_rowid = request.after_rowid.unwrap_or_else(|| {
+        let seeded = page.max_rowid.saturating_sub(request.seed_rows).max(0);
+        request
+            .seed_at_most
+            .map_or(seeded, |at_most| seeded.min(at_most.max(0)))
+    });
     page.through_rowid = page.start_rowid.max(page.max_rowid);
     let limit = i64::try_from(request.limit)
         .map_err(|_| "OpenCode 2 tail limit out of range".to_string())?;

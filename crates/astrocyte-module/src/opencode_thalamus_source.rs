@@ -221,6 +221,17 @@ impl OpenCodeThalamusSource {
         }
     }
 
+    /// The OpenCode 2 sweep state of the only declared folder, for tests that
+    /// follow sweeps from outside.
+    #[cfg(test)]
+    pub(crate) fn single_v2_probe(&self) -> Option<super::opencode_v2_source::SweepProbe> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut folders = cache.folders.values();
+        let probe = folders.next().map(|folder| folder.v2.sweep_probe());
+        assert!(folders.next().is_none(), "more than one declared folder");
+        probe
+    }
+
     /// One full pass over every declared folder. The watermark moves only when
     /// the roots file was usable and every declared folder that passes the
     /// containment rule and still has its `opencode.db` was read, and only in

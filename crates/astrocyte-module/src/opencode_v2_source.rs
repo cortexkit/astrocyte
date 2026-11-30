@@ -14,7 +14,7 @@ use astrocyte_readers::sessions::opencode::{
     OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost, OpenCodeTailRequest,
 };
 use astrocyte_readers::sessions::opencode_v2::{
-    self, Page, SessionPolicy, SweepCoverage, TailReader,
+    self, Page, SessionPolicy, SweepCoverage, SweepMark, TailReader,
 };
 
 use super::harness_drain::{self, DrainMode, HarnessSource};
@@ -31,6 +31,36 @@ pub(crate) const SOURCE_KEY: &str = "opencode-v2";
 const FULL_INTERVAL: i64 = 60 * 60 * 1_000;
 const OPEN_CAP: usize = 4_096;
 pub(crate) const PAGE_LIMIT: usize = 2_000;
+// Without a verified mark, a new tail starts this many rowids below the top.
+const TAIL_SEED_ROWS: i64 = 2_000;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIMITS: std::cell::Cell<Option<(usize, i64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Shrink the page limit and tail seed on this thread, so a small test store
+/// behaves like a large one. `None` restores the production values.
+#[cfg(test)]
+pub(crate) fn set_page_limits_for_tests(limits: Option<(usize, i64)>) {
+    TEST_LIMITS.with(|cell| cell.set(limits));
+}
+
+fn page_limit() -> usize {
+    #[cfg(test)]
+    if let Some((limit, _)) = TEST_LIMITS.with(std::cell::Cell::get) {
+        return limit;
+    }
+    PAGE_LIMIT
+}
+
+fn tail_seed_rows() -> i64 {
+    #[cfg(test)]
+    if let Some((_, seed)) = TEST_LIMITS.with(std::cell::Cell::get) {
+        return seed;
+    }
+    TAIL_SEED_ROWS
+}
 
 #[derive(Default)]
 struct Cache {
@@ -38,14 +68,31 @@ struct Cache {
     signature: Option<FileSignature>,
     marker_present: bool,
     last_full: Option<i64>,
-    swept_max: Option<i64>,
+    /// The verified sweep mark of the last full page: rowids at or below it
+    /// were listed by a completed sweep. A tail read that starts at or below
+    /// it leaves no unread rowids between the sweep and the tail.
+    verified: Option<i64>,
     completed_sweep_started_at_ms: Option<i64>,
+    /// The last completed sweep saw rows change after it listed them, so it
+    /// left its own pending flag set. A tail keeps that flag set until the
+    /// next sweep completes.
+    sweep_unread: bool,
+    /// The start of the last completed sweep, even one that ended with calls
+    /// in flight or saw rows change while it ran (see `Page::swept_from_ms`).
+    /// Once a tail has looked those rows up again and found none still open,
+    /// this start is a cutoff the tail can publish.
+    last_sweep_start: Option<i64>,
+    /// When a call in flight was last dropped from `open` to bound memory.
+    /// Only a sweep that starts afterwards finds it again.
+    evicted_at: Option<i64>,
     backlog: bool,
     full_progress: Option<opencode_v2::FullProgress>,
     front: Option<String>,
     tail: Option<i64>,
     tail_start: Option<i64>,
     open: BTreeMap<i64, i64>,
+    #[cfg(test)]
+    last_vm_steps: u64,
 }
 
 #[derive(Debug, Default)]
@@ -63,11 +110,50 @@ pub(crate) struct Outcome {
     pub below_cursor_cost: OpenCodeScanCost,
 }
 
+/// What a tail read says about the source's multiplier state. Only a
+/// completed sweep moves the durable cursor, so a tail records these instead.
+#[derive(Debug, Clone, Copy)]
+struct TailRuntime {
+    /// Some committed row may be unread: a sweep is running or left changed
+    /// rows behind, the tail has not reached the newest rowid, or the tail
+    /// started above the last completed sweep's listing.
+    pending: bool,
+    covered: TailCoverage,
+}
+
+/// How a tail read changes the multiplier coverage cutoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailCoverage {
+    /// Rows remain unread, so no earlier cutoff is proven any more.
+    Clear,
+    /// The tail proves nothing new; leave the stored cutoff as it is.
+    Keep,
+    /// Every rowid up to the newest has been read, contiguously from a
+    /// completed sweep that started at this time, so that sweep's start is
+    /// the cutoff even if its own last page saw newer rows arrive.
+    Publish(i64),
+}
+
 pub(crate) struct OpenCodeV2Source {
     root: Result<PathBuf, String>,
     home: CursorHome,
     cache: Mutex<Cache>,
     waiting: Mutex<WaitQueue>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SweepProbe {
+    pub in_sweep: bool,
+    pub last_full: Option<i64>,
+    pub verified: Option<i64>,
+    pub vm_steps: u64,
+    /// Where the tail started and how far it has read, for failure messages.
+    #[expect(dead_code, reason = "read only through Debug in failure messages")]
+    pub tail: Option<(i64, i64)>,
+    pub open: usize,
+    /// Calls held for a payer record.
+    pub waiting: usize,
 }
 
 pub(crate) fn registered() -> OpenCodeV2Source {
@@ -143,6 +229,21 @@ impl OpenCodeV2Source {
         self.waiting.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
+    /// The sweep state a test needs to follow sweeps from outside.
+    #[cfg(test)]
+    pub(crate) fn sweep_probe(&self) -> SweepProbe {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        SweepProbe {
+            in_sweep: cache.backlog,
+            last_full: cache.last_full,
+            verified: cache.verified,
+            vm_steps: cache.last_vm_steps,
+            tail: cache.tail_start.zip(cache.tail),
+            open: cache.open.len(),
+            waiting: self.payer_waiting(),
+        }
+    }
+
     pub(crate) fn has_payer_waits(&self) -> bool {
         !self
             .waiting
@@ -164,6 +265,7 @@ impl OpenCodeV2Source {
         commit(
             state,
             &self.home,
+            None,
             None,
             None,
             None,
@@ -282,8 +384,9 @@ impl OpenCodeV2Source {
             cache.tail_start = None;
             cache.open.clear();
             cache.full_progress = None;
-            cache.swept_max = None;
+            cache.verified = None;
             cache.completed_sweep_started_at_ms = None;
+            cache.last_sweep_start = None;
         }
         let mut full = mode.is_full()
             && (replaced
@@ -305,7 +408,7 @@ impl OpenCodeV2Source {
             None
         };
         let cold_start = cache.signature.is_none();
-        let full_page = |reset_floor: bool, progress, swept_max| {
+        let full_page = |reset_floor: bool, progress: Option<&opencode_v2::FullProgress>| {
             let (cursor, floor) = if identity_changed {
                 (None, None)
             } else {
@@ -313,6 +416,15 @@ impl OpenCodeV2Source {
                     .read_cursor_with_open_row_floor(state, identity.as_deref())?
             };
             let floor = floor.as_ref().filter(|_| !reset_floor);
+            // The mark shares the cursor's row, so a cursor dropped for a
+            // changed file identity takes the mark with it.
+            let mark = match cursor
+                .as_ref()
+                .filter(|_| !reset_floor && progress.is_none())
+            {
+                Some(_) => read_sweep_mark(state, &self.home)?,
+                None => None,
+            };
             opencode_v2::read_page_continuing(
                 path,
                 &opencode_v2::FullPageRequest {
@@ -320,9 +432,12 @@ impl OpenCodeV2Source {
                     open_row_floor: floor.map(|floor| floor.rowid),
                     open_row_floor_id: floor.and_then(|floor| floor.message_id.as_deref()),
                     cold_start,
-                    maintenance_through_rowid: swept_max,
+                    maintenance_through_rowid: mark.as_ref().map(|mark| SweepMark {
+                        rowid: mark.rowid,
+                        message_id: mark.message_id.as_str(),
+                    }),
                     progress,
-                    limit: PAGE_LIMIT,
+                    limit: page_limit(),
                 },
                 now,
                 stop,
@@ -331,7 +446,7 @@ impl OpenCodeV2Source {
             .map_err(read_error)
         };
         let page = if full {
-            full_page(replaced, cache.full_progress.as_ref(), cache.swept_max)?
+            full_page(replaced, cache.full_progress.as_ref())?
         } else {
             if cache.reader.is_none() {
                 let Some(reader) = TailReader::open(path, stop).map_err(read_error)? else {
@@ -347,10 +462,15 @@ impl OpenCodeV2Source {
                 .read_with_sessions(
                     path,
                     &OpenCodeTailRequest {
+                        // A new tail starts no higher than where a completed
+                        // sweep's listing ends, so no rowid between the two
+                        // goes unread. It still rereads the newest rows, which
+                        // finds recent in-place changes before the next sweep.
                         after_rowid: cache.tail,
-                        seed_rows: 2_000,
+                        seed_rows: tail_seed_rows(),
+                        seed_at_most: cache.verified,
                         open_rowids: &pending,
-                        limit: PAGE_LIMIT,
+                        limit: page_limit(),
                     },
                     now,
                     stop,
@@ -377,6 +497,9 @@ impl OpenCodeV2Source {
                     cache.tail_start = None;
                     cache.open.clear();
                     cache.reader = None;
+                    // The mark may lie above the shrunk store; the next
+                    // tail must not start there again.
+                    cache.verified = None;
                     if !mode.is_full() {
                         return Ok(Outcome {
                             cost: extra_cost,
@@ -384,9 +507,9 @@ impl OpenCodeV2Source {
                         });
                     }
                     full = true;
-                    cache.swept_max = None;
                     cache.completed_sweep_started_at_ms = None;
-                    full_page(true, None, None)?
+                    cache.last_sweep_start = None;
+                    full_page(true, None)?
                 }
                 page => page,
             }
@@ -399,9 +522,11 @@ impl OpenCodeV2Source {
             mode.ensure_runtime(state, key)?;
         }
         // The tail can account for appends, but cannot prove an older row
-        // wasn't rewritten. It never advances a sweep's time cutoff.
+        // wasn't rewritten. It never advances a sweep's time cutoff. Its
+        // reads count only if they start at or below a completed sweep's
+        // listing, with no unread rowids in between.
         let swept_through = if page.continuation.is_some() {
-            cache.swept_max
+            page.verified_mark.as_ref().map(|mark| mark.rowid)
         } else {
             Some(page.through_rowid)
         };
@@ -425,6 +550,27 @@ impl OpenCodeV2Source {
         } else {
             None
         };
+        // A tail's claims count only if it reads on from a completed sweep's
+        // listing (or from the store's first row) with no rowid skipped.
+        let tail_runtime = (!full).then(|| {
+            let start = cache.tail_start.unwrap_or(page.start_rowid);
+            let contiguous = start == 0 || cache.verified.is_some_and(|verified| start <= verified);
+            let caught_up = page.through_rowid >= page.max_rowid;
+            let covered = if !caught_up || !contiguous || !page.open_rows.is_empty() {
+                TailCoverage::Clear
+            } else if cache.backlog {
+                TailCoverage::Keep
+            } else {
+                cache
+                    .last_sweep_start
+                    .filter(|&start| cache.evicted_at.is_none_or(|evicted| evicted < start))
+                    .map_or(TailCoverage::Keep, TailCoverage::Publish)
+            };
+            TailRuntime {
+                pending: cache.backlog || cache.sweep_unread || !caught_up || !contiguous,
+                covered,
+            }
+        });
         let outcome = commit(
             state,
             &self.home,
@@ -435,8 +581,13 @@ impl OpenCodeV2Source {
                 consumed_ordinal: page.consumed,
                 high_water_ordinal: page.high_water,
                 file_identity: identity.as_deref(),
+                // Rows that landed above the sweep's listing after the tail
+                // last read may hold a finished call; a later tail that
+                // catches up clears the flag again.
+                unread_beyond: !newest_read,
             }),
             covered_through_ms,
+            tail_runtime,
             now,
             stop,
             mode,
@@ -454,11 +605,15 @@ impl OpenCodeV2Source {
             }
             cache.front.clone_from(&page.front_id);
             cache.full_progress = page.continuation;
+            cache.verified = page.verified_mark.as_ref().map(|mark| mark.rowid);
             cache.backlog = cache.full_progress.is_some();
             if !cache.backlog {
                 cache.last_full = Some(now);
-                cache.swept_max = page.reached_sweep_high_water.then_some(page.through_rowid);
                 cache.completed_sweep_started_at_ms = completed_sweep_started_at_ms;
+                // The same condition the page's own pending flag records.
+                cache.sweep_unread =
+                    page.consumed < page.high_water || !page.reached_sweep_high_water;
+                cache.last_sweep_start = page.swept_from_ms;
             }
         } else {
             cache.tail_start.get_or_insert(page.start_rowid);
@@ -470,18 +625,27 @@ impl OpenCodeV2Source {
         for row in &page.open_rows {
             cache.open.insert(row.rowid, row.updated_at_ms);
         }
+        // Rows the sweep saw change after listing them are looked up by the
+        // next tail, like rows in flight.
+        for &rowid in &page.recheck_rowids {
+            cache.open.entry(rowid).or_insert(now);
+        }
         // Evicted pending rows are rediscovered by the next full pass, even
         // below its durable cursor. They can never pin that cursor forever.
         while cache.open.len() > OPEN_CAP {
             cache.open.pop_first();
+            cache.evicted_at = Some(now);
         }
         let mut outcome = outcome;
-        outcome.multiplier_unread = if full {
-            cache.backlog || !page.reached_sweep_high_water || !newest_read
-        } else {
-            page.through_rowid < page.max_rowid
+        outcome.multiplier_unread = match tail_runtime {
+            None => cache.backlog || !page.reached_sweep_high_water || !newest_read,
+            Some(tail) => tail.pending,
         };
         outcome.cost.add_assign_saturating(&extra_cost);
+        #[cfg(test)]
+        {
+            cache.last_vm_steps = outcome.cost.vm_steps;
+        }
         Ok(outcome)
     }
 
@@ -535,6 +699,124 @@ fn read_error(error: OpenCodeReadError) -> SourceDrainError {
     }
 }
 
+/// The verified sweep mark stored beside the durable cursor, if any.
+fn read_sweep_mark(
+    state: &SharedState,
+    home: &CursorHome,
+) -> Result<Option<SweepMark<String>>, String> {
+    use rusqlite::OptionalExtension;
+    let read = |row: &rusqlite::Row<'_>| {
+        Ok(row
+            .get::<_, Option<i64>>(0)?
+            .zip(row.get::<_, Option<String>>(1)?))
+    };
+    state
+        .with_conn(|connection| {
+            match home {
+                CursorHome::Runtime(key) => connection.query_row(
+                    "SELECT sweep_mark_rowid,sweep_mark_id FROM source_runtime WHERE source_key=?1",
+                    [key],
+                    read,
+                ),
+                CursorHome::Declared {
+                    source_key,
+                    store,
+                    layout,
+                } => connection.query_row(
+                    "SELECT sweep_mark_rowid,sweep_mark_id FROM declared_store_cursor
+                     WHERE source_key=?1 AND store_path=?2 AND layout=?3",
+                    rusqlite::params![source_key, store, layout],
+                    read,
+                ),
+            }
+            .optional()
+            .map_err(|error| format!("read OpenCode 2 sweep mark: {error}"))
+        })
+        .map(|row| {
+            row.flatten()
+                .map(|(rowid, message_id)| SweepMark { rowid, message_id })
+        })
+}
+
+/// Whether a tail's multiplier state differs from what the source's runtime
+/// row holds. A row no drain has completed yet is never written by a tail.
+fn tail_runtime_changed(state: &SharedState, key: &str, tail: TailRuntime) -> Result<bool, String> {
+    use rusqlite::OptionalExtension;
+    let stored = state.with_conn(|connection| {
+        connection
+            .query_row(
+                "SELECT pending_unknown!=0,multiplier_covered_through_ms FROM source_runtime
+                 WHERE source_key=?1 AND last_success_ms IS NOT NULL",
+                [key],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()
+            .map_err(|error| format!("read OpenCode 2 runtime: {error}"))
+    })?;
+    Ok(stored.is_some_and(|(pending, covered)| {
+        pending != tail.pending
+            || match tail.covered {
+                TailCoverage::Clear => covered.is_some(),
+                TailCoverage::Keep => false,
+                TailCoverage::Publish(cutoff) => covered != Some(cutoff),
+            }
+    }))
+}
+
+/// Record a tail's multiplier state in the user store's runtime row.
+fn record_tail_runtime_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    pending: bool,
+    covered: TailCoverage,
+) -> rusqlite::Result<usize> {
+    let pending = i64::from(pending);
+    match covered {
+        TailCoverage::Clear => tx.execute(
+            "UPDATE source_runtime SET pending_unknown=?2,multiplier_covered_through_ms=NULL
+             WHERE source_key=?1 AND last_success_ms IS NOT NULL",
+            rusqlite::params![key, pending],
+        ),
+        TailCoverage::Keep => tx.execute(
+            "UPDATE source_runtime SET pending_unknown=?2
+             WHERE source_key=?1 AND last_success_ms IS NOT NULL",
+            rusqlite::params![key, pending],
+        ),
+        TailCoverage::Publish(cutoff) => tx.execute(
+            "UPDATE source_runtime SET pending_unknown=?2,multiplier_covered_through_ms=?3
+             WHERE source_key=?1 AND last_success_ms IS NOT NULL",
+            rusqlite::params![key, pending, cutoff],
+        ),
+    }
+}
+
+/// Store the page's verified sweep mark beside the cursor it committed with.
+fn record_sweep_mark_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    home: &CursorHome,
+    mark: Option<&SweepMark<String>>,
+) -> rusqlite::Result<usize> {
+    let (rowid, id) = (
+        mark.map(|mark| mark.rowid),
+        mark.map(|mark| mark.message_id.as_str()),
+    );
+    match home {
+        CursorHome::Runtime(key) => tx.execute(
+            "UPDATE source_runtime SET sweep_mark_rowid=?2,sweep_mark_id=?3 WHERE source_key=?1",
+            rusqlite::params![key, rowid, id],
+        ),
+        CursorHome::Declared {
+            source_key,
+            store,
+            layout,
+        } => tx.execute(
+            "UPDATE declared_store_cursor SET sweep_mark_rowid=?4,sweep_mark_id=?5
+             WHERE source_key=?1 AND store_path=?2 AND layout=?3",
+            rusqlite::params![source_key, store, layout, rowid, id],
+        ),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the page and payer queue share the drain's transactional context"
@@ -545,6 +827,7 @@ fn commit(
     page: Option<&Page>,
     cursor: Option<PageCursor<'_>>,
     covered_through_ms: Option<i64>,
+    tail: Option<TailRuntime>,
     now: i64,
     stop: &AtomicBool,
     mode: DrainMode,
@@ -560,12 +843,25 @@ fn commit(
         skipped_imported: page.map(|page| page.skipped_imported).unwrap_or_default(),
         ..Outcome::default()
     };
-    if !mode.has_work(
-        waiting
-            .len()
-            .saturating_add(page.map_or(0, |page| page.messages.len())),
-        page.map_or(0, |page| page.set_aside.len()),
-    ) {
+    // A fast tail that records nothing still writes when it changes what the
+    // multiplier gate reads, so the flag also clears once a tail catches up.
+    let tail_changes_runtime = match (tail, home.runtime_key()) {
+        (Some(tail), Some(key)) if !mode.is_full() => tail_runtime_changed(state, key, tail)?,
+        _ => false,
+    };
+    if !tail_changes_runtime
+        && !mode.has_work(
+            waiting
+                .len()
+                .saturating_add(page.map_or(0, |page| page.messages.len())),
+            page.map_or(0, |page| page.set_aside.len()),
+        )
+    {
+        let mut initial = initial;
+        initial.multiplier_covered_through_ms = tail.and_then(|tail| match tail.covered {
+            TailCoverage::Publish(cutoff) if waiting.is_empty() => Some(cutoff),
+            _ => None,
+        });
         return Ok(initial);
     }
     let mut stopped = false;
@@ -656,19 +952,23 @@ fn commit(
                     covered_through_ms,
                 )
                 .map_err(|e| e.to_string())?;
+                record_sweep_mark_in_tx(tx, home, page.verified_mark.as_ref())
+                    .map_err(|e| e.to_string())?;
                 outcome.multiplier_covered_through_ms = covered_through_ms;
             }
         }
-        if cursor.is_none()
-            && page.is_some_and(|p| p.through_rowid < p.max_rowid || !p.open_rows.is_empty())
-        {
+        if let Some(tail) = tail {
+            // A call held for its payer record is not in the ledger yet.
+            let (pending, covered) = if resolution.next.is_empty() {
+                (tail.pending, tail.covered)
+            } else {
+                (true, TailCoverage::Clear)
+            };
+            if let TailCoverage::Publish(cutoff) = covered {
+                outcome.multiplier_covered_through_ms = Some(cutoff);
+            }
             if let Some(key) = home.runtime_key() {
-                tx.execute(
-                    "UPDATE source_runtime SET multiplier_covered_through_ms=NULL
-                     WHERE source_key=?1 AND multiplier_covered_through_ms IS NOT NULL",
-                    [key],
-                )
-                .map_err(|e| e.to_string())?;
+                record_tail_runtime_in_tx(tx, key, pending, covered).map_err(|e| e.to_string())?;
             }
         }
         Ok(((outcome, newly_seen, resolution), true))
@@ -1089,11 +1389,211 @@ pub(crate) mod tests {
         }
     }
 
+    /// Drain once a minute from `start` until the sweep in progress reaches
+    /// its high water. Returns the drains and how many left `pending_unknown`.
+    fn finish_sweep(
+        source: &OpenCodeV2Source,
+        state: &SharedState,
+        start: i64,
+        limit: i64,
+    ) -> (i64, i64) {
+        let mut pending = 0;
+        for drain in 0..limit {
+            let tick = start + drain * 60_000;
+            let page = source.drain(state, tick, &STOP).unwrap();
+            assert!(page.full);
+            pending += i64::from(
+                state
+                    .with_conn(|conn| {
+                        conn.query_row(
+                            "SELECT pending_unknown FROM source_runtime WHERE source_key=?1",
+                            [SOURCE_KEY],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .map_err(|error| error.to_string())
+                    })
+                    .unwrap(),
+            );
+            if source.full_pass_reached_high_water() {
+                return (drain + 1, pending);
+            }
+        }
+        panic!("the sweep did not finish within {limit} drains ({pending} pending)");
+    }
+
+    #[test]
+    fn v2_maintenance_sweep_stays_batched_after_in_place_completion_during_sweep() {
+        for user_rows in [100_000, 200_000] {
+            let state = test_state();
+            let day_end = FULL_INTERVAL;
+            let (store, source) = consumed_sweep_fixture(&state, user_rows, day_end);
+            let writer = Connection::open(store.path().join("opencode.db")).unwrap();
+            // OpenCode writes an assistant row when a call starts and updates
+            // the same row when it ends.
+            let started = day_end + 120_000;
+            insert(&writer, "in-flight", started, &payload(started, false));
+            let sweep_start = day_end + FULL_INTERVAL + 60_000;
+            let first = source.drain(&state, sweep_start, &STOP).unwrap();
+            assert!(first.full && !source.full_pass_reached_high_water());
+
+            // After the current keys are listed and before catch-up, the call
+            // ends with an update time above the sweep's high water, and one
+            // more row arrives.
+            let finished = sweep_start + 1;
+            assert_eq!(
+                writer
+                    .execute(
+                        "UPDATE session_message SET time_updated=?1,
+                         data=json_set(data,'$.time.completed',?1) WHERE id='in-flight'",
+                        [finished],
+                    )
+                    .unwrap(),
+                1
+            );
+            insert(&writer, "after-finish", finished, &payload(finished, true));
+            let (during, _) = finish_sweep(&source, &state, sweep_start + 60_000, 10);
+
+            let next_start = sweep_start + 2 * FULL_INTERVAL;
+            let (drains, pending) = finish_sweep(&source, &state, next_start, 10);
+            eprintln!(
+                "{user_rows} user rows: the sweep with the completion took {} drains, \
+                 the next {drains} ({pending} pending)",
+                during + 1
+            );
+            assert_eq!(
+                count(
+                    &state,
+                    "usage_event WHERE producer_ref IN ('in-flight','after-finish')"
+                ),
+                2
+            );
+            assert_eq!(count(&state, "usage_event"), 4);
+        }
+    }
+
+    #[test]
+    fn v2_first_sweep_after_restart_with_floor_below_max_is_bounded() {
+        for user_rows in [100_000, 200_000] {
+            let state = test_state();
+            let day_end = FULL_INTERVAL;
+            let (store, source) = consumed_sweep_fixture(&state, user_rows, day_end);
+            drop(source);
+            let path = store.path().join("opencode.db");
+            let writer = Connection::open(&path).unwrap();
+            // As in a store upgraded from before floors kept their message id:
+            // the saved floor resolves but has no id.
+            state
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE source_runtime SET open_row_floor_id=NULL WHERE source_key=?1",
+                        [SOURCE_KEY],
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap();
+            assert!(stored_floor(&state).is_some_and(|floor| floor < user_rows + 2));
+            let at = day_end + 120_000;
+            insert(&writer, "while-stopped", at, &payload(at, true));
+
+            let restarted = OpenCodeV2Source::at(&path);
+            let (drains, pending) = finish_sweep(&restarted, &state, day_end + 180_000, 10);
+            eprintln!(
+                "{user_rows} user rows: the first sweep after a restart took {drains} drains \
+                 ({pending} pending)"
+            );
+            assert_eq!(count(&state, "usage_event"), 3);
+        }
+    }
+
     #[test]
     #[ignore = "synthetic million-row maintenance measurement, run explicitly"]
     fn v2_maintenance_sweep_million_row_measurement() {
         consumed_sweep_steps(1_000_000, |_| false, 5);
         consumed_sweep_steps(1_000_000, |_| true, 10);
+    }
+
+    #[test]
+    #[ignore = "synthetic maintenance measurement with in-place completions, run explicitly"]
+    fn v2_sweep_measurement_with_in_place_completion_each_sweep() {
+        for user_rows in [100_000, 200_000, 1_000_000] {
+            let state = test_state();
+            let day_end = FULL_INTERVAL;
+            let (store, source) = consumed_sweep_fixture(&state, user_rows, day_end);
+            let path = store.path().join("opencode.db");
+            let writer = Connection::open(&path).unwrap();
+            let mut source = source;
+            let mut appended = 0;
+            let mut minute = 0;
+            // Three sweeps on the running source, then one on a new source
+            // object over the same store and ledger, as after a restart.
+            for sweep in 0..4 {
+                if sweep == 3 {
+                    source = OpenCodeV2Source::at(&path);
+                }
+                // Sweeps an hour apart, as scheduled; a new source object
+                // starts with one anyway.
+                source.require_full_pass();
+                let start = day_end + (sweep + 1) * FULL_INTERVAL + minute * 60_000;
+                let call = format!("in-flight-{sweep}");
+                insert(
+                    &writer,
+                    &call,
+                    start - 30_000,
+                    &payload(start - 30_000, false),
+                );
+                let mut steps = Vec::new();
+                let mut fast_steps = Vec::new();
+                for drain in 0..40 {
+                    let tick = start + drain * 60_000;
+                    minute += 1;
+                    let at = tick - 2;
+                    insert(&writer, &format!("append-{minute}"), at, &payload(at, true));
+                    appended += 1;
+                    if sweep < 3 || drain > 0 {
+                        let fast = source
+                            .drain_in_lane(&state, tick, &STOP, DrainMode::Fast)
+                            .unwrap();
+                        fast_steps.push(fast.cost.vm_steps);
+                    }
+                    let page = source.drain(&state, tick, &STOP).unwrap();
+                    assert!(page.full);
+                    assert!(
+                        page.cost.vm_steps < 3_200_000,
+                        "bounded drain: {:?}",
+                        page.cost
+                    );
+                    steps.push(page.cost.vm_steps);
+                    if drain == 0 {
+                        // The call ends after the sweep listed it.
+                        writer
+                            .execute(
+                                "UPDATE session_message SET time_updated=?1,
+                                 data=json_set(data,'$.time.completed',?1) WHERE id=?2",
+                                params![tick + 1, call],
+                            )
+                            .unwrap();
+                    }
+                    if source.full_pass_reached_high_water() {
+                        break;
+                    }
+                }
+                assert!(source.full_pass_reached_high_water());
+                eprintln!(
+                    "{user_rows} user rows, sweep {sweep}{}: {} drains, maintenance SQLite \
+                     steps {steps:?}, fast-lane SQLite steps {fast_steps:?}",
+                    if sweep == 3 { " (after a restart)" } else { "" },
+                    steps.len()
+                );
+                if user_rows <= 200_000 {
+                    assert!(steps.len() <= 10, "{user_rows} user rows, sweep {sweep}");
+                }
+            }
+            let tick = day_end + 5 * FULL_INTERVAL + minute * 60_000;
+            source
+                .drain_in_lane(&state, tick, &STOP, DrainMode::Fast)
+                .unwrap();
+            assert_eq!(count(&state, "usage_event"), 2 + appended + 4);
+        }
     }
 
     fn consumed_sweep_steps(user_rows: i64, append: impl Fn(i64) -> bool, drain_limit: i64) {
@@ -1739,6 +2239,113 @@ pub(crate) mod tests {
         assert!(pending());
         source.drain(&state, 101, &STOP).unwrap();
         assert!(!pending());
+    }
+
+    #[test]
+    fn v2_tail_burst_sets_pending_without_degrading_health() {
+        use crate::refresher::harness_drain::HarnessSource;
+        let (_temp, path, conn) = database();
+        insert(&conn, "front", 100, &payload(100, true));
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        source.drain(&state, 200, &STOP).unwrap();
+        assert!(source.full_pass_reached_high_water());
+        state
+            .ordered_write(|tx| {
+                tx.execute(
+                    "UPDATE source_runtime SET last_success_ms=200 WHERE source_key='broca'",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(((), true))
+            })
+            .unwrap();
+        let gate = || {
+            state
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT pending_unknown!=0,last_success_ms FROM source_runtime WHERE source_key=?1",
+                        [SOURCE_KEY],
+                        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap()
+        };
+        assert_eq!(gate(), (false, 200));
+        let projection = state.public_projection();
+
+        // A burst of appends longer than two tail pages, then a finished call.
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<4500)
+             INSERT INTO session_message SELECT 'burst-'||x,'session','user',x+1,150,150,'{}' FROM n",
+            [],
+        )
+        .unwrap();
+        insert(&conn, "after-burst", 150, &payload(150, true));
+        source.drain_fast(&state, 210, &STOP).unwrap();
+        assert_eq!(count(&state, "usage_event"), 1);
+        // The tail has not reached the call, so the source is pending, but
+        // health reads only the last successful drain.
+        assert_eq!(gate(), (true, 200));
+        let health = projection.health(210);
+        assert_eq!(health.status, "ok", "{:?}", health.degraded_reason);
+
+        source.drain_fast(&state, 220, &STOP).unwrap();
+        assert_eq!(gate(), (true, 200));
+        assert_eq!(projection.health(220).status, "ok");
+        source.drain_fast(&state, 230, &STOP).unwrap();
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='after-burst'"),
+            1
+        );
+        // Caught up, from the sweep's listing on: the flag clears again.
+        assert_eq!(gate(), (false, 200));
+        assert_eq!(projection.health(230).status, "ok");
+
+        // A sweep over small windows takes several drains. A call that lands
+        // while it runs is above its listing, so the drain that completes the
+        // sweep leaves the source pending until a tail reads that call.
+        opencode_v2::set_sweep_limits_for_tests(Some((256, 4_000)));
+        source.require_full_pass();
+        let mut tick = 240;
+        source.drain(&state, tick, &STOP).unwrap();
+        assert!(!source.full_pass_reached_high_water());
+        insert(&conn, "during-sweep", 235, &payload(235, true));
+        while !source.full_pass_reached_high_water() {
+            tick += 10;
+            assert!(tick < 1_000, "the sweep did not finish");
+            source.drain(&state, tick, &STOP).unwrap();
+        }
+        opencode_v2::set_sweep_limits_for_tests(None);
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='during-sweep'"),
+            0
+        );
+        assert_eq!(gate(), (true, tick));
+        let health = projection.health(tick);
+        assert_eq!(health.status, "ok", "{:?}", health.degraded_reason);
+        source.drain_fast(&state, tick + 5, &STOP).unwrap();
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='during-sweep'"),
+            1
+        );
+        // That sweep saw the call's newer update time without consuming it,
+        // so the flag stays set until the next sweep; the tail has read
+        // everything above the sweep's listing, so the sweep's start is the
+        // published cutoff meanwhile.
+        let covered = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT multiplier_covered_through_ms FROM source_runtime WHERE source_key=?1",
+                    [SOURCE_KEY],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!((gate(), covered), ((true, tick), Some(240)));
+        assert_eq!(projection.health(tick + 5).status, "ok");
     }
 
     #[test]
@@ -2667,4 +3274,6 @@ pub(crate) mod tests {
         assert_eq!(count(&state, "usage_event"), 4);
         assert_eq!(quantity(&state, "output"), 52);
     }
+
+    include!("refresher/opencode_v2_oracle_tests.rs");
 }

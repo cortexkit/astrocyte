@@ -137,12 +137,46 @@ The sweep lists current keys and malformed timestamps together in bounded
 rowid windows, seeking past gaps rather than scanning the unindexed timestamp
 range for each payload page. An unchanged timestamp cursor needs no second
 catch-up walk: changes at or above it remain visible on the next sweep. A sweep
-can process several windows per drain through the previous completed sweep's
-rowid high water, even when the store keeps growing. It stops starting windows
-once the drain has spent about three million SQLite bytecode steps (SQLite's
-own count of executed instructions) and still observes the payload page limit.
-Rows beyond the previous high water keep the tighter window bounds, as do
-first reads and missing-floor replays. The tail still reads newly appended rows.
+can process several windows per drain through the verified sweep mark, even
+when the store keeps growing. It stops starting windows once the drain has
+spent about three million SQLite bytecode steps (SQLite's own count of
+executed instructions) and still observes the payload page limit. Rows beyond
+the mark keep the tighter window bounds, as do first reads and missing-floor
+replays.
+
+The verified sweep mark is stored with the cursor (schema 80, see the
+[data model](data-model.md)). When a sweep completes, the mark becomes the
+highest row at or below the rowid high water that sweep started with: every
+rowid up to it was listed by a completed sweep. The next sweep, including the
+first one after a restart, batches windows at or below the mark because only
+the mark decides that, not state kept in memory. A row that a sweep sees change
+after listing it, such as an assistant row that OpenCode updates when its call
+ends, does not withdraw the mark: the reader looks that row up again by rowid,
+like a call still in flight, and the next sweep lists it by its update time. A
+stored mark is used only while the same message still has its rowid; a rejected
+open-row floor rejects the mark too, because both mean the rowids moved. A
+store upgraded from an earlier schema has no mark until its first completed
+sweep, and until then a floor at the largest rowid still allows batching.
+
+The tail reads newly appended rows. A new tail starts no higher than the
+verified mark, and still at most 2,000 rows below the largest rowid, so it
+never skips a rowid between the last completed sweep's listing and the rows it
+reads. Without a mark, as during the first sweep after an upgrade, it starts
+2,000 rows below the largest rowid, and its reads do not count as coverage for
+the multiplier until a sweep completes.
+
+The full page that completes a sweep sets `pending_unknown` when rows that
+landed above the sweep's listing are not yet read by the tail either. A tail
+read also records what the multiplier gate needs, because only a full page
+moves the durable cursor. For the user's own store it sets
+`pending_unknown` when a sweep is running, when the last completed sweep left
+its own pending flag set, when the tail has not reached the largest rowid, or
+when the tail did not start at or below the mark. It clears the flag once none
+of these holds, and a fast read that records no call writes only when this
+changes the stored values. After a restart the reader holds none of this in
+memory and starts with a sweep, so the flag stays set until a sweep completes.
+Module health does not read `pending_unknown`. A declared store reports the
+same conditions to its source's pass.
 
 Codex `.jsonl.zst` archives are immutable snapshots, not appendable streams.
 After a verified read, unchanged size, modification time and file identity skip

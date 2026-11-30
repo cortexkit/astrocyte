@@ -194,7 +194,11 @@ impl CursorHome {
                     cursor.consumed_ordinal,
                     cursor.high_water_ordinal,
                     recorded_at_ms,
-                    i64::from(cursor.has_more || cursor.consumed_ordinal < cursor.high_water_ordinal),
+                    i64::from(
+                        cursor.has_more
+                            || cursor.consumed_ordinal < cursor.high_water_ordinal
+                            || cursor.unread_beyond
+                    ),
                     cursor.file_identity,
                 ],
             ),
@@ -885,6 +889,7 @@ impl OpenCodeSource {
         let request = OpenCodeTailRequest {
             after_rowid: cache.tail_after_rowid,
             seed_rows: self.cadence.seed_rows,
+            seed_at_most: None,
             open_rowids: &reread,
             limit: page_limit,
         };
@@ -1036,6 +1041,7 @@ impl OpenCodeSource {
                 consumed_ordinal: page.consumed_ordinal,
                 high_water_ordinal: page.high_water_ordinal,
                 file_identity: identity.as_deref(),
+                unread_beyond: false,
                 has_more: false,
             }),
             recorded_at_ms,
@@ -1189,6 +1195,10 @@ pub(crate) struct PageCursor<'a> {
     pub consumed_ordinal: i64,
     pub high_water_ordinal: i64,
     pub file_identity: Option<&'a str>,
+    /// Rowids above what this page and the tail have read may hold calls,
+    /// so the source stays pending even though the cursor moves. OpenCode 1
+    /// pages pass `false`.
+    pub unread_beyond: bool,
 }
 
 /// Ingest one page and, for a full pass, advance the cursor, in a single
@@ -2074,6 +2084,7 @@ mod tests {
                         consumed_ordinal: 10,
                         high_water_ordinal: 10,
                         file_identity: Some("0000000000000000:ffffffffffffffff"),
+                        unread_beyond: false,
                     };
                     home.record_read_in_tx(tx, Some(&cursor), 100)
                         .map_err(|e| e.to_string())?;
@@ -2913,6 +2924,7 @@ mod tests {
             consumed_ordinal: page.consumed_ordinal,
             high_water_ordinal: page.high_water_ordinal,
             file_identity: None,
+            unread_beyond: false,
         };
         let requests = page
             .messages

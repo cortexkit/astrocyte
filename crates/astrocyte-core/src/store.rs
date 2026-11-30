@@ -592,6 +592,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 79,
         statements: migrations::v60_v79::V79,
     },
+    Migration {
+        version: 80,
+        statements: migrations::v80_v99::V80,
+    },
 ];
 
 #[cfg(test)]
@@ -891,7 +895,8 @@ mod tests {
                  VALUES ('opencode-thalamus','/fixture','opencode-2','front',100,120,23);",
             )
         }).unwrap();
-        let outcome = migrate_store(&store).unwrap();
+        let through_v79 = &MIGRATIONS[..=before.len()];
+        let outcome = store.migrate("astrocyte", through_v79).unwrap();
         assert_eq!((outcome.applied, outcome.recorded), (1, v79.version));
         store.with_conn(|conn| {
             let expected = conn.query_row(
@@ -912,7 +917,56 @@ mod tests {
             )?, (100,120,23,None));
             Ok(())
         }).unwrap();
-        assert_eq!(migrate_store(&store).unwrap().applied, 0);
+        assert_eq!(store.migrate("astrocyte", through_v79).unwrap().applied, 0);
+    }
+
+    #[test]
+    fn schema_v80_adds_an_empty_sweep_mark_and_keeps_cursors() {
+        let (_directory, store) = migration_store();
+        let (before, v80) = migration_parts(80);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 79);
+        store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO source_runtime
+                 (source_key,source_module,desired_generation,lineage,consumed_ordinal,
+                  high_water_ordinal,last_success_ms,pending_known,pending_unknown,open_row_floor,
+                  open_row_floor_id,multiplier_covered_through_ms)
+                 VALUES ('opencode-v2','fixture',0,'front',100,120,200,0,1,17,'floor',150);
+                 INSERT INTO declared_store_cursor
+                 (source_key,store_path,layout,lineage,consumed_ordinal,high_water_ordinal,
+                  open_row_floor,open_row_floor_id)
+                 VALUES ('opencode-thalamus','/fixture','opencode-2','front',100,120,23,'floor');",
+                )
+            })
+            .unwrap();
+        let through_v80 = &MIGRATIONS[..=before.len()];
+        let outcome = store.migrate("astrocyte", through_v80).unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, v80.version));
+        store.with_conn(|conn| {
+            let runtime = conn.query_row(
+                "SELECT consumed_ordinal,high_water_ordinal,pending_unknown,open_row_floor,
+                        open_row_floor_id,multiplier_covered_through_ms,sweep_mark_rowid,sweep_mark_id
+                 FROM source_runtime WHERE source_key='opencode-v2'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?,
+                    row.get::<_, Option<i64>>(6)?, row.get::<_, Option<String>>(7)?)),
+            )?;
+            assert_eq!(runtime, (100, 120, 1, 17, "floor".into(), 150, None, None));
+            let declared = conn.query_row(
+                "SELECT consumed_ordinal,open_row_floor,open_row_floor_id,sweep_mark_rowid,sweep_mark_id
+                   FROM declared_store_cursor WHERE store_path='/fixture'", [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?, row.get::<_, Option<String>>(4)?)),
+            )?;
+            assert_eq!(declared, (100, 23, "floor".into(), None, None));
+            for table in ["source_runtime", "declared_store_cursor"] {
+                conn.execute(&format!("UPDATE {table} SET sweep_mark_rowid=9,sweep_mark_id='m'"), [])?;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(store.migrate("astrocyte", through_v80).unwrap().applied, 0);
     }
 
     fn migration_store() -> (TempStoreDirectory, SqliteStore) {

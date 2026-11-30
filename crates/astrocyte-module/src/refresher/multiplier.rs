@@ -444,6 +444,13 @@ impl From<DayError> for DayFailure {
     }
 }
 
+/// The sources that have not drained through `?1`, an interval end. A source
+/// with unknown pending work counts as drained only through its coverage cutoff.
+pub(crate) const STALE_SOURCES_SQL: &str = "SELECT source_key FROM source_runtime
+         WHERE last_success_ms IS NULL OR last_success_ms < ?1 OR pending_known > 0
+            OR (pending_unknown != 0 AND COALESCE(multiplier_covered_through_ms >= ?1, 0) = 0)
+         ORDER BY source_key";
+
 /// Tokens can arrive through any ingest source. A recent start can leave even
 /// old intervals incomplete until sources have had a chance to drain.
 fn multiplier_stale_sources(
@@ -453,14 +460,7 @@ fn multiplier_stale_sources(
     mode: DayMode,
 ) -> Result<Vec<String>, (String, String)> {
     let internal = |error: rusqlite::Error| ("internal".into(), error.to_string());
-    let mut statement = conn
-        .prepare_cached(
-            "SELECT source_key FROM source_runtime
-         WHERE last_success_ms IS NULL OR last_success_ms < ?1 OR pending_known > 0
-            OR (pending_unknown != 0 AND COALESCE(multiplier_covered_through_ms >= ?1, 0) = 0)
-         ORDER BY source_key",
-        )
-        .map_err(internal)?;
+    let mut statement = conn.prepare_cached(STALE_SOURCES_SQL).map_err(internal)?;
     let mut sources = statement
         .query_map([day.interval_end_ms], |row| row.get::<_, String>(0))
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())

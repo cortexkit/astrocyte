@@ -2,7 +2,7 @@
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
 The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`,
-currently version 79. A schema change appends a migration; an applied
+currently version 80. A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
 
@@ -407,6 +407,17 @@ folder path and its layout (`opencode-1` or `opencode-2`). The `lineage`,
 `source_runtime`. A cursor row is written in the same transaction as the
 events its page recorded, and it is deleted once its folder is erased or is
 no longer declared, because a new session always gets a new folder.
+
+Schema 80 adds `sweep_mark_rowid` and `sweep_mark_id` to both
+`source_runtime` and `declared_store_cursor`. They hold the OpenCode 2
+reader's verified sweep mark: every rowid at or below `sweep_mark_rowid` was
+listed by a completed maintenance sweep, and `sweep_mark_id` is the message
+stored at that rowid. The reader trusts the mark only while the same message
+still has that rowid, which rejects a store whose rowids were renumbered. The
+mark is written with the cursor of each full page. Rows that existed before
+schema 80 have no mark until their next completed sweep sets it; the upgrade
+replays nothing. Other sources leave both columns empty. Test:
+`schema_v80_adds_an_empty_sweep_mark_and_keeps_cursors`.
 
 `read_watermark` holds one row per reader source. `watermark_ms` is the
 greater of the stored value and the start of the source's latest complete pass

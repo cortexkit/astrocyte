@@ -1,0 +1,929 @@
+// Included into the tests of `opencode_v2_source.rs`.
+//
+// A seeded model checker for the OpenCode 2 reader. Each seed builds a small
+// synthetic store and runs a random interleaving of what OpenCode and the
+// module do to it: appended user rows and open assistant rows, in-place
+// completions of open rows (anywhere, including inside a running sweep),
+// user rows rewritten into finished assistant calls, restarts, rare
+// compactions that renumber rowids, payer records, and drains of the fast lane
+// and the maintenance lane. The rowid window, the per-drain instruction
+// budget and the page limit are shrunk, so a store of a few thousand rows
+// needs as many windows as a large real one.
+//
+// After every step the checker asserts:
+// (a) every finished call is recorded within a bounded number of maintenance
+//     drains, and never twice;
+// (b) the multiplier's source gate never treats a source as drained through
+//     a time while a call finished before that time is missing from the
+//     ledger, except where the documented between-sweep policy applies: an
+//     in-place change the module could not have tracked is guaranteed seen
+//     only by a sweep that starts after it;
+// (c) a sweep that starts from a verified mark finishes within a fixed number
+//     of drains plus the drains its new or changed rows need;
+// (d) each drain's SQLite work stays within the configured budget.
+//
+// A failure names the seed. `ASTROCYTE_V2_ORACLE_SEEDS=first..end` replaces
+// the default seed range.
+
+mod oracle {
+    use super::*;
+    use crate::refresher::harness_drain::HarnessSource;
+    use crate::refresher::opencode_thalamus_source::OpenCodeThalamusSource;
+    use rusqlite::OptionalExtension;
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+
+    const WINDOW: i64 = 32;
+    const VM_BUDGET: u64 = 8_000;
+    const PAGE: usize = 64;
+    const SEED_ROWS: i64 = 64;
+    const HISTORY: i64 = 1_500;
+    const TICKS: usize = 150;
+    const T0: i64 = 1_000 * FULL_INTERVAL;
+    const MIN_TICK: i64 = 2 * 60_000;
+    /// Drains for a sweep over history at or below the mark, with nothing new.
+    const HISTORY_SWEEP_DRAINS: i64 = 10;
+    /// A drain may finish the window it started past the budget, then read
+    /// one page of rows.
+    const DRAIN_OVERSHOOT: u64 = 25_000;
+    /// One tail page plus point lookups for open rows.
+    const TAIL_STEPS_PER_ROW: u64 = 400;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Lane {
+        User,
+        Declared,
+    }
+
+    enum Reader {
+        User(Box<OpenCodeV2Source>),
+        Declared(OpenCodeThalamusSource),
+    }
+
+    struct Call {
+        completed_at: i64,
+        since_drain: i64,
+        /// Set while the call is covered by the between-sweep policy: the
+        /// time of the in-place change the module could not track.
+        exempt_since: Option<i64>,
+    }
+
+    struct Sweep {
+        started_at: i64,
+        start_drain: i64,
+        mark: Option<i64>,
+        lower: i64,
+        assistants_above_floor: i64,
+    }
+
+    struct World {
+        lane: Lane,
+        seed: u64,
+        rng: Rng,
+        _temp: TempDir,
+        home: PathBuf,
+        writer: Connection,
+        state: SharedState,
+        reader: Reader,
+        now: i64,
+        /// When the last restart dropped the reader's in-memory state.
+        restarted_at: i64,
+        /// When the last restart or compaction happened.
+        disturbed_at: i64,
+        /// Whether this seed lands a finished call between the fast reads and
+        /// the maintenance drain of every tick.
+        late_rows: bool,
+        /// The start of the last completed sweep and the mark it stored.
+        last_sweep: Option<(i64, i64)>,
+        /// The drain since which that sweep's start has been covered.
+        covered_since: Option<i64>,
+        step: usize,
+        next_id: i64,
+        drains: i64,
+        calls: HashMap<String, Call>,
+        open: Vec<String>,
+        /// Open rows whose rowid changed in a compaction, until a sweep that
+        /// started afterwards completes.
+        moved_open: HashMap<String, i64>,
+        sweep: Option<Sweep>,
+        stats: Stats,
+    }
+
+    #[derive(Default, Debug)]
+    pub(super) struct Stats {
+        pub sweeps: usize,
+        pub completed_sweeps: usize,
+        pub marked_sweeps: usize,
+        pub max_marked_sweep_drains: i64,
+        /// The most drains a marked sweep took beyond what its new and
+        /// changed rows explain.
+        pub max_history_part: i64,
+        pub max_maintenance_steps: u64,
+        pub max_tail_steps: u64,
+        pub max_record_delay: i64,
+        /// Drains at which (e) found a sweep's start covered.
+        pub covered_checks: u64,
+        /// The most drains (e) waited for the gate to pass once covered.
+        pub max_publish_delay: i64,
+        pub late_row_seeds: usize,
+    }
+
+    fn payload(created: i64, completed: Option<i64>) -> String {
+        let mut value = json!({"type":"assistant", "agent":"build", "finish":"stop",
+            "model":{"providerID":"openai", "id":"m"}, "tokens":{"input":10, "output":1},
+            "time":{"created":created}});
+        if let Some(completed) = completed {
+            value["time"]["completed"] = json!(completed);
+        }
+        value.to_string()
+    }
+
+    impl World {
+        fn new(lane: Lane, seed: u64) -> Self {
+            let temp = TempDir::new().unwrap();
+            let home = std::fs::canonicalize(temp.path()).unwrap();
+            let roots = home.join("cortexkit/thalamus-harness/opencode-sessions");
+            let folder = roots.join("session");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                roots.join("roots.json"),
+                json!({"version": 1, "roots": [{"path": folder, "session_ref": "session",
+                    "owner_principal": "owner", "state": "active", "done_at_ms": null}]})
+                .to_string(),
+            )
+            .unwrap();
+            let writer = Connection::open(folder.join("opencode.db")).unwrap();
+            writer
+                .execute_batch(
+                    "CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,path TEXT);
+                     INSERT INTO session_v2 VALUES ('session','/work','/work');
+                     CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,
+                         type TEXT NOT NULL,seq INTEGER NOT NULL,time_created INTEGER NOT NULL,
+                         time_updated INTEGER NOT NULL,data TEXT NOT NULL);",
+                )
+                .unwrap();
+            let state = crate::refresher::thalamus_payer_join::test_state_without_payer_source();
+            if lane == Lane::Declared {
+                state
+                    .ordered_write(|tx| {
+                        tx.execute(
+                            "INSERT INTO thalamus_payer_session VALUES ('opencode','session','owner',0)",
+                            [],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        Ok(((), true))
+                    })
+                    .unwrap();
+            }
+            let reader = Self::open_reader(lane, &home);
+            let mut world = Self {
+                lane,
+                seed,
+                rng: Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ lane as u64),
+                _temp: temp,
+                home,
+                writer,
+                state,
+                reader,
+                now: T0,
+                restarted_at: T0,
+                disturbed_at: T0,
+                late_rows: false,
+                last_sweep: None,
+                covered_since: None,
+                step: 0,
+                next_id: 0,
+                drains: 0,
+                calls: HashMap::new(),
+                open: Vec::new(),
+                moved_open: HashMap::new(),
+                sweep: None,
+                stats: Stats::default(),
+            };
+            world.seed_history();
+            // A third of the seeds land a finished call between the fast reads
+            // and the maintenance drain of every tick. The choice uses no draw
+            // from the generator, so the other seeds replay unchanged.
+            world.late_rows = seed % 3 == 2;
+            world.stats.late_row_seeds = usize::from(world.late_rows);
+            world
+        }
+
+        fn open_reader(lane: Lane, home: &Path) -> Reader {
+            match lane {
+                Lane::User => Reader::User(Box::new(OpenCodeV2Source::at(
+                    home.join("cortexkit/thalamus-harness/opencode-sessions/session/opencode.db"),
+                ))),
+                Lane::Declared => {
+                    Reader::Declared(OpenCodeThalamusSource::from_data_home(home.to_path_buf()))
+                }
+            }
+        }
+
+        fn source_key(&self) -> &'static str {
+            match self.lane {
+                Lane::User => SOURCE_KEY,
+                Lane::Declared => crate::refresher::opencode_thalamus_source::SOURCE_KEY,
+            }
+        }
+
+        fn fail(&self, what: &str) -> ! {
+            panic!(
+                "OpenCode 2 oracle, {:?} lane, seed {}, step {}, drain {}: {what}",
+                self.lane, self.seed, self.step, self.drains
+            );
+        }
+
+        fn trace(&self, what: impl FnOnce() -> String) {
+            if std::env::var_os("ASTROCYTE_V2_ORACLE_TRACE").is_some() {
+                eprintln!("[seed {} step {} drain {} now {}] {}", self.seed, self.step,
+                    self.drains, self.now, what());
+            }
+        }
+
+        fn insert(&mut self, kind: &str, updated: i64, data: &str) -> String {
+            self.next_id += 1;
+            let id = format!("{}-{}", &kind[..1], self.next_id);
+            self.writer
+                .execute(
+                    "INSERT INTO session_message VALUES (?1,'session',?2,?3,?4,?4,?5)",
+                    params![id, kind, self.next_id, updated, data],
+                )
+                .unwrap();
+            let rowid = self.writer.last_insert_rowid();
+            self.trace(|| format!("insert {id} at rowid {rowid}: {data}"));
+            id
+        }
+
+        /// Already settled history, read by a first sweep before the run.
+        fn seed_history(&mut self) {
+            self.writer.execute_batch("BEGIN").unwrap();
+            for index in 0..HISTORY {
+                let at = T0 - 2 * FULL_INTERVAL - (HISTORY - index) * 1_000;
+                if self.rng.chance(10) {
+                    let id = self.insert("assistant", at, &payload(at - 500, Some(at)));
+                    self.calls.insert(
+                        id,
+                        Call {
+                            completed_at: at,
+                            since_drain: 0,
+                            exempt_since: None,
+                        },
+                    );
+                } else {
+                    self.insert("user", at, "{}");
+                }
+            }
+            self.writer.execute_batch("COMMIT").unwrap();
+            for _ in 0..1_000 {
+                self.maintenance();
+                if self.sweep.is_none() && self.stats.sweeps > 0 {
+                    break;
+                }
+            }
+            if self.stats.sweeps == 0 || self.sweep.is_some() {
+                self.fail("the first sweep did not finish");
+            }
+        }
+
+        fn probe(&self) -> Option<SweepProbe> {
+            match &self.reader {
+                Reader::User(source) => Some(source.sweep_probe()),
+                Reader::Declared(source) => source.single_v2_probe(),
+            }
+        }
+
+        fn cursor(&self) -> (i64, Option<i64>) {
+            let sql = match self.lane {
+                Lane::User => "SELECT consumed_ordinal,open_row_floor FROM source_runtime WHERE source_key=?1",
+                Lane::Declared => "SELECT consumed_ordinal,open_row_floor FROM declared_store_cursor WHERE source_key=?1",
+            };
+            self.state
+                .with_conn(|conn| {
+                    Ok(conn
+                        .query_row(sql, [self.source_key()], |row| {
+                            Ok((row.get::<_, Option<i64>>(0)?, row.get(1)?))
+                        })
+                        .unwrap_or((None, None)))
+                })
+                .map(|(lower, floor)| (lower.unwrap_or(0), floor))
+                .unwrap()
+        }
+
+        fn stored_mark(&self) -> Option<i64> {
+            let sql = match self.lane {
+                Lane::User => "SELECT sweep_mark_rowid FROM source_runtime WHERE source_key=?1",
+                Lane::Declared => {
+                    "SELECT sweep_mark_rowid FROM declared_store_cursor WHERE source_key=?1"
+                }
+            };
+            self.state
+                .with_conn(|conn| {
+                    Ok(conn
+                        .query_row(sql, [self.source_key()], |row| row.get(0))
+                        .unwrap_or(None))
+                })
+                .unwrap()
+        }
+
+        fn store_count(&self, sql: &str, values: impl rusqlite::Params) -> i64 {
+            self.writer.query_row(sql, values, |row| row.get(0)).unwrap()
+        }
+
+        fn ledger(&self) -> HashSet<String> {
+            let refs = self
+                .state
+                .with_conn(|conn| {
+                    let mut statement = conn
+                        .prepare("SELECT producer_ref,COUNT(*) FROM usage_event GROUP BY producer_ref")
+                        .unwrap();
+                    let rows = statement
+                        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    Ok(rows)
+                })
+                .unwrap();
+            if let Some((id, _)) = refs.iter().find(|(_, count)| *count > 1) {
+                self.fail(&format!("(a) {id} is recorded twice"));
+            }
+            refs.into_iter().map(|(id, _)| id).collect()
+        }
+
+        /// The multiplier gate's own query: is the source drained through `end`?
+        fn gate_passes(&self, end: i64) -> bool {
+            let stale = self
+                .state
+                .with_conn(|conn| {
+                    let mut statement = conn
+                        .prepare(crate::refresher::STALE_SOURCES_SQL)
+                        .unwrap();
+                    let rows = statement
+                        .query_map([end], |row| row.get::<_, String>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    Ok(rows)
+                })
+                .unwrap();
+            !stale.iter().any(|key| key == self.source_key())
+        }
+
+        fn check_gate(&self) {
+            let ledger = self.ledger();
+            for (id, call) in &self.calls {
+                if ledger.contains(id) || call.exempt_since.is_some() {
+                    continue;
+                }
+                if self.gate_passes(call.completed_at + 1) {
+                    let runtime: (Option<i64>, i64, Option<i64>) = self
+                        .state
+                        .with_conn(|conn| {
+                            conn.query_row(
+                                "SELECT last_success_ms,pending_unknown,multiplier_covered_through_ms
+                                 FROM source_runtime WHERE source_key=?1",
+                                [self.source_key()],
+                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                            )
+                            .map_err(|e| e.to_string())
+                        })
+                        .unwrap();
+                    let row: (i64, i64) = self
+                        .writer
+                        .query_row(
+                            "SELECT rowid,time_updated FROM session_message WHERE id=?1",
+                            [id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap();
+                    self.fail(&format!(
+                        "(b) the source is drained through {} but {id}, finished at {}, is not \
+                         recorded; runtime (last success, pending, covered) {runtime:?}, row \
+                         (rowid, updated) {row:?}, max rowid {}, probe {:?}, sweep {:?}",
+                        call.completed_at + 1,
+                        call.completed_at,
+                        self.store_count("SELECT MAX(rowid) FROM session_message", []),
+                        self.probe(),
+                        self.sweep.as_ref().map(|sweep| (sweep.started_at, sweep.mark)),
+                    ));
+                }
+            }
+        }
+
+        /// (a): a sweep that started after a call finished has read it. Sweeps
+        /// start at least hourly and each is bounded, so this bounds the wait.
+        fn check_records(&mut self, sweep_started_at: i64) {
+            let ledger = self.ledger();
+            // A declared store holds a call that has no payer record yet for
+            // a bounded wait, which a restart begins again. Such a call was
+            // read; a later sweep checks it again.
+            let waiting = self.probe().is_some_and(|probe| probe.waiting > 0);
+            let held = |call: &Call| {
+                waiting
+                    && self.now
+                        < call.completed_at.max(self.restarted_at)
+                            + crate::refresher::thalamus_payer_join::PAYER_WAIT_MS
+                            + FULL_INTERVAL
+            };
+            for (id, call) in &self.calls {
+                // A compaction during the sweep may have moved the row
+                // behind it; only a sweep that starts later must find it.
+                let moved_during = call.exempt_since.is_some_and(|at| at > sweep_started_at);
+                if ledger.contains(id)
+                    || call.completed_at > sweep_started_at
+                    || moved_during
+                    || held(call)
+                {
+                    continue;
+                }
+                let row: (i64, String, i64) = self
+                    .writer
+                    .query_row(
+                        "SELECT rowid,type,time_updated FROM session_message WHERE id=?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+                self.fail(&format!(
+                    "(a) {id} finished at {} and a sweep that started at {sweep_started_at} \
+                     completed without recording it; row (rowid, type, updated) {row:?}, \
+                     cursor (lower, floor) {:?}, max rowid {}, probe {:?}",
+                    call.completed_at,
+                    self.cursor(),
+                    self.store_count("SELECT MAX(rowid) FROM session_message", []),
+                    self.probe(),
+                ));
+            }
+            self.calls.retain(|id, call| {
+                let keep = !ledger.contains(id);
+                if !keep {
+                    let delay = self.drains - call.since_drain;
+                    self.stats.max_record_delay = self.stats.max_record_delay.max(delay);
+                }
+                keep
+            });
+        }
+
+        fn finish(&mut self, id: String, exempt: bool) {
+            let exempt_since = (exempt || self.moved_open.contains_key(&id)).then_some(self.now);
+            self.calls.insert(
+                id,
+                Call {
+                    completed_at: self.now,
+                    since_drain: self.drains,
+                    exempt_since,
+                },
+            );
+        }
+
+        fn mutate(&mut self) {
+            let now = self.now;
+            match self.rng.below(100) {
+                0..=29 => {
+                    let rows = if self.rng.chance(15) {
+                        PAGE as u64 * 2 + self.rng.below(PAGE as u64 * 4)
+                    } else {
+                        1 + self.rng.below(6)
+                    };
+                    for _ in 0..rows {
+                        self.insert("user", now, "{}");
+                    }
+                }
+                30..=49 => {
+                    let id = self.insert("assistant", now, &payload(now, None));
+                    self.open.push(id);
+                }
+                50..=61 => {
+                    let id = self.insert("assistant", now, &payload(now, Some(now)));
+                    self.finish(id, false);
+                }
+                62..=83 => {
+                    if !self.open.is_empty() {
+                        let index = usize::try_from(self.rng.below(self.open.len() as u64)).unwrap();
+                        let id = self.open.swap_remove(index);
+                        let changed = self
+                            .writer
+                            .execute(
+                                "UPDATE session_message SET time_updated=?1,
+                                 data=json_set(data,'$.time.completed',?1) WHERE id=?2",
+                                params![now, id],
+                            )
+                            .unwrap();
+                        assert_eq!(changed, 1);
+                        self.trace(|| format!("complete {id} in place"));
+                        self.finish(id, false);
+                    }
+                }
+                84..=88 => {
+                    // Rewrite a user row into a finished call. The module
+                    // keeps no state for user rows, so only a later sweep
+                    // can see this.
+                    let row: Option<(i64, String)> = self
+                        .writer
+                        .query_row(
+                            "SELECT rowid,id FROM session_message WHERE type='user'
+                             AND rowid>(SELECT MIN(rowid) FROM session_message)
+                             ORDER BY rowid LIMIT 1 OFFSET ?1",
+                            [i64::try_from(self.rng.below(u64::try_from(HISTORY).unwrap())).unwrap()],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()
+                        .unwrap();
+                    if let Some((rowid, id)) = row {
+                        self.writer
+                            .execute(
+                                "UPDATE session_message SET type='assistant',time_updated=?1,data=?2
+                                 WHERE rowid=?3",
+                                params![now, payload(now - 1_000, Some(now)), rowid],
+                            )
+                            .unwrap();
+                        self.trace(|| format!("rewrite user row {id} at {rowid}"));
+                        self.finish(id, true);
+                    }
+                }
+                89..=91 => {
+                    self.trace(|| "restart".into());
+                    self.restarted_at = now;
+                    self.disturbed_at = now;
+                    self.reader = Self::open_reader(self.lane, &self.home);
+                    self.sweep = None;
+                }
+                92 => {
+                    if self.rng.chance(20) {
+                        self.compact();
+                    }
+                }
+                93..=96 => {
+                    if self.lane == Lane::Declared {
+                        let target: Option<String> = self
+                            .writer
+                            .query_row(
+                                "SELECT id FROM session_message WHERE type='assistant'
+                                 ORDER BY rowid DESC LIMIT 1 OFFSET ?1",
+                                [i64::try_from(self.rng.below(8)).unwrap()],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .unwrap();
+                        if let Some(step) = target {
+                            self.trace(|| format!("payer record for {step}"));
+                            self.state
+                                .ordered_write(|tx| {
+                                    tx.execute(
+                                        "INSERT INTO thalamus_payer_record
+                                         (attempt_id,seq,incarnation,harness,session,request_kind,
+                                          step_ref,recorded_at_ms,provider,model,charge_basis,
+                                          auth_selection,account_ref)
+                                         SELECT ?1,1,'first','opencode','session','main',?1,?2,
+                                                'openai','m','subscription_included','vault-login','acct'
+                                         WHERE NOT EXISTS (SELECT 1 FROM thalamus_payer_record
+                                                           WHERE attempt_id=?1)",
+                                        params![step, now],
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    Ok(((), true))
+                                })
+                                .unwrap();
+                        }
+                    }
+                }
+                _ => {
+                    if self.lane == Lane::User {
+                        self.fast();
+                    }
+                }
+            }
+            self.check_gate();
+        }
+
+        /// Delete some user rows and renumber every row in order, keeping
+        /// the first row, as an offline compaction might.
+        fn compact(&mut self) {
+            let salt = self.rng.below(5);
+            self.trace(|| format!("compact with salt {salt}"));
+            self.disturbed_at = self.now;
+            self.writer
+                .execute_batch(&format!(
+                    "BEGIN;
+                     DELETE FROM session_message WHERE type='user'
+                        AND rowid>(SELECT MIN(rowid) FROM session_message)
+                        AND (rowid*7+{salt}) % 5 = 0;
+                     CREATE TEMP TABLE kept AS SELECT * FROM session_message ORDER BY rowid;
+                     DELETE FROM session_message;
+                     INSERT INTO session_message SELECT * FROM kept ORDER BY rowid;
+                     DROP TABLE kept;
+                     COMMIT;"
+                ))
+                .unwrap();
+            for call in self.calls.values_mut() {
+                // The latest untracked change is the one a later sweep must
+                // start after, even for a call already exempt.
+                call.exempt_since = Some(self.now);
+            }
+            for id in &self.open {
+                self.moved_open.insert(id.clone(), self.now);
+            }
+            // Renumbered rowids invalidate the mark the running sweep began
+            // with, so its drains are bounded as for an unmarked sweep.
+            if let Some(sweep) = &mut self.sweep {
+                sweep.mark = None;
+            }
+        }
+
+        fn fast(&mut self) {
+            let Reader::User(source) = &self.reader else {
+                return;
+            };
+            let looked_up = source.sweep_probe().open as u64;
+            let outcome = source
+                .drain_in_lane(&self.state, self.now, &STOP, DrainMode::Fast)
+                .unwrap_or_else(|error| self.fail(&format!("fast drain failed: {error:?}")));
+            let bound = TAIL_STEPS_PER_ROW * (PAGE as u64 + looked_up) + 5_000;
+            self.stats.max_tail_steps = self.stats.max_tail_steps.max(outcome.cost.vm_steps);
+            self.trace(|| format!("fast: recorded {}, {:?}", outcome.recorded, source.sweep_probe()));
+            if outcome.cost.vm_steps > bound {
+                self.fail(&format!("(d) a fast drain took {} SQLite steps", outcome.cost.vm_steps));
+            }
+            self.ledger();
+            self.check_gate();
+        }
+
+        fn maintenance(&mut self) {
+            let before = self.probe();
+            let (lower, floor) = self.cursor();
+            let stored_mark = self.stored_mark();
+            let assistants_above_floor = self.store_count(
+                "SELECT COUNT(*) FROM session_message WHERE type='assistant' AND rowid>=?1",
+                [floor.unwrap_or(0)],
+            );
+            match &self.reader {
+                Reader::User(source) => {
+                    source
+                        .drain(&self.state, self.now, &STOP)
+                        .unwrap_or_else(|error| self.fail(&format!("drain failed: {error:?}")));
+                }
+                Reader::Declared(source) => {
+                    let problem = source
+                        .drain_for_health(&self.state, self.now, &STOP)
+                        .unwrap_or_else(|error| self.fail(&format!("drain failed: {error:?}")));
+                    if let Some(problem) = problem {
+                        self.fail(&format!("declared drain reported {problem}"));
+                    }
+                }
+            }
+            self.drains += 1;
+            let after = self.probe().expect("a drained folder has a reader");
+            self.trace(|| format!("maintenance: {after:?}"));
+            let steps = after.vm_steps;
+            self.stats.max_maintenance_steps = self.stats.max_maintenance_steps.max(steps);
+            let tail = before.is_some_and(|b| !b.in_sweep && b.last_full == after.last_full)
+                && !after.in_sweep;
+            let limit = if tail {
+                TAIL_STEPS_PER_ROW * (PAGE as u64 + before.map_or(0, |b| b.open as u64)) + 5_000
+            } else {
+                VM_BUDGET + DRAIN_OVERSHOOT
+            };
+            if steps > limit {
+                self.fail(&format!("(d) a maintenance drain took {steps} SQLite steps"));
+            }
+            let started = before.is_none_or(|b| !b.in_sweep)
+                && (after.in_sweep || before.is_none_or(|b| b.last_full != after.last_full));
+            if started {
+                self.stats.sweeps += 1;
+                self.sweep = Some(Sweep {
+                    started_at: self.now,
+                    start_drain: self.drains,
+                    // A sweep still running after its first drain shows the
+                    // mark the reader validated; a one-drain sweep needs none.
+                    mark: if after.in_sweep {
+                        after.verified
+                    } else {
+                        stored_mark
+                    },
+                    lower,
+                    assistants_above_floor,
+                });
+            }
+            if !after.in_sweep {
+                if let Some(sweep) = self.sweep.take() {
+                    self.sweep_completed(&sweep);
+                }
+            }
+            self.ledger();
+            self.check_gate();
+            self.check_publish();
+        }
+
+        /// (e): once every call that finished before the last completed
+        /// sweep started is recorded, and nothing the module could not track
+        /// has happened since, the gate passes through that sweep's start
+        /// within a bounded number of drains outside sweeps, however many
+        /// rows keep arriving. The bound allows the tail to read, a page per
+        /// drain, the rows above the sweep's mark.
+        fn check_publish(&mut self) {
+            let Some((started, mark)) = self.last_sweep else {
+                return;
+            };
+            let ledger = self.ledger();
+            let probe = self.probe();
+            let covered = self.disturbed_at < started
+                && self.open.is_empty()
+                && self.moved_open.is_empty()
+                && probe.is_some_and(|probe| probe.waiting == 0)
+                && self.calls.iter().all(|(id, call)| {
+                    ledger.contains(id) || call.exempt_since.is_some() || call.completed_at >= started
+                });
+            if !covered {
+                self.covered_since = None;
+                return;
+            }
+            if probe.is_some_and(|probe| probe.in_sweep) {
+                // A running sweep may withhold the cutoff until it completes.
+                return;
+            }
+            let since = *self.covered_since.get_or_insert(self.drains);
+            self.stats.covered_checks += 1;
+            if self.gate_passes(started) {
+                self.stats.max_publish_delay = self.stats.max_publish_delay.max(self.drains - since);
+                return;
+            }
+            let max: i64 = self.store_count("SELECT COALESCE(MAX(rowid),0) FROM session_message", []);
+            let page = i64::try_from(PAGE).unwrap();
+            let allowed = 3 + (max - mark).max(0) / page + 1;
+            if self.drains - since > allowed {
+                self.fail(&format!(
+                    "(e) the last sweep started at {started} and every call before it is \
+                     recorded, but after {} drains the gate still does not pass through it \
+                     (mark {mark}, max rowid {max}, probe {probe:?})",
+                    self.drains - since
+                ));
+            }
+        }
+
+        fn sweep_completed(&mut self, sweep: &Sweep) {
+            self.last_sweep = Some((sweep.started_at, self.stored_mark().unwrap_or(0)));
+            self.covered_since = None;
+            self.stats.completed_sweeps += 1;
+            self.check_records(sweep.started_at);
+            for call in self.calls.values_mut() {
+                if call.exempt_since.is_some_and(|at| at <= sweep.started_at) {
+                    call.exempt_since = None;
+                }
+            }
+            self.moved_open.retain(|_, at| *at > sweep.started_at);
+            let drains = self.drains - sweep.start_drain + 1;
+            let max: i64 = self.store_count("SELECT COALESCE(MAX(rowid),0) FROM session_message", []);
+            let page = i64::try_from(PAGE).unwrap();
+            let ceil = |rows: i64, per: i64| (rows.max(0) + per - 1) / per;
+            // Without a mark every window is new: one window per drain in
+            // each of the three passes, plus pages of rows to read.
+            let unmarked_bound = HISTORY_SWEEP_DRAINS + 3 * ceil(max, WINDOW) + 3 * ceil(max, page);
+            if drains > unmarked_bound {
+                self.fail(&format!("a sweep took {drains} drains over {max} rowids"));
+            }
+            let Some(mark) = sweep.mark else {
+                return;
+            };
+            let changed = self.store_count(
+                "SELECT COUNT(*) FROM session_message WHERE time_updated>=?1",
+                [sweep.lower],
+            );
+            let bound = HISTORY_SWEEP_DRAINS
+                + 3 * ceil(max - mark, WINDOW)
+                + 2 * ceil(changed, page)
+                + ceil(sweep.assistants_above_floor, page);
+            self.stats.marked_sweeps += 1;
+            self.stats.max_marked_sweep_drains = self.stats.max_marked_sweep_drains.max(drains);
+            self.stats.max_history_part = self
+                .stats
+                .max_history_part
+                .max(drains - (bound - HISTORY_SWEEP_DRAINS));
+            if drains > bound {
+                self.fail(&format!(
+                    "(c) a sweep from mark {mark} took {drains} drains, over its bound {bound} \
+                     (max rowid {max}, {changed} changed rows, {} assistant rows above the floor)",
+                    sweep.assistants_above_floor
+                ));
+            }
+        }
+
+        fn run(mut self) -> Stats {
+            for step in 0..TICKS {
+                self.step = step;
+                self.now += MIN_TICK + i64::try_from(self.rng.below(5)).unwrap() * 60_000;
+                for _ in 0..self.rng.below(4) {
+                    self.mutate();
+                }
+                if self.lane == Lane::User {
+                    for _ in 0..self.rng.below(3) {
+                        self.fast();
+                    }
+                }
+                if self.late_rows {
+                    // The scheduler reads the fast lane and drains maintenance
+                    // on different ticks; a call can finish in between.
+                    let now = self.now;
+                    let id = self.insert("assistant", now, &payload(now - 1_000, Some(now)));
+                    self.finish(id, false);
+                }
+                self.maintenance();
+            }
+            self.stats
+        }
+    }
+
+    pub(super) fn run_seed(lane: Lane, seed: u64) -> Stats {
+        opencode_v2::set_sweep_limits_for_tests(Some((WINDOW, VM_BUDGET)));
+        set_page_limits_for_tests(Some((PAGE, SEED_ROWS)));
+        let stats = World::new(lane, seed).run();
+        opencode_v2::set_sweep_limits_for_tests(None);
+        set_page_limits_for_tests(None);
+        stats
+    }
+
+    pub(super) fn run_seeds(lane: Lane, default: std::ops::Range<u64>) {
+        let seeds = std::env::var("ASTROCYTE_V2_ORACLE_SEEDS")
+            .ok()
+            .and_then(|range| {
+                let (first, end) = range.split_once("..")?;
+                Some(first.parse().ok()?..end.parse().ok()?)
+            })
+            .unwrap_or(default);
+        let count = seeds.end - seeds.start;
+        let mut total = Stats::default();
+        for seed in seeds {
+            let stats = run_seed(lane, seed);
+            total.sweeps += stats.sweeps;
+            total.completed_sweeps += stats.completed_sweeps;
+            total.marked_sweeps += stats.marked_sweeps;
+            total.max_marked_sweep_drains =
+                total.max_marked_sweep_drains.max(stats.max_marked_sweep_drains);
+            total.max_history_part = total.max_history_part.max(stats.max_history_part);
+            total.max_maintenance_steps =
+                total.max_maintenance_steps.max(stats.max_maintenance_steps);
+            total.max_tail_steps = total.max_tail_steps.max(stats.max_tail_steps);
+            total.max_record_delay = total.max_record_delay.max(stats.max_record_delay);
+            total.covered_checks += stats.covered_checks;
+            total.max_publish_delay = total.max_publish_delay.max(stats.max_publish_delay);
+            total.late_row_seeds += stats.late_row_seeds;
+        }
+        eprintln!("OpenCode 2 oracle, {lane:?} lane: {count} seeds passed, {total:?}");
+    }
+}
+
+#[test]
+fn v2_oracle_user_store_random_interleavings() {
+    oracle::run_seeds(oracle::Lane::User, 0..150);
+}
+
+#[test]
+fn v2_oracle_declared_store_random_interleavings() {
+    oracle::run_seeds(oracle::Lane::Declared, 0..150);
+}
+
+/// Found by the oracle: a burst of appends larger than a tail page left the
+/// tail short of the newest rowid while the last sweep's pending flag was
+/// clear, so the multiplier gate passed with a finished call unread.
+#[test]
+fn v2_oracle_seed_9_tail_burst_keeps_the_source_pending() {
+    oracle::run_seed(oracle::Lane::User, 9);
+}
+
+/// Found by the oracle: a sweep completed on a drain that had not read rows
+/// appended while it ran, one holding a finished call, yet its own commit
+/// cleared the pending flag, so the multiplier gate passed with that call
+/// unread.
+#[test]
+fn v2_oracle_seed_2877_sweep_commit_keeps_newer_rows_pending() {
+    oracle::run_seed(oracle::Lane::User, 2877);
+}
+
+/// Found by the oracle: a sweep that met a call in flight, or a row that
+/// changed while it ran, never let the tail publish its start as the cutoff,
+/// even after the tail had read those rows and every newer one, so the gate
+/// stayed closed until a sweep that met neither.
+#[test]
+fn v2_oracle_seed_159_tail_publishes_after_changed_rows_are_read() {
+    oracle::run_seed(oracle::Lane::User, 159);
+}
