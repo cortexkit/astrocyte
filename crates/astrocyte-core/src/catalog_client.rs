@@ -1058,9 +1058,9 @@ mod tests {
         assert_eq!(CatalogClient::discover_history_start_ms(&covered), Ok(64));
 
         // A producer older than protocol 0.14 refuses the probe as bad_request
-        // with the same boundary sentence. That is the deployed contract of
-        // that producer, so it discovers -- this arm crash-looped production
-        // when it was written as a refusal. Only a bad_request with NO
+        // with the same boundary sentence. That is how such a producer states
+        // its boundary, so discovery accepts it; treating it as a failure would
+        // stop startup against that producer. Only a bad_request with NO
         // boundary in it is malformed on our side.
         let legacy = FakeConnection::new(64, BTreeMap::new()).with_boundary_code("bad_request");
         assert_eq!(CatalogClient::discover_history_start_ms(&legacy), Ok(64));
