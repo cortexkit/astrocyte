@@ -138,8 +138,9 @@ rowid windows, seeking past gaps rather than scanning the unindexed timestamp
 range for each payload page. An unchanged timestamp cursor needs no second
 catch-up walk: changes at or above it remain visible on the next sweep. A sweep
 over already read history can process several windows per drain. It stops
-starting windows after three million SQLite VM steps and still observes the
-payload page limit. First reads and missing-floor replays keep the tighter
+starting windows once the drain has spent about three million SQLite
+bytecode steps (SQLite's own count of executed instructions, a measure of
+query work) and still observes the payload page limit. First reads and missing-floor replays keep the tighter
 window bounds.
 
 Codex `.jsonl.zst` archives are immutable snapshots, not appendable streams.
