@@ -137,11 +137,12 @@ The sweep lists current keys and malformed timestamps together in bounded
 rowid windows, seeking past gaps rather than scanning the unindexed timestamp
 range for each payload page. An unchanged timestamp cursor needs no second
 catch-up walk: changes at or above it remain visible on the next sweep. A sweep
-over already read history can process several windows per drain. It stops
-starting windows once the drain has spent about three million SQLite
-bytecode steps (SQLite's own count of executed instructions, a measure of
-query work) and still observes the payload page limit. First reads and missing-floor replays keep the tighter
-window bounds.
+can process several windows per drain through the previous completed sweep's
+rowid high water, even when the store keeps growing. It stops starting windows
+once the drain has spent about three million SQLite bytecode steps (SQLite's
+own count of executed instructions) and still observes the payload page limit.
+Rows beyond the previous high water keep the tighter window bounds, as do
+first reads and missing-floor replays. The tail still reads newly appended rows.
 
 Codex `.jsonl.zst` archives are immutable snapshots, not appendable streams.
 After a verified read, unchanged size, modification time and file identity skip

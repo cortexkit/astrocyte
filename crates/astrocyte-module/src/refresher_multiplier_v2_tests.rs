@@ -79,16 +79,8 @@ fn v2_bounded_drain_waits_for_older_pending_usage() {
     );
 }
 
-#[test]
-fn v2_maintenance_sweep_does_not_make_provider_day_ineligible() {
-    use crate::refresher::opencode_v2_source::tests::consumed_sweep_fixture;
-
-    let directory = tempfile::tempdir().unwrap();
-    let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
-    let fusiform = FakeFusiform::new(false);
-    install_catalog(&state, &fusiform);
-    seed_usage_with(&state, false);
+fn seed_sweep_plan_calls(state: &SharedState) {
+    seed_usage_with(state, false);
     state
         .ordered_write(|tx| {
             for index in 0..40 {
@@ -116,17 +108,41 @@ fn v2_maintenance_sweep_does_not_make_provider_day_ineligible() {
             Ok(((), true))
         })
         .unwrap();
-    let (_store, source) = consumed_sweep_fixture(&state, 500_000, DAY_START);
+}
+
+fn sweep_day_report(state: &SharedState) -> serde_json::Value {
+    let report = crate::ops::dispatch(
+        state,
+        crate::ops::OP_MULTIPLIER_REPORT,
+        json!({"from_ms": DAY_START - 1, "to_ms": DAY_START + 1}),
+    )
+    .unwrap();
+    assert_eq!(report["series"].as_array().unwrap().len(), 1);
+    report["series"][0].clone()
+}
+
+#[test]
+fn v2_maintenance_sweep_does_not_make_provider_day_ineligible() {
+    use crate::refresher::opencode_v2_source::tests::consumed_sweep_fixture;
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state, &directory);
+    let fusiform = FakeFusiform::new(false);
+    install_catalog(&state, &fusiform);
+    seed_sweep_plan_calls(&state);
+    let (_store, source) = consumed_sweep_fixture(&state, 500_000, DAY_START - 120_000);
 
     let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
     let stop = AtomicBool::new(false);
     let mut stage = MultiplierStage::new(Some(fusiform));
     // Finish the seed's overlap check before testing a maintenance-only pass.
+    let previous_sweep_start = DAY_START + 60_000;
     source.require_full_pass();
     for _ in 0..10 {
         assert_eq!(
             source
-                .drain(&state, DAY_START + 60_000, &stop)
+                .drain(&state, previous_sweep_start, &stop)
                 .unwrap()
                 .recorded,
             0
@@ -139,16 +155,12 @@ fn v2_maintenance_sweep_does_not_make_provider_day_ineligible() {
     let page = source.drain(&state, deadline, &stop).unwrap();
     assert_eq!(page.recorded, 0);
     assert!(!source.full_pass_reached_high_water());
-    assert_eq!(page.multiplier_covered_through_ms, Some(deadline));
+    assert_eq!(
+        page.multiplier_covered_through_ms,
+        Some(previous_sweep_start)
+    );
     stage.tick(&state, false, deadline);
-    let report = crate::ops::dispatch(
-        &state,
-        crate::ops::OP_MULTIPLIER_REPORT,
-        json!({"from_ms": DAY_START - 1, "to_ms": DAY_START + 1}),
-    )
-    .unwrap();
-    assert_eq!(report["series"].as_array().unwrap().len(), 1);
-    let row = &report["series"][0];
+    let row = sweep_day_report(&state);
     assert_eq!(row["api_nanos"], 400_000_000);
     assert!(row["eligibility_reasons"]
         .as_array()
@@ -164,6 +176,183 @@ fn v2_maintenance_sweep_does_not_make_provider_day_ineligible() {
         (&json!(true), &json!([]), &json!([])),
         "an unfinished maintenance sweep must not block an otherwise eligible day"
     );
+}
+
+#[test]
+fn multiplier_cutoff_waits_for_in_place_completion_in_unscanned_window() {
+    sweep_day_with_in_place_completion(false);
+}
+
+#[test]
+#[ignore = "synthetic provider-day hold measurement, run explicitly"]
+fn v2_maintenance_sweep_measures_provider_day_hold_with_appends() {
+    sweep_day_with_in_place_completion(true);
+}
+
+fn sweep_day_with_in_place_completion(append_each_drain: bool) {
+    use crate::refresher::harness_drain::HarnessSource;
+    use crate::refresher::opencode_thalamus_source::OpenCodeThalamusSource;
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state, &directory);
+    let fusiform = FakeFusiform::new(false);
+    install_catalog(&state, &fusiform);
+    seed_sweep_plan_calls(&state);
+
+    let home = std::fs::canonicalize(directory.path()).unwrap();
+    let roots = home.join("cortexkit/thalamus-harness/opencode-sessions");
+    let folder = roots.join("session");
+    std::fs::create_dir_all(&folder).unwrap();
+    let declare = |status, done_at_ms| {
+        std::fs::write(
+            roots.join("roots.json"),
+            json!({"version": 1, "roots": [{"path": folder, "session_ref": "session",
+                "owner_principal": "owner", "state": status, "done_at_ms": done_at_ms}]})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    declare("active", None);
+    let db = rusqlite::Connection::open(folder.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,path TEXT);
+         CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,
+             type TEXT NOT NULL,seq INTEGER NOT NULL,time_created INTEGER NOT NULL,
+             time_updated INTEGER NOT NULL,data TEXT NOT NULL);",
+    )
+    .unwrap();
+    let created = DAY_START - 3 * 3_600_000;
+    db.execute(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<500000)
+         INSERT INTO session_message SELECT 'user-'||x,'session','user',x,?1,?1,'{}' FROM n",
+        [created],
+    )
+    .unwrap();
+    let source = OpenCodeThalamusSource::from_data_home(home);
+    let stop = AtomicBool::new(false);
+    let drain = |tick| assert_eq!(source.drain_for_health(&state, tick, &stop).unwrap(), None);
+    let runtime = || {
+        state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT pending_unknown,multiplier_covered_through_ms FROM source_runtime
+             WHERE source_key='opencode-thalamus'",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    };
+    let settled = DAY_START - 60_000;
+    // The cold seed takes tight windows. Keep its clock fixed so no new sweep
+    // starts before the rewrite, even after the seed reaches the high water.
+    for _ in 0..500 {
+        drain(DAY_START - 3_600_000);
+    }
+    let floor = state
+        .with_conn(|conn| {
+            conn.query_row(
+        "SELECT open_row_floor FROM declared_store_cursor WHERE source_key='opencode-thalamus'",
+        [], |row| row.get::<_, Option<i64>>(0),
+    ).map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(floor, Some(500_000));
+
+    // Settlement rewrites a history row without changing the rowid high water.
+    let step = "user-450000";
+    let data = json!({"type":"assistant", "agent":"build", "finish":"stop",
+        "model":{"providerID":"openai", "id":"m"}, "tokens":{"input":1000},
+        "time":{"created":created, "completed":settled}});
+    assert_eq!(
+        db.execute(
+            "UPDATE session_message SET type='assistant',time_updated=?1,data=?2 WHERE id=?3",
+            params![settled, data.to_string(), step],
+        )
+        .unwrap(),
+        1
+    );
+    state
+        .ordered_write(|tx| {
+            tx.execute(
+                "INSERT INTO thalamus_payer_session VALUES ('opencode','session','owner',0)",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "INSERT INTO thalamus_payer_record
+                (attempt_id,seq,incarnation,harness,session,request_kind,step_ref,
+                 recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref)
+             VALUES (?1,1,'first','opencode','session','main',?1,?2,
+                     'openai','m','subscription_included','vault-login','acct')",
+                params![step, settled],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(((), true))
+        })
+        .unwrap();
+    let recorded = || {
+        state.with_conn(|conn| conn.query_row(
+        "SELECT COUNT(*) FROM usage_event WHERE producer_ref=?1 AND charge_basis='subscription_included'",
+        [step], |row| row.get::<_, i64>(0),
+    ).map_err(|error| error.to_string())).unwrap()
+    };
+
+    if !append_each_drain {
+        declare("done", Some(settled));
+    }
+    let append = |tick| {
+        if append_each_drain {
+            db.execute(
+                "INSERT INTO session_message VALUES (?1,'session','user',?2,?2,?2,'{}')",
+                params![format!("append-{tick}"), tick],
+            )
+            .unwrap();
+        }
+    };
+    let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
+    append(deadline);
+    drain(deadline);
+    assert_eq!(
+        recorded(),
+        0,
+        "the first drain has not read the rewritten call"
+    );
+    let (pending, cutoff) = runtime();
+    assert!(pending);
+    let mut stage = MultiplierStage::new(Some(fusiform));
+    stage.tick(&state, false, deadline);
+    let row = sweep_day_report(&state);
+    assert_eq!(
+        row["source_backlog"],
+        json!(["opencode-thalamus"]),
+        "cutoff: {cutoff:?}"
+    );
+    assert_eq!(row["routing_eligible"], false);
+    assert_eq!(row["api_nanos"], 400_000_000);
+
+    for minute in 1..10 {
+        let tick = deadline + minute * 60_000;
+        append(tick);
+        drain(tick);
+        let (pending, cutoff) = runtime();
+        if !pending {
+            assert_eq!(recorded(), 1);
+            stage.tick(&state, false, tick);
+            let latest = sweep_day_report(&state);
+            assert_eq!(latest["source_backlog"], json!([]));
+            assert_eq!(latest["routing_eligible"], true);
+            assert_eq!(latest["api_nanos"], 410_000_000);
+            eprintln!(
+                "provider-day (append each drain: {append_each_drain}) held for {minute} minutes after the source wait deadline"
+            );
+            return;
+        }
+        assert!(cutoff.is_none_or(|cutoff| cutoff < DAY_START));
+    }
+    panic!("provider-day still held after ten maintenance drains");
 }
 
 #[test]

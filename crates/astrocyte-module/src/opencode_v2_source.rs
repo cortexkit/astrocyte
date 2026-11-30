@@ -13,7 +13,9 @@ use astrocyte_readers::read_io;
 use astrocyte_readers::sessions::opencode::{
     OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost, OpenCodeTailRequest,
 };
-use astrocyte_readers::sessions::opencode_v2::{self, Page, SessionPolicy, TailReader};
+use astrocyte_readers::sessions::opencode_v2::{
+    self, Page, SessionPolicy, SweepCoverage, TailReader,
+};
 
 use super::harness_drain::{self, DrainMode, HarnessSource};
 use super::opencode_source::{
@@ -37,10 +39,12 @@ struct Cache {
     marker_present: bool,
     last_full: Option<i64>,
     swept_max: Option<i64>,
+    completed_sweep_started_at_ms: Option<i64>,
     backlog: bool,
     full_progress: Option<opencode_v2::FullProgress>,
     front: Option<String>,
     tail: Option<i64>,
+    tail_start: Option<i64>,
     open: BTreeMap<i64, i64>,
 }
 
@@ -162,6 +166,7 @@ impl OpenCodeV2Source {
             &self.home,
             None,
             None,
+            None,
             now,
             stop,
             mode,
@@ -274,9 +279,11 @@ impl OpenCodeV2Source {
         if replaced {
             cache.reader = None;
             cache.tail = None;
+            cache.tail_start = None;
             cache.open.clear();
             cache.full_progress = None;
             cache.swept_max = None;
+            cache.completed_sweep_started_at_ms = None;
         }
         let mut full = mode.is_full()
             && (replaced
@@ -367,6 +374,7 @@ impl OpenCodeV2Source {
                     // none of the suspect tail and resolve the durable lineage.
                     extra_cost = page.cost;
                     cache.tail = None;
+                    cache.tail_start = None;
                     cache.open.clear();
                     cache.reader = None;
                     if !mode.is_full() {
@@ -377,21 +385,46 @@ impl OpenCodeV2Source {
                     }
                     full = true;
                     cache.swept_max = None;
+                    cache.completed_sweep_started_at_ms = None;
                     full_page(true, None, None)?
                 }
                 page => page,
             }
         };
-        let Some(mut page) = page else {
+        let Some(page) = page else {
             *cache = Cache::default();
             return self.absent(state, mode);
         };
         if let Some(key) = self.home.runtime_key() {
             mode.ensure_runtime(state, key)?;
         }
-        if !cache.open.is_empty() {
-            page.multiplier_covered_through_ms = None;
-        }
+        // The tail can account for appends, but cannot prove an older row
+        // wasn't rewritten. It never advances a sweep's time cutoff.
+        let swept_through = if page.continuation.is_some() {
+            cache.swept_max
+        } else {
+            Some(page.through_rowid)
+        };
+        let newest_read = swept_through.is_some_and(|through| {
+            through >= page.max_rowid
+                || (cache.front == page.front_id
+                    && cache.tail_start.is_some_and(|start| start <= through)
+                    && cache.tail.is_some_and(|tail| tail >= page.max_rowid))
+        });
+        let completed_sweep_started_at_ms = match page.sweep_coverage {
+            SweepCoverage::Completed { started_at_ms } if cache.open.is_empty() => {
+                Some(started_at_ms)
+            }
+            _ => None,
+        };
+        let covered_through_ms = if cache.open.is_empty() && newest_read {
+            match page.sweep_coverage {
+                SweepCoverage::Previous => cache.completed_sweep_started_at_ms,
+                _ => completed_sweep_started_at_ms,
+            }
+        } else {
+            None
+        };
         let outcome = commit(
             state,
             &self.home,
@@ -403,6 +436,7 @@ impl OpenCodeV2Source {
                 high_water_ordinal: page.high_water,
                 file_identity: identity.as_deref(),
             }),
+            covered_through_ms,
             now,
             stop,
             mode,
@@ -414,6 +448,7 @@ impl OpenCodeV2Source {
         if full {
             if cache.front != page.front_id {
                 cache.tail = None;
+                cache.tail_start = None;
                 cache.open.clear();
                 cache.reader = None;
             }
@@ -422,9 +457,11 @@ impl OpenCodeV2Source {
             cache.backlog = cache.full_progress.is_some();
             if !cache.backlog {
                 cache.last_full = Some(now);
-                cache.swept_max = (page.consumed == page.high_water).then_some(page.through_rowid);
+                cache.swept_max = page.reached_sweep_high_water.then_some(page.through_rowid);
+                cache.completed_sweep_started_at_ms = completed_sweep_started_at_ms;
             }
         } else {
+            cache.tail_start.get_or_insert(page.start_rowid);
             cache.tail = Some(page.through_rowid);
             for rowid in pending {
                 cache.open.remove(&rowid);
@@ -440,7 +477,7 @@ impl OpenCodeV2Source {
         }
         let mut outcome = outcome;
         outcome.multiplier_unread = if full {
-            cache.backlog || page.consumed < page.high_water || page.through_rowid < page.max_rowid
+            cache.backlog || !page.reached_sweep_high_water || !newest_read
         } else {
             page.through_rowid < page.max_rowid
         };
@@ -507,6 +544,7 @@ fn commit(
     home: &CursorHome,
     page: Option<&Page>,
     cursor: Option<PageCursor<'_>>,
+    covered_through_ms: Option<i64>,
     now: i64,
     stop: &AtomicBool,
     mode: DrainMode,
@@ -615,10 +653,10 @@ fn commit(
                     tx,
                     page.open_row_floor,
                     page.open_row_floor_id.as_deref(),
-                    page.multiplier_covered_through_ms,
+                    covered_through_ms,
                 )
                 .map_err(|e| e.to_string())?;
-                outcome.multiplier_covered_through_ms = page.multiplier_covered_through_ms;
+                outcome.multiplier_covered_through_ms = covered_through_ms;
             }
         }
         if cursor.is_none()
@@ -1033,30 +1071,58 @@ pub(crate) mod tests {
     #[test]
     fn v2_maintenance_sweep_drains_do_not_grow_with_consumed_history() {
         for user_rows in [100_000, 200_000] {
-            let steps = consumed_sweep_steps(user_rows);
-            assert!(
-                steps.len() <= 10,
-                "{user_rows} user rows: {} drains",
-                steps.len()
-            );
+            consumed_sweep_steps(user_rows, |_| false, 10);
+        }
+    }
+
+    #[test]
+    fn v2_maintenance_sweep_after_one_append_stays_bounded() {
+        for user_rows in [100_000, 200_000] {
+            consumed_sweep_steps(user_rows, |minute| minute == 0, 10);
+        }
+    }
+
+    #[test]
+    fn v2_maintenance_sweep_with_append_each_drain_stays_bounded() {
+        for user_rows in [100_000, 200_000] {
+            consumed_sweep_steps(user_rows, |_| true, 10);
         }
     }
 
     #[test]
     #[ignore = "synthetic million-row maintenance measurement, run explicitly"]
     fn v2_maintenance_sweep_million_row_measurement() {
-        let steps = consumed_sweep_steps(1_000_000);
-        assert!(steps.len() <= 10);
+        consumed_sweep_steps(1_000_000, |_| false, 5);
+        consumed_sweep_steps(1_000_000, |_| true, 10);
     }
 
-    fn consumed_sweep_steps(user_rows: i64) -> Vec<u64> {
+    fn consumed_sweep_steps(user_rows: i64, append: impl Fn(i64) -> bool, drain_limit: i64) {
         let state = test_state();
         let day_end = FULL_INTERVAL;
-        let (_store, source) = consumed_sweep_fixture(&state, user_rows, day_end);
+        let (store, source) = consumed_sweep_fixture(&state, user_rows, day_end);
+        let writer = Connection::open(store.path().join("opencode.db")).unwrap();
         let mut steps = Vec::new();
+        let mut fast_steps = Vec::new();
         let mut pending_drains = 0;
-        for minute in 0..256 {
+        let mut appended = 0;
+        for minute in 0..drain_limit {
             let tick = day_end + FULL_INTERVAL + (minute + 1) * 60_000;
+            let append_call = append(minute);
+            if append_call {
+                let at = tick - 2;
+                insert(
+                    &writer,
+                    &format!("sweep-append-{minute}"),
+                    at,
+                    &payload(at, true),
+                );
+                let fast = source
+                    .drain_in_lane(&state, tick, &STOP, DrainMode::Fast)
+                    .unwrap();
+                assert_eq!(fast.recorded, 1);
+                fast_steps.push(fast.cost.vm_steps);
+                appended += 1;
+            }
             let page = source.drain(&state, tick, &STOP).unwrap();
             assert!(page.full);
             assert_eq!(page.recorded, 0);
@@ -1078,16 +1144,29 @@ pub(crate) mod tests {
                 .unwrap();
             pending_drains += usize::from(pending);
             if source.full_pass_reached_high_water() {
+                assert_eq!(
+                    page.multiplier_covered_through_ms,
+                    Some(day_end + FULL_INTERVAL + 60_000),
+                    "the completed snapshot and the fast tail together reach the store's high water"
+                );
                 break;
             }
         }
-        assert!(source.full_pass_reached_high_water());
-        assert_eq!(pending_drains, steps.len() - 1);
         eprintln!(
-            "{user_rows} user rows: {} drains, {pending_drains} pending, SQLite steps {steps:?}",
+            "{user_rows} user rows, {appended} appends: {} drains, {pending_drains} pending, SQLite steps {steps:?}",
             steps.len()
         );
-        steps
+        if !fast_steps.is_empty() {
+            eprintln!("fast lane SQLite steps {fast_steps:?}");
+        }
+        assert!(
+            source.full_pass_reached_high_water(),
+            "{user_rows} user rows: maintenance sweep did not finish within {drain_limit} drains"
+        );
+        assert_eq!(count(&state, "usage_event"), 2 + appended);
+        if appended == 0 {
+            assert_eq!(pending_drains, steps.len() - 1);
+        }
     }
 
     fn restarted_full_pass_cost(history: i64) -> Outcome {

@@ -277,7 +277,8 @@ impl OpenCodeThalamusSource {
         // An unusable roots file may declare a folder the last good list
         // lacks, so its pass cannot release anything.
         let mut complete = declarations_known;
-        let mut multiplier_unread = false;
+        let mut multiplier_pending = false;
+        let mut multiplier_uncovered = false;
         let mut multiplier_covered_through_ms: Option<i64> = None;
         let mut quarantined = 0;
         let mut seen = HashSet::new();
@@ -377,13 +378,14 @@ impl OpenCodeThalamusSource {
                 }) => {
                     complete &= recorded_all;
                     if unread {
+                        multiplier_pending = true;
                         if let Some(cutoff) = covered_through {
                             multiplier_covered_through_ms = Some(
                                 multiplier_covered_through_ms
                                     .map_or(cutoff, |prior| prior.min(cutoff)),
                             );
                         } else {
-                            multiplier_unread = true;
+                            multiplier_uncovered = true;
                         }
                     }
                     quarantined += count;
@@ -432,12 +434,11 @@ impl OpenCodeThalamusSource {
         });
 
         let watermark = complete.then(|| at.saturating_sub(WATERMARK_MARGIN_MS));
+        // Active stores need not finish a sweep for the settlement watermark,
+        // but unread OpenCode 2 rows can still change the multiplier day.
+        let multiplier_pending = !complete || multiplier_pending;
         let multiplier_covered_through_ms = multiplier_covered_through_ms.filter(|_| {
-            !complete
-                && declarations_known
-                && problems.is_empty()
-                && !multiplier_unread
-                && payer_waiting == 0
+            declarations_known && problems.is_empty() && !multiplier_uncovered && payer_waiting == 0
         });
         let mut stopped = false;
         state
@@ -445,7 +446,7 @@ impl OpenCodeThalamusSource {
                 record_pass_in_tx(
                     tx,
                     at,
-                    complete,
+                    multiplier_pending,
                     multiplier_covered_through_ms,
                     stores.as_ref(),
                 )?;
@@ -664,7 +665,7 @@ fn forget_source(state: &SharedState) -> Result<(), String> {
 fn record_pass_in_tx(
     tx: &rusqlite::Transaction<'_>,
     at: i64,
-    complete: bool,
+    multiplier_pending: bool,
     multiplier_covered_through_ms: Option<i64>,
     stores: Option<&HashSet<String>>,
 ) -> Result<(), String> {
@@ -676,7 +677,7 @@ fn record_pass_in_tx(
             params![
                 SOURCE_KEY,
                 at,
-                i64::from(!complete),
+                i64::from(multiplier_pending),
                 multiplier_covered_through_ms
             ],
         )

@@ -343,11 +343,16 @@ Legacy observations without those inputs report null stability diagnostics.
 
 For pools that can be measured, every tracked source must have
 `last_success_ms` at or after the interval end and no backlog that could affect
-the interval. A known backlog always counts. An OpenCode 2 maintenance sweep
-that started at or after the interval end does not count as unknown backlog
-when the reader can confirm it is only rechecking already read history. This
-does not change source health, add new detection for unread tail rows, or exempt
-first reads, missing-floor replays, or tail work already reported as backlog.
+the interval. A known backlog always counts. During an OpenCode 2 maintenance
+sweep, an interval is covered only if it ended by the start of the last
+completed sweep and the reader can account for newer rows with the sweep or
+the rowid tail that reads appends. The tail cannot move the cutoff forward
+because it cannot rule out changes to older rows. An unfinished sweep does not
+advance the cutoff, and first reads and missing-floor replays do not inherit it.
+For declared stores, this backlog is tracked separately from the settlement
+watermark. The next sweep picks up in-place changes made to old rows between
+sweeps, but automatic repair does not revisit a day recorded without a source
+backlog.
 Without a recorded coverage cutoff, unknown backlog still counts. While a source
 is stale or still draining, the
 daily stage retries until two hours after the later of the interval end and
