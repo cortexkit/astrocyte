@@ -308,7 +308,10 @@ jobs:
 
   draft:
     name: Stage and verify release draft
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    # This workflow's only push trigger is a `v*` tag, so a push event is a
+    # tag release; a manual rehearsal is a workflow_dispatch event and never
+    # reaches the draft.
+    if: github.event_name == 'push'
     needs: [gate, verify, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
