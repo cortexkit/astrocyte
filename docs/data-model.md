@@ -484,8 +484,11 @@ A metered event whose model the catalog does not cover is stored `unpriced` with
 `no_catalog_coverage`, including when the catalog refuses the dated read
 without identifying a history boundary. Fusiform can extend its history
 backwards, so `catalog_pre_history` requires a status read in the pricing pass
-or a dated refusal that puts the event before the history start. A cached
-boundary by itself cannot finish the event. The pass checks outside the ledger
+or a dated refusal that puts the event before the history start. Only
+Fusiform's own history-boundary refusal counts: the `no_coverage` code, whose
+stated history start is later than the event's instant. A `bad_request`, or a
+refusal whose text merely mentions a history start, leaves the event queued. A
+cached boundary by itself cannot finish the event. The pass checks outside the ledger
 transaction and can share one `catalog.status` reread across events. If the
 reread fails or spends the pass's time budget, the events stay queued. After a
 successful reread, later passes use dated reads without repeating the status

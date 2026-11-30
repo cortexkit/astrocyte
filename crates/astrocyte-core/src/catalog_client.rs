@@ -545,10 +545,17 @@ impl CatalogClient {
             Ok(response) => response,
             Err(error) => {
                 let kind = RefusalKind::of(&error.code);
-                let boundary = (confirm_pre_history
-                    && matches!(kind, RefusalKind::OutsideCoverage | RefusalKind::Malformed))
-                .then(|| parse_history_start_ms(&error.message))
-                .flatten();
+                // fusiform-protocol carries no structured boundary on a refusal;
+                // the typed boundary exists only on `catalog.status`. So a dated
+                // refusal finishes an event as pre-history only when it is the
+                // history-boundary refusal itself: the `no_coverage` code, with a
+                // stated boundary later than the requested instant. A
+                // `bad_request`, or any other refusal that merely mentions a
+                // history start, says nothing reliable about this request and
+                // leaves the event queued.
+                let boundary = (confirm_pre_history && kind == RefusalKind::OutsideCoverage)
+                    .then(|| parse_history_start_ms(&error.message))
+                    .flatten();
                 if let Some(history_start_ms) =
                     boundary.filter(|&start| at_ms.is_some_and(|at| at < start))
                 {
@@ -1068,6 +1075,45 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn dated_pricing_read_takes_pre_history_only_from_the_boundary_refusal() {
+        // The fake's status omits a typed boundary, so each lookup below reaches
+        // the dated read and its refusal decides the outcome.
+        let boundary = Arc::new(FakeConnection::new(64, BTreeMap::new()));
+        let client = CatalogClient::connect(boundary.clone()).unwrap();
+        assert_eq!(
+            client.get_for_pricing("provider", "model", 10),
+            Ok(CatalogLookup::PreHistory {
+                history_start_ms: 64
+            })
+        );
+
+        // An older producer's bad_request with the same sentence still lets the
+        // probe discover the boundary, but a dated refusal coded as a malformed
+        // request is not the boundary refusal and must not finish the event.
+        let legacy =
+            Arc::new(FakeConnection::new(64, BTreeMap::new()).with_boundary_code("bad_request"));
+        let client = CatalogClient::connect(legacy.clone()).unwrap();
+        let requests_before = legacy.request_count();
+        assert!(matches!(
+            client.get_for_pricing("provider", "model", 10),
+            Err(CatalogClientError::Call(CatalogCallError { code, .. })) if code == "bad_request"
+        ));
+        assert_eq!(legacy.request_count(), requests_before + 1);
+
+        // A no_coverage refusal whose stated start is not after the requested
+        // instant does not place the event before history either.
+        let earlier_text = Arc::new(
+            FakeConnection::new(64, BTreeMap::new())
+                .with_boundary_message("no rate here; fusiform's history begins at 5"),
+        );
+        let client = CatalogClient::connect(earlier_text).unwrap();
+        assert_eq!(
+            client.get_for_pricing("provider", "model", 10),
+            Ok(CatalogLookup::NoCoverage)
+        );
     }
 
     #[test]

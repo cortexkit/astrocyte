@@ -1703,16 +1703,25 @@ pub(super) mod tests {
         rates_version: AtomicUsize,
         status_calls: AtomicUsize,
         refuse_status: AtomicBool,
+        unrelated_refusal_at_ms: Option<i64>,
         rates: LateCatalog,
     }
 
     impl CatalogWithHistoryBoundary {
         fn install(state: &SharedState) -> Arc<Self> {
+            Self::install_with_unrelated_refusal(state, None)
+        }
+
+        fn install_with_unrelated_refusal(
+            state: &SharedState,
+            unrelated_refusal_at_ms: Option<i64>,
+        ) -> Arc<Self> {
             let fake = Arc::new(Self {
                 boundary: AtomicI64::new(500),
                 rates_version: AtomicUsize::new(1),
                 status_calls: AtomicUsize::new(0),
                 refuse_status: AtomicBool::new(false),
+                unrelated_refusal_at_ms,
                 rates: LateCatalog::warming(0),
             });
             let catalog = CatalogClient::connect(fake.clone()).unwrap();
@@ -1747,6 +1756,13 @@ pub(super) mod tests {
             request: CatalogGetRequest,
         ) -> Result<CatalogGetResponse, CatalogCallError> {
             let boundary = self.boundary.load(Ordering::SeqCst);
+            if request.at_ms.is_some() && request.at_ms == self.unrelated_refusal_at_ms {
+                self.rates.calls.fetch_add(1, Ordering::SeqCst);
+                return Err(CatalogCallError {
+                    code: "bad_request".into(),
+                    message: "no rate for anthropic/claude; fusiform's history begins at 600 for another model".into(),
+                });
+            }
             if request.at_ms.is_some_and(|at| at < boundary) {
                 self.rates.calls.fetch_add(1, Ordering::SeqCst);
                 return Err(CatalogCallError {
@@ -1964,6 +1980,42 @@ pub(super) mod tests {
             "expected the dated charge or a queued event; queue={queued:?}, status calls={}, dated calls={}",
             fake.status_calls.load(Ordering::SeqCst),
             fake.rates.calls.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn pricing_does_not_mark_pre_history_from_unrelated_history_text() {
+        let state = test_state();
+        let fake = CatalogWithHistoryBoundary::install_with_unrelated_refusal(&state, Some(400));
+        seed_account_event(&state, "warm-history-check", 200, "metered_api", "claude");
+        assert_eq!(
+            run_pricing_pass(&state, 1_000, &NEVER_STOP).unwrap().priced,
+            1
+        );
+        assert_eq!(fake.rates.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            head(&state, "warm-history-check").reason.as_deref(),
+            Some("catalog_pre_history")
+        );
+
+        fake.boundary.store(300, Ordering::SeqCst);
+        fake.rates_version.store(2, Ordering::SeqCst);
+        let id = "unrelated-history-text";
+        seed_account_event(&state, id, 400, "metered_api", "claude");
+        assert_eq!(queued_event_ids(&state), [id]);
+        let rows_before = priced_charge_rows(&state);
+        let pass = run_pricing_pass(&state, 1_001, &NEVER_STOP);
+        assert_eq!(fake.rates.calls.load(Ordering::SeqCst), 1);
+
+        let added_rows = priced_charge_rows(&state) - rows_before;
+        let stored = (added_rows > 0).then(|| {
+            let head = head(&state, id);
+            (head.outcome, head.reason)
+        });
+        assert_eq!(
+            (queued_event_ids(&state), added_rows, stored),
+            (vec![id.to_string()], 0, None),
+            "an unrelated dated refusal must leave the event queued; pass={pass:?}"
         );
     }
 
