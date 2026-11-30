@@ -28,6 +28,11 @@
 // Run a few thousand seeds before changing the OpenCode 2 reader or the
 // multiplier gate (3,150 per lane passed when this test was written), and add
 // any failing seed as a named regression test, as seeds 9, 159 and 2877 are.
+// Windows CI runs fewer seeds: each seed's SQLite file work there is several
+// times slower, and 24 seeds per lane pushed its job past its time limit. The
+// oracle exercises no platform-specific code, so Linux and macOS CI keep the
+// full default.
+const DEFAULT_SEEDS: std::ops::Range<u64> = if cfg!(windows) { 0..4 } else { 0..24 };
 
 mod oracle {
     use super::*;
@@ -898,12 +903,12 @@ mod oracle {
 
 #[test]
 fn v2_oracle_user_store_random_interleavings() {
-    oracle::run_seeds(oracle::Lane::User, 0..24);
+    oracle::run_seeds(oracle::Lane::User, DEFAULT_SEEDS);
 }
 
 #[test]
 fn v2_oracle_declared_store_random_interleavings() {
-    oracle::run_seeds(oracle::Lane::Declared, 0..24);
+    oracle::run_seeds(oracle::Lane::Declared, DEFAULT_SEEDS);
 }
 
 /// Found by the oracle: a burst of appends larger than a tail page left the
