@@ -23,7 +23,11 @@
 // (d) each drain's SQLite work stays within the configured budget.
 //
 // A failure names the seed. `ASTROCYTE_V2_ORACLE_SEEDS=first..end` replaces
-// the default seed range.
+// the default seed range. The default is kept small because the suite runs on
+// every push: 150 seeds per lane added about nine minutes to the module suite.
+// Run a few thousand seeds before changing the OpenCode 2 reader or the
+// multiplier gate (3,150 per lane passed when this test was written), and add
+// any failing seed as a named regression test, as seeds 9, 159 and 2877 are.
 
 mod oracle {
     use super::*;
@@ -894,12 +898,12 @@ mod oracle {
 
 #[test]
 fn v2_oracle_user_store_random_interleavings() {
-    oracle::run_seeds(oracle::Lane::User, 0..150);
+    oracle::run_seeds(oracle::Lane::User, 0..24);
 }
 
 #[test]
 fn v2_oracle_declared_store_random_interleavings() {
-    oracle::run_seeds(oracle::Lane::Declared, 0..150);
+    oracle::run_seeds(oracle::Lane::Declared, 0..24);
 }
 
 /// Found by the oracle: a burst of appends larger than a tail page left the
