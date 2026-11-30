@@ -281,6 +281,9 @@ mod tests {
                 &FullPageRequest {
                     cursor: Some(cursor),
                     open_row_floor: floor,
+                    open_row_floor_id: None,
+                    cold_start: true,
+                    maintenance_through_rowid: None,
                     progress,
                     limit: LIMIT,
                 },
@@ -381,6 +384,9 @@ mod tests {
                 &FullPageRequest {
                     cursor: Some(cursor),
                     open_row_floor: floor,
+                    open_row_floor_id: None,
+                    cold_start: true,
+                    maintenance_through_rowid: None,
                     progress,
                     limit: 1,
                 },

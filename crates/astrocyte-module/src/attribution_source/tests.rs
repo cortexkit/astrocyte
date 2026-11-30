@@ -247,6 +247,92 @@ async fn attribution_reader_sdk_preserves_target_unavailable() {
     assert!(matches!(result, Err(OpenError::Absent)));
 }
 
+async fn magic_context_route_refusal(code: &str) -> (CallError, usize) {
+    use crate::test_support::{fake_daemon, read_peer_request, HANG_GUARD};
+    use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
+    use subc_transport::{auth::authenticate_server, write_frame};
+
+    let (listener, path, connection) = fake_daemon("attribution-role-not-provided", 51, 52);
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let mut opens = 0;
+    let daemon = async {
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            authenticate_server(
+                &mut stream,
+                &connection.key,
+                &connection.daemon_id,
+                &connection.daemon_ver,
+                HANG_GUARD,
+            )
+            .await
+            .unwrap();
+            let body = ErrorBody::new(code, "magic-context route refused");
+            while let Some(request) = read_peer_request(&mut stream).await {
+                let open: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(open["op"], "route.open");
+                assert_eq!(open["target"]["module_id"], "magic-context");
+                opens += 1;
+                let response = Frame::build_with_version(
+                    request.header.ver,
+                    FrameType::Error,
+                    Flags::new(false, Priority::Passive, false).with_daemon_origin(),
+                    0,
+                    0,
+                    request.header.corr,
+                    serde_json::to_vec(&body).unwrap(),
+                )
+                .unwrap();
+                write_frame(&mut stream, &response).await.unwrap();
+            }
+        };
+        tokio::select! { () = serve => {}, _ = released => {} }
+    };
+    let client = async {
+        let consumer = crate::peer_exchange::PeerAccess::Fixture(path.clone())
+            .connect(HANG_GUARD)
+            .await
+            .unwrap();
+        let publisher = Publisher::MagicContext;
+        let result = open_route(
+            &consumer,
+            RouteTarget::ManagementSurface {
+                module_id: publisher.module().into(),
+            },
+            &publisher.source(),
+            options(),
+        )
+        .await;
+        let _ = release.send(());
+        result
+    };
+    let (_, result) = tokio::time::timeout(HANG_GUARD, async { tokio::join!(daemon, client) })
+        .await
+        .expect("attribution fake daemon did not finish");
+    std::fs::remove_file(path).unwrap();
+    (result.expect_err("route should be refused"), opens)
+}
+
+#[tokio::test]
+async fn mcroute_role_not_provided_is_absent() {
+    let (error, _) = magic_context_route_refusal(error_codes::TARGET_UNAVAILABLE).await;
+    assert_eq!(OpenError::from(error), OpenError::Absent);
+}
+
+#[tokio::test]
+async fn mcroute_role_not_provided_sends_one_wire_open() {
+    let (_, opens) = magic_context_route_refusal(error_codes::TARGET_UNAVAILABLE).await;
+    assert_eq!(opens, 1, "wire route.open requests in one attribution open");
+}
+
+#[tokio::test]
+async fn mcroute_warming_sends_one_open_and_backs_off() {
+    let (error, opens) = magic_context_route_refusal(error_codes::MODULE_WARMING).await;
+    assert_eq!(opens, 1);
+    assert_eq!(OpenError::from(error), OpenError::Absent);
+}
+
 #[test]
 fn event_wakes_attribution_idle_opens_no_routes_and_subject_selects_one_publisher() {
     let state = test_state();

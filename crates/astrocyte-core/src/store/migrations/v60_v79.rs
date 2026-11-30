@@ -727,3 +727,9 @@ WHERE state='built' AND kind=0 AND hour_number IN (
                     AND m.unit='token' AND m.role IN ('cache_write','reasoning'))
 );
 "#;
+
+pub(in crate::store) const V79: &str = r#"
+ALTER TABLE source_runtime ADD COLUMN open_row_floor_id TEXT;
+ALTER TABLE declared_store_cursor ADD COLUMN open_row_floor_id TEXT;
+ALTER TABLE source_runtime ADD COLUMN multiplier_covered_through_ms INTEGER;
+"#;

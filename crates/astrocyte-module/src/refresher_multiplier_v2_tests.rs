@@ -80,6 +80,93 @@ fn v2_bounded_drain_waits_for_older_pending_usage() {
 }
 
 #[test]
+fn v2_maintenance_sweep_does_not_make_provider_day_ineligible() {
+    use crate::refresher::opencode_v2_source::tests::consumed_sweep_fixture;
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state, &directory);
+    let fusiform = FakeFusiform::new(false);
+    install_catalog(&state, &fusiform);
+    seed_usage_with(&state, false);
+    state
+        .ordered_write(|tx| {
+            for index in 0..40 {
+                let id = format!("plan-call-{index}");
+                let at =
+                    DAY_START - (index % 7 + 1) * DAY_MS + ((index / 7) % 4 * 6 + 3) * 3_600_000;
+                tx.execute(
+                    "INSERT INTO usage_event
+                         (event_id,producer,producer_lineage,producer_ref,occurred_at_ms,
+                          recorded_at_ms,provider,model,charge_basis,account_ref)
+                     VALUES (?1,'opencode','lineage',?1,?2,?2,'openai','m',
+                             'subscription_included','acct')",
+                    params![id, at],
+                )
+                .map_err(|error| error.to_string())?;
+                tx.execute(
+                    "INSERT INTO measurement
+                         (event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+                     VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),
+                             'input','token','billed','usage.input',1000,0)",
+                    [id],
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+    let (_store, source) = consumed_sweep_fixture(&state, 500_000, DAY_START);
+
+    let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
+    let stop = AtomicBool::new(false);
+    let mut stage = MultiplierStage::new(Some(fusiform));
+    // Finish the seed's overlap check before testing a maintenance-only pass.
+    source.require_full_pass();
+    for _ in 0..10 {
+        assert_eq!(
+            source
+                .drain(&state, DAY_START + 60_000, &stop)
+                .unwrap()
+                .recorded,
+            0
+        );
+        if source.full_pass_reached_high_water() {
+            break;
+        }
+    }
+    assert!(source.full_pass_reached_high_water());
+    let page = source.drain(&state, deadline, &stop).unwrap();
+    assert_eq!(page.recorded, 0);
+    assert!(!source.full_pass_reached_high_water());
+    assert_eq!(page.multiplier_covered_through_ms, Some(deadline));
+    stage.tick(&state, false, deadline);
+    let report = crate::ops::dispatch(
+        &state,
+        crate::ops::OP_MULTIPLIER_REPORT,
+        json!({"from_ms": DAY_START - 1, "to_ms": DAY_START + 1}),
+    )
+    .unwrap();
+    assert_eq!(report["series"].as_array().unwrap().len(), 1);
+    let row = &report["series"][0];
+    assert_eq!(row["api_nanos"], 400_000_000);
+    assert!(row["eligibility_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|reason| reason == "source_backlog"));
+    assert_eq!(
+        (
+            &row["routing_eligible"],
+            &row["source_backlog"],
+            &row["eligibility_reasons"],
+        ),
+        (&json!(true), &json!([]), &json!([])),
+        "an unfinished maintenance sweep must not block an otherwise eligible day"
+    );
+}
+
+#[test]
 fn v2_served_plan_rows_keep_independent_eligible_heads_on_recompute() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));

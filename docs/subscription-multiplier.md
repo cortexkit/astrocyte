@@ -342,8 +342,14 @@ decimal strings so JSON integer limits and per-bin rounding cannot alter row mon
 Legacy observations without those inputs report null stability diagnostics.
 
 For pools that can be measured, every tracked source must have
-`last_success_ms` at/after the interval end **and** no `pending_known` or
-`pending_unknown` backlog. While a source is stale or still draining, the
+`last_success_ms` at or after the interval end and no backlog that could affect
+the interval. A known backlog always counts. An OpenCode 2 maintenance sweep
+that started at or after the interval end does not count as unknown backlog
+when the reader can confirm it is only rechecking already read history. This
+does not change source health, add new detection for unread tail rows, or exempt
+first reads, missing-floor replays, or tail work already reported as backlog.
+Without a recorded coverage cutoff, unknown backlog still counts. While a source
+is stale or still draining, the
 daily stage retries until two hours after the later of the interval end and
 process start. After that deadline it may append a routing-ineligible row
 with `source_backlog` so a failing source does not leave a permanent gap.

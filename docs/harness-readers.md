@@ -120,16 +120,27 @@ the `opencode` ingestion configuration key.
 
 OpenCode 2 full reads commit an open-row floor alongside the timestamp cursor,
 in `source_runtime` or the declared store's `declared_store_cursor` row. The
-floor is the oldest tracked open call's row ID, or the latest row ID when none
-is open. A partial scan below the cursor keeps the previous floor. The sweep
+floor normally points at the oldest tracked open call, or at the latest row
+when none is open. If catch-up crosses snapshots, the floor also retains rows
+that could have become assistant replies after their catch-up window was read.
+A partial scan below the cursor keeps the previous floor. The sweep
 pages through assistant rows below the timestamp cursor at
 or above that floor, including completed rows. This picks up calls that finish
 behind the cursor between pages or across a restart; the ledger skips calls it
-has already recorded. When the floor is missing or rowids were invalidated,
-the sweep replays older assistant rows in bounded pages and saves the floor
-only after replaying them. At and above the cursor, each sweep lists scalar row
-keys (update time, row ID and assistant flag) in bounded rowid windows rather
-than scanning the unindexed update-time range again for each payload page.
+has already recorded. The floor carries the message ID at that rowid. A single
+lookup detects a floor that disappeared while the reader was down or now names
+a different message; a pre-upgrade floor that still resolves gains an ID without
+replay. A missing or invalidated floor triggers a bounded replay of older
+assistant rows before the reader saves a new floor.
+
+The sweep lists current keys and malformed timestamps together in bounded
+rowid windows, seeking past gaps rather than scanning the unindexed timestamp
+range for each payload page. An unchanged timestamp cursor needs no second
+catch-up walk: changes at or above it remain visible on the next sweep. A sweep
+over already read history can process several windows per drain. It stops
+starting windows after three million SQLite VM steps and still observes the
+payload page limit. First reads and missing-floor replays keep the tighter
+window bounds.
 
 Codex `.jsonl.zst` archives are immutable snapshots, not appendable streams.
 After a verified read, unchanged size, modification time and file identity skip

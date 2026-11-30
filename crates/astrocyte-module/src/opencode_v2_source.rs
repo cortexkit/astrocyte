@@ -36,6 +36,7 @@ struct Cache {
     signature: Option<FileSignature>,
     marker_present: bool,
     last_full: Option<i64>,
+    swept_max: Option<i64>,
     backlog: bool,
     full_progress: Option<opencode_v2::FullProgress>,
     front: Option<String>,
@@ -52,6 +53,8 @@ pub(crate) struct Outcome {
     pub absent: bool,
     pub full: bool,
     pub cost: OpenCodeScanCost,
+    pub multiplier_covered_through_ms: Option<i64>,
+    pub multiplier_unread: bool,
     #[cfg(test)]
     pub below_cursor_cost: OpenCodeScanCost,
 }
@@ -273,6 +276,7 @@ impl OpenCodeV2Source {
             cache.tail = None;
             cache.open.clear();
             cache.full_progress = None;
+            cache.swept_max = None;
         }
         let mut full = mode.is_full()
             && (replaced
@@ -293,18 +297,23 @@ impl OpenCodeV2Source {
         } else {
             None
         };
-        let full_page = |reset_floor: bool, progress| {
+        let cold_start = cache.signature.is_none();
+        let full_page = |reset_floor: bool, progress, swept_max| {
             let (cursor, floor) = if identity_changed {
                 (None, None)
             } else {
                 self.home
                     .read_cursor_with_open_row_floor(state, identity.as_deref())?
             };
+            let floor = floor.as_ref().filter(|_| !reset_floor);
             opencode_v2::read_page_continuing(
                 path,
                 &opencode_v2::FullPageRequest {
                     cursor: cursor.as_ref(),
-                    open_row_floor: floor.filter(|_| !reset_floor),
+                    open_row_floor: floor.map(|floor| floor.rowid),
+                    open_row_floor_id: floor.and_then(|floor| floor.message_id.as_deref()),
+                    cold_start,
+                    maintenance_through_rowid: swept_max,
                     progress,
                     limit: PAGE_LIMIT,
                 },
@@ -315,7 +324,7 @@ impl OpenCodeV2Source {
             .map_err(read_error)
         };
         let page = if full {
-            full_page(replaced, cache.full_progress.as_ref())?
+            full_page(replaced, cache.full_progress.as_ref(), cache.swept_max)?
         } else {
             if cache.reader.is_none() {
                 let Some(reader) = TailReader::open(path, stop).map_err(read_error)? else {
@@ -367,17 +376,21 @@ impl OpenCodeV2Source {
                         });
                     }
                     full = true;
-                    full_page(true, None)?
+                    cache.swept_max = None;
+                    full_page(true, None, None)?
                 }
                 page => page,
             }
         };
-        let Some(page) = page else {
+        let Some(mut page) = page else {
             *cache = Cache::default();
             return self.absent(state, mode);
         };
         if let Some(key) = self.home.runtime_key() {
             mode.ensure_runtime(state, key)?;
+        }
+        if !cache.open.is_empty() {
+            page.multiplier_covered_through_ms = None;
         }
         let outcome = commit(
             state,
@@ -409,6 +422,7 @@ impl OpenCodeV2Source {
             cache.backlog = cache.full_progress.is_some();
             if !cache.backlog {
                 cache.last_full = Some(now);
+                cache.swept_max = (page.consumed == page.high_water).then_some(page.through_rowid);
             }
         } else {
             cache.tail = Some(page.through_rowid);
@@ -425,6 +439,11 @@ impl OpenCodeV2Source {
             cache.open.pop_first();
         }
         let mut outcome = outcome;
+        outcome.multiplier_unread = if full {
+            cache.backlog || page.consumed < page.high_water || page.through_rowid < page.max_rowid
+        } else {
+            page.through_rowid < page.max_rowid
+        };
         outcome.cost.add_assign_saturating(&extra_cost);
         Ok(outcome)
     }
@@ -592,8 +611,26 @@ fn commit(
             home.record_read_in_tx(tx, cursor, now)
                 .map_err(|e| e.to_string())?;
             if cursor.is_some() {
-                home.record_open_row_floor_in_tx(tx, page.open_row_floor)
-                    .map_err(|e| e.to_string())?;
+                home.record_open_row_floor_in_tx(
+                    tx,
+                    page.open_row_floor,
+                    page.open_row_floor_id.as_deref(),
+                    page.multiplier_covered_through_ms,
+                )
+                .map_err(|e| e.to_string())?;
+                outcome.multiplier_covered_through_ms = page.multiplier_covered_through_ms;
+            }
+        }
+        if cursor.is_none()
+            && page.is_some_and(|p| p.through_rowid < p.max_rowid || !p.open_rows.is_empty())
+        {
+            if let Some(key) = home.runtime_key() {
+                tx.execute(
+                    "UPDATE source_runtime SET multiplier_covered_through_ms=NULL
+                     WHERE source_key=?1 AND multiplier_covered_through_ms IS NOT NULL",
+                    [key],
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         Ok(((outcome, newly_seen, resolution), true))
@@ -662,7 +699,7 @@ fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::state::test_state;
     use astrocyte_readers::sessions::opencode_v2::QUIET_WINDOW;
@@ -795,6 +832,85 @@ mod tests {
         restart_records_completion_behind_cursor(true);
     }
 
+    #[test]
+    fn v2_repro_records_completion_after_cold_compaction_below_saved_floor() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "front", 10, &payload(10, true));
+        conn.execute_batch(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<5000)
+             INSERT INTO session_message
+             SELECT 'user-'||x,'session','user',x+1,30,30,'{}' FROM n",
+        )
+        .unwrap();
+        insert(&conn, "compacted-call", 60, &payload(60, false));
+        insert(&conn, "latest", 200, &payload(200, true));
+
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        assert_eq!(drain_full_sweep(&source, &state, 300).recorded, 2);
+        let saved = runtime(&state);
+        assert_eq!((saved.1, saved.2), (200, 200));
+        assert_eq!(stored_floor(&state), Some(5002));
+        drop(source);
+
+        let old_len = std::fs::metadata(&path).unwrap().len();
+        conn.execute_batch(
+            "DELETE FROM session_message WHERE type='user';
+             UPDATE session_message SET rowid=2,time_updated=80,
+                data=json_set(data,'$.time.completed',80) WHERE id='compacted-call';
+             UPDATE session_message SET rowid=3 WHERE id='latest';
+             VACUUM;",
+        )
+        .unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < old_len);
+        assert_eq!(
+            conn.query_row("SELECT MAX(rowid) FROM session_message", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+
+        let restarted = OpenCodeV2Source::at(&path);
+        drain_full_sweep(&restarted, &state, 400);
+        assert_eq!(runtime(&state), saved);
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='compacted-call'"),
+            1,
+            "first cold sweep after compacting max rowid to 3; new floor={:?}",
+            stored_floor(&state)
+        );
+    }
+
+    #[test]
+    fn v2_cold_start_replays_a_floor_reused_by_a_different_message() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "front", 10, &payload(10, true));
+        insert(&conn, "role-change", 60, &payload(60, false));
+        conn.execute("UPDATE session_message SET type='user' WHERE rowid=2", [])
+            .unwrap();
+        insert(&conn, "latest", 200, &payload(200, true));
+        let state = test_state();
+        assert_eq!(
+            drain_full_sweep(&OpenCodeV2Source::at(&path), &state, 300).recorded,
+            2
+        );
+        assert_eq!(stored_floor(&state), Some(3));
+        conn.execute_batch(
+            "UPDATE session_message SET type='assistant',time_updated=80,
+               data=json_set(data,'$.time.completed',80) WHERE rowid=2;
+             UPDATE session_message SET id='replacement',type='user' WHERE rowid=3;",
+        )
+        .unwrap();
+
+        let source = OpenCodeV2Source::at(&path);
+        assert_eq!(drain_full_sweep(&source, &state, 400).recorded, 1);
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='role-change'"),
+            1
+        );
+        assert_eq!((runtime(&state).1, stored_floor(&state)), (200, Some(3)));
+    }
+
     fn restart_records_completion_behind_cursor(clear_floor: bool) {
         let (_temp, path, conn) = database();
         insert(&conn, "early", 60, &payload(60, false));
@@ -881,6 +997,99 @@ mod tests {
         panic!("full sweep did not finish");
     }
 
+    pub(crate) fn consumed_sweep_fixture(
+        state: &SharedState,
+        user_rows: i64,
+        day_end: i64,
+    ) -> (TempDir, OpenCodeV2Source) {
+        let (temp, path, conn) = database();
+        let first = day_end - 2_000;
+        let last = day_end - 1_000;
+        insert(&conn, "consumed-first", first, &payload(first, true));
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
+             INSERT INTO session_message
+             SELECT 'sweep-user-'||x,'session','user',x+1,?2,?2,'{}' FROM n",
+            params![user_rows, first],
+        )
+        .unwrap();
+        insert(&conn, "consumed-last", last, &payload(last, true));
+        let source = OpenCodeV2Source::at(path);
+        let mut recorded = 0;
+        for _ in 0..2_048 {
+            recorded += source
+                .drain(state, day_end + 60_000, &STOP)
+                .unwrap()
+                .recorded;
+            if source.full_pass_reached_high_water() {
+                break;
+            }
+        }
+        assert!(source.full_pass_reached_high_water());
+        assert_eq!(recorded, 2);
+        (temp, source)
+    }
+
+    #[test]
+    fn v2_maintenance_sweep_drains_do_not_grow_with_consumed_history() {
+        for user_rows in [100_000, 200_000] {
+            let steps = consumed_sweep_steps(user_rows);
+            assert!(
+                steps.len() <= 10,
+                "{user_rows} user rows: {} drains",
+                steps.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic million-row maintenance measurement, run explicitly"]
+    fn v2_maintenance_sweep_million_row_measurement() {
+        let steps = consumed_sweep_steps(1_000_000);
+        assert!(steps.len() <= 10);
+    }
+
+    fn consumed_sweep_steps(user_rows: i64) -> Vec<u64> {
+        let state = test_state();
+        let day_end = FULL_INTERVAL;
+        let (_store, source) = consumed_sweep_fixture(&state, user_rows, day_end);
+        let mut steps = Vec::new();
+        let mut pending_drains = 0;
+        for minute in 0..256 {
+            let tick = day_end + FULL_INTERVAL + (minute + 1) * 60_000;
+            let page = source.drain(&state, tick, &STOP).unwrap();
+            assert!(page.full);
+            assert_eq!(page.recorded, 0);
+            assert!(
+                page.cost.vm_steps < 3_200_000,
+                "bounded maintenance drain: {:?}",
+                page.cost
+            );
+            steps.push(page.cost.vm_steps);
+            let pending = state
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT pending_unknown FROM source_runtime WHERE source_key=?1",
+                        [SOURCE_KEY],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            pending_drains += usize::from(pending);
+            if source.full_pass_reached_high_water() {
+                break;
+            }
+        }
+        assert!(source.full_pass_reached_high_water());
+        assert_eq!(pending_drains, steps.len() - 1);
+        eprintln!(
+            "{user_rows} user rows: {} drains, {pending_drains} pending, SQLite steps {steps:?}",
+            steps.len()
+        );
+        steps
+    }
+
     fn restarted_full_pass_cost(history: i64) -> Outcome {
         let (_temp, path, conn) = database();
         conn.execute(
@@ -907,7 +1116,22 @@ mod tests {
             })
             .unwrap();
         let source = OpenCodeV2Source::at(&path);
-        drain_full_sweep(&source, &state, 200);
+        let upgrade = drain_full_sweep(&source, &state, 200);
+        assert_eq!(
+            upgrade.recorded, 0,
+            "an unanchored floor does not replay history"
+        );
+        let anchor = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT open_row_floor_id FROM source_runtime WHERE source_key=?1",
+                    [SOURCE_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(anchor, "history-end");
         insert(&conn, "open-before-tail", 110, &payload(110, false));
         // An open row retains the intervening completed rows, not just itself.
         for index in 0..64 {
@@ -1593,6 +1817,68 @@ mod tests {
     }
 
     #[test]
+    fn v2_repro_records_user_to_assistant_change_after_catchup_window() {
+        records_completion_after_catchup_window("user");
+    }
+
+    #[test]
+    fn v2_repro_records_incomplete_assistant_change_after_catchup_window() {
+        records_completion_after_catchup_window("assistant");
+    }
+
+    fn records_completion_after_catchup_window(initial_type: &str) {
+        let (_temp, path, conn) = database();
+        insert(&conn, "front", 100, &payload(100, true));
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        assert_eq!(source.drain(&state, 300, &STOP).unwrap().recorded, 1);
+
+        insert(&conn, "late-finish", 110, &payload(110, false));
+        conn.execute(
+            "UPDATE session_message SET type=?1 WHERE id='late-finish'",
+            [initial_type],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000)
+             INSERT INTO session_message
+             SELECT 'user-'||x,'session','user',x+2,200+x,200+x,'{}' FROM n",
+        )
+        .unwrap();
+        insert(&conn, "last-current", 10_200, &payload(10_200, true));
+
+        let late_events = || count(&state, "usage_event WHERE producer_ref='late-finish'");
+        source.require_full_pass();
+        // The last current key also starts the first catch-up window. Rowid 2
+        // is in that window and outside the tail seed.
+        assert!((0..16).any(|_| source.drain(&state, 11_000, &STOP).unwrap().recorded == 1));
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='last-current'"),
+            1
+        );
+        assert_eq!(late_events(), 0);
+        assert!(!source.full_pass_reached_high_water());
+        assert_eq!(
+            conn.execute(
+                "UPDATE session_message SET type='assistant',time_updated=120,
+                 data=json_set(data,'$.time.completed',120) WHERE rowid=2 AND id='late-finish'",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+
+        drain_full_sweep(&source, &state, 11_001);
+        let after_catchup = (late_events(), runtime(&state).1, stored_floor(&state));
+        assert!(!source.drain(&state, 11_002, &STOP).unwrap().full);
+        let after_tail = late_events();
+        drain_full_sweep(&source, &state, 11_001 + FULL_INTERVAL);
+        let observed = format!("catch-up (events, cursor, floor)={after_catchup:?}; tail events={after_tail}; next sweep events={}", late_events());
+        eprintln!("{initial_type}: {observed}");
+        assert_eq!(late_events(), 1, "{observed}");
+    }
+
+    #[test]
     fn v2_full_scan_bounds_vm_steps_across_pages_at_one_timestamp() {
         const LIMIT: usize = 64;
         let measure = |pages: usize| {
@@ -1611,6 +1897,9 @@ mod tests {
                     &opencode_v2::FullPageRequest {
                         cursor: None,
                         open_row_floor: None,
+                        open_row_floor_id: None,
+                        cold_start: true,
+                        maintenance_through_rowid: None,
                         progress: progress.as_ref(),
                         limit: LIMIT,
                     },

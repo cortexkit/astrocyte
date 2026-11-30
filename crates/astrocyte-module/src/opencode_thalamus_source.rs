@@ -163,6 +163,8 @@ enum FolderRead {
         /// Whether the store lets the watermark move: a done folder or newly
         /// done shared session must finish its settling pass first.
         recorded_all: bool,
+        multiplier_unread: bool,
+        multiplier_covered_through_ms: Option<i64>,
         quarantined: usize,
     },
 }
@@ -275,6 +277,8 @@ impl OpenCodeThalamusSource {
         // An unusable roots file may declare a folder the last good list
         // lacks, so its pass cannot release anything.
         let mut complete = declarations_known;
+        let mut multiplier_unread = false;
+        let mut multiplier_covered_through_ms: Option<i64> = None;
         let mut quarantined = 0;
         let mut seen = HashSet::new();
         let mut aliases = Vec::new();
@@ -367,9 +371,21 @@ impl OpenCodeThalamusSource {
                 Ok(FolderRead::Gone) => {}
                 Ok(FolderRead::Read {
                     recorded_all,
+                    multiplier_unread: unread,
+                    multiplier_covered_through_ms: covered_through,
                     quarantined: count,
                 }) => {
                     complete &= recorded_all;
+                    if unread {
+                        if let Some(cutoff) = covered_through {
+                            multiplier_covered_through_ms = Some(
+                                multiplier_covered_through_ms
+                                    .map_or(cutoff, |prior| prior.min(cutoff)),
+                            );
+                        } else {
+                            multiplier_unread = true;
+                        }
+                    }
                     quarantined += count;
                     if declarations_known {
                         if let Store::Shared { sessions } = &entry.store {
@@ -416,10 +432,23 @@ impl OpenCodeThalamusSource {
         });
 
         let watermark = complete.then(|| at.saturating_sub(WATERMARK_MARGIN_MS));
+        let multiplier_covered_through_ms = multiplier_covered_through_ms.filter(|_| {
+            !complete
+                && declarations_known
+                && problems.is_empty()
+                && !multiplier_unread
+                && payer_waiting == 0
+        });
         let mut stopped = false;
         state
             .ordered_write(|tx| {
-                record_pass_in_tx(tx, at, complete, stores.as_ref())?;
+                record_pass_in_tx(
+                    tx,
+                    at,
+                    complete,
+                    multiplier_covered_through_ms,
+                    stores.as_ref(),
+                )?;
                 store_watermark_in_tx(tx, watermark, at)?;
                 // A declaration alone cannot publish aliases. Commit them with
                 // the pass bookkeeping only after that store was read successfully.
@@ -565,10 +594,14 @@ fn read_folder(
         folder.settled = (!has_v1 || folder.v1.full_pass_reached_high_water())
             && folder.v2.full_pass_reached_high_water();
     }
+    let no_payer_waits = !folder.v1.has_payer_waits() && !folder.v2.has_payer_waits();
+    let recorded_all = (!settling || folder.settled) && no_payer_waits;
     Ok(FolderRead::Read {
-        recorded_all: (!settling || folder.settled)
-            && !folder.v1.has_payer_waits()
-            && !folder.v2.has_payer_waits(),
+        recorded_all,
+        multiplier_unread: !recorded_all || outcome.multiplier_unread,
+        multiplier_covered_through_ms: outcome.multiplier_covered_through_ms.filter(|_| {
+            no_payer_waits && (!settling || !has_v1 || folder.v1.full_pass_reached_high_water())
+        }),
         quarantined,
     })
 }
@@ -632,13 +665,20 @@ fn record_pass_in_tx(
     tx: &rusqlite::Transaction<'_>,
     at: i64,
     complete: bool,
+    multiplier_covered_through_ms: Option<i64>,
     stores: Option<&HashSet<String>>,
 ) -> Result<(), String> {
     let changed = tx
         .execute(
-            "UPDATE source_runtime SET last_success_ms=?2,pending_known=0,pending_unknown=?3
+            "UPDATE source_runtime SET last_success_ms=?2,pending_known=0,pending_unknown=?3,
+               multiplier_covered_through_ms=?4
              WHERE source_key=?1",
-            params![SOURCE_KEY, at, i64::from(!complete)],
+            params![
+                SOURCE_KEY,
+                at,
+                i64::from(!complete),
+                multiplier_covered_through_ms
+            ],
         )
         .map_err(|e| format!("record {SOURCE_KEY} pass: {e}"))?;
     if changed != 1 {

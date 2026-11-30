@@ -588,6 +588,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 78,
         statements: migrations::v60_v79::V78,
     },
+    Migration {
+        version: 79,
+        statements: migrations::v60_v79::V79,
+    },
 ];
 
 #[cfg(test)]
@@ -869,6 +873,46 @@ mod tests {
                 .unwrap();
             assert_eq!(floor, 17);
         }
+    }
+
+    #[test]
+    fn schema_v79_preserves_old_store_cursors_and_health() {
+        let (_directory, store) = migration_store();
+        let (before, v79) = migration_parts(79);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 78);
+        store.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO source_runtime
+                 (source_key,source_module,desired_generation,lineage,consumed_ordinal,
+                  high_water_ordinal,last_success_ms,pending_known,pending_unknown,open_row_floor)
+                 VALUES ('opencode-v2','fixture',0,'front',100,120,200,0,1,17);
+                 INSERT INTO declared_store_cursor
+                 (source_key,store_path,layout,lineage,consumed_ordinal,high_water_ordinal,open_row_floor)
+                 VALUES ('opencode-thalamus','/fixture','opencode-2','front',100,120,23);",
+            )
+        }).unwrap();
+        let outcome = migrate_store(&store).unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, v79.version));
+        store.with_conn(|conn| {
+            let expected = conn.query_row(
+                "SELECT consumed_ordinal,high_water_ordinal,last_success_ms,pending_known,
+                        pending_unknown,open_row_floor,open_row_floor_id,multiplier_covered_through_ms
+                 FROM source_runtime WHERE source_key='opencode-v2'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?, row.get::<_, Option<i64>>(7)?)),
+            )?;
+            assert_eq!(expected, (100,120,200,0,1,17,None,None));
+            assert_eq!(conn.query_row(
+                "SELECT consumed_ordinal,high_water_ordinal,open_row_floor,open_row_floor_id
+                   FROM declared_store_cursor WHERE store_path='/fixture'", [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?)),
+            )?, (100,120,23,None));
+            Ok(())
+        }).unwrap();
+        assert_eq!(migrate_store(&store).unwrap().applied, 0);
     }
 
     fn migration_store() -> (TempStoreDirectory, SqliteStore) {

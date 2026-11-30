@@ -456,8 +456,8 @@ fn multiplier_stale_sources(
     let mut statement = conn
         .prepare_cached(
             "SELECT source_key FROM source_runtime
-         WHERE last_success_ms IS NULL OR last_success_ms < ?1
-            OR pending_known > 0 OR pending_unknown != 0
+         WHERE last_success_ms IS NULL OR last_success_ms < ?1 OR pending_known > 0
+            OR (pending_unknown != 0 AND COALESCE(multiplier_covered_through_ms >= ?1, 0) = 0)
          ORDER BY source_key",
         )
         .map_err(internal)?;

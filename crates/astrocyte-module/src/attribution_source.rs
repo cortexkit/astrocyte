@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use subc_client_rs::{CallError, CallOptions, NotSentCause, RouteHandle, SubcConsumer};
+use subc_client_rs::{
+    CallError, CallOptions, NotSentCause, RetryBackoff, RouteHandle, SubcConsumer,
+};
 use subc_protocol::{error_codes, RouteTarget};
 
 const LIMIT: usize = 128;
@@ -17,7 +19,15 @@ const BUDGET: Duration = Duration::from_secs(10);
 fn options() -> CallOptions {
     CallOptions {
         timeout: BUDGET,
-        route_retry_deadline: BUDGET,
+        // The SDK applies this deadline to the first attempt as well. Give a
+        // healthy publisher time to answer, but keep even the minimum jittered
+        // delay (half the base) past the deadline: only the drain retries.
+        route_retry_deadline: Duration::from_secs(2),
+        route_retry: RetryBackoff {
+            base: Duration::from_secs(5),
+            cap: Duration::from_secs(5),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -56,7 +66,8 @@ impl From<CallError> for OpenError {
             Some(
                 error_codes::TARGET_UNAVAILABLE
                 | error_codes::UNKNOWN_MODULE
-                | error_codes::MODULE_REMOVED,
+                | error_codes::MODULE_REMOVED
+                | error_codes::MODULE_WARMING,
             ) => Self::Absent,
             _ => Self::Other,
         }

@@ -43,6 +43,11 @@ pub(crate) enum CursorHome {
     },
 }
 
+pub(crate) struct OpenCodeV2Floor {
+    pub rowid: i64,
+    pub message_id: Option<String>,
+}
+
 impl CursorHome {
     fn joins_payer(&self) -> bool {
         matches!(
@@ -92,35 +97,48 @@ impl CursorHome {
         &self,
         state: &SharedState,
         file_identity: Option<&str>,
-    ) -> Result<(Option<OpenCodeCursor>, Option<i64>), String> {
+    ) -> Result<(Option<OpenCodeCursor>, Option<OpenCodeV2Floor>), String> {
         use rusqlite::OptionalExtension;
+        let read = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        };
         let row = state.with_conn(|connection| {
             match self {
                 Self::Runtime(key) => connection.query_row(
-                    "SELECT lineage,consumed_ordinal,open_row_floor,file_identity FROM source_runtime WHERE source_key=?1",
+                    "SELECT lineage,consumed_ordinal,open_row_floor,file_identity,open_row_floor_id FROM source_runtime WHERE source_key=?1",
                     [key],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, Option<String>>(3)?)),
+                    read,
                 ),
                 Self::Declared {
                     source_key,
                     store,
                     layout,
                 } => connection.query_row(
-                    "SELECT lineage,consumed_ordinal,open_row_floor,file_identity FROM declared_store_cursor
+                    "SELECT lineage,consumed_ordinal,open_row_floor,file_identity,open_row_floor_id FROM declared_store_cursor
                      WHERE source_key=?1 AND store_path=?2 AND layout=?3",
                     params![source_key, store, layout],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, Option<String>>(3)?)),
+                    read,
                 ),
             }
             .optional()
             .map_err(|error| format!("read OpenCode durable cursor: {error}"))
         })?;
-        let Some((Some(lineage), Some(ordinal), floor, stored_identity)) = row else {
+        let Some((Some(lineage), Some(ordinal), floor, stored_identity, floor_id)) = row else {
             return Ok((None, None));
         };
         if known_identity_changed(file_identity, stored_identity.as_deref()) {
             return Ok((None, None));
         }
+        let floor = floor.map(|rowid| OpenCodeV2Floor {
+            rowid,
+            message_id: floor_id,
+        });
         Ok((Some(OpenCodeCursor { lineage, ordinal }), floor))
     }
 
@@ -129,20 +147,23 @@ impl CursorHome {
         &self,
         tx: &rusqlite::Transaction<'_>,
         floor: Option<i64>,
+        floor_id: Option<&str>,
+        covered_through_ms: Option<i64>,
     ) -> rusqlite::Result<usize> {
         match self {
             Self::Runtime(key) => tx.execute(
-                "UPDATE source_runtime SET open_row_floor=?2 WHERE source_key=?1",
-                params![key, floor],
+                "UPDATE source_runtime SET open_row_floor=?2,open_row_floor_id=?3,
+                   multiplier_covered_through_ms=?4 WHERE source_key=?1",
+                params![key, floor, floor_id, covered_through_ms],
             ),
             Self::Declared {
                 source_key,
                 store,
                 layout,
             } => tx.execute(
-                "UPDATE declared_store_cursor SET open_row_floor=?4
+                "UPDATE declared_store_cursor SET open_row_floor=?4,open_row_floor_id=?5
                  WHERE source_key=?1 AND store_path=?2 AND layout=?3",
-                params![source_key, store, layout, floor],
+                params![source_key, store, layout, floor, floor_id],
             ),
         }
     }
