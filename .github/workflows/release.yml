@@ -14,6 +14,10 @@ on:
   push:
     tags:
       - "v*"
+  # A manual run rehearses the same build, signing and verification without
+  # writing to GitHub Releases, even when the manifest's minimum supported core
+  # version (requires_core) is not set yet.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,6 +29,7 @@ concurrency:
 jobs:
   gate:
     name: CI gate (ci.yml green on this commit)
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -42,9 +47,13 @@ jobs:
         run: scripts/release-ci-gate.sh "$GITHUB_SHA"
 
   verify:
-    name: Verify tag, core floor and release notes
+    name: Verify crate version and release inputs
     needs: gate
+    # The gate is skipped on dispatch. A tag still needs the gate to pass.
+    if: ${{ !cancelled() && (needs.gate.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.gate.result == 'skipped')) }}
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -56,23 +65,32 @@ jobs:
       # what `--version` will print -- a grep of Cargo.toml would only agree with
       # the file, and would read nothing at all if the version ever moved to
       # workspace inheritance.
-      - name: Compare tag against the crate version
+      - name: Resolve crate version and compare the tag on push
+        id: version
         working-directory: astrocyte
         run: |
           set -euo pipefail
-          python3 scripts/release/release.py tag "$GITHUB_REF_NAME"
-          tag="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            python3 scripts/release/release.py tag "$GITHUB_REF_NAME"
+            tag="${GITHUB_REF_NAME#v}"
+          fi
           crate=$(cargo metadata --locked --no-deps --format-version 1 \
             | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="astrocyte-module"))')
-          echo "tag: ${tag}   crate: ${crate}"
-          if [ "$tag" != "$crate" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match crate version ${crate}."
-            echo "::error::ck upgrade compares the binary's --version against the release tag;"
-            echo "::error::shipping this would read as a failed upgrade for every user, permanently."
-            exit 1
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "tag: ${tag}   crate: ${crate}"
+            if [ "$tag" != "$crate" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match crate version ${crate}."
+              echo "::error::ck upgrade compares the binary's --version against the release tag;"
+              echo "::error::shipping this would read as a failed upgrade for every user, permanently."
+              exit 1
+            fi
+          else
+            echo "crate: ${crate}"
           fi
+          printf 'version=%s\n' "$crate" >> "$GITHUB_OUTPUT"
 
       - name: Check release manifest and curated notes
+        if: github.event_name == 'push'
         working-directory: astrocyte
         run: |
           set -euo pipefail
@@ -83,9 +101,19 @@ jobs:
             exit 1
           fi
 
+      - name: Report core floor for rehearsal
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: astrocyte
+        run: |
+          if ! python3 scripts/release/release.py floor release-manifest.json; then
+            echo "::warning::Release manifest failed the core floor check; continuing the rehearsal."
+          fi
+
   build:
     name: Build ${{ matrix.asset }}
-    needs: [gate, verify]
+    needs: verify
+    # A skipped push gate on dispatch must not suppress a verified build.
+    if: ${{ !cancelled() && needs.verify.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       # Every target builds to completion. A Windows packaging failure and a
@@ -121,6 +149,13 @@ jobs:
             cross: false
             runnable: true
     timeout-minutes: 30
+    env:
+      MACOS_SIGNING_AVAILABLE: >-
+        ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 != '' &&
+            secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD != '' &&
+            secrets.APP_STORE_CONNECT_API_KEY != '' &&
+            secrets.APP_STORE_CONNECT_API_KEY_ID != '' &&
+            secrets.APP_STORE_CONNECT_API_ISSUER_ID != '' }}
     defaults:
       run:
         working-directory: astrocyte
@@ -161,6 +196,8 @@ jobs:
       - name: Verify the binary self-reports its version
         if: matrix.runnable
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/ck-astrocyte"
@@ -168,7 +205,7 @@ jobs:
           reported=$("$bin" --version)
           reported=${reported%$'\r'}
           echo "reported: ${reported}"
-          expected="ck-astrocyte ${GITHUB_REF_NAME#v} (commit ${GITHUB_SHA})"
+          expected="ck-astrocyte ${RELEASE_VERSION} (commit ${GITHUB_SHA})"
           if [ "$reported" != "$expected" ]; then
             echo "::error::binary reports '${reported}', release is '${expected}'"
             exit 1
@@ -179,11 +216,11 @@ jobs:
       # the binary and stapling mutates the ZIP, so the checksum step below must
       # stay AFTER this or the published sidecar describes bytes nobody receives.
       #
-      # A missing secret fails the release. CLI download checks do not set the
-      # quarantine attribute that makes unsigned binaries unusable for browser
-      # downloads.
+      # Only a rehearsal may package without signing credentials. CLI download
+      # checks do not set the quarantine attribute that makes unsigned binaries
+      # unusable for browser downloads.
       - name: Import Developer ID certificate
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (github.event_name == 'push' || env.MACOS_SIGNING_AVAILABLE == 'true')
         env:
           DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 }}
           DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD }}
@@ -209,7 +246,7 @@ jobs:
           rm -f "$CERTIFICATE_PATH"
 
       - name: Write App Store Connect API key
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (github.event_name == 'push' || env.MACOS_SIGNING_AVAILABLE == 'true')
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
@@ -223,7 +260,7 @@ jobs:
           printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
 
       - name: Sign, notarize, and package (darwin)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (github.event_name == 'push' || env.MACOS_SIGNING_AVAILABLE == 'true')
         env:
           APP_STORE_CONNECT_API_KEY_PATH: ${{ runner.temp }}/AuthKey_${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}.p8
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
@@ -231,17 +268,20 @@ jobs:
         run: bash scripts/release/macos-sign-notarize.sh "target/${{ matrix.target }}/release" "${{ matrix.asset }}.zip"
 
       # Binary at the archive ROOT, per the installer contract -- no directory
-      # prefix, so extraction yields the executable directly. Darwin is already
-      # packaged by the signing step above, which must own the ordering.
+      # prefix, so extraction yields the executable directly. The signing step
+      # owns packaging for Darwin unless the rehearsal lacks credentials.
       - name: Package
         shell: bash
-        if: runner.os != 'macOS'
+        if: runner.os != 'macOS' || (github.event_name == 'workflow_dispatch' && env.MACOS_SIGNING_AVAILABLE != 'true')
         run: |
           set -euo pipefail
           cd "target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
             7z a -tzip "../../../${{ matrix.asset }}.zip" ck-astrocyte.exe
           else
+            if [ "${{ runner.os }}" = "macOS" ]; then
+              echo "::warning::Signing credentials are incomplete; packaging macOS without Developer ID signing or notarization."
+            fi
             zip -j "../../../${{ matrix.asset }}.zip" ck-astrocyte
           fi
 
@@ -268,6 +308,7 @@ jobs:
 
   draft:
     name: Stage and verify release draft
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [gate, verify, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15

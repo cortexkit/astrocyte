@@ -72,6 +72,16 @@ The full gate that CI runs is in [CONTRIBUTING.md](CONTRIBUTING.md). The
 Windows clippy pass needs the `x86_64-pc-windows-gnu` target
 (`rustup target add x86_64-pc-windows-gnu`).
 
+## Release
+
+A `v*` tag push stages a draft release. To rehearse without creating a tag or
+writing to GitHub Releases, run `gh workflow run release.yml --repo cortexkit/astrocyte --ref master`.
+The run skips the push CI gate, warns if the manifest has no valid minimum
+supported core version (`requires_core`), and builds all five targets. It signs
+and notarizes the macOS binary when the credentials are available. Download the
+ZIPs and SHA-256 sidecars from the workflow run's artifacts, including
+`ck-astrocyte-linux-arm64` and `ck-astrocyte-windows-arm64`.
+
 ## Documentation
 
 - [Data model](docs/data-model.md): ledger tables, event identity, the priced-charge chain and money.
