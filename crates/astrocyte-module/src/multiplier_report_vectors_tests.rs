@@ -186,6 +186,7 @@ fn seed(state: &SharedState, plan: &Plan, ends: &[i64], legacy: bool) {
                 })
             }).collect(),
             resolved_at_ms: END, tier_vocabulary: "vendor".into(), unit_policy: "list".into(),
+            service_tier_models: Vec::new(),
         };
         let tx = conn.unchecked_transaction().unwrap();
         tx.execute("UPDATE cortexkit_schema_version SET applied_at_unix=0 WHERE namespace='astrocyte' AND version=68", []).unwrap();

@@ -290,6 +290,7 @@ impl PlanPriceSource for Prices {
             tier_vocabulary: "vendor".into(),
             unit_policy: "list".into(),
             quota_pools: Vec::new(),
+            service_tier_models: Vec::new(),
         })
     }
 }

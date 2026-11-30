@@ -1115,6 +1115,7 @@ mod tests {
                 tier_vocabulary: String::new(),
                 unit_policy: String::new(),
                 quota_pools: Vec::new(),
+                service_tier_models: Vec::new(),
             };
             prepare_reconciliation(&tx, &plans, &BTreeMap::new(), &prices, 500)
                 .unwrap()

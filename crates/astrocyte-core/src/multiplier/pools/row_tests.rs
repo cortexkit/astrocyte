@@ -38,6 +38,7 @@ fn prices(quota_pools: Vec<QuotaPoolWire>) -> PlanPricesResponse {
         tier_vocabulary: "vendor".into(),
         unit_policy: "list".into(),
         quota_pools,
+        service_tier_models: Vec::new(),
     }
 }
 

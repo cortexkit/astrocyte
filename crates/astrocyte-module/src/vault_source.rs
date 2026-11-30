@@ -548,6 +548,7 @@ impl Stage {
             tier_vocabulary: String::new(),
             unit_policy: String::new(),
             quota_pools: Vec::new(),
+            service_tier_models: Vec::new(),
         });
         let vault_tiers = &self.vault_tiers;
         let prepared = state.with_conn(|conn| {

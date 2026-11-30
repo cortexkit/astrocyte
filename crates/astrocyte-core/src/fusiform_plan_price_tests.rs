@@ -117,3 +117,53 @@ fn fusiform_071_curated_plan_prices_keep_allegro_fee_without_credit_rate() {
     assert_eq!(observation.accounts_included.len(), 1);
     assert!(observation.accounts_excluded.is_empty());
 }
+
+/// fusiform-protocol 0.90.0 adds per-model speed tiers (`service_tier_models`)
+/// to `plan.prices`. Astrocyte reads no speed-tier data, but it decodes the
+/// whole reply strictly, so every served shape must still decode: before the
+/// new list existed, with it, and the full curated catalog with quota pools.
+#[test]
+fn fusiform_090_plan_prices_decode_with_and_without_model_speed_tiers() {
+    use sha2::{Digest, Sha256};
+
+    const CASES: [(&[u8], &str, usize, usize); 4] = [
+        (
+            include_bytes!(
+                "../test-vectors/fusiform-protocol-0.90.0/plan-prices-before-model-speed-tiers.json"
+            ),
+            "bd52ba9b25920ecfd3c7a4585405015f0e6c525f8c934a2c7644750348595ceb",
+            5,
+            0,
+        ),
+        (
+            include_bytes!(
+                "../test-vectors/fusiform-protocol-0.90.0/plan-prices-current-model-speed-tiers.json"
+            ),
+            "a70d57185fe452dcf5e7a952078a01f1648dc6dcf608ff3125244f0bc098841d",
+            5,
+            0,
+        ),
+        (
+            include_bytes!(
+                "../test-vectors/fusiform-protocol-0.90.0/plan-prices-pro-200-sol-ultrafast.json"
+            ),
+            "6b842ed4b2fa1a7d55eed52fb1879b879ab18bd6be7395cdfc19e0f2f70368fc",
+            5,
+            0,
+        ),
+        (
+            include_bytes!(
+                "../test-vectors/fusiform-protocol-0.90.0/plan-prices-every-curated-row.json"
+            ),
+            "8d0d05e2ef6159a599e09d6f0268a3db1ee87e7a68cab5e97b0221d7d5e738fc",
+            14,
+            8,
+        ),
+    ];
+    for (payload, digest, prices, pools) in CASES {
+        assert_eq!(format!("{:x}", Sha256::digest(payload)), digest);
+        let response: PlanPricesResponse = serde_json::from_slice(payload).unwrap();
+        assert_eq!(response.prices.len(), prices, "{digest}");
+        assert_eq!(response.quota_pools.len(), pools, "{digest}");
+    }
+}

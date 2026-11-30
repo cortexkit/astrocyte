@@ -1246,6 +1246,7 @@ mod multiplier_stage_tests {
                 tier_vocabulary: "vendor".into(),
                 unit_policy: "list".into(),
                 quota_pools: self.quota_pools.lock().unwrap().clone(),
+                service_tier_models: Vec::new(),
             })
         }
     }
