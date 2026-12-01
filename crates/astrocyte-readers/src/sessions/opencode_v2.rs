@@ -1367,22 +1367,16 @@ fn read_tail_snapshot(
             .filter(|a| Some(a.rowid) == request.after_rowid)
         {
             let current = message_id_at(connection, &mut page.cost, boundary.rowid, stop)?;
-            let reused = match current.as_deref() {
+            match current.as_deref() {
                 Some(id) if id == boundary.message_id => {
                     boundary_unchanged = true;
-                    None
                 }
-                Some(_) => Some(boundary.rowid),
-                None if page.max_rowid < boundary.rowid => {
-                    // A missing boundary by itself says nothing was reused.
-                    // Check earlier boundaries for reuse already visible before
-                    // taking the smaller maximum as the next append position.
-                    check_shrinking_tail(connection, &mut page, anchors, stop)?
+                Some(_) => rewind_tail(connection, &mut page, Some(boundary.rowid), anchors, stop)?,
+                None if page.max_rowid < boundary.rowid && page.max_rowid > 0 => {
+                    // The smaller top may already contain replacement rows.
+                    rewind_tail(connection, &mut page, None, anchors, stop)?;
                 }
-                None => None,
-            };
-            if let Some(reused) = reused {
-                page.start_rowid = rewind_tail(connection, &mut page.cost, reused, anchors, stop)?;
+                None => {}
             }
         } else if request.after_rowid.is_none() {
             if let Some(mark) = anchors.verified {
@@ -1395,8 +1389,8 @@ fn read_tail_snapshot(
         }
     }
     page.through_rowid = if anchors.is_some() {
-        // The range still starts at the old boundary after a pure deletion,
-        // but the next poll must see appends into the now-vacant top rowids.
+        // Even when there is no anchor to replay from after a shrink, the
+        // next poll must see appends into the newly vacant rowids.
         page.max_rowid
     } else {
         page.start_rowid.max(page.max_rowid)
@@ -1521,74 +1515,50 @@ fn known_tail_anchors<'a>(
         .recent
         .iter()
         .chain(anchors.previous)
+        .chain(anchors.verified)
         .filter(|a| a.rowid <= through)
         .collect();
     known.sort_unstable_by_key(|a| Reverse(a.rowid));
-    known.dedup_by_key(|a| a.rowid);
+    known.dedup();
     known
-}
-
-fn check_shrinking_tail(
-    connection: &Connection,
-    page: &mut Page,
-    anchors: &TailPageRequest<'_>,
-    stop: &AtomicBool,
-) -> Result<Option<i64>, OpenCodeReadError> {
-    if page.max_rowid == 0 {
-        return Ok(None);
-    }
-    let mut known = known_tail_anchors(anchors, page.max_rowid);
-    if let Some(mark) = anchors.verified.filter(|a| a.rowid == page.max_rowid) {
-        if known.first().is_none_or(|a| a.rowid < mark.rowid) {
-            known.insert(0, mark);
-        }
-    }
-    for anchor in known {
-        if let Some(id) = message_id_at(connection, &mut page.cost, anchor.rowid, stop)? {
-            if id != anchor.message_id {
-                return Ok(Some(anchor.rowid));
-            }
-            if anchor.rowid == page.max_rowid {
-                return Ok(None);
-            }
-            break;
-        }
-    }
-    // Nothing identifies the new top. The next append is still detectable,
-    // but new messages may already have reused slots below the old boundary.
-    page.tail_shrink_unverified = true;
-    Ok(None)
 }
 
 fn rewind_tail(
     connection: &Connection,
-    cost: &mut OpenCodeScanCost,
-    reused: i64,
+    page: &mut Page,
+    mut reused: Option<i64>,
     anchors: &TailPageRequest<'_>,
     stop: &AtomicBool,
-) -> Result<i64, OpenCodeReadError> {
-    let tail = known_tail_anchors(anchors, reused.saturating_sub(1));
-    for anchor in tail
-        .into_iter()
-        .chain(anchors.verified.filter(|a| a.rowid < reused))
-    {
-        if message_id_at(connection, cost, anchor.rowid, stop)?.as_deref()
-            == Some(anchor.message_id.as_str())
-        {
-            return Ok(anchor.rowid);
+) -> Result<(), OpenCodeReadError> {
+    let through = reused.map_or(page.max_rowid, |rowid| rowid.saturating_sub(1));
+    for anchor in known_tail_anchors(anchors, through) {
+        if let Some(id) = message_id_at(connection, &mut page.cost, anchor.rowid, stop)? {
+            if id == anchor.message_id {
+                page.start_rowid = anchor.rowid;
+                return Ok(());
+            }
+            reused.get_or_insert(anchor.rowid);
         }
     }
+    let Some(reused) = reused else {
+        // The top shrank, but no surviving anchor identifies where reuse
+        // could have begun. Leave coverage pending for a full sweep.
+        page.tail_shrink_unverified = true;
+        return Ok(());
+    };
     let mut floor = None;
     for (id, pending) in anchors.pending {
         if pending.open
             && pending.rowid < reused
             && floor.is_none_or(|floor| pending.rowid < floor)
-            && message_id_at(connection, cost, pending.rowid, stop)?.as_deref() == Some(id.as_str())
+            && message_id_at(connection, &mut page.cost, pending.rowid, stop)?.as_deref()
+                == Some(id.as_str())
         {
             floor = Some(pending.rowid);
         }
     }
-    Ok(floor.unwrap_or(0))
+    page.start_rowid = floor.unwrap_or(0);
+    Ok(())
 }
 
 fn read_tail_pending(

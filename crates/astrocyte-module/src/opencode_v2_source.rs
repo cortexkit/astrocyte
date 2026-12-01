@@ -2790,6 +2790,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn v2_tail_reads_a_replacement_call_after_a_short_regrowth() {
+        let (_temp, path, conn) = database();
+        conn.execute_batch(
+            "INSERT INTO session_message VALUES ('front','session','user',1,100,100,'{}');",
+        )
+        .unwrap();
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        drain_full_sweep(&source, &state, 200);
+        let fast = |now| {
+            let outcome = source
+                .drain_in_lane(&state, now, &STOP, DrainMode::Fast)
+                .unwrap();
+            assert!(!outcome.full);
+            outcome.recorded
+        };
+        assert_eq!(fast(201), 0);
+        assert_eq!(source.sweep_probe().verified, Some(1));
+        assert_eq!(source.sweep_probe().tail, Some((0, 1)));
+
+        conn.execute_batch(
+            "INSERT INTO session_v2 VALUES ('newest','/newest','/newest');
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50)
+             INSERT INTO session_message SELECT 'newest-' || i,'newest','user',i,202,202,'{}' FROM n;",
+        )
+        .unwrap();
+        assert_eq!(fast(203), 0);
+        assert_eq!(source.sweep_probe().tail, Some((0, 51)));
+
+        conn.execute_batch(
+            "DELETE FROM session_message WHERE session_id='newest';
+             DELETE FROM session_v2 WHERE id='newest';
+             INSERT INTO session_v2 VALUES ('replacement','/replacement','/replacement');
+             INSERT INTO session_message VALUES ('replacement-user','replacement','user',1,210,210,'{}');",
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 2);
+        conn.execute(
+            "INSERT INTO session_message VALUES ('replacement-call','replacement','assistant',2,211,211,?1)",
+            [payload(211, true).to_string()],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 3);
+
+        let first = fast(220);
+        let second = fast(221);
+        conn.execute_batch(
+            "DELETE FROM session_message WHERE session_id='replacement';
+             DELETE FROM session_v2 WHERE id='replacement';",
+        )
+        .unwrap();
+        source.require_full_pass();
+        drain_full_sweep(&source, &state, 230);
+
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='replacement-call'"),
+            1
+        );
+        assert_eq!((first, second), (1, 0));
+        assert_eq!(quantity(&state, "output"), 13);
+    }
+
+    #[test]
     fn v2_tail_keeps_an_unverified_shrink_pending_until_the_next_sweep() {
         let (_temp, path, conn) = database();
         insert(&conn, "front", 100, &payload(100, true));

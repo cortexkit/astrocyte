@@ -7,7 +7,8 @@
 // user rows rewritten into finished assistant calls, restarts, deletions of
 // sessions holding a sweep anchor, oldest-session deletions, and rare
 // compactions that renumber rowids. Some seeds also delete the newest session
-// and check appends below the old top, then reuse the top rowid while a tracked
+// and check appends below the old top, including a replacement session that
+// disappears before a sweep. They also reuse the top rowid while a tracked
 // call remains above the first rewind page. Other events include
 // payer records arriving for finished calls (the record of which login paid
 // for a call, which a declared store's call waits for before it is billed),
@@ -812,6 +813,8 @@ mod oracle {
                 }
             }
 
+            self.check_transient_regrowth(top);
+
             // Delete the page-ending rows and the recent top identities, then
             // fill the old top again. The open call stays beyond two pages.
             let live = "rewind-with-open";
@@ -879,12 +882,7 @@ mod oracle {
             if !self.ledger().contains(&id) {
                 self.fail(&format!("rewind dropped tracked call {id} above its page"));
             }
-            self.writer
-                .execute("DELETE FROM session_message WHERE session_id=?1", [live])
-                .unwrap();
-            self.writer
-                .execute("DELETE FROM session_v2 WHERE id=?1", [live])
-                .unwrap();
+            self.delete_session(live);
             for _ in 0..4 {
                 self.tail_only();
             }
@@ -893,7 +891,45 @@ mod oracle {
                     "rewind did not record {reused} at the reused top rowid"
                 ));
             }
-            regrowth_calls
+            regrowth_calls + 1
+        }
+
+        fn check_transient_regrowth(&mut self, top: &str) {
+            self.now += 1;
+            let boundary = self.writer.last_insert_rowid();
+            let replacement = "transient-regrowth";
+            self.writer
+                .execute(
+                    "INSERT INTO session_v2 VALUES (?1,'/top','/top'),(?2,'/new','/new')",
+                    [top, replacement],
+                )
+                .unwrap();
+            // Replace more than the recent-row list holds, but fit one page.
+            for _ in 0..18 + self.rng.below(32) {
+                self.insert_in_session(top, "user", self.now, "{}");
+            }
+            let old_top = self.writer.last_insert_rowid();
+            assert_eq!(self.tail_only().tail.map(|(_, end)| end), Some(old_top));
+            assert!(self.delete_user_session(top));
+            self.insert_in_session(replacement, "user", self.now, "{}");
+            let id = self.insert_in_session(
+                replacement,
+                "assistant",
+                self.now,
+                &payload(self.now, Some(self.now)),
+            );
+            assert_eq!(self.writer.last_insert_rowid(), boundary + 2);
+            assert!(self.writer.last_insert_rowid() < old_top);
+            if self.lane == Lane::Declared {
+                self.record_payer(&id);
+            }
+            self.finish(id.clone(), self.now, false);
+            self.tail_only();
+            self.tail_only();
+            self.delete_session(replacement);
+            if !self.ledger().contains(&id) {
+                self.fail(&format!("tail lost {id} when short regrowth was deleted before a sweep"));
+            }
         }
 
         fn delete_user_session(&self, session: &str) -> bool {
@@ -901,13 +937,17 @@ mod oracle {
                 return false;
             }
             self.trace(|| format!("delete user-only session {session}"));
+            self.delete_session(session);
+            true
+        }
+
+        fn delete_session(&self, session: &str) {
             self.writer
                 .execute("DELETE FROM session_message WHERE session_id=?1", [session])
                 .unwrap();
             self.writer
                 .execute("DELETE FROM session_v2 WHERE id=?1", [session])
                 .unwrap();
-            true
         }
 
         fn delete_anchored_session(&mut self) {
@@ -1221,7 +1261,7 @@ mod oracle {
             // independent of the forced tail interleaving.
             stats.short_regrowth_calls =
                 World::new(lane, seed).check_tail_after_session_deletions();
-            stats.newest_session_deletions = 2;
+            stats.newest_session_deletions = 3;
             stats.reused_top_rowids += 1;
             stats.open_above_rewind_page = 1;
         }

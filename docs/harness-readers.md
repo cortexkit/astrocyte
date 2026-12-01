@@ -180,8 +180,9 @@ the multiplier until a sweep completes.
 SQLite may reuse a rowid when the newest session is deleted. Before advancing,
 the tail checks the message ID at its last-read rowid. If that boundary changed,
 the tail resumes from the highest recent boundary or sweep mark that still
-matches, or from the beginning if none match. It rereads bounded pages, and the
-ledger skips calls it has already recorded.
+matches. If the top shrank and no anchor matches or shows reuse, the source
+stays pending and the next full pass reads those rows if they are still present.
+The tail rereads bounded pages, and the ledger skips calls it has already recorded.
 
 The full page that completes a sweep sets `pending_unknown` when rows still
 need a recheck, including calls still in flight and rows above the sweep's
