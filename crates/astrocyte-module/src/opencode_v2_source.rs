@@ -3250,6 +3250,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn v2_tail_reads_a_call_at_the_top_after_the_replay_ends() {
+        append_after_replay_reaches_target(true);
+    }
+
+    #[test]
+    fn v2_tail_reads_a_call_at_the_top_after_the_replay_ends_when_it_stays() {
+        append_after_replay_reaches_target(false);
+    }
+
+    fn append_after_replay_reaches_target(delete_call: bool) {
+        let (_temp, conn, source, state, single_page_steps) = new_call_replay_fixture(true);
+        assert_eq!(poll_replay_tail(&source, &state, 223).recorded, 0);
+        assert_eq!(source.sweep_probe().tail, Some((2, 4002)));
+        assert_eq!(source.cache.lock().unwrap().tail_replay_target, Some(6002));
+
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2001)
+             INSERT INTO session_message SELECT 'appended-' || i,'session','user',i,223,223,'{}' FROM n;",
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 8003);
+        let reaches_target = poll_replay_tail(&source, &state, 225);
+        assert_eq!(reaches_target.recorded, 0);
+        assert!(reaches_target.multiplier_unread);
+        assert_eq!(source.sweep_probe().tail, Some((2, 6002)));
+        let gap_target = source.cache.lock().unwrap().tail_replay_target;
+
+        append_replay_call(&conn, 8005);
+        let after_append = poll_replay_tail(&source, &state, 226);
+        let joined = source.sweep_probe().tail;
+        let joined_target = source.cache.lock().unwrap().tail_replay_target;
+        if delete_call {
+            delete_replay_session(&conn, "transient");
+        }
+        let next_poll = poll_replay_tail(&source, &state, 227);
+        source.require_full_pass();
+        drain_full_sweep(&source, &state, 230);
+
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='transient-call'"),
+            1
+        );
+        assert_eq!(quantity(&state, "output"), 13);
+        assert_eq!(after_append.recorded + next_poll.recorded, 1);
+        if delete_call {
+            assert_eq!(gap_target, Some(6002));
+            assert_eq!(after_append.recorded, 1);
+            assert_eq!(joined, Some((2, 8005)));
+            assert_eq!(joined_target, None);
+            assert!(!after_append.multiplier_unread);
+            for poll in [reaches_target, after_append] {
+                assert!(poll.cost.vm_steps <= 2 * single_page_steps + 500);
+                assert!(poll.cost.fullscan_steps <= 16);
+            }
+        }
+    }
+
+    #[test]
     fn v2_tail_keeps_an_unverified_shrink_pending_until_the_next_sweep() {
         let (_temp, path, conn) = database();
         insert(&conn, "front", 100, &payload(100, true));

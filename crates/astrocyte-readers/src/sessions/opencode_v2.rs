@@ -84,8 +84,8 @@ pub struct Page {
     /// Identities near a changed tail boundary, oldest first. `None` keeps the
     /// identities from a preceding poll at the same boundary.
     pub tail_recent: Option<Vec<SweepMark<String>>>,
-    /// End of the older range still being replayed. A separate bounded read
-    /// above this rowid does not advance `through_rowid` across a gap.
+    /// End of the older range being replayed. Keep the target after reaching
+    /// it if the forward scan has not yet joined the newest page.
     pub tail_replay_target: Option<i64>,
     /// The top shrank farther than the identities the tail could verify.
     pub tail_shrink_unverified: bool,
@@ -1450,21 +1450,22 @@ fn read_tail_snapshot(
     };
     let start = page.start_rowid;
     let max = page.max_rowid;
-    // Let the detection poll cross the old top if there is room. Later
-    // replay pages stop at the current target.
-    let replay_end = active_replay.unwrap_or(max);
+    // Let the detection poll cross the old top if there is room. On later
+    // polls, stop at the replay target until we reach it, then scan toward
+    // the current top to close any gap.
+    let replay_end = active_replay
+        .filter(|&target| start < target)
+        .unwrap_or(max);
     page.through_rowid = read_range(&mut page, start, replay_end)?;
     page.cost.add_statement(&statement);
     let mut top_range = None;
     if let Some(target) = replay_target {
         let oldest = read_tail_top_page(connection, &mut page, limit, stop, take)?;
         top_range = Some((oldest, max));
-        if page.through_rowid < target {
-            page.tail_replay_target = Some(target);
-        } else if oldest <= page.through_rowid.saturating_add(1) {
-            // At the target, join the two pages only if no rowids between
-            // them are left unchecked. Otherwise the next poll walks the gap.
+        if page.through_rowid >= target && oldest <= page.through_rowid.saturating_add(1) {
             page.through_rowid = max;
+        } else {
+            page.tail_replay_target = Some(target);
         }
     } else if anchors.is_none() {
         page.through_rowid = page.through_rowid.max(start);

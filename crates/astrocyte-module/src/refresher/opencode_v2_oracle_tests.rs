@@ -9,8 +9,10 @@
 // compactions that renumber rowids. Some seeds also delete the newest session
 // and check appends below the old top, including a replacement session that
 // disappears before a sweep. During a replay they can shrink the top again,
-// with or without a tail poll before the next append. They also reuse the top
-// rowid while a tracked call remains above the first rewind page. Other events include
+// with or without a tail poll before the next append, or leave a gap between
+// the replay target and the newest page before appending a transient call.
+// They also reuse the top rowid while a tracked call remains above the first
+// rewind page. Other events include
 // payer records arriving for finished calls (the record of which login paid
 // for a call, which a declared store's call waits for before it is billed),
 // and drains of the fast lane and the maintenance lane. Some seeds replace one in-flight assistant call
@@ -185,6 +187,7 @@ mod oracle {
         pub open_above_rewind_page: usize,
         pub transient_replay_appends: usize,
         pub replay_append_bursts: usize,
+        pub replay_gaps_after_target: usize,
         pub second_shrinks_seen_before_append: usize,
         pub second_shrinks_with_same_poll_append: usize,
         /// Successful checks of (e) with the streaming call still open.
@@ -918,6 +921,7 @@ mod oracle {
             }
             let poll_before_append = self.seed % 32 < 16;
             self.check_second_shrink(poll_before_append);
+            self.check_replay_join_after_burst();
             (regrowth_calls + 1, burst, poll_before_append)
         }
 
@@ -989,6 +993,41 @@ mod oracle {
             self.delete_session(session);
             if !self.ledger().contains(&id) {
                 self.fail(&format!("second shrink lost transient call {id}"));
+            }
+        }
+
+        fn check_replay_join_after_burst(&mut self) {
+            let base = self.store_count("SELECT MAX(rowid) FROM session_message", []);
+            for _ in 0..3 {
+                self.tail_only();
+            }
+            assert_eq!(self.probe().unwrap().tail.unwrap().1, base);
+
+            let old = "before-replay-gap";
+            self.fill_replay_suffix(old, 4 * PAGE);
+            for _ in 0..4 {
+                self.tail_only();
+            }
+            let page = i64::try_from(PAGE).unwrap();
+            assert_eq!(self.probe().unwrap().tail.unwrap().1, base + 4 * page);
+            self.delete_session(old);
+            self.fill_replay_suffix("before-append-burst", 3 * PAGE);
+            assert_eq!(self.tail_only().tail.unwrap().1, base + page);
+            assert_eq!(self.tail_only().tail.unwrap().1, base + 2 * page);
+
+            // Put at least one row between the target and the newest page.
+            let jitter = usize::try_from(self.rng.below(16)).unwrap();
+            self.fill_replay_suffix("append-burst", PAGE + 1 + jitter);
+            assert_eq!(self.tail_only().tail.unwrap().1, base + 3 * page);
+
+            self.now += 1;
+            let session = "transient-after-append-burst";
+            let id = self.append_during_replay(session, false);
+            self.tail_only();
+            self.delete_session(session);
+            self.tail_only();
+            if !self.ledger().contains(&id) {
+                self.fail(&format!("replay gap lost transient call {id}"));
             }
         }
 
@@ -1379,6 +1418,7 @@ mod oracle {
             stats.open_above_rewind_page = 1;
             stats.transient_replay_appends = usize::from(!replay_burst);
             stats.replay_append_bursts = usize::from(replay_burst);
+            stats.replay_gaps_after_target = 1;
             stats.second_shrinks_seen_before_append = usize::from(poll_before_second_shrink_append);
             stats.second_shrinks_with_same_poll_append =
                 usize::from(!poll_before_second_shrink_append);
@@ -1422,6 +1462,7 @@ mod oracle {
             total.open_above_rewind_page += stats.open_above_rewind_page;
             total.transient_replay_appends += stats.transient_replay_appends;
             total.replay_append_bursts += stats.replay_append_bursts;
+            total.replay_gaps_after_target += stats.replay_gaps_after_target;
             total.second_shrinks_seen_before_append += stats.second_shrinks_seen_before_append;
             total.second_shrinks_with_same_poll_append +=
                 stats.second_shrinks_with_same_poll_append;

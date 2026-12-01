@@ -185,12 +185,15 @@ stays pending and the next full pass reads those rows if they are still present.
 When a rewind starts a replay, its target is the lower of the previous tail
 boundary and the top in that snapshot. Later polls lower the target if the top
 falls below it. The detection poll reads one forward page that can cross the
-target; later replay polls read one forward page up to the target. Each of
-those polls reads a second page in the same snapshot: the newest rows in
-descending rowid order, starting at the current top rather than the target.
+target; later replay polls cap the forward page at the target until they reach
+it. Each replay poll also reads a second page in the same snapshot: the newest
+rows in descending rowid order, starting at the current top rather than the
+target.
 SQLite assigns new rowids above the current top even when it has just shrunk.
-Once the forward scan reaches the target, it advances over the second page
-only if there is no gap between the pages. The ledger skips calls it has
+After the forward scan reaches its target, the replay ends only when the
+forward page joins the newest page without leaving an unread gap. If a gap
+remains, the tail keeps coverage pending and walks forward toward the current
+top, still reading both pages on each replay poll. The ledger skips calls it has
 already recorded. When more than one page is appended and then deleted before
 the forward scan reaches those rows, calls outside the newest page can still
 be missed. A row created and deleted between polls is never seen by the tail,
