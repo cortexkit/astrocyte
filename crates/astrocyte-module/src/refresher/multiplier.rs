@@ -731,6 +731,11 @@ type DayCalculation = (
     Vec<multiplier::Observation>,
 );
 
+#[cfg(test)]
+thread_local! {
+    static DAY_CAPTURE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn compute_multiplier_day(
     state: &SharedState,
     plan_prices: Option<&dyn PlanPriceSource>,
@@ -758,9 +763,12 @@ fn compute_multiplier_day_with(
 ) -> Result<DayCalculation, DayError> {
     let (version, capture, stale_sources) = state
         .with_read_op(|conn| {
-            if matches!(mode, DayMode::SourceRepair) {
-                multiplier_stale_sources(conn, day, snapshot_at_ms, mode)?;
-            }
+            let readiness = multiplier_stale_sources(conn, day, snapshot_at_ms, mode);
+            let readiness = if matches!(mode, DayMode::SourceRepair) {
+                Ok(readiness?)
+            } else {
+                readiness
+            };
             if !day.has_readings(conn).map_err(multiplier_refusal)? {
                 return Ok((
                     day.version(conn).map_err(multiplier_refusal)?,
@@ -784,14 +792,16 @@ fn compute_multiplier_day_with(
                 ));
             }
             let version = day.version(conn).map_err(multiplier_refusal)?;
-            let capture = pools::capture_pool_day(
+            // Quota readings alone tell us if any pool could use the calls.
+            // A pending source must not trigger the interval's usage scan.
+            let readings = pools::capture_pool_readings(
                 conn,
                 day.provider,
                 day.interval_start_ms,
                 day.interval_end_ms,
             )
             .map_err(multiplier_refusal)?;
-            let potential_pools = pools::plan_pools(&capture.readings, &[]);
+            let potential_pools = pools::plan_pools(&readings, &[]);
             if potential_pools.is_empty() {
                 return Ok((version, None, Vec::new()));
             }
@@ -803,10 +813,15 @@ fn compute_multiplier_day_with(
                     )
                 )
             });
-            let stale_sources = if might_measure && !matches!(mode, DayMode::SourceRepair) {
-                multiplier_stale_sources(conn, day, snapshot_at_ms, mode)?
+            let (capture, stale_sources) = if might_measure {
+                let stale_sources = readiness?;
+                #[cfg(test)]
+                DAY_CAPTURE_COUNT.with(|count| count.set(count.get() + 1));
+                let capture =
+                    pools::capture_pool_calls(conn, readings).map_err(multiplier_refusal)?;
+                (capture, stale_sources)
             } else {
-                Vec::new()
+                (pools::PoolDayCapture::without_calls(readings), Vec::new())
             };
             Ok((version, Some(capture), stale_sources))
         })
@@ -1332,6 +1347,15 @@ mod multiplier_stage_tests {
     }
 
     fn seed_usage_with_window(state: &SharedState, with_event: bool, minutes: Option<i64>) {
+        seed_usage_with_scope(state, with_event, minutes, Some("all"));
+    }
+
+    fn seed_usage_with_scope(
+        state: &SharedState,
+        with_event: bool,
+        minutes: Option<i64>,
+        scope: Option<&str>,
+    ) {
         state
             .ordered_write(|tx| {
                 astrocyte_core::vault_plan::append_in_tx(tx,&astrocyte_core::vault_plan::VaultPlan {
@@ -1350,8 +1374,8 @@ mod multiplier_stage_tests {
                     let used = minute as f64 / 240.0;
                     tx.execute(
                         "INSERT INTO window_sample (provider,account_ref,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at,model_scope,api_provider)
-                         VALUES ('codex','acct','primary',?1,?2,?3,'2024-10-10T00:00:00Z','all','openai')",
-                         params![at_ms * 1_000_000, used, minutes],
+                          VALUES ('codex','acct','primary',?1,?2,?3,'2024-10-10T00:00:00Z',?4,'openai')",
+                         params![at_ms * 1_000_000, used, minutes, scope],
                     )
                     .map_err(|error| error.to_string())?;
                 }
@@ -1706,6 +1730,59 @@ mod multiplier_stage_tests {
             history,
             "the repair is not repeated, even after restart"
         );
+    }
+
+    #[test]
+    fn pending_sources_skip_multiplier_usage_capture_on_each_tick() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state, &directory);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        seed_usage(&state);
+        source_success(&state, "opencode-thalamus", None);
+
+        DAY_CAPTURE_COUNT.with(|count| count.set(0));
+        let mut stage = MultiplierStage::starting_at(Some(fusiform), NOW);
+        for tick in 0..4 {
+            stage.tick(&state, false, NOW + tick);
+        }
+        assert!(current_day_observations(&state).is_empty());
+        assert_eq!(DAY_CAPTURE_COUNT.with(std::cell::Cell::get), 0);
+
+        source_success(&state, "opencode-thalamus", Some(NOW + 4));
+        stage.tick(&state, false, NOW + 4);
+        assert!(DAY_CAPTURE_COUNT.with(std::cell::Cell::get) > 0);
+        assert_eq!(
+            current_day_observations(&state),
+            [("codex".into(), DAY.into(), 10_000_000)]
+        );
+    }
+
+    #[test]
+    fn a_diagnostic_only_multiplier_day_is_identical_with_a_pending_source() {
+        let run = |last_success| {
+            let directory = tempfile::tempdir().unwrap();
+            let state = Arc::new(state::leased_test_state(&directory));
+            publish_desired(&state, &directory);
+            let fusiform = FakeFusiform::new(false);
+            install_catalog(&state, &fusiform);
+            seed_usage_with_scope(&state, true, Some(10080), None);
+            source_success(&state, "opencode-thalamus", last_success);
+            DAY_CAPTURE_COUNT.with(|count| count.set(0));
+            MultiplierStage::starting_at(Some(fusiform), NOW).tick(&state, false, NOW);
+            assert_eq!(DAY_CAPTURE_COUNT.with(std::cell::Cell::get), 0);
+            let report = crate::ops::dispatch(
+                &state,
+                crate::ops::OP_MULTIPLIER_REPORT,
+                json!({"from_ms": DAY_START - 1, "to_ms": DAY_START + 1}),
+            )
+            .unwrap();
+            assert_eq!(report["series"][0]["pool_scope"], "unknown");
+            assert_eq!(report["series"][0]["source_backlog"], json!([]));
+            all_rows(&state)
+        };
+        assert_eq!(run(None), run(Some(NOW)));
     }
 
     #[test]

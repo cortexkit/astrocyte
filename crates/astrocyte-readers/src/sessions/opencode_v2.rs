@@ -79,8 +79,12 @@ pub struct Page {
     pub max_rowid: i64,
     pub start_rowid: i64,
     pub through_rowid: i64,
+    /// Message at the tail boundary, checked before the next range starts there.
+    pub tail_anchor: Option<SweepMark<String>>,
     /// An anchored rowid changed; cached rowids from before the replay are unsafe.
     pub rowids_invalidated: bool,
+    /// The first message was deleted, but same-file anchors kept the cursor.
+    pub front_pruned: bool,
     pub cost: OpenCodeScanCost,
     /// Work spent scanning assistant rows below the timestamp cursor.
     pub below_cursor_cost: OpenCodeScanCost,
@@ -217,6 +221,15 @@ pub struct FullPageRequest<'a> {
     pub maintenance_through_rowid: Option<SweepMark<&'a str>>,
     pub progress: Option<&'a FullProgress>,
     pub limit: usize,
+}
+
+#[derive(Default)]
+pub struct SweepLineage {
+    /// The current database file has the same known identity as the cursor's file.
+    pub same_file: bool,
+    /// A file shrink can renumber rowids. Drop the anchors unless they still
+    /// match after a front-row deletion.
+    pub reset_floor: bool,
 }
 
 #[derive(Deserialize)]
@@ -375,6 +388,24 @@ pub fn read_page_continuing(
     stop: &AtomicBool,
     sessions: &dyn Fn(&str) -> SessionPolicy,
 ) -> Result<Option<Page>, OpenCodeReadError> {
+    read_page_with_lineage(
+        path,
+        request,
+        SweepLineage::default(),
+        now_ms,
+        stop,
+        sessions,
+    )
+}
+
+pub fn read_page_with_lineage(
+    path: &Path,
+    request: &FullPageRequest<'_>,
+    lineage: SweepLineage,
+    now_ms: i64,
+    stop: &AtomicBool,
+    sessions: &dyn Fn(&str) -> SessionPolicy,
+) -> Result<Option<Page>, OpenCodeReadError> {
     let limit = i64::try_from(request.limit)
         .map_err(|_| "OpenCode 2 page limit exceeds SQLite integer range".to_string())?;
     if limit == 0 {
@@ -384,9 +415,6 @@ pub fn read_page_continuing(
         let Some(mut page) = begin_page(connection, stop, true)? else {
             return Ok(None);
         };
-        let represented = request
-            .cursor
-            .filter(|cursor| cursor.lineage == page.lineage);
         let legacy = table_exists(connection, &mut page.cost, "message")
             .map_err(|e| sqlite_error(stop, "detect OpenCode 1 table", e))?;
         let sweep = FullSweep {
@@ -396,7 +424,15 @@ pub fn read_page_continuing(
             stop,
             sessions,
         };
-        let previous = request.progress.filter(|p| p.lineage == page.lineage);
+        let lineage_changed = request
+            .cursor
+            .is_some_and(|cursor| cursor.lineage != page.lineage);
+        let pruned =
+            lineage_changed && lineage.same_file && sweep.front_was_pruned(&mut page, request)?;
+        let represented = request.cursor.filter(|_| !lineage_changed || pruned);
+        let previous = request
+            .progress
+            .filter(|p| p.lineage == page.lineage || pruned);
         let mut renumbered = false;
         if let Some(previous) = previous {
             // Continuations read a new snapshot. A stable front and high
@@ -415,13 +451,14 @@ pub fn read_page_continuing(
             }
         }
         let continued = previous.filter(|_| !renumbered);
-        let progress = if let Some(previous) = continued {
+        let use_floor = !renumbered && (!lineage.reset_floor || pruned);
+        let mut progress = if let Some(previous) = continued {
             previous.clone()
         } else {
             let lower = represented.map_or(0, |cursor| cursor.ordinal);
             let mut floor = represented
                 .and(request.open_row_floor)
-                .filter(|_| !renumbered);
+                .filter(|_| use_floor);
             let mut floor_anchor = None;
             if let Some(rowid) = floor {
                 let actual = sweep.floor_id(&mut page.cost, rowid)?;
@@ -442,7 +479,7 @@ pub fn read_page_continuing(
             let mut verified = None;
             if let Some(mark) = represented
                 .and(request.maintenance_through_rowid.as_ref())
-                .filter(|_| !renumbered)
+                .filter(|_| use_floor && !renumbered)
             {
                 let actual = sweep.floor_id(&mut page.cost, mark.rowid)?;
                 renumbered = sweep.anchor_moved(
@@ -493,7 +530,9 @@ pub fn read_page_continuing(
                 missed_from: None,
             }
         };
-        page.rowids_invalidated = renumbered;
+        progress.lineage.clone_from(&page.lineage);
+        page.rowids_invalidated = renumbered || (lineage_changed && !pruned);
+        page.front_pruned = pruned;
         page.consumed = progress.resume_at();
         page.high_water = progress.observed_high_water;
         sweep.read(&mut page, progress, continued.is_some(), limit)?;
@@ -510,6 +549,37 @@ struct FullSweep<'a> {
 }
 
 impl FullSweep<'_> {
+    fn front_was_pruned(
+        &self,
+        page: &mut Page,
+        request: &FullPageRequest<'_>,
+    ) -> Result<bool, OpenCodeReadError> {
+        let Some(cursor) = request.cursor else {
+            return Ok(false);
+        };
+        if page.front_id.is_none()
+            || self
+                .rowid_for_id(&mut page.cost, &cursor.lineage)?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        // A missing first message can also be an in-place restore. Keep the
+        // cursor only if its other identified rows still occupy their slots.
+        let floor = request
+            .open_row_floor
+            .zip(request.open_row_floor_id)
+            .map(|(rowid, message_id)| SweepMark { rowid, message_id });
+        let mut matched = false;
+        for anchor in floor.iter().chain(&request.maintenance_through_rowid) {
+            if self.floor_id(&mut page.cost, anchor.rowid)?.as_deref() != Some(anchor.message_id) {
+                return Ok(false);
+            }
+            matched = true;
+        }
+        Ok(matched)
+    }
+
     fn anchor_moved(
         &self,
         cost: &mut OpenCodeScanCost,
@@ -523,15 +593,23 @@ impl FullSweep<'_> {
         // Without AUTOINCREMENT, SQLite can reuse a deleted max rowid on the
         // next insert. An empty or reused slot is not evidence of renumbering:
         // only the original message surviving at another rowid proves a move.
+        self.rowid_for_id(cost, expected_id)
+            .map(|current| current.is_some_and(|current| current != rowid))
+    }
+
+    fn rowid_for_id(
+        &self,
+        cost: &mut OpenCodeScanCost,
+        id: &str,
+    ) -> Result<Option<i64>, OpenCodeReadError> {
         counted_query_row(
             self.connection,
             cost,
             "SELECT rowid FROM session_message WHERE id=?1",
-            [expected_id],
+            [id],
             |row| row.get::<_, i64>(0),
         )
         .optional()
-        .map(|current| current.is_some_and(|current| current != rowid))
         .map_err(|error| sqlite_error(self.stop, "locate OpenCode 2 anchor message", error))
     }
 
@@ -540,15 +618,7 @@ impl FullSweep<'_> {
         cost: &mut OpenCodeScanCost,
         rowid: i64,
     ) -> Result<Option<String>, OpenCodeReadError> {
-        counted_query_row(
-            self.connection,
-            cost,
-            "SELECT id FROM session_message WHERE rowid=?1",
-            [rowid],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| sqlite_error(self.stop, "read OpenCode 2 floor row", error))
+        message_id_at(self.connection, cost, rowid, self.stop)
     }
 
     fn highest_row_through(
@@ -1147,10 +1217,17 @@ pub fn read_tail(
     stop: &AtomicBool,
 ) -> Result<Option<Page>, OpenCodeReadError> {
     with_read_snapshot(path, stop, |connection| {
-        read_tail_snapshot(connection, request, now_ms, stop, true, &|_| {
+        read_tail_snapshot(connection, request, None, now_ms, stop, true, &|_| {
             SessionPolicy::default()
         })
     })
+}
+
+pub struct TailPageRequest<'a> {
+    pub scan: OpenCodeTailRequest<'a>,
+    /// Boundaries already read by a tail, oldest first.
+    pub previous: &'a [SweepMark<String>],
+    pub verified: Option<&'a SweepMark<String>>,
 }
 
 /// Retain the read-only connection and statements, never the read transaction.
@@ -1193,11 +1270,19 @@ impl TailReader {
         check_marker: bool,
         settled: &dyn Fn(&str) -> bool,
     ) -> Result<Option<Page>, OpenCodeReadError> {
-        self.read_with_sessions(path, request, now_ms, stop, check_marker, &|session| {
-            SessionPolicy {
-                settled: settled(session),
-                ..SessionPolicy::default()
-            }
+        in_read_snapshot(&self.connection, path, stop, |connection| {
+            read_tail_snapshot(
+                connection,
+                request,
+                None,
+                now_ms,
+                stop,
+                check_marker,
+                &|session| SessionPolicy {
+                    settled: settled(session),
+                    ..SessionPolicy::default()
+                },
+            )
         })
     }
 
@@ -1205,14 +1290,22 @@ impl TailReader {
     pub fn read_with_sessions(
         &self,
         path: &Path,
-        request: &OpenCodeTailRequest<'_>,
+        request: &TailPageRequest<'_>,
         now_ms: i64,
         stop: &AtomicBool,
         check_marker: bool,
         sessions: &dyn Fn(&str) -> SessionPolicy,
     ) -> Result<Option<Page>, OpenCodeReadError> {
         in_read_snapshot(&self.connection, path, stop, |connection| {
-            read_tail_snapshot(connection, request, now_ms, stop, check_marker, sessions)
+            read_tail_snapshot(
+                connection,
+                &request.scan,
+                Some(request),
+                now_ms,
+                stop,
+                check_marker,
+                sessions,
+            )
         })
     }
 }
@@ -1220,6 +1313,7 @@ impl TailReader {
 fn read_tail_snapshot(
     connection: &Connection,
     request: &OpenCodeTailRequest<'_>,
+    anchors: Option<&TailPageRequest<'_>>,
     now_ms: i64,
     stop: &AtomicBool,
     check_marker: bool,
@@ -1234,6 +1328,21 @@ fn read_tail_snapshot(
             .seed_at_most
             .map_or(seeded, |at_most| seeded.min(at_most.max(0)))
     });
+    let mut matched = None;
+    if let Some(anchors) = anchors {
+        if let Some(after) = request.after_rowid.filter(|&rowid| rowid > 0) {
+            matched = matching_tail_anchor(connection, &mut page.cost, after, anchors, stop)?;
+            page.start_rowid = matched.map_or(0, |anchor| anchor.rowid);
+        } else if request.after_rowid.is_none() {
+            if let Some(mark) = anchors.verified {
+                if message_id_at(connection, &mut page.cost, mark.rowid, stop)?.as_deref()
+                    != Some(mark.message_id.as_str())
+                {
+                    page.start_rowid = 0;
+                }
+            }
+        }
+    }
     page.through_rowid = page.start_rowid.max(page.max_rowid);
     let limit = i64::try_from(request.limit)
         .map_err(|_| "OpenCode 2 tail limit out of range".to_string())?;
@@ -1273,6 +1382,18 @@ fn read_tail_snapshot(
     }
     drop(rows);
     page.cost.add_statement(&statement);
+    if anchors.is_some() && page.through_rowid > 0 {
+        page.tail_anchor = if let Some(anchor) = matched.filter(|a| a.rowid == page.through_rowid) {
+            Some(anchor.clone())
+        } else {
+            message_id_at(connection, &mut page.cost, page.through_rowid, stop)?.map(|message_id| {
+                SweepMark {
+                    rowid: page.through_rowid,
+                    message_id,
+                }
+            })
+        };
+    }
     if request
         .open_rowids
         .iter()
@@ -1296,6 +1417,46 @@ fn read_tail_snapshot(
         page.cost.add_statement(&lookup);
     }
     Ok(Some(page))
+}
+
+fn message_id_at(
+    connection: &Connection,
+    cost: &mut OpenCodeScanCost,
+    rowid: i64,
+    stop: &AtomicBool,
+) -> Result<Option<String>, OpenCodeReadError> {
+    counted_query_row(
+        connection,
+        cost,
+        "SELECT id FROM session_message WHERE rowid=?1",
+        [rowid],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| sqlite_error(stop, "read OpenCode 2 row anchor", e))
+}
+
+fn matching_tail_anchor<'a>(
+    connection: &Connection,
+    cost: &mut OpenCodeScanCost,
+    after: i64,
+    anchors: &TailPageRequest<'a>,
+    stop: &AtomicBool,
+) -> Result<Option<&'a SweepMark<String>>, OpenCodeReadError> {
+    let mut candidates = anchors.previous.iter().rev().peekable();
+    let mut verified = anchors.verified.filter(|mark| mark.rowid <= after);
+    while let Some(anchor) = match (candidates.peek(), verified) {
+        (Some(tail), Some(mark)) if mark.rowid > tail.rowid => verified.take(),
+        (None, _) => verified.take(),
+        _ => candidates.next(),
+    } {
+        if message_id_at(connection, cost, anchor.rowid, stop)?.as_deref()
+            == Some(anchor.message_id.as_str())
+        {
+            return Ok(Some(anchor));
+        }
+    }
+    Ok(None)
 }
 
 fn take_row(

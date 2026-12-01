@@ -5,7 +5,8 @@
 // module do to it: appended user rows and open assistant rows, in-place
 // completions of open rows (anywhere, including inside a running sweep),
 // user rows rewritten into finished assistant calls, restarts, deletions of
-// sessions holding a sweep anchor, rare compactions that renumber rowids,
+// sessions holding a sweep anchor, oldest-session deletions, appends that
+// reuse a deleted top session's rowids, rare compactions that renumber rowids,
 // payer records arriving for finished calls (the record of which login paid
 // for a call, which a declared store's call waits for before it is billed),
 // and drains of the fast lane and the maintenance lane. Some seeds replace one in-flight assistant call
@@ -172,6 +173,9 @@ mod oracle {
         pub max_publish_delay: i64,
         pub late_row_seeds: usize,
         pub anchor_session_deletions: usize,
+        pub oldest_session_deletions: usize,
+        pub front_prunes_during_sweep: usize,
+        pub reused_top_rowids: usize,
         /// Successful checks of (e) with the streaming call still open.
         pub stream_publish_checks: u64,
     }
@@ -292,15 +296,19 @@ mod oracle {
         }
 
         fn insert(&mut self, kind: &str, updated: i64, data: &str) -> String {
-            self.next_id += 1;
-            let id = format!("{}-{}", &kind[..1], self.next_id);
-            // Separate user-only sessions can be erased without deleting the
-            // earliest row, whose ID identifies the store, or any assistant calls.
-            let session = if kind == "user" && self.next_id > 1 {
-                format!("user-only-{}", self.next_id / 8)
+            // Separate user-only sessions can be erased without dropping an
+            // assistant call before the ledger has seen it.
+            let session = if kind == "user" {
+                format!("user-only-{}", (self.next_id + 1) / 8)
             } else {
                 "session".into()
             };
+            self.insert_in_session(&session, kind, updated, data)
+        }
+
+        fn insert_in_session(&mut self, session: &str, kind: &str, updated: i64, data: &str) -> String {
+            self.next_id += 1;
+            let id = format!("{}-{}", &kind[..1], self.next_id);
             self.writer
                 .execute(
                     "INSERT INTO session_message VALUES (?1,?2,?3,?4,?5,?5,?6)",
@@ -560,18 +568,26 @@ mod oracle {
 
         fn record_payer(&self, step: &str) {
             self.trace(|| format!("payer record for {step}"));
+            let session_id: String = self.writer.query_row(
+                "SELECT session_id FROM session_message WHERE id=?1", [step], |row| row.get(0),
+            ).unwrap();
             self.state
                 .ordered_write(|tx| {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO thalamus_payer_session VALUES ('opencode',?1,'owner',0)",
+                        [&session_id],
+                    )
+                    .map_err(|e| e.to_string())?;
                     tx.execute(
                         "INSERT INTO thalamus_payer_record
                          (attempt_id,seq,incarnation,harness,session,request_kind,
                           step_ref,recorded_at_ms,provider,model,charge_basis,
                           auth_selection,account_ref)
-                         SELECT ?1,1,'first','opencode','session','main',?1,?2,
+                         SELECT ?1,1,'first','opencode',?3,'main',?1,?2,
                                 'openai','m','subscription_included','vault-login','acct'
                          WHERE NOT EXISTS (SELECT 1 FROM thalamus_payer_record
                                            WHERE attempt_id=?1)",
-                        params![step, self.now],
+                        params![step, self.now, session_id],
                     )
                     .map_err(|e| e.to_string())?;
                     Ok(((), true))
@@ -669,6 +685,8 @@ mod oracle {
                         }
                     }
                 }
+                97 => self.delete_oldest_session(),
+                98 => self.reuse_top_rowids(),
                 _ => {
                     if self.lane == Lane::User {
                         self.fast();
@@ -676,6 +694,61 @@ mod oracle {
                 }
             }
             self.check_gate(&self.ledger());
+        }
+
+        fn delete_oldest_session(&mut self) {
+            let oldest = self
+                .writer
+                .query_row(
+                    "SELECT session_id FROM session_message ORDER BY rowid LIMIT 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap();
+            if self.delete_user_session(&oldest) {
+                self.stats.oldest_session_deletions += 1;
+                self.stats.front_prunes_during_sweep += usize::from(self.sweep.is_some());
+            }
+        }
+
+        fn reuse_top_rowids(&mut self) {
+            let (top, session) = self
+                .writer
+                .query_row(
+                    "SELECT rowid,session_id FROM session_message ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )
+                .unwrap();
+            if !self.delete_user_session(&session) {
+                return;
+            }
+            let now = self.now;
+            let new_session = format!("reused-top-{}", self.next_id + 1);
+            self.writer.execute(
+                "INSERT INTO session_v2 VALUES (?1,'/work','/work')", [&new_session],
+            ).unwrap();
+            let id = self.insert_in_session(&new_session, "assistant", now, &payload(now, Some(now)));
+            assert!(self.writer.last_insert_rowid() <= top);
+            if self.lane == Lane::Declared {
+                self.record_payer(&id);
+            }
+            self.finish(id, now, false);
+            self.stats.reused_top_rowids += 1;
+        }
+
+        fn delete_user_session(&self, session: &str) -> bool {
+            if !session.starts_with("user-only-") {
+                return false;
+            }
+            self.trace(|| format!("delete user-only session {session}"));
+            self.writer
+                .execute("DELETE FROM session_message WHERE session_id=?1", [session])
+                .unwrap();
+            self.writer
+                .execute("DELETE FROM session_v2 WHERE id=?1", [session])
+                .unwrap();
+            true
         }
 
         fn delete_anchored_session(&mut self) {
@@ -690,11 +763,8 @@ mod oracle {
                     )
                     .optional()
                     .unwrap();
-                if let Some(session) = session {
+                if let Some(session) = session.filter(|session| self.delete_user_session(session)) {
                     self.trace(|| format!("delete session {session} holding anchor {anchor}"));
-                    self.writer
-                        .execute("DELETE FROM session_message WHERE session_id=?1", [&session])
-                        .unwrap();
                     self.stats.anchor_session_deletions += 1;
                     break;
                 }
@@ -1018,6 +1088,9 @@ mod oracle {
             total.max_publish_delay = total.max_publish_delay.max(stats.max_publish_delay);
             total.late_row_seeds += stats.late_row_seeds;
             total.anchor_session_deletions += stats.anchor_session_deletions;
+            total.oldest_session_deletions += stats.oldest_session_deletions;
+            total.front_prunes_during_sweep += stats.front_prunes_during_sweep;
+            total.reused_top_rowids += stats.reused_top_rowids;
             total.stream_publish_checks += stats.stream_publish_checks;
         }
         eprintln!("OpenCode 2 oracle, {lane:?} lane: {count} seeds passed, {total:?}");

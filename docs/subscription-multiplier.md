@@ -369,6 +369,9 @@ is stale or still draining, the
 daily stage retries until two hours after the later of the interval end and
 process start. After that deadline it may append a routing-ineligible row
 with `source_backlog` so a failing source does not leave a permanent gap.
+Before scanning ledger usage, each retry checks source readiness in the same
+read transaction. It can still read quota counters to identify diagnostic-only
+pools, which do not need usage calls and do not wait for sources to drain.
 If readings exist but the first vault plan history is missing, the daily stage
 defers quietly until the same two-hour deadline. Then it warns once for the
 provider-day and continues checking for vault plan history within the seven-day

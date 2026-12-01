@@ -91,12 +91,33 @@ pub fn capture_pool_day(
     interval_start_ms: i64,
     interval_end_ms: i64,
 ) -> Result<PoolDayCapture, MultiplierError> {
+    require_read_transaction(tx)?;
+    let readings = capture_pool_readings(tx, quota_provider, interval_start_ms, interval_end_ms)?;
+    capture_calls_in_snapshot(tx, readings)
+}
+
+/// Add usage to quota readings captured in the same read transaction.
+pub fn capture_pool_calls(
+    tx: &Connection,
+    readings: PoolReadingCapture,
+) -> Result<PoolDayCapture, MultiplierError> {
+    require_read_transaction(tx)?;
+    capture_calls_in_snapshot(tx, readings)
+}
+
+fn require_read_transaction(tx: &Connection) -> Result<(), MultiplierError> {
     if tx.is_autocommit() {
         return Err(MultiplierError::InvalidObservation(
             "capturing a provider day requires a read transaction".into(),
         ));
     }
-    let readings = capture_pool_readings(tx, quota_provider, interval_start_ms, interval_end_ms)?;
+    Ok(())
+}
+
+fn capture_calls_in_snapshot(
+    tx: &Connection,
+    readings: PoolReadingCapture,
+) -> Result<PoolDayCapture, MultiplierError> {
     let logins: BTreeSet<_> = readings
         .streams
         .iter()
@@ -110,8 +131,8 @@ pub fn capture_pool_day(
         tx,
         PLAN_CALL_PREDICATE,
         &[
-            Value::Integer(interval_start_ms),
-            Value::Integer(interval_end_ms),
+            Value::Integer(readings.interval_start_ms),
+            Value::Integer(readings.interval_end_ms),
         ],
         |event, paying_credential| {
             let Some((ledger, login)) =
@@ -141,6 +162,14 @@ pub fn capture_pool_day(
 }
 
 impl PoolDayCapture {
+    /// Diagnostic-only pools do not select usage calls or need model rates.
+    pub fn without_calls(readings: PoolReadingCapture) -> Self {
+        Self {
+            readings,
+            calls: Vec::new(),
+        }
+    }
+
     /// Models from calls whose plan and login have at least one pool where
     /// coverage can be measured. Catalog lookups use each call's own provider.
     pub fn models_for_pools(&self, pools: &[PlannedPool<'_>]) -> BTreeSet<(String, String)> {

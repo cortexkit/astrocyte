@@ -17,8 +17,8 @@ mod rows;
 pub(super) use rows::empty_row;
 
 pub use calls::{
-    capture_pool_day, resolve_pool_models, PoolCall, PoolCallSelection, PoolDayCapture,
-    PoolModelIdentities,
+    capture_pool_calls, capture_pool_day, resolve_pool_models, PoolCall, PoolCallSelection,
+    PoolDayCapture, PoolModelIdentities,
 };
 pub use capture::capture_pool_readings;
 pub(in crate::multiplier) use history::VaultPlanTimeline;

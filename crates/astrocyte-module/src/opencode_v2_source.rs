@@ -14,7 +14,7 @@ use astrocyte_readers::sessions::opencode::{
     OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost, OpenCodeTailRequest,
 };
 use astrocyte_readers::sessions::opencode_v2::{
-    self, Page, SessionPolicy, SweepCoverage, SweepMark, TailReader,
+    self, Page, SessionPolicy, SweepCoverage, SweepLineage, SweepMark, TailPageRequest, TailReader,
 };
 
 use super::harness_drain::{self, DrainMode, HarnessSource};
@@ -33,6 +33,9 @@ const OPEN_CAP: usize = 4_096;
 pub(crate) const PAGE_LIMIT: usize = 2_000;
 // Without a verified mark, a new tail starts this many rowids below the top.
 const TAIL_SEED_ROWS: i64 = 2_000;
+// Keep recent page boundaries so a deleted top session need not force a
+// replay from the last sweep if an intervening tail boundary survived.
+const TAIL_ANCHOR_CAP: usize = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -71,7 +74,7 @@ struct Cache {
     /// The verified sweep mark of the last full page: rowids at or below it
     /// were listed by a completed sweep. A tail read that starts at or below
     /// it leaves no unread rowids between the sweep and the tail.
-    verified: Option<i64>,
+    verified: Option<SweepMark<String>>,
     completed_sweep_started_at_ms: Option<i64>,
     /// The last completed sweep saw rows change after it listed them, so it
     /// left its own pending flag set. A tail keeps that flag set until the
@@ -90,12 +93,38 @@ struct Cache {
     front: Option<String>,
     tail: Option<i64>,
     tail_start: Option<i64>,
+    tail_anchors: Vec<SweepMark<String>>,
     open: BTreeMap<i64, i64>,
     #[cfg(test)]
     last_vm_steps: u64,
 }
 
 impl Cache {
+    fn verified_rowid(&self) -> Option<i64> {
+        self.verified.as_ref().map(|anchor| anchor.rowid)
+    }
+
+    fn clear_tail(&mut self) {
+        self.reader = None;
+        self.tail = None;
+        self.tail_start = None;
+        self.tail_anchors.clear();
+        self.open.clear();
+    }
+
+    fn advance_tail(&mut self, start: i64, through: i64, anchor: Option<SweepMark<String>>) {
+        self.tail_start = Some(self.tail_start.map_or(start, |old| old.min(start)));
+        self.tail = Some(through);
+        self.tail_anchors
+            .retain(|anchor| anchor.rowid <= start && anchor.rowid < through);
+        if let Some(anchor) = anchor {
+            if self.tail_anchors.len() == TAIL_ANCHOR_CAP {
+                self.tail_anchors.remove(0);
+            }
+            self.tail_anchors.push(anchor);
+        }
+    }
+
     fn evicted_since(&self, sweep_start: Option<i64>) -> bool {
         self.evicted_at
             .is_some_and(|evicted| sweep_start.is_none_or(|start| evicted >= start))
@@ -154,7 +183,6 @@ pub(crate) struct SweepProbe {
     pub verified: Option<i64>,
     pub vm_steps: u64,
     /// Where the tail started and how far it has read, for failure messages.
-    #[expect(dead_code, reason = "read only through Debug in failure messages")]
     pub tail: Option<(i64, i64)>,
     pub open: usize,
     /// Calls held for a payer record.
@@ -241,7 +269,7 @@ impl OpenCodeV2Source {
         SweepProbe {
             in_sweep: cache.backlog,
             last_full: cache.last_full,
-            verified: cache.verified,
+            verified: cache.verified_rowid(),
             vm_steps: cache.last_vm_steps,
             tail: cache.tail_start.zip(cache.tail),
             open: cache.open.len(),
@@ -384,10 +412,7 @@ impl OpenCodeV2Source {
                 .signature
                 .is_some_and(|previous| signature.identity_changed(&previous));
         if replaced {
-            cache.reader = None;
-            cache.tail = None;
-            cache.tail_start = None;
-            cache.open.clear();
+            cache.clear_tail();
             cache.full_progress = None;
             cache.verified = None;
             cache.completed_sweep_started_at_ms = None;
@@ -420,17 +445,13 @@ impl OpenCodeV2Source {
                 self.home
                     .read_cursor_with_open_row_floor(state, identity.as_deref())?
             };
-            let floor = floor.as_ref().filter(|_| !reset_floor);
-            // The mark shares the cursor's row, so a cursor dropped for a
-            // changed file identity takes the mark with it.
-            let mark = match cursor
-                .as_ref()
-                .filter(|_| !reset_floor && progress.is_none())
-            {
-                Some(_) => read_sweep_mark(state, &self.home)?,
-                None => None,
+            let (same_file, mark) = if cursor.is_some() {
+                read_sweep_identity_and_mark(state, &self.home, identity.as_deref())?
+            } else {
+                (false, None)
             };
-            opencode_v2::read_page_continuing(
+            let floor = floor.as_ref();
+            opencode_v2::read_page_with_lineage(
                 path,
                 &opencode_v2::FullPageRequest {
                     cursor: cursor.as_ref(),
@@ -443,6 +464,10 @@ impl OpenCodeV2Source {
                     }),
                     progress,
                     limit: page_limit(),
+                },
+                SweepLineage {
+                    same_file,
+                    reset_floor,
                 },
                 now,
                 stop,
@@ -466,16 +491,20 @@ impl OpenCodeV2Source {
                 .expect("opened v2 tail reader")
                 .read_with_sessions(
                     path,
-                    &OpenCodeTailRequest {
+                    &TailPageRequest {
                         // A new tail starts no higher than where a completed
                         // sweep's listing ends, so no rowid between the two
                         // goes unread. It still rereads the newest rows, which
                         // finds recent in-place changes before the next sweep.
-                        after_rowid: cache.tail,
-                        seed_rows: tail_seed_rows(),
-                        seed_at_most: cache.verified,
-                        open_rowids: &pending,
-                        limit: page_limit(),
+                        scan: OpenCodeTailRequest {
+                            after_rowid: cache.tail,
+                            seed_rows: tail_seed_rows(),
+                            seed_at_most: cache.verified_rowid(),
+                            open_rowids: &pending,
+                            limit: page_limit(),
+                        },
+                        previous: &cache.tail_anchors,
+                        verified: cache.verified.as_ref(),
                     },
                     now,
                     stop,
@@ -494,17 +523,11 @@ impl OpenCodeV2Source {
                 cache.front = page.as_ref().and_then(|page| page.front_id.clone());
             }
             match page {
-                Some(page) if page.front_id != cache.front || page.max_rowid < page.start_rowid => {
-                    // A replaced/front-pruned store invalidates rowids. Commit
-                    // none of the suspect tail and resolve the durable lineage.
+                Some(page) if page.front_id != cache.front => {
+                    // A changed front may mean a restore or an ordinary deletion.
+                    // Discard the tail page, but keep tracked calls until a full
+                    // read can decide whether their rowids still belong here.
                     extra_cost = page.cost;
-                    cache.tail = None;
-                    cache.tail_start = None;
-                    cache.open.clear();
-                    cache.reader = None;
-                    // The mark may lie above the shrunk store; the next
-                    // tail must not start there again.
-                    cache.verified = None;
                     if !mode.is_full() {
                         return Ok(Outcome {
                             cost: extra_cost,
@@ -512,9 +535,7 @@ impl OpenCodeV2Source {
                         });
                     }
                     full = true;
-                    cache.completed_sweep_started_at_ms = None;
-                    cache.last_sweep_start = None;
-                    full_page(true, None)?
+                    full_page(false, None)?
                 }
                 page => page,
             }
@@ -526,10 +547,7 @@ impl OpenCodeV2Source {
         if page.rowids_invalidated {
             // The new sweep is replaying in a different rowid numbering.
             // Neither the old tail position nor its tracked rows prove coverage.
-            cache.reader = None;
-            cache.tail = None;
-            cache.tail_start = None;
-            cache.open.clear();
+            cache.clear_tail();
             cache.verified = None;
             cache.completed_sweep_started_at_ms = None;
             cache.last_sweep_start = None;
@@ -574,8 +592,13 @@ impl OpenCodeV2Source {
         // A tail's claims count only if it reads on from a completed sweep's
         // listing (or from the store's first row) with no rowid skipped.
         let tail_runtime = (!full).then(|| {
-            let start = cache.tail_start.unwrap_or(page.start_rowid);
-            let contiguous = start == 0 || cache.verified.is_some_and(|verified| start <= verified);
+            let start = cache
+                .tail_start
+                .map_or(page.start_rowid, |old| old.min(page.start_rowid));
+            let contiguous = start == 0
+                || cache
+                    .verified_rowid()
+                    .is_some_and(|verified| start <= verified);
             let caught_up = page.through_rowid >= page.max_rowid;
             let has_open = !page.open_rows.is_empty();
             let evicted = cache.evicted_since(cache.last_sweep_start);
@@ -635,15 +658,12 @@ impl OpenCodeV2Source {
         cache.marker_present = true;
         cache.signature = Some(signature);
         if full {
-            if cache.front != page.front_id {
-                cache.tail = None;
-                cache.tail_start = None;
-                cache.open.clear();
-                cache.reader = None;
+            if cache.front != page.front_id && !page.front_pruned {
+                cache.clear_tail();
             }
             cache.front.clone_from(&page.front_id);
             cache.full_progress = page.continuation;
-            cache.verified = page.verified_mark.as_ref().map(|mark| mark.rowid);
+            cache.verified = page.verified_mark;
             cache.backlog = cache.full_progress.is_some();
             if !cache.backlog {
                 cache.last_full = Some(now);
@@ -654,8 +674,7 @@ impl OpenCodeV2Source {
                 cache.last_sweep_start = page.swept_from_ms;
             }
         } else {
-            cache.tail_start.get_or_insert(page.start_rowid);
-            cache.tail = Some(page.through_rowid);
+            cache.advance_tail(page.start_rowid, page.through_rowid, page.tail_anchor);
             for rowid in pending {
                 cache.open.remove(&rowid);
             }
@@ -742,22 +761,28 @@ fn read_error(error: OpenCodeReadError) -> SourceDrainError {
     }
 }
 
-/// The verified sweep mark stored beside the durable cursor, if any.
-fn read_sweep_mark(
+/// A front deletion can keep the cursor only when both file identities are known.
+fn read_sweep_identity_and_mark(
     state: &SharedState,
     home: &CursorHome,
-) -> Result<Option<SweepMark<String>>, String> {
+    identity: Option<&str>,
+) -> Result<(bool, Option<SweepMark<String>>), String> {
     use rusqlite::OptionalExtension;
     let read = |row: &rusqlite::Row<'_>| {
-        Ok(row
+        let mark = row
             .get::<_, Option<i64>>(0)?
-            .zip(row.get::<_, Option<String>>(1)?))
+            .zip(row.get::<_, Option<String>>(1)?);
+        let stored_identity = row.get::<_, Option<String>>(2)?;
+        Ok((
+            identity.is_some() && identity == stored_identity.as_deref(),
+            mark,
+        ))
     };
     state
         .with_conn(|connection| {
             match home {
                 CursorHome::Runtime(key) => connection.query_row(
-                    "SELECT sweep_mark_rowid,sweep_mark_id FROM source_runtime WHERE source_key=?1",
+                    "SELECT sweep_mark_rowid,sweep_mark_id,file_identity FROM source_runtime WHERE source_key=?1",
                     [key],
                     read,
                 ),
@@ -766,7 +791,7 @@ fn read_sweep_mark(
                     store,
                     layout,
                 } => connection.query_row(
-                    "SELECT sweep_mark_rowid,sweep_mark_id FROM declared_store_cursor
+                    "SELECT sweep_mark_rowid,sweep_mark_id,file_identity FROM declared_store_cursor
                      WHERE source_key=?1 AND store_path=?2 AND layout=?3",
                     rusqlite::params![source_key, store, layout],
                     read,
@@ -776,8 +801,8 @@ fn read_sweep_mark(
             .map_err(|error| format!("read OpenCode 2 sweep mark: {error}"))
         })
         .map(|row| {
-            row.flatten()
-                .map(|(rowid, message_id)| SweepMark { rowid, message_id })
+            let (same_file, mark) = row.unwrap_or_default();
+            (same_file, mark.map(|(rowid, message_id)| SweepMark { rowid, message_id }))
         })
 }
 
@@ -1621,6 +1646,103 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn v2_first_sweep_completes_after_the_oldest_session_is_removed() {
+        let run = |remove_oldest| {
+            let state = test_state();
+            let day_end = FULL_INTERVAL;
+            let (store, _) = consumed_sweep_fixture(&state, 100_000, day_end);
+            let path = store.path().join("opencode.db");
+            let writer = Connection::open(&path).unwrap();
+            writer
+                .execute_batch(
+                    "INSERT INTO session_v2 VALUES ('oldest','/old','/old');
+                     UPDATE session_message SET session_id='oldest' WHERE rowid=1;",
+                )
+                .unwrap();
+            state
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE source_runtime SET sweep_mark_rowid=NULL, sweep_mark_id=NULL,
+                            open_row_floor=2, open_row_floor_id='sweep-user-1' WHERE source_key=?1",
+                        [SOURCE_KEY],
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            let source = OpenCodeV2Source::at(path);
+            let saved = runtime(&state).1;
+            let start = day_end + 120_000;
+            for tick in 0..3 {
+                assert!(source.drain(&state, start + tick, &STOP).unwrap().full);
+                assert!(!source.full_pass_reached_high_water());
+            }
+            assert_eq!(runtime(&state).1, saved);
+            if remove_oldest {
+                writer
+                    .execute_batch(
+                        "DELETE FROM session_message WHERE session_id='oldest';
+                         DELETE FROM session_v2 WHERE id='oldest';",
+                    )
+                    .unwrap();
+            }
+            assert!(source.drain(&state, start + 3, &STOP).unwrap().full);
+            assert_eq!(
+                runtime(&state).1,
+                saved,
+                "deletion must not rewind the cursor"
+            );
+            if remove_oldest {
+                assert_eq!(runtime(&state).0, "sweep-user-1");
+            }
+            let (remaining, _) = finish_sweep(&source, &state, start + 60_000, 40);
+            assert_eq!(source.sweep_probe().verified, Some(100_002));
+            assert_eq!(count(&state, "usage_event"), 2);
+            remaining + 4
+        };
+        let baseline = run(false);
+        assert!(run(true) <= baseline + 1);
+    }
+
+    #[test]
+    fn v2_restored_copy_with_missing_anchors_resets_the_cursor_in_place() {
+        use std::io::Write;
+
+        let (_temp, path, writer) = database();
+        insert(&writer, "front", 100, &payload(100, true));
+        insert(&writer, "anchor", 200, &payload(200, true));
+        let state = test_state();
+        drain_full_sweep(&OpenCodeV2Source::at(&path), &state, 300);
+        assert_eq!(runtime(&state), ("front".into(), 200, 200));
+
+        let (_copy, copy_path, copy_writer) = database();
+        insert(&copy_writer, "restored", 50, &payload(50, true));
+        drop(copy_writer);
+        drop(writer);
+        let identity = |path: &std::path::Path| {
+            let file = std::fs::File::open(path).unwrap();
+            FileSignature::capture(&file, &file.metadata().unwrap()).identity_key()
+        };
+        let before = identity(&path);
+        assert!(before.is_some());
+        // Rewrite the file contents without changing its identity.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&std::fs::read(copy_path).unwrap())
+            .unwrap();
+        assert_eq!(identity(&path), before);
+
+        drain_full_sweep(&OpenCodeV2Source::at(path), &state, 400);
+        assert_eq!(runtime(&state), ("restored".into(), 50, 50));
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='restored'"),
+            1
+        );
+    }
+
+    #[test]
     fn v2_first_sweep_after_restart_with_floor_below_max_is_bounded() {
         for user_rows in [100_000, 200_000] {
             let state = test_state();
@@ -2437,6 +2559,67 @@ pub(crate) mod tests {
         assert_eq!(tail.multiplier_covered_through_ms, None);
         assert!(tail.multiplier_unread);
         assert!(!gate(139));
+    }
+
+    #[test]
+    fn v2_tail_reads_a_completed_call_in_a_reused_top_rowid() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "front", 100, &payload(100, true));
+        conn.execute_batch(
+            "INSERT INTO session_v2 VALUES ('gone','/gone','/gone');
+             INSERT INTO session_message VALUES ('gone-user','gone','user',1,110,110,'{}'),
+                                                ('gone-top','gone','user',2,110,110,'{}');",
+        )
+        .unwrap();
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        drain_full_sweep(&source, &state, 200);
+        let tail = source
+            .drain_in_lane(&state, 201, &STOP, DrainMode::Fast)
+            .unwrap();
+        assert!(!tail.full);
+        assert_eq!(source.sweep_probe().tail, Some((0, 3)));
+
+        conn.execute_batch(
+            "DELETE FROM session_message WHERE session_id='gone';
+             DELETE FROM session_v2 WHERE id='gone';
+             INSERT INTO session_v2 VALUES ('new','/new','/new');
+             INSERT INTO session_message VALUES ('new-user','new','user',1,210,210,'{}');",
+        )
+        .unwrap();
+        insert(&conn, "new-top", 210, &payload(210, true));
+        conn.execute(
+            "UPDATE session_message SET session_id='new' WHERE id='new-top'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT rowid FROM session_message WHERE id='new-top'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
+
+        for now in 220..223 {
+            assert!(
+                !source
+                    .drain_in_lane(&state, now, &STOP, DrainMode::Fast)
+                    .unwrap()
+                    .full
+            );
+        }
+        conn.execute_batch(
+            "DELETE FROM session_message WHERE session_id='new';
+             DELETE FROM session_v2 WHERE id='new';",
+        )
+        .unwrap();
+        source.require_full_pass();
+        drain_full_sweep(&source, &state, 230);
+        assert_eq!(count(&state, "usage_event WHERE producer_ref='new-top'"), 1);
+        assert_eq!(quantity(&state, "output"), 26);
     }
 
     #[test]

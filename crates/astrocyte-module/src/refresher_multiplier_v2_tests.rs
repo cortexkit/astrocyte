@@ -402,6 +402,114 @@ fn v2_day_waits_for_a_call_open_across_the_interval_end() {
     }
 }
 
+#[test]
+fn v2_day_waits_for_a_tracked_call_to_finish_after_front_prune() {
+    use crate::refresher::harness_drain::HarnessSource;
+    use crate::refresher::opencode_v2_source::{
+        set_page_limits_for_tests, tests::consumed_sweep_fixture,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state, &directory);
+    let fusiform = FakeFusiform::new(false);
+    install_catalog(&state, &fusiform);
+    seed_sweep_plan_calls(&state);
+    let (store, source) = consumed_sweep_fixture(&state, 5, DAY_START);
+    let db = rusqlite::Connection::open(store.path().join("opencode.db")).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut stage = MultiplierStage::new(Some(fusiform));
+    let started = DAY_START - 180_000;
+    let sweep_start = DAY_START + 120_000;
+    let mut open = json!({"type":"assistant", "agent":"build", "finish":"stop",
+        "model":{"providerID":"openai", "id":"m"}, "tokens":{"input":1000},
+        "time":{"created":started}});
+    db.execute_batch(
+        "INSERT INTO session_v2 VALUES ('oldest','/old','/old');
+         UPDATE session_message SET session_id='oldest' WHERE rowid=1;",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('during-prune','session','assistant',100,?1,?2,?3)",
+        params![started, sweep_start, open.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('later-1','session','user',101,?1,?1,'{}'),
+                                            ('later-2','session','user',102,?1,?1,'{}')",
+        [sweep_start + 1],
+    )
+    .unwrap();
+
+    source.require_full_pass();
+    set_page_limits_for_tests(Some((1, 1)));
+    for _ in 0..10 {
+        assert!(source.drain(&state, sweep_start + 2, &stop).unwrap().full);
+        if source.sweep_probe().open == 1 {
+            break;
+        }
+    }
+    let before = source.sweep_probe();
+    assert!(
+        before.in_sweep,
+        "the first open row must be read on a partial page"
+    );
+    assert_eq!(before.open, 1);
+    stage.tick(&state, false, sweep_start + 2);
+    assert!(current_day_observations(&state).is_empty());
+
+    db.execute_batch(
+        "DELETE FROM session_message WHERE session_id='oldest';
+         DELETE FROM session_v2 WHERE id='oldest';",
+    )
+    .unwrap();
+    source.drain_fast(&state, sweep_start + 3, &stop).unwrap();
+    assert_eq!(
+        source.sweep_probe().open,
+        1,
+        "a fast poll cannot decide file lineage"
+    );
+    assert!(source.drain(&state, sweep_start + 4, &stop).unwrap().full);
+    assert_eq!(source.sweep_probe().open, 1, "the full sweep kept its open call");
+    for _ in 0..20 {
+        if source.full_pass_reached_high_water() {
+            break;
+        }
+        assert!(source.drain(&state, sweep_start + 5, &stop).unwrap().full);
+    }
+    assert!(source.full_pass_reached_high_water());
+    source.drain_fast(&state, sweep_start + 6, &stop).unwrap();
+
+    let completed = sweep_start + 7;
+    open["time"]["completed"] = json!(completed);
+    db.execute(
+        "UPDATE session_message SET time_updated=?1,data=?2 WHERE id='during-prune'",
+        params![completed, open.to_string()],
+    )
+    .unwrap();
+    stage.tick(&state, false, completed);
+    assert!(
+        current_day_observations(&state).is_empty(),
+        "the in-day call is not read yet"
+    );
+    source.drain_fast(&state, completed, &stop).unwrap();
+    set_page_limits_for_tests(None);
+    let calls = state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM usage_event
+                 WHERE producer_ref='during-prune' AND occurred_at_ms=?1",
+                [started],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    stage.tick(&state, false, completed);
+    assert_eq!(sweep_day_report(&state)["routing_eligible"], json!(true));
+}
+
 fn sweep_day_with_in_place_completion(append_each_drain: bool) {
     use crate::refresher::harness_drain::HarnessSource;
     use crate::refresher::opencode_thalamus_source::OpenCodeThalamusSource;

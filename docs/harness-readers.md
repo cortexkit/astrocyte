@@ -137,6 +137,12 @@ the cursor and mark still cover the surviving rows; the sweep continues and
 saves the next floor. Renumbering that moves neither surviving anchor cannot
 be detected this way.
 
+If the first message was deleted, a sweep keeps its timestamp cursor and
+continues with the new first message as its lineage only when the file identity
+is unchanged and its saved message anchors still resolve at their rowids.
+Otherwise, a different first message resets the cursor rather than assuming a
+restored store has already been read.
+
 The sweep lists current keys and malformed timestamps together in bounded
 rowid windows, seeking past gaps rather than scanning the unindexed timestamp
 range for each payload page. An unchanged timestamp cursor needs no second
@@ -168,6 +174,12 @@ never skips a rowid between the last completed sweep's listing and the rows it
 reads. Without a mark, as during the first sweep after an upgrade, it starts
 2,000 rows below the largest rowid, and its reads do not count as coverage for
 the multiplier until a sweep completes.
+
+SQLite may reuse a rowid when the newest session is deleted. Before advancing,
+the tail checks the message ID at its last-read rowid. If that boundary changed,
+the tail resumes from the highest recent boundary or sweep mark that still
+matches, or from the beginning if none match. It rereads bounded pages, and the
+ledger skips calls it has already recorded.
 
 The full page that completes a sweep sets `pending_unknown` when rows still
 need a recheck, including calls still in flight and rows above the sweep's
