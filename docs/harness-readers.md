@@ -147,26 +147,28 @@ The sweep lists current keys and malformed timestamps together in bounded
 rowid windows, seeking past gaps rather than scanning the unindexed timestamp
 range for each payload page. An unchanged timestamp cursor needs no second
 catch-up walk: changes at or above it remain visible on the next sweep. A sweep
-can process several windows per drain through the verified sweep mark, even
-when the store keeps growing. It stops starting windows once the drain has
-spent about three million SQLite bytecode steps (SQLite's own count of
-executed instructions) and still observes the payload page limit. Rows beyond
-the mark keep the tighter window bounds, as do first reads and missing-floor
-replays.
+can list several windows per drain, both for current keys and for catch-up,
+even before it has a verified mark. It stops starting windows once the drain
+has spent about three million SQLite bytecode steps (SQLite's own count of
+executed instructions) and still observes the payload page limit. With a mark,
+windows beyond it keep the tighter bound. The assistant scan below the
+timestamp cursor still takes only one window per drain without a verified
+mark or a floor at the largest rowid.
 
 The verified sweep mark is stored with the cursor (schema 80, see the
 [data model](data-model.md)). When a sweep completes, the mark becomes the
 highest row at or below the rowid high water that sweep started with: every
 rowid up to it was listed by a completed sweep. The next sweep, including the
-first one after a restart, batches windows at or below the mark because only
-the mark decides that, not state kept in memory. A row that a sweep sees change
-after listing it, such as an assistant row that OpenCode updates when its call
+first one after a restart, uses the mark to recognize already-listed windows.
+A row that a sweep sees change after listing it, such as an assistant row
+that OpenCode updates when its call
 ends, does not withdraw the mark: the reader looks that row up again by rowid,
 like a call still in flight, and the next sweep lists it by its update time. A
 stored mark survives deletion of its anchor. A move of the mark or open-row
 floor invalidates both because other rowids may also have changed. A
 store upgraded from an earlier schema has no mark until its first completed
-sweep, and until then a floor at the largest rowid still allows batching.
+sweep. Until then, a floor at the largest rowid still shows that the previous
+sweep left no unread rowids.
 
 The tail reads newly appended rows. A new tail starts no higher than the
 verified mark, and still at most 2,000 rows below the largest rowid, so it

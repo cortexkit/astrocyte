@@ -150,7 +150,7 @@ pub struct FullProgress {
     catch_up_floor: Option<i64>,
     catch_up_yielded: bool,
     started_at_ms: i64,
-    /// Windows ending at or below this rowid are history and may be batched.
+    /// The upper rowid of already-listed history, if proved by a mark or floor.
     batch_through_rowid: Option<i64>,
     /// The verified mark this sweep started from, while it remains valid.
     verified: Option<SweepMark<String>>,
@@ -711,12 +711,13 @@ impl FullSweep<'_> {
         let max = replay_max.unwrap_or(progress.scan_max);
         let window = self.rowid_window(&mut page.cost, after, None, max)?;
         let keys = if let Some((start, end)) = window {
-            // A window that overlaps unread rowids keeps the tight bound.
-            // Keep its usual width so a tiny append does not force a new page.
+            // If a mark or floor proved a history boundary, keep a tight
+            // bound on windows beyond it. Otherwise, batch key listings
+            // without treating their rows as consumed history.
             let historical = progress
                 .batch_through_rowid
                 .is_some_and(|through| end <= through);
-            *read_new_window |= !historical;
+            *read_new_window |= progress.batch_through_rowid.is_some() && !historical;
             self.keys_in_window(
                 &mut page.cost,
                 progress,
@@ -890,7 +891,7 @@ impl FullSweep<'_> {
                 };
             }
             if let FullPosition::OldAssistant(after) = progress.position {
-                if remaining > 0 {
+                if remaining > 0 && page.cost.vm_steps < maintenance_vm_steps() {
                     progress.position = self
                         .read_older_window(
                             page,
@@ -913,7 +914,6 @@ impl FullSweep<'_> {
             )?;
             if done
                 || remaining == 0
-                || progress.batch_through_rowid.is_none()
                 || read_new_window
                 || page.cost.vm_steps >= maintenance_vm_steps()
             {
@@ -1091,6 +1091,9 @@ impl FullSweep<'_> {
                 FullPosition::Current(offset) => (offset, false),
                 FullPosition::CatchUp(offset) => (offset, true),
                 FullPosition::ListCatchUp { after, max } => {
+                    if page.cost.vm_steps >= maintenance_vm_steps() {
+                        return Ok(false);
+                    }
                     if self.list_keys(page, progress, after, Some(max), read_new_window)? {
                         page.consumed = progress.resume_at();
                         continue;

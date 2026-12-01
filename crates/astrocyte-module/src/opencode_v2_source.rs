@@ -1644,6 +1644,9 @@ pub(crate) mod tests {
             // the same row when it ends.
             let started = day_end + 120_000;
             insert(&writer, "in-flight", started, &payload(started, false));
+            // Force a yield between listing the current keys and reading
+            // the new call, independently of how fast metadata is listed.
+            set_page_limits_for_tests(Some((1, TAIL_SEED_ROWS)));
             let sweep_start = day_end + FULL_INTERVAL + 60_000;
             let first = source.drain(&state, sweep_start, &STOP).unwrap();
             assert!(first.full && !source.full_pass_reached_high_water());
@@ -1667,6 +1670,7 @@ pub(crate) mod tests {
 
             let next_start = sweep_start + 2 * FULL_INTERVAL;
             let (drains, pending) = finish_sweep(&source, &state, next_start, 10);
+            set_page_limits_for_tests(None);
             eprintln!(
                 "{user_rows} user rows: the sweep with the completion took {} drains, \
                  the next {drains} ({pending} pending)",
@@ -1800,9 +1804,9 @@ pub(crate) mod tests {
                     .map_err(|e| e.to_string())
                 })
                 .unwrap();
-            assert!(stored_floor(&state).is_some_and(|floor| floor < user_rows + 2));
             let at = day_end + 120_000;
             insert(&writer, "while-stopped", at, &payload(at, true));
+            assert!(stored_floor(&state).is_some_and(|floor| floor < writer.last_insert_rowid()));
 
             let restarted = OpenCodeV2Source::at(&path);
             let (drains, pending) = finish_sweep(&restarted, &state, day_end + 180_000, 10);

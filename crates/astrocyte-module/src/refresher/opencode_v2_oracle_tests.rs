@@ -325,7 +325,7 @@ mod oracle {
             id
         }
 
-        /// Already settled history, read by a first sweep before the run.
+        /// Many windows of settled history for the initial unmarked sweep.
         fn seed_history(&mut self) {
             self.writer.execute_batch("BEGIN").unwrap();
             for index in 0..HISTORY {
@@ -346,14 +346,22 @@ mod oracle {
                 }
             }
             self.writer.execute_batch("COMMIT").unwrap();
-            for _ in 0..1_000 {
+            // Metadata takes a few budgeted drains. Also allow a drain for
+            // each below-cursor window and each payload page.
+            let page = i64::try_from(PAGE).unwrap();
+            let limit = 2 * HISTORY_SWEEP_DRAINS
+                + (HISTORY + WINDOW - 1) / WINDOW
+                + (HISTORY + page - 1) / page;
+            for _ in 0..limit {
                 self.maintenance();
                 if self.sweep.is_none() && self.stats.sweeps > 0 {
                     break;
                 }
             }
             if self.stats.sweeps == 0 || self.sweep.is_some() {
-                self.fail("the first sweep did not finish");
+                self.fail(&format!(
+                    "the first unmarked sweep did not finish in {limit} drains"
+                ));
             }
         }
 
@@ -1103,8 +1111,8 @@ mod oracle {
             let max: i64 = self.store_count("SELECT COALESCE(MAX(rowid),0) FROM session_message", []);
             let page = i64::try_from(PAGE).unwrap();
             let ceil = |rows: i64, per: i64| (rows.max(0) + per - 1) / per;
-            // Without a mark every window is new: one window per drain in
-            // each of the three passes, plus pages of rows to read.
+            // Allow one drain per window in each pass, even when the reader
+            // has to drop its mark after a store change.
             let unmarked_bound = HISTORY_SWEEP_DRAINS + 3 * ceil(max, WINDOW) + 3 * ceil(max, page);
             if drains > unmarked_bound {
                 self.fail(&format!("a sweep took {drains} drains over {max} rowids"));

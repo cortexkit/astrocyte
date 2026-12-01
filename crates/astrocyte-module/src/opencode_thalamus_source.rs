@@ -1690,6 +1690,111 @@ mod tests {
     }
 
     #[test]
+    fn shared_v2_unmarked_million_row_sweep_is_bounded() {
+        unmarked_million_row_sweep(false);
+    }
+
+    #[test]
+    fn shared_v2_unmarked_million_row_sweep_catches_calls_finishing_during_it() {
+        unmarked_million_row_sweep(true);
+    }
+
+    fn unmarked_million_row_sweep(streaming: bool) {
+        use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+
+        const HISTORY: i64 = 1_070_000;
+        const START: i64 = T0 + TICK;
+        const DRAIN_LIMIT: i64 = 10;
+        // As with marked sweeps, a drain can finish the window it started
+        // below 3M instructions, then finish the bounded payload page.
+        const VM_STEP_LIMIT: u64 = 3_200_000;
+
+        let mut f = Fixture::new();
+        f.shared_call("heads", "front", true, CREATED - 1);
+        f.shared_call("heads", "floor", true, CREATED);
+        f.declare(vec![
+            f.shared_entry(vec![Fixture::shared_session("heads", false)])
+        ]);
+        let writer = Connection::open(f.shared_path().join("opencode.db")).unwrap();
+        writer
+            .execute(
+                "UPDATE session_message SET rowid=?1,seq=?1 WHERE id='floor'",
+                [HISTORY],
+            )
+            .unwrap();
+        // Establish the saved cursor and floor with just the two anchors,
+        // then materialize the already-consumed history without draining it.
+        set_sweep_limits_for_tests(Some((HISTORY, 3_000_000)));
+        f.tick(T0);
+        set_sweep_limits_for_tests(None);
+        assert_eq!(f.v2_floor(), Some(HISTORY));
+        assert_eq!(f.refs(), ["floor", "front"]);
+        writer
+            .execute(
+                "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<?1-1)
+                 INSERT INTO session_message(rowid,id,session_id,type,seq,time_created,time_updated,data)
+                 SELECT i,'history-'||i,'heads','user',i,?2,?2,'{}' FROM n
+                 UNION ALL SELECT ?1+1,'latest','heads','user',?1+1,?3,?3,'{}'",
+                params![HISTORY, CREATED - 1, START - 1],
+            )
+            .unwrap();
+        f.sql("UPDATE declared_store_cursor SET sweep_mark_rowid=NULL, sweep_mark_id=NULL");
+        f.restart();
+
+        let mut steps = Vec::new();
+        for drain in 0..DRAIN_LIMIT {
+            f.tick(START + drain * TICK);
+            let probe = f.source.single_v2_probe().unwrap();
+            steps.push(probe.vm_steps);
+            assert!(
+                probe.vm_steps <= VM_STEP_LIMIT,
+                "drain {}: {steps:?}",
+                drain + 1
+            );
+            if !probe.in_sweep {
+                assert_eq!(probe.verified, Some(HISTORY + 1));
+                assert_eq!(f.v2_floor(), Some(HISTORY + 1));
+                assert!(!f.runtime().unwrap().1);
+                assert_eq!(
+                    f.refs(),
+                    if streaming {
+                        vec!["floor", "front", "history-2"]
+                    } else {
+                        vec!["floor", "front"]
+                    }
+                );
+                eprintln!(
+                    "unmarked sweep (streaming={streaming}): {} drains, VM steps {steps:?}",
+                    steps.len()
+                );
+                return;
+            }
+            assert_eq!(probe.verified, None);
+            assert!(f.runtime().unwrap().1);
+            if streaming && drain < 2 {
+                // This row is behind the first drain's listing boundary.
+                // Catch-up must find the in-place completion before publishing.
+                let mut data = payload(Layout::V2, drain == 1);
+                data["time"]["created"] = json!(START - 3);
+                if drain == 1 {
+                    data["time"]["completed"] = json!(START - 2);
+                }
+                assert_eq!(
+                    writer
+                        .execute(
+                            "UPDATE session_message SET type='assistant',time_updated=?1,data=?2
+                             WHERE id='history-2'",
+                            params![START - 3 + drain, data.to_string()],
+                        )
+                        .unwrap(),
+                    1
+                );
+            }
+        }
+        panic!("the unmarked sweep did not finish in {DRAIN_LIMIT} drains: VM steps {steps:?}");
+    }
+
+    #[test]
     fn shared_copy_cutoff_rejects_bad_values_as_unreadable_roots() {
         for bad in [
             json!(-1),
