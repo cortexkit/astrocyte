@@ -431,6 +431,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cache_chain_reports_are_admitted_without_changing_the_feed_row() {
+        // The chain reports from llm-runner 0.10.7's `cache-policy.json`.
+        let reports = [
+            r#"{"ttl_ms":3600000,"chain":{"continued":true}}"#,
+            r#"{"ttl_ms":3600000,"warming":{"on":true},"chain":{"continued":false,"reason":"expired"}}"#,
+            r#"{"ttl_ms":3600000,"chain":{"continued":false,"reason":"history_changed"}}"#,
+            r#"{"implicit":true,"chain":{"continued":false,"reason":"a_later_reason"}}"#,
+        ];
+        for sample in reports {
+            let report: Value = serde_json::from_str(sample).unwrap();
+            let (subject, body) = event("full", "broca", |body| {
+                body["cache"] = report.clone();
+            });
+            decode_step_finished(&subject, &body)
+                .unwrap_or_else(|error| panic!("{sample} does not decode: {error:?}"));
+
+            let state = test_state();
+            admit(&state, &subject, &body);
+            assert_eq!(feed_rows(&state), 1, "{sample}");
+            let served = rows(&state, json!({}));
+            assert_eq!(served.len(), 1, "{sample}");
+            assert_eq!(served[0].get("cache_ttl_ms"), report.get("ttl_ms"));
+            assert_eq!(served[0].get("cache_implicit"), report.get("implicit"));
+
+            let mut without_chain: Value = serde_json::from_slice(&body).unwrap();
+            without_chain["cache"]
+                .as_object_mut()
+                .unwrap()
+                .remove("chain");
+            let baseline = test_state();
+            admit(
+                &baseline,
+                &subject,
+                &serde_json::to_vec(&without_chain).unwrap(),
+            );
+            assert_eq!(served, rows(&baseline, json!({})), "{sample}");
+        }
+    }
+
     fn names() -> AccountNames {
         AccountNames::derive("box_feed").unwrap()
     }
