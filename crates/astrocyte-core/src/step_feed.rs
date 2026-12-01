@@ -72,7 +72,8 @@ pub struct RunnerStep {
     pub step: cache::StepRow,
     pub cache_write_5m: Option<u64>,
     pub cache_write_1h: Option<u64>,
-    /// Runner-only cache evidence kept in the feed row, not the evidence store.
+    /// Runner-only. Stored only in the feed row's JSON, which the feed keeps
+    /// for a day, not in the 30-day `step_evidence` table.
     pub cache_chain: Option<CacheChain>,
     /// The id the runner serves for the assistant message the step's reply
     /// was placed in, as the event sent it; `None` when the event has none.

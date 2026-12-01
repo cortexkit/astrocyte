@@ -1245,9 +1245,11 @@ handlers after admitting llm-runner 0.10.7 step events. The read shows a continu
 chain, `expired`, `first_request`, a non-continuation with no reason, and a step\n\
 with no chain report. The coalesced notice contains only the newest committed\n\
 cursor (`through`). All identities, timestamps and counts are invented.\n\n\
-Regenerate an unpublished set with `ASTROCYTE_REGENERATE_CACHE_CHAIN=1 cargo test\n\
---workspace --locked cache_chain_published_vectors_match_real_step_feed_handlers`.\n\
-The ordinary test compares the samples, SHA256SUMS and this table byte for byte.\n\n\
+Regenerate the files with `ASTROCYTE_REGENERATE_CACHE_CHAIN=1 cargo test\n\
+--workspace --locked cache_chain_published_vectors_match_real_step_feed_handlers`,\n\
+but only before the set is tagged and shared. Readers pin these bytes, so once\n\
+the set is shared a change goes in a new versioned folder instead.\n\
+The ordinary test compares the samples, SHA256SUMS and this README byte for byte.\n\n\
 | File | SHA-256 |\n| --- | --- |\n{table}"
         );
         check("SHA256SUMS", sums.into_bytes());

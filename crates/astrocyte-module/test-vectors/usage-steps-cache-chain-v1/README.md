@@ -6,9 +6,11 @@ chain, `expired`, `first_request`, a non-continuation with no reason, and a step
 with no chain report. The coalesced notice contains only the newest committed
 cursor (`through`). All identities, timestamps and counts are invented.
 
-Regenerate an unpublished set with `ASTROCYTE_REGENERATE_CACHE_CHAIN=1 cargo test
---workspace --locked cache_chain_published_vectors_match_real_step_feed_handlers`.
-The ordinary test compares the samples, SHA256SUMS and this table byte for byte.
+Regenerate the files with `ASTROCYTE_REGENERATE_CACHE_CHAIN=1 cargo test
+--workspace --locked cache_chain_published_vectors_match_real_step_feed_handlers`,
+but only before the set is tagged and shared. Readers pin these bytes, so once
+the set is shared a change goes in a new versioned folder instead.
+The ordinary test compares the samples, SHA256SUMS and this README byte for byte.
 
 | File | SHA-256 |
 | --- | --- |
