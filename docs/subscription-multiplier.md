@@ -347,16 +347,18 @@ the interval. A known backlog always counts. During an OpenCode 2 maintenance
 sweep, an interval is covered only if it ended by the start of the last
 completed sweep and the reader can account for newer rows with the sweep or
 the rowid tail that reads appends. The tail cannot move the cutoff past that
-start because it cannot rule out changes to older rows. It can publish that
-start, though: once a tail has read every rowid up to the largest one, starting
-at or below the last completed sweep's verified mark with no open call left,
-the cutoff is that sweep's start, even when rows keep arriving between the fast
-read and each maintenance drain. That holds even if the sweep met calls in
-flight or rows that changed while it ran, because the tail looks each of them
-up again first. A tail that starts above the mark, or with no mark, claims
-nothing; the rowids it skipped stay pending until a sweep or a contiguous tail
-reads them. An unfinished sweep does not advance the cutoff. A first read of a
-store, and a replay after its saved open-row floor went missing, do not
+start because it cannot rule out changes to older rows. Once a tail has read
+through the largest rowid without skipping any rowids after the last completed
+sweep's verified mark, and has rechecked rows that were in flight or changed
+during the sweep, it can publish that sweep's start. If any calls are still
+open, it limits the cutoff to one millisecond before the earliest open call's
+creation time, or withholds it if an open call has no valid creation time.
+OpenCode preserves the payload's `time.created` when completing an assistant
+call, and Astrocyte uses that time for its usage, so an open call that started
+after the interval does not hold the day. An in-day open call can still hold
+it. A tail that skips rowids between itself and the verified mark cannot
+publish coverage, and an unfinished sweep does not advance it. A first read
+of a store, and a replay after its saved open-row floor went missing, do not
 inherit the cutoff of a sweep before them.
 For declared stores, this backlog is tracked separately from the settlement
 watermark. The next sweep picks up in-place changes made to old rows between

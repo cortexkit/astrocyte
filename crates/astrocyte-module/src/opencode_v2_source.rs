@@ -79,8 +79,8 @@ struct Cache {
     sweep_unread: bool,
     /// The start of the last completed sweep, even one that ended with calls
     /// in flight or saw rows change while it ran (see `Page::swept_from_ms`).
-    /// Once a tail has looked those rows up again and found none still open,
-    /// this start is a cutoff the tail can publish.
+    /// Once a tail has looked those rows up again, it can publish this start
+    /// or a lower cutoff if some rows are still open.
     last_sweep_start: Option<i64>,
     /// When a call in flight was last dropped from `open` to bound memory.
     /// Only a sweep that starts afterwards finds it again.
@@ -93,6 +93,13 @@ struct Cache {
     open: BTreeMap<i64, i64>,
     #[cfg(test)]
     last_vm_steps: u64,
+}
+
+impl Cache {
+    fn evicted_since(&self, sweep_start: Option<i64>) -> bool {
+        self.evicted_at
+            .is_some_and(|evicted| sweep_start.is_none_or(|start| evicted >= start))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -114,9 +121,7 @@ pub(crate) struct Outcome {
 /// completed sweep moves the durable cursor, so a tail records these instead.
 #[derive(Debug, Clone, Copy)]
 struct TailRuntime {
-    /// Some committed row may be unread: a sweep is running or left changed
-    /// rows behind, the tail has not reached the newest rowid, or the tail
-    /// started above the last completed sweep's listing.
+    /// Some committed row may be unread or still in flight.
     pending: bool,
     covered: TailCoverage,
 }
@@ -129,8 +134,8 @@ enum TailCoverage {
     /// The tail proves nothing new; leave the stored cutoff as it is.
     Keep,
     /// Every rowid up to the newest has been read, contiguously from a
-    /// completed sweep that started at this time, so that sweep's start is
-    /// the cutoff even if its own last page saw newer rows arrive.
+    /// completed sweep. Its start bounds the cutoff, as does each open row's
+    /// start, even if the sweep's last page saw newer rows arrive.
     Publish(i64),
 }
 
@@ -518,6 +523,18 @@ impl OpenCodeV2Source {
             *cache = Cache::default();
             return self.absent(state, mode);
         };
+        if page.rowids_invalidated {
+            // The new sweep is replaying in a different rowid numbering.
+            // Neither the old tail position nor its tracked rows prove coverage.
+            cache.reader = None;
+            cache.tail = None;
+            cache.tail_start = None;
+            cache.open.clear();
+            cache.verified = None;
+            cache.completed_sweep_started_at_ms = None;
+            cache.last_sweep_start = None;
+            cache.evicted_at = None;
+        }
         if let Some(key) = self.home.runtime_key() {
             mode.ensure_runtime(state, key)?;
         }
@@ -536,13 +553,17 @@ impl OpenCodeV2Source {
                     && cache.tail_start.is_some_and(|start| start <= through)
                     && cache.tail.is_some_and(|tail| tail >= page.max_rowid))
         });
+        let unresolved_in_sweep = !cache.open.is_empty()
+            || !page.open_rows.is_empty()
+            || !page.recheck_rowids.is_empty()
+            || cache.evicted_since(page.swept_from_ms.or(cache.last_sweep_start));
         let completed_sweep_started_at_ms = match page.sweep_coverage {
-            SweepCoverage::Completed { started_at_ms } if cache.open.is_empty() => {
+            SweepCoverage::Completed { started_at_ms } if !unresolved_in_sweep => {
                 Some(started_at_ms)
             }
             _ => None,
         };
-        let covered_through_ms = if cache.open.is_empty() && newest_read {
+        let covered_through_ms = if !unresolved_in_sweep && newest_read {
             match page.sweep_coverage {
                 SweepCoverage::Previous => cache.completed_sweep_started_at_ms,
                 _ => completed_sweep_started_at_ms,
@@ -556,18 +577,35 @@ impl OpenCodeV2Source {
             let start = cache.tail_start.unwrap_or(page.start_rowid);
             let contiguous = start == 0 || cache.verified.is_some_and(|verified| start <= verified);
             let caught_up = page.through_rowid >= page.max_rowid;
-            let covered = if !caught_up || !contiguous || !page.open_rows.is_empty() {
+            let has_open = !page.open_rows.is_empty();
+            let evicted = cache.evicted_since(cache.last_sweep_start);
+            let covered = if !caught_up || !contiguous || evicted {
                 TailCoverage::Clear
             } else if cache.backlog {
-                TailCoverage::Keep
+                if has_open {
+                    TailCoverage::Clear
+                } else {
+                    TailCoverage::Keep
+                }
             } else {
-                cache
-                    .last_sweep_start
-                    .filter(|&start| cache.evicted_at.is_none_or(|evicted| evicted < start))
-                    .map_or(TailCoverage::Keep, TailCoverage::Publish)
+                match (cache.last_sweep_start, has_open) {
+                    (Some(sweep), true) => page
+                        .earliest_open_started_at_ms
+                        .map_or(TailCoverage::Clear, |open| {
+                            TailCoverage::Publish(sweep.min(open.saturating_sub(1)))
+                        }),
+                    (Some(sweep), false) => TailCoverage::Publish(sweep),
+                    (None, true) => TailCoverage::Clear,
+                    (None, false) => TailCoverage::Keep,
+                }
             };
             TailRuntime {
-                pending: cache.backlog || cache.sweep_unread || !caught_up || !contiguous,
+                pending: cache.backlog
+                    || cache.sweep_unread
+                    || !caught_up
+                    || !contiguous
+                    || has_open
+                    || evicted,
                 covered,
             }
         });
@@ -581,10 +619,10 @@ impl OpenCodeV2Source {
                 consumed_ordinal: page.consumed,
                 high_water_ordinal: page.high_water,
                 file_identity: identity.as_deref(),
-                // Rows that landed above the sweep's listing after the tail
-                // last read may hold a finished call; a later tail that
-                // catches up clears the flag again.
-                unread_beyond: !newest_read,
+                // In-flight rows and newer unread rows can still add usage.
+                // The multiplier gate must consult coverage until a tail
+                // catches up and resolves them.
+                unread_beyond: !newest_read || unresolved_in_sweep,
             }),
             covered_through_ms,
             tail_runtime,
@@ -638,7 +676,12 @@ impl OpenCodeV2Source {
         }
         let mut outcome = outcome;
         outcome.multiplier_unread = match tail_runtime {
-            None => cache.backlog || !page.reached_sweep_high_water || !newest_read,
+            None => {
+                cache.backlog
+                    || !page.reached_sweep_high_water
+                    || !newest_read
+                    || unresolved_in_sweep
+            }
             Some(tail) => tail.pending,
         };
         outcome.cost.add_assign_saturating(&extra_cost);
@@ -1247,6 +1290,61 @@ pub(crate) mod tests {
             1
         );
         assert_eq!((runtime(&state).1, stored_floor(&state)), (200, Some(3)));
+    }
+
+    #[test]
+    fn v2_sweep_recovers_a_floor_row_renumbered_mid_sweep() {
+        for move_floor in [false, true] {
+            let (_temp, path, conn) = database();
+            insert(&conn, "front", 10, &payload(10, true));
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i+1 FROM n WHERE i<20051)
+                 INSERT INTO session_message
+                     (rowid,id,session_id,type,seq,time_created,time_updated,data)
+                 SELECT i,'history-'||i,'session','user',i,200,200,'{}' FROM n WHERE i<>50;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message
+                     (rowid,id,session_id,type,seq,time_created,time_updated,data)
+                 VALUES (50,'floor-call','session','assistant',50,60,60,?1)",
+                [payload(60, false).to_string()],
+            )
+            .unwrap();
+            let state = test_state();
+            let source = OpenCodeV2Source::at(&path);
+            drain_full_sweep(&source, &state, 300);
+            assert_eq!(stored_floor(&state), Some(50));
+            assert_eq!(runtime(&state).1, 200);
+
+            source.require_full_pass();
+            opencode_v2::set_sweep_limits_for_tests(Some((256, 1_000)));
+            let first = source.drain(&state, 400, &STOP).unwrap();
+            opencode_v2::set_sweep_limits_for_tests(None);
+            assert!(first.full && !source.full_pass_reached_high_water());
+            assert_eq!(stored_floor(&state), Some(50));
+
+            let old_len = std::fs::metadata(&path).unwrap().len();
+            conn.execute(
+                "UPDATE session_message SET rowid=?1,data=json_set(data,'$.time.completed',401)
+                 WHERE id='floor-call'",
+                [if move_floor { 2 } else { 50 }],
+            )
+            .unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), old_len);
+            drain_full_sweep(&source, &state, 402);
+            source.require_full_pass();
+            drain_full_sweep(&source, &state, 500);
+            assert_eq!(
+                count(
+                    &state,
+                    "usage_event WHERE producer_ref='floor-call' AND occurred_at_ms=60"
+                ),
+                1,
+                "move floor: {move_floor}; saved floor after two sweeps: {:?}",
+                stored_floor(&state)
+            );
+        }
     }
 
     fn restart_records_completion_behind_cursor(clear_floor: bool) {
@@ -2239,6 +2337,55 @@ pub(crate) mod tests {
         assert!(pending());
         source.drain(&state, 101, &STOP).unwrap();
         assert!(!pending());
+    }
+
+    #[test]
+    fn v2_coverage_stops_before_the_earliest_open_usage_time() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "recent", 180, &payload(170, false));
+        insert(&conn, "older", 190, &payload(140, false));
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        assert!(source.drain(&state, 200, &STOP).unwrap().multiplier_unread);
+
+        let gate = |end| {
+            state
+                .with_conn(|conn| {
+                    let mut query = conn.prepare(crate::refresher::STALE_SOURCES_SQL).unwrap();
+                    let sources = query
+                        .query_map([end], |row| row.get::<_, String>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    Ok(!sources.iter().any(|key| key == SOURCE_KEY))
+                })
+                .unwrap()
+        };
+        let tail = source.drain(&state, 201, &STOP).unwrap();
+        assert_eq!(tail.multiplier_covered_through_ms, Some(139));
+        assert!(tail.multiplier_unread);
+        assert!(gate(139));
+        assert!(!gate(141));
+        assert_eq!(count(&state, "usage_event"), 0);
+
+        conn.execute(
+            "UPDATE session_message SET time_updated=202,data=json_set(data,'$.time.completed',202)
+             WHERE id='older'",
+            [],
+        )
+        .unwrap();
+        let tail = source.drain(&state, 202, &STOP).unwrap();
+        assert_eq!(tail.multiplier_covered_through_ms, Some(169));
+        assert!(gate(141));
+        assert_eq!(count(&state, "usage_event WHERE occurred_at_ms=140"), 1);
+
+        let mut unknown = payload(203, false);
+        unknown["time"]["created"] = json!("not a timestamp");
+        insert(&conn, "unknown", 203, &unknown);
+        let tail = source.drain(&state, 203, &STOP).unwrap();
+        assert_eq!(tail.multiplier_covered_through_ms, None);
+        assert!(tail.multiplier_unread);
+        assert!(!gate(139));
     }
 
     #[test]

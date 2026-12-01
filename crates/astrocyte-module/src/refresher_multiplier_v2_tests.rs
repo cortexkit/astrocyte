@@ -236,9 +236,170 @@ fn v2_cutoff_publishes_when_a_row_lands_before_each_full_snapshot() {
 }
 
 #[test]
+fn v2_day_becomes_eligible_while_calls_stream_at_every_full_tick() {
+    use crate::refresher::harness_drain::HarnessSource;
+    use crate::refresher::opencode_v2_source::tests::consumed_sweep_fixture;
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state, &directory);
+    let fusiform = FakeFusiform::new(false);
+    install_catalog(&state, &fusiform);
+    seed_sweep_plan_calls(&state);
+    let (store, source) = consumed_sweep_fixture(&state, 500_000, DAY_START - 120_000);
+    let db = rusqlite::Connection::open(store.path().join("opencode.db")).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut stage = MultiplierStage::new(Some(fusiform));
+    let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
+    let mut last_cutoff = None;
+    let mut last_row = json!(null);
+
+    source.require_full_pass();
+    for minute in 1..=130 {
+        let tick = DAY_START + minute * 60_000;
+        source.drain_fast(&state, tick, &stop).unwrap();
+        if minute > 1 {
+            let completed = json!({"type":"assistant", "agent":"build", "finish":"stop",
+                "model":{"providerID":"openai", "id":"m"}, "tokens":{"input":1000},
+                "time":{"created":tick - 61_000, "completed":tick}});
+            assert_eq!(
+                db.execute(
+                    "UPDATE session_message SET time_updated=?1,data=?2 WHERE id=?3",
+                    params![tick, completed.to_string(), format!("stream-{}", minute - 1)],
+                )
+                .unwrap(),
+                1
+            );
+        }
+        let created = tick - 1_000;
+        let open = json!({"type":"assistant", "agent":"build",
+            "model":{"providerID":"openai", "id":"m"}, "time":{"created":created}});
+        db.execute(
+            "INSERT INTO session_message VALUES (?1,'session','assistant',?2,?3,?4,?5)",
+            params![format!("stream-{minute}"), 1_000_000 + minute, created, tick, open.to_string()],
+        )
+        .unwrap();
+
+        let page = source.drain(&state, tick, &stop).unwrap();
+        last_cutoff = page.multiplier_covered_through_ms;
+        stage.tick(&state, false, tick);
+        let report = crate::ops::dispatch(
+            &state,
+            crate::ops::OP_MULTIPLIER_REPORT,
+            json!({"from_ms": DAY_START - 1, "to_ms": DAY_START + 1}),
+        )
+        .unwrap();
+        last_row = report["series"][0].clone();
+        if last_row["routing_eligible"] == json!(true) {
+            assert_eq!(last_row["source_backlog"], json!([]));
+            assert_eq!(last_row["api_nanos"], 400_000_000);
+            assert!(last_cutoff.is_some_and(|cutoff| (DAY_START..created).contains(&cutoff)));
+            assert!(tick < deadline, "eligible only at minute {minute}");
+            return;
+        }
+    }
+    panic!(
+        "provider-day still ineligible at minute 130: cutoff {last_cutoff:?}, backlog {}",
+        last_row["source_backlog"]
+    );
+}
+
+#[test]
 #[ignore = "synthetic provider-day hold measurement, run explicitly"]
 fn v2_maintenance_sweep_measures_provider_day_hold_with_appends() {
     sweep_day_with_in_place_completion(true);
+}
+
+#[test]
+fn v2_day_waits_for_a_call_open_across_the_interval_end() {
+    use crate::refresher::harness_drain::HarnessSource;
+    use crate::refresher::opencode_v2_source::tests::consumed_sweep_fixture;
+
+    for completed_before_end in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state, &directory);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        seed_sweep_plan_calls(&state);
+        let (store, source) = consumed_sweep_fixture(&state, 5, DAY_START);
+        let db = rusqlite::Connection::open(store.path().join("opencode.db")).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut stage = MultiplierStage::new(Some(fusiform));
+        let started = DAY_START - 180_000;
+        let first_tail = DAY_START + 120_000;
+        let completed = if completed_before_end {
+            DAY_START - 60_000
+        } else {
+            DAY_START + 180_000
+        };
+        let mut data = json!({"type":"assistant", "agent":"build", "finish":"stop",
+            "model":{"providerID":"openai", "id":"m"}, "tokens":{"input":1000},
+            "time":{"created":started}});
+        if completed_before_end {
+            data["time"]["completed"] = json!(completed);
+        }
+        // The row is first visible after the +1 minute sweep has committed.
+        db.execute(
+            "INSERT INTO session_message VALUES ('across-end','session','assistant',100,?1,?2,?3)",
+            params![started, if completed_before_end { completed } else { first_tail }, data.to_string()],
+        )
+        .unwrap();
+        source.drain_fast(&state, first_tail, &stop).unwrap();
+        if !completed_before_end {
+            stage.tick(&state, false, first_tail);
+            assert!(
+                !observation_days(&state).contains(&DAY.to_string()),
+                "the provider-day opened while its in-day call was still streaming"
+            );
+            data["time"]["completed"] = json!(completed);
+            db.execute(
+                "UPDATE session_message SET time_updated=?1,data=?2 WHERE id='across-end'",
+                params![completed, data.to_string()],
+            )
+            .unwrap();
+            source.drain_fast(&state, completed, &stop).unwrap();
+        }
+
+        // A user-store call does not carry a plan account. Give the fixture
+        // equivalent plan usage only after the actual source event is read.
+        state
+            .ordered_write(|tx| {
+                assert_eq!(
+                    tx.execute(
+                        "INSERT INTO usage_event
+                            (event_id,producer,producer_lineage,producer_ref,occurred_at_ms,
+                             recorded_at_ms,provider,model,charge_basis,account_ref)
+                         SELECT 'priced-across-end','opencode','fixture','priced-across-end',
+                                occurred_at_ms,recorded_at_ms,provider,model,'subscription_included','acct'
+                         FROM usage_event WHERE producer_ref='across-end' AND occurred_at_ms=?1",
+                        [started],
+                    )
+                    .map_err(|error| error.to_string())?,
+                    1
+                );
+                assert_eq!(
+                    tx.execute(
+                        "INSERT INTO measurement
+                            (event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+                         SELECT priced.event_key,role,unit,kind,source,quantity_units,quantity_exponent
+                         FROM measurement JOIN usage_event actual USING (event_key)
+                         JOIN usage_event priced ON priced.event_id='priced-across-end'
+                         WHERE actual.producer_ref='across-end' AND role='input'",
+                        [],
+                    )
+                    .map_err(|error| error.to_string())?,
+                    1
+                );
+                Ok(((), true))
+            })
+            .unwrap();
+        stage.tick(&state, false, completed.max(first_tail));
+        let row = sweep_day_report(&state);
+        assert_eq!(row["routing_eligible"], json!(true));
+        assert_eq!(row["source_backlog"], json!([]));
+        assert_eq!(row["api_nanos"], 410_000_000);
+    }
 }
 
 fn sweep_day_with_in_place_completion(append_each_drain: bool) {

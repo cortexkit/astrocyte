@@ -130,8 +130,11 @@ behind the cursor between pages or across a restart; the ledger skips calls it
 has already recorded. The floor carries the message ID at that rowid. A single
 lookup detects a floor that disappeared while the reader was down or now names
 a different message; a pre-upgrade floor that still resolves gains an ID without
-replay. A missing or invalidated floor triggers a bounded replay of older
-assistant rows before the reader saves a new floor.
+replay. Each continuation checks the sweep's floor and verified mark by rowid.
+If either anchor no longer holds the expected message, the reader drops its
+cached rowids and restarts a bounded replay of older assistant rows before
+saving a new floor. Renumbering that leaves both anchors unchanged cannot be
+detected this way.
 
 The sweep lists current keys and malformed timestamps together in bounded
 rowid windows, seeking past gaps rather than scanning the unindexed timestamp
@@ -165,18 +168,19 @@ reads. Without a mark, as during the first sweep after an upgrade, it starts
 2,000 rows below the largest rowid, and its reads do not count as coverage for
 the multiplier until a sweep completes.
 
-The full page that completes a sweep sets `pending_unknown` when rows that
-landed above the sweep's listing are not yet read by the tail either. A tail
-read also records what the multiplier gate needs, because only a full page
-moves the durable cursor. For the user's own store it sets
-`pending_unknown` when a sweep is running, when the last completed sweep left
-its own pending flag set, when the tail has not reached the largest rowid, or
-when the tail did not start at or below the mark. It clears the flag once none
-of these holds, and a fast read that records no call writes only when this
-changes the stored values. After a restart the reader holds none of this in
-memory and starts with a sweep, so the flag stays set until a sweep completes.
+The full page that completes a sweep sets `pending_unknown` when rows still
+need a recheck, including calls still in flight and rows above the sweep's
+listing that the tail has not read. A tail read also records what the
+multiplier gate needs, because only a full page moves the durable cursor. It
+keeps the flag set while calls are still in flight, a sweep is running or left
+its own pending flag set, or the tail has not covered every rowid from the
+mark through the largest rowid. Once the tail has covered that range and
+rechecked the tracked calls, it can publish a cutoff no later than the last
+completed sweep's start and strictly before the earliest open call's usage
+time. It withholds the cutoff if any open call has no valid creation time.
+After a restart the reader starts with a sweep before it can establish a cutoff.
 Module health does not read `pending_unknown`. A declared store reports the
-same conditions to its source's pass.
+same coverage to its source's pass, independently of settlement.
 
 Codex `.jsonl.zst` archives are immutable snapshots, not appendable streams.
 After a verified read, unchanged size, modification time and file identity skip

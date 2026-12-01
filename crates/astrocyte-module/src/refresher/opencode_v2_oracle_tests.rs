@@ -6,21 +6,24 @@
 // completions of open rows (anywhere, including inside a running sweep),
 // user rows rewritten into finished assistant calls, restarts, rare
 // compactions that renumber rowids, payer records, and drains of the fast lane
-// and the maintenance lane. The rowid window, the per-drain instruction
-// budget and the page limit are shrunk, so a store of a few thousand rows
-// needs as many windows as a large real one.
+// and the maintenance lane. Some seeds replace one in-flight assistant call
+// with the next just before each maintenance drain. The rowid window, the
+// per-drain instruction budget and the page limit are shrunk, so a store of a
+// few thousand rows needs as many windows as a large real one.
 //
 // After every step the checker asserts:
 // (a) every finished call is recorded within a bounded number of maintenance
 //     drains, and never twice;
 // (b) the multiplier's source gate never treats a source as drained through
-//     a time while a call finished before that time is missing from the
+//     a time while a call started before that time is missing from the
 //     ledger, except where the documented between-sweep policy applies: an
 //     in-place change the module could not have tracked is guaranteed seen
 //     only by a sweep that starts after it;
 // (c) a sweep that starts from a verified mark finishes within a fixed number
 //     of drains plus the drains its new or changed rows need;
 // (d) each drain's SQLite work stays within the configured budget.
+// (e) after a sweep has covered a day, later-starting in-flight calls do not
+//     keep that day blocked past a bounded number of maintenance drains.
 //
 // A failure names the seed. `ASTROCYTE_V2_ORACLE_SEEDS=first..end` replaces
 // the default seed range. The default is kept small because the suite runs on
@@ -48,6 +51,7 @@ mod oracle {
     const SEED_ROWS: i64 = 64;
     const HISTORY: i64 = 1_500;
     const TICKS: usize = 150;
+    const STREAM_PROOF_TICKS: usize = 24;
     const T0: i64 = 1_000 * FULL_INTERVAL;
     const MIN_TICK: i64 = 2 * 60_000;
     /// Drains for a sweep over history at or below the mark, with nothing new.
@@ -90,11 +94,17 @@ mod oracle {
     }
 
     struct Call {
+        created_at: i64,
         completed_at: i64,
         since_drain: i64,
         /// Set while the call is covered by the between-sweep policy: the
         /// time of the in-place change the module could not track.
         exempt_since: Option<i64>,
+    }
+
+    struct OpenCall {
+        id: String,
+        created_at: i64,
     }
 
     struct Sweep {
@@ -122,6 +132,9 @@ mod oracle {
         /// Whether this seed lands a finished call between the fast reads and
         /// the maintenance drain of every tick.
         late_rows: bool,
+        /// Whether a new call starts before every maintenance drain while
+        /// the call from the preceding tick finishes.
+        streaming: bool,
         /// The start of the last completed sweep and the mark it stored.
         last_sweep: Option<(i64, i64)>,
         /// The drain since which that sweep's start has been covered.
@@ -130,7 +143,8 @@ mod oracle {
         next_id: i64,
         drains: i64,
         calls: HashMap<String, Call>,
-        open: Vec<String>,
+        open: Vec<OpenCall>,
+        stream_open: Option<OpenCall>,
         /// Open rows whose rowid changed in a compaction, until a sweep that
         /// started afterwards completes.
         moved_open: HashMap<String, i64>,
@@ -155,6 +169,8 @@ mod oracle {
         /// The most drains (e) waited for the gate to pass once covered.
         pub max_publish_delay: i64,
         pub late_row_seeds: usize,
+        /// Successful checks of (e) with the streaming call still open.
+        pub stream_publish_checks: u64,
     }
 
     fn payload(created: i64, completed: Option<i64>) -> String {
@@ -218,6 +234,7 @@ mod oracle {
                 restarted_at: T0,
                 disturbed_at: T0,
                 late_rows: false,
+                streaming: false,
                 last_sweep: None,
                 covered_since: None,
                 step: 0,
@@ -225,15 +242,16 @@ mod oracle {
                 drains: 0,
                 calls: HashMap::new(),
                 open: Vec::new(),
+                stream_open: None,
                 moved_open: HashMap::new(),
                 sweep: None,
                 stats: Stats::default(),
             };
             world.seed_history();
-            // A third of the seeds land a finished call between the fast reads
-            // and the maintenance drain of every tick. The choice uses no draw
-            // from the generator, so the other seeds replay unchanged.
+            // Choose the forced interleavings without a generator draw, so
+            // existing named seeds retain their original writes and drains.
             world.late_rows = seed % 3 == 2;
+            world.streaming = seed % 6 == 1;
             world.stats.late_row_seeds = usize::from(world.late_rows);
             world
         }
@@ -294,6 +312,7 @@ mod oracle {
                     self.calls.insert(
                         id,
                         Call {
+                            created_at: at - 500,
                             completed_at: at,
                             since_drain: 0,
                             exempt_since: None,
@@ -399,13 +418,18 @@ mod oracle {
             !stale.iter().any(|key| key == self.source_key())
         }
 
-        fn check_gate(&self) {
-            let ledger = self.ledger();
-            for (id, call) in &self.calls {
-                if ledger.contains(id) || call.exempt_since.is_some() {
-                    continue;
-                }
-                if self.gate_passes(call.completed_at + 1) {
+        fn check_gate(&self, ledger: &HashSet<String>) {
+            let finished = self
+                .calls
+                .iter()
+                .filter(|(_, call)| call.exempt_since.is_none())
+                .map(|(id, call)| (id, call.created_at));
+            let open = self
+                .open_calls()
+                .filter(|call| !self.moved_open.contains_key(&call.id))
+                .map(|call| (&call.id, call.created_at));
+            for (id, created) in finished.chain(open) {
+                if !ledger.contains(id) && self.gate_passes(created + 1) {
                     let runtime: (Option<i64>, i64, Option<i64>) = self
                         .state
                         .with_conn(|conn| {
@@ -427,11 +451,10 @@ mod oracle {
                         )
                         .unwrap();
                     self.fail(&format!(
-                        "(b) the source is drained through {} but {id}, finished at {}, is not \
+                        "(b) the source is drained through {} but {id}, started at {created}, is not \
                          recorded; runtime (last success, pending, covered) {runtime:?}, row \
                          (rowid, updated) {row:?}, max rowid {}, probe {:?}, sweep {:?}",
-                        call.completed_at + 1,
-                        call.completed_at,
+                        created + 1,
                         self.store_count("SELECT MAX(rowid) FROM session_message", []),
                         self.probe(),
                         self.sweep.as_ref().map(|sweep| (sweep.started_at, sweep.mark)),
@@ -494,16 +517,56 @@ mod oracle {
             });
         }
 
-        fn finish(&mut self, id: String, exempt: bool) {
+        fn open_calls(&self) -> impl Iterator<Item = &OpenCall> {
+            self.open.iter().chain(&self.stream_open)
+        }
+
+        fn finish(&mut self, id: String, created_at: i64, exempt: bool) {
             let exempt_since = (exempt || self.moved_open.contains_key(&id)).then_some(self.now);
             self.calls.insert(
                 id,
                 Call {
+                    created_at,
                     completed_at: self.now,
                     since_drain: self.drains,
                     exempt_since,
                 },
             );
+        }
+
+        fn complete(&mut self, call: OpenCall) {
+            let changed = self
+                .writer
+                .execute(
+                    "UPDATE session_message SET time_updated=?1,
+                     data=json_set(data,'$.time.completed',?1) WHERE id=?2",
+                    params![self.now, call.id],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            self.trace(|| format!("complete {} in place", call.id));
+            self.finish(call.id, call.created_at, false);
+        }
+
+        fn record_payer(&self, step: &str) {
+            self.trace(|| format!("payer record for {step}"));
+            self.state
+                .ordered_write(|tx| {
+                    tx.execute(
+                        "INSERT INTO thalamus_payer_record
+                         (attempt_id,seq,incarnation,harness,session,request_kind,
+                          step_ref,recorded_at_ms,provider,model,charge_basis,
+                          auth_selection,account_ref)
+                         SELECT ?1,1,'first','opencode','session','main',?1,?2,
+                                'openai','m','subscription_included','vault-login','acct'
+                         WHERE NOT EXISTS (SELECT 1 FROM thalamus_payer_record
+                                           WHERE attempt_id=?1)",
+                        params![step, self.now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(((), true))
+                })
+                .unwrap();
         }
 
         fn mutate(&mut self) {
@@ -521,27 +584,20 @@ mod oracle {
                 }
                 30..=49 => {
                     let id = self.insert("assistant", now, &payload(now, None));
-                    self.open.push(id);
+                    self.open.push(OpenCall {
+                        id,
+                        created_at: now,
+                    });
                 }
                 50..=61 => {
                     let id = self.insert("assistant", now, &payload(now, Some(now)));
-                    self.finish(id, false);
+                    self.finish(id, now, false);
                 }
                 62..=83 => {
                     if !self.open.is_empty() {
                         let index = usize::try_from(self.rng.below(self.open.len() as u64)).unwrap();
-                        let id = self.open.swap_remove(index);
-                        let changed = self
-                            .writer
-                            .execute(
-                                "UPDATE session_message SET time_updated=?1,
-                                 data=json_set(data,'$.time.completed',?1) WHERE id=?2",
-                                params![now, id],
-                            )
-                            .unwrap();
-                        assert_eq!(changed, 1);
-                        self.trace(|| format!("complete {id} in place"));
-                        self.finish(id, false);
+                        let call = self.open.swap_remove(index);
+                        self.complete(call);
                     }
                 }
                 84..=88 => {
@@ -568,7 +624,7 @@ mod oracle {
                             )
                             .unwrap();
                         self.trace(|| format!("rewrite user row {id} at {rowid}"));
-                        self.finish(id, true);
+                        self.finish(id, now - 1_000, true);
                     }
                 }
                 89..=91 => {
@@ -596,24 +652,7 @@ mod oracle {
                             .optional()
                             .unwrap();
                         if let Some(step) = target {
-                            self.trace(|| format!("payer record for {step}"));
-                            self.state
-                                .ordered_write(|tx| {
-                                    tx.execute(
-                                        "INSERT INTO thalamus_payer_record
-                                         (attempt_id,seq,incarnation,harness,session,request_kind,
-                                          step_ref,recorded_at_ms,provider,model,charge_basis,
-                                          auth_selection,account_ref)
-                                         SELECT ?1,1,'first','opencode','session','main',?1,?2,
-                                                'openai','m','subscription_included','vault-login','acct'
-                                         WHERE NOT EXISTS (SELECT 1 FROM thalamus_payer_record
-                                                           WHERE attempt_id=?1)",
-                                        params![step, now],
-                                    )
-                                    .map_err(|e| e.to_string())?;
-                                    Ok(((), true))
-                                })
-                                .unwrap();
+                            self.record_payer(&step);
                         }
                     }
                 }
@@ -623,7 +662,7 @@ mod oracle {
                     }
                 }
             }
-            self.check_gate();
+            self.check_gate(&self.ledger());
         }
 
         /// Delete some user rows and renumber every row in order, keeping
@@ -650,8 +689,8 @@ mod oracle {
                 // start after, even for a call already exempt.
                 call.exempt_since = Some(self.now);
             }
-            for id in &self.open {
-                self.moved_open.insert(id.clone(), self.now);
+            for call in self.open.iter().chain(&self.stream_open) {
+                self.moved_open.insert(call.id.clone(), self.now);
             }
             // Renumbered rowids invalidate the mark the running sweep began
             // with, so its drains are bounded as for an unmarked sweep.
@@ -674,8 +713,7 @@ mod oracle {
             if outcome.cost.vm_steps > bound {
                 self.fail(&format!("(d) a fast drain took {} SQLite steps", outcome.cost.vm_steps));
             }
-            self.ledger();
-            self.check_gate();
+            self.check_gate(&self.ledger());
         }
 
         fn maintenance(&mut self) {
@@ -739,29 +777,31 @@ mod oracle {
                     self.sweep_completed(&sweep);
                 }
             }
-            self.ledger();
-            self.check_gate();
-            self.check_publish();
+            let ledger = self.ledger();
+            self.check_gate(&ledger);
+            self.check_publish(&ledger);
         }
 
-        /// (e): once every call that finished before the last completed
-        /// sweep started is recorded, and nothing the module could not track
-        /// has happened since, the gate passes through that sweep's start
-        /// within a bounded number of drains outside sweeps, however many
-        /// rows keep arriving. The bound allows the tail to read, a page per
-        /// drain, the rows above the sweep's mark.
-        fn check_publish(&mut self) {
+        /// (e): once a completed sweep covers the day-end and every call
+        /// before it is recorded, later opens don't keep the gate blocked.
+        /// The bound allows the tail to read the rows above the sweep's mark,
+        /// a page per drain, provided no untracked change has happened since.
+        fn check_publish(&mut self, ledger: &HashSet<String>) {
             let Some((started, mark)) = self.last_sweep else {
                 return;
             };
-            let ledger = self.ledger();
+            // A streaming call may start on the same tick as the sweep.
+            // Check a day ending just before it, not at its creation time.
+            let end = if self.streaming { started - 1 } else { started };
             let probe = self.probe();
             let covered = self.disturbed_at < started
-                && self.open.is_empty()
                 && self.moved_open.is_empty()
                 && probe.is_some_and(|probe| probe.waiting == 0)
+                && self
+                    .open_calls()
+                    .all(|call| ledger.contains(&call.id) || call.created_at > end)
                 && self.calls.iter().all(|(id, call)| {
-                    ledger.contains(id) || call.exempt_since.is_some() || call.completed_at >= started
+                    ledger.contains(id) || call.exempt_since.is_some() || call.created_at >= end
                 });
             if !covered {
                 self.covered_since = None;
@@ -773,8 +813,18 @@ mod oracle {
             }
             let since = *self.covered_since.get_or_insert(self.drains);
             self.stats.covered_checks += 1;
-            if self.gate_passes(started) {
+            if self.gate_passes(end) {
                 self.stats.max_publish_delay = self.stats.max_publish_delay.max(self.drains - since);
+                // A later burst starts a new wait, not a continuation of
+                // the one that ended when the day first became eligible.
+                self.covered_since = None;
+                if self
+                    .stream_open
+                    .as_ref()
+                    .is_some_and(|call| !ledger.contains(&call.id))
+                {
+                    self.stats.stream_publish_checks += 1;
+                }
                 return;
             }
             let max: i64 = self.store_count("SELECT COALESCE(MAX(rowid),0) FROM session_message", []);
@@ -782,7 +832,7 @@ mod oracle {
             let allowed = 3 + (max - mark).max(0) / page + 1;
             if self.drains - since > allowed {
                 self.fail(&format!(
-                    "(e) the last sweep started at {started} and every call before it is \
+                    "(e) sweep {started} covered day-end {end} and every earlier call is \
                      recorded, but after {} drains the gate still does not pass through it \
                      (mark {mark}, max rowid {max}, probe {probe:?})",
                     self.drains - since
@@ -838,11 +888,20 @@ mod oracle {
         }
 
         fn run(mut self) -> Stats {
+            let crosses_interval = self.seed.is_multiple_of(6);
+            if self.streaming {
+                // Start a sweep from the saved mark under streaming writes,
+                // before random restarts or older calls can hold the day.
+                self.now += FULL_INTERVAL;
+            }
             for step in 0..TICKS {
                 self.step = step;
                 self.now += MIN_TICK + i64::try_from(self.rng.below(5)).unwrap() * 60_000;
-                for _ in 0..self.rng.below(4) {
-                    self.mutate();
+                let crossing = crosses_interval && step < 2;
+                if (!self.streaming || step >= STREAM_PROOF_TICKS) && !crossing {
+                    for _ in 0..self.rng.below(4) {
+                        self.mutate();
+                    }
                 }
                 if self.lane == Lane::User {
                     for _ in 0..self.rng.below(3) {
@@ -854,9 +913,35 @@ mod oracle {
                     // on different ticks; a call can finish in between.
                     let now = self.now;
                     let id = self.insert("assistant", now, &payload(now - 1_000, Some(now)));
-                    self.finish(id, false);
+                    self.finish(id, now - 1_000, false);
+                }
+                if self.streaming || crossing {
+                    if let Some(previous) = self.stream_open.take() {
+                        if self.lane == Lane::Declared {
+                            // A missing payer record would hold the gate for
+                            // a different reason than the open call.
+                            self.record_payer(&previous.id);
+                        }
+                        self.complete(previous);
+                    }
+                    if self.streaming || step == 0 {
+                        // The initial sweep covers a day ending at T0. A
+                        // crossing call appears after that sweep but began in-day.
+                        let created_at = if crossing { T0 - 180_000 } else { self.now };
+                        let id = self.insert("assistant", self.now, &payload(created_at, None));
+                        self.stream_open = Some(OpenCall { id, created_at });
+                    }
                 }
                 self.maintenance();
+                if crossing && step == 0 && self.gate_passes(T0) {
+                    self.fail("(b) the day opened with its cross-interval call still unread");
+                }
+                if self.streaming
+                    && step + 1 == STREAM_PROOF_TICKS
+                    && self.stats.stream_publish_checks == 0
+                {
+                    self.fail("(e) no day became covered during the uninterrupted stream");
+                }
             }
             self.stats
         }
@@ -896,6 +981,7 @@ mod oracle {
             total.covered_checks += stats.covered_checks;
             total.max_publish_delay = total.max_publish_delay.max(stats.max_publish_delay);
             total.late_row_seeds += stats.late_row_seeds;
+            total.stream_publish_checks += stats.stream_publish_checks;
         }
         eprintln!("OpenCode 2 oracle, {lane:?} lane: {count} seeds passed, {total:?}");
     }
@@ -909,6 +995,39 @@ fn v2_oracle_user_store_random_interleavings() {
 #[test]
 fn v2_oracle_declared_store_random_interleavings() {
     oracle::run_seeds(oracle::Lane::Declared, DEFAULT_SEEDS);
+}
+
+#[test]
+fn v2_oracle_seed_1_declared_covers_days_during_streaming() {
+    let stats = oracle::run_seed(oracle::Lane::Declared, 1);
+    assert!(stats.stream_publish_checks > 0);
+}
+
+// Appends larger than a tail page can stall the gate again after publication.
+// The liveness bound starts with each new wait, not the first publication.
+#[test]
+fn v2_oracle_seed_61_tracks_a_new_wait_after_publication() {
+    oracle::run_seed(oracle::Lane::User, 61);
+}
+
+#[test]
+fn v2_oracle_seed_531_tracks_a_new_wait_after_publication() {
+    oracle::run_seed(oracle::Lane::User, 531);
+}
+
+#[test]
+fn v2_oracle_seed_806_tracks_a_new_wait_after_publication() {
+    oracle::run_seed(oracle::Lane::User, 806);
+}
+
+#[test]
+fn v2_oracle_seed_889_tracks_a_new_declared_wait_after_publication() {
+    oracle::run_seed(oracle::Lane::Declared, 889);
+}
+
+#[test]
+fn v2_oracle_seed_1234_tracks_a_new_wait_after_publication() {
+    oracle::run_seed(oracle::Lane::User, 1234);
 }
 
 /// Found by the oracle: a burst of appends larger than a tail page left the

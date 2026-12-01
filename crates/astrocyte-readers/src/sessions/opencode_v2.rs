@@ -67,6 +67,9 @@ pub struct Page {
     pub messages: Vec<OpenCodeMessage>,
     pub set_aside: Vec<OpenCodeSetAside>,
     pub open_rows: Vec<OpenCodeOpenRow>,
+    /// Earliest usage time among open rows on this page, or `None` if there
+    /// are no open rows or any open row has no valid creation time.
+    pub earliest_open_started_at_ms: Option<i64>,
     pub skipped_legacy: usize,
     pub skipped_imported: usize,
     pub lineage: String,
@@ -76,6 +79,8 @@ pub struct Page {
     pub max_rowid: i64,
     pub start_rowid: i64,
     pub through_rowid: i64,
+    /// An anchored rowid changed; cached rowids from before the replay are unsafe.
+    pub rowids_invalidated: bool,
     pub cost: OpenCodeScanCost,
     /// Work spent scanning assistant rows below the timestamp cursor.
     pub below_cursor_cost: OpenCodeScanCost,
@@ -94,8 +99,8 @@ pub struct Page {
     /// Set on the page that finishes a sweep: when that sweep started. Every
     /// row it listed was read, and each call it saw still in flight or
     /// changed after listing is in `open_rows` or `recheck_rowids`. Once the
-    /// caller has looked those up again and none is still open, every call
-    /// that finished before this time has been read. Unlike
+    /// caller has looked those up again, the tail can bound coverage by
+    /// the start times of any rows still open. Unlike
     /// [`SweepCoverage::Completed`], this holds even when the sweep met calls
     /// in flight or rows that changed while it ran.
     pub swept_from_ms: Option<i64>,
@@ -131,6 +136,7 @@ pub struct FullProgress {
     lineage: String,
     lower: i64,
     floor: Option<i64>,
+    floor_anchor: Option<SweepMark<String>>,
     oldest_open: Option<i64>,
     catch_up_floor: Option<i64>,
     catch_up_yielded: bool,
@@ -232,7 +238,7 @@ struct Model {
 
 #[derive(Deserialize)]
 struct Time {
-    created: Option<f64>,
+    created: Option<serde_json::Value>,
     completed: Option<serde_json::Value>,
 }
 
@@ -390,23 +396,40 @@ pub fn read_page_continuing(
             stop,
             sessions,
         };
-        let continued = request.progress.filter(|p| p.lineage == page.lineage);
+        let previous = request.progress.filter(|p| p.lineage == page.lineage);
+        let mut renumbered = false;
+        if let Some(previous) = previous {
+            // Continuations read a new snapshot. A stable front and high
+            // rowid do not prove that the floor row stayed in place.
+            for anchor in previous.floor_anchor.iter().chain(&previous.verified) {
+                if sweep.floor_id(&mut page.cost, anchor.rowid)?.as_deref()
+                    != Some(anchor.message_id.as_str())
+                {
+                    renumbered = true;
+                    break;
+                }
+            }
+        }
+        let continued = previous.filter(|_| !renumbered);
         let progress = if let Some(previous) = continued {
             previous.clone()
         } else {
             let lower = represented.map_or(0, |cursor| cursor.ordinal);
-            let mut floor = represented.and(request.open_row_floor);
-            let mut renumbered = false;
+            let mut floor = represented
+                .and(request.open_row_floor)
+                .filter(|_| !renumbered);
+            let mut floor_anchor = None;
             if let Some(rowid) = floor {
                 let actual = sweep.floor_id(&mut page.cost, rowid)?;
                 if (actual.is_none() && request.cold_start)
-                    || actual
-                        .as_deref()
-                        .zip(request.open_row_floor_id)
-                        .is_some_and(|(actual, expected)| actual != expected)
+                    || request
+                        .open_row_floor_id
+                        .is_some_and(|expected| actual.as_deref() != Some(expected))
                 {
                     floor = None;
                     renumbered = true;
+                } else {
+                    floor_anchor = actual.map(|message_id| SweepMark { rowid, message_id });
                 }
             }
             // A rejected floor is evidence that rowids moved, so the mark
@@ -428,6 +451,7 @@ pub fn read_page_continuing(
                 lineage: page.lineage.clone(),
                 lower,
                 floor,
+                floor_anchor,
                 oldest_open: None,
                 catch_up_floor: None,
                 catch_up_yielded: false,
@@ -454,6 +478,7 @@ pub fn read_page_continuing(
                 missed_from: None,
             }
         };
+        page.rowids_invalidated = renumbered;
         page.consumed = progress.resume_at();
         page.high_water = progress.observed_high_water;
         sweep.read(&mut page, progress, continued.is_some(), limit)?;
@@ -1258,7 +1283,21 @@ fn take_row(
             .as_ref()
             .is_some_and(|time| time.completed.is_some());
         let quiet = now_ms.saturating_sub(updated_at_ms) >= QUIET_WINDOW;
+        let created_at_ms =
+            || usage_time_ms(message.time.as_ref().and_then(|time| time.created.as_ref()));
         if !completed && !quiet && !policy.settled {
+            // In OpenCode v1.18.30, message-updater.ts sets the assistant's
+            // time.created at step.started and keeps it when adding usage at
+            // step.ended. projector.ts writes that same value to the column
+            // and payload. The payload is what determines our usage time.
+            let started = created_at_ms().ok();
+            page.earliest_open_started_at_ms = if page.open_rows.is_empty() {
+                started
+            } else {
+                page.earliest_open_started_at_ms
+                    .zip(started)
+                    .map(|(earliest, start)| earliest.min(start))
+            };
             page.open_rows.push(OpenCodeOpenRow {
                 rowid,
                 updated_at_ms,
@@ -1283,16 +1322,7 @@ fn take_row(
             page.skipped_legacy += 1;
             return Ok(None);
         }
-        let created = message
-            .time
-            .and_then(|time| time.created)
-            .ok_or("usage lacks creation time")?;
-        if !created.is_finite() || created < 0.0 || created > i64::MAX as f64 {
-            return Err("usage creation time is out of range".into());
-        }
-        // The finite, nonnegative timestamp was checked against i64's range.
-        #[allow(clippy::cast_possible_truncation)]
-        let occurred_at_ms = created as i64;
+        let occurred_at_ms = created_at_ms()?;
         let model = message.model.ok_or("usage lacks provider/model")?;
         Ok(Some(OpenCodeMessage {
             id: id.clone(),
@@ -1324,4 +1354,18 @@ fn take_row(
         Err(reason) => page.set_aside.push(OpenCodeSetAside { id, reason }),
     }
     Ok(())
+}
+
+fn usage_time_ms(created: Option<&serde_json::Value>) -> Result<i64, &'static str> {
+    let created = created
+        .ok_or("usage lacks creation time")?
+        .as_f64()
+        .ok_or("usage creation time is not a number")?;
+    if !created.is_finite() || created < 0.0 || created > i64::MAX as f64 {
+        return Err("usage creation time is out of range");
+    }
+    // The finite, nonnegative timestamp was checked against i64's range.
+    #[allow(clippy::cast_possible_truncation)]
+    let occurred_at_ms = created as i64;
+    Ok(occurred_at_ms)
 }
