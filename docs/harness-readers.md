@@ -127,14 +127,15 @@ A partial scan below the cursor keeps the previous floor. The sweep
 pages through assistant rows below the timestamp cursor at
 or above that floor, including completed rows. This picks up calls that finish
 behind the cursor between pages or across a restart; the ledger skips calls it
-has already recorded. The floor carries the message ID at that rowid. A single
-lookup detects a floor that disappeared while the reader was down or now names
-a different message; a pre-upgrade floor that still resolves gains an ID without
-replay. Each continuation checks the sweep's floor and verified mark by rowid.
-If either anchor no longer holds the expected message, the reader drops its
-cached rowids and restarts a bounded replay of older assistant rows before
-saving a new floor. Renumbering that leaves both anchors unchanged cannot be
-detected this way.
+has already recorded. The floor carries the message ID at that rowid. A
+pre-upgrade floor that still resolves gains an ID without replay. At the start
+and on each continuation, the reader checks the floor and verified mark by
+rowid. If a slot is empty or now holds a different message, an indexed lookup
+checks the original ID. If the ID moved, the reader drops its cached rowids
+and restarts a bounded replay of older assistant rows. If the ID was deleted,
+the cursor and mark still cover the surviving rows; the sweep continues and
+saves the next floor. Renumbering that moves neither surviving anchor cannot
+be detected this way.
 
 The sweep lists current keys and malformed timestamps together in bounded
 rowid windows, seeking past gaps rather than scanning the unindexed timestamp
@@ -156,8 +157,8 @@ the mark decides that, not state kept in memory. A row that a sweep sees change
 after listing it, such as an assistant row that OpenCode updates when its call
 ends, does not withdraw the mark: the reader looks that row up again by rowid,
 like a call still in flight, and the next sweep lists it by its update time. A
-stored mark is used only while the same message still has its rowid; a rejected
-open-row floor rejects the mark too, because both mean the rowids moved. A
+stored mark survives deletion of its anchor. A move of the mark or open-row
+floor invalidates both because other rowids may also have changed. A
 store upgraded from an earlier schema has no mark until its first completed
 sweep, and until then a floor at the largest rowid still allows batching.
 

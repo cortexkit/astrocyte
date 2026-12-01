@@ -402,9 +402,13 @@ pub fn read_page_continuing(
             // Continuations read a new snapshot. A stable front and high
             // rowid do not prove that the floor row stayed in place.
             for anchor in previous.floor_anchor.iter().chain(&previous.verified) {
-                if sweep.floor_id(&mut page.cost, anchor.rowid)?.as_deref()
-                    != Some(anchor.message_id.as_str())
-                {
+                let actual = sweep.floor_id(&mut page.cost, anchor.rowid)?;
+                if sweep.anchor_moved(
+                    &mut page.cost,
+                    anchor.rowid,
+                    &anchor.message_id,
+                    actual.as_deref(),
+                )? {
                     renumbered = true;
                     break;
                 }
@@ -421,32 +425,43 @@ pub fn read_page_continuing(
             let mut floor_anchor = None;
             if let Some(rowid) = floor {
                 let actual = sweep.floor_id(&mut page.cost, rowid)?;
-                if (actual.is_none() && request.cold_start)
-                    || request
-                        .open_row_floor_id
-                        .is_some_and(|expected| actual.as_deref() != Some(expected))
-                {
-                    floor = None;
-                    renumbered = true;
+                if let Some(expected) = request.open_row_floor_id {
+                    renumbered =
+                        sweep.anchor_moved(&mut page.cost, rowid, expected, actual.as_deref())?;
+                    floor_anchor = Some(SweepMark {
+                        rowid,
+                        message_id: expected.to_owned(),
+                    });
                 } else {
+                    // A legacy floor has no ID to distinguish a deletion
+                    // from a move. Keep its cold-start fallback.
+                    renumbered = actual.is_none() && request.cold_start;
                     floor_anchor = actual.map(|message_id| SweepMark { rowid, message_id });
                 }
             }
-            // A rejected floor is evidence that rowids moved, so the mark
-            // taken in the same numbering is not trusted either.
-            let verified = match represented
+            let mut verified = None;
+            if let Some(mark) = represented
                 .and(request.maintenance_through_rowid.as_ref())
-                .filter(|mark| !renumbered && mark.rowid <= page.max_rowid)
+                .filter(|_| !renumbered)
             {
-                Some(mark) => sweep
-                    .floor_id(&mut page.cost, mark.rowid)?
-                    .filter(|actual| actual == mark.message_id)
-                    .map(|message_id| SweepMark {
+                let actual = sweep.floor_id(&mut page.cost, mark.rowid)?;
+                renumbered = sweep.anchor_moved(
+                    &mut page.cost,
+                    mark.rowid,
+                    mark.message_id,
+                    actual.as_deref(),
+                )?;
+                if !renumbered {
+                    verified = Some(SweepMark {
                         rowid: mark.rowid,
-                        message_id,
-                    }),
-                None => None,
-            };
+                        message_id: mark.message_id.to_owned(),
+                    });
+                }
+            }
+            if renumbered {
+                floor = None;
+                floor_anchor = None;
+            }
             FullProgress {
                 lineage: page.lineage.clone(),
                 lower,
@@ -495,6 +510,31 @@ struct FullSweep<'a> {
 }
 
 impl FullSweep<'_> {
+    fn anchor_moved(
+        &self,
+        cost: &mut OpenCodeScanCost,
+        rowid: i64,
+        expected_id: &str,
+        id_at_rowid: Option<&str>,
+    ) -> Result<bool, OpenCodeReadError> {
+        if id_at_rowid == Some(expected_id) {
+            return Ok(false);
+        }
+        // Without AUTOINCREMENT, SQLite can reuse a deleted max rowid on the
+        // next insert. An empty or reused slot is not evidence of renumbering:
+        // only the original message surviving at another rowid proves a move.
+        counted_query_row(
+            self.connection,
+            cost,
+            "SELECT rowid FROM session_message WHERE id=?1",
+            [expected_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map(|current| current.is_some_and(|current| current != rowid))
+        .map_err(|error| sqlite_error(self.stop, "locate OpenCode 2 anchor message", error))
+    }
+
     fn floor_id(
         &self,
         cost: &mut OpenCodeScanCost,
@@ -530,6 +570,27 @@ impl FullSweep<'_> {
         )
         .optional()
         .map_err(|error| sqlite_error(self.stop, "read OpenCode 2 sweep mark", error))
+    }
+
+    fn first_row_at_or_after(
+        &self,
+        cost: &mut OpenCodeScanCost,
+        rowid: i64,
+    ) -> Result<Option<SweepMark<String>>, OpenCodeReadError> {
+        counted_query_row(
+            self.connection,
+            cost,
+            "SELECT rowid,id FROM session_message WHERE rowid>=?1 ORDER BY rowid LIMIT 1",
+            [rowid],
+            |row| {
+                Ok(SweepMark {
+                    rowid: row.get(0)?,
+                    message_id: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| sqlite_error(self.stop, "read OpenCode 2 next floor row", error))
     }
 
     fn rowid_window(
@@ -726,13 +787,13 @@ impl FullSweep<'_> {
         continued: bool,
         mut remaining: i64,
     ) -> Result<(), OpenCodeReadError> {
-        if page.max_rowid < progress.scan_max
-            || progress
-                .batch_through_rowid
-                .is_some_and(|through| page.max_rowid < through)
+        if progress.verified.is_none()
+            && (page.max_rowid < progress.scan_max
+                || progress
+                    .batch_through_rowid
+                    .is_some_and(|through| page.max_rowid < through))
         {
             progress.batch_through_rowid = None;
-            progress.verified = None;
         }
         let mut done;
         let mut read_new_window = false;
@@ -805,10 +866,12 @@ impl FullSweep<'_> {
             progress.floor
         };
         if let Some(floor) = page.open_row_floor {
-            page.open_row_floor_id = self.floor_id(&mut page.cost, floor)?;
-            if page.open_row_floor_id.is_none() {
-                page.open_row_floor = None;
-            }
+            // A session can be deleted after a page observed its open row.
+            // Keep a lower bound at the next surviving row rather than
+            // losing the floor and replaying history on restart.
+            let next = self.first_row_at_or_after(&mut page.cost, floor.min(page.max_rowid))?;
+            page.open_row_floor = next.as_ref().map(|anchor| anchor.rowid);
+            page.open_row_floor_id = next.map(|anchor| anchor.message_id);
         }
         if done {
             // An inclusive cursor at the last key would still replay it, but
@@ -828,8 +891,8 @@ impl FullSweep<'_> {
             // Every rowid up to the snapshot was listed, so the next sweep
             // may batch them. That holds even when catch-up saw a newer
             // update: the next sweep lists that row by its update time. A
-            // store that lost its largest rowids may have been renumbered.
-            if page.max_rowid >= progress.scan_max {
+            // shrinking maximum does not invalidate a checked mark.
+            if page.max_rowid >= progress.scan_max || progress.verified.is_some() {
                 page.verified_mark = self.highest_row_through(&mut page.cost, progress.scan_max)?;
                 page.swept_from_ms = Some(progress.started_at_ms);
             }

@@ -1277,9 +1277,10 @@ pub(crate) mod tests {
         );
         assert_eq!(stored_floor(&state), Some(3));
         conn.execute_batch(
-            "UPDATE session_message SET type='assistant',time_updated=80,
+            "UPDATE session_message SET rowid=4 WHERE id='latest';
+             UPDATE session_message SET rowid=3,type='assistant',time_updated=80,
                data=json_set(data,'$.time.completed',80) WHERE rowid=2;
-             UPDATE session_message SET id='replacement',type='user' WHERE rowid=3;",
+             UPDATE session_message SET rowid=2 WHERE id='latest';",
         )
         .unwrap();
 
@@ -1345,6 +1346,56 @@ pub(crate) mod tests {
                 stored_floor(&state)
             );
         }
+    }
+
+    #[test]
+    fn v2_sweep_keeps_its_place_when_an_anchored_session_is_deleted() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "already-recorded", 10, &payload(10, true));
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<20051)
+             INSERT INTO session_message
+                 (rowid,id,session_id,type,seq,time_created,time_updated,data)
+             SELECT i,'history-'||i,CASE WHEN i=20051 THEN 'gone' ELSE 'session' END,
+                    'user',i,200,200,'{}' FROM n WHERE i NOT IN (50,100);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message
+                 (rowid,id,session_id,type,seq,time_created,time_updated,data)
+             VALUES (50,'old-open','gone','assistant',50,60,60,?1),
+                    (100,'next-open','session','assistant',100,60,60,?1)",
+            [payload(60, false).to_string()],
+        )
+        .unwrap();
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        assert_eq!(drain_full_sweep(&source, &state, 300).recorded, 1);
+        assert_eq!(stored_floor(&state), Some(50));
+        assert_eq!(source.sweep_probe().verified, Some(20_051));
+        let cursor = runtime(&state);
+
+        source.require_full_pass();
+        opencode_v2::set_sweep_limits_for_tests(Some((256, 1_000)));
+        let first = source.drain(&state, 400, &STOP).unwrap();
+        opencode_v2::set_sweep_limits_for_tests(None);
+        assert!(first.full && !source.full_pass_reached_high_water());
+
+        conn.execute("DELETE FROM session_message WHERE session_id='gone'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('new-user','session','user',20052,200,200,'{}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 20_051);
+
+        let rest = drain_full_sweep(&source, &state, 402);
+        assert_eq!(rest.recorded, 0);
+        assert_eq!(rest.skipped_recorded, 0, "deletion must not replay history");
+        assert_eq!(count(&state, "usage_event"), 1);
+        assert_eq!(stored_floor(&state), Some(100));
+        assert_eq!(runtime(&state), cursor);
     }
 
     fn restart_records_completion_behind_cursor(clear_floor: bool) {

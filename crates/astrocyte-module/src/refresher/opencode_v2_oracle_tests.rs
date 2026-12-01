@@ -4,8 +4,9 @@
 // synthetic store and runs a random interleaving of what OpenCode and the
 // module do to it: appended user rows and open assistant rows, in-place
 // completions of open rows (anywhere, including inside a running sweep),
-// user rows rewritten into finished assistant calls, restarts, rare
-// compactions that renumber rowids, payer records, and drains of the fast lane
+// user rows rewritten into finished assistant calls, restarts, deletions of
+// sessions holding a sweep anchor, rare compactions that renumber rowids,
+// payer records, and drains of the fast lane
 // and the maintenance lane. Some seeds replace one in-flight assistant call
 // with the next just before each maintenance drain. The rowid window, the
 // per-drain instruction budget and the page limit are shrunk, so a store of a
@@ -169,6 +170,7 @@ mod oracle {
         /// The most drains (e) waited for the gate to pass once covered.
         pub max_publish_delay: i64,
         pub late_row_seeds: usize,
+        pub anchor_session_deletions: usize,
         /// Successful checks of (e) with the streaming call still open.
         pub stream_publish_checks: u64,
     }
@@ -291,10 +293,17 @@ mod oracle {
         fn insert(&mut self, kind: &str, updated: i64, data: &str) -> String {
             self.next_id += 1;
             let id = format!("{}-{}", &kind[..1], self.next_id);
+            // Separate user-only sessions can be erased without deleting the
+            // earliest row, whose ID identifies the store, or any assistant calls.
+            let session = if kind == "user" && self.next_id > 1 {
+                format!("user-only-{}", self.next_id / 8)
+            } else {
+                "session".into()
+            };
             self.writer
                 .execute(
-                    "INSERT INTO session_message VALUES (?1,'session',?2,?3,?4,?4,?5)",
-                    params![id, kind, self.next_id, updated, data],
+                    "INSERT INTO session_message VALUES (?1,?2,?3,?4,?5,?5,?6)",
+                    params![id, session, kind, self.next_id, updated, data],
                 )
                 .unwrap();
             let rowid = self.writer.last_insert_rowid();
@@ -618,7 +627,8 @@ mod oracle {
                     if let Some((rowid, id)) = row {
                         self.writer
                             .execute(
-                                "UPDATE session_message SET type='assistant',time_updated=?1,data=?2
+                                "UPDATE session_message SET session_id='session',type='assistant',
+                                     time_updated=?1,data=?2
                                  WHERE rowid=?3",
                                 params![now, payload(now - 1_000, Some(now)), rowid],
                             )
@@ -637,6 +647,8 @@ mod oracle {
                 92 => {
                     if self.rng.chance(20) {
                         self.compact();
+                    } else {
+                        self.delete_anchored_session();
                     }
                 }
                 93..=96 => {
@@ -663,6 +675,29 @@ mod oracle {
                 }
             }
             self.check_gate(&self.ledger());
+        }
+
+        fn delete_anchored_session(&mut self) {
+            let (_, floor) = self.cursor();
+            for anchor in self.stored_mark().into_iter().chain(floor) {
+                let session: Option<String> = self
+                    .writer
+                    .query_row(
+                        "SELECT session_id FROM session_message WHERE rowid=?1 AND session_id<>'session'",
+                        [anchor],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .unwrap();
+                if let Some(session) = session {
+                    self.trace(|| format!("delete session {session} holding anchor {anchor}"));
+                    self.writer
+                        .execute("DELETE FROM session_message WHERE session_id=?1", [&session])
+                        .unwrap();
+                    self.stats.anchor_session_deletions += 1;
+                    break;
+                }
+            }
         }
 
         /// Delete some user rows and renumber every row in order, keeping
@@ -981,6 +1016,7 @@ mod oracle {
             total.covered_checks += stats.covered_checks;
             total.max_publish_delay = total.max_publish_delay.max(stats.max_publish_delay);
             total.late_row_seeds += stats.late_row_seeds;
+            total.anchor_session_deletions += stats.anchor_session_deletions;
             total.stream_publish_checks += stats.stream_publish_checks;
         }
         eprintln!("OpenCode 2 oracle, {lane:?} lane: {count} seeds passed, {total:?}");

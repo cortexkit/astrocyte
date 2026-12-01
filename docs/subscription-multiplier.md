@@ -358,7 +358,7 @@ call, and Astrocyte uses that time for its usage, so an open call that started
 after the interval does not hold the day. An in-day open call can still hold
 it. A tail that skips rowids between itself and the verified mark cannot
 publish coverage, and an unfinished sweep does not advance it. A first read
-of a store, and a replay after its saved open-row floor went missing, do not
+of a store, and a replay after one of its saved rowid anchors moved, do not
 inherit the cutoff of a sweep before them.
 For declared stores, this backlog is tracked separately from the settlement
 watermark. The next sweep picks up in-place changes made to old rows between
