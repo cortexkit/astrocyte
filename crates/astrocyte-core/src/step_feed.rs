@@ -72,9 +72,19 @@ pub struct RunnerStep {
     pub step: cache::StepRow,
     pub cache_write_5m: Option<u64>,
     pub cache_write_1h: Option<u64>,
+    /// Runner-only cache evidence kept in the feed row, not the evidence store.
+    pub cache_chain: Option<CacheChain>,
     /// The id the runner serves for the assistant message the step's reply
     /// was placed in, as the event sent it; `None` when the event has none.
     pub message_id: Option<String>,
+}
+
+/// Whether the step extended the provider's server-side conversation chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CacheChain {
+    pub continued: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// What [`append_runner_step`] did with a runner step.
@@ -379,6 +389,12 @@ pub fn append_runner_step(
     row.insert("run_id".into(), Value::from(step.run_id.as_str()));
     if let Some(message_id) = &step.message_id {
         row.insert("message_id".into(), Value::from(message_id.as_str()));
+    }
+    if let Some(chain) = &step.cache_chain {
+        row.insert(
+            "cache_chain".into(),
+            serde_json::to_value(chain).map_err(to_sql)?,
+        );
     }
     for (name, value) in [
         ("cache_write_5m", step.cache_write_5m),
@@ -954,6 +970,7 @@ mod tests {
             },
             cache_write_5m: None,
             cache_write_1h: None,
+            cache_chain: None,
             message_id: None,
         }
     }

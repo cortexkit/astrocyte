@@ -994,7 +994,7 @@ step with no durable record stays a live-only row with `source: "runner"`.
   `cache_write_5m`, `cache_write_1h`, `output`, `reasoning`, `finish`,
   `context_limit`, `request_body_len`, `retention`, `request_size`,
   `started_at_ms`, `finished_at_ms`, `account_ref`, `cache_ttl_ms`,
-  `cache_implicit`, `warm_up`, `view_version`, `tools_digest`, `system_digest`,
+  `cache_implicit`, `cache_chain`, `warm_up`, `view_version`, `tools_digest`, `system_digest`,
   `signed_floor`, `cause`.
 - `started_at_ms` and `finished_at_ms` are the event's request start and
   completion timestamps, not a reinterpretation of `occurred_at_ms`.
@@ -1003,6 +1003,14 @@ step with no durable record stays a live-only row with `source: "runner"`.
   `cache_ttl_ms` is the shortest cache-breakpoint lifetime; `cache_implicit`
   is true for a cache whose lifetime cannot be proved and is never emitted
   false. `warm_up` marks a keep-warm request. Unknown is always omitted.
+- `cache_chain` reports whether the runner extended the provider's server-side
+  conversation chain: `{"continued": true}` or `{"continued": false}` with an
+  optional `reason`. A reason matching `^[a-z0-9_]{1,64}$` is passed through
+  verbatim; an invalid reason is omitted without losing `continued`. An absent
+  chain report omits `cache_chain` and does not mean `continued: false`.
+  The field is kept only in the 24-hour feed and is never present on a file row.
+  Pinned read and subscribe samples are in
+  `crates/astrocyte-module/test-vectors/usage-steps-cache-chain-v1/`.
 - `view_version` is the applied compaction view (`last_prompt_view`), where
   zero means no applied view. `tools_digest` and `system_digest` are opaque
   runner-local visible-ASCII digests of provider inputs, ignoring cache

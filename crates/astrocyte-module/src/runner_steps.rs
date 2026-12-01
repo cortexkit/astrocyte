@@ -16,10 +16,11 @@
 use std::time::Duration;
 
 use astrocyte_core::cache_diagnostics::StepRow;
-use astrocyte_core::step_feed::RunnerStep;
+use astrocyte_core::step_feed::{CacheChain, RunnerStep};
 use cortexkit_bus_naming::{AccountNames, EVENT_CONSUMERS};
 use cortexkit_bus_nats::NatsConnection;
 use cortexkit_bus_trait::BusError;
+use cortexkit_role_llm_runner::cache::Report as CacheReport;
 use cortexkit_role_llm_runner::step_events::{decode_step_finished, RefusedAttempt, StepFinished};
 use futures_util::StreamExt;
 
@@ -155,6 +156,16 @@ pub(crate) fn feed_step(event: StepFinished) -> Option<RunnerStep> {
         }),
         cache_write_1h: answering(event.cache_write_1h_tokens, |attempt| {
             attempt.cache_write_1h_tokens
+        }),
+        cache_chain: event.cache.and_then(|cache| {
+            // The decoder keeps inconsistent cache facts so usage is not lost.
+            // Check the chain in isolation to discard only an invalid reason.
+            let report = CacheReport::default().with_chain(cache.chain?);
+            let keep_reason = report.check().is_ok();
+            report.chain.map(|chain| CacheChain {
+                continued: chain.continued,
+                reason: chain.reason.filter(|_| keep_reason),
+            })
         }),
         // Served only as the runner sent it: a step id is not a message id.
         message_id: event.message_id,
@@ -432,13 +443,14 @@ mod tests {
     }
 
     #[test]
-    fn cache_chain_reports_are_admitted_without_changing_the_feed_row() {
+    fn cache_chain_reports_are_served_on_runner_feed_rows() {
         // The chain reports from llm-runner 0.10.7's `cache-policy.json`.
         let reports = [
             r#"{"ttl_ms":3600000,"chain":{"continued":true}}"#,
             r#"{"ttl_ms":3600000,"warming":{"on":true},"chain":{"continued":false,"reason":"expired"}}"#,
             r#"{"ttl_ms":3600000,"chain":{"continued":false,"reason":"history_changed"}}"#,
             r#"{"implicit":true,"chain":{"continued":false,"reason":"a_later_reason"}}"#,
+            r#"{"chain":{"continued":false}}"#,
         ];
         for sample in reports {
             let report: Value = serde_json::from_str(sample).unwrap();
@@ -455,6 +467,11 @@ mod tests {
             assert_eq!(served.len(), 1, "{sample}");
             assert_eq!(served[0].get("cache_ttl_ms"), report.get("ttl_ms"));
             assert_eq!(served[0].get("cache_implicit"), report.get("implicit"));
+            assert_eq!(
+                served[0].get("cache_chain"),
+                report.get("chain"),
+                "{sample}"
+            );
 
             let mut without_chain: Value = serde_json::from_slice(&body).unwrap();
             without_chain["cache"]
@@ -467,7 +484,36 @@ mod tests {
                 &subject,
                 &serde_json::to_vec(&without_chain).unwrap(),
             );
-            assert_eq!(served, rows(&baseline, json!({})), "{sample}");
+            let baseline = rows(&baseline, json!({}));
+            assert_eq!(baseline.len(), 1, "{sample}");
+            assert!(baseline[0].get("cache_chain").is_none(), "{sample}");
+            let mut projected = served[0].clone();
+            projected.as_object_mut().unwrap().remove("cache_chain");
+            assert_eq!(projected, baseline[0], "{sample}");
+        }
+    }
+
+    #[test]
+    fn cache_chain_discards_invalid_reasons_but_keeps_continuation() {
+        for (continued, reason, expected) in [
+            (false, "".into(), json!({"continued": false})),
+            (false, "Expired!".into(), json!({"continued": false})),
+            (false, "a".repeat(65), json!({"continued": false})),
+            (
+                false,
+                "a1_".repeat(21) + "z",
+                json!({"continued": false, "reason": "a1_".repeat(21) + "z"}),
+            ),
+            (true, "expired".into(), json!({"continued": true})),
+        ] {
+            let state = test_state();
+            let (subject, body) = event("minimal", "broca", |body| {
+                body["cache"] = json!({"chain": {"continued": continued, "reason": reason}});
+            });
+            admit(&state, &subject, &body);
+            let served = rows(&state, json!({}));
+            assert_eq!(served.len(), 1, "{reason:?}");
+            assert_eq!(served[0].get("cache_chain"), Some(&expected), "{reason:?}");
         }
     }
 
@@ -483,14 +529,18 @@ mod tests {
         admit(state, subject, body);
     }
 
-    /// The rows `usage.steps.read` serves, each checked against the
-    /// published wire contract.
+    /// The rows `usage.steps.read` serves, with shared members checked against
+    /// the pinned client contract.
     fn rows(state: &SharedState, params: Value) -> Vec<Value> {
         let Ok(page) = read(state, params) else {
             panic!("steps read refused");
         };
         for row in &page.rows {
-            WireRow::check_closed(row).unwrap();
+            // Older clients ignore cache_chain; check that the other members
+            // still match their closed field list.
+            let mut shared = row.clone();
+            shared.as_object_mut().unwrap().remove("cache_chain");
+            WireRow::check_closed(&shared).unwrap();
             let wire: WireRow = serde_json::from_value(row.clone()).unwrap();
             wire.check_counts().unwrap();
         }
@@ -612,16 +662,19 @@ mod tests {
                 body["harness"] = json!("pi");
                 body["session"] = json!("s1");
                 body["harness_step_ref"] = json!("msg_x");
+                body["cache"] = json!({"chain":{"continued":true}});
             }),
         );
         let runner = rows(&state, json!({"harness": "pi", "session": "s1"}));
         assert_eq!(runner.len(), 1);
         assert_eq!(runner[0]["source"], "runner");
+        assert_eq!(runner[0]["cache_chain"], json!({"continued":true}));
         record_steps_for_test(&state, "pi", &[TestStep::now("s1", "msg_x")], false).unwrap();
         let served = rows(&state, json!({"harness": "pi", "session": "s1"}));
         assert_eq!(served.len(), 1, "{served:?}");
         assert_eq!(served[0]["source"], "file");
         assert_eq!(served[0]["step_ref"], "msg_x");
+        assert!(served[0].get("cache_chain").is_none());
         assert_eq!(feed_rows(&state), 2);
     }
 
@@ -635,6 +688,7 @@ mod tests {
             body["harness"] = json!("pi");
             body["session"] = json!("s1");
             body["harness_step_ref"] = json!("msg_x");
+            body["cache"] = json!({"chain":{"continued":true}});
         });
         admit_event(&state, &late);
         let served = rows(&state, json!({}));
@@ -642,6 +696,7 @@ mod tests {
         assert_eq!(served[0]["source"], "file");
         assert_eq!(feed_rows(&state), 2);
         assert!(served[0].get("finished_at_ms").is_some());
+        assert!(served[0].get("cache_chain").is_none());
         admit_event(&state, &late);
         assert_eq!(feed_rows(&state), 2);
         let repeated = event("minimal", "broca", |_| {});

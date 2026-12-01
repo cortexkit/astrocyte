@@ -1124,6 +1124,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_chain_published_vectors_match_real_step_feed_handlers() {
+        use cortexkit_bus_naming::AccountNames;
+
+        const AT: i64 = 4_000_000_000_000;
+        const SESSION: &str = "synthetic-cache-chain";
+        let state = test_state();
+        let params = json!({"harness": "pi", "session": SESSION});
+        let (stop, stopping) = watch::channel(false);
+        let (sent, mut notices) = mpsc::unbounded_channel();
+        let serving = tokio::spawn({
+            let state = state.clone();
+            let params = params.clone();
+            async move { subscribe(&state, params, &ByteSink(sent), stopping).await }
+        });
+        tokio::time::timeout(HANG_GUARD, async {
+            while state.step_feed().open_subscriptions() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("subscription did not open");
+
+        let examples = [
+            ("continued", Some(json!({"continued": true}))),
+            (
+                "expired",
+                Some(json!({"continued": false, "reason": "expired"})),
+            ),
+            (
+                "first-request",
+                Some(json!({"continued": false, "reason": "first_request"})),
+            ),
+            ("no-reason", Some(json!({"continued": false}))),
+            ("no-chain", None),
+        ];
+        let names = AccountNames::derive("box_feed").unwrap();
+        for (index, (step_ref, chain)) in examples.iter().enumerate() {
+            let (subject, body) =
+                crate::runner_steps::test_event(&names, "minimal", "broca", |body| {
+                    let at = AT + i64::try_from(index).unwrap() * 100;
+                    body["harness_step_ref"] = json!(step_ref);
+                    body["session"] = json!(SESSION);
+                    body["started_at_ms"] = json!(at);
+                    body["finished_at_ms"] = json!(at + 10);
+                    if let Some(chain) = chain {
+                        body["cache"] = json!({"chain": chain});
+                    }
+                });
+            crate::runner_steps::admit(&state, &subject, &body);
+        }
+
+        let notice = tokio::time::timeout(HANG_GUARD, notices.recv())
+            .await
+            .expect("subscriber was not notified")
+            .unwrap();
+        stop.send(true).unwrap();
+        let outcome = tokio::time::timeout(HANG_GUARD, serving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, HandlerOutcome::Streamed));
+
+        let HandlerOutcome::Response(reply) = read_outcome(&state, params) else {
+            panic!("step feed read refused");
+        };
+        check_wire_reply(&reply);
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        let rows = reply["result"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), examples.len());
+        for (row, (step_ref, chain)) in rows.iter().zip(&examples) {
+            assert_eq!(row["source"], "runner");
+            assert_eq!(row["step_ref"], *step_ref);
+            assert_eq!(row.get("cache_chain"), chain.as_ref(), "{step_ref}");
+        }
+        let parsed_notice: Value = serde_json::from_slice(&notice).unwrap();
+        assert_eq!(
+            parsed_notice,
+            json!({"through": reply["result"]["through"]})
+        );
+        let mut read_bytes = serde_json::to_vec_pretty(&reply).unwrap();
+        read_bytes.push(b'\n');
+        let mut notice_bytes = notice;
+        notice_bytes.push(b'\n');
+        check_cache_chain_vectors([
+            ("reply-feed-read.json", read_bytes),
+            ("notice-feed-subscribe.json", notice_bytes),
+        ]);
+    }
+
+    fn check_cache_chain_vectors(frames: [(&str, Vec<u8>); 2]) {
+        use sha2::{Digest, Sha256};
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-vectors/usage-steps-cache-chain-v1");
+        let regenerate = std::env::var_os("ASTROCYTE_REGENERATE_CACHE_CHAIN").is_some();
+        if regenerate {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        let check = |file, bytes: Vec<u8>| {
+            let path = dir.join(file);
+            if regenerate {
+                std::fs::write(path, bytes).unwrap();
+            } else {
+                assert_eq!(std::fs::read(path).unwrap(), bytes, "{file}");
+            }
+        };
+        let mut sums = String::new();
+        let mut table = String::new();
+        for (file, bytes) in frames {
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            sums.push_str(&format!("{hash}  {file}\n"));
+            table.push_str(&format!("| `{file}` | `{hash}` |\n"));
+            check(file, bytes);
+        }
+        let readme = format!(
+            "# Usage step feed cache chain v1\n\n\
+Synthetic samples from astrocyte's `usage.steps.read` and `usage.steps.subscribe`\n\
+handlers after admitting llm-runner 0.10.7 step events. The read shows a continued\n\
+chain, `expired`, `first_request`, a non-continuation with no reason, and a step\n\
+with no chain report. The coalesced notice contains only the newest committed\n\
+cursor (`through`). All identities, timestamps and counts are invented.\n\n\
+Regenerate an unpublished set with `ASTROCYTE_REGENERATE_CACHE_CHAIN=1 cargo test\n\
+--workspace --locked cache_chain_published_vectors_match_real_step_feed_handlers`.\n\
+The ordinary test compares the samples, SHA256SUMS and this table byte for byte.\n\n\
+| File | SHA-256 |\n| --- | --- |\n{table}"
+        );
+        check("SHA256SUMS", sums.into_bytes());
+        check("README.md", readme.into_bytes());
+    }
+
+    #[tokio::test]
     async fn filtered_subscriptions_only_queue_their_sessions_appends() {
         let state = test_state();
         let (stop, stopping) = watch::channel(false);
