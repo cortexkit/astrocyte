@@ -20,7 +20,10 @@ esac
 mkdir -p "$directory"
 archive=$(mktemp "$directory/nats-server.XXXXXX")
 trap 'rm -f "$archive"' EXIT
-curl --fail --location --retry 3 \
+# GitHub's release download sometimes answers with a non-standard status
+# such as 618, which plain --retry treats as permanent and fails CI on. Retry
+# every failure; the checksum below still rejects a wrong archive.
+curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 \
   "https://github.com/nats-io/nats-server/releases/download/v$version/$release.$suffix" \
   --output "$archive"
 if [ "$target" = darwin-arm64 ]; then
