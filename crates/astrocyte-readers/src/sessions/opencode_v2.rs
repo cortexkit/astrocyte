@@ -1,6 +1,8 @@
 //! Read-only OpenCode 2 `session_message` usage. The `session_v2` marker is
 //! required because OpenCode 1 also created a `session_message` table.
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,7 +13,7 @@ use serde::Deserialize;
 use super::opencode::{OpenCodeCursor, OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost};
 use super::opencode_schema::{
     counted_query_row, in_read_snapshot, readonly_uri, sqlite_error, with_read_snapshot,
-    OpenCodeOpenRow, OpenCodeSetAside, OpenCodeTailRequest,
+    OpenCodeSetAside, OpenCodeTailRequest,
 };
 use crate::TokenBreakdown;
 
@@ -66,7 +68,7 @@ pub struct SessionPolicy {
 pub struct Page {
     pub messages: Vec<OpenCodeMessage>,
     pub set_aside: Vec<OpenCodeSetAside>,
-    pub open_rows: Vec<OpenCodeOpenRow>,
+    pub open_rows: Vec<SweepMark<String>>,
     /// Earliest usage time among open rows on this page, or `None` if there
     /// are no open rows or any open row has no valid creation time.
     pub earliest_open_started_at_ms: Option<i64>,
@@ -79,8 +81,11 @@ pub struct Page {
     pub max_rowid: i64,
     pub start_rowid: i64,
     pub through_rowid: i64,
-    /// Message at the tail boundary, checked before the next range starts there.
-    pub tail_anchor: Option<SweepMark<String>>,
+    /// Identities near a changed tail boundary, oldest first. `None` keeps the
+    /// identities from a preceding poll at the same boundary.
+    pub tail_recent: Option<Vec<SweepMark<String>>>,
+    /// The top shrank farther than the identities the tail could verify.
+    pub tail_shrink_unverified: bool,
     /// An anchored rowid changed; cached rowids from before the replay are unsafe.
     pub rowids_invalidated: bool,
     /// The first message was deleted, but same-file anchors kept the cursor.
@@ -98,11 +103,11 @@ pub struct Page {
     pub verified_mark: Option<SweepMark<String>>,
     /// Assistant rows this page saw change after the sweep listed them. Their
     /// new state is beyond this sweep, so the caller looks them up again by
-    /// rowid, like rows still in flight, instead of waiting for the next sweep.
-    pub recheck_rowids: Vec<i64>,
+    /// message id, like rows still in flight, instead of waiting for the next sweep.
+    pub recheck_rows: Vec<SweepMark<String>>,
     /// Set on the page that finishes a sweep: when that sweep started. Every
     /// row it listed was read, and each call it saw still in flight or
-    /// changed after listing is in `open_rows` or `recheck_rowids`. Once the
+    /// changed after listing is in `open_rows` or `recheck_rows`. Once the
     /// caller has looked those up again, the tail can bound coverage by
     /// the start times of any rows still open. Unlike
     /// [`SweepCoverage::Completed`], this holds even when the sweep met calls
@@ -149,8 +154,8 @@ pub struct FullProgress {
     batch_through_rowid: Option<i64>,
     /// The verified mark this sweep started from, while it remains valid.
     verified: Option<SweepMark<String>>,
-    /// Changed rows found since the last page, for [`Page::recheck_rowids`].
-    recheck: Vec<i64>,
+    /// Changed rows found since the last page, for [`Page::recheck_rows`].
+    recheck: Vec<SweepMark<String>>,
     position: FullPosition,
     scan_max: i64,
     key_chunks: Option<Arc<KeyChunk>>,
@@ -784,7 +789,7 @@ impl FullSweep<'_> {
         // List invalid timestamps alongside current keys instead of walking
         // the rowid tree again. Catch-up only compares integer timestamps.
         let sql = if replaying {
-            "SELECT time_updated,rowid,type='assistant' FROM session_message
+            "SELECT time_updated,rowid,type='assistant',id FROM session_message
              WHERE rowid BETWEEN ?1 AND ?2 AND typeof(time_updated)='integer' AND time_updated>=?3"
         } else {
             "SELECT CASE WHEN typeof(time_updated)='integer' THEN time_updated END,rowid,type='assistant'
@@ -832,7 +837,12 @@ impl FullSweep<'_> {
                     && key.rowid <= progress.scan_max
                 {
                     // Changed after this sweep's listing; read it again soon.
-                    progress.recheck.push(key.rowid);
+                    progress.recheck.push(SweepMark {
+                        rowid: key.rowid,
+                        message_id: row
+                            .get(3)
+                            .map_err(|e| sqlite_error(self.stop, "read OpenCode 2 sweep id", e))?,
+                    });
                 }
             }
             let keep_current =
@@ -915,7 +925,7 @@ impl FullSweep<'_> {
             .into_iter()
             .chain(page.open_rows.iter().map(|row| row.rowid))
             .min();
-        page.recheck_rowids.append(&mut progress.recheck);
+        page.recheck_rows.append(&mut progress.recheck);
         // A restart must replay the unfinished older scan from the original
         // floor, including when it was missing and all older rows are eligible.
         page.open_row_floor = if matches!(
@@ -1164,7 +1174,14 @@ impl FullSweep<'_> {
                 if let Some(updated) = key.updated {
                     missed.get_or_insert(updated);
                 }
-                page.recheck_rowids.push(key.rowid);
+                if let Some(message_id) =
+                    message_id_at(self.connection, &mut page.cost, key.rowid, self.stop)?
+                {
+                    page.recheck_rows.push(SweepMark {
+                        rowid: key.rowid,
+                        message_id,
+                    });
+                }
             }
             drop(rows);
             page.cost.add_statement(&statement);
@@ -1227,7 +1244,18 @@ pub struct TailPageRequest<'a> {
     pub scan: OpenCodeTailRequest<'a>,
     /// Boundaries already read by a tail, oldest first.
     pub previous: &'a [SweepMark<String>],
+    /// Most recent row identities, including the last-read boundary.
+    pub recent: &'a [SweepMark<String>],
     pub verified: Option<&'a SweepMark<String>>,
+    /// Message ids still to be checked, with their last known rowids.
+    pub pending: &'a BTreeMap<String, TailPending>,
+}
+
+#[derive(Clone, Copy)]
+pub struct TailPending {
+    pub rowid: i64,
+    /// An actual in-flight call, not just a changed row from a sweep.
+    pub open: bool,
 }
 
 /// Retain the read-only connection and statements, never the read transaction.
@@ -1328,11 +1356,31 @@ fn read_tail_snapshot(
             .seed_at_most
             .map_or(seeded, |at_most| seeded.min(at_most.max(0)))
     });
-    let mut matched = None;
+    let mut boundary_unchanged = false;
     if let Some(anchors) = anchors {
-        if let Some(after) = request.after_rowid.filter(|&rowid| rowid > 0) {
-            matched = matching_tail_anchor(connection, &mut page.cost, after, anchors, stop)?;
-            page.start_rowid = matched.map_or(0, |anchor| anchor.rowid);
+        if let Some(boundary) = anchors
+            .recent
+            .last()
+            .filter(|a| Some(a.rowid) == request.after_rowid)
+        {
+            let current = message_id_at(connection, &mut page.cost, boundary.rowid, stop)?;
+            let reused = match current.as_deref() {
+                Some(id) if id == boundary.message_id => {
+                    boundary_unchanged = true;
+                    None
+                }
+                Some(_) => Some(boundary.rowid),
+                None if page.max_rowid < boundary.rowid => {
+                    // A missing boundary by itself says nothing was reused.
+                    // Check earlier boundaries for reuse already visible before
+                    // taking the smaller maximum as the next append position.
+                    check_shrinking_tail(connection, &mut page, anchors, stop)?
+                }
+                None => None,
+            };
+            if let Some(reused) = reused {
+                page.start_rowid = rewind_tail(connection, &mut page.cost, reused, anchors, stop)?;
+            }
         } else if request.after_rowid.is_none() {
             if let Some(mark) = anchors.verified {
                 if message_id_at(connection, &mut page.cost, mark.rowid, stop)?.as_deref()
@@ -1343,7 +1391,13 @@ fn read_tail_snapshot(
             }
         }
     }
-    page.through_rowid = page.start_rowid.max(page.max_rowid);
+    page.through_rowid = if anchors.is_some() {
+        // The range still starts at the old boundary after a pure deletion,
+        // but the next poll must see appends into the now-vacant top rowids.
+        page.max_rowid
+    } else {
+        page.start_rowid.max(page.max_rowid)
+    };
     let limit = i64::try_from(request.limit)
         .map_err(|_| "OpenCode 2 tail limit out of range".to_string())?;
     if limit == 0 {
@@ -1382,19 +1436,15 @@ fn read_tail_snapshot(
     }
     drop(rows);
     page.cost.add_statement(&statement);
-    if anchors.is_some() && page.through_rowid > 0 {
-        page.tail_anchor = if let Some(anchor) = matched.filter(|a| a.rowid == page.through_rowid) {
-            Some(anchor.clone())
-        } else {
-            message_id_at(connection, &mut page.cost, page.through_rowid, stop)?.map(|message_id| {
-                SweepMark {
-                    rowid: page.through_rowid,
-                    message_id,
-                }
-            })
-        };
+    if anchors.is_some() && (!boundary_unchanged || request.after_rowid != Some(page.through_rowid))
+    {
+        page.tail_recent = Some(read_recent_tail_ids(connection, &mut page, stop)?);
     }
-    if request
+    if let Some(anchors) = anchors {
+        read_tail_pending(
+            connection, &mut page, anchors, legacy, now_ms, stop, sessions,
+        )?;
+    } else if request
         .open_rowids
         .iter()
         .any(|&rowid| rowid <= page.start_rowid)
@@ -1436,27 +1486,141 @@ fn message_id_at(
     .map_err(|e| sqlite_error(stop, "read OpenCode 2 row anchor", e))
 }
 
-fn matching_tail_anchor<'a>(
+fn read_recent_tail_ids(
+    connection: &Connection,
+    page: &mut Page,
+    stop: &AtomicBool,
+) -> Result<Vec<SweepMark<String>>, OpenCodeReadError> {
+    let mut statement = crate::read_io::prepare_cached(
+        connection,
+        "SELECT rowid,id FROM session_message WHERE rowid>0 AND rowid<=?1 ORDER BY rowid DESC LIMIT 16",
+    )
+    .map_err(|e| sqlite_error(stop, "prepare OpenCode 2 recent tail ids", e))?;
+    let mut recent = statement
+        .query_map([page.through_rowid], |row| {
+            Ok(SweepMark {
+                rowid: row.get(0)?,
+                message_id: row.get(1)?,
+            })
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|e| sqlite_error(stop, "read OpenCode 2 recent tail ids", e))?;
+    page.cost.add_statement(&statement);
+    recent.reverse();
+    Ok(recent)
+}
+
+fn known_tail_anchors<'a>(
+    anchors: &TailPageRequest<'a>,
+    through: i64,
+) -> Vec<&'a SweepMark<String>> {
+    let mut known: Vec<_> = anchors
+        .recent
+        .iter()
+        .chain(anchors.previous)
+        .filter(|a| a.rowid <= through)
+        .collect();
+    known.sort_unstable_by_key(|a| Reverse(a.rowid));
+    known.dedup_by_key(|a| a.rowid);
+    known
+}
+
+fn check_shrinking_tail(
+    connection: &Connection,
+    page: &mut Page,
+    anchors: &TailPageRequest<'_>,
+    stop: &AtomicBool,
+) -> Result<Option<i64>, OpenCodeReadError> {
+    if page.max_rowid == 0 {
+        return Ok(None);
+    }
+    let mut known = known_tail_anchors(anchors, page.max_rowid);
+    if let Some(mark) = anchors.verified.filter(|a| a.rowid == page.max_rowid) {
+        if known.first().is_none_or(|a| a.rowid < mark.rowid) {
+            known.insert(0, mark);
+        }
+    }
+    for anchor in known {
+        if let Some(id) = message_id_at(connection, &mut page.cost, anchor.rowid, stop)? {
+            if id != anchor.message_id {
+                return Ok(Some(anchor.rowid));
+            }
+            if anchor.rowid == page.max_rowid {
+                return Ok(None);
+            }
+            break;
+        }
+    }
+    // Nothing identifies the new top. The next append is still detectable,
+    // but new messages may already have reused slots below the old boundary.
+    page.tail_shrink_unverified = true;
+    Ok(None)
+}
+
+fn rewind_tail(
     connection: &Connection,
     cost: &mut OpenCodeScanCost,
-    after: i64,
-    anchors: &TailPageRequest<'a>,
+    reused: i64,
+    anchors: &TailPageRequest<'_>,
     stop: &AtomicBool,
-) -> Result<Option<&'a SweepMark<String>>, OpenCodeReadError> {
-    let mut candidates = anchors.previous.iter().rev().peekable();
-    let mut verified = anchors.verified.filter(|mark| mark.rowid <= after);
-    while let Some(anchor) = match (candidates.peek(), verified) {
-        (Some(tail), Some(mark)) if mark.rowid > tail.rowid => verified.take(),
-        (None, _) => verified.take(),
-        _ => candidates.next(),
-    } {
+) -> Result<i64, OpenCodeReadError> {
+    let tail = known_tail_anchors(anchors, reused.saturating_sub(1));
+    for anchor in tail
+        .into_iter()
+        .chain(anchors.verified.filter(|a| a.rowid < reused))
+    {
         if message_id_at(connection, cost, anchor.rowid, stop)?.as_deref()
             == Some(anchor.message_id.as_str())
         {
-            return Ok(Some(anchor));
+            return Ok(anchor.rowid);
         }
     }
-    Ok(None)
+    let mut floor = None;
+    for (id, pending) in anchors.pending {
+        if pending.open
+            && pending.rowid < reused
+            && floor.is_none_or(|floor| pending.rowid < floor)
+            && message_id_at(connection, cost, pending.rowid, stop)?.as_deref() == Some(id.as_str())
+        {
+            floor = Some(pending.rowid);
+        }
+    }
+    Ok(floor.unwrap_or(0))
+}
+
+fn read_tail_pending(
+    connection: &Connection,
+    page: &mut Page,
+    anchors: &TailPageRequest<'_>,
+    legacy: bool,
+    now_ms: i64,
+    stop: &AtomicBool,
+    sessions: &dyn Fn(&str) -> SessionPolicy,
+) -> Result<(), OpenCodeReadError> {
+    if anchors.pending.is_empty() {
+        return Ok(());
+    }
+    // The range handled rows inside this page. The id index finds everything
+    // else, including a tracked call above a rewind page or at a new rowid.
+    let mut lookup = crate::read_io::prepare_cached(
+        connection,
+        "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
+         WHERE id=?1 AND type='assistant' AND (rowid<=?2 OR rowid>?3)",
+    )
+    .map_err(|e| sqlite_error(stop, "prepare OpenCode 2 pending lookup", e))?;
+    for id in anchors.pending.keys() {
+        let mut rows = lookup
+            .query(params![id, page.start_rowid, page.through_rowid])
+            .map_err(|e| sqlite_error(stop, "query OpenCode 2 pending message", e))?;
+        if let Some(row) = rows
+            .next()
+            .map_err(|e| sqlite_error(stop, "step OpenCode 2 pending message", e))?
+        {
+            take_row(connection, row, legacy, now_ms, stop, page, sessions)?;
+        }
+    }
+    page.cost.add_statement(&lookup);
+    Ok(())
 }
 
 fn take_row(
@@ -1522,9 +1686,9 @@ fn take_row(
                     .zip(started)
                     .map(|(earliest, start)| earliest.min(start))
             };
-            page.open_rows.push(OpenCodeOpenRow {
+            page.open_rows.push(SweepMark {
                 rowid,
-                updated_at_ms,
+                message_id: id.clone(),
             });
             return Ok(None);
         }

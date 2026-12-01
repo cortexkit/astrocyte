@@ -14,7 +14,8 @@ use astrocyte_readers::sessions::opencode::{
     OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost, OpenCodeTailRequest,
 };
 use astrocyte_readers::sessions::opencode_v2::{
-    self, Page, SessionPolicy, SweepCoverage, SweepLineage, SweepMark, TailPageRequest, TailReader,
+    self, Page, SessionPolicy, SweepCoverage, SweepLineage, SweepMark, TailPageRequest,
+    TailPending, TailReader,
 };
 
 use super::harness_drain::{self, DrainMode, HarnessSource};
@@ -94,7 +95,11 @@ struct Cache {
     tail: Option<i64>,
     tail_start: Option<i64>,
     tail_anchors: Vec<SweepMark<String>>,
-    open: BTreeMap<i64, i64>,
+    tail_recent: Vec<SweepMark<String>>,
+    /// A top deletion left a new boundary the tail could not identify. Only
+    /// a sweep that starts afterwards can account for possible earlier reuse.
+    unverified_shrink_at: Option<i64>,
+    open: BTreeMap<String, TailPending>,
     #[cfg(test)]
     last_vm_steps: u64,
 }
@@ -109,19 +114,23 @@ impl Cache {
         self.tail = None;
         self.tail_start = None;
         self.tail_anchors.clear();
+        self.tail_recent.clear();
         self.open.clear();
     }
 
-    fn advance_tail(&mut self, start: i64, through: i64, anchor: Option<SweepMark<String>>) {
+    fn advance_tail(&mut self, start: i64, through: i64, recent: Option<Vec<SweepMark<String>>>) {
         self.tail_start = Some(self.tail_start.map_or(start, |old| old.min(start)));
         self.tail = Some(through);
+        if let Some(recent) = recent {
+            self.tail_recent = recent;
+        }
         self.tail_anchors
             .retain(|anchor| anchor.rowid <= start && anchor.rowid < through);
-        if let Some(anchor) = anchor {
+        if let Some(anchor) = self.tail_recent.last() {
             if self.tail_anchors.len() == TAIL_ANCHOR_CAP {
                 self.tail_anchors.remove(0);
             }
-            self.tail_anchors.push(anchor);
+            self.tail_anchors.push(anchor.clone());
         }
     }
 
@@ -418,13 +427,15 @@ impl OpenCodeV2Source {
             cache.completed_sweep_started_at_ms = None;
             cache.last_sweep_start = None;
         }
+        if identity_changed {
+            cache.unverified_shrink_at = None;
+        }
         let mut full = mode.is_full()
             && (replaced
                 || cache.backlog
                 || cache
                     .last_full
                     .is_none_or(|last| now < last || now.saturating_sub(last) >= FULL_INTERVAL));
-        let pending = cache.open.keys().copied().collect::<Vec<_>>();
         let mut extra_cost = OpenCodeScanCost::default();
         // Finality belongs to a session in a shared store, not to the server:
         // another session may still be streaming while a done one is erased.
@@ -500,11 +511,13 @@ impl OpenCodeV2Source {
                             after_rowid: cache.tail,
                             seed_rows: tail_seed_rows(),
                             seed_at_most: cache.verified_rowid(),
-                            open_rowids: &pending,
+                            open_rowids: &[],
                             limit: page_limit(),
                         },
                         previous: &cache.tail_anchors,
+                        recent: &cache.tail_recent,
                         verified: cache.verified.as_ref(),
+                        pending: &cache.open,
                     },
                     now,
                     stop,
@@ -571,9 +584,18 @@ impl OpenCodeV2Source {
                     && cache.tail_start.is_some_and(|start| start <= through)
                     && cache.tail.is_some_and(|tail| tail >= page.max_rowid))
         });
-        let unresolved_in_sweep = !cache.open.is_empty()
+        let unverified_shrink_at = if page.tail_shrink_unverified {
+            Some(now)
+        } else {
+            cache.unverified_shrink_at.filter(|at| {
+                !(page.reached_sweep_high_water
+                    && page.swept_from_ms.is_some_and(|start| start > *at))
+            })
+        };
+        let unresolved_in_sweep = unverified_shrink_at.is_some()
+            || !cache.open.is_empty()
             || !page.open_rows.is_empty()
-            || !page.recheck_rowids.is_empty()
+            || !page.recheck_rows.is_empty()
             || cache.evicted_since(page.swept_from_ms.or(cache.last_sweep_start));
         let completed_sweep_started_at_ms = match page.sweep_coverage {
             SweepCoverage::Completed { started_at_ms } if !unresolved_in_sweep => {
@@ -625,6 +647,7 @@ impl OpenCodeV2Source {
             TailRuntime {
                 pending: cache.backlog
                     || cache.sweep_unread
+                    || unverified_shrink_at.is_some()
                     || !caught_up
                     || !contiguous
                     || has_open
@@ -657,6 +680,7 @@ impl OpenCodeV2Source {
         )?;
         cache.marker_present = true;
         cache.signature = Some(signature);
+        cache.unverified_shrink_at = unverified_shrink_at;
         if full {
             if cache.front != page.front_id && !page.front_pruned {
                 cache.clear_tail();
@@ -674,23 +698,37 @@ impl OpenCodeV2Source {
                 cache.last_sweep_start = page.swept_from_ms;
             }
         } else {
-            cache.advance_tail(page.start_rowid, page.through_rowid, page.tail_anchor);
-            for rowid in pending {
-                cache.open.remove(&rowid);
-            }
+            cache.advance_tail(page.start_rowid, page.through_rowid, page.tail_recent);
+            // The tail checked every pending message id even if the bounded
+            // range did not reach its rowid. Only rows still open come back.
+            cache.open.clear();
         }
-        for row in &page.open_rows {
-            cache.open.insert(row.rowid, row.updated_at_ms);
+        for row in page.open_rows {
+            cache.open.insert(
+                row.message_id,
+                TailPending {
+                    rowid: row.rowid,
+                    open: true,
+                },
+            );
         }
         // Rows the sweep saw change after listing them are looked up by the
         // next tail, like rows in flight.
-        for &rowid in &page.recheck_rowids {
-            cache.open.entry(rowid).or_insert(now);
+        for row in page.recheck_rows {
+            cache.open.entry(row.message_id).or_insert(TailPending {
+                rowid: row.rowid,
+                open: false,
+            });
         }
         // Evicted pending rows are rediscovered by the next full pass, even
         // below its durable cursor. They can never pin that cursor forever.
-        while cache.open.len() > OPEN_CAP {
-            cache.open.pop_first();
+        if cache.open.len() > OPEN_CAP {
+            let mut rows: Vec<_> = std::mem::take(&mut cache.open).into_iter().collect();
+            let drop = rows.len() - OPEN_CAP;
+            rows.select_nth_unstable_by(drop, |(left, a), (right, b)| {
+                (a.rowid, left).cmp(&(b.rowid, right))
+            });
+            cache.open.extend(rows.into_iter().skip(drop));
             cache.evicted_at = Some(now);
         }
         let mut outcome = outcome;
@@ -1441,7 +1479,7 @@ pub(crate) mod tests {
         assert!(first.full);
         assert_eq!(first.recorded, 0);
         assert!(!source.full_pass_reached_high_water());
-        assert_eq!(source.cache.lock().unwrap().open.get(&1), Some(&60));
+        assert_eq!(source.cache.lock().unwrap().open["early"].rowid, 1);
         assert_eq!(stored_floor(&state), Some(1));
         let saved = runtime(&state);
         assert_eq!(saved.2, 200);
@@ -2188,7 +2226,7 @@ pub(crate) mod tests {
         assert_eq!(stored_floor(&state), Some(2));
         assert_eq!(source.drain(&state, 120, &STOP).unwrap().recorded, 1);
         assert_eq!(source.cache.lock().unwrap().open.len(), OPEN_CAP);
-        assert!(!source.cache.lock().unwrap().open.contains_key(&2));
+        assert!(!source.cache.lock().unwrap().open.contains_key("open-1"));
         conn.execute(
             "UPDATE session_message SET time_updated=30,data=?1 WHERE id='open-1'",
             [payload(20, true).to_string()],
@@ -2236,7 +2274,7 @@ pub(crate) mod tests {
             assert_eq!(count(&state, "usage_event"), 4);
             assert_eq!(runtime(&state).1, 30);
             assert_eq!(stored_floor(&state), Some(2));
-            assert!(source.cache.lock().unwrap().open.contains_key(&2));
+            assert_eq!(source.cache.lock().unwrap().open["restored-open"].rowid, 2);
         }
     }
 
@@ -2620,6 +2658,251 @@ pub(crate) mod tests {
         drain_full_sweep(&source, &state, 230);
         assert_eq!(count(&state, "usage_event WHERE producer_ref='new-top'"), 1);
         assert_eq!(quantity(&state, "output"), 26);
+    }
+
+    fn multi_page_tail_store() -> (TempDir, PathBuf, Connection) {
+        let (temp, path, conn) = database();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4997)
+             INSERT INTO session_message SELECT 'history-' || i,'session','user',i,100,100,'{}' FROM n;
+             INSERT INTO session_v2 VALUES ('newest','/newest','/newest');",
+        )
+        .unwrap();
+        insert(&conn, "open", 110, &payload(110, false));
+        conn.execute_batch(
+            "INSERT INTO session_message VALUES ('new-user','newest','user',1,120,120,'{}'),
+                                                ('new-top','newest','user',2,120,120,'{}');",
+        )
+        .unwrap();
+        (temp, path, conn)
+    }
+
+    #[test]
+    fn v2_tail_keeps_an_open_call_across_a_multi_page_rewind() {
+        for delete_newest in [false, true] {
+            let (_temp, path, conn) = multi_page_tail_store();
+            let state = test_state();
+            let source = OpenCodeV2Source::at(&path);
+            assert!(source.drain(&state, 199, &STOP).unwrap().full);
+            let fast = |now| {
+                let outcome = source
+                    .drain_in_lane(&state, now, &STOP, DrainMode::Fast)
+                    .unwrap();
+                assert!(!outcome.full);
+                outcome.recorded
+            };
+            assert_eq!(fast(200), 0);
+            assert_eq!(source.sweep_probe().tail, Some((3_000, 5_000)));
+            assert_eq!(source.sweep_probe().verified, None);
+            assert_eq!(source.sweep_probe().open, 1);
+
+            if delete_newest {
+                conn.execute_batch(
+                    "DELETE FROM session_message WHERE session_id='newest';
+                     DELETE FROM session_v2 WHERE id='newest';",
+                )
+                .unwrap();
+            }
+            assert_eq!(fast(201), 0);
+            assert_eq!(
+                source.sweep_probe().tail,
+                Some((3_000, if delete_newest { 4_998 } else { 5_000 }))
+            );
+            conn.execute(
+                "UPDATE session_message SET data=?1,time_updated=210 WHERE id='open'",
+                [payload(110, true).to_string()],
+            )
+            .unwrap();
+            let recorded = fast(220);
+            conn.execute_batch(
+                "DELETE FROM session_message WHERE session_id='session';
+                 DELETE FROM session_v2 WHERE id='session';",
+            )
+            .unwrap();
+            source.require_full_pass();
+            drain_full_sweep(&source, &state, 230);
+
+            assert_eq!(
+                count(&state, "usage_event WHERE producer_ref='open'"),
+                1,
+                "delete_newest={delete_newest}, completion poll recorded {recorded}"
+            );
+            assert_eq!(recorded, 1);
+            assert_eq!(quantity(&state, "output"), 13);
+        }
+    }
+
+    #[test]
+    fn v2_tail_catches_regrowth_below_the_deleted_top_without_a_sweep() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "front", 100, &payload(100, true));
+        conn.execute_batch(
+            "INSERT INTO session_v2 VALUES ('newest','/newest','/newest');
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5)
+             INSERT INTO session_message SELECT 'newest-' || i,'newest','user',i,100,100,'{}' FROM n;",
+        )
+        .unwrap();
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        drain_full_sweep(&source, &state, 200);
+        let fast = |now| {
+            let outcome = source
+                .drain_in_lane(&state, now, &STOP, DrainMode::Fast)
+                .unwrap();
+            assert!(!outcome.full);
+            outcome.recorded
+        };
+        assert_eq!(fast(201), 0);
+        assert_eq!(source.sweep_probe().tail, Some((0, 6)));
+        conn.execute_batch(
+            "DELETE FROM session_message WHERE session_id='newest';
+             DELETE FROM session_v2 WHERE id='newest';",
+        )
+        .unwrap();
+        assert_eq!(fast(202), 0);
+        assert_eq!(source.sweep_probe().tail, Some((0, 1)));
+        for poll in 1..=3 {
+            let id = format!("regrowth-{poll}");
+            let now = 210 + poll;
+            conn.execute("INSERT INTO session_v2 VALUES (?1,'/new','/new')", [&id])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES (?1,?1,'assistant',1,?2,?2,?3)",
+                params![id, now, payload(now, true).to_string()],
+            )
+            .unwrap();
+            assert_eq!(conn.last_insert_rowid(), 1 + poll);
+            assert_eq!(fast(now + 2), 1);
+            assert_eq!(fast(now + 3), 0);
+            assert_eq!(
+                count(&state, &format!("usage_event WHERE producer_ref='{id}'")),
+                1
+            );
+        }
+        assert_eq!(source.sweep_probe().verified, Some(6));
+        assert_eq!(quantity(&state, "output"), 4 * 13);
+    }
+
+    #[test]
+    fn v2_tail_keeps_an_unverified_shrink_pending_until_the_next_sweep() {
+        let (_temp, path, conn) = database();
+        insert(&conn, "front", 100, &payload(100, true));
+        conn.execute_batch(
+            "INSERT INTO session_message VALUES ('older','session','user',1,100,100,'{}');
+             INSERT INTO session_v2 VALUES ('newest','/newest','/newest');
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<32)
+             INSERT INTO session_message SELECT 'newest-' || i,'newest','user',i,100,100,'{}' FROM n;",
+        )
+        .unwrap();
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        drain_full_sweep(&source, &state, 200);
+        let fast = |now| {
+            source
+                .drain_in_lane(&state, now, &STOP, DrainMode::Fast)
+                .unwrap()
+        };
+        let coverage = || {
+            state.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT pending_unknown,multiplier_covered_through_ms FROM source_runtime WHERE source_key=?1",
+                    [SOURCE_KEY],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+                ).map_err(|error| error.to_string())
+            }).unwrap()
+        };
+        assert!(!fast(201).multiplier_unread);
+        assert_eq!(coverage(), (0, Some(200)));
+        conn.execute_batch(
+            "DELETE FROM session_message WHERE session_id='newest';
+             DELETE FROM session_v2 WHERE id='newest';",
+        )
+        .unwrap();
+        insert(&conn, "from-unseen-regrowth", 210, &payload(210, true));
+        assert_eq!(conn.last_insert_rowid(), 3);
+        assert!(fast(220).multiplier_unread);
+        assert_eq!(source.sweep_probe().tail, Some((0, 3)));
+        assert_eq!(coverage(), (1, Some(200)));
+        assert_eq!(
+            count(
+                &state,
+                "usage_event WHERE producer_ref='from-unseen-regrowth'"
+            ),
+            0
+        );
+        assert!(fast(221).multiplier_unread);
+
+        source.require_full_pass();
+        assert_eq!(drain_full_sweep(&source, &state, 230).recorded, 1);
+        assert!(!fast(231).multiplier_unread);
+        assert_eq!(coverage(), (0, Some(230)));
+        assert_eq!(
+            count(
+                &state,
+                "usage_event WHERE producer_ref='from-unseen-regrowth'"
+            ),
+            1
+        );
+        assert_eq!(quantity(&state, "output"), 26);
+    }
+
+    #[test]
+    fn v2_tail_rewind_checks_open_ids_even_when_their_rowids_move() {
+        for moved in [false, true] {
+            let (_temp, path, conn) = multi_page_tail_store();
+            let state = test_state();
+            let source = OpenCodeV2Source::at(&path);
+            assert!(source.drain(&state, 199, &STOP).unwrap().full);
+            let fast = |now| {
+                let outcome = source
+                    .drain_in_lane(&state, now, &STOP, DrainMode::Fast)
+                    .unwrap();
+                assert!(!outcome.full);
+                outcome.recorded
+            };
+            assert_eq!(fast(200), 0);
+            assert_eq!(source.sweep_probe().tail, Some((3_000, 5_000)));
+            assert_eq!(source.sweep_probe().verified, None);
+
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20)
+                 INSERT INTO session_message SELECT 'newest-' || i,'newest','user',i+2,201,201,'{}' FROM n;",
+            )
+            .unwrap();
+            assert_eq!(fast(201), 0);
+            assert_eq!(source.sweep_probe().tail, Some((3_000, 5_020)));
+
+            conn.execute_batch(
+                "DELETE FROM session_message WHERE session_id='newest';
+                 INSERT INTO session_message(rowid,id,session_id,type,seq,time_created,time_updated,data)
+                     VALUES (5020,'replacement','newest','user',1,201,201,'{}');",
+            )
+            .unwrap();
+            if moved {
+                conn.execute_batch(
+                    "UPDATE session_message SET rowid=5021 WHERE id='open';
+                     INSERT INTO session_message(rowid,id,session_id,type,seq,time_created,time_updated,data)
+                         VALUES (4998,'not-open','newest','user',2,201,201,'{}');",
+                )
+                .unwrap();
+            }
+            assert_eq!(fast(202), 0);
+            // A stable open row bounds replay. A moved one is still checked
+            // even though the tail's range needs several pages to reach it.
+            assert_eq!(
+                source.sweep_probe().tail,
+                Some(if moved { (0, 2_000) } else { (3_000, 5_020) })
+            );
+            assert_eq!(source.sweep_probe().open, 1);
+            conn.execute(
+                "UPDATE session_message SET data=?1,time_updated=210 WHERE id='open'",
+                [payload(110, true).to_string()],
+            )
+            .unwrap();
+            assert_eq!(fast(220), 1);
+            assert_eq!(count(&state, "usage_event WHERE producer_ref='open'"), 1);
+            assert_eq!(quantity(&state, "output"), 13);
+        }
     }
 
     #[test]
@@ -3567,7 +3850,13 @@ pub(crate) mod tests {
         {
             let mut cache = source.cache.lock().unwrap();
             // An obsolete pending row must not survive the full identity check.
-            cache.open.insert(i64::MAX, 0);
+            cache.open.insert(
+                "old-open".to_owned(),
+                TailPending {
+                    rowid: i64::MAX,
+                    open: true,
+                },
+            );
         }
         assert!(source.drain(&state, 103, &STOP).unwrap().full);
         let cache = source.cache.lock().unwrap();

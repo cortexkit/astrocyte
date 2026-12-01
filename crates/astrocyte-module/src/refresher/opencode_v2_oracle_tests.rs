@@ -5,8 +5,10 @@
 // module do to it: appended user rows and open assistant rows, in-place
 // completions of open rows (anywhere, including inside a running sweep),
 // user rows rewritten into finished assistant calls, restarts, deletions of
-// sessions holding a sweep anchor, oldest-session deletions, appends that
-// reuse a deleted top session's rowids, rare compactions that renumber rowids,
+// sessions holding a sweep anchor, oldest-session deletions, and rare
+// compactions that renumber rowids. Some seeds also delete the newest session
+// and check appends below the old top, then reuse the top rowid while a tracked
+// call remains above the first rewind page. Other events include
 // payer records arriving for finished calls (the record of which login paid
 // for a call, which a declared store's call waits for before it is billed),
 // and drains of the fast lane and the maintenance lane. Some seeds replace one in-flight assistant call
@@ -176,6 +178,9 @@ mod oracle {
         pub oldest_session_deletions: usize,
         pub front_prunes_during_sweep: usize,
         pub reused_top_rowids: usize,
+        pub newest_session_deletions: usize,
+        pub short_regrowth_calls: usize,
+        pub open_above_rewind_page: usize,
         /// Successful checks of (e) with the streaming call still open.
         pub stream_publish_checks: u64,
     }
@@ -737,6 +742,143 @@ mod oracle {
             self.stats.reused_top_rowids += 1;
         }
 
+        fn tail_only(&mut self) -> SweepProbe {
+            let before = self.probe().unwrap();
+            match self.lane {
+                Lane::User => self.fast(),
+                // Declared folders tail from their full ticks between sweeps;
+                // their fast lane only processes payer joins.
+                Lane::Declared => self.maintenance(),
+            }
+            let after = self.probe().unwrap();
+            if after.in_sweep || after.last_full != before.last_full {
+                self.fail("expected a tail poll without a sweep");
+            }
+            after
+        }
+
+        fn check_tail_after_session_deletions(mut self) -> usize {
+            self.now += 1;
+            let regrowth_calls = 3 + usize::from(self.seed.is_multiple_of(3));
+            let top = "user-only-top";
+            self.writer
+                .execute("INSERT INTO session_v2 VALUES (?1,'/top','/top')", [top])
+                .unwrap();
+            for _ in 0..regrowth_calls + 2 {
+                self.insert_in_session(top, "user", self.now, "{}");
+            }
+            let old_top = self.writer.last_insert_rowid();
+            assert_eq!(self.tail_only().tail.map(|(_, end)| end), Some(old_top));
+            assert!(self.delete_user_session(top));
+            assert_eq!(self.tail_only().tail.map(|(_, end)| end), Some(HISTORY));
+            for _ in 0..regrowth_calls {
+                self.now += 1;
+                let session = format!("regrowth-{}", self.next_id + 1);
+                self.writer
+                    .execute(
+                        "INSERT INTO session_v2 VALUES (?1,'/new','/new')",
+                        [&session],
+                    )
+                    .unwrap();
+                let id = self.insert_in_session(
+                    &session,
+                    "assistant",
+                    self.now,
+                    &payload(self.now, Some(self.now)),
+                );
+                assert!(self.writer.last_insert_rowid() < old_top);
+                if self.lane == Lane::Declared {
+                    self.record_payer(&id);
+                }
+                self.finish(id.clone(), self.now, false);
+                self.tail_only();
+                if !self.ledger().contains(&id) {
+                    self.fail(&format!("short top regrowth did not record {id}"));
+                }
+            }
+
+            // Delete the page-ending rows and the recent top identities, then
+            // fill the old top again. The open call stays beyond two pages.
+            let live = "rewind-with-open";
+            self.writer
+                .execute(
+                    "INSERT INTO session_v2 VALUES (?1,'/live','/live'),(?2,'/top','/top')",
+                    [live, top],
+                )
+                .unwrap();
+            let mut open = None;
+            for offset in 1..=4 * PAGE {
+                if offset == 3 * PAGE - 1 {
+                    let id = self.insert_in_session(
+                        live,
+                        "assistant",
+                        self.now,
+                        &payload(self.now, None),
+                    );
+                    let rowid = self.writer.last_insert_rowid();
+                    self.open.push(OpenCall {
+                        id: id.clone(),
+                        created_at: self.now,
+                    });
+                    open = Some((id, rowid));
+                } else {
+                    let session = if offset % PAGE == 0 || offset > 4 * PAGE - 16 {
+                        top
+                    } else {
+                        live
+                    };
+                    self.insert_in_session(session, "user", self.now, "{}");
+                }
+            }
+            let (id, open_rowid) = open.unwrap();
+            let old_top = self.writer.last_insert_rowid();
+            for _ in 0..4 {
+                self.tail_only();
+            }
+            let before = self.probe().unwrap();
+            assert_eq!(before.tail.map(|(_, end)| end), Some(old_top));
+            assert_eq!(before.open, 1);
+            assert!(self.delete_user_session(top));
+            for _ in 1..16 {
+                self.insert_in_session(top, "user", self.now, "{}");
+            }
+            let reused = self.insert("assistant", self.now, &payload(self.now, Some(self.now)));
+            assert_eq!(self.writer.last_insert_rowid(), old_top);
+            if self.lane == Lane::Declared {
+                self.record_payer(&reused);
+            }
+            self.finish(reused.clone(), self.now, false);
+            let rewind = self.tail_only();
+            assert!(rewind.tail.is_some_and(|(_, end)| end < open_rowid));
+            assert_eq!(rewind.open, 1);
+            self.now += 1;
+            if self.lane == Lane::Declared {
+                self.record_payer(&id);
+            }
+            let call = self.open.pop().unwrap();
+            self.complete(call);
+            let after = self.tail_only();
+            assert!(after.tail.is_some_and(|(_, end)| end < open_rowid));
+            if !self.ledger().contains(&id) {
+                self.fail(&format!("rewind dropped tracked call {id} above its page"));
+            }
+            self.writer
+                .execute("DELETE FROM session_message WHERE session_id=?1", [live])
+                .unwrap();
+            self.writer
+                .execute("DELETE FROM session_v2 WHERE id=?1", [live])
+                .unwrap();
+            for _ in 0..4 {
+                self.tail_only();
+            }
+            if !self.ledger().contains(&reused) {
+                self.fail(&format!(
+                    "rewind did not record {reused} at the reused top rowid"
+                ));
+            }
+            regrowth_calls
+        }
+
         fn delete_user_session(&self, session: &str) -> bool {
             if !session.starts_with("user-only-") {
                 return false;
@@ -1056,7 +1198,16 @@ mod oracle {
     pub(super) fn run_seed(lane: Lane, seed: u64) -> Stats {
         opencode_v2::set_sweep_limits_for_tests(Some((WINDOW, VM_BUDGET)));
         set_page_limits_for_tests(Some((PAGE, SEED_ROWS)));
-        let stats = World::new(lane, seed).run();
+        let mut stats = World::new(lane, seed).run();
+        if seed.is_multiple_of(8) {
+            // Keep the random histories (including named failing seeds)
+            // independent of the forced tail interleaving.
+            stats.short_regrowth_calls =
+                World::new(lane, seed).check_tail_after_session_deletions();
+            stats.newest_session_deletions = 2;
+            stats.reused_top_rowids += 1;
+            stats.open_above_rewind_page = 1;
+        }
         opencode_v2::set_sweep_limits_for_tests(None);
         set_page_limits_for_tests(None);
         stats
@@ -1091,6 +1242,9 @@ mod oracle {
             total.oldest_session_deletions += stats.oldest_session_deletions;
             total.front_prunes_during_sweep += stats.front_prunes_during_sweep;
             total.reused_top_rowids += stats.reused_top_rowids;
+            total.newest_session_deletions += stats.newest_session_deletions;
+            total.short_regrowth_calls += stats.short_regrowth_calls;
+            total.open_above_rewind_page += stats.open_above_rewind_page;
             total.stream_publish_checks += stats.stream_publish_checks;
         }
         eprintln!("OpenCode 2 oracle, {lane:?} lane: {count} seeds passed, {total:?}");
@@ -1105,6 +1259,16 @@ fn v2_oracle_user_store_random_interleavings() {
 #[test]
 fn v2_oracle_declared_store_random_interleavings() {
     oracle::run_seeds(oracle::Lane::Declared, DEFAULT_SEEDS);
+}
+
+#[test]
+fn v2_oracle_seed_534_recovers_partial_top_reuse() {
+    oracle::run_seed(oracle::Lane::User, 534);
+}
+
+#[test]
+fn v2_oracle_seed_792_keeps_an_unverified_shrink_pending() {
+    oracle::run_seed(oracle::Lane::User, 792);
 }
 
 #[test]
