@@ -6,8 +6,9 @@
 // completions of open rows (anywhere, including inside a running sweep),
 // user rows rewritten into finished assistant calls, restarts, deletions of
 // sessions holding a sweep anchor, rare compactions that renumber rowids,
-// payer records, and drains of the fast lane
-// and the maintenance lane. Some seeds replace one in-flight assistant call
+// payer records arriving for finished calls (the record of which login paid
+// for a call, which a declared store's call waits for before it is billed),
+// and drains of the fast lane and the maintenance lane. Some seeds replace one in-flight assistant call
 // with the next just before each maintenance drain. The rowid window, the
 // per-drain instruction budget and the page limit are shrunk, so a store of a
 // few thousand rows needs as many windows as a large real one.
