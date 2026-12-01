@@ -182,6 +182,8 @@ mod oracle {
         pub newest_session_deletions: usize,
         pub short_regrowth_calls: usize,
         pub open_above_rewind_page: usize,
+        pub transient_replay_appends: usize,
+        pub replay_append_bursts: usize,
         /// Successful checks of (e) with the streaming call still open.
         pub stream_publish_checks: u64,
     }
@@ -773,7 +775,7 @@ mod oracle {
             after
         }
 
-        fn check_tail_after_session_deletions(mut self) -> usize {
+        fn check_tail_after_session_deletions(mut self) -> (usize, bool) {
             self.now += 1;
             let regrowth_calls = 3 + usize::from(self.seed.is_multiple_of(3));
             let top = "user-only-top";
@@ -872,6 +874,9 @@ mod oracle {
             assert!(rewind.tail.is_some_and(|(_, end)| end < open_rowid));
             assert_eq!(rewind.open, 1);
             self.now += 1;
+            let burst = self.seed % 16 == 8;
+            let append_session = "append-during-replay";
+            let appended = self.append_during_replay(append_session, burst);
             if self.lane == Lane::Declared {
                 self.record_payer(&id);
             }
@@ -879,19 +884,62 @@ mod oracle {
             self.complete(call);
             let after = self.tail_only();
             assert!(after.tail.is_some_and(|(_, end)| end < open_rowid));
-            if !self.ledger().contains(&id) {
+            let ledger = self.ledger();
+            if !ledger.contains(&id) {
                 self.fail(&format!("rewind dropped tracked call {id} above its page"));
+            }
+            if burst {
+                assert!(!ledger.contains(&appended), "read past one append page");
+            } else {
+                self.delete_session(append_session);
+                if !ledger.contains(&appended) {
+                    self.fail(&format!(
+                        "replay lost appended call {appended} before deletion"
+                    ));
+                }
             }
             self.delete_session(live);
             for _ in 0..4 {
                 self.tail_only();
             }
-            if !self.ledger().contains(&reused) {
+            let ledger = self.ledger();
+            if !ledger.contains(&reused) {
                 self.fail(&format!(
                     "rewind did not record {reused} at the reused top rowid"
                 ));
             }
-            regrowth_calls + 1
+            if !ledger.contains(&appended) {
+                self.fail(&format!(
+                    "tail did not record {appended} after catching up to the append burst"
+                ));
+            }
+            (regrowth_calls + 1, burst)
+        }
+
+        fn append_during_replay(&mut self, session: &str, burst: bool) -> String {
+            let leading_rows = 1 + self.rng.below(8) + if burst { PAGE as u64 } else { 0 };
+            self.writer.execute_batch("BEGIN").unwrap();
+            self.writer
+                .execute(
+                    "INSERT INTO session_v2 VALUES (?1,'/new','/new')",
+                    [session],
+                )
+                .unwrap();
+            for _ in 0..leading_rows {
+                self.insert_in_session(session, "user", self.now, "{}");
+            }
+            let id = self.insert_in_session(
+                session,
+                "assistant",
+                self.now,
+                &payload(self.now, Some(self.now)),
+            );
+            self.writer.execute_batch("COMMIT").unwrap();
+            if self.lane == Lane::Declared {
+                self.record_payer(&id);
+            }
+            self.finish(id.clone(), self.now, false);
+            id
         }
 
         fn check_transient_regrowth(&mut self, top: &str) {
@@ -1012,7 +1060,7 @@ mod oracle {
             let outcome = source
                 .drain_in_lane(&self.state, self.now, &STOP, DrainMode::Fast)
                 .unwrap_or_else(|error| self.fail(&format!("fast drain failed: {error:?}")));
-            let bound = TAIL_STEPS_PER_ROW * (PAGE as u64 + looked_up) + 5_000;
+            let bound = TAIL_STEPS_PER_ROW * (2 * PAGE as u64 + looked_up) + 5_000;
             self.stats.max_tail_steps = self.stats.max_tail_steps.max(outcome.cost.vm_steps);
             self.trace(|| format!("fast: recorded {}, {:?}", outcome.recorded, source.sweep_probe()));
             if outcome.cost.vm_steps > bound {
@@ -1052,7 +1100,7 @@ mod oracle {
             let tail = before.is_some_and(|b| !b.in_sweep && b.last_full == after.last_full)
                 && !after.in_sweep;
             let limit = if tail {
-                TAIL_STEPS_PER_ROW * (PAGE as u64 + before.map_or(0, |b| b.open as u64)) + 5_000
+                TAIL_STEPS_PER_ROW * (2 * PAGE as u64 + before.map_or(0, |b| b.open as u64)) + 5_000
             } else {
                 VM_BUDGET + DRAIN_OVERSHOOT
             };
@@ -1259,11 +1307,14 @@ mod oracle {
         if seed.is_multiple_of(8) {
             // Keep the random histories (including named failing seeds)
             // independent of the forced tail interleaving.
-            stats.short_regrowth_calls =
+            let (short_regrowth_calls, replay_burst) =
                 World::new(lane, seed).check_tail_after_session_deletions();
+            stats.short_regrowth_calls = short_regrowth_calls;
             stats.newest_session_deletions = 3;
             stats.reused_top_rowids += 1;
             stats.open_above_rewind_page = 1;
+            stats.transient_replay_appends = usize::from(!replay_burst);
+            stats.replay_append_bursts = usize::from(replay_burst);
         }
         opencode_v2::set_sweep_limits_for_tests(None);
         set_page_limits_for_tests(None);
@@ -1302,6 +1353,8 @@ mod oracle {
             total.newest_session_deletions += stats.newest_session_deletions;
             total.short_regrowth_calls += stats.short_regrowth_calls;
             total.open_above_rewind_page += stats.open_above_rewind_page;
+            total.transient_replay_appends += stats.transient_replay_appends;
+            total.replay_append_bursts += stats.replay_append_bursts;
             total.stream_publish_checks += stats.stream_publish_checks;
         }
         eprintln!("OpenCode 2 oracle, {lane:?} lane: {count} seeds passed, {total:?}");

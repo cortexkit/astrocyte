@@ -182,7 +182,13 @@ the tail checks the message ID at its last-read rowid. If that boundary changed,
 the tail resumes from the highest recent boundary or sweep mark that still
 matches. If the top shrank and no anchor matches or shows reuse, the source
 stays pending and the next full pass reads those rows if they are still present.
-The tail rereads bounded pages, and the ledger skips calls it has already recorded.
+During a replay, each poll rereads one bounded replay page and, in the same
+snapshot, up to one page above the replay target. For a shrink, this target is
+the top that remained when the tail detected the shrink. The second page does
+not establish coverage across the replay gap. It starts at the same target each
+poll, and the ledger skips calls it has already recorded. When more than one
+page is appended above the replay target and those rows are deleted before the
+replay reaches them, calls beyond the first append page can still be missed.
 
 The full page that completes a sweep sets `pending_unknown` when rows still
 need a recheck, including calls still in flight and rows above the sweep's

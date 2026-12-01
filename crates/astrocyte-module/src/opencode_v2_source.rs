@@ -93,6 +93,7 @@ struct Cache {
     full_progress: Option<opencode_v2::FullProgress>,
     front: Option<String>,
     tail: Option<i64>,
+    tail_replay_target: Option<i64>,
     tail_start: Option<i64>,
     tail_anchors: Vec<SweepMark<String>>,
     tail_recent: Vec<SweepMark<String>>,
@@ -112,6 +113,7 @@ impl Cache {
     fn clear_tail(&mut self) {
         self.reader = None;
         self.tail = None;
+        self.tail_replay_target = None;
         self.tail_start = None;
         self.tail_anchors.clear();
         self.tail_recent.clear();
@@ -514,6 +516,7 @@ impl OpenCodeV2Source {
                             open_rowids: &[],
                             limit: page_limit(),
                         },
+                        replay_target: cache.tail_replay_target,
                         previous: &cache.tail_anchors,
                         recent: &cache.tail_recent,
                         verified: cache.verified.as_ref(),
@@ -699,6 +702,7 @@ impl OpenCodeV2Source {
             }
         } else {
             cache.advance_tail(page.start_rowid, page.through_rowid, page.tail_recent);
+            cache.tail_replay_target = page.tail_replay_target;
             // The tail checked every pending message id even if the bounded
             // range did not reach its rowid. Only rows still open come back.
             cache.open.clear();
@@ -2850,6 +2854,225 @@ pub(crate) mod tests {
         );
         assert_eq!((first, second), (1, 0));
         assert_eq!(quantity(&state, "output"), 13);
+    }
+
+    #[test]
+    fn v2_tail_reads_a_new_call_added_after_the_top_goes_down() {
+        replay_with_new_call(true, true);
+    }
+
+    #[test]
+    fn v2_tail_reads_a_new_call_that_stays_after_the_top_goes_down() {
+        replay_with_new_call(true, false);
+    }
+
+    #[test]
+    fn v2_tail_reads_a_new_call_without_a_rewind() {
+        replay_with_new_call(false, false);
+    }
+
+    fn new_call_replay_fixture(
+        rewind: bool,
+    ) -> (TempDir, Connection, OpenCodeV2Source, SharedState, u64) {
+        let (temp, path, conn) = database();
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        conn.execute_batch(
+            "INSERT INTO session_message VALUES ('first','session','user',1,100,100,'{}'),
+                                                ('mark','session','user',2,100,100,'{}');",
+        )
+        .unwrap();
+        drain_full_sweep(&source, &state, 200);
+        assert_eq!(source.sweep_probe().verified, Some(2));
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i<6002)
+             INSERT INTO session_message SELECT 'history-' || i,'session','user',i,201,201,'{}' FROM n;
+             INSERT INTO session_v2 VALUES ('newest','/newest','/newest');",
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT MAX(rowid) FROM session_message", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            6002
+        );
+        let fast = |now| {
+            let outcome = source
+                .drain_in_lane(&state, now, &STOP, DrainMode::Fast)
+                .unwrap();
+            assert!(!outcome.full);
+            outcome
+        };
+        let mut single_page_steps = 0;
+        for poll in 1..=3 {
+            let outcome = fast(201 + poll);
+            assert_eq!(outcome.recorded, 0);
+            single_page_steps = single_page_steps.max(outcome.cost.vm_steps);
+            assert_eq!(source.sweep_probe().tail.unwrap().1, 2 + poll * 2000);
+        }
+        for poll in 0..16 {
+            conn.execute(
+                "INSERT INTO session_message VALUES (?1,'newest','user',?2,205,205,'{}'),
+                                                    (?3,'newest','user',?4,205,205,'{}')",
+                params![
+                    format!("newest-{poll}-a"),
+                    poll * 2,
+                    format!("newest-{poll}-b"),
+                    poll * 2 + 1
+                ],
+            )
+            .unwrap();
+            assert_eq!(fast(206 + poll).recorded, 0);
+        }
+        assert_eq!(source.sweep_probe().tail.unwrap().1, 6034);
+        if rewind {
+            conn.execute_batch(
+                "DELETE FROM session_message WHERE session_id='newest';
+                 DELETE FROM session_v2 WHERE id='newest';",
+            )
+            .unwrap();
+            let first_replay = fast(222);
+            assert_eq!(first_replay.recorded, 0);
+            assert!(first_replay.multiplier_unread);
+            assert_eq!(source.sweep_probe().tail, Some((2, 2002)));
+        }
+        (temp, conn, source, state, single_page_steps)
+    }
+
+    fn replay_with_new_call(rewind: bool, delete_call: bool) {
+        let (_temp, conn, source, state, _) = new_call_replay_fixture(rewind);
+        let fast = |now| {
+            let outcome = source
+                .drain_in_lane(&state, now, &STOP, DrainMode::Fast)
+                .unwrap();
+            assert!(!outcome.full);
+            outcome
+        };
+        conn.execute_batch(
+            "INSERT INTO session_v2 VALUES ('later','/later','/later');
+             INSERT INTO session_message VALUES ('later-user','later','user',1,223,223,'{}');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('later-call','later','assistant',2,224,224,?1)",
+            [payload(224, true).to_string()],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), if rewind { 6004 } else { 6036 });
+
+        let first = fast(225);
+        if rewind {
+            assert!(first.multiplier_unread);
+            assert_eq!(source.sweep_probe().tail, Some((2, 4002)));
+        }
+        let second = fast(226);
+        if delete_call {
+            conn.execute_batch(
+                "DELETE FROM session_message WHERE session_id='later';
+                 DELETE FROM session_v2 WHERE id='later';",
+            )
+            .unwrap();
+        }
+        let third = fast(227);
+        source.require_full_pass();
+        drain_full_sweep(&source, &state, 230);
+
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='later-call'"),
+            1
+        );
+        assert_eq!(quantity(&state, "output"), 13);
+        assert_eq!(first.recorded + second.recorded + third.recorded, 1);
+        if delete_call || !rewind {
+            assert_eq!(
+                first.recorded, 1,
+                "the first poll after the append missed the call"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_tail_reads_append_after_rewind_fills_page() {
+        let (_temp, path, conn) = database();
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        conn.execute_batch(
+            "INSERT INTO session_message VALUES ('first','session','user',1,100,100,'{}'),
+                                                ('mark','session','user',2,100,100,'{}');",
+        )
+        .unwrap();
+        drain_full_sweep(&source, &state, 200);
+        let fill_page = |prefix| {
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i<2002)
+                 INSERT INTO session_message SELECT ?1 || i,'newest','user',i,201,201,'{}' FROM n",
+                [prefix],
+            )
+            .unwrap();
+            assert_eq!(conn.last_insert_rowid(), 2002);
+        };
+        conn.execute_batch("INSERT INTO session_v2 VALUES ('newest','/newest','/newest');")
+            .unwrap();
+        fill_page("original-");
+        let fast = |now| {
+            source
+                .drain_in_lane(&state, now, &STOP, DrainMode::Fast)
+                .unwrap()
+        };
+        assert_eq!(fast(202).recorded, 0);
+        assert_eq!(source.sweep_probe().tail, Some((2, 2002)));
+
+        conn.execute_batch("DELETE FROM session_message WHERE session_id='newest';")
+            .unwrap();
+        fill_page("replacement-");
+        insert(&conn, "just-above-old-top", 203, &payload(203, true));
+        assert_eq!(conn.last_insert_rowid(), 2003);
+        let poll = fast(205);
+        conn.execute_batch("DELETE FROM session_message WHERE id='just-above-old-top';")
+            .unwrap();
+        fast(206);
+        source.require_full_pass();
+        drain_full_sweep(&source, &state, 230);
+
+        assert_eq!(poll.recorded, 1);
+        assert_eq!(
+            count(
+                &state,
+                "usage_event WHERE producer_ref='just-above-old-top'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn v2_tail_replay_poll_reads_at_most_two_pages() {
+        let (_temp, conn, source, state, single_page_steps) = new_call_replay_fixture(true);
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1999)
+             INSERT INTO session_message SELECT 'appended-' || i,'session','user',i,223,223,'{}' FROM n;",
+        )
+        .unwrap();
+        insert(&conn, "end-of-page", 223, &payload(223, true));
+        assert_eq!(conn.last_insert_rowid(), 8002);
+        insert(&conn, "beyond-page", 224, &payload(224, true));
+
+        let poll = source
+            .drain_in_lane(&state, 225, &STOP, DrainMode::Fast)
+            .unwrap();
+        assert!(poll.multiplier_unread);
+        assert_eq!(source.sweep_probe().tail, Some((2, 4002)));
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='end-of-page'"),
+            1
+        );
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='beyond-page'"),
+            0
+        );
+        let replay_steps = poll.cost.vm_steps;
+        eprintln!("SQLite VM steps: one tail page {single_page_steps}, replay and append pages {replay_steps}");
+        assert!(replay_steps <= 2 * single_page_steps + 500);
+        assert!(poll.cost.fullscan_steps <= 16);
     }
 
     #[test]
