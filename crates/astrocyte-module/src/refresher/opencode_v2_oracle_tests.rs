@@ -210,6 +210,10 @@ mod oracle {
             )
             .unwrap();
             let writer = Connection::open(folder.join("opencode.db")).unwrap();
+            // The reader still opens the real database file. The temporary
+            // writer does not need a disk journal or power-loss durability.
+            writer.pragma_update(None, "journal_mode", "MEMORY").unwrap();
+            writer.pragma_update(None, "synchronous", "OFF").unwrap();
             writer
                 .execute_batch(
                     "CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,path TEXT);
@@ -414,7 +418,7 @@ mod oracle {
                 .state
                 .with_conn(|conn| {
                     let mut statement = conn
-                        .prepare("SELECT producer_ref,COUNT(*) FROM usage_event GROUP BY producer_ref")
+                        .prepare_cached("SELECT producer_ref,COUNT(*) FROM usage_event GROUP BY producer_ref")
                         .unwrap();
                     let rows = statement
                         .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
@@ -436,7 +440,7 @@ mod oracle {
                 .state
                 .with_conn(|conn| {
                     let mut statement = conn
-                        .prepare(crate::refresher::STALE_SOURCES_SQL)
+                        .prepare_cached(crate::refresher::STALE_SOURCES_SQL)
                         .unwrap();
                     let rows = statement
                         .query_map([end], |row| row.get::<_, String>(0))
@@ -617,9 +621,12 @@ mod oracle {
                     } else {
                         1 + self.rng.below(6)
                     };
+                    // The reader sees this burst only after the last append.
+                    self.writer.execute_batch("BEGIN").unwrap();
                     for _ in 0..rows {
                         self.insert("user", now, "{}");
                     }
+                    self.writer.execute_batch("COMMIT").unwrap();
                 }
                 30..=49 => {
                     let id = self.insert("assistant", now, &payload(now, None));
@@ -815,6 +822,7 @@ mod oracle {
                 )
                 .unwrap();
             let mut open = None;
+            self.writer.execute_batch("BEGIN").unwrap();
             for offset in 1..=4 * PAGE {
                 if offset == 3 * PAGE - 1 {
                     let id = self.insert_in_session(
@@ -838,6 +846,7 @@ mod oracle {
                     self.insert_in_session(session, "user", self.now, "{}");
                 }
             }
+            self.writer.execute_batch("COMMIT").unwrap();
             let (id, open_rowid) = open.unwrap();
             let old_top = self.writer.last_insert_rowid();
             for _ in 0..4 {

@@ -2439,11 +2439,8 @@ pub(crate) mod tests {
     /// later call stays unrecorded.
     #[test]
     fn v2_bounds_tied_full_pages_and_replays_the_tie_after_restart() {
-        let (_temp, path, conn) = database();
-        for index in 0..PAGE_LIMIT + 5 {
-            insert(&conn, &format!("tied-{index:05}"), 10, &payload(10, true));
-        }
-        insert(&conn, "later", 20, &payload(20, true));
+        let (_temp, path, mut conn) = database();
+        insert_page_and_later_call(&mut conn, "tied", true);
         let state = test_state();
         let first = OpenCodeV2Source::at(&path)
             .drain(&state, 100, &STOP)
@@ -2468,13 +2465,10 @@ pub(crate) mod tests {
 
     #[test]
     fn v2_bounds_old_incomplete_full_pages_and_revisits_all_rows() {
-        let (_temp, path, conn) = database();
+        let (_temp, path, mut conn) = database();
         let state = test_state();
         let source = OpenCodeV2Source::at(&path);
-        for index in 0..PAGE_LIMIT + 5 {
-            insert(&conn, &format!("old-{index:05}"), 10, &payload(10, false));
-        }
-        insert(&conn, "later", 20, &payload(20, true));
+        insert_page_and_later_call(&mut conn, "old", false);
         for now in [100, 101] {
             source.drain(&state, now, &STOP).unwrap();
         }
@@ -2496,11 +2490,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_tie_larger_than_a_page_does_not_stall_the_cursor() {
-        let (_temp, path, conn) = database();
-        for index in 0..PAGE_LIMIT + 5 {
-            insert(&conn, &format!("tied-{index:05}"), 10, &payload(10, true));
-        }
-        insert(&conn, "later", 20, &payload(20, true));
+        let (_temp, path, mut conn) = database();
+        insert_page_and_later_call(&mut conn, "tied", true);
         let state = test_state();
         let source = OpenCodeV2Source::at(&path);
         for now in [100, 130, 160] {
@@ -2523,6 +2514,17 @@ pub(crate) mod tests {
         );
         assert_eq!(runtime(&state).1, 20);
         assert_eq!(count(&state, "quarantine_evidence"), 0);
+    }
+
+    fn insert_page_and_later_call(conn: &mut Connection, prefix: &str, completed: bool) {
+        // All rows exist before the first drain, so the fixture needs just one commit.
+        let tx = conn.transaction().unwrap();
+        let data = payload(10, completed);
+        for index in 0..PAGE_LIMIT + 5 {
+            insert(&tx, &format!("{prefix}-{index:05}"), 10, &data);
+        }
+        insert(&tx, "later", 20, &payload(20, true));
+        tx.commit().unwrap();
     }
 
     #[test]
