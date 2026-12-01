@@ -2992,6 +2992,168 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn v2_tail_reads_the_first_append_page_on_the_first_changed_poll() {
+        append_on_changed_boundary(true);
+    }
+
+    #[test]
+    fn v2_tail_reads_the_append_when_the_rewind_range_has_no_hole() {
+        append_on_changed_boundary(false);
+    }
+
+    fn append_on_changed_boundary(hole: bool) {
+        let (_temp, conn, source, state) = replay_tail_fixture();
+        fill_replay_session(&conn, "original", 6002);
+        for (now, end) in [(201, 2002), (202, 4002), (203, 6002)] {
+            assert_eq!(poll_replay_tail(&source, &state, now).recorded, 0);
+            assert_eq!(source.sweep_probe().tail, Some((2, end)));
+        }
+        // Change the boundary and its recent identities so the last matching
+        // anchor is the page ending at 4,002.
+        conn.execute_batch("UPDATE session_message SET id='changed-' || id WHERE rowid>=5987;")
+            .unwrap();
+        if hole {
+            conn.execute_batch("DELETE FROM session_message WHERE rowid=4003;")
+                .unwrap();
+        }
+        append_replay_call(&conn, 6004);
+        let first = poll_replay_tail(&source, &state, 225);
+        delete_replay_session(&conn, "transient");
+        let second = poll_replay_tail(&source, &state, 226);
+        source.require_full_pass();
+        drain_full_sweep(&source, &state, 230);
+
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='transient-call'"),
+            1
+        );
+        assert_eq!((first.recorded, second.recorded), (1, 0));
+        assert_eq!(quantity(&state, "output"), 13);
+    }
+
+    #[test]
+    fn v2_tail_uses_the_new_top_after_a_second_shrink_during_replay() {
+        append_after_second_shrink(true, true);
+    }
+
+    #[test]
+    fn v2_tail_records_the_call_that_stays_after_a_second_shrink() {
+        append_after_second_shrink(true, false);
+    }
+
+    #[test]
+    fn v2_tail_reads_a_call_when_the_second_shrink_and_append_share_a_poll() {
+        append_after_second_shrink(false, true);
+    }
+
+    fn append_after_second_shrink(poll_shrink_before_append: bool, delete_call: bool) {
+        let (_temp, conn, source, state) = replay_tail_fixture();
+        fill_replay_session(&conn, "original", 12002);
+        for poll in 1..=6 {
+            assert_eq!(poll_replay_tail(&source, &state, 200 + poll).recorded, 0);
+            assert_eq!(source.sweep_probe().tail, Some((2, 2 + poll * 2000)));
+        }
+        delete_replay_session(&conn, "original");
+        fill_replay_session(&conn, "first-shrink", 6002);
+        assert_eq!(poll_replay_tail(&source, &state, 210).recorded, 0);
+        assert_eq!(source.sweep_probe().tail, Some((2, 2002)));
+        let target = || source.cache.lock().unwrap().tail_replay_target;
+        assert_eq!(target(), Some(6002));
+
+        // Replace the session that supplied the replay anchors; only the
+        // sweep mark agrees after the second shrink.
+        delete_replay_session(&conn, "first-shrink");
+        fill_replay_session(&conn, "second-shrink", 5002);
+        let observed_shrink = poll_shrink_before_append.then(|| {
+            assert_eq!(poll_replay_tail(&source, &state, 211).recorded, 0);
+            assert_eq!(source.sweep_probe().tail, Some((2, 2002)));
+            target()
+        });
+        append_replay_call(&conn, 5004);
+        let first = poll_replay_tail(&source, &state, 225);
+        let after_append = (source.sweep_probe().tail, target());
+        if delete_call {
+            delete_replay_session(&conn, "transient");
+        }
+        poll_replay_tail(&source, &state, 226);
+        source.require_full_pass();
+        drain_full_sweep(&source, &state, 230);
+
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='transient-call'"),
+            1
+        );
+        assert_eq!(quantity(&state, "output"), 13);
+        if delete_call {
+            assert_eq!(first.recorded, 1);
+            if poll_shrink_before_append {
+                assert_eq!(observed_shrink, Some(Some(5002)));
+                assert_eq!(after_append, (Some((2, 4002)), Some(5002)));
+            } else {
+                assert_eq!(after_append, (Some((2, 2002)), Some(5004)));
+            }
+        }
+    }
+
+    fn replay_tail_fixture() -> (TempDir, Connection, OpenCodeV2Source, SharedState) {
+        let (temp, path, conn) = database();
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        conn.execute_batch(
+            "INSERT INTO session_message VALUES ('first','session','user',1,100,100,'{}'),
+                                                ('mark','session','user',2,100,100,'{}');",
+        )
+        .unwrap();
+        drain_full_sweep(&source, &state, 200);
+        assert_eq!(source.sweep_probe().verified, Some(2));
+        (temp, conn, source, state)
+    }
+
+    fn poll_replay_tail(source: &OpenCodeV2Source, state: &SharedState, now: i64) -> Outcome {
+        let outcome = source
+            .drain_in_lane(state, now, &STOP, DrainMode::Fast)
+            .unwrap();
+        assert!(!outcome.full);
+        outcome
+    }
+
+    fn fill_replay_session(conn: &Connection, session: &str, top: i64) {
+        conn.execute(
+            "INSERT INTO session_v2 VALUES (?1,'/top','/top')",
+            [session],
+        )
+        .unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i<?2)
+             INSERT INTO session_message SELECT ?1 || '-' || i,?1,'user',i,201,201,'{}' FROM n",
+            params![session, top],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), top);
+    }
+
+    fn append_replay_call(conn: &Connection, end: i64) {
+        conn.execute_batch(
+            "INSERT INTO session_v2 VALUES ('transient','/transient','/transient');
+             INSERT INTO session_message VALUES ('transient-user','transient','user',1,223,223,'{}');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('transient-call','transient','assistant',2,224,224,?1)",
+            [payload(224, true).to_string()],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), end);
+    }
+
+    fn delete_replay_session(conn: &Connection, session: &str) {
+        conn.execute("DELETE FROM session_message WHERE session_id=?1", [session])
+            .unwrap();
+        conn.execute("DELETE FROM session_v2 WHERE id=?1", [session])
+            .unwrap();
+    }
+
+    #[test]
     fn v2_tail_reads_append_after_rewind_fills_page() {
         let (_temp, path, conn) = database();
         let state = test_state();
@@ -3047,14 +3209,15 @@ pub(crate) mod tests {
     #[test]
     fn v2_tail_replay_poll_reads_at_most_two_pages() {
         let (_temp, conn, source, state, single_page_steps) = new_call_replay_fixture(true);
+        insert(&conn, "below-top-page", 223, &payload(223, true));
+        assert_eq!(conn.last_insert_rowid(), 6003);
         conn.execute_batch(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1999)
              INSERT INTO session_message SELECT 'appended-' || i,'session','user',i,223,223,'{}' FROM n;",
         )
         .unwrap();
-        insert(&conn, "end-of-page", 223, &payload(223, true));
-        assert_eq!(conn.last_insert_rowid(), 8002);
-        insert(&conn, "beyond-page", 224, &payload(224, true));
+        insert(&conn, "current-top", 224, &payload(224, true));
+        assert_eq!(conn.last_insert_rowid(), 8003);
 
         let poll = source
             .drain_in_lane(&state, 225, &STOP, DrainMode::Fast)
@@ -3062,17 +3225,28 @@ pub(crate) mod tests {
         assert!(poll.multiplier_unread);
         assert_eq!(source.sweep_probe().tail, Some((2, 4002)));
         assert_eq!(
-            count(&state, "usage_event WHERE producer_ref='end-of-page'"),
+            count(&state, "usage_event WHERE producer_ref='current-top'"),
             1
         );
         assert_eq!(
-            count(&state, "usage_event WHERE producer_ref='beyond-page'"),
+            count(&state, "usage_event WHERE producer_ref='below-top-page'"),
             0
         );
         let replay_steps = poll.cost.vm_steps;
-        eprintln!("SQLite VM steps: one tail page {single_page_steps}, replay and append pages {replay_steps}");
+        eprintln!(
+            "SQLite VM steps: one tail page {single_page_steps}, replay and top pages {replay_steps}"
+        );
         assert!(replay_steps <= 2 * single_page_steps + 500);
         assert!(poll.cost.fullscan_steps <= 16);
+
+        let last_replay = poll_replay_tail(&source, &state, 226);
+        assert!(last_replay.multiplier_unread);
+        assert_eq!(source.sweep_probe().tail, Some((2, 6002)));
+        assert_eq!(poll_replay_tail(&source, &state, 227).recorded, 1);
+        assert_eq!(
+            count(&state, "usage_event WHERE producer_ref='below-top-page'"),
+            1
+        );
     }
 
     #[test]

@@ -182,13 +182,19 @@ the tail checks the message ID at its last-read rowid. If that boundary changed,
 the tail resumes from the highest recent boundary or sweep mark that still
 matches. If the top shrank and no anchor matches or shows reuse, the source
 stays pending and the next full pass reads those rows if they are still present.
-During a replay, each poll rereads one bounded replay page and, in the same
-snapshot, up to one page above the replay target. For a shrink, this target is
-the top that remained when the tail detected the shrink. The second page does
-not establish coverage across the replay gap. It starts at the same target each
-poll, and the ledger skips calls it has already recorded. When more than one
-page is appended above the replay target and those rows are deleted before the
-replay reaches them, calls beyond the first append page can still be missed.
+When a rewind starts a replay, its target is the lower of the previous tail
+boundary and the top in that snapshot. Later polls lower the target if the top
+falls below it. The detection poll reads one forward page that can cross the
+target; later replay polls read one forward page up to the target. Each of
+those polls reads a second page in the same snapshot: the newest rows in
+descending rowid order, starting at the current top rather than the target.
+SQLite assigns new rowids above the current top even when it has just shrunk.
+Once the forward scan reaches the target, it advances over the second page
+only if there is no gap between the pages. The ledger skips calls it has
+already recorded. When more than one page is appended and then deleted before
+the forward scan reaches those rows, calls outside the newest page can still
+be missed. A row created and deleted between polls is never seen by the tail,
+whether or not a replay is active.
 
 The full page that completes a sweep sets `pending_unknown` when rows still
 need a recheck, including calls still in flight and rows above the sweep's

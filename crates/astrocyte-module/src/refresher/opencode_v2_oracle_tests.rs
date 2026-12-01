@@ -8,8 +8,9 @@
 // sessions holding a sweep anchor, oldest-session deletions, and rare
 // compactions that renumber rowids. Some seeds also delete the newest session
 // and check appends below the old top, including a replacement session that
-// disappears before a sweep. They also reuse the top rowid while a tracked
-// call remains above the first rewind page. Other events include
+// disappears before a sweep. During a replay they can shrink the top again,
+// with or without a tail poll before the next append. They also reuse the top
+// rowid while a tracked call remains above the first rewind page. Other events include
 // payer records arriving for finished calls (the record of which login paid
 // for a call, which a declared store's call waits for before it is billed),
 // and drains of the fast lane and the maintenance lane. Some seeds replace one in-flight assistant call
@@ -184,6 +185,8 @@ mod oracle {
         pub open_above_rewind_page: usize,
         pub transient_replay_appends: usize,
         pub replay_append_bursts: usize,
+        pub second_shrinks_seen_before_append: usize,
+        pub second_shrinks_with_same_poll_append: usize,
         /// Successful checks of (e) with the streaming call still open.
         pub stream_publish_checks: u64,
     }
@@ -775,7 +778,7 @@ mod oracle {
             after
         }
 
-        fn check_tail_after_session_deletions(mut self) -> (usize, bool) {
+        fn check_tail_after_session_deletions(mut self) -> (usize, bool, bool) {
             self.now += 1;
             let regrowth_calls = 3 + usize::from(self.seed.is_multiple_of(3));
             let top = "user-only-top";
@@ -913,11 +916,13 @@ mod oracle {
                     "tail did not record {appended} after catching up to the append burst"
                 ));
             }
-            (regrowth_calls + 1, burst)
+            let poll_before_append = self.seed % 32 < 16;
+            self.check_second_shrink(poll_before_append);
+            (regrowth_calls + 1, burst, poll_before_append)
         }
 
         fn append_during_replay(&mut self, session: &str, burst: bool) -> String {
-            let leading_rows = 1 + self.rng.below(8) + if burst { PAGE as u64 } else { 0 };
+            let leading_rows = 1 + self.rng.below(8);
             self.writer.execute_batch("BEGIN").unwrap();
             self.writer
                 .execute(
@@ -934,12 +939,71 @@ mod oracle {
                 self.now,
                 &payload(self.now, Some(self.now)),
             );
+            if burst {
+                // Keep the call below the newest page until the forward
+                // scan reaches it.
+                for _ in 0..PAGE {
+                    self.insert_in_session(session, "user", self.now, "{}");
+                }
+            }
             self.writer.execute_batch("COMMIT").unwrap();
             if self.lane == Lane::Declared {
                 self.record_payer(&id);
             }
             self.finish(id.clone(), self.now, false);
             id
+        }
+
+        fn check_second_shrink(&mut self, poll_before_append: bool) {
+            let (_, base) = self.probe().unwrap().tail.unwrap();
+            let oldest = "before-first-shrink";
+            let middle = "before-second-shrink";
+            let newest = "after-second-shrink";
+            let jitter = usize::try_from(self.rng.below(16)).unwrap();
+            self.fill_replay_suffix(oldest, 4 * PAGE);
+            for _ in 0..4 {
+                self.tail_only();
+            }
+            let page = i64::try_from(PAGE).unwrap();
+            assert_eq!(self.probe().unwrap().tail.unwrap().1, base + 4 * page);
+            self.delete_session(oldest);
+            self.fill_replay_suffix(middle, 3 * PAGE);
+            assert_eq!(self.tail_only().tail.unwrap().1, base + page);
+
+            // Replace the page boundary as well as removing the old top.
+            // Leave enough rows that the forward scan cannot reach the append
+            // on its first poll, regardless of when it observes the shrink.
+            self.delete_session(middle);
+            self.fill_replay_suffix(newest, 2 * PAGE + 16 + jitter);
+            if poll_before_append {
+                assert_eq!(self.tail_only().tail.unwrap().1, base + page);
+            }
+            self.now += 1;
+            let session = "transient-after-second-shrink";
+            let id = self.append_during_replay(session, false);
+            let expected_pages = if poll_before_append { 2 } else { 1 };
+            assert_eq!(
+                self.tail_only().tail.unwrap().1,
+                base + expected_pages * page
+            );
+            self.delete_session(session);
+            if !self.ledger().contains(&id) {
+                self.fail(&format!("second shrink lost transient call {id}"));
+            }
+        }
+
+        fn fill_replay_suffix(&mut self, session: &str, count: usize) {
+            self.writer.execute_batch("BEGIN").unwrap();
+            self.writer
+                .execute(
+                    "INSERT INTO session_v2 VALUES (?1,'/top','/top')",
+                    [session],
+                )
+                .unwrap();
+            for _ in 0..count {
+                self.insert_in_session(session, "user", self.now, "{}");
+            }
+            self.writer.execute_batch("COMMIT").unwrap();
         }
 
         fn check_transient_regrowth(&mut self, top: &str) {
@@ -1307,7 +1371,7 @@ mod oracle {
         if seed.is_multiple_of(8) {
             // Keep the random histories (including named failing seeds)
             // independent of the forced tail interleaving.
-            let (short_regrowth_calls, replay_burst) =
+            let (short_regrowth_calls, replay_burst, poll_before_second_shrink_append) =
                 World::new(lane, seed).check_tail_after_session_deletions();
             stats.short_regrowth_calls = short_regrowth_calls;
             stats.newest_session_deletions = 3;
@@ -1315,6 +1379,9 @@ mod oracle {
             stats.open_above_rewind_page = 1;
             stats.transient_replay_appends = usize::from(!replay_burst);
             stats.replay_append_bursts = usize::from(replay_burst);
+            stats.second_shrinks_seen_before_append = usize::from(poll_before_second_shrink_append);
+            stats.second_shrinks_with_same_poll_append =
+                usize::from(!poll_before_second_shrink_append);
         }
         opencode_v2::set_sweep_limits_for_tests(None);
         set_page_limits_for_tests(None);
@@ -1355,6 +1422,9 @@ mod oracle {
             total.open_above_rewind_page += stats.open_above_rewind_page;
             total.transient_replay_appends += stats.transient_replay_appends;
             total.replay_append_bursts += stats.replay_append_bursts;
+            total.second_shrinks_seen_before_append += stats.second_shrinks_seen_before_append;
+            total.second_shrinks_with_same_poll_append +=
+                stats.second_shrinks_with_same_poll_append;
             total.stream_publish_checks += stats.stream_publish_checks;
         }
         eprintln!("OpenCode 2 oracle, {lane:?} lane: {count} seeds passed, {total:?}");

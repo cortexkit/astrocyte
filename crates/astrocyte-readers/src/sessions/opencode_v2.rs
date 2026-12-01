@@ -1392,7 +1392,9 @@ fn read_tail_snapshot(
             }
         }
     }
-    let active_replay = anchors.and_then(|anchors| anchors.replay_target);
+    let active_replay = anchors
+        .and_then(|anchors| anchors.replay_target)
+        .map(|target| target.min(page.max_rowid));
     let replay_target = active_replay.or_else(|| {
         anchors.and_then(|_| {
             // On a shrink, the deleted top cannot separate the replay from
@@ -1448,30 +1450,25 @@ fn read_tail_snapshot(
     };
     let start = page.start_rowid;
     let max = page.max_rowid;
-    // On the detection poll, let the normal page cross the old top if
-    // there is room. Once replay is active, read the two ranges separately.
-    let replay_end = active_replay.map_or(max, |target| target.min(max));
+    // Let the detection poll cross the old top if there is room. Later
+    // replay pages stop at the current target.
+    let replay_end = active_replay.unwrap_or(max);
     page.through_rowid = read_range(&mut page, start, replay_end)?;
-    let mut append_range = None;
+    page.cost.add_statement(&statement);
+    let mut top_range = None;
     if let Some(target) = replay_target {
-        // Take one page above the replay target in the same snapshot. Reread
-        // it each poll so a deleted append can be replaced at the same rowid.
-        let appended_through =
-            if target < max && (active_replay.is_some() || page.through_rowid <= target) {
-                Some(read_range(&mut page, target, max)?)
-            } else {
-                None
-            };
-        if page.through_rowid < target.min(max) {
+        let oldest = read_tail_top_page(connection, &mut page, limit, stop, take)?;
+        top_range = Some((oldest, max));
+        if page.through_rowid < target {
             page.tail_replay_target = Some(target);
-            append_range = appended_through.map(|through| (target, through));
-        } else if let Some(through) = appended_through {
-            page.through_rowid = through;
+        } else if oldest <= page.through_rowid.saturating_add(1) {
+            // At the target, join the two pages only if no rowids between
+            // them are left unchecked. Otherwise the next poll walks the gap.
+            page.through_rowid = max;
         }
     } else if anchors.is_none() {
         page.through_rowid = page.through_rowid.max(start);
     }
-    page.cost.add_statement(&statement);
     if anchors.is_some() && (!boundary_unchanged || request.after_rowid != Some(page.through_rowid))
     {
         page.tail_recent = Some(read_recent_tail_ids(connection, &mut page, stop)?);
@@ -1481,7 +1478,7 @@ fn read_tail_snapshot(
             connection,
             &mut page,
             anchors,
-            append_range.unwrap_or((0, 0)),
+            top_range.unwrap_or((1, 0)),
             stop,
             take,
         )?;
@@ -1508,6 +1505,47 @@ fn read_tail_snapshot(
         page.cost.add_statement(&lookup);
     }
     Ok(Some(page))
+}
+
+fn read_tail_top_page(
+    connection: &Connection,
+    page: &mut Page,
+    limit: i64,
+    stop: &AtomicBool,
+    take: impl Fn(&rusqlite::Row<'_>, &mut Page) -> Result<(), OpenCodeReadError>,
+) -> Result<i64, OpenCodeReadError> {
+    // SQLite assigns new rowids above the current top, which can change
+    // again before we see a shrink. Read from the top, not the replay target.
+    let mut statement = crate::read_io::prepare_cached(
+        connection,
+        "SELECT rowid,id,session_id,time_updated,data,seq,type FROM session_message
+         WHERE rowid<=?1 ORDER BY rowid DESC LIMIT ?2",
+    )
+    .map_err(|e| sqlite_error(stop, "prepare OpenCode 2 top page", e))?;
+    let mut oldest = page.max_rowid;
+    {
+        let mut rows = statement
+            .query(params![page.max_rowid, limit])
+            .map_err(|e| sqlite_error(stop, "query OpenCode 2 top page", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| sqlite_error(stop, "step OpenCode 2 top page", e))?
+        {
+            oldest = row
+                .get(0)
+                .map_err(|e| sqlite_error(stop, "read OpenCode 2 rowid", e))?;
+            if (oldest <= page.start_rowid || oldest > page.through_rowid)
+                && row
+                    .get::<_, String>(6)
+                    .map_err(|e| sqlite_error(stop, "read OpenCode 2 type", e))?
+                    == "assistant"
+            {
+                take(row, page)?;
+            }
+        }
+    }
+    page.cost.add_statement(&statement);
+    Ok(oldest)
 }
 
 fn message_id_at(
@@ -1609,7 +1647,7 @@ fn read_tail_pending(
     connection: &Connection,
     page: &mut Page,
     anchors: &TailPageRequest<'_>,
-    append_range: (i64, i64),
+    top_range: (i64, i64),
     stop: &AtomicBool,
     take: impl Fn(&rusqlite::Row<'_>, &mut Page) -> Result<(), OpenCodeReadError>,
 ) -> Result<(), OpenCodeReadError> {
@@ -1622,7 +1660,7 @@ fn read_tail_pending(
         connection,
         "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
          WHERE id=?1 AND type='assistant' AND (rowid<=?2 OR rowid>?3)
-           AND (rowid<=?4 OR rowid>?5)",
+           AND (rowid<?4 OR rowid>?5)",
     )
     .map_err(|e| sqlite_error(stop, "prepare OpenCode 2 pending lookup", e))?;
     for id in anchors.pending.keys() {
@@ -1631,8 +1669,8 @@ fn read_tail_pending(
                 id,
                 page.start_rowid,
                 page.through_rowid,
-                append_range.0,
-                append_range.1
+                top_range.0,
+                top_range.1
             ])
             .map_err(|e| sqlite_error(stop, "query OpenCode 2 pending message", e))?;
         if let Some(row) = rows
