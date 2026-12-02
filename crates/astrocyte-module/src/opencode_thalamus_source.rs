@@ -1614,6 +1614,66 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_front_tail_preserves_calls_without_releasing_the_deletion_watermark() {
+        let f = Fixture::new();
+        let layout = Layout::V2;
+        let shared = f.shared_path().join("opencode.db");
+        insert(&shared, layout, "first-user", "user", T0, &json!({}));
+        insert(&shared, layout, "kept-user", "user", T0, &json!({}));
+        let writer = Connection::open(&shared).unwrap();
+        writer
+            .execute(
+                "UPDATE session_message SET session_id='first' WHERE id='first-user'",
+                [],
+            )
+            .unwrap();
+        f.call(TWO, layout, "other", true, T0);
+        let declare = |done| {
+            f.declare(vec![
+                f.shared_entry(vec![Fixture::shared_session("kept", false)]),
+                f.entry(TWO, done),
+            ]);
+        };
+        declare(false);
+        f.tick(T0);
+
+        f.shared_call("kept", "tracked", false, T0 + 1);
+        f.tick(T0 + TICK);
+        assert_eq!(f.refs(), ["other"]);
+        let held = Some(T0 + TICK - WATERMARK_MARGIN_MS);
+        assert_eq!(f.watermark(), held);
+
+        let limit = page_limit(layout);
+        // The tracked call is within reach of the tail's message-ID lookup
+        // but falls after the first page of the fallback sweep.
+        fill(&shared, layout, limit, T0 + TICK + 1);
+        writer
+            .execute("DELETE FROM session_message WHERE session_id='first'", [])
+            .unwrap();
+        rewrite(
+            &shared,
+            layout,
+            "tracked",
+            "assistant",
+            T0 + 2 * TICK,
+            &payload(layout, true),
+        );
+        fill(&f.database(TWO), layout, limit, T0 + TICK + 1);
+        declare(true);
+        f.tick(T0 + 2 * TICK);
+        assert_eq!(f.refs(), ["other", "tracked"]);
+        assert_eq!(f.watermark(), held);
+        assert_eq!(f.degraded(), None);
+
+        writer
+            .execute("DELETE FROM session_message WHERE session_id='kept'", [])
+            .unwrap();
+        f.tick(T0 + 3 * TICK);
+        assert_eq!(f.refs(), ["other", "tracked"]);
+        assert_eq!(f.watermark(), Some(T0 + 3 * TICK - WATERMARK_MARGIN_MS));
+    }
+
+    #[test]
     fn shared_session_erasure_below_the_cursor_does_not_block_later_calls() {
         let mut f = Fixture::new();
         f.shared_call("keeper", "keeper", true, CREATED);

@@ -12,7 +12,10 @@
 // with or without a tail poll before the next append, or leave a gap between
 // the replay target and the newest page before appending a transient call.
 // They also reuse the top rowid while a tracked call remains above the first
-// rewind page. Other events include
+// rewind page. Some histories delete the first session while a tracked call
+// finishes, or leave the old boundary empty after shrinking and regrowing the
+// top. In both cases the call's session disappears after the next poll.
+// Other events include
 // payer records arriving for finished calls (the record of which login paid
 // for a call, which a declared store's call waits for before it is billed),
 // and drains of the fast lane and the maintenance lane. Some seeds replace one in-flight assistant call
@@ -181,6 +184,8 @@ mod oracle {
         pub anchor_session_deletions: usize,
         pub oldest_session_deletions: usize,
         pub front_prunes_during_sweep: usize,
+        pub tracked_completions_at_changed_front: usize,
+        pub regrowths_with_missing_boundary: usize,
         pub reused_top_rowids: usize,
         pub newest_session_deletions: usize,
         pub short_regrowth_calls: usize,
@@ -1083,6 +1088,100 @@ mod oracle {
             }
         }
 
+        fn check_tracked_completion_at_changed_front(&mut self) {
+            let first: String = self
+                .writer
+                .query_row(
+                    "SELECT session_id FROM session_message ORDER BY rowid LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if !first.starts_with("user-only-") {
+                // This history starts with calls in the main session, not
+                // with a disposable session that can be pruned.
+                return;
+            }
+            self.now += 1;
+            let session = "tracked-front-call";
+            let users = 1 + usize::try_from(self.rng.below(8)).unwrap();
+            self.fill_replay_suffix(session, users);
+            let created_at = self.now;
+            let id = self.insert_in_session(
+                session,
+                "assistant",
+                self.now,
+                &payload(created_at, None),
+            );
+            self.open.push(OpenCall {
+                id: id.clone(),
+                created_at,
+            });
+            assert_eq!(self.tail_only().open, 1);
+
+            assert!(self.delete_user_session(&first));
+            self.now += 1;
+            if self.lane == Lane::Declared {
+                self.record_payer(&id);
+            }
+            let call = self.open.pop().unwrap();
+            self.complete(call);
+            // The declared lane attempts the tail on a full tick, so it can
+            // fall back to a sweep on that same drain.
+            match self.lane {
+                Lane::User => self.fast(),
+                Lane::Declared => self.maintenance(),
+            }
+            self.delete_session(session);
+            if !self.ledger().contains(&id) {
+                self.fail(&format!("first-session deletion lost tracked call {id}"));
+            }
+            self.stats.tracked_completions_at_changed_front += 1;
+        }
+
+        fn check_regrowth_with_missing_boundary(&mut self) {
+            self.now += 1;
+            let suffix = 2 + usize::try_from(self.rng.below(12)).unwrap();
+            let top = "user-only-regrown-top";
+            self.fill_replay_suffix(top, suffix);
+            let old_top = self.writer.last_insert_rowid();
+            assert_eq!(self.tail_only().tail.map(|(_, end)| end), Some(old_top));
+            assert!(self.delete_user_session(top));
+            assert_eq!(
+                self.store_count("SELECT MAX(rowid) FROM session_message", []),
+                HISTORY
+            );
+
+            let call_session = "missing-boundary-call";
+            self.fill_replay_suffix(call_session, 0);
+            self.now += 1;
+            let id = self.insert_in_session(
+                call_session,
+                "assistant",
+                self.now,
+                &payload(self.now, Some(self.now)),
+            );
+            assert_eq!(self.writer.last_insert_rowid(), HISTORY + 1);
+            let stays = "regrown-kept";
+            self.fill_replay_suffix(stays, suffix - 2);
+            let gap = "user-only-boundary-gap";
+            self.fill_replay_suffix(gap, 1);
+            assert_eq!(self.writer.last_insert_rowid(), old_top);
+            self.insert_in_session(stays, "user", self.now, "{}");
+            assert!(self.delete_user_session(gap));
+
+            if self.lane == Lane::Declared {
+                self.record_payer(&id);
+            }
+            self.finish(id.clone(), self.now, false);
+            self.tail_only();
+            self.delete_session(call_session);
+            if !self.ledger().contains(&id) {
+                self.fail(&format!("missing boundary after regrowth lost call {id}"));
+            }
+            self.stats.regrowths_with_missing_boundary += 1;
+        }
+
         fn delete_user_session(&self, session: &str) -> bool {
             if !session.starts_with("user-only-") {
                 return false;
@@ -1344,6 +1443,13 @@ mod oracle {
         }
 
         fn run(mut self) -> Stats {
+            // Start some histories with a transient call before normal
+            // appends, removals and maintenance ticks begin to interleave.
+            match self.seed % 16 {
+                10 => self.check_tracked_completion_at_changed_front(),
+                11 => self.check_regrowth_with_missing_boundary(),
+                _ => {}
+            }
             let crosses_interval = self.seed.is_multiple_of(6);
             if self.streaming {
                 // Start a sweep from the saved mark under streaming writes,
@@ -1456,6 +1562,8 @@ mod oracle {
             total.anchor_session_deletions += stats.anchor_session_deletions;
             total.oldest_session_deletions += stats.oldest_session_deletions;
             total.front_prunes_during_sweep += stats.front_prunes_during_sweep;
+            total.tracked_completions_at_changed_front += stats.tracked_completions_at_changed_front;
+            total.regrowths_with_missing_boundary += stats.regrowths_with_missing_boundary;
             total.reused_top_rowids += stats.reused_top_rowids;
             total.newest_session_deletions += stats.newest_session_deletions;
             total.short_regrowth_calls += stats.short_regrowth_calls;

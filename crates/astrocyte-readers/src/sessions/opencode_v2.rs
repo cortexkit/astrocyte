@@ -1375,12 +1375,15 @@ fn read_tail_snapshot(
                 Some(id) if id == boundary.message_id => {
                     boundary_unchanged = true;
                 }
-                Some(_) => rewind_tail(connection, &mut page, Some(boundary.rowid), anchors, stop)?,
-                None if page.max_rowid < boundary.rowid && page.max_rowid > 0 => {
+                None if page.max_rowid == 0 => {}
+                None if page.max_rowid < boundary.rowid => {
                     // The smaller top may already contain replacement rows.
                     rewind_tail(connection, &mut page, None, anchors, stop)?;
                 }
-                None => {}
+                _ => {
+                    // A gap at the old boundary can hide reuse below it, too.
+                    rewind_tail(connection, &mut page, Some(boundary.rowid), anchors, stop)?;
+                }
             }
         } else if request.after_rowid.is_none() {
             if let Some(mark) = anchors.verified {

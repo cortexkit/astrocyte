@@ -92,6 +92,8 @@ struct Cache {
     backlog: bool,
     full_progress: Option<opencode_v2::FullProgress>,
     front: Option<String>,
+    /// A tail read saw a different first message; only a sweep can revalidate positions.
+    front_unverified: bool,
     tail: Option<i64>,
     tail_replay_target: Option<i64>,
     tail_start: Option<i64>,
@@ -313,6 +315,7 @@ impl OpenCodeV2Source {
             None,
             None,
             None,
+            false,
             now,
             stop,
             mode,
@@ -434,11 +437,12 @@ impl OpenCodeV2Source {
         }
         let mut full = mode.is_full()
             && (replaced
+                || cache.front_unverified
                 || cache.backlog
                 || cache
                     .last_full
                     .is_none_or(|last| now < last || now.saturating_sub(last) >= FULL_INTERVAL));
-        let mut extra_cost = OpenCodeScanCost::default();
+        let mut fallback_tail = None;
         // Finality belongs to a session in a shared store, not to the server:
         // another session may still be streaming while a done one is erased.
         let sessions = |session: &str| SessionPolicy {
@@ -533,23 +537,44 @@ impl OpenCodeV2Source {
             }
             // An empty store can acquire its first row between full ticks.
             if !mode.is_full()
+                && !cache.front_unverified
                 && cache.front.is_none()
                 && page.as_ref().is_some_and(|page| page.start_rowid == 0)
             {
                 cache.front = page.as_ref().and_then(|page| page.front_id.clone());
             }
             match page {
-                Some(page) if page.front_id != cache.front => {
-                    // A changed front may mean a restore or an ordinary deletion.
-                    // Discard the tail page, but keep tracked calls until a full
-                    // read can decide whether their rowids still belong here.
-                    extra_cost = page.cost;
+                Some(page) if page.front_id != cache.front || cache.front_unverified => {
+                    // Calls are identified by message ID, even if a restore
+                    // renumbered rows. Save them before the sweep, which may
+                    // not reach every call before its session is deleted.
+                    cache.front_unverified = true;
+                    let mut outcome = commit(
+                        state,
+                        &self.home,
+                        Some(&page),
+                        None,
+                        None,
+                        Some(TailRuntime {
+                            pending: true,
+                            covered: TailCoverage::Clear,
+                        }),
+                        false,
+                        now,
+                        stop,
+                        mode,
+                        options,
+                        &mut self.waiting.lock().unwrap_or_else(|p| p.into_inner()),
+                    )?;
                     if !mode.is_full() {
-                        return Ok(Outcome {
-                            cost: extra_cost,
-                            ..Outcome::default()
-                        });
+                        outcome.multiplier_unread = true;
+                        #[cfg(test)]
+                        {
+                            cache.last_vm_steps = outcome.cost.vm_steps;
+                        }
+                        return Ok(outcome);
                     }
+                    fallback_tail = Some(outcome);
                     full = true;
                     full_page(false, None)?
                 }
@@ -675,6 +700,7 @@ impl OpenCodeV2Source {
             }),
             covered_through_ms,
             tail_runtime,
+            mode.is_full(),
             now,
             stop,
             mode,
@@ -689,6 +715,7 @@ impl OpenCodeV2Source {
                 cache.clear_tail();
             }
             cache.front.clone_from(&page.front_id);
+            cache.front_unverified = false;
             cache.full_progress = page.continuation;
             cache.verified = page.verified_mark;
             cache.backlog = cache.full_progress.is_some();
@@ -745,7 +772,13 @@ impl OpenCodeV2Source {
             }
             Some(tail) => tail.pending,
         };
-        outcome.cost.add_assign_saturating(&extra_cost);
+        if let Some(tail) = fallback_tail {
+            outcome.recorded += tail.recorded;
+            outcome.skipped_legacy += tail.skipped_legacy;
+            outcome.skipped_imported += tail.skipped_imported;
+            outcome.skipped_recorded += tail.skipped_recorded;
+            outcome.cost.add_assign_saturating(&tail.cost);
+        }
         #[cfg(test)]
         {
             cache.last_vm_steps = outcome.cost.vm_steps;
@@ -938,6 +971,7 @@ fn commit(
     cursor: Option<PageCursor<'_>>,
     covered_through_ms: Option<i64>,
     tail: Option<TailRuntime>,
+    record_read: bool,
     now: i64,
     stop: &AtomicBool,
     mode: DrainMode,
@@ -1050,7 +1084,7 @@ fn commit(
         }
         let newly_seen =
             harness_drain::record_set_aside_in_tx(tx, home.source_key(), &evidence, now)?;
-        if let Some(page) = page.filter(|_| mode.is_full()) {
+        if let Some(page) = page.filter(|_| record_read) {
             let cursor = cursor.as_ref().filter(|_| resolution.next.is_empty());
             home.record_read_in_tx(tx, cursor, now)
                 .map_err(|e| e.to_string())?;
@@ -4469,5 +4503,6 @@ pub(crate) mod tests {
         assert_eq!(quantity(&state, "output"), 52);
     }
 
+    include!("opencode_v2_source_tests.rs");
     include!("refresher/opencode_v2_oracle_tests.rs");
 }

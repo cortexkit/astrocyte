@@ -178,10 +178,12 @@ reads. Without a mark, as during the first sweep after an upgrade, it starts
 the multiplier until a sweep completes.
 
 SQLite may reuse a rowid when the newest session is deleted. Before advancing,
-the tail checks the message ID at its last-read rowid. If that boundary changed,
-the tail resumes from the highest recent boundary or sweep mark that still
-matches. If the top shrank and no anchor matches or shows reuse, the source
-stays pending and the next full pass reads those rows if they are still present.
+the tail checks the message ID at its last-read rowid. It treats the boundary
+as changed if it finds a different ID or if the slot is empty and the top is
+at or above it. The tail resumes from the highest recent boundary or sweep
+mark that still matches. If the top shrank and no anchor matches or shows reuse,
+the source stays pending and the next full pass reads those rows if they are
+still present.
 When a rewind starts a replay, its target is the lower of the previous tail
 boundary and the top in that snapshot. Later polls lower the target if the top
 falls below it. The detection poll reads one forward page that can cross the
@@ -198,6 +200,13 @@ already recorded. When more than one page is appended and then deleted before
 the forward scan reaches those rows, calls outside the newest page can still
 be missed. A row created and deleted between polls is never seen by the tail,
 whether or not a replay is active.
+
+A change to the first message can mean the oldest session was deleted or the
+store was replaced. The tail poll records the completed calls it read because
+the ledger identifies them by message ID, not by rowid or store lineage. It
+does not advance the tail position or its anchors, and it keeps coverage pending
+for a full pass. In a declared store, saving those calls early does not stand
+in for the full pass required before a newly done session can be acknowledged.
 
 The full page that completes a sweep sets `pending_unknown` when rows still
 need a recheck, including calls still in flight and rows above the sweep's
