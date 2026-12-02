@@ -3,6 +3,7 @@
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 
+use crate::catalog_client::stated_mode_condition;
 use crate::ingest::{self, DeliveryPath, EventRecordRequest, IngestError, RecordDisposition};
 use crate::store::{read_sql_integer, sql_integer};
 
@@ -76,6 +77,39 @@ pub struct AttemptCall {
     pub served_service_tier: Option<String>,
     pub mode: Option<String>,
     pub segment_fact_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeSource {
+    Served,
+    Requested,
+}
+
+pub(crate) fn read_mode_source(
+    conn: &Connection,
+    event_id: &str,
+) -> rusqlite::Result<Option<ModeSource>> {
+    let source = conn
+        .query_row(
+            "SELECT a.mode, a.served_speed IS NOT NULL OR a.served_service_tier IS NOT NULL
+             FROM broca_attempt_detail a JOIN usage_event e USING(event_key)
+             WHERE e.event_id=?1",
+            [event_id],
+            |row| {
+                let mode: Option<String> = row.get(0)?;
+                let has_served: bool = row.get(1)?;
+                Ok(stated_mode_condition(mode.as_deref()).map(|_| {
+                    if has_served {
+                        ModeSource::Served
+                    } else {
+                        ModeSource::Requested
+                    }
+                }))
+            },
+        )
+        .optional()?;
+    Ok(source.flatten())
 }
 
 pub struct AttemptRecordOutcome<'a> {
@@ -215,11 +249,21 @@ fn compare_recorded_attempt(
     if let Some(first) = stored.next()? {
         let event_key = first.get::<_, i64>(0)?;
         let matches = |row: &Row<'_>, index: usize, call: &AttemptCall| {
+            let recorded_mode: Option<String> = row.get(14)?;
+            let current_mode = call.mode.as_deref();
+            // Older readers left the mode unset when no served speed was reported.
+            // A new valuation rule does not change the original producer facts.
+            let old_standard_valuation = recorded_mode.is_none()
+                && current_mode.is_some()
+                && attempt.detail.served_speed.is_none()
+                && call.served_service_tier.is_none()
+                && current_mode
+                    == stated_mode_condition(Some(&attempt.detail.requested_service_tier));
             Ok::<_, IngestError>(
                 read_sql_integer::<usize>(row, 1)? == index
                     && AttemptDetail::read(row)? == attempt.detail
                     && row.get::<_, Option<String>>(13)? == call.served_service_tier
-                    && row.get::<_, Option<String>>(14)? == call.mode
+                    && (recorded_mode.as_deref() == current_mode || old_standard_valuation)
                     && row.get::<_, Option<String>>(15)? == call.segment_fact_id
                     && ingest::strictly_restates_event(tx, &call.event)?,
             )

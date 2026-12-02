@@ -28,6 +28,7 @@ pub(crate) fn summary_verdict(
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::broca::{self, ModeSource};
 use crate::capacity::CapacityWindow;
 use crate::fact::{ChargeBasis, Measurement, UsageEvent};
 use crate::store::{read_sql_integer, sql_integer};
@@ -2633,6 +2634,8 @@ pub struct ExplainedTransition {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChargeExplanation {
     pub event: UsageEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode_source: Option<ModeSource>,
     pub measurements: Vec<ExplainedMeasurement>,
     pub adjustments: Vec<ExplainedAdjustment>,
     pub transition: Option<ExplainedTransition>,
@@ -2649,6 +2652,11 @@ pub fn explain_charge(
     let event = load_event(conn, &request.event_id)?.ok_or_else(|| {
         ReportError::Refused(ReportRefusal::EventNotFound(request.event_id.clone()))
     })?;
+    let mode_source = if event.producer == "broca" {
+        broca::read_mode_source(conn, &request.event_id)?
+    } else {
+        None
+    };
     let measurements = load_explained_measurements(conn, &request.event_id, event.charge_basis)?;
     let adjustments = load_explained_adjustments(conn, &request.event_id)?;
     let transition = conn
@@ -2669,6 +2677,7 @@ pub fn explain_charge(
         .optional()?;
     Ok(ChargeExplanation {
         event,
+        mode_source,
         measurements,
         adjustments,
         transition,

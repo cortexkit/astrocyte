@@ -580,8 +580,9 @@ Rules that affect what is recorded:
   `usage_by_model` is absent, the request is recorded without measurements or
   charges. The outcome is kept verbatim and does not affect pricing. Attempt
   shares use the same credential and cache-write mapping as session facts.
-  The request's served speed, or its share's nonstandard served tier if speed
-  is absent, selects the rate mode. Requested tiers do not set the mode.
+  The served speed, or the share's served tier if speed is absent, selects
+  the rate mode. An explicit `standard` or `default` selects standard rates.
+  If neither served field is reported, pricing and list value use the requested tier.
   A nonstandard mode with no matching rate stays unpriced (`no_rate`); it
   never uses the standard rate instead.
 - A session segment with `usage_in_attempts: true` records only evidence, not a

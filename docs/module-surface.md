@@ -632,7 +632,10 @@ Reads never write. A refusal on a read is one of the codes below.
   `payer_coverage_counts_exceptions_once_and_reports_live_waits`,
   `thalamus_payer_coverage_is_live_on_base_and_hourly_paths`.
 - `spend.charge.explain`: `event`, `measurements`, `adjustments`,
-  `transition`. Each measurement supplies `role` and `unit`; its charges are
+  `transition`. BROCA calls also carry `mode_source` when a non-standard mode
+  was selected for pricing: `served` if the attempt stated a served speed or
+  tier, or `requested` if neither was reported and the requested tier was used.
+  Each measurement supplies `role` and `unit`; its charges are
   identified by `pricing_generation` within that measurement. There is no
   `charge_id` field. `supersedes` is the predecessor's pricing generation (null
   for an original), not an integer storage key. Event IDs are unchanged and no

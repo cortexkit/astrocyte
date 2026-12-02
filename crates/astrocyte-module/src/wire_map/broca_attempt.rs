@@ -75,10 +75,12 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
             Vec::new()
         };
         let served_service_tier = share.and_then(|share| share.served_service_tier.clone());
-        let mode = wire
-            .served_speed
-            .clone()
-            .or_else(|| stated_mode_condition(served_service_tier.as_deref()).map(str::to_owned));
+        let mode = wire.served_speed.clone().or_else(|| {
+            let tier = served_service_tier
+                .as_deref()
+                .unwrap_or(&wire.requested_service_tier);
+            stated_mode_condition(Some(tier)).map(str::to_owned)
+        });
         Ok(AttemptCall {
             event: EventRecordRequest {
                 producer: BROCA_PRODUCER.into(),

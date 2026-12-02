@@ -8,6 +8,8 @@ const RETRIED: &str = "retried-refused-and-unanswered.jsonl";
 const HANDOFF: &str = "handed-on-inside-one-request.jsonl";
 const LEGACY: &str = "no-attempt-before-the-usage-so-unmarked.jsonl";
 const POOLED: &str = "pooled-key-fast-tier-cache-split.jsonl";
+const BEFORE_SERVED_TIER_CHANGE: &str = "before/export-attempt.json";
+const AFTER_SERVED_TIER_CHANGE: &str = "after/export-attempt.json";
 
 fn vector_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/broca-attempt-facts-1119")
@@ -69,7 +71,44 @@ fn drain(state: &SharedState, path: &Path) -> crate::refresher::DrainOutcome {
 
 struct RateCatalog {
     fast: bool,
+    ultrafast: bool,
     tiered: bool,
+}
+
+impl RateCatalog {
+    fn facts(&self) -> serde_json::Map<String, Value> {
+        let mut facts = serde_json::Map::new();
+        let rate = |multiplier: i64| {
+            json!({"state":"priced", "units":multiplier * 1_000_000_000_i64,
+            "exponent":9, "currency":"USD", "unit_provenance":{"kind":"stated"}})
+        };
+        for (role, selectors, multiplier) in [
+            ("input", "", 1),
+            ("output", "", 1),
+            ("cache_read", "", 1),
+            ("cache_write", "", 1),
+            ("cache_write", ".ttl.5m", 2),
+            ("cache_write", ".ttl.1h", 3),
+        ] {
+            facts.insert(format!("rate.{role}{selectors}"), rate(multiplier));
+            if self.fast {
+                facts.insert(
+                    format!("rate.{role}.mode.fast{selectors}"),
+                    rate(4 * multiplier),
+                );
+            }
+            if self.ultrafast {
+                facts.insert(
+                    format!("rate.{role}.mode.ultrafast{selectors}"),
+                    rate(8 * multiplier),
+                );
+            }
+        }
+        if self.tiered {
+            facts.insert("rate.input.above_context.100".into(), rate(2));
+        }
+        facts
+    }
 }
 
 impl CatalogConnection for RateCatalog {
@@ -91,30 +130,7 @@ impl CatalogConnection for RateCatalog {
             request.provider_id.unwrap(),
             request.model_id.unwrap()
         );
-        let mut facts = serde_json::Map::new();
-        let rate = |multiplier: i64| {
-            json!({"state":"priced", "units":multiplier * 1_000_000_000_i64,
-            "exponent":9, "currency":"USD", "unit_provenance":{"kind":"stated"}})
-        };
-        for (role, selectors, multiplier) in [
-            ("input", "", 1),
-            ("output", "", 1),
-            ("cache_read", "", 1),
-            ("cache_write", "", 1),
-            ("cache_write", ".ttl.5m", 2),
-            ("cache_write", ".ttl.1h", 3),
-        ] {
-            facts.insert(format!("rate.{role}{selectors}"), rate(multiplier));
-            if self.fast {
-                facts.insert(
-                    format!("rate.{role}.mode.fast{selectors}"),
-                    rate(4 * multiplier),
-                );
-            }
-        }
-        if self.tiered {
-            facts.insert("rate.input.above_context.100".into(), rate(2));
-        }
+        let facts = self.facts();
         Ok(serde_json::from_value(
             json!({"source":"fake", "resolved_at_ms":at, "catalog_version":1,
             "models":{key:facts}, "withheld":[], "uncertain":[]}),
@@ -124,7 +140,12 @@ impl CatalogConnection for RateCatalog {
 }
 
 fn price(state: &SharedState, fast: bool, tiered: bool) {
-    let catalog = CatalogClient::connect(Arc::new(RateCatalog { fast, tiered })).unwrap();
+    let catalog = CatalogClient::connect(Arc::new(RateCatalog {
+        fast,
+        ultrafast: false,
+        tiered,
+    }))
+    .unwrap();
     state.install_catalog(Some(catalog)).unwrap();
     crate::refresher::price_unpriced_events(state, 4000, &AtomicBool::new(false)).unwrap();
 }
@@ -135,6 +156,242 @@ fn coverage(state: &SharedState) -> Value {
 
 fn check_segments(state: &SharedState, at_ms: i64) -> usize {
     crate::refresher::check_broca_segments_tick(state, at_ms, &AtomicBool::new(false)).unwrap()
+}
+
+fn chatgpt_attempt(name: &str) -> String {
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/broca-chatgpt-served-tier-1202");
+    let body = std::fs::read_to_string(dir.join(name)).unwrap();
+    let checksums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    let hash = format!("{:x}", Sha256::digest(body.as_bytes()));
+    assert!(checksums
+        .lines()
+        .any(|line| line == format!("{hash}  {name}")));
+    body
+}
+
+fn charge_explanation(state: &SharedState) -> Value {
+    let ids = read_rows(state, "SELECT event_id FROM usage_event", |row| {
+        row.get::<_, String>(0)
+    });
+    assert_eq!(ids.len(), 1);
+    crate::ops::dispatch(
+        state,
+        crate::ops::OP_CHARGE_EXPLAIN,
+        json!({"event_id":ids[0]}),
+    )
+    .unwrap()
+}
+
+fn recorded_mode(state: &SharedState) -> Option<String> {
+    let modes = read_rows(state, "SELECT mode FROM broca_attempt_detail", |row| {
+        row.get(0)
+    });
+    let [mode]: [_; 1] = modes.try_into().unwrap();
+    mode
+}
+
+fn chatgpt_list_value(state: &SharedState, rates: &RateCatalog, at: i64) -> Value {
+    use astrocyte_core::rate_era::{fetched, publish};
+    use astrocyte_core::report::{valuation::ValuationMaintenance, SummaryMaintenance};
+
+    let served_by_key: serde_json::Map<String, Value> = rates
+        .facts()
+        .into_iter()
+        .map(|(key, value)| {
+            let era = json!([{"from_ms":0,"until_ms":null,"state":"value","value":value}]);
+            (key, era)
+        })
+        .collect();
+    let history = serde_json::from_value(json!({
+        "source":"fake", "provider_id":"openai", "model_id":"test-fast-only",
+        "fact_prefix":"rate.", "eras":[], "served_by_key":served_by_key,
+    }))
+    .unwrap();
+    state
+        .with_conn(|conn| {
+            publish(
+                conn,
+                &fetched(history, "openai", "test-fast-only", None).unwrap(),
+                1,
+            )
+            .unwrap();
+            let mut summaries = SummaryMaintenance::default();
+            assert!(summaries.read_chunk(conn, 10_000).unwrap());
+            let tx = conn.unchecked_transaction().unwrap();
+            summaries.publish(&tx, 10_000).unwrap();
+            ValuationMaintenance::prepare(&tx).unwrap();
+            tx.commit().unwrap();
+            let mut valuation = ValuationMaintenance::default();
+            assert!(valuation.read_chunk(conn).unwrap());
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(valuation.publish(&tx).unwrap());
+            tx.commit().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let hour = at.div_euclid(3_600_000) * 3_600_000;
+    let report = crate::ops::dispatch(
+        state,
+        crate::ops::OP_REPORT,
+        json!({"grain":"range", "grouping":[], "timezone":"UTC",
+               "from_ms":hour, "to_ms":hour + 3_600_000}),
+    )
+    .unwrap();
+    report["totals"][0]["list_value"].clone()
+}
+
+fn drain_exact_chatgpt_attempt(name: &str, state: &SharedState, path: &Path) -> i64 {
+    let body = chatgpt_attempt(name);
+    let attempt: Value = serde_json::from_str(&body).unwrap();
+    create_store(path, "chatgpt-attempt", 1);
+    add_segment(path, 1, attempt["fact_id"].as_str().unwrap(), &body);
+    drain(state, path);
+    assert!(set_aside_rows(state).is_empty());
+    assert_eq!(count(state, "broca_attempt_detail"), 1);
+    attempt["sent_at_ms"].as_i64().unwrap()
+}
+
+#[test]
+fn broca_attempt_unreported_speed_uses_requested_ultrafast_list_value_or_no_rate() {
+    for (ultrafast, nanos, missing_tokens) in [(true, 24_000, 0), (false, 0, 3)] {
+        let directory = TempDir::new().unwrap();
+        let state = test_state();
+        let at = drain_exact_chatgpt_attempt(
+            AFTER_SERVED_TIER_CHANGE,
+            &state,
+            &directory.path().join("run-index.db"),
+        );
+        assert_eq!(recorded_mode(&state).as_deref(), Some("ultrafast"));
+        let list = chatgpt_list_value(
+            &state,
+            &RateCatalog {
+                fast: true,
+                ultrafast,
+                tiered: false,
+            },
+            at,
+        );
+        assert_eq!(list["nanos"], nanos);
+        assert_eq!(list["unvalued"]["tokens"], missing_tokens);
+        if !ultrafast {
+            assert_eq!(list["unvalued"]["by_reason"]["no_rate"], 2);
+        }
+        assert_eq!(charge_explanation(&state)["mode_source"], "requested");
+    }
+}
+
+#[test]
+fn broca_attempt_reported_default_keeps_standard_list_value() {
+    let directory = TempDir::new().unwrap();
+    let state = test_state();
+    let at = drain_exact_chatgpt_attempt(
+        BEFORE_SERVED_TIER_CHANGE,
+        &state,
+        &directory.path().join("run-index.db"),
+    );
+    assert_eq!(recorded_mode(&state), None);
+    let list = chatgpt_list_value(
+        &state,
+        &RateCatalog {
+            fast: true,
+            ultrafast: true,
+            tiered: false,
+        },
+        at,
+    );
+    assert_eq!(list["nanos"], 3_000);
+    assert_eq!(list["unvalued"]["tokens"], 0);
+    assert!(charge_explanation(&state).get("mode_source").is_none());
+}
+
+fn metered_chatgpt_attempt() -> Value {
+    let mut attempt: Value =
+        serde_json::from_str(&chatgpt_attempt(AFTER_SERVED_TIER_CHANGE)).unwrap();
+    attempt["charge_basis"] = json!("metered_api");
+    attempt
+}
+
+fn recorded_charge_nanos(state: &SharedState) -> Vec<i64> {
+    read_rows(
+        state,
+        "SELECT charge_nanos FROM priced_charge ORDER BY role",
+        |row| row.get(0),
+    )
+}
+
+#[test]
+fn broca_attempt_served_speed_and_tier_win_over_requested_ultrafast() {
+    for (served_speed, served_tier) in [(None, "fast"), (Some("fast"), "default")] {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "served-fast-attempt", 1);
+        let mut attempt = metered_chatgpt_attempt();
+        attempt["usage_by_model"][0]["served_service_tier"] = json!(served_tier);
+        if let Some(speed) = served_speed {
+            attempt["served_speed"] = json!(speed);
+        }
+        append_values(&path, &[attempt]);
+        let state = test_state();
+        drain(&state, &path);
+        price(&state, true, false);
+
+        assert_eq!(recorded_mode(&state).as_deref(), Some("fast"));
+        assert_eq!(recorded_charge_nanos(&state), [8_000, 4_000]);
+        assert_eq!(charge_explanation(&state)["mode_source"], "served");
+    }
+}
+
+#[test]
+fn broca_attempt_legacy_unreported_speed_replays_without_repricing() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "legacy-unreported-speed", 1);
+    let mut attempt = metered_chatgpt_attempt();
+    attempt["requested_service_tier"] = json!("fast");
+    let mut historical =
+        crate::wire_map::map_attempt(serde_json::from_value(attempt.clone()).unwrap()).unwrap();
+    // Older readers recorded no mode when the served speed was unreported.
+    historical.calls[0].mode = None;
+    let state = test_state();
+    state
+        .ordered_write(|tx| {
+            astrocyte_core::broca::record_attempt_in_tx(tx, &historical, 100)
+                .map_err(|error| format!("{error:?}"))?;
+            Ok(((), true))
+        })
+        .unwrap();
+    price(&state, true, false);
+    assert_eq!(recorded_charge_nanos(&state), [2_000, 1_000]);
+
+    append_values(&path, std::slice::from_ref(&attempt));
+    assert_eq!(drain(&state, &path).quarantined_redeliveries, 0);
+    assert_eq!(count(&state, "rejected_delivery"), 0);
+    assert!(charge_explanation(&state).get("mode_source").is_none());
+
+    // The historical exception does not forgive changes to producer facts.
+    let store = Connection::open(&path).unwrap();
+    let mut changed_request = attempt.clone();
+    changed_request["requested_service_tier"] = json!("ultrafast");
+    let mut changed_served = attempt.clone();
+    changed_served["usage_by_model"][0]["served_service_tier"] = json!("default");
+    attempt["usage_by_model"][0]["usage"]["input_tokens"] = json!(3);
+    for changed in [changed_request, changed_served, attempt] {
+        store
+            .execute(
+                "UPDATE export_facts SET segment_json=?1",
+                [changed.to_string()],
+            )
+            .unwrap();
+        store
+            .execute("UPDATE export_meta SET source_epoch=source_epoch+1", [])
+            .unwrap();
+        assert_eq!(drain(&state, &path).quarantined_redeliveries, 1);
+    }
+    assert_eq!(count(&state, "rejected_delivery"), 3);
+    price(&state, true, false);
+    assert_eq!(recorded_mode(&state), None);
+    assert_eq!(recorded_charge_nanos(&state), [2_000, 1_000]);
 }
 
 #[test]
@@ -470,6 +727,7 @@ fn broca_attempt_same_model_shares_price_on_individual_prompt_sizes() {
     rows[2]["usage_by_model"] = over;
     for row in &mut rows[1..] {
         row.as_object_mut().unwrap().remove("served_speed");
+        row["requested_service_tier"] = json!("standard");
     }
 
     let directory = TempDir::new().unwrap();
