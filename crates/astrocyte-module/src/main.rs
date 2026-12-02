@@ -1300,8 +1300,8 @@ fn manifest(module_id: &str) -> ModuleManifest {
     }
     ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .registration_channel(true)
-        .display_name(Some("Spend Ledger".to_string()))
-        .expect("Spend Ledger is a valid module display name")
+        .display_name(Some("Spending Tracker".to_string()))
+        .expect("Spending Tracker is a valid module display name")
         .trust_tier(Some(TrustTier::FirstParty))
         .confirm_operations(Some(
             ops::LEDGER_WRITE_OPERATIONS
@@ -2452,9 +2452,9 @@ mod tests {
     #[test]
     fn manifest_display_name_is_spend_ledger() {
         let manifest = manifest("astrocyte");
-        assert_eq!(manifest.display_name.as_deref(), Some("Spend Ledger"));
+        assert_eq!(manifest.display_name.as_deref(), Some("Spending Tracker"));
         let wire = serde_json::to_value(&manifest).unwrap();
-        assert_eq!(wire["display_name"], "Spend Ledger");
+        assert_eq!(wire["display_name"], "Spending Tracker");
     }
 
     #[test]

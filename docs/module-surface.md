@@ -8,7 +8,7 @@ the tables these operations read and write.
 ## 1. Transport
 
 astrocyte runs under subc, the subconscious daemon, which supervises local
-modules and routes requests between them. It displays as "Spend Ledger" and
+modules and routes requests between them. It displays as "Spending Tracker" and
 serves one management surface under module id `astrocyte`. A
 client opens a route with target `{"kind": "management_surface", "module_id":
 "astrocyte"}` and sends a request body `{"method": <operation>, "params":
