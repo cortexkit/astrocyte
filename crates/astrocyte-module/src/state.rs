@@ -800,11 +800,18 @@ impl SharedState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .generation
     }
-    pub(crate) fn has_committed_desired_generation(&self) -> bool {
-        self.desired_generation() > 0
+    /// Old rows keep their stored cadence for compatibility, but a serving
+    /// process uses the fixed cadence even before it receives a settings view.
+    pub(crate) fn use_production_cadence(&self) {
+        self.0
+            .desired
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .config
+            .poll_interval_secs = config::PRODUCTION_POLL_INTERVAL_SECS;
     }
     pub fn publish_desired(&self, config: AstrocyteConfig, generation: u64) {
-        // Replace the complete startup publication at once. Even after a
+        // Replace the complete settings publication at once. Even after a
         // panic, readers see a coherent config, generation and degraded state.
         *self
             .0
@@ -1275,7 +1282,7 @@ fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
     let poll_interval_secs = u64::try_from(poll_interval_secs)
         .map_err(|error| format!("invalid stored poll interval: {error}"))?;
     if generation == 0 {
-        return Ok((config::intentional_empty().config, 0));
+        return Ok((config::default_desired().config, 0));
     }
     let harness_ingest = config::decode_harness_ingest_column(ingest_column.as_deref())
         .map_err(|error| error.to_string())?;
@@ -1290,42 +1297,6 @@ fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
     ))
 }
 
-/// Where the operator edits this module's desired configuration.
-///
-/// The config-home ladder is the fleet's, not a copy: `resolve_config_home`
-/// in cortexkit-store-types is pinned to the daemon's golden rows, so the
-/// rungs cannot drift from what `ck` itself resolves. What is ours is the
-/// last rung. The shared ladder ends in a RELATIVE `.config` when no home
-/// variable is set; here that arm is refused, never joined -- under a
-/// supervisor that exports no HOME it resolves against the cwd, reads as
-/// Missing, and Missing is a legitimate operator state: `reload_config` would
-/// publish intentional-empty as a NEW generation and durably demote the real
-/// config to "no producers" while every status field read healthy. An
-/// unresolvable path is the Unreadable arm: retain the committed generation,
-/// degrade.
-pub(crate) fn user_config_path() -> Result<std::path::PathBuf, String> {
-    config_path_under_home(std::path::PathBuf::from(
-        cortexkit_store_types::resolve_config_home(),
-    ))
-}
-
-/// Join this module's file under a resolved config home, refusing a home the
-/// ladder could only produce by falling through every variable. Split from
-/// `user_config_path` so the refusal is testable without touching process
-/// environment; the ladder itself is tested where it lives.
-pub(crate) fn config_path_under_home(
-    home: std::path::PathBuf,
-) -> Result<std::path::PathBuf, String> {
-    if !home.is_absolute() {
-        return Err(format!(
-            "cannot resolve the configuration path: the config home resolved to the relative \
-             {home:?}, which means neither XDG_CONFIG_HOME nor HOME is set (a relative \
-             path would read the wrong file as missing)"
-        ));
-    }
-    Ok(home.join("cortexkit/astrocyte.jsonc"))
-}
-
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_state() -> SharedState {
     let conn = Connection::open_in_memory().unwrap();
@@ -1335,7 +1306,7 @@ pub fn test_state() -> SharedState {
     }
     let state = SharedState::from_parts(
         StateStore::Direct(Mutex::new(conn)),
-        config::intentional_empty().config,
+        config::default_desired().config,
         0,
     );
     state.refresh_projection().unwrap();
@@ -1402,36 +1373,6 @@ mod report_reader_tests {
 }
 
 #[cfg(test)]
-mod config_path_tests {
-    use super::*;
-
-    /// The ladder's rungs are pinned by cortexkit-store-types' golden rows and
-    /// are not re-tested here. What this module owns is the last rung: the
-    /// shared ladder ends in a relative `.config` when no home variable is
-    /// set, and here that must refuse, never join. This used to be a fallback
-    /// that read as Missing, and Missing publishes intentional-empty as a new
-    /// generation.
-    #[test]
-    fn relative_config_home_refuses_rather_than_joining() {
-        let error = config_path_under_home(std::path::PathBuf::from(".config")).unwrap_err();
-        assert!(
-            error.contains("XDG_CONFIG_HOME") && error.contains("HOME"),
-            "the refusal must name both variables: {error}"
-        );
-    }
-
-    #[test]
-    fn absolute_config_home_joins_this_modules_file() {
-        // `/h` is not absolute on Windows, which needs a drive or UNC root, so
-        // build the home under the temp dir, which is absolute on every OS.
-        let home = std::env::temp_dir().join("h").join(".config");
-        let path = config_path_under_home(home.clone()).unwrap();
-        assert_eq!(path, home.join("cortexkit/astrocyte.jsonc"));
-        assert!(path.is_absolute());
-    }
-}
-
-#[cfg(test)]
 mod health_tests {
     use super::*;
 
@@ -1443,7 +1384,7 @@ mod health_tests {
             let _guard = state.0.desired.write().unwrap();
             panic!("injected publication panic");
         }));
-        let mut config = config::intentional_empty().config;
+        let mut config = config::default_desired().config;
         config.poll_interval_secs = 3;
         state.publish_desired(config, 7);
 
@@ -1581,12 +1522,12 @@ mod health_tests {
         assert_eq!(health.degraded_reason, None);
     }
 
-    /// The horizon is four poll intervals (default 60s → 240s). A success one
-    /// millisecond past it is stale; one millisecond inside it is not.
+    /// With a 30-second tick the freshness horizon is two minutes. A success
+    /// at the boundary is fresh; one millisecond past it is stale.
     #[test]
     fn success_older_than_the_horizon_is_degraded_and_inside_is_not() {
         let state = test_state();
-        let horizon_ms = 60_000 * 4;
+        let horizon_ms = 120_000;
         drain_broca(&state, 0, 5, 5);
         assert_eq!(state.public_projection().health(horizon_ms).status, "ok");
         assert_eq!(

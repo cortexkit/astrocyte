@@ -524,90 +524,19 @@ mod tests {
     }
 
     #[test]
-    fn malformed_hydration_refuses_a_fresh_store() {
-        let state = Arc::new(test_state());
-        let error =
-            reject_startup_bytes_for_test(&state, br#"{"poll_interval_secs":60}"#).unwrap_err();
-        assert!(error.contains("no committed generation"));
-    }
-
-    /// The production reload path, not the test helper: a store that already
-    /// holds a committed generation must survive a malformed file at the next
-    /// startup, keep serving that generation, and degrade health with the
-    /// decode error. This arm existed and was unreachable -- reload_config
-    /// returned Err before it, so a typo in the config file exited the daemon.
-    #[test]
-    fn malformed_file_retains_the_committed_generation_through_the_production_path() {
-        let state = Arc::new(test_state());
-        // pid + nanos keeps parallel test binaries and repeated runs from
-        // sharing a path; the file is removed at the end.
-        let path = std::env::temp_dir().join(format!(
-            "astrocyte-reload-{}-{}.jsonc",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(
-            &path,
-            br#"{"poll_interval_secs":45,"harness_ingest":{"enabled":true,"exclude":[]}}"#,
-        )
-        .unwrap();
-        reload_config(&state, Ok(path.clone())).unwrap();
-        let committed = state.desired_generation();
-        assert!(state.has_committed_desired_generation());
-        assert_eq!(state.desired_config().poll_interval_secs, 45);
-
-        std::fs::write(&path, br#"{"poll_interval_secs":60}"#).unwrap();
-        reload_config(&state, Ok(path.clone()))
-            .expect("a committed generation must be retained, not refused");
-        assert_eq!(
-            state.desired_generation(),
-            committed,
-            "the malformed file must not publish"
-        );
-        assert_eq!(
-            state.desired_config().poll_interval_secs,
-            45,
-            "the retained generation must still be the one served"
-        );
-        let health = state.public_projection().health(0);
-        assert_eq!(health.status, "degraded");
-        assert!(
-            health
-                .degraded_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("member")),
-            "health must carry the decode error, got {:?}",
-            health.degraded_reason
-        );
-
-        // The path-resolution arm routes the same way.
-        reload_config(
-            &state,
-            Err("neither XDG_CONFIG_HOME nor HOME is set".into()),
-        )
-        .expect("an unresolvable path retains too");
-        assert_eq!(state.desired_generation(), committed);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn startup_configuration_clears_legacy_peer_path_columns_when_publishing() {
+    fn applying_settings_clears_legacy_peer_path_columns_when_publishing() {
         let state = Arc::new(test_state());
         state.ordered_write(|tx| {
             tx.execute("UPDATE desired_config SET qta_connection_file='old-insula', fusiform_connection_file='old-fusiform' WHERE id=1", [])
                 .map_err(|error| error.to_string())?;
             Ok(((), true))
         }).unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        reload_config(&state, Ok(directory.path().join("missing.jsonc"))).unwrap();
+        crate::managed_settings::apply(&state, serde_json::json!({})).unwrap();
         let paths: (Option<String>, Option<String>) = state.with_conn(|conn| {
             conn.query_row("SELECT qta_connection_file, fusiform_connection_file FROM desired_config WHERE id=1", [], |row| Ok((row.get(0)?, row.get(1)?)))
                 .map_err(|error| error.to_string())
         }).unwrap();
-        assert!(state.has_committed_desired_generation());
+        assert_eq!(state.desired_generation(), 1);
         assert_eq!(paths, (None, None));
     }
 
@@ -953,16 +882,10 @@ mod harness_ingest_tests {
         );
     }
 
-    /// Publish a desired document with this `harness_ingest` member through
-    /// the production reload path.
-    fn publish(state: &Arc<SharedState>, directory: &tempfile::TempDir, ingest: &str) {
-        let path = directory.path().join("astrocyte.jsonc");
-        std::fs::write(
-            &path,
-            format!(r#"{{"poll_interval_secs":60,"harness_ingest":{ingest}}}"#),
-        )
-        .unwrap();
-        reload_config(state, Ok(path)).unwrap();
+    fn publish(state: &SharedState, ingest: &str) {
+        let ingest: serde_json::Value = serde_json::from_str(ingest).unwrap();
+        crate::managed_settings::apply(state, serde_json::json!({"harness_ingest": ingest}))
+            .unwrap();
     }
 
     fn runtime_keys(state: &SharedState) -> Vec<String> {
@@ -1040,13 +963,13 @@ mod harness_ingest_tests {
         harness_drain::remove_runtime_row(&state, "broca").unwrap();
 
         // Control: with Pi on, the drain reads the path and fails on it.
-        publish(&state, &directory, INGEST_ON);
+        publish(&state, INGEST_ON);
         pi_only(&state);
         let reason = state.producer_degraded_reason("pi").expect("Pi was read");
         assert!(reason.contains("read Pi session root"), "{reason}");
         assert!(runtime_keys(&state).contains(&"pi".to_string()));
 
-        publish(&state, &directory, r#"{"enabled":true,"exclude":["pi"]}"#);
+        publish(&state, r#"{"enabled":true,"exclude":["pi"]}"#);
         pi_only(&state);
         assert_eq!(state.producer_degraded_reason("pi"), None);
         assert!(!runtime_keys(&state).contains(&"pi".to_string()));
@@ -1054,7 +977,7 @@ mod harness_ingest_tests {
         assert_eq!(health.status, "ok", "{:?}", health.degraded_reason);
 
         // Re-enabled, it reads its path from scratch again.
-        publish(&state, &directory, INGEST_ON);
+        publish(&state, INGEST_ON);
         pi_only(&state);
         assert!(state.producer_degraded_reason("pi").is_some());
         assert!(runtime_keys(&state).contains(&"pi".to_string()));
@@ -1075,7 +998,7 @@ mod harness_ingest_tests {
 
         // Control: every reader reads its path and fails, BROCA is read
         // once, and each has a runtime row.
-        publish(&state, &directory, INGEST_ON);
+        publish(&state, INGEST_ON);
         tick(&state, &readers, &producers);
         for key in READER_KEYS {
             assert!(state.producer_degraded_reason(key).is_some(), "{key}");
@@ -1089,7 +1012,7 @@ mod harness_ingest_tests {
         every_key.sort();
         assert_eq!(runtime_keys(&state), every_key);
 
-        publish(&state, &directory, r#"{"enabled":false,"exclude":[]}"#);
+        publish(&state, r#"{"enabled":false,"exclude":[]}"#);
         tick(&state, &readers, &producers);
         assert_eq!(broca.pulls.load(Ordering::SeqCst), 1);
         assert!(runtime_keys(&state).is_empty());
@@ -1119,15 +1042,11 @@ mod harness_ingest_tests {
         }];
         let state = Arc::new(test_state());
 
-        publish(&state, &directory, INGEST_ON);
+        publish(&state, INGEST_ON);
         run_iteration(&state, &producers, &AtomicBool::new(false));
         assert!(state.producer_degraded_reason("broca").is_some());
 
-        publish(
-            &state,
-            &directory,
-            r#"{"enabled":true,"exclude":["broca"]}"#,
-        );
+        publish(&state, r#"{"enabled":true,"exclude":["broca"]}"#);
         run_iteration(&state, &producers, &AtomicBool::new(false));
         assert!(!runtime_keys(&state).contains(&"broca".to_string()));
         assert_eq!(state.producer_degraded_reason("broca"), None);
@@ -1139,7 +1058,6 @@ mod harness_ingest_tests {
     /// twice and nothing is quarantined.
     #[test]
     fn re_enabled_broca_repulls_from_the_start_without_duplicates_or_quarantine() {
-        let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(test_state());
         let broca = Arc::new(RecordingBroca::default());
         let producers = [Producer {
@@ -1159,23 +1077,19 @@ mod harness_ingest_tests {
                 .unwrap()
         };
 
-        publish(&state, &directory, INGEST_ON);
+        publish(&state, INGEST_ON);
         run_iteration(&state, &producers, &AtomicBool::new(false));
         assert_eq!(consumed(&state), Some(7));
         let events = count(&state, "usage_event");
         let measurements = count(&state, "measurement");
         assert_eq!(events, 1);
 
-        publish(
-            &state,
-            &directory,
-            r#"{"enabled":true,"exclude":["broca"]}"#,
-        );
+        publish(&state, r#"{"enabled":true,"exclude":["broca"]}"#);
         run_iteration(&state, &producers, &AtomicBool::new(false));
         assert_eq!(broca.pulls.load(Ordering::SeqCst), 1);
         assert!(!runtime_keys(&state).contains(&"broca".to_string()));
 
-        publish(&state, &directory, INGEST_ON);
+        publish(&state, INGEST_ON);
         run_iteration(&state, &producers, &AtomicBool::new(false));
         let since = broca.since.lock().unwrap().clone();
         assert_eq!(

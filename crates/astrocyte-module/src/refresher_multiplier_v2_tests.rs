@@ -36,7 +36,7 @@ impl SourceClient for TwoPageSource {
 fn v2_bounded_drain_waits_for_older_pending_usage() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_usage(&state);
@@ -127,7 +127,7 @@ fn v2_maintenance_sweep_does_not_make_provider_day_ineligible() {
 
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_sweep_plan_calls(&state);
@@ -190,7 +190,7 @@ fn v2_cutoff_publishes_when_a_row_lands_before_each_full_snapshot() {
 
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_sweep_plan_calls(&state);
@@ -242,7 +242,7 @@ fn v2_day_becomes_eligible_while_calls_stream_at_every_full_tick() {
 
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_sweep_plan_calls(&state);
@@ -318,7 +318,7 @@ fn v2_day_waits_for_a_call_open_across_the_interval_end() {
     for completed_before_end in [true, false] {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_sweep_plan_calls(&state);
@@ -411,7 +411,7 @@ fn v2_day_waits_for_a_tracked_call_to_finish_after_front_prune() {
 
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_sweep_plan_calls(&state);
@@ -516,7 +516,7 @@ fn sweep_day_with_in_place_completion(append_each_drain: bool) {
 
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_sweep_plan_calls(&state);
@@ -683,7 +683,7 @@ fn multiplier_declared_tail_reads_rows_added_during_first_sweep() {
 
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_sweep_plan_calls(&state);
@@ -792,7 +792,7 @@ fn multiplier_declared_tail_reads_rows_added_during_first_sweep() {
 fn v2_served_plan_rows_keep_independent_eligible_heads_on_recompute() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     add_vault_plan(&state, "fixture:acct2", Some("acct2"), "pro_100");
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
@@ -840,7 +840,7 @@ fn v2_served_plan_rows_keep_independent_eligible_heads_on_recompute() {
 fn v2_credential_daily_stage_records_and_serves_the_plan_once() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     add_vault_plan(&state, "apikey:one", None, "pro_20x");
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);

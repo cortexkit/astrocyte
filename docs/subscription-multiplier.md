@@ -14,8 +14,8 @@ uses catalog rates, not recorded charges. The readings, calls, measurements
 and vault plan history for a provider day are captured together before catalog
 calls. Recompute can incorporate late inputs. The daily stage can also replace
 observations after a source backlog clears. Neither changes the spend ledger.
-Coverage and pricing do not come from configuration: the only
-configuration members are `poll_interval_secs` and `harness_ingest`.
+Coverage and pricing do not come from configuration: the only Astrocyte
+settings select which usage sources it reads.
 
 ## Account and credential identities
 

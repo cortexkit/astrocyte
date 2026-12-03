@@ -25,7 +25,7 @@ fn stop_during_multiplier_peer_call_leaves_whole_days_for_retry() {
     for pause_at in [1, 2, 8] {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         add_vault_plan(&state, "fixture:acct2", Some("acct2"), "pro_100");
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);

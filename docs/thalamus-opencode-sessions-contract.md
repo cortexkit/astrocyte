@@ -247,8 +247,7 @@ a request with any member is refused `invalid_params`:
   until it reads, so a session whose calls were never recorded is never
   released. A store whose `opencode.db` is gone is skipped without degrading
   the source.
-- A complete pass runs on every refresher tick (`poll_interval_secs`, 30
-  seconds in the shipped configuration). A `done` folder or shared session
+- A complete pass runs on every 30-second refresher tick. A `done` folder or shared session
   can therefore normally be erased about two to three minutes after its
   `done_at_ms`.
 - `{watermark_ms: null}` means at least one required watermark is missing:

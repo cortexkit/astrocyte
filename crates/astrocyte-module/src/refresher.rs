@@ -103,8 +103,11 @@ use rusqlite::{params, Transaction};
 
 use crate::{
     config,
-    state::{self, now_ms as current_time_ms, SharedState},
+    state::{now_ms as current_time_ms, SharedState},
 };
+
+#[cfg(test)]
+use crate::state;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCursor {
@@ -247,72 +250,18 @@ pub struct DrainOutcome {
     pub high_water_ordinal: Option<i64>,
 }
 
-pub fn hydrate_startup(state: &Arc<SharedState>) -> Result<(), String> {
-    reload_config(state, state::user_config_path())?;
+pub fn hydrate_startup(state: &SharedState) {
+    state.use_production_cadence();
+    crate::bus_publications::publish_watermark(state);
     // Runs on a blocking thread before serving starts; a failure only leaves
     // `usage.cache.steps` reading the store.
     state.rebuild_recent_steps();
-    Ok(())
 }
 
-/// Exercise retention/refusal for invalid startup bytes, not successful publication.
-#[cfg(any(test, feature = "test-support"))]
-pub fn reject_startup_bytes_for_test(
-    state: &Arc<SharedState>,
-    contents: &[u8],
+pub(crate) fn commit_desired(
+    state: &SharedState,
+    desired: config::DesiredContent,
 ) -> Result<(), String> {
-    match config::decode_bytes(contents) {
-        Ok(_) => Err("test fixture unexpectedly decoded".into()),
-        Err(error) => retain_committed_generation_or_refuse_seed(state, error.to_string()),
-    }
-}
-
-fn retain_committed_generation_or_refuse_seed(
-    state: &Arc<SharedState>,
-    failure: String,
-) -> Result<(), String> {
-    state.mark_config_degraded(failure.clone());
-    if state.has_committed_desired_generation() {
-        log_config_retained(&failure);
-        Ok(())
-    } else {
-        Err(format!(
-            "startup desired configuration unavailable with no committed generation: {failure}"
-        ))
-    }
-}
-
-/// `resolved_path` is injected so a test can drive the production arms with a
-/// temp file and without touching process environment; production passes
-/// `state::user_config_path()`.
-fn reload_config(
-    state: &Arc<SharedState>,
-    resolved_path: Result<std::path::PathBuf, String>,
-) -> Result<(), String> {
-    // An unresolvable path is not a missing file: Missing publishes
-    // intentional-empty as a new generation, which is only correct when the
-    // operator removed the file. Every failure arm below goes through
-    // retain_committed_generation_or_refuse_seed, never straight to Err. An
-    // early `?` here used to exit the daemon on a malformed or unreadable file
-    // even when a committed generation existed to serve -- the retain arm was
-    // written, tested through a helper, and reached by nothing on the
-    // production path. The lint that reported it dead was the only witness.
-    let path = match resolved_path {
-        Ok(path) => path,
-        Err(error) => return retain_committed_generation_or_refuse_seed(state, error),
-    };
-    let desired = match config::classify_read_result(std::fs::read(path)) {
-        config::ConfigReadOutcome::Contents(contents) => match config::decode_bytes(&contents) {
-            Ok(desired) => desired,
-            Err(error) => {
-                return retain_committed_generation_or_refuse_seed(state, error.to_string())
-            }
-        },
-        config::ConfigReadOutcome::Missing => config::intentional_empty(),
-        config::ConfigReadOutcome::Unreadable(error) => {
-            return retain_committed_generation_or_refuse_seed(state, error.to_string())
-        }
-    };
     let now_ms = current_time_ms();
     let generation = state.ordered_write(|tx| publish_desired_transaction(tx, &desired, now_ms))?;
     state.publish_desired(
@@ -2650,7 +2599,7 @@ mod loop_tests {
 // cortexkit-log prefixes component targets with the supervised module id.
 // Keep these emission boundaries callable so tests exercise the actual events.
 pub fn log_config_retained(failure: &str) {
-    tracing::warn!(target: "config", %failure, "desired configuration unavailable; retaining committed generation");
+    tracing::warn!(target: "config", %failure, "settings refused; retaining current configuration");
 }
 
 /// `degraded` is whether the failure was also recorded durably in the

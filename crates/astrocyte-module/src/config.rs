@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub use astrocyte_core::store::MODULE_ID as DEFAULT_MODULE_ID;
 
+pub(crate) const PRODUCTION_POLL_INTERVAL_SECS: u64 = 30;
 pub(crate) const MAX_POLL_INTERVAL_SECS: u64 = 2_305_843_009_213_693;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,6 +13,42 @@ pub(crate) const MAX_POLL_INTERVAL_SECS: u64 = 2_305_843_009_213_693;
 pub struct AstrocyteConfig {
     pub poll_interval_secs: u64,
     pub harness_ingest: HarnessIngest,
+}
+
+// Settings layers can omit members with defaults. Stored generations use the
+// separate, complete types above and below, including the internal cadence.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Settings {
+    harness_ingest: IngestSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct IngestSettings {
+    enabled: bool,
+    exclude: Vec<String>,
+}
+
+impl Default for IngestSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            exclude: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    fn into_desired(self) -> Result<DesiredContent, ConfigError> {
+        canonicalize(AstrocyteConfig {
+            poll_interval_secs: PRODUCTION_POLL_INTERVAL_SECS,
+            harness_ingest: HarnessIngest {
+                enabled: self.harness_ingest.enabled,
+                exclude: self.harness_ingest.exclude,
+            },
+        })
+    }
 }
 
 /// Every producer `harness_ingest.exclude` may name, by its `source_runtime`
@@ -65,10 +102,7 @@ impl HarnessIngest {
         let mut seen = std::collections::BTreeSet::new();
         for key in &self.exclude {
             if !INGEST_SOURCES.contains(&key.as_str()) {
-                return Err(ConfigError::Validation(format!(
-                    "harness_ingest.exclude names unknown producer '{key}'; known producers are {}",
-                    INGEST_SOURCES.join(", ")
-                )));
+                return Err(ConfigError::UnknownProducer(key.clone()));
             }
             if !seen.insert(key.as_str()) {
                 return Err(ConfigError::Validation(format!(
@@ -77,11 +111,7 @@ impl HarnessIngest {
             }
         }
         if !self.enabled && !self.exclude.is_empty() {
-            return Err(ConfigError::Validation(
-                "harness_ingest.enabled is false but harness_ingest.exclude is not empty; \
-                 with ingestion off there is nothing to exclude"
-                    .into(),
-            ));
+            return Err(ConfigError::ContradictoryIngest);
         }
         Ok(())
     }
@@ -129,6 +159,32 @@ pub enum ConfigError {
     Decode(String),
     Validation(String),
     Canonical(String),
+    UnknownMember(String),
+    UnknownProducer(String),
+    ContradictoryIngest,
+}
+
+const CONTRADICTORY_INGEST: &str = "harness_ingest.enabled is false but harness_ingest.exclude is not empty; with ingestion off there is nothing to exclude";
+
+impl ConfigError {
+    /// Settings refusals travel over the daemon connection. Invalid documents
+    /// can contain arbitrary strings even though no supported setting is secret.
+    pub(crate) fn settings_reason(&self) -> String {
+        match self {
+            Self::Syntax(_) => "settings are not valid JSON with optional comments".into(),
+            Self::Decode(_) => {
+                "settings must be an object containing only the supported fields and types".into()
+            }
+            Self::Validation(reason) => reason.clone(),
+            Self::Canonical(_) => "settings could not be prepared for storage".into(),
+            Self::UnknownMember(name) if name == "poll_interval_secs" => {
+                "poll_interval_secs is no longer a setting".into()
+            }
+            Self::UnknownMember(_) => "settings contain an unknown member".into(),
+            Self::UnknownProducer(_) => "harness_ingest.exclude names an unknown producer".into(),
+            Self::ContradictoryIngest => CONTRADICTORY_INGEST.into(),
+        }
+    }
 }
 
 impl std::fmt::Display for ConfigError {
@@ -138,6 +194,13 @@ impl std::fmt::Display for ConfigError {
             | Self::Decode(message)
             | Self::Validation(message)
             | Self::Canonical(message) => write!(f, "{message}"),
+            Self::UnknownMember(name) => write!(f, "desired root contains unknown member '{name}'"),
+            Self::UnknownProducer(key) => write!(
+                f,
+                "harness_ingest.exclude names unknown producer '{key}'; known producers are {}",
+                INGEST_SOURCES.join(", ")
+            ),
+            Self::ContradictoryIngest => f.write_str(CONTRADICTORY_INGEST),
         }
     }
 }
@@ -168,41 +231,48 @@ pub(crate) fn decode_harness_ingest_column(
 
 /// Reject invalid source encoding before any syntax or semantic work begins.
 pub fn decode_bytes(contents: &[u8]) -> Result<DesiredContent, ConfigError> {
-    let contents = std::str::from_utf8(contents)
-        .map_err(|error| ConfigError::Decode(format!("desired content is not UTF-8: {error}")))?;
-    decode(contents)
+    decode_document(contents).map(|(_, desired)| desired)
 }
 
-/// Decode, validate, canonicalize, and identify one desired document.
-pub fn decode(contents: &str) -> Result<DesiredContent, ConfigError> {
+/// Keep the submitted values for layer attribution, separately from the
+/// decoded settings whose defaults have already been filled in.
+pub(crate) fn decode_document(
+    contents: &[u8],
+) -> Result<(serde_json::Value, DesiredContent), ConfigError> {
+    let contents = std::str::from_utf8(contents)
+        .map_err(|error| ConfigError::Decode(format!("desired content is not UTF-8: {error}")))?;
     let json = subc_jsonc::jsonc_to_json(contents).map_err(ConfigError::Syntax)?;
     let value: serde_json::Value =
         serde_json::from_str(&json).map_err(|error| ConfigError::Syntax(error.to_string()))?;
     validate_closed_shape(&value)?;
     // Deserialize the original JSON too: serde's struct visitor sees duplicate
     // members that a Value map would already have collapsed.
-    let decoded =
+    let decoded: Settings =
         serde_json::from_str(&json).map_err(|error| ConfigError::Decode(error.to_string()))?;
-    canonicalize(decoded)
+    Ok((value, decoded.into_desired()?))
+}
+
+pub(crate) fn decode_view(value: serde_json::Value) -> Result<DesiredContent, ConfigError> {
+    validate_closed_shape(&value)?;
+    let decoded: Settings =
+        serde_json::from_value(value).map_err(|error| ConfigError::Decode(error.to_string()))?;
+    decoded.into_desired()
 }
 
 fn validate_closed_shape(value: &serde_json::Value) -> Result<(), ConfigError> {
-    const MEMBERS: [&str; 2] = ["poll_interval_secs", "harness_ingest"];
     let object = value
         .as_object()
         .ok_or_else(|| ConfigError::Decode("desired root must be an object".into()))?;
-    if let Some(unknown) = object
-        .keys()
-        .find(|member| !MEMBERS.contains(&member.as_str()))
-    {
-        return Err(ConfigError::Decode(format!(
-            "desired root contains unknown member '{unknown}'"
-        )));
+    if let Some(unknown) = object.keys().find(|member| *member != "harness_ingest") {
+        return Err(ConfigError::UnknownMember(unknown.clone()));
     }
-    if let Some(missing) = MEMBERS.iter().find(|member| !object.contains_key(**member)) {
-        return Err(ConfigError::Decode(format!(
-            "desired root is missing member '{missing}'"
-        )));
+    if object
+        .get("harness_ingest")
+        .is_some_and(|ingest| !ingest.is_object())
+    {
+        return Err(ConfigError::Decode(
+            "harness_ingest must be an object".into(),
+        ));
     }
     Ok(())
 }
@@ -222,12 +292,12 @@ pub(crate) fn canonicalize(config: AstrocyteConfig) -> Result<DesiredContent, Co
     })
 }
 
-pub fn intentional_empty() -> DesiredContent {
+pub fn default_desired() -> DesiredContent {
     canonicalize(AstrocyteConfig {
-        poll_interval_secs: 60,
+        poll_interval_secs: PRODUCTION_POLL_INTERVAL_SECS,
         harness_ingest: HarnessIngest::all_on(),
     })
-    .expect("the closed intentional-empty value is valid")
+    .expect("the default desired settings are valid")
 }
 
 fn validate_config(config: &AstrocyteConfig) -> Result<(), ConfigError> {
@@ -253,37 +323,29 @@ fn validate_poll_interval(value: u64) -> Result<(), ConfigError> {
 mod tests {
     use super::*;
 
-    /// The `harness_ingest` member with every producer on. Every test document
-    /// carries it, because the document is closed and the member is required.
+    /// Explicit settings with every producer on.
     const INGEST_ON: &str = r#"{"enabled":true,"exclude":[]}"#;
 
-    fn empty() -> String {
-        format!(
-            r#"{{
-        "poll_interval_secs": 60,
-        "harness_ingest": {INGEST_ON}
-    }}"#
-        )
+    fn decode(contents: &str) -> Result<DesiredContent, ConfigError> {
+        decode_bytes(contents.as_bytes())
     }
 
     #[test]
     fn desired_jsonc_comments_and_trailing_commas_are_accepted() {
         let desired = decode(&format!(
             r#"{{
-                // Set the metering cadence in seconds.
-                "poll_interval_secs": 60,
+                // Read usage from every source.
                 "harness_ingest": {INGEST_ON},
             }}"#
         ))
         .unwrap();
-        assert_eq!(desired.config.poll_interval_secs, 60);
+        assert_eq!(desired.config.poll_interval_secs, 30);
     }
 
     #[test]
     fn catalog_file_is_rejected_as_an_unknown_member() {
         let error = decode(&format!(
             r#"{{
-                "poll_interval_secs": 60,
                 "catalog_file": null,
                 "harness_ingest": {INGEST_ON}
             }}"#
@@ -299,7 +361,6 @@ mod tests {
     fn retired_thalamus_connection_file_is_refused_by_name() {
         let error = decode(&format!(
             r#"{{
-                "poll_interval_secs": 60,
                 "thalamus_connection_file": null,
                 "harness_ingest": {INGEST_ON}
             }}"#
@@ -307,9 +368,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error,
-            ConfigError::Decode(
-                "desired root contains unknown member 'thalamus_connection_file'".into()
-            )
+            ConfigError::UnknownMember("thalamus_connection_file".into())
         );
     }
 
@@ -320,7 +379,6 @@ mod tests {
     fn retired_broca_connection_file_is_refused_by_name() {
         let error = decode(&format!(
             r#"{{
-                "poll_interval_secs": 60,
                 "broca_connection_file": null,
                 "harness_ingest": {INGEST_ON}
             }}"#
@@ -328,19 +386,18 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error,
-            ConfigError::Decode(
-                "desired root contains unknown member 'broca_connection_file'".into()
-            )
+            ConfigError::UnknownMember("broca_connection_file".into())
         );
     }
 
     #[test]
     fn retired_fusiform_and_quota_connection_files_are_refused_by_name() {
         for member in ["fusiform_connection_file", "qta_connection_file"] {
-            let document = empty().replacen('{', &format!(r#"{{"{member}":null,"#), 1);
+            let document =
+                with_ingest(INGEST_ON).replacen('{', &format!(r#"{{"{member}":null,"#), 1);
             assert_eq!(
                 decode(&document).unwrap_err(),
-                ConfigError::Decode(format!("desired root contains unknown member '{member}'"))
+                ConfigError::UnknownMember(member.into())
             );
         }
     }
@@ -348,39 +405,38 @@ mod tests {
     #[test]
     fn unknown_and_duplicate_members_are_rejected_before_canonicalization() {
         assert!(decode(&format!(
-            r#"{{"poll_interval_secs":60,"harness_ingest":{INGEST_ON},"future":null}}"#
+            r#"{{"harness_ingest":{INGEST_ON},"future":null}}"#
         ))
         .is_err());
         let error = decode(&format!(
-            r#"{{"poll_interval_secs":60,"poll_interval_secs":30,"harness_ingest":{INGEST_ON}}}"#
+            r#"{{"harness_ingest":{INGEST_ON},"harness_ingest":{INGEST_ON}}}"#
         ))
         .unwrap_err();
         assert!(error.to_string().contains("duplicate field"));
     }
 
     #[test]
-    fn required_members_and_value_bounds_are_enforced() {
-        assert!(decode(r#"{"poll_interval_secs":60}"#).is_err());
-        assert!(decode(&format!(
-            r#"{{"poll_interval_secs":0,"harness_ingest":{INGEST_ON}}}"#
-        ))
-        .is_err());
+    fn poll_interval_is_no_longer_a_setting() {
+        assert_eq!(
+            decode(r#"{"poll_interval_secs":30}"#).unwrap_err(),
+            ConfigError::UnknownMember("poll_interval_secs".into())
+        );
     }
 
     #[test]
     fn canonical_content_is_stable() {
-        let desired = decode(&empty()).unwrap();
-        assert_eq!(desired.config, intentional_empty().config);
+        let desired = decode(&with_ingest(INGEST_ON)).unwrap();
+        assert_eq!(desired.config, default_desired().config);
         assert_eq!(
             String::from_utf8(desired.canonical_bytes).unwrap(),
-            r#"{"harness_ingest":{"enabled":true,"exclude":[]},"poll_interval_secs":60}"#
+            r#"{"harness_ingest":{"enabled":true,"exclude":[]},"poll_interval_secs":30}"#
         );
     }
 
     /// A document with the supplied JSON inserted verbatim as its
     /// `harness_ingest` member.
     fn with_ingest(ingest: &str) -> String {
-        format!(r#"{{"poll_interval_secs":60,"harness_ingest":{ingest}}}"#)
+        format!(r#"{{"harness_ingest":{ingest}}}"#)
     }
 
     #[test]
@@ -437,12 +493,16 @@ mod tests {
     }
 
     #[test]
-    fn a_document_without_the_ingest_member_is_refused_by_name() {
-        let error = decode(r#"{"poll_interval_secs":60}"#).unwrap_err();
-        assert_eq!(
-            error,
-            ConfigError::Decode("desired root is missing member 'harness_ingest'".into())
-        );
+    fn omitted_members_inherit_the_schema_defaults() {
+        let default = default_desired();
+        for document in [
+            "{}",
+            &with_ingest("{}"),
+            &with_ingest(r#"{"enabled":true}"#),
+            &with_ingest(r#"{"exclude":[]}"#),
+        ] {
+            assert_eq!(decode(document).unwrap(), default);
+        }
     }
 
     #[test]
@@ -454,17 +514,6 @@ mod tests {
         .unwrap_err();
         assert!(
             error.to_string().contains("unknown field `include`"),
-            "{error}"
-        );
-        // Both nested members are required; neither has a default.
-        let error = decode(&with_ingest(r#"{"enabled":true}"#)).unwrap_err();
-        assert!(
-            error.to_string().contains("missing field `exclude`"),
-            "{error}"
-        );
-        let error = decode(&with_ingest(r#"{"exclude":[]}"#)).unwrap_err();
-        assert!(
-            error.to_string().contains("missing field `enabled`"),
             "{error}"
         );
         // A repeated nested member would otherwise let the second win.
@@ -480,6 +529,7 @@ mod tests {
         assert!(decode(&with_ingest(r#"{"enabled":"yes","exclude":[]}"#)).is_err());
         assert!(decode(&with_ingest(r#"{"enabled":true,"exclude":"pi"}"#)).is_err());
         assert!(decode(&with_ingest("null")).is_err());
+        assert!(decode(&with_ingest("[true, []]")).is_err());
     }
 
     /// NULL is a generation committed before the store had the column. It

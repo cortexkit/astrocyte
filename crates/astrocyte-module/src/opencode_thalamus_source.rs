@@ -2837,9 +2837,11 @@ mod tests {
         f.call(ONE, Layout::V2, "one", true, CREATED);
         f.declare(vec![f.entry(ONE, true)]);
         f.tick(T0);
-        let config = f.temp.path().join("astrocyte.jsonc");
-        fs::write(&config,r#"{"poll_interval_secs":30,"harness_ingest":{"enabled":true,"exclude":["opencode-thalamus"]}}"#).unwrap();
-        crate::refresher::reload_config(&f.state, Ok(config)).unwrap();
+        crate::managed_settings::apply(
+            &f.state,
+            serde_json::json!({"harness_ingest":{"enabled":true,"exclude":[SOURCE_KEY]}}),
+        )
+        .unwrap();
         f.call(ONE, Layout::V2, "two", true, CREATED);
         f.tick(T0 + TICK);
         assert_eq!(f.refs(), vec!["one".to_string()]);

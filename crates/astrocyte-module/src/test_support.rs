@@ -295,8 +295,7 @@ pub fn output_within(command: &mut Command, what: &str) -> Output {
 // Binary tests use the same fixtures and loop hooks as the library tests.
 pub use crate::refresher::{
     hold_pricing_pass_for_test, log_capacity_failed, log_config_retained, log_pricing_failed,
-    log_producer_drain_failed, reject_startup_bytes_for_test, start_refresher,
-    start_refresher_with_opencode,
+    log_producer_drain_failed, start_refresher, start_refresher_with_opencode,
 };
 pub use crate::state::{leased_test_state, test_state};
 

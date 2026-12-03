@@ -1045,9 +1045,11 @@ mod tests {
         f.call(SESSION, "one", true);
         f.declare(vec![f.root(SESSION, false)]);
         f.tick(100);
-        let config = f.temp.path().join("astrocyte.jsonc");
-        fs::write(&config, json!({"poll_interval_secs":30,"harness_ingest":{"enabled":true,"exclude":[SOURCE_KEY]}}).to_string()).unwrap();
-        crate::refresher::reload_config(&f.state, Ok(config)).unwrap();
+        crate::managed_settings::apply(
+            &f.state,
+            json!({"harness_ingest":{"enabled":true,"exclude":[SOURCE_KEY]}}),
+        )
+        .unwrap();
         f.call(SESSION, "two", true);
         fs::write(&f.roots, b"{").unwrap();
         f.tick(200);

@@ -12,6 +12,7 @@ pub mod config;
 mod event_wakes;
 mod fusiform_client;
 mod harness_paths;
+pub mod managed_settings;
 #[cfg(test)]
 mod multiplier_report_vectors_tests;
 pub mod ops;

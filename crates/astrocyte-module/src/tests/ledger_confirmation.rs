@@ -12,6 +12,7 @@ impl ConfirmationRig {
         let state = Arc::new(test_state());
         let daemon = FakeDaemon::start().await;
         let handler = AstrocyteHandler {
+            module_id: DEFAULT_MODULE_ID.into(),
             shutdown: None,
             state: Arc::clone(&state),
             routes: RouteBinds::default(),

@@ -34,8 +34,8 @@ ck module status astrocyte --json   # checks the running module
 ck upgrade                         # upgrades managed CortexKit components
 ```
 
-No settings file or OS permissions are required. A missing
-`~/.config/cortexkit/astrocyte.jsonc` is a valid empty configuration. Fusiform
+No settings file or OS permissions are required. Change usage sources in
+**Spending Tracker** in CortexKit Settings. Fusiform
 is the only peer needed for pricing. Insula, the vault, Colliculus and the
 attribution publishers are optional. To import subscription plan tiers, give
 astrocyte's vault identity (`reserved:astrocyte`) a `list` grant on the
@@ -88,7 +88,7 @@ ZIPs and SHA-256 sidecars from the workflow run's artifacts, including
 - [Harness readers](docs/harness-readers.md): where each harness store is found and what one event is.
 - [Module surface](docs/module-surface.md): the served operations and the peer calls.
 - [Money ingest](docs/money-ingest.md): caller corrections and statement attribution.
-- [Configuration](docs/configuration.md): the desired configuration file.
+- [Configuration](docs/configuration.md): daemon-managed Spending Tracker settings.
 - [Operations](docs/operations.md): subscriptions, repricing, basis corrections and multiplier recomputes.
 - [CONTRIBUTING.md](CONTRIBUTING.md): contribution workflow and verification.
 - [SECURITY.md](SECURITY.md): private reporting and the local threat model.

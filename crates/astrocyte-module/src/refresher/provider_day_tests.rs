@@ -41,7 +41,7 @@ fn day_heads(state: &SharedState) -> Vec<serde_json::Value> {
 fn provider_day_retains_extra_pool_duration_for_same_instant_conflicts() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     add_vault_plan(&state, "fixture:acct", Some("acct"), "pro_20x");

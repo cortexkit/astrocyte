@@ -1267,18 +1267,15 @@ mod multiplier_stage_tests {
     }
 
     const DESIRED: &str = r#"{
-        "poll_interval_secs": 60,
         "harness_ingest": {"enabled": true, "exclude": []}
     }"#;
 
-    fn publish_desired(state: &Arc<SharedState>, directory: &tempfile::TempDir) {
-        publish_document(state, directory, DESIRED);
+    fn publish_desired(state: &SharedState) {
+        publish_document(state, DESIRED);
     }
 
-    fn publish_document(state: &Arc<SharedState>, directory: &tempfile::TempDir, document: &str) {
-        let path = directory.path().join("astrocyte.jsonc");
-        std::fs::write(&path, document).unwrap();
-        reload_config(state, Ok(path)).unwrap();
+    fn publish_document(state: &SharedState, document: &str) {
+        crate::managed_settings::apply(state, serde_json::from_str(document).unwrap()).unwrap();
     }
 
     #[test]
@@ -1293,7 +1290,7 @@ mod multiplier_stage_tests {
                 r#""harness_ingest": {"enabled": true, "exclude": []}"#,
                 &format!(r#""harness_ingest": {ingest}"#),
             );
-            publish_document(&state, &directory, &document);
+            publish_document(&state, &document);
             let fusiform = FakeFusiform::new(false);
             install_catalog(&state, &fusiform);
             seed_usage(&state);
@@ -1423,7 +1420,7 @@ mod multiplier_stage_tests {
         for served in [true, false] {
             let directory = tempfile::tempdir().unwrap();
             let state = Arc::new(state::leased_test_state(&directory));
-            publish_desired(&state, &directory);
+            publish_desired(&state);
             seed_usage(&state);
             let fusiform = FakeFusiform::new(false);
             if served {
@@ -1459,7 +1456,7 @@ mod multiplier_stage_tests {
         for declared in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let state = Arc::new(state::leased_test_state(&directory));
-            publish_desired(&state, &directory);
+            publish_desired(&state);
             seed_usage(&state);
             state.ordered_write(|tx| {
                 tx.execute("INSERT INTO measurement (event_key,role,unit,kind,source,quantity_units,quantity_exponent)
@@ -1491,7 +1488,7 @@ mod multiplier_stage_tests {
         for missing_lifetime in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let state = Arc::new(state::leased_test_state(&directory));
-            publish_desired(&state, &directory);
+            publish_desired(&state);
             seed_usage(&state);
             state
                 .ordered_write(|tx| {
@@ -1551,7 +1548,7 @@ mod multiplier_stage_tests {
     fn unit_billing_multiplier_day_ignores_non_token_catalog_rates() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         seed_usage(&state);
         let fusiform = FakeFusiform::new(false);
         fusiform.unit_billing.store(true, Ordering::SeqCst);
@@ -1597,7 +1594,7 @@ mod multiplier_stage_tests {
     fn a_day_that_failed_until_midnight_is_recorded_on_a_later_tick() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(true);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -1620,7 +1617,7 @@ mod multiplier_stage_tests {
     fn a_day_eight_days_back_is_never_attempted_automatically() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(true);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -1650,7 +1647,7 @@ mod multiplier_stage_tests {
     fn two_missed_days_are_recorded_oldest_first() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -1672,7 +1669,7 @@ mod multiplier_stage_tests {
     fn stale_multiplier_day_is_superseded_once_when_late_usage_drains() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -1736,7 +1733,7 @@ mod multiplier_stage_tests {
     fn pending_sources_skip_multiplier_usage_capture_on_each_tick() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -1764,7 +1761,7 @@ mod multiplier_stage_tests {
         let run = |last_success| {
             let directory = tempfile::tempdir().unwrap();
             let state = Arc::new(state::leased_test_state(&directory));
-            publish_desired(&state, &directory);
+            publish_desired(&state);
             let fusiform = FakeFusiform::new(false);
             install_catalog(&state, &fusiform);
             seed_usage_with_scope(&state, true, Some(10080), None);
@@ -1789,7 +1786,7 @@ mod multiplier_stage_tests {
     fn the_day_waits_for_active_sources_and_includes_their_late_usage() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -1838,7 +1835,7 @@ mod multiplier_stage_tests {
         for drained in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let state = Arc::new(state::leased_test_state(&directory));
-            publish_desired(&state, &directory);
+            publish_desired(&state);
             let fusiform = FakeFusiform::new(false);
             install_catalog(&state, &fusiform);
             seed_usage(&state);
@@ -1890,7 +1887,7 @@ mod multiplier_stage_tests {
     fn recompute_creates_a_missing_day_without_supersedes_and_refuses_unknown_provider() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -1919,7 +1916,7 @@ mod multiplier_stage_tests {
     fn recompute_rechecks_even_an_existing_days_sources() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -2002,7 +1999,7 @@ mod multiplier_stage_tests {
         );
         assert_eq!(fusiform.plan_calls.load(Ordering::SeqCst), 7);
 
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         assert_eq!(state.desired_generation(), 4);
         stage.tick(&state, false, NOW);
         stage.tick(&state, false, NOW + 60_000);
@@ -2041,13 +2038,13 @@ mod multiplier_stage_tests {
         }
         let state = Arc::new(state::leased_test_state(&directory));
         assert_eq!(state.desired_generation(), 3);
+        assert_eq!(state.desired_config().poll_interval_secs, 45);
         assert_eq!(
-            state.desired_config(),
-            config::decode(
-                r#"{"poll_interval_secs":45,"harness_ingest":{"enabled":true,"exclude":["omp"]}}"#
-            )
-            .unwrap()
-            .config
+            state.desired_config().harness_ingest,
+            config::HarnessIngest {
+                enabled: true,
+                exclude: vec!["omp".into()],
+            }
         );
         state.with_conn(|conn| {
             let stored: (Vec<u8>, String) = conn.query_row("SELECT canonical_bytes,subscription_multiplier FROM desired_config WHERE id=1", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
@@ -2055,11 +2052,11 @@ mod multiplier_stage_tests {
             assert!(astrocyte_core::vault_plan::at(conn, 1).unwrap().is_empty());
             Ok(())
         }).unwrap();
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         assert_eq!(state.desired_generation(), 4);
         state.with_conn(|conn| {
             let stored: (Vec<u8>, Option<String>) = conn.query_row("SELECT canonical_bytes,subscription_multiplier FROM desired_config WHERE id=1", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-            assert_eq!(stored, (config::intentional_empty().canonical_bytes, None));
+            assert_eq!(stored, (config::default_desired().canonical_bytes, None));
             Ok(())
         }).unwrap();
     }
@@ -2071,7 +2068,7 @@ mod multiplier_stage_tests {
     fn a_failed_day_is_retried_until_it_is_recorded_once() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(true);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -2124,7 +2121,7 @@ mod multiplier_stage_tests {
 
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -2195,7 +2192,7 @@ mod multiplier_stage_tests {
     fn dated_plan_backoff_is_timed_from_the_refusal_not_the_tick_start() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -2252,7 +2249,7 @@ mod multiplier_stage_tests {
     fn a_pending_catalog_defers_the_day_instead_of_failing_it() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         seed_usage(&state);
         let fusiform = FakeFusiform::new(false);
         let mut stage = MultiplierStage::new(Some(fusiform.clone()));
@@ -2273,7 +2270,7 @@ mod multiplier_stage_tests {
     fn an_unreadable_catalog_writes_no_row_until_it_reads_cleanly() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         fusiform.unrecognized_key.store(true, Ordering::SeqCst);
         install_catalog(&state, &fusiform);
@@ -2329,7 +2326,7 @@ mod multiplier_stage_tests {
     fn no_catalog_coverage_still_writes_the_row_with_unpriced_tokens() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         fusiform.uncovered.store(true, Ordering::SeqCst);
@@ -2460,7 +2457,7 @@ mod multiplier_stage_tests {
     fn provider_day_uses_valid_closer_after_stale_midnight_sample() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         add_vault_plan(&state, "fixture:acct", Some("acct"), "pro_20x");
@@ -2511,7 +2508,7 @@ mod multiplier_stage_tests {
     fn provider_day_counts_named_and_extra_pool_once_for_same_id() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -2529,7 +2526,7 @@ mod multiplier_stage_tests {
     fn provider_day_discloses_conflicting_alias_readings_without_losing_other_pools() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -2562,7 +2559,7 @@ mod multiplier_stage_tests {
     fn provider_day_records_valid_pool_alongside_zero_minute_pool() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -2579,7 +2576,7 @@ mod multiplier_stage_tests {
     fn provider_day_waits_for_delayed_first_vault_plan() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_final_hour(&state, false);
@@ -2628,7 +2625,7 @@ mod multiplier_stage_tests {
     fn recompute_rejects_future_day_and_preserves_latest() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -2747,7 +2744,7 @@ mod multiplier_stage_tests {
     fn a_recompute_supersedes_the_day_and_the_report_serves_it() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);
@@ -2842,7 +2839,7 @@ mod multiplier_stage_tests {
     fn a_refused_recompute_leaves_the_store_unchanged() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
         seed_usage(&state);

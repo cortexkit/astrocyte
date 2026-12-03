@@ -83,7 +83,7 @@ transaction as the good calls and the cursor, and coverage counts them.
 
 ## Refresher loop
 
-`start_refresher` runs one OS thread. A full tick, every `poll_interval_secs`:
+`start_refresher` runs one OS thread. A full tick runs every 30 seconds:
 
 1. Connect to fusiform after registration and learn its history boundary from
    `catalog.status`. Until then, pricing waits and calls stay queued.
@@ -177,12 +177,11 @@ reply. EOF and GOODBYE exit 0. On Unix, SIGTERM stops cleanly and then re-raises
 
 ## Configuration
 
-The closed JSONC config has two required members, detailed in
-[configuration](docs/configuration.md). Config and binary deploy together;
-unknown or missing members fail decoding. Accepted files become stored
-generations. An invalid first file refuses startup; later failures retain the
-committed generation and degrade health. `ck-astrocyte --check-config <path>`
-validates a file offline. The multiplier reads no settings.
+The daemon owns [Spending Tracker settings](docs/configuration.md). Astrocyte
+starts from the stored generation or defaults without waiting for the daemon
+to deliver settings. It commits changed views live; a refused view leaves the
+current settings intact and degrades health. `ck-astrocyte --check-config <path>`
+validates a settings file offline. The multiplier reads no settings.
 
 ## Served operations
 

@@ -27,14 +27,14 @@ fn check_config_accepts_only_the_remaining_members() {
     let home = directory.path().join("home");
     std::fs::create_dir(&home).unwrap();
     let config = directory.path().join("astrocyte.jsonc");
-    const VALID: &str =
-        r#"{"poll_interval_secs":30,"harness_ingest":{"enabled":true,"exclude":[]}}"#;
+    const VALID: &str = r#"{"harness_ingest":{"enabled":true,"exclude":[]}}"#;
     for (member, value) in [
         (
             "subscription_multiplier",
             r#"{"api_twins":{},"plan_price_overrides":{},"quota_providers":{}}"#,
         ),
         ("reasoning_billed_as_output", "[]"),
+        ("poll_interval_secs", "30"),
     ] {
         let document = VALID.replacen('{', &format!(r#"{{"{member}":{value},"#), 1);
         std::fs::write(&config, document).unwrap();
@@ -61,7 +61,7 @@ fn check_config_accepts_only_the_remaining_members() {
     std::fs::remove_file(&config).unwrap();
     let output = check_config(&config, &home);
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("intentional empty"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("the defaults apply"));
     assert!(entries_under(&home).is_empty());
 }
 
@@ -73,7 +73,7 @@ fn check_config_rejects_removed_claude_workers_source() {
     let config = directory.path().join("astrocyte.jsonc");
     std::fs::write(
         &config,
-        r#"{"poll_interval_secs":30,"harness_ingest":{"enabled":true,"exclude":["claude-code-workers"]}}"#,
+        r#"{"harness_ingest":{"enabled":true,"exclude":["claude-code-workers"]}}"#,
     )
     .unwrap();
     let output = check_config(&config, &home);

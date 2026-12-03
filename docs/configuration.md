@@ -1,16 +1,16 @@
 # Configuration
 
-This guide covers the desired configuration file that `ck-astrocyte` reads at
-startup: where it lives, every member, how to check it before a restart, and
-how to undo a change. The decoder is `crates/astrocyte-module/src/config.rs`;
-`docs/prod-config/astrocyte-v2.jsonc` is a complete, commented example.
+Edit **Spending Tracker** in the CortexKit desktop app's Settings page. The
+CortexKit daemon owns the settings file and delivers complete settings views
+to Astrocyte. [The production example](prod-config/astrocyte-v2.jsonc) shows
+the file format.
 
 ## Where the file lives
 
 `<config home>/cortexkit/astrocyte.jsonc`, where the config home is
-`XDG_CONFIG_HOME`, else `~/.config`. If neither variable resolves to an
-absolute path, astrocyte does not guess: it treats the file as unreadable
-(see the table below).
+`XDG_CONFIG_HOME` if set, otherwise `~/.config` on Unix or `%APPDATA%` on Windows
+(falling back to `%USERPROFILE%\AppData\Roaming`). Only the user layer is
+supported. Astrocyte declares the path but never opens it when serving.
 
 ## Check a file before you use it
 
@@ -20,34 +20,28 @@ ck-astrocyte --check-config /path/to/astrocyte.jsonc
 
 This decodes and validates the file without opening the store, connecting to
 subc or touching the network. It exits 0 when the file is valid, and when the
-file does not exist (it then prints that a missing file is treated as the
-intentional empty configuration). It exits non-zero with the reason when the
+file does not exist (it then prints that the defaults apply without user
+settings). It exits non-zero with the reason when the
 file cannot be read or decoded. Tests:
 `check_config_accepts_only_the_remaining_members`,
 `check_config_names_each_harness_ingest_refusal`.
 
 ## When a change takes effect
 
-The file is read once, at startup (`hydrate_startup`). A change applies at
-the next start of the module; nothing watches the file. At startup:
+Settings take effect live when the daemon delivers a view Astrocyte accepts.
+If the content has changed, Astrocyte records it as a new configuration
+generation. The refresher uses the new ingest selection on subsequent passes.
+On startup Astrocyte uses the last stored generation, or defaults if none
+exists. It does not wait for settings delivery.
 
-| File state | Result |
-|---|---|
-| Valid | Committed as a new configuration generation when its content differs from the committed one. |
-| Missing | The intentional empty configuration is committed: poll every 60 seconds and ingest every source. |
-| Unreadable or invalid, a generation was committed before | The committed generation keeps running and health reports the configuration as degraded. |
-| Unreadable or invalid, no generation was ever committed | The module stops at startup. |
+If Astrocyte refuses a delivered view, it keeps its current settings and
+reports the reason in health. Refusals made by the daemon before delivery are
+shown in Settings and do not stop Astrocyte from serving.
 
-A missing file is not an error. Removing the file and restarting commits the
-intentional empty configuration. Test:
-`malformed_file_retains_the_committed_generation_through_the_production_path`.
-
-Configuration and binary move together. The format is closed, so a file
-written for a newer binary (an added member) is refused by an older one, and
-a file without a member a newer binary requires is refused by it. Deploy the
-binary and its matching file together, and check the file with the binary
-you are about to run. Remove the old Fusiform and insula connection-path members
-before deploying: both peers now use the daemon location supplied by the supervisor.
+Remove `poll_interval_secs` from older files. Astrocyte runs a full refresher
+tick every 30 seconds; the interval is not a setting. Old Fusiform and insula
+connection-path members are also refused: both peers use the daemon location
+supplied by the supervisor.
 
 ## Peer connections
 
@@ -57,9 +51,8 @@ handshake. Pricing waits while Fusiform's catalog is unreachable. Insula serves
 existing durable quota consumer without creating it. Bus failures retain one
 snapshot per tick; a healthy reader backs up event delivery with snapshots at
 the earlier of ten minutes or the freshness horizon minus one cadence. At the
-[production example](prod-config/astrocyte-v2.jsonc)'s 30-second cadence, the
-horizon is 120 seconds and quiet readings are refreshed after 90 seconds.
-Without a configuration file, the default cadence is 60 seconds. Events update
+[fixed 30-second cadence](#when-a-change-takes-effect), the horizon is 120 seconds
+and quiet readings are refreshed after 90 seconds. Events update
 accounts between ticks and reset freshness; empty pulls do not. A gap, a new
 epoch or a bad digest in the quota event stream triggers a full `usage.get`
 snapshot on the next tick. Capacity is advisory and never blocks spend recording.
@@ -67,15 +60,8 @@ snapshot on the next tick. Capacity is advisory and never blocks spend recording
 ## Members
 
 The root is a closed JSONC object (comments and trailing commas allowed).
-Both members, `poll_interval_secs` and `harness_ingest`, are required. An
-unknown, missing or repeated member is refused at every level.
-
-### `poll_interval_secs`
-
-Integer, at least 1. How often the refresher runs: drains, capacity recovery,
-pricing and the daily multiplier stage. A source with no successful drain
-within four intervals makes health degraded, and capacity freshness uses four
-times the capacity cadence.
+Unknown and repeated members are refused. Omitted settings use the defaults
+shown below.
 
 ### `harness_ingest`
 
@@ -134,10 +120,9 @@ are ignored, not used as a fallback.
 
 ## Reverse a change
 
-Restore the previous file, check it with `--check-config`, and restart the
-module. A start whose file differs from the committed one commits it as a new
-generation, so reverting is a forward change, not a rollback of the store.
-Ledger rows written while
+Restore the previous values in Settings. When the daemon delivers them,
+Astrocyte records them as a new generation if they differ from the current
+settings. You do not need to restart or roll back the store. Ledger rows written while
 the other configuration ran stay: an excluded source's events, historical
 unpriced rows (reprice them with
 `spend.event.reprice`; see [operations](operations.md)), and existing

@@ -2,7 +2,7 @@
 async fn bus_publications_multiplier_daily_and_recompute_match_report_bytes() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_usage(&state);
@@ -48,7 +48,7 @@ async fn bus_publications_multiplier_daily_and_recompute_match_report_bytes() {
     // Disabling ingestion does not erase historical entries from the served report.
     let mut empty: serde_json::Value = serde_json::from_str(DESIRED).unwrap();
     empty["harness_ingest"]["enabled"] = json!(false);
-    publish_document(&state, &directory, &empty.to_string());
+    publish_document(&state, &empty.to_string());
     crate::bus_publications::publish_multiplier(&state);
     assert_eq!(
         bus.multiplier.entry(key).await.unwrap().unwrap().revision,
@@ -61,7 +61,7 @@ async fn bus_publications_multiplier_daily_and_recompute_match_report_bytes() {
 async fn bus_publications_multiplier_last_eligible_matches_report() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_usage(&state);
@@ -108,7 +108,7 @@ async fn bus_publications_multiplier_last_eligible_matches_report() {
 async fn bus_publications_multiplier_startup_restores_current_pools() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_usage(&state);
@@ -249,7 +249,7 @@ async fn bus_publications_multiplier_failed_provider_keeps_its_keys_while_anothe
 async fn bus_publications_multiplier_outage_keeps_daily_and_recompute_commits() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
     seed_usage(&state);
@@ -273,7 +273,7 @@ async fn bus_publications_multiplier_outage_keeps_daily_and_recompute_commits() 
 async fn bus_publications_watermark_config_exclusion_revokes_and_reinclude_restores_key() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     state
         .ordered_write(|tx| {
             for source in ["opencode-thalamus", "thalamus-payer"] {
@@ -303,7 +303,7 @@ async fn bus_publications_watermark_config_exclusion_revokes_and_reinclude_resto
             document["harness_ingest"]["exclude"] = json!(["opencode-thalamus"]);
         }
         let before = bus.attempts();
-        publish_document(&state, &directory, &document.to_string());
+        publish_document(&state, &document.to_string());
         bus.after(before).await;
         assert!(bus
             .read_marks
@@ -312,7 +312,7 @@ async fn bus_publications_watermark_config_exclusion_revokes_and_reinclude_resto
             .unwrap()
             .is_none());
         let before = bus.attempts();
-        publish_desired(&state, &directory);
+        publish_desired(&state);
         bus.after(before).await;
         assert_eq!(
             bus.read_marks

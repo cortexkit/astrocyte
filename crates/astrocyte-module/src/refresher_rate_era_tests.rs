@@ -96,7 +96,7 @@ impl CatalogConnection for TimelineFusiform {
 fn rate_era_refresher_rereads_alias_and_twin_timelines_on_catalog_advance() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     seed_usage(&state);
     state.ordered_write(|tx| {
         tx.execute("INSERT INTO usage_event(event_id,producer,producer_ref,recorded_at_ms,provider,model,charge_basis) VALUES('twin','opencode','twin',0,'openai-codex','m','unknown')",[]).map_err(|error|error.to_string())?;
@@ -177,7 +177,7 @@ fn rate_era_refresher_rereads_alias_and_twin_timelines_on_catalog_advance() {
 fn each_model_read_gets_its_own_deadline_and_reads_continue_between_ticks() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     state
         .ordered_write(|tx| {
             for i in 0..8 {
@@ -238,7 +238,7 @@ fn each_model_read_gets_its_own_deadline_and_reads_continue_between_ticks() {
 fn a_model_fusiform_cannot_serve_waits_before_it_is_tried_again() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state, &directory);
+    publish_desired(&state);
     state
         .ordered_write(|tx| {
             for id in ["slow", "fine"] {

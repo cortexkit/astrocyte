@@ -1,12 +1,6 @@
-// ck-astrocyte v2 — production config example.
-// The desired format is closed: every member below is required, and an
-// unknown or missing member is a parse failure.
-// Config and binary move together in both directions.
+// Spending Tracker — example CortexKit user settings.
+// Unknown members are refused. Omitting a setting uses the default shown here.
 {
-  // Steady-state metering cadence. The capacity staleness horizon derives from
-  // this value (four times the cadence), so changing it moves that horizon too.
-  "poll_interval_secs": 30,
-
   // Broca needs no member: its usage is read from its own store,
   // <data home>/cortexkit/broca/run-index.db, like the harness readers'.
 

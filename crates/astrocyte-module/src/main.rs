@@ -2,13 +2,12 @@
 
 //! `ck-astrocyte`: the serving, startup, and manifest boundary for Astrocyte.
 //!
-//! Startup has one ordering rule: desired configuration is classified and
-//! hydrated before the subc connection is attempted. A malformed first
-//! configuration therefore refuses startup instead of serving a placeholder.
+//! The store supplies the initial configuration. The daemon delivers settings
+//! separately, after the module has connected.
 
 #[cfg(test)]
 use astrocyte_module::test_support;
-use astrocyte_module::{config, ops, route_reply, state, step_feed};
+use astrocyte_module::{config, managed_settings, ops, route_reply, state, step_feed};
 
 use std::{
     collections::HashMap,
@@ -29,8 +28,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use state::{now_ms, PublicProjection, SharedState};
 use subc_client_rs::{
-    async_trait, BindDecision, ConnectionEnd, HandlerOutcome, HealthReport, HealthStatus,
-    ModuleHandler, ModuleStopHandle, OperatorConfirmError, RequestClass, RequestCtx, RequestPools,
+    async_trait,
+    config::{
+        ConfigDeclareRequest, ConfigReviewReply, ConfigReviewRequest, ConfigState, ConfigView,
+    },
+    BindDecision, ConnectionEnd, HandlerOutcome, HealthReport, HealthStatus, ModuleHandler,
+    ModuleStopHandle, OperatorConfirmError, RequestClass, RequestCtx, RequestPools,
     RouteBindRequest, RouteCloseReason, RouteHandle, ServeOptions, SubcModuleError,
 };
 use subc_protocol::{
@@ -181,8 +184,7 @@ fn die_by_sigterm() -> ! {
 /// variable is set, for example under a supervisor that exports none. Joined
 /// against the working directory, that would create a second, empty ledger
 /// and its logs wherever the process was launched, and that ledger would look
-/// healthy. The config path and the BROCA store path already refuse the same
-/// case.
+/// healthy.
 fn absolute_data_home(home: std::path::PathBuf) -> Result<std::path::PathBuf, String> {
     if !home.is_absolute() {
         return Err(format!(
@@ -244,7 +246,7 @@ fn check_config(config_path: &Path, output: &mut dyn Write) -> Result<(), Module
             }),
         config::ConfigReadOutcome::Missing => writeln!(
             output,
-            "no config file is present; the daemon treats this as intentional empty"
+            "no settings file is present; with no user settings the defaults apply"
         )
         .map_err(|error| ModuleError::Message(format!("report config check: {error}"))),
         config::ConfigReadOutcome::Unreadable(error) => Err(ModuleError::Message(format!(
@@ -558,6 +560,7 @@ where
     let connection_end = Arc::new(Mutex::new(None));
     let subscriptions_stopping = tokio::sync::watch::Sender::new(false);
     let handler = AstrocyteHandler {
+        module_id: config.module_id.clone(),
         state: Arc::clone(&state),
         routes: RouteBinds::default(),
         connection_end: Arc::clone(&connection_end),
@@ -566,8 +569,8 @@ where
         #[cfg(test)]
         confirmation_required: false,
     };
-    // HELLO is sent once per connection. It declares even the peers a later
-    // reload may enable, so the daemon's manifest does not miss those calls.
+    // HELLO declares even the peers a later settings update might enable,
+    // so the daemon's manifest does not miss those calls.
     let stop_handle = ModuleStopHandle::new();
     let serving = ServeOptions::default()
         .with_writer_drain_timeout(SERVE_DRAIN_BUDGET)
@@ -663,14 +666,13 @@ async fn connect_after_startup<T, Startup, Connect, ConnectFuture>(
     connect: Connect,
 ) -> Result<T, ModuleError>
 where
-    Startup: FnOnce() -> Result<(), String> + Send + 'static,
+    Startup: FnOnce() + Send + 'static,
     Connect: FnOnce() -> ConnectFuture,
     ConnectFuture: std::future::Future<Output = Result<T, ModuleError>>,
 {
     tokio::task::spawn_blocking(startup)
         .await
-        .map_err(|error| ModuleError::Message(format!("startup hydration: {error}")))?
-        .map_err(ModuleError::Message)?;
+        .map_err(|error| ModuleError::Message(format!("startup hydration: {error}")))?;
     connect().await
 }
 
@@ -718,6 +720,7 @@ impl LoopEnd {
 struct AstrocyteHandler {
     #[cfg(test)]
     confirmation_required: bool,
+    module_id: String,
     state: Arc<SharedState>,
     routes: RouteBinds,
     connection_end: Arc<Mutex<Option<ConnectionEnd>>>,
@@ -728,10 +731,40 @@ struct AstrocyteHandler {
     shutdown: Option<Arc<Shutdown>>,
 }
 
+#[cfg(test)]
+mod managed_settings_tests;
+
 #[async_trait]
 impl ModuleHandler for AstrocyteHandler {
     async fn on_hello_ack(&self, _ack: &subc_protocol::ModuleHelloAckBody) {
         self.state.acknowledge_module_hello();
+    }
+
+    fn config_declaration(&self) -> Option<ConfigDeclareRequest> {
+        managed_settings::declaration()
+    }
+
+    async fn config_review(&self, request: ConfigReviewRequest) -> ConfigReviewReply {
+        managed_settings::review(&self.module_id, request)
+    }
+
+    async fn config_apply(&self, view: ConfigView) -> Result<(), Vec<String>> {
+        // Keep the write inside the SDK's delivery task so connection teardown
+        // cannot cancel the task while a detached worker is still publishing.
+        tokio::task::block_in_place(|| managed_settings::apply(&self.state, view.effective))
+    }
+
+    async fn on_config_state(&self, status: ConfigState) {
+        // On initial delivery the SDK may successfully restore the active
+        // view after a settings rejection. Keep the refusal visible after recovery.
+        let ConfigState::Failed { reasons, .. } = status else {
+            return;
+        };
+        if let Some(reason) = reasons.into_iter().next() {
+            tokio::task::block_in_place(|| {
+                managed_settings::record_apply_failure(&self.state, reason)
+            });
+        }
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
@@ -1579,7 +1612,10 @@ fn parse_check_config_arg(
     while let Some(arg) = args.next() {
         if arg == "--check-config" {
             let value = args.next().ok_or_else(|| {
-                ModuleError::Message("--check-config requires a path argument".into())
+                ModuleError::Message(
+                    "--check-config <path>: validate a Spending Tracker settings file offline"
+                        .into(),
+                )
             })?;
             return Ok(Some(PathBuf::from(value)));
         }
@@ -1978,9 +2014,8 @@ mod tests {
             move || {
                 pulsed
                     .recv_timeout(std::time::Duration::from_secs(1))
-                    .map_err(|_| "hydration blocked the executor".to_string())?;
+                    .expect("hydration blocked the executor");
                 finished.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
             },
             || async move {
                 assert!(hydrated.load(std::sync::atomic::Ordering::SeqCst));
@@ -2707,7 +2742,7 @@ mod tests {
         ));
         std::fs::write(
             &path,
-            br#"{"poll_interval_secs":60,"catalog_file":null,"harness_ingest":{"enabled":true,"exclude":[]}}"#,
+            br#"{"catalog_file":null,"harness_ingest":{"enabled":true,"exclude":[]}}"#,
         )
         .unwrap();
         assert!(check_config(&path, &mut Vec::new()).is_err());
@@ -2722,23 +2757,22 @@ mod tests {
             "astrocyte-check-ingest-{}.jsonc",
             std::process::id()
         ));
-        let document = |ingest: &str| format!(r#"{{"poll_interval_secs":60{ingest}}}"#);
+        let document = |ingest: &str| format!(r#"{{"harness_ingest":{ingest}}}"#);
         for (ingest, needle) in [
             (
-                r#","harness_ingest":{"enabled":true,"exclude":["cluade-code"]}"#,
+                r#"{"enabled":true,"exclude":["cluade-code"]}"#,
                 "harness_ingest.exclude names unknown producer 'cluade-code'",
             ),
             (
-                r#","harness_ingest":{"enabled":true,"exclude":["omp","omp"]}"#,
+                r#"{"enabled":true,"exclude":["omp","omp"]}"#,
                 "harness_ingest.exclude names producer 'omp' more than once",
             ),
             (
-                r#","harness_ingest":{"enabled":false,"exclude":["omp"]}"#,
+                r#"{"enabled":false,"exclude":["omp"]}"#,
                 "harness_ingest.enabled is false but harness_ingest.exclude is not empty",
             ),
-            ("", "desired root is missing member 'harness_ingest'"),
             (
-                r#","harness_ingest":{"enabled":true,"exclude":[],"only":[]}"#,
+                r#"{"enabled":true,"exclude":[],"only":[]}"#,
                 "unknown field `only`",
             ),
         ] {
@@ -2752,27 +2786,6 @@ mod tests {
             );
         }
         std::fs::remove_file(path).unwrap();
-    }
-
-    #[tokio::test]
-    async fn startup_failed_hydration_refuses_before_transport_attempt() {
-        let state = Arc::new(test_state());
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let transport_attempts = Arc::clone(&attempts);
-
-        let result = connect_after_startup(
-            move || {
-                refresher::reject_startup_bytes_for_test(&state, br#"{"poll_interval_secs":60}"#)
-            },
-            || async move {
-                transport_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok::<(), ModuleError>(())
-            },
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3912,7 +3925,7 @@ mod tests {
         let mut stream = daemon.accept_and_ack().await;
         bind_as(&mut stream, 5, 1, thalamus_harness(), "h").await;
         let ingest = |enabled: bool, exclude: &[&str]| {
-            let mut desired = config::intentional_empty().config;
+            let mut desired = config::default_desired().config;
             desired.harness_ingest = config::HarnessIngest {
                 enabled,
                 exclude: exclude.iter().map(|key| (*key).to_string()).collect(),
@@ -3945,6 +3958,7 @@ mod tests {
         use subc_protocol::{BindIdentity, RouteTarget};
         let handler = AstrocyteHandler {
             confirmation_required: false,
+            module_id: DEFAULT_MODULE_ID.into(),
             state: Arc::new(test_state()),
             routes: RouteBinds::default(),
             connection_end: Arc::new(Mutex::new(None)),
@@ -4939,6 +4953,7 @@ mod logging_tests {
                     let shutdown = Arc::new(Shutdown::new(Arc::clone(&stop), thread));
                     let handler = AstrocyteHandler {
                         confirmation_required: false,
+                        module_id: DEFAULT_MODULE_ID.into(),
                         state,
                         routes: RouteBinds::default(),
                         connection_end: Arc::new(Mutex::new(None)),
@@ -5006,6 +5021,7 @@ mod logging_tests {
         let shutdown = Arc::new(Shutdown::new(stop, thread));
         let handler = AstrocyteHandler {
             confirmation_required: false,
+            module_id: DEFAULT_MODULE_ID.into(),
             state,
             routes: RouteBinds::default(),
             connection_end: Arc::new(Mutex::new(None)),
