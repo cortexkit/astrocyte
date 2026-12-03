@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 
 use astrocyte_core::catalog_client::{CatalogCallError, CatalogClient, CatalogConnection};
@@ -22,25 +22,48 @@ const OWNER: &str = "payer-refusal-replay";
 const REQUESTED: &str = "claude-opus-5-5";
 const FALLBACK: &str = "claude-opus-4-8";
 const BASIS: &str = "subscription_included";
+const LEGACY: &str = "payer-refusal-fallback-2.18-v1";
+const RELEASED: &str = "payer-refusal-fallback-2.18.0-v1";
+const NEXT: &str = "payer-refusal-fallback-2.18-v2";
 
-fn vectors() -> &'static Path {
-    Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/vectors/payer-refusal-fallback-2.18-v1"
-    ))
+fn vectors(set: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/vectors")
+        .join(set)
 }
 
 #[test]
 fn vector_bytes_are_pinned() {
-    let sums = fs::read_to_string(vectors().join("SHA256SUMS")).unwrap();
-    assert_eq!(
-        format!("{:x}", Sha256::digest(sums.as_bytes())),
-        "2c598005ff7160d3f4aff501eacc13764e20020acb09061154c0399f95b626d2"
-    );
-    for line in sums.lines() {
-        let (expected, path) = line.split_once("  ").unwrap();
-        let bytes = fs::read(vectors().join(path)).unwrap();
-        assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected, "{path}");
+    for (set, manifest_hash) in [
+        (
+            LEGACY,
+            "2c598005ff7160d3f4aff501eacc13764e20020acb09061154c0399f95b626d2",
+        ),
+        (
+            RELEASED,
+            "093a8992d884b8173a691c7b53c139d579618c0c4c4e5723b1ce81496a7f100c",
+        ),
+        (
+            NEXT,
+            "680badfca95b73c8d108ecb6a0763724396571aa131443b66e105b03d1df85d9",
+        ),
+    ] {
+        let dir = vectors(set);
+        let sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(sums.as_bytes())),
+            manifest_hash,
+            "{set}/SHA256SUMS"
+        );
+        for line in sums.lines() {
+            let (expected, path) = line.split_once("  ").unwrap();
+            let bytes = fs::read(dir.join(path)).unwrap();
+            assert_eq!(
+                format!("{:x}", Sha256::digest(bytes)),
+                expected,
+                "{set}/{path}"
+            );
+        }
     }
 }
 
@@ -169,7 +192,11 @@ struct ExpectedCall {
 }
 
 fn load(host: &str, case: &str) -> Value {
-    let path = vectors().join(format!("{host}/{case}.json"));
+    load_from(LEGACY, host, case)
+}
+
+fn load_from(set: &str, host: &str, case: &str) -> Value {
+    let path = vectors(set).join(format!("{host}/{case}.json"));
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
@@ -199,10 +226,19 @@ fn use_live_provider(host: &str, capture: &mut Value) {
 }
 
 fn replay(host: &str, case: &str) {
-    let mut capture = load(host, case);
-    use_live_provider(host, &mut capture);
-    let calls = drain_capture(host, case, &capture);
+    for set in [LEGACY, RELEASED, NEXT] {
+        let mut capture = load_from(set, host, case);
+        if set == LEGACY {
+            use_live_provider(host, &mut capture);
+        }
+        replay_capture(set, host, case, &capture);
+    }
+}
+
+fn replay_capture(set: &str, host: &str, case: &str, capture: &Value) {
+    let calls = drain_capture(host, &format!("{set}/{case}"), capture);
     assert_calls(
+        set,
         host,
         case,
         capture["payer_record"].as_array().unwrap(),
@@ -281,25 +317,26 @@ fn drain_capture_with_catalog(
     calls
 }
 
-fn assert_calls(host: &str, case: &str, rows: &[Value], calls: Vec<RecordedCall>) {
+fn assert_calls(set: &str, host: &str, case: &str, rows: &[Value], calls: Vec<RecordedCall>) {
+    const REFUSED: ExpectedCall = ExpectedCall {
+        model: REQUESTED,
+        kind: "resend_first_attempt",
+        counts: Some([11, 17, 5, 222]),
+    };
+    const RETRY: ExpectedCall = ExpectedCall {
+        model: FALLBACK,
+        kind: "main",
+        counts: Some([9, 29, 277, 0]),
+    };
+    const ROUND: ExpectedCall = ExpectedCall {
+        model: FALLBACK,
+        kind: "main",
+        counts: Some([11, 29, 5, 222]),
+    };
+
     let expected: &[_] = match case {
-        "credited-retry" => &[
-            ExpectedCall {
-                model: REQUESTED,
-                kind: "resend_first_attempt",
-                counts: Some([11, 17, 5, 222]),
-            },
-            ExpectedCall {
-                model: FALLBACK,
-                kind: "main",
-                counts: Some([9, 29, 277, 0]),
-            },
-            ExpectedCall {
-                model: FALLBACK,
-                kind: "main",
-                counts: Some([11, 29, 5, 222]),
-            },
-        ],
+        "credited-retry" => &[REFUSED, RETRY, ROUND],
+        "credited-retry-interleaved" => &[RETRY, REFUSED, ROUND],
         "refused-no-retry" => &[
             ExpectedCall {
                 model: REQUESTED,
@@ -319,16 +356,14 @@ fn assert_calls(host: &str, case: &str, rows: &[Value], calls: Vec<RecordedCall>
         }],
         _ => unreachable!(),
     };
+    let sample = format!("{set}/{host}/{case}");
     for call in &calls {
-        println!("{host}/{case}: {call:?}");
+        println!("{sample}: {call:?}");
     }
-    assert_eq!(
-        calls.len(),
-        expected.len(),
-        "{host}/{case}: one call per send"
-    );
+    assert_eq!(rows.len(), expected.len(), "{sample}: captured sends");
+    assert_eq!(calls.len(), expected.len(), "{sample}: one call per send");
     for ((call, expected), row) in calls.iter().zip(expected).zip(rows) {
-        let label = format!("{host}/{case}/{}", text(row, "provider_request_id"));
+        let label = format!("{sample}/{}", text(row, "provider_request_id"));
         let reference = row["step_ref"]
             .as_str()
             .unwrap_or_else(|| text(row, "attempt_id"));
@@ -370,12 +405,22 @@ fn assert_calls(host: &str, case: &str, rows: &[Value], calls: Vec<RecordedCall>
     }
     let actual_models: Vec<_> = calls.iter().map(|call| call.model.as_deref()).collect();
     let serving_models: Vec<_> = expected.iter().map(|call| Some(call.model)).collect();
-    assert_eq!(actual_models, serving_models, "{host}/{case}: each call must be recorded under its serving model for pricing (payer sequence order)");
+    assert_eq!(actual_models, serving_models, "{sample}: each call must be recorded under its serving model for pricing (payer sequence order)");
 }
 
 #[test]
 fn opencode_credited_retry() {
     replay("oc2", "credited-retry");
+}
+
+#[test]
+fn opencode_credited_retry_interleaved() {
+    let case = "credited-retry-interleaved";
+    // The queue capture contains only payer rows. Its step references point to
+    // the transcript from the ordinary credited-retry capture.
+    let mut capture = load_from(NEXT, "oc2", "credited-retry");
+    capture["payer_record"] = load_from(NEXT, "oc2", case)["payer_record"].take();
+    replay_capture(NEXT, "oc2", case, &capture);
 }
 
 #[test]

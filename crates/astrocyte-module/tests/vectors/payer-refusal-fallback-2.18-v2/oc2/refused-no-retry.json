@@ -1,0 +1,125 @@
+{
+  "payer_record": [
+    {
+      "account_ref": "11111111-2222-4333-8444-555555555555",
+      "attempt_id": "2db9cdd2-23ce-4430-80f9-79e679cbef25",
+      "auth_selection": "[\"local\",\"4dd798af6cf064b5e0ac79a820bb851fc01afa9e0c494905ec0274e8f696fceb\",\"01f4192b-8f0c-cf01-79ae-c3a40e2a2075\",1]",
+      "charge_basis": "subscription_included",
+      "harness": "opencode",
+      "model": "claude-opus-5-5",
+      "outcome": "completed",
+      "provider": "anthropic",
+      "provider_request_id": "req_bill_acted_on",
+      "provider_response_id": "msg_9eb25a45-95f2-446f-8d9c-f0741d1f4e3b",
+      "recorded_at_ms": 1796267339897,
+      "request_kind": "main",
+      "seq": 1,
+      "session": "ses_e777f5954c12401f869180c024e96f1c",
+      "step_ref": "msg_239e06fde0018FuI1gUsvliZoH",
+      "usage_json": null
+    },
+    {
+      "account_ref": "11111111-2222-4333-8444-555555555555",
+      "attempt_id": "503b90d8-b3f5-4c26-a40f-f67757f5fc76",
+      "auth_selection": "[\"local\",\"4dd798af6cf064b5e0ac79a820bb851fc01afa9e0c494905ec0274e8f696fceb\",\"01f4192b-8f0c-cf01-79ae-c3a40e2a2075\",1]",
+      "charge_basis": "subscription_included",
+      "harness": "opencode",
+      "model": "claude-opus-4-8",
+      "outcome": "failed",
+      "provider": "anthropic",
+      "provider_request_id": "req_bill_failed",
+      "provider_response_id": null,
+      "recorded_at_ms": 1796267339897,
+      "request_kind": "failed_before_row",
+      "seq": 2,
+      "session": "ses_e777f5954c12401f869180c024e96f1c",
+      "step_ref": null,
+      "usage_json": "{\"usage\":{}}"
+    }
+  ],
+  "session_message": [
+    {
+      "data": {
+        "metadata": {
+          "cortexkit_delivery": {
+            "delivery_id": "llmr:89850dcb6b23465549b63ea93ca4928f:1:9ce3df71566c9bbdfe3716c0:start",
+            "mode": "idle_start"
+          }
+        },
+        "text": "Replay payer step 1.",
+        "time": {
+          "created": 1796267339731
+        }
+      },
+      "id": "msg_239e06fb50012a5qEdFhE0Zvse",
+      "seq": 4,
+      "session_id": "ses_e777f5954c12401f869180c024e96f1c",
+      "time_created": 1796267339731,
+      "time_updated": 1796267339731,
+      "type": "user"
+    },
+    {
+      "data": {
+        "agent": "build",
+        "content": [
+          {
+            "text": "I cannot answer the request.",
+            "type": "text"
+          }
+        ],
+        "cost": 0.001495,
+        "error": {
+          "message": "Provider blocked the response",
+          "type": "provider.content-filter"
+        },
+        "finish": "content-filter",
+        "model": {
+          "id": "claude-opus-5-5",
+          "providerID": "anthropic",
+          "variant": "default"
+        },
+        "rawFinish": "refusal",
+        "time": {
+          "completed": 1796267339812,
+          "created": 1796267339780,
+          "firstToken": 1796267339800,
+          "streamed": 1796267339810
+        },
+        "tokens": {
+          "cache": {
+            "read": 5,
+            "write": 222
+          },
+          "input": 11,
+          "output": 17,
+          "reasoning": 0
+        }
+      },
+      "id": "msg_239e06fde0018FuI1gUsvliZoH",
+      "seq": 5,
+      "session_id": "ses_e777f5954c12401f869180c024e96f1c",
+      "time_created": 1796267339780,
+      "time_updated": 1796267339814,
+      "type": "assistant"
+    },
+    {
+      "data": {
+        "error": {
+          "message": "Provider blocked the response",
+          "type": "provider.content-filter"
+        },
+        "outcome": "failed",
+        "time": {
+          "created": 1796267339827
+        }
+      },
+      "id": "msg_239e07033001yM8CswjEwRcuP9",
+      "seq": 11,
+      "session_id": "ses_e777f5954c12401f869180c024e96f1c",
+      "time_created": 1796267339827,
+      "time_updated": 1796267339828,
+      "type": "idle"
+    }
+  ],
+  "session_part": []
+}

@@ -1,0 +1,58 @@
+{
+  "payer_record": [
+    {
+      "account_ref": "11111111-2222-4333-8444-555555555555",
+      "attempt_id": "02358d3e-93f4-41e0-af40-7cca40ff9bb8",
+      "auth_selection": "[\"local\",\"fe3ab7eaec73f9b9634512356e56f38409e511bdebe077835c92aa9f776992ad\",\"c4eff80c-737c-725d-7325-52a9aa4801a6\",1]",
+      "charge_basis": "subscription_included",
+      "harness": "opencode",
+      "model": "claude-opus-4-8",
+      "outcome": "completed",
+      "provider": "anthropic",
+      "provider_request_id": "req_bill_answer",
+      "provider_response_id": "msg_e33e0cdd-cf97-42ad-9fc3-c50a30ea381f",
+      "recorded_at_ms": 1000,
+      "request_kind": "main",
+      "seq": 1,
+      "session": "ses_e777f5954c12401f869180c024e96f1c",
+      "step_ref": "msg_239e07982001TajhldhqEClYLr",
+      "usage_json": null
+    },
+    {
+      "account_ref": "11111111-2222-4333-8444-555555555555",
+      "attempt_id": "7bf5caff-0db2-406e-a906-924ea82fdbfe",
+      "auth_selection": "[\"local\",\"fe3ab7eaec73f9b9634512356e56f38409e511bdebe077835c92aa9f776992ad\",\"c4eff80c-737c-725d-7325-52a9aa4801a6\",1]",
+      "charge_basis": "subscription_included",
+      "harness": "opencode",
+      "model": "claude-opus-5-5",
+      "outcome": "completed",
+      "provider": "anthropic",
+      "provider_request_id": "req_bill_refused",
+      "provider_response_id": "msg_31f5a183-d4a4-4c67-996c-a9d9f666fd32",
+      "recorded_at_ms": 1000,
+      "request_kind": "resend_first_attempt",
+      "seq": 2,
+      "session": "ses_e777f5954c12401f869180c024e96f1c",
+      "step_ref": null,
+      "usage_json": "{\"usage\":{\"cache_write_tokens\":222,\"cached_input_tokens\":5,\"input_tokens\":11,\"output_tokens\":17}}"
+    },
+    {
+      "account_ref": "11111111-2222-4333-8444-555555555555",
+      "attempt_id": "231345d1-9721-417b-b70e-3a6af1e09153",
+      "auth_selection": "[\"local\",\"fe3ab7eaec73f9b9634512356e56f38409e511bdebe077835c92aa9f776992ad\",\"c4eff80c-737c-725d-7325-52a9aa4801a6\",1]",
+      "charge_basis": "subscription_included",
+      "harness": "opencode",
+      "model": "claude-opus-4-8",
+      "outcome": "completed",
+      "provider": "anthropic",
+      "provider_request_id": "req_bill_round",
+      "provider_response_id": "msg_e9c5299c-bba2-4cbd-88ef-cbb8d7ecc66f",
+      "recorded_at_ms": 1000,
+      "request_kind": "main",
+      "seq": 3,
+      "session": "ses_e777f5954c12401f869180c024e96f1c",
+      "step_ref": "msg_239e07acc0013z1RSvtuhGLDQR",
+      "usage_json": null
+    }
+  ]
+}

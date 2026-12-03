@@ -1,0 +1,99 @@
+{
+  "payer_record": [
+    {
+      "account_ref": "11111111-2222-4333-8444-555555555555",
+      "attempt_id": "f23a78d4-b643-4464-ba8a-86315197bf32",
+      "auth_selection": "[\"local\",\"85a875dcd8bdba9bdb7235552ed27ca37fa54675f9d5a7e639330e70fd86a8ba\",\"8300c0a7-9edd-e459-52e5-7dd40c97366a\",1]",
+      "charge_basis": "subscription_included",
+      "harness": "opencode",
+      "model": "claude-opus-5-5",
+      "outcome": "completed",
+      "provider": "anthropic",
+      "provider_request_id": "req_bill_ordinary_client",
+      "provider_response_id": "msg_eeee8550-3110-49e1-af0a-7d88d56a9492",
+      "recorded_at_ms": 1796267344936,
+      "request_kind": "main",
+      "seq": 1,
+      "session": "ses_e777f5954c12401f869180c024e96f1c",
+      "step_ref": "msg_239e083dd0014WB9904cjEHP3t",
+      "usage_json": null
+    }
+  ],
+  "session_message": [
+    {
+      "data": {
+        "metadata": {
+          "cortexkit_delivery": {
+            "delivery_id": "llmr:89850dcb6b23465549b63ea93ca4928f:1:9ce3df71566c9bbdfe3716c0:start",
+            "mode": "idle_start"
+          }
+        },
+        "text": "Replay payer step 1.",
+        "time": {
+          "created": 1796267344851
+        }
+      },
+      "id": "msg_239e083b6001VVLICgFVECgtuf",
+      "seq": 4,
+      "session_id": "ses_e777f5954c12401f869180c024e96f1c",
+      "time_created": 1796267344851,
+      "time_updated": 1796267344852,
+      "type": "user"
+    },
+    {
+      "data": {
+        "agent": "build",
+        "content": [
+          {
+            "text": "Replayed answer.",
+            "type": "text"
+          }
+        ],
+        "cost": 0.001735,
+        "finish": "stop",
+        "model": {
+          "id": "claude-opus-5-5",
+          "providerID": "anthropic",
+          "variant": "default"
+        },
+        "rawFinish": "end_turn",
+        "time": {
+          "completed": 1796267344914,
+          "created": 1796267344893,
+          "firstToken": 1796267344907,
+          "streamed": 1796267344912
+        },
+        "tokens": {
+          "cache": {
+            "read": 5,
+            "write": 222
+          },
+          "input": 11,
+          "output": 29,
+          "reasoning": 0
+        }
+      },
+      "id": "msg_239e083dd0014WB9904cjEHP3t",
+      "seq": 5,
+      "session_id": "ses_e777f5954c12401f869180c024e96f1c",
+      "time_created": 1796267344893,
+      "time_updated": 1796267344914,
+      "type": "assistant"
+    },
+    {
+      "data": {
+        "outcome": "succeeded",
+        "time": {
+          "created": 1796267344916
+        }
+      },
+      "id": "msg_239e08414001FKV3nFNAotTPpi",
+      "seq": 11,
+      "session_id": "ses_e777f5954c12401f869180c024e96f1c",
+      "time_created": 1796267344916,
+      "time_updated": 1796267344917,
+      "type": "idle"
+    }
+  ],
+  "session_part": []
+}
