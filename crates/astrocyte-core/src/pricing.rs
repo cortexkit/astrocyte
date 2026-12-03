@@ -4897,6 +4897,369 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pricing_batch2_mutation_cache_write_seconds_use_unit_rate() {
+        let mut conn = conn();
+        let event = record(
+            &mut conn,
+            "cache-write-seconds",
+            ChargeBasis::MeteredApi,
+            Some(700),
+            vec![unit_billing_measurement("cache_write", "second", 90)],
+        );
+        let catalog = client(FakeCatalog::new(BTreeMap::from([(
+            "rate.cache_write.per_second".into(),
+            unit_billing_rate(Some(60), json!({"kind":"none"}), json!({"kind":"none"})),
+        )])));
+        let plan = read_reprice(&conn, &event).unwrap();
+        let charge = resolve_reprice(&plan, &catalog).ok().and_then(|resolved| {
+            match &resolved.measurements[0].decision {
+                ChargeDecision::Priced { charge_nanos, .. } => Some(*charge_nanos),
+                _ => None,
+            }
+        });
+        assert_eq!(charge, Some(6_750_000));
+    }
+
+    #[test]
+    fn pricing_batch2_mutation_zero_minimum_is_invalid() {
+        let mut conn = conn();
+        let event = record(
+            &mut conn,
+            "zero-minimum",
+            ChargeBasis::MeteredApi,
+            Some(700),
+            vec![measurement("input", Some(1_000_000))],
+        );
+        let catalog = client(FakeCatalog::new(BTreeMap::from([(
+            "rate.input".into(),
+            unit_billing_rate(
+                None,
+                json!({"kind":"none"}),
+                json!({"kind":"minimum","quantity":0}),
+            ),
+        )])));
+        let plan = read_reprice(&conn, &event).unwrap();
+        let actual = match resolve_reprice(&plan, &catalog) {
+            Err(PricingError::Catalog(CatalogClientError::InvalidRate { reason, .. })) => {
+                (Some(reason), None)
+            }
+            Ok(resolved) => match &resolved.measurements[0].decision {
+                ChargeDecision::Priced { charge_nanos, .. } => (None, Some(*charge_nanos)),
+                _ => (None, None),
+            },
+            Err(_) => (None, None),
+        };
+        assert_eq!(
+            actual,
+            (Some("token rates must omit per; unit rates require a positive per and positive quantity rules".into()), None),
+        );
+    }
+
+    #[test]
+    fn pricing_batch2_mutation_request_unit_requires_request_role() {
+        let mut conn = conn();
+        let event = record(
+            &mut conn,
+            "invalid-request-role",
+            ChargeBasis::MeteredApi,
+            Some(700),
+            vec![
+                unit_billing_measurement("output", "request", 2),
+                measurement("input", Some(1_000_000)),
+            ],
+        );
+        let catalog = client(FakeCatalog::new(BTreeMap::from([(
+            "rate.input".into(),
+            rate(3_000_000),
+        )])));
+        reprice_event(
+            &mut conn,
+            &event,
+            &catalog,
+            1_000,
+            PricingOrigin::PricingPass,
+        )
+        .unwrap();
+        let actual: (Option<i64>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT charge_nanos,unpriced_reason,catalog_entry FROM priced_charge WHERE role='output'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (None, Some("no_rate".into()), None));
+    }
+
+    #[test]
+    fn pricing_batch2_mutation_prompt_ignores_non_token_input() {
+        let mut conn = conn();
+        let event = price_against_272k_tier(
+            &mut conn,
+            "tier-ignores-input-seconds",
+            vec![
+                measurement("input", Some(10_000)),
+                unit_billing_measurement("input", "second", 300_000),
+            ],
+        );
+        let mut charges: Vec<_> = tier_rows(&conn, &event)
+            .into_iter()
+            .map(|(reason, _, _, _, charge)| (reason, charge))
+            .collect();
+        charges.sort();
+        assert_eq!(
+            charges,
+            [(None, Some(10_000_000)), (Some("no_rate".into()), None)]
+        );
+    }
+
+    #[test]
+    fn pricing_batch2_mutation_zero_prompt_uses_base_rate() {
+        let mut conn = conn();
+        let event = price_against_272k_tier(
+            &mut conn,
+            "tier-known-zero-prompt",
+            vec![measurement("input", Some(0))],
+        );
+        let actual: Vec<_> = tier_rows(&conn, &event)
+            .into_iter()
+            .map(|(reason, _, _, _, charge)| (reason, charge))
+            .collect();
+        assert_eq!(actual, [(None, Some(0))]);
+    }
+
+    #[test]
+    fn pricing_batch2_mutation_token_selector_cannot_claim_cache_lifetime() {
+        let mut conn = conn();
+        let wire = json!({
+            "record_id":"token-with-lifetime-label", "principal":"person-a", "job_id":"job-1",
+            "provider":"provider", "model":"model", "charge_basis":"vendor", "auth_method":"api_key",
+            "started_at_ms":700, "finished_at_ms":800, "status":"done",
+            "selectors":{"ttl":"1h"},
+            "measurements":[{"role":"cache_write","unit":"token","quantity":"2",
+                "measure":"billed","source":"vendor_reply"}]
+        });
+        let (request, facts) = crate::media::map_record(&serde_json::from_value(wire).unwrap())
+            .unwrap()
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        let event = crate::ingest::record_media_event_in_tx(&tx, &request, &facts, 900)
+            .unwrap()
+            .event_id;
+        tx.commit().unwrap();
+        let catalog = client(FakeCatalog::new(BTreeMap::from([(
+            "rate.cache_write.ttl.1h".into(),
+            rate(3_000_000),
+        )])));
+        reprice_event(
+            &mut conn,
+            &event,
+            &catalog,
+            1_000,
+            PricingOrigin::PricingPass,
+        )
+        .unwrap();
+        let actual: (Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT charge_nanos,unpriced_reason FROM priced_charge",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (None, Some("no_rate".into())));
+    }
+
+    #[test]
+    fn pricing_batch2_mutation_unsupported_output_unit_has_no_catalog_entry() {
+        let mut conn = conn();
+        let event = record(
+            &mut conn,
+            "unsupported-output-unit",
+            ChargeBasis::MeteredApi,
+            Some(700),
+            vec![
+                unit_billing_measurement("output", "credit", 2),
+                measurement("input", Some(1_000_000)),
+            ],
+        );
+        let catalog = client(FakeCatalog::new(BTreeMap::from([(
+            "rate.input".into(),
+            rate(3_000_000),
+        )])));
+        reprice_event(
+            &mut conn,
+            &event,
+            &catalog,
+            1_000,
+            PricingOrigin::PricingPass,
+        )
+        .unwrap();
+        let actual: (Option<i64>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT charge_nanos,unpriced_reason,catalog_entry FROM priced_charge WHERE role='output' AND unit='credit'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (None, Some("no_rate".into()), None));
+    }
+
+    #[test]
+    fn pricing_mutation_fractional_token_uses_quantity_scale() {
+        let mut conn = conn();
+        let mut input = measurement("input", Some(25));
+        input.quantity_exponent = Some(-1);
+        let event_id = record(
+            &mut conn,
+            "fractional-quantity-scale",
+            ChargeBasis::MeteredApi,
+            Some(700),
+            vec![input],
+        );
+        let catalog = client(FakeCatalog::new(BTreeMap::from([(
+            "rate.input".into(),
+            rate(1_000_000),
+        )])));
+        reprice_event(
+            &mut conn,
+            &event_id,
+            &catalog,
+            1_000,
+            PricingOrigin::PricingPass,
+        )
+        .unwrap();
+        assert_eq!(
+            event_pricing_outcome(&conn, &event_id).unwrap(),
+            EventPricingOutcome::Priced {
+                measurement_count: 1,
+                charge_nanos: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn pricing_mutation_negative_token_rate_is_unpriced() {
+        let mut conn = conn();
+        let event_id = record(
+            &mut conn,
+            "negative-token-rate",
+            ChargeBasis::MeteredApi,
+            Some(700),
+            vec![measurement("input", Some(1_000_000))],
+        );
+        let catalog = client(FakeCatalog::new(BTreeMap::from([(
+            "rate.input".into(),
+            rate(-1),
+        )])));
+        let plan = read_reprice(&conn, &event_id).unwrap();
+        let resolved = resolve_reprice(&plan, &catalog).unwrap();
+        let actual = match &resolved.measurements[0].decision {
+            ChargeDecision::Unpriced { reason, .. } => (Some(reason), None),
+            ChargeDecision::Priced { charge_nanos, .. } => (None, Some(*charge_nanos)),
+            ChargeDecision::Covered { .. } => (None, None),
+        };
+        assert_eq!(actual, (Some(&UnpricedReason::ArithmeticOutOfRange), None));
+    }
+
+    #[test]
+    fn pricing_mutation_zero_token_quantity_has_zero_charge() {
+        let mut conn = conn();
+        let event_id = record(
+            &mut conn,
+            "zero-token-quantity",
+            ChargeBasis::MeteredApi,
+            Some(700),
+            vec![measurement("input", Some(0))],
+        );
+        let catalog = client(FakeCatalog::new(BTreeMap::from([(
+            "rate.input".into(),
+            rate(1_000_000),
+        )])));
+        reprice_event(
+            &mut conn,
+            &event_id,
+            &catalog,
+            1_000,
+            PricingOrigin::PricingPass,
+        )
+        .unwrap();
+        assert_eq!(
+            event_pricing_outcome(&conn, &event_id).unwrap(),
+            EventPricingOutcome::Priced {
+                measurement_count: 1,
+                charge_nanos: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn pricing_mutation_rounds_just_above_half_a_nano_up() {
+        let mut conn = conn();
+        let mut input = measurement("input", Some(1));
+        input.quantity_exponent = Some(-1);
+        let event_id = record(
+            &mut conn,
+            "just-above-half-a-nano",
+            ChargeBasis::MeteredApi,
+            Some(700),
+            vec![input],
+        );
+        let catalog = client(FakeCatalog::new(BTreeMap::from([(
+            "rate.input".into(),
+            rate(5_000_002),
+        )])));
+        reprice_event(
+            &mut conn,
+            &event_id,
+            &catalog,
+            1_000,
+            PricingOrigin::PricingPass,
+        )
+        .unwrap();
+        assert_eq!(
+            event_pricing_outcome(&conn, &event_id).unwrap(),
+            EventPricingOutcome::Priced {
+                measurement_count: 1,
+                charge_nanos: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn pricing_mutation_fine_rate_and_floor_rescale_exactly() {
+        let mut conn = conn();
+        let event_id = record(
+            &mut conn,
+            "fine-rate-and-floor",
+            ChargeBasis::MeteredApi,
+            Some(700),
+            vec![measurement("input", Some(1_000_000))],
+        );
+        let mut value = rate(500);
+        value["exponent"] = json!(11);
+        value["floor"] = json!({"kind": "minimum", "units": 700});
+        let catalog = client(FakeCatalog::new(BTreeMap::from([(
+            "rate.input".into(),
+            value,
+        )])));
+        reprice_event(
+            &mut conn,
+            &event_id,
+            &catalog,
+            1_000,
+            PricingOrigin::PricingPass,
+        )
+        .unwrap();
+        let actual: (Option<i64>, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT charge_nanos,rate_units,floor_units FROM priced_charge",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (Some(5), Some(5), Some(7)));
+    }
+
     /// $0.28 per million output tokens: 42 tokens cost 11,760 nanos, the
     /// output charge an inclusive 42 would get if its reasoning were not
     /// taken out.
@@ -4914,6 +5277,32 @@ mod tests {
         output_source: &str,
         output: i64,
         reasoning: i64,
+    ) -> (Connection, String) {
+        price_broca_measurements(
+            producer_ref,
+            provider,
+            vec![
+                MeasurementInput {
+                    source: output_source.into(),
+                    ..measurement("output", Some(output))
+                },
+                MeasurementInput {
+                    source: "usage.reasoning_tokens".into(),
+                    ..measurement("reasoning", Some(reasoning))
+                },
+            ],
+            BTreeMap::from([
+                ("rate.output".into(), rate(OUTPUT_RATE)),
+                ("rate.reasoning".into(), rate(REASONING_RATE)),
+            ]),
+        )
+    }
+
+    fn price_broca_measurements(
+        producer_ref: &str,
+        provider: &str,
+        measurements: Vec<MeasurementInput>,
+        facts: BTreeMap<String, Value>,
     ) -> (Connection, String) {
         let mut conn = conn();
         let event_id = record_event(
@@ -4943,26 +5332,13 @@ mod tests {
                 charge_basis_mapping_version: None,
                 charge_basis_overrides: None,
                 charge_basis: ChargeBasis::MeteredApi,
-                measurements: vec![
-                    MeasurementInput {
-                        source: output_source.into(),
-                        ..measurement("output", Some(output))
-                    },
-                    MeasurementInput {
-                        source: "usage.reasoning_tokens".into(),
-                        ..measurement("reasoning", Some(reasoning))
-                    },
-                ],
+                measurements,
                 step_detail: Default::default(),
             },
             900,
         )
         .unwrap()
         .event_id;
-        let facts = BTreeMap::from([
-            ("rate.output".into(), rate(OUTPUT_RATE)),
-            ("rate.reasoning".into(), rate(REASONING_RATE)),
-        ]);
         let fake = FakeCatalog::new(BTreeMap::new());
         fake.response.lock().unwrap().models =
             BTreeMap::from([(format!("{provider}/model"), facts)]);
@@ -5010,6 +5386,55 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn pricing_mutation_broca_fractional_output_keeps_its_quantity() {
+        let (conn, event_id) = price_broca_measurements(
+            "inclusive-fractional-output",
+            "deepseek",
+            vec![
+                MeasurementInput {
+                    source: INCLUSIVE_OUTPUT_SOURCE.into(),
+                    quantity_exponent: Some(-1),
+                    ..measurement("output", Some(42))
+                },
+                measurement("reasoning", Some(2)),
+            ],
+            BTreeMap::from([
+                ("rate.output".into(), rate(OUTPUT_RATE)),
+                ("rate.reasoning".into(), rate(REASONING_RATE)),
+            ]),
+        );
+        let heads = charge_heads(&conn, &event_id);
+        assert_eq!((heads[0].0.as_str(), heads[0].2), ("output", Some(1_176)));
+    }
+
+    #[test]
+    fn pricing_mutation_broca_unit_output_keeps_its_quantity() {
+        let (conn, event_id) = price_broca_measurements(
+            "inclusive-unit-output",
+            "deepseek",
+            vec![
+                MeasurementInput {
+                    source: INCLUSIVE_OUTPUT_SOURCE.into(),
+                    ..unit_billing_measurement("output", "second", 42)
+                },
+                measurement("reasoning", Some(2)),
+            ],
+            BTreeMap::from([
+                (
+                    "rate.output.per_second".into(),
+                    unit_billing_rate(Some(60), json!({"kind":"none"}), json!({"kind":"none"})),
+                ),
+                ("rate.reasoning".into(), rate(REASONING_RATE)),
+            ]),
+        );
+        let heads = charge_heads(&conn, &event_id);
+        assert_eq!(
+            (heads[0].0.as_str(), heads[0].2),
+            ("output", Some(3_150_000))
+        );
     }
 
     /// An old BROCA fact stores output with reasoning inside it. Pricing it as

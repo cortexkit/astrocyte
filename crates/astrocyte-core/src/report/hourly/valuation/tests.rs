@@ -374,6 +374,75 @@ fn media_cache_write_report_request() -> ReportRequest {
     }
 }
 
+fn image_token_list_value(
+    rate_key: &str,
+    rate_timeline: serde_json::Value,
+    selectors: serde_json::Value,
+    quantity: &str,
+) -> super::surface::ListValue {
+    let mut conn = conn();
+    let history = serde_json::from_value(json!({
+        "source":"test","provider_id":"provider","model_id":"media","fact_prefix":"rate.","eras":[],
+        "served_by_key":{(rate_key):[rate_timeline]}
+    }))
+    .unwrap();
+    publish(
+        &conn,
+        &fetched(history, "provider", "media", None).unwrap(),
+        1,
+    )
+    .unwrap();
+    record_media_token_usage(&mut conn, 1, selectors, &[("output_image", quantity)]);
+    spend_report(&conn, &media_cache_write_report_request(), 2 * fees::DAY_MS)
+        .unwrap()
+        .rows
+        .remove(0)
+        .valuation
+        .list_value
+}
+
+fn listed_image_token_rate(currency: &str) -> serde_json::Value {
+    json!({"from_ms":0,"until_ms":null,"state":"value",
+        "value":{"state":"priced","units":1_000_000,"exponent":9,"currency":currency,
+            "unit_provenance":{"kind":"stated"}}})
+}
+
+#[test]
+fn pricing_mutation_list_value_keeps_conflicting_mode_aliases_unvalued() {
+    let value = image_token_list_value(
+        "rate.output_image.mode.fast",
+        listed_image_token_rate("USD"),
+        json!({"mode":"slow","speed_mode":"fast"}),
+        "2",
+    );
+    assert_eq!(
+        (value.nanos, value.unvalued.tokens, value.unvalued.by_reason),
+        (
+            0,
+            2,
+            BTreeMap::from([(crate::valuation::UnvaluedReason::NoRate, 1)])
+        ),
+    );
+}
+
+#[test]
+fn pricing_mutation_list_value_does_not_treat_euros_as_dollars() {
+    let value = image_token_list_value(
+        "rate.output_image.quality.high",
+        listed_image_token_rate("EUR"),
+        json!({"quality":"high"}),
+        "2",
+    );
+    assert_eq!(
+        (value.nanos, value.unvalued.tokens, value.unvalued.by_reason),
+        (
+            0,
+            2,
+            BTreeMap::from([(crate::valuation::UnvaluedReason::NonUsd, 1)])
+        ),
+    );
+}
+
 #[test]
 fn spend_report_values_media_cache_writes_billed_as_base_input() {
     let mut conn = conn();

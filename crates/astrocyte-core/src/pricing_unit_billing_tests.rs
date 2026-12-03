@@ -134,6 +134,30 @@ fn unit_billing_quantum_rounds_quantity_up() {
 }
 
 #[test]
+fn pricing_mutation_exact_quantum_does_not_round_up() {
+    unit_billing_rounding_case(
+        json!({"kind":"quantum","quantity":60}),
+        json!({"kind":"none"}),
+        60,
+        0,
+        json!({"units":60,"exponent":0}),
+        4_500_000,
+    );
+}
+
+#[test]
+fn pricing_mutation_quantity_equal_to_minimum_keeps_its_scale() {
+    unit_billing_rounding_case(
+        json!({"kind":"none"}),
+        json!({"kind":"minimum","quantity":60}),
+        600,
+        -1,
+        json!({"units":600,"exponent":-1}),
+        4_500_000,
+    );
+}
+
+#[test]
 fn unit_billing_minimum_raises_quantity() {
     unit_billing_rounding_case(
         json!({"kind":"none"}),

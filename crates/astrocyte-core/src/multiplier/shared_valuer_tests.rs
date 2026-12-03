@@ -21,6 +21,102 @@ fn shared_event(measurements: &[(&str, &str, i64)]) -> EventTokens {
 }
 
 #[test]
+fn pricing_batch2_mutation_partial_quantity_precedes_unsupported_unit() {
+    use crate::valuation::value_event;
+    let mut event = shared_event(&[("output", "image", 7)]);
+    event.roles[0].4 = None;
+    let actual = value_event(None, &event).unwrap();
+    let diagnostics: Vec<_> = actual
+        .unpriced
+        .iter()
+        .map(|d| {
+            (
+                d.reason.as_str(),
+                d.role.as_str(),
+                d.quantity,
+                d.measurements.as_slice(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        (actual.numerator, diagnostics),
+        (0, vec![("missing_quantity", "output", 7, &[0][..])])
+    );
+}
+
+#[test]
+fn pricing_batch2_mutation_cache_write_rule_does_not_price_missing_output() {
+    use crate::valuation::{list_value_event, UnvaluedReason};
+    let resolution = ModelResolution::Rates(ModelRates {
+        base: BTreeMap::from([
+            ("input".into(), priced(3)),
+            (
+                "cache_write".into(),
+                RateState::BilledAs {
+                    key: crate::catalog_client::BillingRateKey::Input,
+                },
+            ),
+        ]),
+        ..ModelRates::default()
+    });
+    let event = shared_event(&[("cache_write", "token", 7), ("output", "token", 11)]);
+    let value = list_value_event(Some(&resolution), &event).unwrap();
+    assert_eq!(
+        (
+            value.numerator,
+            value.unvalued.tokens,
+            value.unvalued.by_reason
+        ),
+        (21, 11, BTreeMap::from([(UnvaluedReason::NoRate, 1)])),
+    );
+}
+
+#[test]
+fn pricing_batch2_mutation_without_cache_write_rule_input_rate_is_not_used() {
+    use crate::valuation::{list_value_event, UnvaluedReason};
+    let resolution = ModelResolution::Rates(ModelRates {
+        base: BTreeMap::from([("input".into(), priced(3))]),
+        ..ModelRates::default()
+    });
+    let event = shared_event(&[("input", "token", 11), ("cache_write", "token", 7)]);
+    let value = list_value_event(Some(&resolution), &event).unwrap();
+    assert_eq!(
+        (
+            value.numerator,
+            value.unvalued.tokens,
+            value.unvalued.by_reason
+        ),
+        (33, 7, BTreeMap::from([(UnvaluedReason::NoRate, 1)])),
+    );
+}
+
+#[test]
+fn pricing_batch2_mutation_cache_write_rule_uses_stated_mode_input_rate() {
+    use crate::valuation::list_value_event;
+    let resolution = ModelResolution::Rates(ModelRates {
+        base: BTreeMap::from([(
+            "cache_write".into(),
+            RateState::BilledAs {
+                key: crate::catalog_client::BillingRateKey::Input,
+            },
+        )]),
+        modes: BTreeMap::from([("fast".into(), BTreeMap::from([("input".into(), priced(3))]))]),
+        ..ModelRates::default()
+    });
+    let mut event = shared_event(&[("cache_write", "token", 7)]);
+    event.mode = Some("fast".into());
+    let value = list_value_event(Some(&resolution), &event).unwrap();
+    assert_eq!(
+        (
+            value.numerator,
+            value.unvalued.tokens,
+            value.unvalued.by_reason
+        ),
+        (21, 0, BTreeMap::new()),
+    );
+}
+
+#[test]
 fn shared_valuer_unvalued_tokens_count_only_token_units() {
     use crate::valuation::{list_value_event, UnvaluedReason};
     let event = shared_event(&[
