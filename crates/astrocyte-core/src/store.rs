@@ -596,6 +596,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 80,
         statements: migrations::v80_v99::V80,
     },
+    Migration {
+        version: 81,
+        statements: migrations::v80_v99::V81,
+    },
 ];
 
 #[cfg(test)]
@@ -967,6 +971,46 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(store.migrate("astrocyte", through_v80).unwrap().applied, 0);
+    }
+
+    #[test]
+    fn schema_v81_indexes_existing_keep_warms() {
+        let (_directory, store) = migration_store();
+        let (before, v81) = migration_parts(81);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 80);
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,
+                        request_kind,recorded_at_ms,provider,model,auth_selection)
+                     VALUES ('warm',1,'fixture','pi','session','keep_warm',100,'p','m','login'),
+                            ('main',2,'fixture','pi','session','main',200,'p','m','login')",
+                    [],
+                )
+            })
+            .unwrap();
+        let through_v81 = &MIGRATIONS[..=before.len()];
+        let outcome = store.migrate("astrocyte", through_v81).unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, v81.version));
+        store
+            .with_conn(|conn| {
+                let indexed: String = conn.query_row(
+                    "SELECT attempt_id FROM thalamus_payer_record
+                     INDEXED BY thalamus_payer_keep_warm_time
+                     WHERE harness='pi' AND session='session' AND request_kind = 'keep_warm'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(indexed, "warm");
+                let count: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM thalamus_payer_record", [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(count, 2);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.migrate("astrocyte", through_v81).unwrap().applied, 0);
     }
 
     fn migration_store() -> (TempStoreDirectory, SqliteStore) {

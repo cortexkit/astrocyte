@@ -416,6 +416,55 @@ fn previous(
     Ok(feed.into_iter().chain(evidence).max_by_key(order))
 }
 
+// Bound the work even if a session has many cold keep-warms. If none of the
+// eight newest sends in the gap reported a cache read, leave the cause alone.
+const KEEP_WARM_TOUCH_SQL: &str = "SELECT MAX(recorded_at_ms) FROM (
+    SELECT recorded_at_ms, usage_json FROM thalamus_payer_record
+    WHERE harness=?1 AND session=?2 AND request_kind = 'keep_warm'
+      AND recorded_at_ms>?3 AND recorded_at_ms<?4
+    ORDER BY recorded_at_ms DESC LIMIT 8
+) WHERE CASE WHEN json_valid(usage_json) THEN
+    json_type(usage_json,'$.usage.cached_input_tokens') = 'integer'
+    AND json_extract(usage_json,'$.usage.cached_input_tokens') > 0
+END";
+
+fn cause_with_keep_warm(
+    conn: &Connection,
+    prev: Option<&StepRow>,
+    row: &StepRow,
+) -> rusqlite::Result<Option<Cause>> {
+    let computed = rewrite_cause(prev, row);
+    // A later touch only shortens the idle interval; it cannot change any of
+    // the other comparisons or make an unexpired cache expire.
+    if computed != Some(Cause::CacheExpired) {
+        return Ok(computed);
+    }
+    let (Some(prev), Some(finished), Some(started)) = (
+        prev,
+        prev.and_then(|step| step.finished_at_ms),
+        row.started_at_ms,
+    ) else {
+        return Ok(computed);
+    };
+    let touched: Option<i64> = conn.prepare_cached(KEEP_WARM_TOUCH_SQL)?.query_row(
+        params![
+            row.harness,
+            row.session,
+            sql_integer(finished)?,
+            sql_integer(started)?
+        ],
+        |r| r.get(0),
+    )?;
+    let Some(touched) = touched else {
+        return Ok(computed);
+    };
+    let mut prev = prev.clone();
+    prev.finished_at_ms = Some(
+        u64::try_from(touched).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, touched))?,
+    );
+    Ok(rewrite_cause(Some(&prev), row))
+}
+
 /// Recompute the changed step and the successors of both its old and new
 /// positions. A late insertion or newly known runner can change predecessors
 /// even when the following steps' own facts have not changed.
@@ -446,7 +495,7 @@ pub(crate) fn compute(
         order: order(&current),
     };
     let prev = previous(conn, now_ms, harness, session, step_ref, &new_position)?;
-    let computed = rewrite_cause(prev.as_ref().map(|other| &other.row), &current.row);
+    let computed = cause_with_keep_warm(conn, prev.as_ref().map(|other| &other.row), &current.row)?;
     record_cause(conn, &current.row, computed.clone())?;
     let mut positions = vec![new_position.clone()];
     if let Some(old) = old_position.filter(|old| *old != new_position) {
@@ -476,7 +525,7 @@ pub(crate) fn compute(
             .chain(std::iter::once(&current))
             .filter(|other| other.runner == next.runner && order(other) < order(&next))
             .max_by_key(|other| order(other));
-        let computed = rewrite_cause(prev.map(|other| &other.row), &next.row);
+        let computed = cause_with_keep_warm(conn, prev.map(|other| &other.row), &next.row)?;
         if cause(conn, &next.row.harness, &next.row.step_ref)? == computed {
             continue;
         }
@@ -523,6 +572,31 @@ pub(crate) fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<()> {
 mod tests {
     use super::*;
     use crate::test_support::conn;
+
+    #[test]
+    fn rewrite_keep_warm_uses_one_time_range_seek() {
+        let conn = conn();
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {KEEP_WARM_TOUCH_SQL}"))
+            .unwrap()
+            .query_map(params!["pi", "session", 100, 200], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|line| line.contains(
+                "SEARCH thalamus_payer_record USING INDEX thalamus_payer_keep_warm_time \
+                 (harness=? AND session=? AND recorded_at_ms>? AND recorded_at_ms<?)"
+            )),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
 
     #[test]
     fn rewrite_neighbour_queries_seek_the_order_index() {

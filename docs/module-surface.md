@@ -1024,10 +1024,14 @@ step with no durable record stays a live-only row with `source: "runner"`.
   feed and remains on the file row when a
   durable read replaces a runner row. It is never reconstructed from ledger
   rows, and repeated digests are interned rather than copied per feed emission.
-- `cause` is computed once by `cortexkit-usage-steps` 0.2.8 for `warning`,
+- `cause` is computed by `cortexkit-usage-steps` 0.2.8 for `warning`,
   `bust` and `full_bust`, in precedence order: `account_or_model_changed`,
   `cache_expired` (busts only), `tools_or_system_changed`, `view_changed`,
   `signed_floor_moved`, then `unexplained`. Missing facts skip comparisons.
+  For expiry, Astrocyte checks the eight latest Thalamus keep-warms mirrored
+  for the same harness and session with a recorded time between the previous
+  step's finish and the current step's start, and uses the latest positive
+  cache read as the last cache touch.
   The predecessor is the same harness/session's previous distinct step from
   the same runner, warm-ups included, ordered by request start (occurrence
   time when unknown), with first feed cursor breaking ties. Steps with no

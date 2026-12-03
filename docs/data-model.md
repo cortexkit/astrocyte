@@ -2,7 +2,7 @@
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
 The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`,
-currently version 80. A schema change appends a migration; an applied
+currently version 81. A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
 
@@ -111,6 +111,8 @@ The payer store's incarnation identifies one database history. THALAMUS changes
 it when the database is replaced or restored, so a reader starts again at the
 lowest sequence instead of skipping a newly reused sequence number. The mirror
 keeps attempt identities across incarnations to prevent duplicate calls.
+Schema 81 adds a partial index on `thalamus_payer_record` by harness, session
+and recorded time for keep-warm rows (test: `schema_v81_indexes_existing_keep_warms`).
 
 The attribution tuple is (alfonso, parent_alfonso, workload, project_id, workspace).
 `alfonso` identifies the owning agent; `parent_alfonso` identifies the agent that
@@ -380,7 +382,10 @@ the minimum retained feed cursor, as for a row without event evidence.
 The shared `cortexkit-usage-steps` function computes rewrite causes at feed
 append or replacement. It compares distinct steps in the same harness/session
 and runner, warm-ups included, by request start (occurrence time when unknown),
-then first feed cursor. Unknown runner identities compare only with other
+then first feed cursor. For expiry, the newest positive cache read among the
+eight latest mirrored Thalamus keep-warms in the gap between the steps in the
+same harness and session substitutes its recorded time for the previous step's
+finish time. Unknown runner identities compare only with other
 unknown runner identities. A late insertion or replacement also rejudges the
 following step. When late evidence changes a step's runner or request start,
 the successor at its old comparison position is rejudged too. `step_cause`

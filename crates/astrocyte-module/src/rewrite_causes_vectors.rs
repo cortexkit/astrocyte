@@ -1,11 +1,16 @@
 //! Synthetic rewrite explanations served by the real feed and cache handlers.
 
+use std::sync::atomic::AtomicBool;
+
 use cortexkit_bus_naming::AccountNames;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::refresher::harness_drain::HarnessSource;
+use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
 use crate::state::{test_state, SharedState};
 use crate::step_feed::{record_steps_for_test, TestStep};
+use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
 
 const AT: i64 = 4_000_000_000_000;
 const SESSION: &str = "synthetic-rewrite-causes";
@@ -73,6 +78,135 @@ fn row(state: &SharedState, step: &str) -> Value {
         .into_iter()
         .find(|row| row["step_ref"] == step)
         .unwrap()
+}
+
+const MINUTE_MS: i64 = 60_000;
+const PREVIOUS_FINISH: i64 = AT + 10;
+const BUST_AT: i64 = PREVIOUS_FINISH + 68 * MINUTE_MS;
+
+fn mirror_keep_warms(state: &SharedState, sends: &[(&str, &str, i64, u64)]) {
+    let home = tempfile::TempDir::new().unwrap();
+    let store = open_store(home.path());
+    for (harness, session, minutes, cache_read) in sends {
+        insert_recorded_row(
+            &store,
+            &json!({
+                "attempt_id": format!("{harness}:{session}:{minutes}"),
+                "harness": harness,
+                "session": session,
+                "request_kind": "keep_warm",
+                "recorded_at_ms": PREVIOUS_FINISH + minutes * MINUTE_MS,
+                "provider": "anthropic",
+                "model": "model",
+                "auth_selection": "selection",
+                "usage_json": json!({"usage": {"cached_input_tokens": cache_read}}).to_string(),
+            }),
+        );
+    }
+    ThalamusPayerSource::from_data_home(home.path().to_path_buf())
+        .drain_for_health(state, BUST_AT, &AtomicBool::new(false))
+        .unwrap();
+}
+
+fn keep_warm_rewrite(state: &SharedState, sends: &[(&str, &str, i64, u64)]) {
+    event(state, "thalamus-harness", "before", AT, 511_185, |body| {
+        body["cache"]["ttl_ms"] = json!(60 * MINUTE_MS);
+        body["warm_up"] = json!(false);
+    });
+    if !sends.is_empty() {
+        mirror_keep_warms(state, sends);
+    }
+    event(state, "thalamus-harness", "bust", BUST_AT, 10, |body| {
+        body["system_digest"] = json!("system-v2");
+        body["warm_up"] = json!(false);
+    });
+}
+
+#[test]
+fn rewrite_keep_warm_read_preserves_the_system_change_cause() {
+    let state = test_state();
+    keep_warm_rewrite(
+        &state,
+        &[("pi", SESSION, 55, 511_185), ("pi", SESSION, 60, 0)],
+    );
+    assert_eq!(row(&state, "bust")["verdict"], "bust");
+    assert_eq!(row(&state, "bust")["cause"], "tools_or_system_changed");
+    assert_eq!(row(&state, "before")["finished_at_ms"], PREVIOUS_FINISH);
+
+    record(&state, "before", AT, 511_185);
+    record(&state, "bust", BUST_AT, 10);
+    let bust = row(&state, "bust");
+    assert_eq!(bust["source"], "file");
+    assert_eq!(bust["cause"], "tools_or_system_changed");
+}
+
+#[test]
+fn rewrite_keep_warm_ignores_cold_reads() {
+    let state = test_state();
+    keep_warm_rewrite(&state, &[("pi", SESSION, 55, 0)]);
+    assert_eq!(row(&state, "bust")["cause"], "cache_expired");
+}
+
+#[test]
+fn rewrite_keep_warm_does_not_extend_a_touch_older_than_the_ttl() {
+    let state = test_state();
+    keep_warm_rewrite(&state, &[("pi", SESSION, 7, 511_185)]);
+    assert_eq!(row(&state, "bust")["cause"], "cache_expired");
+}
+
+#[test]
+fn rewrite_keep_warm_ignores_reads_from_other_sessions_or_harnesses() {
+    let state = test_state();
+    keep_warm_rewrite(
+        &state,
+        &[
+            ("pi", "another-session", 55, 511_185),
+            ("opencode", SESSION, 55, 511_185),
+        ],
+    );
+    assert_eq!(row(&state, "bust")["cause"], "cache_expired");
+}
+
+#[test]
+fn rewrite_keep_warm_without_a_touch_keeps_the_legacy_cause() {
+    let state = test_state();
+    keep_warm_rewrite(&state, &[]);
+    assert_eq!(row(&state, "bust")["cause"], "cache_expired");
+}
+
+#[test]
+fn rewrite_keep_warm_excludes_the_finish_and_start_boundaries() {
+    let state = test_state();
+    keep_warm_rewrite(
+        &state,
+        &[("pi", SESSION, 0, 511_185), ("pi", SESSION, 68, 511_185)],
+    );
+    assert_eq!(row(&state, "bust")["cause"], "cache_expired");
+}
+
+#[test]
+fn rewrite_keep_warm_checks_at_most_eight_sends() {
+    for (cold_count, expected) in [(7, "tools_or_system_changed"), (8, "cache_expired")] {
+        let state = test_state();
+        let mut sends = vec![("pi", SESSION, 55, 511_185)];
+        sends.extend((56..56 + cold_count).map(|minutes| ("pi", SESSION, minutes, 0)));
+        keep_warm_rewrite(&state, &sends);
+        assert_eq!(
+            row(&state, "bust")["cause"],
+            expected,
+            "{cold_count} cold sends"
+        );
+    }
+}
+
+#[test]
+fn rewrite_keep_warm_mirroring_alone_does_not_change_a_published_cause() {
+    let state = test_state();
+    keep_warm_rewrite(&state, &[]);
+    let before = row(&state, "bust");
+    assert_eq!(before["cause"], "cache_expired");
+    mirror_keep_warms(&state, &[("pi", SESSION, 55, 511_185)]);
+    assert_eq!(row(&state, "bust"), before);
 }
 
 const EVIDENCE_MEMBERS: [&str; 10] = [
