@@ -1,0 +1,88 @@
+{
+  "prices": [
+    {
+      "provider_id": "anthropic",
+      "provider_name": "Anthropic",
+      "tier": "max_20x",
+      "name": "Ultra",
+      "price": {
+        "minor_units": 20000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "Not measurable since 2026-10-27. Most Claude calls are recorded without their account, so a call can be valued only in hours when every pooled account's quota counter is unsaturated, and no day since then has passed that check. The earlier 57.4-60.8x reading came from a method that also counted saturated hours and could read up to 2x low, so it is withdrawn rather than kept.",
+        "review_by_ms": 1796774400000
+      },
+      "boundary_at_ms": 1789689600000,
+      "established_by": "fusiform",
+      "established_at_ms": 1789776000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan"
+    },
+    {
+      "provider_id": "anthropic",
+      "provider_name": "Anthropic",
+      "tier": "max_5x",
+      "name": "Max",
+      "price": {
+        "minor_units": 10000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No Max 5x account is held, so astrocyte has measured none; the operator can state a figure.",
+        "review_by_ms": 1797552000000
+      },
+      "boundary_at_ms": 1789689600000,
+      "established_by": "fusiform",
+      "established_at_ms": 1789776000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://support.claude.com/en/articles/11049741-what-is-the-max-plan"
+    },
+    {
+      "provider_id": "anthropic",
+      "provider_name": "Anthropic",
+      "tier": "pro",
+      "name": "Pro",
+      "price": {
+        "minor_units": 2000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No Pro account is measured.",
+        "review_by_ms": 1797552000000
+      },
+      "boundary_at_ms": 1789689600000,
+      "established_by": "fusiform",
+      "established_at_ms": 1789776000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://www.anthropic.com/pricing"
+    }
+  ],
+  "resolved_at_ms": 1796314168905,
+  "tier_vocabulary": "The tier is the VENDOR'S OWN TIER NAME, never an API plan string. OpenAI's Pro 100, Pro 200 and Pro 500 are pro_100, pro_200 and pro_500 here. A consumer holding an API string must map it to a tier itself, with knowledge of the account.",
+  "unit_policy": "US list price, monthly-billed, web subscription. An operator on an annual term, in another country, or subscribed through an app store pays something else, and this plane cannot see which.",
+  "quota_pools": [
+    {
+      "provider_id": "anthropic",
+      "pool_id": "Fable",
+      "models": [
+        "anthropic/claude-fable-5",
+        "anthropic/claude-fable-5-1",
+        "anthropic/claude-fable-5-2"
+      ],
+      "source_ref": "https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans; https://support.claude.com/en/articles/17506494-claude-fable-5-2-launch-offers",
+      "quote": "Max and Ultra plans also have a separate weekly limit for Fable. ... a Fable limit reset only restores usage spent on Fable models. ... Every Fable model: Fable 5.2, Fable 5.1, and Fable 5.",
+      "established_at_ms": 1795651200000,
+      "review_by_ms": 1800835200000
+    }
+  ]
+}

@@ -1,0 +1,754 @@
+{
+  "prices": [
+    {
+      "provider_id": "anthropic",
+      "provider_name": "Anthropic",
+      "tier": "max_20x",
+      "name": "Ultra",
+      "price": {
+        "minor_units": 20000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "Not measurable since 2026-10-27. Most Claude calls are recorded without their account, so a call can be valued only in hours when every pooled account's quota counter is unsaturated, and no day since then has passed that check. The earlier 57.4-60.8x reading came from a method that also counted saturated hours and could read up to 2x low, so it is withdrawn rather than kept.",
+        "review_by_ms": 1796774400000
+      },
+      "boundary_at_ms": 1789689600000,
+      "established_by": "fusiform",
+      "established_at_ms": 1789776000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan"
+    },
+    {
+      "provider_id": "anthropic",
+      "provider_name": "Anthropic",
+      "tier": "max_5x",
+      "name": "Max",
+      "price": {
+        "minor_units": 10000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No Max 5x account is held, so astrocyte has measured none; the operator can state a figure.",
+        "review_by_ms": 1797552000000
+      },
+      "boundary_at_ms": 1789689600000,
+      "established_by": "fusiform",
+      "established_at_ms": 1789776000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://support.claude.com/en/articles/11049741-what-is-the-max-plan"
+    },
+    {
+      "provider_id": "anthropic",
+      "provider_name": "Anthropic",
+      "tier": "pro",
+      "name": "Pro",
+      "price": {
+        "minor_units": 2000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No Pro account is measured.",
+        "review_by_ms": 1797552000000
+      },
+      "boundary_at_ms": 1789689600000,
+      "established_by": "fusiform",
+      "established_at_ms": 1789776000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://www.anthropic.com/pricing"
+    },
+    {
+      "provider_id": "google",
+      "provider_name": "Google",
+      "tier": "ultra_5x",
+      "name": "AI Ultra 5x",
+      "price": {
+        "minor_units": 9999,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No AI Ultra 5x account is measured yet; astrocyte has no Antigravity multiplier readings. The operator can state a figure.",
+        "review_by_ms": 1798070400000
+      },
+      "boundary_at_ms": 1792886400000,
+      "established_by": "fusiform",
+      "established_at_ms": 1792886400000,
+      "review_by_ms": 1798070400000,
+      "source_ref": "https://one.google.com/about/google-ai-plans/"
+    },
+    {
+      "provider_id": "kimi-code-plan-global",
+      "provider_name": "Kimi For Coding (kimi.ai)",
+      "tier": "allegro",
+      "name": "Allegro",
+      "price": {
+        "minor_units": 9900,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No Kimi Code account is measured yet; astrocyte has no Kimi readings. The operator can state a figure.",
+        "review_by_ms": 1798329600000
+      },
+      "service_tiers": {
+        "state": "established",
+        "tiers": [
+          {
+            "tier": "fast",
+            "included_usage_rate": {
+              "units": 2,
+              "exponent": 0
+            }
+          }
+        ],
+        "source_ref": "https://www.kimi.com/code/docs/en/kimi-code/models.html: K3.1 Pro Highspeed has 'identical model capabilities' and 'approximately 2–3× speed, 2× quota usage'. https://www.kimi.com/code/docs/en/kimi-code/membership.html: 'HighSpeed access (including K3.1 Pro Highspeed and K2.7 Code HighSpeed) | Allegretto and above | Pro and above'. https://www.kimi.com/zh-hans/resources/kimi-k2-7-code-pricing: recorded first-party row 'Monthly price | Moderato: $19/month | Allegretto: $39/month | Allegro: $99/month | Vivace: $199/month'. https://www.kimi.com/en/help/membership/membership-pricing: 'Andante, Moderato, Allegretto, and Allegro are legacy plans.' Allegro's ordering above Allegretto rests on the recorded price row because the live pricing page now shows only the new plans. The fast entitlement and 2× quota usage apply to K3.1 Pro Highspeed; no purchased-credit rate is stated.",
+        "established_by": "fusiform",
+        "established_at_ms": 1794700800000,
+        "review_by_ms": 1799884800000
+      },
+      "boundary_at_ms": 1793145600000,
+      "established_by": "fusiform",
+      "established_at_ms": 1793145600000,
+      "review_by_ms": 1798329600000,
+      "source_ref": "https://www.kimi.com/zh-hans/resources/kimi-k2-7-code-pricing"
+    },
+    {
+      "provider_id": "meta",
+      "provider_name": "Meta",
+      "tier": "power_usage",
+      "name": "Power Usage",
+      "price": {
+        "minor_units": 5000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No Muse Code account is measured yet; the operator's login is new and astrocyte has no Meta readings. The operator can state a figure.",
+        "review_by_ms": 1797033600000
+      },
+      "boundary_at_ms": 1791849600000,
+      "established_by": "fusiform",
+      "established_at_ms": 1791849600000,
+      "review_by_ms": 1797033600000,
+      "source_ref": "https://dev.meta.ai/products/muse-code"
+    },
+    {
+      "provider_id": "ollama-cloud",
+      "provider_name": "Ollama Cloud",
+      "tier": "free",
+      "name": "Free",
+      "price": {
+        "minor_units": 0,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "A free plan has no fee to value usage against, and no Ollama Cloud account is measured. The operator can state a figure.",
+        "review_by_ms": 1799798400000
+      },
+      "boundary_at_ms": 1794614400000,
+      "established_by": "fusiform",
+      "established_at_ms": 1794614400000,
+      "review_by_ms": 1799798400000,
+      "source_ref": "https://ollama.com/blog/transparent-pricing"
+    },
+    {
+      "provider_id": "openai",
+      "provider_name": "OpenAI",
+      "tier": "plus",
+      "name": "Plus",
+      "price": {
+        "minor_units": 2000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No Plus account is measured.",
+        "review_by_ms": 1797552000000
+      },
+      "service_tiers": {
+        "state": "established",
+        "tiers": [
+          {
+            "tier": "fast",
+            "included_usage_rate": {
+              "units": 25,
+              "exponent": 1
+            },
+            "credit_rate": {
+              "units": 2,
+              "exponent": 0
+            }
+          }
+        ],
+        "source_ref": "https://developers.openai.com/codex/pricing (read 2026-11-30), Speed multipliers, Fast: 'GPT-6.2 Astra GPT-6.2 Sol | 2x | 2x', 'GPT-6.1 Sol GPT-6.1 Terra | 2.5x | 2x', 'GPT-6 Astra GPT-6 Sol GPT-6 Luna | 2.5x | 2x'. The rate varies by model, so the entry carries the highest. Feature availability says 'GPT-6.2 Astra and GPT-6.2 Sol are available on Plus, Pro, Business, Enterprise, and Edu ...' and lists 'Ultrafast (eligible Pro, Enterprise, and Edu plans)', so Plus has no Ultrafast; https://developers.openai.com/codex/whats-new/gpt-62-astra-sol gives Ultrafast to Pro $200 and Pro $500 only.",
+        "established_by": "fusiform",
+        "established_at_ms": 1795996800000,
+        "review_by_ms": 1798588800000
+      },
+      "boundary_at_ms": 1791504000000,
+      "established_by": "fusiform",
+      "established_at_ms": 1791504000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus"
+    },
+    {
+      "provider_id": "openai",
+      "provider_name": "OpenAI",
+      "tier": "pro",
+      "refusal_reason": "\"pro\" is an API plan string, not a vendor tier name. OpenAI publishes Pro 100 ($100), Pro 200 ($200) and Pro 500 ($500); the API plan string does not establish which an account holds, so this key cannot carry one price. The tier rows are openai/pro_100, openai/pro_200 and openai/pro_500; the account's tier is a fact about the account.",
+      "boundary_at_ms": 1791504000000,
+      "established_by": "fusiform",
+      "established_at_ms": 1791504000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers"
+    },
+    {
+      "provider_id": "openai",
+      "provider_name": "OpenAI",
+      "tier": "pro_100",
+      "price": {
+        "minor_units": 10000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "Pro 100 is unmeasured: the one account possibly on it is not configured in astrocyte and its tier is unconfirmed.",
+        "review_by_ms": 1797552000000
+      },
+      "service_tiers": {
+        "state": "established",
+        "tiers": [
+          {
+            "tier": "fast",
+            "included_usage_rate": {
+              "units": 25,
+              "exponent": 1
+            },
+            "credit_rate": {
+              "units": 2,
+              "exponent": 0
+            }
+          }
+        ],
+        "source_ref": "https://developers.openai.com/codex/pricing (read 2026-11-30), Speed multipliers, Fast: 'GPT-6.2 Astra GPT-6.2 Sol | 2x | 2x', 'GPT-6.1 Sol GPT-6.1 Terra | 2.5x | 2x', 'GPT-6 Astra GPT-6 Sol GPT-6 Luna | 2.5x | 2x'. The rate varies by model, so the entry carries the highest. The Pro section lists '[Ultrafast mode] access on Pro $500', and https://developers.openai.com/codex/whats-new/gpt-62-astra-sol names Pro $200 and Pro $500 only, so Pro $100 has no Ultrafast.",
+        "established_by": "fusiform",
+        "established_at_ms": 1795996800000,
+        "review_by_ms": 1798588800000
+      },
+      "boundary_at_ms": 1791504000000,
+      "established_by": "fusiform",
+      "established_at_ms": 1791504000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers"
+    },
+    {
+      "provider_id": "openai",
+      "provider_name": "OpenAI",
+      "tier": "pro_200",
+      "price": {
+        "minor_units": 20000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "measured",
+        "low": {
+          "units": 301,
+          "exponent": 1
+        },
+        "high": {
+          "units": 335,
+          "exponent": 1
+        },
+        "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. One Pro 200 account, Codex weekly ('primary') window, pool scope all. Newest daily row per day, each covering the trailing 7 days. The routing-eligible days 2026-11-27, 11-29 and 11-30 (partial) read 33.5, 30.4 and 30.1. Excluded: 11-25 and 11-26 (source backlog) and 11-28 (too few clean hours). The value rose from about 22x a week earlier, so the review date is short.",
+        "token_mix": "Agentic coding through Codex; the mix was not restated in this read.",
+        "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+        "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-11-30",
+        "as_of_ms": 1795996800000,
+        "review_by_ms": 1796601600000
+      },
+      "service_tiers": {
+        "state": "established",
+        "tiers": [
+          {
+            "tier": "fast",
+            "included_usage_rate": {
+              "units": 25,
+              "exponent": 1
+            },
+            "credit_rate": {
+              "units": 2,
+              "exponent": 0
+            }
+          }
+        ],
+        "source_ref": "https://developers.openai.com/codex/pricing (read 2026-11-30), Speed multipliers, Fast: 'GPT-6.2 Astra GPT-6.2 Sol | 2x | 2x', 'GPT-6.1 Sol GPT-6.1 Terra | 2.5x | 2x', 'GPT-6 Astra GPT-6 Sol GPT-6 Luna | 2.5x | 2x'. The rate varies by model, so the entry carries the highest. https://developers.openai.com/codex/whats-new/gpt-62-astra-sol: 'Pro $200 subscribers can use Ultrafast with Sol.' That Ultrafast covers GPT-6.2 Sol only, so it is not listed as a plan-wide tier.",
+        "established_by": "fusiform",
+        "established_at_ms": 1795996800000,
+        "review_by_ms": 1798588800000
+      },
+      "boundary_at_ms": 1791504000000,
+      "established_by": "fusiform",
+      "established_at_ms": 1791504000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers"
+    },
+    {
+      "provider_id": "openai",
+      "provider_name": "OpenAI",
+      "tier": "pro_500",
+      "price": {
+        "minor_units": 50000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No Pro 500 account is measured.",
+        "review_by_ms": 1797552000000
+      },
+      "service_tiers": {
+        "state": "established",
+        "tiers": [
+          {
+            "tier": "fast",
+            "included_usage_rate": {
+              "units": 25,
+              "exponent": 1
+            },
+            "credit_rate": {
+              "units": 2,
+              "exponent": 0
+            }
+          },
+          {
+            "tier": "ultrafast",
+            "included_usage_rate": {
+              "units": 8,
+              "exponent": 0
+            },
+            "credit_rate": {
+              "units": 6,
+              "exponent": 0
+            }
+          }
+        ],
+        "source_ref": "https://developers.openai.com/codex/pricing (read 2026-11-30), Speed multipliers, Fast: 'GPT-6.2 Astra GPT-6.2 Sol | 2x | 2x', 'GPT-6.1 Sol GPT-6.1 Terra | 2.5x | 2x', 'GPT-6 Astra GPT-6 Sol GPT-6 Luna | 2.5x | 2x'; Ultrafast: 'GPT-6.2 Astra GPT-6.2 Sol | 6x | 3x* / 6x', 'GPT-6 Astra | 8x | 6x', 'GPT-6.1 Sol | 8x | 6x'. The rates vary by model, so each entry carries the highest. The Pro section lists '[Ultrafast mode] access on Pro $500'. https://developers.openai.com/codex/agent-configuration/speed: 'On Pro $500, both models are available' (GPT-6.2 Astra and Sol) and 'GPT-6 Astra and GPT-6.1 Sol also support Ultrafast on Pro $500'.",
+        "established_by": "fusiform",
+        "established_at_ms": 1795996800000,
+        "review_by_ms": 1798588800000
+      },
+      "boundary_at_ms": 1791504000000,
+      "established_by": "fusiform",
+      "established_at_ms": 1791504000000,
+      "review_by_ms": 1797552000000,
+      "source_ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers"
+    },
+    {
+      "provider_id": "opencode-go",
+      "provider_name": "OpenCode Go",
+      "tier": "go",
+      "name": "Go",
+      "price": {
+        "minor_units": 1000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No OpenCode Go account is measured yet; astrocyte has no Go readings. The operator can state a figure.",
+        "review_by_ms": 1797811200000
+      },
+      "boundary_at_ms": 1792627200000,
+      "established_by": "fusiform",
+      "established_at_ms": 1792627200000,
+      "review_by_ms": 1797811200000,
+      "source_ref": "https://opencode.ai/v2/docs/console/go/"
+    },
+    {
+      "provider_id": "xai",
+      "provider_name": "xAI",
+      "tier": "premium",
+      "name": "Premium",
+      "price": {
+        "minor_units": 3000,
+        "exponent": 2,
+        "currency": "USD",
+        "period": "month"
+      },
+      "quota_value": {
+        "state": "not_established",
+        "refusal_reason": "No xAI subscription account is measured yet; astrocyte has no Grok readings. The operator can state a figure.",
+        "review_by_ms": 1800662400000
+      },
+      "boundary_at_ms": 1795478400000,
+      "established_by": "fusiform",
+      "established_at_ms": 1795478400000,
+      "review_by_ms": 1800662400000,
+      "source_ref": "https://docs.x.ai/x-subscription/pricing"
+    }
+  ],
+  "resolved_at_ms": 1796314168902,
+  "tier_vocabulary": "The tier is the VENDOR'S OWN TIER NAME, never an API plan string. OpenAI's Pro 100, Pro 200 and Pro 500 are pro_100, pro_200 and pro_500 here. A consumer holding an API string must map it to a tier itself, with knowledge of the account.",
+  "unit_policy": "US list price, monthly-billed, web subscription. An operator on an annual term, in another country, or subscribed through an app store pays something else, and this plane cannot see which.",
+  "quota_pools": [
+    {
+      "provider_id": "anthropic",
+      "pool_id": "Fable",
+      "models": [
+        "anthropic/claude-fable-5",
+        "anthropic/claude-fable-5-1",
+        "anthropic/claude-fable-5-2"
+      ],
+      "source_ref": "https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans; https://support.claude.com/en/articles/17506494-claude-fable-5-2-launch-offers",
+      "quote": "Max and Ultra plans also have a separate weekly limit for Fable. ... a Fable limit reset only restores usage spent on Fable models. ... Every Fable model: Fable 5.2, Fable 5.1, and Fable 5.",
+      "established_at_ms": 1795651200000,
+      "review_by_ms": 1800835200000
+    },
+    {
+      "provider_id": "google",
+      "pool_id": "gemini-5h",
+      "models": [
+        "google/antigravity-gemini-4-carbon",
+        "google/antigravity-gemini-4-hydrogen",
+        "google/antigravity-gemini-4-neon"
+      ],
+      "source_ref": "https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/quota-manager.ts#L655-L668 (bucket ids to pools), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/model-registry.ts#L612-L642 (getQuotaGroupForModel), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/__fixtures__/quota/pro-ruqs.json (Google's quota summary groups)",
+      "quote": "Google's quota summary groups the gemini-5h and gemini-weekly buckets as \"Gemini Models\". The plugin counts every Antigravity Gemini model against them; Hydrogen and Carbon are there by its default until a separate bucket is observed, and none has been on Ultra accounts. Operator ruling, 26 Nov 2026.",
+      "established_at_ms": 1795651200000,
+      "review_by_ms": 1800835200000
+    },
+    {
+      "provider_id": "google",
+      "pool_id": "gemini-weekly",
+      "models": [
+        "google/antigravity-gemini-4-carbon",
+        "google/antigravity-gemini-4-hydrogen",
+        "google/antigravity-gemini-4-neon"
+      ],
+      "source_ref": "https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/quota-manager.ts#L655-L668 (bucket ids to pools), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/model-registry.ts#L612-L642 (getQuotaGroupForModel), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/__fixtures__/quota/pro-ruqs.json (Google's quota summary groups)",
+      "quote": "Google's quota summary groups the gemini-5h and gemini-weekly buckets as \"Gemini Models\". The plugin counts every Antigravity Gemini model against them; Hydrogen and Carbon are there by its default until a separate bucket is observed, and none has been on Ultra accounts. Operator ruling, 26 Nov 2026.",
+      "established_at_ms": 1795651200000,
+      "review_by_ms": 1800835200000
+    },
+    {
+      "provider_id": "google",
+      "pool_id": "Gemini Models",
+      "models": [
+        "google/antigravity-gemini-4-carbon",
+        "google/antigravity-gemini-4-hydrogen",
+        "google/antigravity-gemini-4-neon"
+      ],
+      "source_ref": "https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/quota-manager.ts#L655-L668 (bucket ids to pools), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/model-registry.ts#L612-L642 (getQuotaGroupForModel), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/__fixtures__/quota/pro-ruqs.json (Google's quota summary groups)",
+      "quote": "Google's quota summary groups the gemini-5h and gemini-weekly buckets as \"Gemini Models\". The plugin counts every Antigravity Gemini model against them; Hydrogen and Carbon are there by its default until a separate bucket is observed, and none has been on Ultra accounts. Operator ruling, 26 Nov 2026.",
+      "established_at_ms": 1795651200000,
+      "review_by_ms": 1800835200000
+    },
+    {
+      "provider_id": "google",
+      "pool_id": "3p-5h",
+      "models": [
+        "google/antigravity-claude-opus-5-5",
+        "google/antigravity-claude-sonnet-5-5"
+      ],
+      "source_ref": "https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/quota-manager.ts#L655-L668 (bucket ids to pools), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/model-registry.ts#L612-L642 (getQuotaGroupForModel), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/__fixtures__/quota/pro-ruqs.json (Google's quota summary groups)",
+      "quote": "Google's quota summary groups the 3p-5h and 3p-weekly buckets as \"Claude and GPT models\"; the plugin maps models containing claude or gpt-oss to them.",
+      "established_at_ms": 1795651200000,
+      "review_by_ms": 1800835200000
+    },
+    {
+      "provider_id": "google",
+      "pool_id": "3p-weekly",
+      "models": [
+        "google/antigravity-claude-opus-5-5",
+        "google/antigravity-claude-sonnet-5-5"
+      ],
+      "source_ref": "https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/quota-manager.ts#L655-L668 (bucket ids to pools), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/model-registry.ts#L612-L642 (getQuotaGroupForModel), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/__fixtures__/quota/pro-ruqs.json (Google's quota summary groups)",
+      "quote": "Google's quota summary groups the 3p-5h and 3p-weekly buckets as \"Claude and GPT models\"; the plugin maps models containing claude or gpt-oss to them.",
+      "established_at_ms": 1795651200000,
+      "review_by_ms": 1800835200000
+    },
+    {
+      "provider_id": "google",
+      "pool_id": "Claude and GPT models",
+      "models": [
+        "google/antigravity-claude-opus-5-5",
+        "google/antigravity-claude-sonnet-5-5"
+      ],
+      "source_ref": "https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/quota-manager.ts#L655-L668 (bucket ids to pools), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/model-registry.ts#L612-L642 (getQuotaGroupForModel), https://github.com/cortexkit/antigravity-auth/blob/6616c84d/packages/core/src/__fixtures__/quota/pro-ruqs.json (Google's quota summary groups)",
+      "quote": "Google's quota summary groups the 3p-5h and 3p-weekly buckets as \"Claude and GPT models\"; the plugin maps models containing claude or gpt-oss to them.",
+      "established_at_ms": 1795651200000,
+      "review_by_ms": 1800835200000
+    }
+  ],
+  "service_tier_models": [
+    {
+      "provider_id": "openai",
+      "tier": "plus",
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol"
+      ],
+      "included_usage_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "credit_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 2x | 2x\nGPT-6.2 Astra and GPT-6.2 Sol are available on Plus",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1798588800000
+    },
+    {
+      "provider_id": "openai",
+      "tier": "plus",
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6-astra",
+        "openai/gpt-6-luna",
+        "openai/gpt-6-sol",
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-terra"
+      ],
+      "included_usage_rate": {
+        "units": 25,
+        "exponent": 1
+      },
+      "credit_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "quote": "GPT-6.1 Sol   GPT-6.1 Terra | 2.5x | 2x\nGPT-6 Astra   GPT-6 Sol   GPT-6 Luna | 2.5x | 2x",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1798588800000
+    },
+    {
+      "provider_id": "openai",
+      "tier": "pro_100",
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol"
+      ],
+      "included_usage_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "credit_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 2x | 2x",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1798588800000
+    },
+    {
+      "provider_id": "openai",
+      "tier": "pro_100",
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6-astra",
+        "openai/gpt-6-luna",
+        "openai/gpt-6-sol",
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-terra"
+      ],
+      "included_usage_rate": {
+        "units": 25,
+        "exponent": 1
+      },
+      "credit_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "quote": "GPT-6.1 Sol   GPT-6.1 Terra | 2.5x | 2x\nGPT-6 Astra   GPT-6 Sol   GPT-6 Luna | 2.5x | 2x",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1798588800000
+    },
+    {
+      "provider_id": "openai",
+      "tier": "pro_200",
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol"
+      ],
+      "included_usage_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "credit_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 2x | 2x",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1798588800000
+    },
+    {
+      "provider_id": "openai",
+      "tier": "pro_200",
+      "mode": "ultrafast",
+      "models": [
+        "openai/gpt-6.2-sol"
+      ],
+      "included_usage_rate": {
+        "units": 6,
+        "exponent": 0
+      },
+      "credit_rate": {
+        "units": 3,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers; https://developers.openai.com/codex/whats-new/gpt-62-astra-sol",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 6x | 3x* / 6x\n* For GPT-6.2 Astra and GPT-6.2 Sol, eligible overages paid with purchased credits and eligible Enterprise pay-as-you-go usage cost 3x the Standard rate through February 28, 2027. Both cost 6x starting March 1, 2027 (Pacific time). Included usage stays at 6x throughout.\nPro $200 subscribers can use Ultrafast with Sol. Pro $500 subscribers can use it with either model",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1803801600000
+    },
+    {
+      "provider_id": "openai",
+      "tier": "pro_200",
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6-astra",
+        "openai/gpt-6-luna",
+        "openai/gpt-6-sol",
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-terra"
+      ],
+      "included_usage_rate": {
+        "units": 25,
+        "exponent": 1
+      },
+      "credit_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "quote": "GPT-6.1 Sol   GPT-6.1 Terra | 2.5x | 2x\nGPT-6 Astra   GPT-6 Sol   GPT-6 Luna | 2.5x | 2x",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1798588800000
+    },
+    {
+      "provider_id": "openai",
+      "tier": "pro_500",
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol"
+      ],
+      "included_usage_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "credit_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 2x | 2x",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1798588800000
+    },
+    {
+      "provider_id": "openai",
+      "tier": "pro_500",
+      "mode": "ultrafast",
+      "models": [
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol"
+      ],
+      "included_usage_rate": {
+        "units": 6,
+        "exponent": 0
+      },
+      "credit_rate": {
+        "units": 3,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers; https://developers.openai.com/codex/whats-new/gpt-62-astra-sol",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 6x | 3x* / 6x\n* For GPT-6.2 Astra and GPT-6.2 Sol, eligible overages paid with purchased credits and eligible Enterprise pay-as-you-go usage cost 3x the Standard rate through February 28, 2027. Both cost 6x starting March 1, 2027 (Pacific time). Included usage stays at 6x throughout.\nPro $200 subscribers can use Ultrafast with Sol. Pro $500 subscribers can use it with either model",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1803801600000
+    },
+    {
+      "provider_id": "openai",
+      "tier": "pro_500",
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6-astra",
+        "openai/gpt-6-luna",
+        "openai/gpt-6-sol",
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-terra"
+      ],
+      "included_usage_rate": {
+        "units": 25,
+        "exponent": 1
+      },
+      "credit_rate": {
+        "units": 2,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "quote": "GPT-6.1 Sol   GPT-6.1 Terra | 2.5x | 2x\nGPT-6 Astra   GPT-6 Sol   GPT-6 Luna | 2.5x | 2x",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1798588800000
+    },
+    {
+      "provider_id": "openai",
+      "tier": "pro_500",
+      "mode": "ultrafast",
+      "models": [
+        "openai/gpt-6-astra",
+        "openai/gpt-6.1-sol"
+      ],
+      "included_usage_rate": {
+        "units": 8,
+        "exponent": 0
+      },
+      "credit_rate": {
+        "units": 6,
+        "exponent": 0
+      },
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers; https://developers.openai.com/codex/agent-configuration/speed",
+      "quote": "GPT-6 Astra | 8x | 6x\nGPT-6.1 Sol | 8x | 6x\nGPT-6 Astra and GPT-6.1 Sol also support Ultrafast on Pro $500",
+      "established_at_ms": 1795996800000,
+      "review_by_ms": 1798588800000
+    }
+  ]
+}

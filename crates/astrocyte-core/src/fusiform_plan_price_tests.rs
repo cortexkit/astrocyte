@@ -167,3 +167,33 @@ fn fusiform_090_plan_prices_decode_with_and_without_model_speed_tiers() {
         assert_eq!(response.quota_pools.len(), pools, "{digest}");
     }
 }
+
+/// Fusiform adds the vendor's plan name (`name`) and the catalog's provider
+/// name (`provider_name`) to `plan.prices` rows. Astrocyte prices plans by key
+/// and ignores display names, but it decodes the whole reply, so a reply that
+/// carries them must still decode on the pinned protocol.
+#[test]
+fn fusiform_plan_prices_with_plan_names_decode() {
+    use sha2::{Digest, Sha256};
+
+    const CASES: [(&[u8], &str, usize, usize); 2] = [
+        (
+            include_bytes!("../test-vectors/fusiform-plan-names-1203/all-providers.json"),
+            "6c31b37a15d7e2bff4be40449ee494f305d7b75d7ece4f474b45bb76c790be88",
+            14,
+            7,
+        ),
+        (
+            include_bytes!("../test-vectors/fusiform-plan-names-1203/anthropic.json"),
+            "c66fbb9d26739f31e773fec6172be4d08a3e7e1bdec3392d47ebcf3f63c7fd4b",
+            3,
+            1,
+        ),
+    ];
+    for (payload, digest, prices, pools) in CASES {
+        assert_eq!(format!("{:x}", Sha256::digest(payload)), digest);
+        let response: PlanPricesResponse = serde_json::from_slice(payload).unwrap();
+        assert_eq!(response.prices.len(), prices, "{digest}");
+        assert_eq!(response.quota_pools.len(), pools, "{digest}");
+    }
+}
