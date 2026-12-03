@@ -1025,6 +1025,7 @@ fn health_report(public_projection: &PublicProjection) -> HealthReport {
         status,
         detail: health.degraded_reason,
         metrics: Some(metrics),
+        summary: None,
     }
 }
 
@@ -1794,6 +1795,7 @@ mod tests {
                 subc_capabilities: Vec::new(),
                 storage: None,
                 machine_id: None,
+                resume_token: None,
             })
             .unwrap(),
         )

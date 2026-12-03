@@ -182,6 +182,7 @@ async fn serve_daemon(
             subc_capabilities: vec![],
             storage: None,
             machine_id: None,
+            resume_token: None,
         },
     )
     .await;
