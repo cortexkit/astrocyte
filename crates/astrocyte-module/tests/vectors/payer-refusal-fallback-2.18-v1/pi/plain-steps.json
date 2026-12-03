@@ -1,0 +1,194 @@
+{
+  "journal": [
+    {
+      "cwd": "/scratch/work",
+      "id": "01a23983-c356-75a3-b286-a1b49a00b200",
+      "timestamp": "2026-12-03T01:27:46.263Z",
+      "type": "session",
+      "version": 3
+    },
+    {
+      "id": "30c74b9b",
+      "modelId": "claude-opus-5-5",
+      "parentId": null,
+      "provider": "claude",
+      "timestamp": "2026-12-03T01:27:46.987Z",
+      "type": "model_change"
+    },
+    {
+      "id": "65e56339",
+      "parentId": "30c74b9b",
+      "thinkingLevel": "medium",
+      "timestamp": "2026-12-03T01:27:46.987Z",
+      "type": "thinking_level_change"
+    },
+    {
+      "id": "67e7f2ba",
+      "modelId": "claude-opus-5-5",
+      "parentId": "65e56339",
+      "provider": "claude",
+      "timestamp": "2026-12-03T01:27:47.565Z",
+      "type": "model_change"
+    },
+    {
+      "id": "f07f5b1c",
+      "message": {
+        "content": "",
+        "role": "system",
+        "sections": {
+          "cwd": "<cwd>\n/scratch/work\n</cwd>",
+          "docs": "<docs>\nPi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: /repo/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/README.md\n- Additional docs: /repo/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/docs\n- Examples: /repo/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.\n</docs>",
+          "preamble": "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
+          "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>",
+          "tools": "<tools>\n(none)\n\nAdditional tools may be available.\n</tools>"
+        },
+        "timestamp": 1796261267601,
+        "toolsAdded": [
+          {
+            "description": "read from aft",
+            "name": "read",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          {
+            "description": "bash from aft",
+            "name": "bash",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          {
+            "description": "edit from aft",
+            "name": "edit",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          {
+            "description": "ask from prefrontal-core",
+            "name": "ask",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          {
+            "description": "browser_use from prefrontal-core",
+            "name": "browser_use",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          {
+            "description": "computer_use from prefrontal-core",
+            "name": "computer_use",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          {
+            "description": "knowhow from prefrontal-core",
+            "name": "knowhow",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          {
+            "description": "sidekick from prefrontal-core",
+            "name": "sidekick",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          }
+        ]
+      },
+      "parentId": "67e7f2ba",
+      "timestamp": "2026-12-03T01:27:47.604Z",
+      "type": "message"
+    },
+    {
+      "id": "7d269795",
+      "message": {
+        "content": [
+          {
+            "text": "Replay payer step 1.",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "timestamp": 1796261267600
+      },
+      "parentId": "f07f5b1c",
+      "timestamp": "2026-12-03T01:27:47.605Z",
+      "type": "message"
+    },
+    {
+      "id": "3edd4ff7",
+      "message": {
+        "api": "anthropic-messages",
+        "content": [
+          {
+            "text": "Replayed answer.",
+            "type": "text"
+          }
+        ],
+        "durationMs": 21,
+        "model": "claude-opus-5-5",
+        "provider": "claude",
+        "rawStopReason": "end_turn",
+        "responseId": "msg_dae5f1be-c7a9-4536-b5f0-717e0e3ee5ce",
+        "role": "assistant",
+        "stopReason": "stop",
+        "thinkingLevel": "medium",
+        "timestamp": 1796261267667,
+        "usage": {
+          "cacheRead": 5,
+          "cacheWrite": 222,
+          "cacheWrite1h": 0,
+          "cost": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "input": 0,
+            "output": 0,
+            "total": 0,
+            "totalFromProvider": false
+          },
+          "input": 11,
+          "output": 29,
+          "totalTokens": 267
+        }
+      },
+      "parentId": "7d269795",
+      "timestamp": "2026-12-03T01:27:47.689Z",
+      "type": "message"
+    }
+  ],
+  "payer_record": [
+    {
+      "account_ref": "7c4e2a91-3b5d-4f60-8e17-a2c9d04b6f35",
+      "attempt_id": "006f7c8c-6ea4-4ef5-ae01-699bb5c1aa95",
+      "auth_selection": "[\"local\",\"7125fdf962dffc0266affcc4796965df5119a120fcc0f7e1aeb7a7bd2a4681c9\",\"b0988285-3a21-a77f-e817-11abba5f8f12\",1]",
+      "charge_basis": "subscription_included",
+      "harness": "pi",
+      "model": "claude-opus-5-5",
+      "outcome": "completed",
+      "provider": "anthropic",
+      "provider_request_id": "req_bill_ordinary_client",
+      "provider_response_id": "msg_dae5f1be-c7a9-4536-b5f0-717e0e3ee5ce",
+      "recorded_at_ms": 1796261267712,
+      "request_kind": "main",
+      "seq": 1,
+      "session": "01a23983-c356-75a3-b286-a1b49a00b200",
+      "step_ref": "pi:response:msg_dae5f1be-c7a9-4536-b5f0-717e0e3ee5ce",
+      "usage_json": null
+    }
+  ]
+}

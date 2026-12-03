@@ -314,10 +314,19 @@ impl WaitQueue {
                     auth,
                     account,
                     cache_split,
+                    provider_model,
                 } => {
                     ready.charge_basis = basis;
                     ready.auth_selection = Some(auth);
                     ready.account_ref = account;
+                    // A different provider's wire model might not be a catalog id
+                    // in the transcript's provider namespace.
+                    if let Some((_, model)) = provider_model.filter(|(provider, _)| {
+                        ready.provider.as_deref() == Some(provider.as_str())
+                            && ready.model.as_ref().is_some_and(|model| !model.is_empty())
+                    }) {
+                        ready.model = Some(model);
+                    }
                     if !apply_cache_split(&mut ready, cache_split)? {
                         count_coverage(tx, "cache_split_mismatch", &id)?;
                     }

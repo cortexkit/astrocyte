@@ -518,6 +518,7 @@ pub(crate) enum PayerMatch {
         auth: String,
         account: Option<String>,
         cache_split: CacheSplitMatch,
+        provider_model: Option<(String, String)>,
     },
 }
 
@@ -551,6 +552,8 @@ struct MirroredPayer {
     charge: Option<String>,
     auth: String,
     account: Option<String>,
+    provider: String,
+    model: String,
     cache_split: Option<CacheWriteSplit>,
 }
 
@@ -560,7 +563,7 @@ fn payer_rows(
     session: &str,
     step: &str,
 ) -> Result<Vec<MirroredPayer>, String> {
-    let mut statement = tx.prepare("SELECT attempt_id,charge_basis,auth_selection,account_ref,usage_json FROM thalamus_payer_record WHERE harness=?1 AND step_ref=?2 AND session=?3 AND request_kind='main' ORDER BY attempt_id").map_err(sql)?;
+    let mut statement = tx.prepare("SELECT attempt_id,charge_basis,auth_selection,account_ref,usage_json,provider,model FROM thalamus_payer_record WHERE harness=?1 AND step_ref=?2 AND session=?3 AND request_kind='main' ORDER BY attempt_id").map_err(sql)?;
     let mut query = statement
         .query(params![harness, step, session])
         .map_err(sql)?;
@@ -576,6 +579,8 @@ fn payer_rows(
             charge: row.get(1).map_err(sql)?,
             auth: row.get(2).map_err(sql)?,
             account: row.get(3).map_err(sql)?,
+            provider: row.get(5).map_err(sql)?,
+            model: row.get(6).map_err(sql)?,
             cache_split,
         });
     }
@@ -605,11 +610,18 @@ pub(crate) fn payer_match(
         Some(split) if splits.all(|other| other == split) => CacheSplitMatch::Agreed(split),
         Some(_) => CacheSplitMatch::Disagreement,
     };
+    // Disagreement about the serving model does not invalidate the other payer facts.
+    let provider_model = (!first.model.is_empty()
+        && rows
+            .iter()
+            .all(|row| row.provider == first.provider && row.model == first.model))
+    .then(|| (first.provider.clone(), first.model.clone()));
     Ok(PayerMatch::Found {
         basis: basis(first.charge.as_deref()),
         auth: first.auth.clone(),
         account: first.account.clone(),
         cache_split,
+        provider_model,
     })
 }
 
@@ -654,6 +666,10 @@ mod lookup_tests;
 #[cfg(test)]
 #[path = "thalamus_payer_gateway_tests.rs"]
 mod gateway_tests;
+
+#[cfg(test)]
+#[path = "tests/payer_refusal_fallback_218.rs"]
+mod payer_refusal_fallback_218;
 
 #[cfg(test)]
 mod tests {
