@@ -1336,6 +1336,8 @@ fn manifest(module_id: &str) -> ModuleManifest {
         .registration_channel(true)
         .display_name(Some("Spending Tracker".to_string()))
         .expect("Spending Tracker is a valid module display name")
+        .module_name(Some("Astrocyte".to_string()))
+        .expect("Astrocyte is a valid module name")
         .trust_tier(Some(TrustTier::FirstParty))
         .confirm_operations(Some(
             ops::LEDGER_WRITE_OPERATIONS

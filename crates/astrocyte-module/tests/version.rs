@@ -120,6 +120,7 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
     let manifest: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(manifest["module_id"], "astrocyte");
     assert_eq!(manifest["display_name"], "Spending Tracker");
+    assert_eq!(manifest["module_name"], "Astrocyte");
     let build_sha = env!("CK_ASTROCYTE_BUILD_GIT_SHA");
     if env!("CK_ASTROCYTE_BUILD_TREE_STATE") == "clean" && !build_sha.is_empty() {
         assert_eq!(manifest["provenance"]["build_git_sha"], build_sha);
