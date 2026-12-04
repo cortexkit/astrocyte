@@ -19,7 +19,7 @@ fast_only=0
 
 step() { printf '\n== %s\n' "$1"; }
 
-# The same checks as CI's Linux job, in the same order, before any build.
+# Match CI's Linux checks before running the local release fixtures.
 step "train preconditions"
 gate_python=python3
 if [ -x target/astrocyte-gate-python/bin/python ]; then
@@ -37,6 +37,8 @@ python3 scripts/check-file-sizes.py --self-test
 python3 scripts/check-file-sizes.py
 step "format"
 scripts/fmt-check.sh
+step "Linux release glibc floor fixtures"
+python3 scripts/release/test_glibc_floor.py
 
 if [ "$fast_only" = 1 ]; then
   echo "ASTROCYTE_GATE_FAST_OK $(git rev-parse HEAD)"
