@@ -99,7 +99,10 @@ fn mirror_keep_warms(state: &SharedState, sends: &[(&str, &str, i64, u64)]) {
                 "provider": "anthropic",
                 "model": "model",
                 "auth_selection": "selection",
-                "usage_json": json!({"usage": {"cached_input_tokens": cache_read}}).to_string(),
+                "usage_json": json!({
+                    "usage": {"cached_input_tokens": cache_read},
+                    "cache": {"ttl_ms": 3_600_000, "warming": {"on": true}}
+                }).to_string(),
             }),
         );
     }
@@ -120,6 +123,58 @@ fn keep_warm_rewrite(state: &SharedState, sends: &[(&str, &str, i64, u64)]) {
         body["system_digest"] = json!("system-v2");
         body["warm_up"] = json!(false);
     });
+}
+
+#[test]
+fn payer_keep_warm_sends_touch_cache_without_a_feed_row_for_any_joined_harness() {
+    for harness in ["opencode", "pi", "claude-code"] {
+        for (cache_read, cause) in [(0, "cache_expired"), (511_185, "tools_or_system_changed")] {
+            let state = test_state();
+            event(&state, "thalamus-harness", "before", AT, 511_185, |body| {
+                body["harness"] = json!(harness);
+                body["cache"]["ttl_ms"] = json!(60 * MINUTE_MS);
+                body["warm_up"] = json!(false);
+            });
+            mirror_keep_warms(&state, &[(harness, SESSION, 55, cache_read)]);
+            event(&state, "thalamus-harness", "bust", BUST_AT, 10, |body| {
+                body["harness"] = json!(harness);
+                body["system_digest"] = json!("system-v2");
+                body["warm_up"] = json!(false);
+            });
+
+            let served = crate::step_feed::read(&state, json!({}))
+                .unwrap_or_else(|_| panic!("feed read refused"))
+                .rows;
+            assert_eq!(served.len(), 2, "{harness}: {served:?}");
+            assert_eq!(served[0]["harness"], harness);
+            assert_eq!(served[0]["step_ref"], "before");
+            assert_eq!(served[0]["warm_up"], false);
+            assert_eq!(served[1]["harness"], harness);
+            assert_eq!(served[1]["step_ref"], "bust");
+            assert_eq!(served[1]["warm_up"], false);
+            assert_eq!(served[1]["verdict"], "bust");
+            assert_eq!(served[1]["cause"], cause, "{harness}: read {cache_read}");
+            state
+                .with_conn(|conn| {
+                    let (producer, mirrored, emissions): (String, String, i64) = conn
+                        .query_row(
+                            "SELECT producer, usage_json, (SELECT count(*) FROM step_feed)
+                     FROM usage_event JOIN thalamus_payer_record ON attempt_id=producer_ref
+                     WHERE usage_event.harness=?1 AND request_kind='keep_warm'",
+                            [harness],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .unwrap();
+                    assert_eq!(producer, "thalamus-harness");
+                    assert_eq!(emissions, 2, "{harness}");
+                    let mirrored: Value = serde_json::from_str(&mirrored).unwrap();
+                    assert_eq!(mirrored["cache"]["warming"]["on"], true);
+                    assert_eq!(mirrored["usage"]["cached_input_tokens"], cache_read);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
 }
 
 #[test]

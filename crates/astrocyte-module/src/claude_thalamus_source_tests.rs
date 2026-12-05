@@ -2,6 +2,114 @@ const PAYER_COMPLETION_MS: i64 = 1_788_220_801_000;
 const OWNER_SESSION: &str = "ses_core_bound_conversation";
 
 #[test]
+fn claude_code_cache_hint_ttl_survives_thalamus_transcript_replacement() {
+    use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
+    use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
+    use cortexkit_bus_naming::AccountNames;
+
+    let f = Fixture::with_state(test_state());
+    let now = crate::state::now_ms();
+    let start = now - 1_000;
+    let mut hint: Value = serde_json::from_slice(include_bytes!(
+        "../test-vectors/claude-code-hint-cache-1205/ttl-long.json"
+    ))
+    .unwrap();
+    hint["started_at_ms"] = json!(start);
+    hint["finished_at_ms"] = json!(start + 10);
+    let session = hint["session"].as_str().unwrap();
+    let step = hint["harness_step_ref"].as_str().unwrap();
+    let subject = AccountNames::derive("box_feed")
+        .unwrap()
+        .live_subject("thalamus-harness", "step.finished", 1)
+        .unwrap();
+    crate::runner_steps::admit(&f.state, &subject, &serde_json::to_vec(&hint).unwrap());
+    let feed = || {
+        crate::step_feed::read(
+            &f.state,
+            json!({"harness":"claude-code", "session":session}),
+        )
+        .unwrap_or_else(|_| panic!("feed read refused"))
+        .rows
+    };
+    let runner = feed();
+    assert_eq!(runner.len(), 1);
+    assert_eq!(runner[0]["source"], "runner");
+    assert_eq!(runner[0]["step_ref"], step);
+    assert_eq!(runner[0]["input"], 11);
+    assert_eq!(runner[0]["cache_ttl_ms"], 3_600_000);
+
+    let mut root = f.root(SESSION, true);
+    root["owner_session"] = json!(session);
+    f.declare(vec![root]);
+    let project = f.config(SESSION).join("projects/encoded-cwd");
+    fs::create_dir_all(&project).unwrap();
+    let record = json!({
+        "type": "assistant", "sessionId": SESSION, "requestId": step, "cwd": "/work",
+        "timestamp": chrono::DateTime::from_timestamp_millis(start).unwrap().to_rfc3339(),
+        "message": {"id": step, "model": "claude-opus-4-5", "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 3, "output_tokens": 5}}
+    });
+    fs::write(
+        project.join(format!("{SESSION}.jsonl")),
+        format!("{record}\n"),
+    )
+    .unwrap();
+
+    // The real request's payer supplies attribution, not a TTL.
+    let home = fs::canonicalize(f.temp.path()).unwrap();
+    let store = open_store(&home);
+    store
+        .execute(
+            "INSERT INTO payer_session VALUES ('claude-code',?1,'owner',?2)",
+            (SESSION, start),
+        )
+        .unwrap();
+    insert_recorded_row(
+        &store,
+        &json!({
+            "attempt_id": "claude-main", "harness": "claude-code", "session": SESSION,
+            "request_kind": "main", "step_ref": step, "recorded_at_ms": start + 10,
+            "provider": "anthropic", "model": "claude-opus-4-5", "auth_selection": "joined-auth"
+        }),
+    );
+    assert_eq!(
+        ThalamusPayerSource::from_data_home(home)
+            .drain_for_health(&f.state, now, &AtomicBool::new(false))
+            .unwrap(),
+        None
+    );
+    f.tick(now);
+
+    let served = feed();
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0]["source"], "file");
+    assert_eq!(served[0]["step_ref"], step);
+    assert_eq!(served[0]["input"], 3);
+    assert_eq!(served[0]["cache_ttl_ms"], 3_600_000);
+    assert!(served[0].get("warm_up").is_none());
+    f.state.with_conn(|conn| {
+        let auth: String = conn.query_row(
+            "SELECT auth_selection FROM usage_event WHERE producer='claude-code' AND producer_ref=?1",
+            [step], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(auth, "joined-auth");
+        let facts: String = conn.query_row(
+            "SELECT facts_json FROM step_evidence WHERE harness='claude-code' AND step_ref=?1",
+            [step], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&facts).unwrap(), json!({
+            "started_at_ms": start, "finished_at_ms": start + 10, "cache_ttl_ms": 3_600_000
+        }));
+        let raw: String = conn.query_row(
+            "SELECT row_json FROM step_feed WHERE harness='claude-code' AND step_ref=?1 AND source='file'",
+            [step], |row| row.get(0),
+        ).unwrap();
+        assert!(serde_json::from_str::<Value>(&raw).unwrap().get("cache_ttl_ms").is_none());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn recorded_claude_refusal_and_retry_join_payer_rows_and_acknowledge_done_once() {
     use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
     use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};

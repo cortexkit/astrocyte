@@ -516,6 +516,114 @@ mod tests {
     }
 
     #[test]
+    fn main_payer_join_does_not_supply_file_step_cache_ttl() {
+        use crate::refresher::harness_drain::HarnessSource;
+        use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
+        use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
+        use cortexkit_bus_naming::AccountNames;
+        use std::sync::atomic::AtomicBool;
+
+        for harness in ["opencode", "pi", "claude-code"] {
+            let state = test_state();
+            let home = tempfile::TempDir::new().unwrap();
+            let store = open_store(home.path());
+            let now = crate::state::now_ms();
+            let start = now - 1_000;
+            store
+                .execute(
+                    "INSERT INTO payer_session VALUES (?1,'session-a','owner',?2)",
+                    (harness, start),
+                )
+                .unwrap();
+            let split = json!({"cache_write_5m_tokens": 1, "cache_write_1h_tokens": 2});
+            // Claude Code's main report does not carry cache metadata. Also
+            // probe the common join with an unsupported nested cache member.
+            let valid = (harness != "claude-code").then(|| split.to_string());
+            let mut with_cache = split;
+            with_cache["cache"] = json!({"ttl_ms": 300_000});
+            for (step, usage) in [
+                ("joined", valid),
+                ("nested-cache", Some(with_cache.to_string())),
+            ] {
+                insert_recorded_row(
+                    &store,
+                    &json!({
+                        "attempt_id": step, "harness": harness, "session": "session-a", "request_kind": "main",
+                        "step_ref": step, "recorded_at_ms": start + 10, "provider": "anthropic", "model": "model-a",
+                        "auth_selection": "joined-auth", "usage_json": usage
+                    }),
+                );
+            }
+            ThalamusPayerSource::from_data_home(home.path().to_path_buf())
+                .drain_for_health(&state, now, &AtomicBool::new(false))
+                .unwrap();
+
+            let calls = ["joined", "nested-cache"].map(|step| {
+                let mut call = call(step, Some(start + 10));
+                call.request.producer = harness.into();
+                call.request.occurred_at_ms = Some(start);
+                call.request.measurements = serde_json::from_value(json!([
+                    {"role":"input", "unit":"token", "kind":"billed", "source":"usage.input", "quantity_units":10, "quantity_exponent":0},
+                    {"role":"cache_write", "unit":"token", "kind":"billed", "source":"usage.cache_write", "quantity_units":3, "quantity_exponent":0}
+                ])).unwrap();
+                call
+            });
+            state
+                .ordered_write(|tx| {
+                    let resolution =
+                        WaitQueue::default().resolve_in_tx(tx, harness, &calls, now, true)?;
+                    assert_eq!(resolution.next.len(), 1, "{harness}");
+                    assert_eq!(resolution.ready.len(), 1, "{harness}");
+                    let request = &resolution.ready[0];
+                    assert_eq!(request.producer_ref, "joined", "{harness}");
+                    assert_eq!(
+                        request.auth_selection.as_deref(),
+                        Some("joined-auth"),
+                        "{harness}"
+                    );
+                    astrocyte_core::ingest::record_event_in_tx(
+                        tx,
+                        request,
+                        now,
+                        astrocyte_core::ingest::DeliveryPath::Read,
+                    )
+                    .map_err(|error| format!("{error:?}"))?;
+                    Ok(((), true))
+                })
+                .unwrap();
+            let feed = || {
+                crate::step_feed::read(&state, json!({"harness": harness, "session": "session-a"}))
+                    .unwrap_or_else(|_| panic!("feed read refused"))
+                    .rows
+            };
+            let file = feed();
+            assert_eq!(file.len(), 1, "{harness}");
+            assert_eq!(file[0]["source"], "file");
+            assert!(file[0].get("cache_ttl_ms").is_none(), "{harness}");
+
+            let (subject, body) = crate::runner_steps::test_event(
+                &AccountNames::derive("box_feed").unwrap(),
+                "minimal",
+                "thalamus-harness",
+                |body| {
+                    body["harness"] = json!(harness);
+                    body["session"] = json!("session-a");
+                    body["harness_step_ref"] = json!("joined");
+                    body["started_at_ms"] = json!(start);
+                    body["finished_at_ms"] = json!(start + 10);
+                    body["cache"] = json!({"ttl_ms": 3_600_000});
+                },
+            );
+            crate::runner_steps::admit(&state, &subject, &body);
+            let enriched = feed();
+            assert_eq!(enriched.len(), 1, "{harness}");
+            assert_eq!(enriched[0]["source"], "file");
+            assert_eq!(enriched[0]["step_ref"], "joined");
+            assert_eq!(enriched[0]["cache_ttl_ms"], 3_600_000, "{harness}");
+        }
+    }
+
+    #[test]
     fn payer_waits_for_a_snapshot_that_can_see_a_new_declared_session() {
         let state = test_state();
         let original = call("new-session", Some(105));

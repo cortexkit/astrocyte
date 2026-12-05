@@ -1740,6 +1740,85 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_cache_hint_samples_admit_ttl_but_not_warming() {
+        use sha2::{Digest, Sha256};
+
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-vectors/claude-code-hint-cache-1205");
+        let manifest = std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(manifest.as_bytes())),
+            "c6ed303396e051128fdfe2d60966625a697fa18eb0b2ec2c78f4b3190ed4dcc4"
+        );
+        let subject = names()
+            .live_subject("thalamus-harness", STEP_EVENT, STEP_EVENT_VERSION)
+            .unwrap();
+        assert!(subjects(&names()).unwrap().contains(&subject));
+
+        for (line, (name, ttl)) in manifest.lines().zip([
+            ("ttl-default", Some(300_000)),
+            ("ttl-long", Some(3_600_000)),
+            ("ttl-none", None),
+            ("warming-on", Some(3_600_000)),
+            ("warming-resumed", Some(3_600_000)),
+            ("warming-stopped", Some(3_600_000)),
+        ]) {
+            let (expected, file) = line.split_once("  ").unwrap();
+            assert_eq!(file, format!("{name}.json"));
+            let bytes = std::fs::read(directory.join(file)).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected, "{file}");
+            let event = decode_step_finished(&subject, &bytes)
+                .unwrap_or_else(|error| panic!("{file} does not decode: {error:?}"));
+            let step = feed_step(event).expect("the captured event has a feed identity");
+            assert_eq!(step.evidence.cache_ttl_ms, ttl, "{file}");
+            assert_eq!(step.evidence.warm_up, None, "{file}");
+
+            // Shift only the epoch timestamps so the live admission can append
+            // to the one-day feed. The decoder above reads the unedited bytes.
+            let mut recent: Value = serde_json::from_slice(&bytes).unwrap();
+            let now = now_ms();
+            recent["started_at_ms"] = json!(now - 1_000);
+            recent["finished_at_ms"] = json!(now - 990);
+            let state = test_state();
+            admit(&state, &subject, &serde_json::to_vec(&recent).unwrap());
+            assert_eq!(state.step_feed().runner_counts().appended, 1, "{file}");
+            let served = rows(&state, json!({"harness": "claude-code", "session": "s1"}));
+            assert_eq!(served.len(), 1, "{file}");
+            let row = &served[0];
+            assert_eq!(row["source"], "runner", "{file}");
+            assert_eq!(row["step_ref"], name, "{file}");
+            assert_eq!(row["message_id"], name, "{file}");
+            assert_eq!(row["input"], 11, "{file}");
+            assert_eq!(row["output"], 7, "{file}");
+            assert_eq!(
+                row.get("cache_ttl_ms"),
+                ttl.map(Value::from).as_ref(),
+                "{file}"
+            );
+            for key in ["warm_up", "warming", "stop_reason", "cache"] {
+                assert!(row.get(key).is_none(), "{file}: unexpected {key}");
+            }
+            let facts = state.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT facts_json FROM step_evidence WHERE harness='claude-code' AND step_ref=?1",
+                    [name],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| error.to_string())
+            }).unwrap();
+            let mut expected = json!({"started_at_ms": now - 1_000, "finished_at_ms": now - 990});
+            if let Some(ttl) = ttl {
+                expected["cache_ttl_ms"] = json!(ttl);
+            }
+            assert_eq!(
+                serde_json::from_str::<Value>(&facts).unwrap(),
+                expected,
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
     fn a_step_older_than_the_feed_window_is_not_added() {
         let state = test_state();
         let old = u64::try_from(now_ms() - 25 * 60 * 60 * 1_000).unwrap();
