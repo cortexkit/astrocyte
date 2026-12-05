@@ -1338,6 +1338,20 @@ fn manifest(module_id: &str) -> ModuleManifest {
         .expect("Spending Tracker is a valid module display name")
         .module_name(Some("Astrocyte".to_string()))
         .expect("Astrocyte is a valid module name")
+        // Astrocyte reads the logs and databases of the tools it tracks without loading their code.
+        .hosts_third_party_code(false)
+        .provider_declarations(Some(
+            serde_json::from_value(json!({"callosum": {
+                "version": 1,
+                "phone_operations": [
+                    {"surface": "management", "name": ops::OP_CACHE_SESSIONS, "audience": ["app"]},
+                    {"surface": "management", "name": ops::OP_CACHE_STEPS, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_STEPS_READ, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_STEPS_SUBSCRIBE, "audience": ["app", "phone"]}
+                ]
+            }}))
+            .expect("Callosum provider declarations are an object of objects"),
+        ))
         .trust_tier(Some(TrustTier::FirstParty))
         .confirm_operations(Some(
             ops::LEDGER_WRITE_OPERATIONS
@@ -3376,10 +3390,10 @@ mod tests {
         subc_protocol::manifest::validate_manifest_capability_grammar(&wire).unwrap();
     }
 
-    /// Two subscribers, a local app and Callosum's phone route, both get a
-    /// notice naming the newest feed cursor after a commit that adds a step.
+    /// Local apps and both paired device routes get a notice after a step is
+    /// committed, and the paired device routes can read the declared data.
     #[tokio::test(flavor = "multi_thread")]
-    async fn two_subscribers_both_receive_a_notice() {
+    async fn step_feed_and_cache_reads_serve_paired_devices() {
         use subc_protocol::Principal;
         let state = Arc::new(test_state());
         let daemon = FakeDaemon::start().await;
@@ -3394,25 +3408,66 @@ mod tests {
             &mut stream,
             6,
             2,
-            callosum,
+            callosum.clone(),
             "fed-phone:0123456789abcdef0123456789abcdef",
         )
         .await;
-        send(&mut stream, subscribe_request(5, 10)).await;
-        send(&mut stream, subscribe_request(6, 11)).await;
-        wait_for_subscriptions(&state, 2).await;
+        bind_as(
+            &mut stream,
+            7,
+            3,
+            callosum,
+            "fed-app:fedcba9876543210fedcba9876543210",
+        )
+        .await;
+        let subscribers = [(5, 10), (6, 11), (7, 12)];
+        for (channel, corr) in subscribers {
+            send(&mut stream, subscribe_request(channel, corr)).await;
+        }
+        wait_for_subscriptions(&state, subscribers.len()).await;
         record_now(&state, "s-1", "s-1:1").await;
         let newest = astrocyte_core::step_feed::encode_cursor(state.step_feed().through().unwrap());
         let mut seen = HashMap::new();
-        while seen.len() < 2 {
+        while seen.len() < subscribers.len() {
             let frame = next_frame(&mut stream).await;
             if frame.header.channel != 0 {
                 seen.insert((frame.header.channel, frame.header.corr), frame);
             }
         }
-        for key in [(5, 10), (6, 11)] {
+        for key in subscribers {
             assert_eq!(notice_through(&seen[&key]), newest, "{key:?}");
         }
+        for channel in [6, 7] {
+            send(&mut stream, read_request(channel, 20)).await;
+            let reply = frame_for(&mut stream, channel, 20).await;
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+            assert_eq!(body["result"]["rows"][0]["step_ref"], "s-1:1");
+
+            send(
+                &mut stream,
+                request_frame(
+                    channel,
+                    21,
+                    ops::OP_CACHE_STEPS,
+                    json!({"harness": "pi", "session": "s-1"}),
+                ),
+            )
+            .await;
+            let reply = frame_for(&mut stream, channel, 21).await;
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+            assert_eq!(body["result"]["steps"][0]["step_ref"], "s-1:1");
+        }
+        send(
+            &mut stream,
+            request_frame(7, 22, ops::OP_CACHE_SESSIONS, json!({"harness": "pi"})),
+        )
+        .await;
+        let reply = frame_for(&mut stream, 7, 22).await;
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+        assert_eq!(body["result"]["sessions"][0]["session"], "s-1");
         drop(stream);
         let _ = served(serving, "serving did not end at EOF").await;
     }

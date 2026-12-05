@@ -121,6 +121,29 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
     assert_eq!(manifest["module_id"], "astrocyte");
     assert_eq!(manifest["display_name"], "Spending Tracker");
     assert_eq!(manifest["module_name"], "Astrocyte");
+    assert_eq!(manifest["hosts_third_party_code"], false);
+    assert_eq!(
+        manifest["provider_declarations"],
+        serde_json::json!({"callosum": {
+            "version": 1,
+            "phone_operations": [
+                {"surface": "management", "name": "usage.cache.sessions", "audience": ["app"]},
+                {"surface": "management", "name": "usage.cache.steps", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "usage.steps.read", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "usage.steps.subscribe", "audience": ["app", "phone"]}
+            ]
+        }})
+    );
+    for operation in manifest["provider_declarations"]["callosum"]["phone_operations"]
+        .as_array()
+        .unwrap()
+    {
+        let name = operation["name"].as_str().unwrap();
+        assert!(
+            astrocyte_module::ops::PUBLIC_OPERATION_NAMES.contains(&name),
+            "declared device operation {name} is not served"
+        );
+    }
     let build_sha = env!("CK_ASTROCYTE_BUILD_GIT_SHA");
     if env!("CK_ASTROCYTE_BUILD_TREE_STATE") == "clean" && !build_sha.is_empty() {
         assert_eq!(manifest["provenance"]["build_git_sha"], build_sha);

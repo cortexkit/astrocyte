@@ -874,6 +874,11 @@ or `fed-app:<fingerprint>`). Every other
 principal is refused `not_permitted`, simulators (`fed-sim:`) and other
 computers (`fed-computer:`) included.
 
+Astrocyte declares `usage.cache.steps`, `usage.steps.read` and
+`usage.steps.subscribe` to Callosum for paired phones and desktop apps, and
+`usage.cache.sessions` for paired desktop apps only; spend reports stay on
+this computer.
+
 **Cursors** are opaque strings. They are ordered by astrocyte's commits, are
 stable across restarts and are never reused. Apps pass them back and never
 parse or compare them.
