@@ -1748,7 +1748,7 @@ mod tests {
         let manifest = std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap();
         assert_eq!(
             format!("{:x}", Sha256::digest(manifest.as_bytes())),
-            "c6ed303396e051128fdfe2d60966625a697fa18eb0b2ec2c78f4b3190ed4dcc4"
+            "364a39b337e84624f5a0ce7aaf6941ee887c588850b351c32c78ebde2f53039b"
         );
         let subject = names()
             .live_subject("thalamus-harness", STEP_EVENT, STEP_EVENT_VERSION)
