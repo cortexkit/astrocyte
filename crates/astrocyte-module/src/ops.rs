@@ -74,6 +74,18 @@ pub const LEDGER_WRITE_OPERATIONS: [&str; 9] = [
     OP_MULTIPLIER_RECOMPUTE,
 ];
 
+/// The ledger writes the person can undo in the app with another write:
+/// a hand-entered plan is set or closed again, and a day's multiplier is
+/// recomputed again. The manifest declares only these in
+/// `confirm_operations`, so the trusted desktop app may run them without a
+/// prompt. The other writes append to the money record for good and always
+/// prompt.
+pub const ROUTINE_LEDGER_WRITE_OPERATIONS: [&str; 3] = [
+    OP_SUBSCRIPTION_SET,
+    OP_SUBSCRIPTION_CLOSE,
+    OP_MULTIPLIER_RECOMPUTE,
+];
+
 /// Byte equality of two strings, usable in a constant assertion.
 const fn same_str(left: &str, right: &str) -> bool {
     let (left, right) = (left.as_bytes(), right.as_bytes());

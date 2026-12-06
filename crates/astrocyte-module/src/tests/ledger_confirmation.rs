@@ -351,24 +351,20 @@ async fn ledger_confirmation_direct_read_never_prompts() {
 }
 
 #[test]
-fn ledger_confirmation_manifest_declares_exactly_the_nine_writes() {
+fn ledger_confirmation_manifest_declares_only_the_routine_writes() {
+    // Only writes the person can undo in the app with another write may skip
+    // the trusted app's prompt. Edits to recorded spending stay prompted.
     let declaration = manifest(DEFAULT_MODULE_ID);
     let names = declaration
         .confirm_operations
         .expect("confirm_operations must be declared");
-    assert_eq!(names.len(), 9);
+    assert_eq!(names.len(), 3);
     assert_eq!(
         names.into_iter().collect::<std::collections::BTreeSet<_>>(),
         std::collections::BTreeSet::from(
             [
-                "spend.event.ingest",
-                "spend.correction.ingest",
-                "spend.chargeability.settle",
-                "spend.statement.import",
                 "spend.subscription.set",
                 "spend.subscription.close",
-                "spend.event.reprice",
-                "spend.basis.correct",
                 "spend.multiplier.recompute",
             ]
             .map(str::to_string)

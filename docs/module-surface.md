@@ -117,8 +117,12 @@ a value outside an enum) is refused `malformed`. Store failures are
 `internal`. A refusal writes nothing. Test:
 `malformed_operation_is_a_refusal_without_a_write`.
 
-All nine writes above share a daemon operator-confirmation gate, declared in the
-manifest's `confirm_operations`. The gate is **off until release**, so that a
+All nine writes above share a daemon operator-confirmation gate. The manifest's
+`confirm_operations` lists only the three the person can undo in the app with
+another write (`spend.subscription.set`, `spend.subscription.close`,
+`spend.multiplier.recompute`), so the daemon may run those for the trusted
+desktop app without a prompt. The six that append to recorded spending always
+prompt. The gate is **off until release**, so that a
 daemon unable to prompt never blocks development:
 `ledger_write_confirmation_required()` returns `false`. Release enables
 it by changing only that function to return `true`, with no config, environment

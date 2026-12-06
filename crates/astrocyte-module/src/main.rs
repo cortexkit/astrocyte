@@ -1353,8 +1353,11 @@ fn manifest(module_id: &str) -> ModuleManifest {
             .expect("Callosum provider declarations are an object of objects"),
         ))
         .trust_tier(Some(TrustTier::FirstParty))
+        // A listed operation lets the daemon skip the prompt for the trusted
+        // desktop app. Every write still asks through `confirm_operation`, so
+        // an unlisted one keeps its prompt everywhere.
         .confirm_operations(Some(
-            ops::LEDGER_WRITE_OPERATIONS
+            ops::ROUTINE_LEDGER_WRITE_OPERATIONS
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
