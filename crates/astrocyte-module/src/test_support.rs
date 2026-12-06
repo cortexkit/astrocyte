@@ -74,6 +74,13 @@ INSERT INTO payer_meta VALUES ('schema_version','1'),('incarnation','first');
         (home, source, store, test_state())
     }
 
+    pub(crate) fn claude_code_keep_warm_row() -> Value {
+        serde_json::from_slice(include_bytes!(
+            "../tests/vectors/claude-code-keep-warm-1206/claude-code-keep-warm-payer-row.json"
+        ))
+        .unwrap()
+    }
+
     pub(crate) fn insert_recorded_row(store: &Connection, row: &Value) {
         let text = |name: &str| row[name].as_str().map(str::to_owned);
         store

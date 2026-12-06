@@ -10,7 +10,9 @@ use crate::refresher::harness_drain::HarnessSource;
 use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
 use crate::state::{test_state, SharedState};
 use crate::step_feed::{record_steps_for_test, TestStep};
-use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
+use crate::test_support::thalamus_payer::{
+    claude_code_keep_warm_row, insert_recorded_row, open_store,
+};
 
 const AT: i64 = 4_000_000_000_000;
 const SESSION: &str = "synthetic-rewrite-causes";
@@ -174,6 +176,50 @@ fn payer_keep_warm_sends_touch_cache_without_a_feed_row_for_any_joined_harness()
                 })
                 .unwrap();
         }
+    }
+}
+
+#[test]
+fn payer_keep_warm_claude_code_recorded_row_preserves_system_change_cause() {
+    let mut warm = claude_code_keep_warm_row();
+    warm["recorded_at_ms"] = json!(PREVIOUS_FINISH + 55 * MINUTE_MS);
+    let session = warm["session"].as_str().unwrap();
+
+    for (include_warm, cause) in [(false, "cache_expired"), (true, "tools_or_system_changed")] {
+        let state = test_state();
+        event(&state, "thalamus-harness", "before", AT, 100_000, |body| {
+            body["harness"] = json!("claude-code");
+            body["session"] = json!(session);
+            body["model"] = json!("claude-opus-5-5");
+            body["cache"]["ttl_ms"] = json!(60 * MINUTE_MS);
+            body["warm_up"] = json!(false);
+        });
+        if include_warm {
+            let home = tempfile::TempDir::new().unwrap();
+            let store = open_store(home.path());
+            insert_recorded_row(&store, &warm);
+            ThalamusPayerSource::from_data_home(home.path().to_path_buf())
+                .drain_for_health(&state, BUST_AT, &AtomicBool::new(false))
+                .unwrap();
+        }
+        event(&state, "thalamus-harness", "bust", BUST_AT, 10, |body| {
+            body["harness"] = json!("claude-code");
+            body["session"] = json!(session);
+            body["model"] = json!("claude-opus-5-5");
+            body["system_digest"] = json!("system-v2");
+            body["warm_up"] = json!(false);
+        });
+
+        let served =
+            crate::step_feed::read(&state, json!({"harness":"claude-code", "session":session}))
+                .unwrap_or_else(|_| panic!("feed read refused"))
+                .rows;
+        assert_eq!(served.len(), 2, "{served:?}");
+        assert_eq!(served[0]["step_ref"], "before");
+        assert_eq!(served[0]["finished_at_ms"], PREVIOUS_FINISH);
+        assert_eq!(served[1]["step_ref"], "bust");
+        assert_eq!(served[1]["verdict"], "bust");
+        assert_eq!(served[1]["cause"], cause, "include_warm={include_warm}");
     }
 }
 

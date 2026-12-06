@@ -1,0 +1,19 @@
+{
+  "account_ref": "acct-1",
+  "attempt_id": "warm-1",
+  "auth_selection": "cred-1",
+  "charge_basis": "subscription_included",
+  "harness": "claude-code",
+  "incarnation": "7bb1eac74c0b3343a871cc996e3c10fe",
+  "model": "claude-opus-5-5",
+  "outcome": "completed",
+  "provider": "anthropic",
+  "provider_request_id": "req_warm1",
+  "provider_response_id": null,
+  "recorded_at_ms": 1000,
+  "request_kind": "keep_warm",
+  "seq": 1,
+  "session": "6f1c2a4e-0000-4000-8000-000000000001",
+  "step_ref": null,
+  "usage_json": "{\"usage\":{\"cache_write_tokens\":0,\"cached_input_tokens\":100000,\"input_tokens\":3,\"output_tokens\":0}}"
+}

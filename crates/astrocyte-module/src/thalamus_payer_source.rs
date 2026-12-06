@@ -676,7 +676,9 @@ mod tests {
     use super::*;
     use crate::state::test_state;
     pub(super) use crate::test_support::thalamus_payer::fixture;
-    use crate::test_support::thalamus_payer::{insert_recorded_row, open_pi_store};
+    use crate::test_support::thalamus_payer::{
+        claude_code_keep_warm_row, insert_recorded_row, open_pi_store, open_store,
+    };
     use rusqlite::Connection;
     use tempfile::TempDir;
 
@@ -919,6 +921,158 @@ mod tests {
             assert_eq!(conn.query_row("SELECT through_seq FROM thalamus_payer_cursor",[],|r|r.get::<_,i64>(0)).unwrap(),1);
             Ok(())
         }).unwrap();
+    }
+
+    const CLAUDE_CODE_SESSION: &str = "6f1c2a4e-0000-4000-8000-000000000001";
+
+    fn replay_claude_code_keep_warm(row: &serde_json::Value, expected_usage: &[(&str, &str, i64)]) {
+        let home = TempDir::new().unwrap();
+        let source = ThalamusPayerSource::from_data_home(home.path().to_path_buf());
+        let store = open_store(home.path());
+        store
+            .execute(
+                "UPDATE payer_meta SET value=?1 WHERE key='incarnation'",
+                [row["incarnation"].as_str().unwrap()],
+            )
+            .unwrap();
+        store
+            .execute(
+                "INSERT INTO payer_session VALUES ('claude-code',?1,'owner-cc',1000)",
+                [CLAUDE_CODE_SESSION],
+            )
+            .unwrap();
+        insert_recorded_row(&store, row);
+
+        let state = test_state();
+        for at in [100_000, 101_000] {
+            source
+                .drain_for_health(&state, at, &AtomicBool::new(false))
+                .unwrap();
+            state
+                .with_conn(|conn| {
+                    let set_aside = conn
+                        .prepare("SELECT reason FROM set_aside_record")
+                        .unwrap()
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    assert!(
+                        set_aside.is_empty(),
+                        "payer row was set aside: {set_aside:?}"
+                    );
+                    let calls = conn
+                        .prepare(
+                            "SELECT producer,provider || '/' || model,charge_basis,harness,
+                                    session,producer_ref,work_class FROM usage_event",
+                        )
+                        .unwrap()
+                        .query_map([], |row| {
+                            Ok([
+                                row.get::<_, String>(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                                row.get(6)?,
+                            ])
+                        })
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    assert_eq!(
+                        calls,
+                        [[
+                            "thalamus-harness",
+                            "anthropic/claude-opus-5-5",
+                            "subscription_included",
+                            "claude-code",
+                            CLAUDE_CODE_SESSION,
+                            "warm-1",
+                            "owner-cc",
+                        ]],
+                    );
+                    let mirrored = conn
+                        .query_row(
+                            "SELECT step_ref,provider_response_id,usage_json
+                             FROM thalamus_payer_record WHERE attempt_id='warm-1'",
+                            [],
+                            |row| {
+                                Ok((
+                                    row.get::<_, Option<String>>(0)?,
+                                    row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, String>(2)?,
+                                ))
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        mirrored,
+                        (None, None, row["usage_json"].as_str().unwrap().into())
+                    );
+                    let measurements = conn
+                        .prepare(
+                            "SELECT role,unit,quantity_units FROM measurement ORDER BY role,unit",
+                        )
+                        .unwrap()
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        })
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    let measurements: Vec<_> = measurements
+                        .iter()
+                        .map(|(role, unit, quantity)| (role.as_str(), unit.as_str(), *quantity))
+                        .collect();
+                    assert_eq!(measurements, expected_usage);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn thalamus_payer_claude_code_keep_warm_records_once() {
+        replay_claude_code_keep_warm(
+            &claude_code_keep_warm_row(),
+            &[
+                ("cache_read", "token", 100_000),
+                ("cache_write", "token", 0),
+                ("input", "token", 3),
+                ("output", "token", 0),
+            ],
+        );
+    }
+
+    #[test]
+    fn thalamus_payer_claude_code_keep_warm_records_cache_write_splits() {
+        use serde_json::{json, Value};
+
+        for (total, five_minutes, one_hour) in [(0, 0, 0), (12, 5, 7)] {
+            let mut row = claude_code_keep_warm_row();
+            let mut usage: Value =
+                serde_json::from_str(row["usage_json"].as_str().unwrap()).unwrap();
+            usage["usage"]["cache_write_tokens"] = json!(total);
+            usage["cache_write_5m_tokens"] = json!(five_minutes);
+            usage["cache_write_1h_tokens"] = json!(one_hour);
+            row["usage_json"] = json!(usage.to_string());
+            replay_claude_code_keep_warm(
+                &row,
+                &[
+                    ("cache_read", "token", 100_000),
+                    ("cache_write", "token_cache_1h", one_hour),
+                    ("cache_write", "token_cache_5m", five_minutes),
+                    ("input", "token", 3),
+                    ("output", "token", 0),
+                ],
+            );
+        }
     }
 
     /// A fork on a Pi head answers with one model request and writes no
