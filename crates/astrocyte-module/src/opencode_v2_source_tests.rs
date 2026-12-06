@@ -337,6 +337,246 @@ fn v2_older_payload_waits_when_the_instruction_budget_is_exactly_spent() {
 }
 
 #[test]
+fn v2_one_page_sweep_finishes_when_payload_spends_its_budget() {
+    let (_temp, path, conn) = database();
+    insert(&conn, "call", 10, &payload(10, true));
+    let drain = |steps| {
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        opencode_v2::set_sweep_limits_for_tests(Some((100, steps)));
+        let result = source.drain(&state, 20, &STOP);
+        opencode_v2::set_sweep_limits_for_tests(None);
+        (result.unwrap().recorded, source.sweep_probe().in_sweep)
+    };
+    let (mut no_payload, mut reads_payload) = (1, 10_000);
+    assert_eq!(drain(no_payload).0, 0);
+    assert_eq!(drain(reads_payload).0, 1);
+    while no_payload + 1 < reads_payload {
+        let middle = u64::midpoint(no_payload, reads_payload);
+        if drain(middle).0 == 0 {
+            no_payload = middle;
+        } else {
+            reads_payload = middle;
+        }
+    }
+    assert_eq!(drain(reads_payload), (1, false));
+}
+
+#[test]
+fn v2_older_window_at_verified_mark_does_not_yield_before_backdated_call() {
+    let (_temp, path, conn) = database();
+    insert(&conn, "still-open", 10, &payload(10, false));
+    conn.execute(
+        "INSERT INTO session_message VALUES ('cursor','session','user',2,100,100,'{}')",
+        [],
+    )
+    .unwrap();
+    let state = test_state();
+    let source = OpenCodeV2Source::at(path);
+    assert_eq!(drain_full_sweep(&source, &state, 110).recorded, 0);
+    assert_eq!(source.sweep_probe().verified, Some(2));
+    assert_eq!(stored_floor(&state), Some(1));
+
+    insert(&conn, "backdated", 50, &payload(50, true));
+    insert(&conn, "bad", 60, &payload(60, true));
+    conn.execute(
+        "UPDATE session_message SET time_updated='bad' WHERE id='bad'",
+        [],
+    )
+    .unwrap();
+
+    source.require_full_pass();
+    opencode_v2::set_sweep_limits_for_tests(Some((2, 10_000)));
+    set_page_limits_for_tests(Some((1, 0)));
+    let malformed = source.drain(&state, 120, &STOP);
+    set_page_limits_for_tests(Some((2, 0)));
+    let older = source.drain(&state, 121, &STOP);
+    set_page_limits_for_tests(None);
+    opencode_v2::set_sweep_limits_for_tests(None);
+    assert_eq!(
+        (
+            malformed.unwrap().recorded,
+            older.unwrap().recorded,
+            count(&state, "usage_event WHERE producer_ref='backdated'"),
+        ),
+        (0, 1, 1)
+    );
+}
+
+#[test]
+fn v2_first_sweep_keeps_the_user_key_at_its_lower_bound() {
+    let (_temp, path, conn) = database();
+    conn.execute(
+        "INSERT INTO session_message VALUES ('user','session','user',1,0,0,'{}')",
+        [],
+    )
+    .unwrap();
+    insert(&conn, "call", 10, &payload(10, true));
+    let state = test_state();
+    let source = OpenCodeV2Source::at(path);
+    set_page_limits_for_tests(Some((1, 0)));
+    let first = source.drain(&state, 20, &STOP);
+    set_page_limits_for_tests(None);
+    assert_eq!((first.unwrap().recorded, runtime(&state).1), (0, 0));
+    assert_eq!(drain_full_sweep(&source, &state, 21).recorded, 1);
+}
+
+#[test]
+fn v2_rowid_window_advances_past_each_listed_row() {
+    let (_temp, path, conn) = database();
+    insert(&conn, "first", 10, &payload(10, true));
+    insert(&conn, "second", 20, &payload(20, true));
+    let state = test_state();
+    let source = OpenCodeV2Source::at(path);
+
+    opencode_v2::set_sweep_limits_for_tests(Some((1, 1_000)));
+    let mut records = 0;
+    for now in 30..38 {
+        records += source.drain(&state, now, &STOP).unwrap().recorded;
+        if source.full_pass_reached_high_water() {
+            break;
+        }
+    }
+    opencode_v2::set_sweep_limits_for_tests(None);
+    assert_eq!((records, source.sweep_probe().verified), (2, Some(2)));
+}
+
+#[test]
+fn v2_rowid_window_seeks_forward_with_a_larger_page() {
+    let (_temp, path, conn) = database();
+    insert(&conn, "first", 10, &payload(10, true));
+    insert(&conn, "second", 20, &payload(20, true));
+    insert(&conn, "third", 30, &payload(30, true));
+    opencode_v2::set_sweep_limits_for_tests(Some((2, 1_000)));
+    let mut progress = None;
+    let mut consumed = 0;
+    let mut messages = 0;
+    for now in 40..48 {
+        let request = opencode_v2::FullPageRequest {
+            cursor: None,
+            open_row_floor: None,
+            open_row_floor_id: None,
+            cold_start: progress.is_none(),
+            maintenance_through_rowid: None,
+            progress: progress.as_ref(),
+            limit: 10,
+        };
+        let page = opencode_v2::read_page_continuing(&path, &request, now, &STOP, &|_| {
+            opencode_v2::SessionPolicy::default()
+        })
+        .unwrap()
+        .unwrap();
+        messages += page.messages.len();
+        consumed = page.consumed;
+        progress = page.continuation;
+        if progress.is_none() {
+            break;
+        }
+    }
+    opencode_v2::set_sweep_limits_for_tests(None);
+    assert_eq!((messages, consumed), (3, 30));
+}
+
+fn v2_first_listing_at_budget(width: i64) -> (usize, i64) {
+    let (_temp, path, conn) = database();
+    insert(&conn, "first", 10, &payload(10, true));
+    insert(&conn, "second", 20, &payload(20, true));
+    insert(&conn, "third", 30, &payload(30, true));
+    opencode_v2::set_sweep_limits_for_tests(Some((width, 1)));
+    let page = opencode_v2::read_page(&path, None, 10, 40, &STOP);
+    opencode_v2::set_sweep_limits_for_tests(None);
+    let page = page.unwrap().unwrap();
+    (page.messages.len(), page.high_water)
+}
+
+#[test]
+fn v2_rowid_window_one_row_lists_only_the_first_timestamp() {
+    assert_eq!(v2_first_listing_at_budget(1), (0, 10));
+}
+
+#[test]
+fn v2_rowid_window_two_rows_stops_before_the_third_timestamp() {
+    assert_eq!(v2_first_listing_at_budget(2), (0, 20));
+}
+
+#[test]
+fn v2_sweep_does_not_reach_high_water_after_user_top_is_deleted() {
+    let (_temp, path, conn) = database();
+    insert(&conn, "first", 10, &payload(10, true));
+    insert(&conn, "second", 20, &payload(20, true));
+    conn.execute(
+        "INSERT INTO session_message VALUES ('top','session','user',3,30,30,'{}')",
+        [],
+    )
+    .unwrap();
+
+    let first = opencode_v2::read_page(&path, None, 1, 40, &STOP)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.messages.len(), 1);
+    let progress = first.continuation.unwrap();
+    conn.execute("DELETE FROM session_message WHERE id='top'", [])
+        .unwrap();
+    let request = opencode_v2::FullPageRequest {
+        cursor: None,
+        open_row_floor: None,
+        open_row_floor_id: None,
+        cold_start: false,
+        maintenance_through_rowid: None,
+        progress: Some(&progress),
+        limit: 10,
+    };
+    let last = opencode_v2::read_page_continuing(&path, &request, 41, &STOP, &|_| {
+        opencode_v2::SessionPolicy::default()
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (last.messages.len(), last.reached_sweep_high_water),
+        (1, false)
+    );
+}
+
+#[test]
+fn v2_sweep_with_an_open_call_does_not_publish_completed_coverage() {
+    let (_temp, path, conn) = database();
+    insert(&conn, "open", 10, &payload(10, false));
+    let page = opencode_v2::read_page(&path, None, 10, 20, &STOP)
+        .unwrap()
+        .unwrap();
+    let completed_at = match page.sweep_coverage {
+        opencode_v2::SweepCoverage::Completed { started_at_ms } => Some(started_at_ms),
+        _ => None,
+    };
+    assert_eq!(
+        (
+            page.open_rows.len(),
+            page.reached_sweep_high_water,
+            completed_at
+        ),
+        (1, true, None)
+    );
+}
+
+#[test]
+fn v2_unfinished_first_sweep_has_no_previous_coverage() {
+    let (_temp, path, conn) = database();
+    insert(&conn, "first", 10, &payload(10, true));
+    insert(&conn, "second", 20, &payload(20, true));
+    let page = opencode_v2::read_page(&path, None, 1, 30, &STOP)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            page.messages.len(),
+            page.continuation.is_some(),
+            matches!(page.sweep_coverage, opencode_v2::SweepCoverage::Unproven),
+        ),
+        (1, true, true)
+    );
+}
+
+#[test]
 fn v2_fast_poll_records_a_tracked_call_after_the_first_session_is_removed() {
     tracked_call_at_changed_front(true);
 }
