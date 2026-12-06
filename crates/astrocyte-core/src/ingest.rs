@@ -1764,6 +1764,220 @@ mod tests {
         Ok(outcome)
     }
 
+    fn refusal_of<T>(result: Result<T, IngestError>) -> Option<Refusal> {
+        match result {
+            Err(IngestError::Refused(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn priced_settlement_request(conn: &mut Connection) -> EventSettleRequest {
+        let outcome = record_event(conn, &request("settlement", None, vec![]), 2_000).unwrap();
+        establish_currency(conn, &outcome.event_id, "USD");
+        EventSettleRequest {
+            event_id: outcome.event_id,
+            to_state: ChargeabilityState::WrittenOff,
+            reason: "acknowledged".into(),
+        }
+    }
+
+    #[test]
+    fn settlement_refuses_an_empty_reason() {
+        let mut conn = conn();
+        let mut settle = priced_settlement_request(&mut conn);
+        settle.reason.clear();
+        assert_eq!(
+            refusal_of(settle_event(&mut conn, &settle, 3_000)),
+            Some(Refusal::Malformed)
+        );
+        assert_eq!(count(&conn, "chargeability_transition"), 0);
+    }
+
+    #[test]
+    fn settlement_refuses_an_empty_event_id() {
+        let mut conn = conn();
+        let settle = EventSettleRequest {
+            event_id: String::new(),
+            to_state: ChargeabilityState::WrittenOff,
+            reason: "acknowledged".into(),
+        };
+        assert_eq!(
+            refusal_of(settle_event(&mut conn, &settle, 3_000)),
+            Some(Refusal::Malformed)
+        );
+        assert_eq!(count(&conn, "chargeability_transition"), 0);
+    }
+
+    #[test]
+    fn settlement_refuses_a_negative_transition_time() {
+        let mut conn = conn();
+        let settle = priced_settlement_request(&mut conn);
+        assert_eq!(
+            refusal_of(settle_event(&mut conn, &settle, -1)),
+            Some(Refusal::Malformed)
+        );
+        assert_eq!(count(&conn, "chargeability_transition"), 0);
+    }
+
+    #[test]
+    fn settlement_records_a_transition_at_epoch_zero() {
+        let mut conn = conn();
+        let settle = priced_settlement_request(&mut conn);
+        let result = settle_event(&mut conn, &settle, 0);
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT to_state, occurred_at_ms FROM chargeability_transition",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(row, Some(("written_off".into(), 0)));
+        assert!(result.is_ok());
+    }
+
+    fn priced_correction_request(conn: &mut Connection) -> AdjustmentRecordRequest {
+        let outcome = record_event(conn, &request("adjustment", None, vec![]), 2_000).unwrap();
+        establish_currency(conn, &outcome.event_id, "USD");
+        AdjustmentRecordRequest {
+            event_id: outcome.event_id,
+            currency: "USD".into(),
+            amount_nanos: -25,
+            reason: AdjustmentReason::Refund,
+            occurred_at_ms: 1_000,
+            note: None,
+        }
+    }
+
+    fn assert_keyed_correction_retry(reason: AdjustmentReason) {
+        let mut conn = conn();
+        let mut correction = priced_correction_request(&mut conn);
+        correction.reason = reason;
+        let first = record_correction(&mut conn, &correction, 3_000).unwrap();
+        assert_eq!(
+            record_correction(&mut conn, &correction, 4_000).ok(),
+            Some(first)
+        );
+        let stored: (i64, i64) = conn
+            .query_row(
+                "SELECT count(*),sum(amount_nanos) FROM adjustment",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (1, -25));
+    }
+
+    #[test]
+    fn adjustment_retry_accepts_a_vendor_restatement() {
+        assert_keyed_correction_retry(AdjustmentReason::VendorRestatement);
+    }
+
+    #[test]
+    fn adjustment_retry_accepts_our_repricing() {
+        assert_keyed_correction_retry(AdjustmentReason::OurRepricing);
+    }
+
+    #[test]
+    fn adjustment_retry_accepts_goodwill() {
+        assert_keyed_correction_retry(AdjustmentReason::Goodwill);
+    }
+
+    #[test]
+    fn adjustment_checks_recording_time_before_lookup() {
+        let mut conn = conn();
+        let mut adjustment = priced_correction_request(&mut conn);
+        adjustment.event_id = "missing".into();
+        assert_eq!(
+            refusal_of(record_correction(&mut conn, &adjustment, -1)),
+            Some(Refusal::Malformed)
+        );
+        assert_eq!(count(&conn, "adjustment"), 0);
+    }
+
+    #[test]
+    fn adjustment_refuses_an_empty_currency() {
+        let mut conn = conn();
+        let mut adjustment = priced_correction_request(&mut conn);
+        adjustment.currency.clear();
+        assert_eq!(
+            refusal_of(record_correction(&mut conn, &adjustment, 3_000)),
+            Some(Refusal::Malformed)
+        );
+        assert_eq!(count(&conn, "adjustment"), 0);
+    }
+
+    #[test]
+    fn adjustment_refuses_an_empty_event_id() {
+        let mut conn = conn();
+        let mut adjustment = priced_correction_request(&mut conn);
+        adjustment.event_id.clear();
+        assert_eq!(
+            refusal_of(record_correction(&mut conn, &adjustment, 3_000)),
+            Some(Refusal::Malformed)
+        );
+        assert_eq!(count(&conn, "adjustment"), 0);
+    }
+
+    #[test]
+    fn adjustment_refuses_a_negative_occurrence_time() {
+        let mut conn = conn();
+        let mut adjustment = priced_correction_request(&mut conn);
+        adjustment.occurred_at_ms = -1;
+        assert_eq!(
+            refusal_of(record_correction(&mut conn, &adjustment, 3_000)),
+            Some(Refusal::Malformed)
+        );
+        assert_eq!(count(&conn, "adjustment"), 0);
+    }
+
+    #[test]
+    fn adjustment_records_an_occurrence_at_epoch_zero() {
+        let mut conn = conn();
+        let mut adjustment = priced_correction_request(&mut conn);
+        adjustment.occurred_at_ms = 0;
+        let result = record_correction(&mut conn, &adjustment, 3_000);
+        let times: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT occurred_at_ms, recorded_at_ms FROM adjustment",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(times, Some((0, 3_000)));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn adjustment_refuses_a_negative_recording_time() {
+        let mut conn = conn();
+        let adjustment = priced_correction_request(&mut conn);
+        assert_eq!(
+            refusal_of(record_correction(&mut conn, &adjustment, -1)),
+            Some(Refusal::Malformed)
+        );
+        assert_eq!(count(&conn, "adjustment"), 0);
+    }
+
+    #[test]
+    fn adjustment_records_a_recording_time_of_zero() {
+        let mut conn = conn();
+        let mut adjustment = priced_correction_request(&mut conn);
+        adjustment.occurred_at_ms = 0;
+        let result = record_correction(&mut conn, &adjustment, 0);
+        let times: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT occurred_at_ms, recorded_at_ms FROM adjustment",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(times, Some((0, 0)));
+        assert!(result.is_ok());
+    }
+
     #[test]
     fn correction_retry_moves_money_only_once() {
         let mut conn = conn();
