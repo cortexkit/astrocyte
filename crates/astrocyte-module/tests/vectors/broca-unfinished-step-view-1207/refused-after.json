@@ -1,0 +1,22 @@
+{
+  "runner": "broca",
+  "session_ref": "a74373e53a28baaed12de5ddf129dff6",
+  "log_incarnation": "11111111111111111111111111111111",
+  "seq": 18,
+  "run_id": "synthetic-refused",
+  "step_id": "1",
+  "attempt": 1,
+  "terminal_status": "failed",
+  "attempt_id": "0123456789abcdef0123456789abcdef",
+  "harness": "store-entries",
+  "session": "s1",
+  "provider": "stub",
+  "model": "m",
+  "warm_up": false,
+  "view_version": 1,
+  "tools_digest": "46921d77595ab911d3aff6e4bc55218529e9025607eeaeecc3772b3424cc81d8",
+  "system_digest": "b65134a0bdbbe0eb9dc02f2b5c78793a027a01747586942fe190a110681d2b10",
+  "context_limit": 200000,
+  "started_at_ms": 1000,
+  "finished_at_ms": 1100
+}

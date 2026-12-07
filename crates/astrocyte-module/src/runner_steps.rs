@@ -1513,6 +1513,41 @@ mod tests {
         }
     }
 
+    /// Model Runner's steps that sent a request but didn't complete (refused, or
+    /// cut by a graceful restart) state the view of that request
+    /// (`tests/vectors/broca-unfinished-step-view-1207`). The cause of the next
+    /// rewrite is judged against such a step, so before the fix a view change
+    /// right after one read `unexplained`.
+    #[test]
+    fn broca_unfinished_steps_state_the_view_of_the_request_they_sent() {
+        let subject = names().live_subject("broca", STEP_EVENT, 1).unwrap();
+        let evidence = |bytes: &[u8]| {
+            let event = decode_step_finished(&subject, bytes).expect("decodes");
+            feed_step(event).expect("has a row identity").evidence
+        };
+        let refused_before = evidence(include_bytes!(
+            "../tests/vectors/broca-unfinished-step-view-1207/refused-before.json"
+        ));
+        let refused_after = evidence(include_bytes!(
+            "../tests/vectors/broca-unfinished-step-view-1207/refused-after.json"
+        ));
+        let cut_before = evidence(include_bytes!(
+            "../tests/vectors/broca-unfinished-step-view-1207/shutdown-before.json"
+        ));
+        let cut_after = evidence(include_bytes!(
+            "../tests/vectors/broca-unfinished-step-view-1207/shutdown-after.json"
+        ));
+        assert_eq!(refused_before.view_version, None);
+        assert_eq!(refused_after.view_version, Some(1));
+        assert_eq!(refused_after.tools_digest, refused_before.tools_digest);
+        assert_eq!(refused_after.system_digest, refused_before.system_digest);
+        assert!(refused_after.tools_digest.is_some() && refused_after.system_digest.is_some());
+        assert_eq!(cut_before.view_version, None);
+        assert!(cut_before.tools_digest.is_none() && cut_before.system_digest.is_none());
+        assert_eq!(cut_after.view_version, Some(1));
+        assert!(cut_after.tools_digest.is_some() && cut_after.system_digest.is_some());
+    }
+
     /// Model Runner's keep-warm events state the tools digest, system digest
     /// and view of the request they resend (`tests/vectors/broca-warm-step-digests-1207`).
     /// The cause of a later rewrite is judged against the warm, so a warm that
