@@ -1513,6 +1513,40 @@ mod tests {
         }
     }
 
+    /// Model Runner's keep-warm events state the tools digest, system digest
+    /// and view of the request they resend (`tests/vectors/broca-warm-step-digests-1207`).
+    /// The cause of a later rewrite is judged against the warm, so a warm that
+    /// left them out made a real surface change read `unexplained`. The fixed
+    /// warm carries the real step's three facts; the old one carries none.
+    #[test]
+    fn broca_keep_warm_states_the_facts_of_the_request_it_resent() {
+        let subject = names().live_subject("broca", STEP_EVENT, 1).unwrap();
+        let evidence = |bytes: &[u8]| {
+            let event = decode_step_finished(&subject, bytes).expect("decodes");
+            feed_step(event).expect("has a row identity").evidence
+        };
+        let real = evidence(include_bytes!(
+            "../tests/vectors/broca-warm-step-digests-1207/real-step.json"
+        ));
+        let before = evidence(include_bytes!(
+            "../tests/vectors/broca-warm-step-digests-1207/warm-before.json"
+        ));
+        let after = evidence(include_bytes!(
+            "../tests/vectors/broca-warm-step-digests-1207/warm-after.json"
+        ));
+        assert_eq!(real.warm_up, Some(false));
+        assert!(real.tools_digest.is_some() && real.system_digest.is_some());
+        assert!(real.view_version.is_some());
+        for warm in [&before, &after] {
+            assert_eq!(warm.warm_up, Some(true));
+        }
+        assert!(before.tools_digest.is_none() && before.system_digest.is_none());
+        assert!(before.view_version.is_none());
+        assert_eq!(after.tools_digest, real.tools_digest);
+        assert_eq!(after.system_digest, real.system_digest);
+        assert_eq!(after.view_version, real.view_version);
+    }
+
     /// Broca's step bodies with the rewrite-cause facts
     /// (`tests/vectors/broca-step-rewrite-facts/SHA256SUMS`, broca's publisher on
     /// llm-runner 0.8.55, 22 Nov 2026). Each fact the body carries reaches the

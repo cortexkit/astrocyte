@@ -1,0 +1,32 @@
+{
+  "runner": "broca",
+  "session_ref": "32db1a5342168526c10b5dedf01c1760",
+  "log_incarnation": "b2c1b416215dc6c23bf6d43d5f213515",
+  "seq": 37,
+  "run_id": "r2",
+  "step_id": "1",
+  "attempt": 1,
+  "terminal_status": "completed",
+  "attempt_id": "4189c7939a0b9343b23f13fed857a900",
+  "message_id": "g2f2d2a6798fa9477.36",
+  "harness": "store-actor",
+  "session": "s1",
+  "provider": "anthropic",
+  "model": "claude-opus-4-8",
+  "warm_up": false,
+  "view_version": 0,
+  "tools_digest": "872c8c5544fb7b1ea07472366c321cb9b002285aafecc2b6e217aa87e6156349",
+  "system_digest": "706a8085c2aa82a37be44dcfd0b0787159380bb86a677bae19f2596f990c8d9c",
+  "signed_floor": "m4",
+  "input_tokens": 100,
+  "output_tokens": 20,
+  "cache": {
+    "ttl_ms": 3600000,
+    "warming": {
+      "on": true
+    }
+  },
+  "finish_reason": "stop",
+  "started_at_ms": 1796625236522,
+  "finished_at_ms": 1796625236522
+}
