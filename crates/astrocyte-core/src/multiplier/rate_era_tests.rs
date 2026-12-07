@@ -1,4 +1,38 @@
 #[test]
+fn a_call_at_an_era_boundary_uses_the_new_rate() {
+    let old = ModelResolution::Rates(ModelRates {
+        base: BTreeMap::from([("input".into(), priced(2_000_000_000))]),
+        ..ModelRates::default()
+    });
+    let new = ModelResolution::Rates(ModelRates {
+        base: BTreeMap::from([("input".into(), priced(5_000_000_000))]),
+        ..ModelRates::default()
+    });
+    let rates = ResolvedRates {
+        eras: BTreeMap::from([(
+            ("openai".into(), "m".into()),
+            vec![
+                crate::rate_era::ResolvedEra {
+                    from_ms: 100,
+                    until_ms: Some(200),
+                    resolution: old,
+                },
+                crate::rate_era::ResolvedEra {
+                    from_ms: 200,
+                    until_ms: None,
+                    resolution: new.clone(),
+                },
+            ],
+        )]),
+        ..ResolvedRates::default()
+    };
+    assert_eq!(
+        ModelLookup::new(&rates).get_at("openai", "m", 200),
+        Some(&new)
+    );
+}
+
+#[test]
 fn rate_era_multiplier_values_each_call_and_does_not_recompute_stored_observations() {
     let mut conn = conn();
     for (index, at) in [10, 110, 210, 310].into_iter().enumerate() {

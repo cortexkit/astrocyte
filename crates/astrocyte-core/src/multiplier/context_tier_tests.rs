@@ -28,6 +28,56 @@ fn context_tier_rates(entries: &[(&str, i64)]) -> ResolvedRates {
     }
 }
 
+fn missing_mode_rate(role: &str) -> Option<RateState> {
+    let key = format!("rate.{role}.mode.fast");
+    let catalog = selection_catalog(0, move |_| {
+        Ok(selection_reply(BTreeMap::from([(
+            key.clone(),
+            json!({"state": "unpriced", "reason": "missing_rate"}),
+        )])))
+    });
+    let model = ("openai".to_string(), "m".to_string());
+    let resolved = resolve_rates(&catalog, &BTreeSet::from([model.clone()]), 100).unwrap();
+    let ModelResolution::Rates(rates) = &resolved.models[&model] else {
+        panic!("expected a decoded rate card");
+    };
+    rates
+        .modes
+        .get("fast")
+        .and_then(|rates| rates.get(role))
+        .cloned()
+}
+
+#[test]
+fn a_missing_reasoning_mode_rate_is_kept_without_a_base_rule() {
+    assert_eq!(
+        missing_mode_rate("reasoning"),
+        Some(RateState::Unpriced {
+            reason: "no_rate".into()
+        })
+    );
+}
+
+#[test]
+fn a_missing_cache_write_mode_rate_is_kept_without_a_base_rule() {
+    assert_eq!(
+        missing_mode_rate("cache_write"),
+        Some(RateState::Unpriced {
+            reason: "no_rate".into()
+        })
+    );
+}
+
+#[test]
+fn a_missing_input_mode_rate_is_kept_on_the_card() {
+    assert_eq!(
+        missing_mode_rate("input"),
+        Some(RateState::Unpriced {
+            reason: "no_rate".into()
+        })
+    );
+}
+
 #[test]
 fn multiplier_regression_fast_only_tier_does_not_mask_standard_tier() {
     let conn = conn();

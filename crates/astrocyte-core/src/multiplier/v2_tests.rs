@@ -22,6 +22,67 @@ fn v2_event(
     conn.execute("INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent) VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),'input','token','billed','input',?2,?3)", params![id, quantity, quantity.map(|_| 0)]).unwrap();
 }
 
+fn plan_price_at_review(currency: &str, period: &str, at_ms: i64) -> PlanPriceUsed {
+    let served = PlanPricesResponse {
+        prices: vec![fusiform_protocol::PlanPriceWire {
+            provider_id: "openai".into(),
+            tier: "plus".into(),
+            price: Some(fusiform_protocol::PlanAmount {
+                minor_units: 20,
+                exponent: 0,
+                currency: currency.into(),
+                period: period.into(),
+            }),
+            quota_value: None,
+            service_tiers: None,
+            concurrency: None,
+            refusal_reason: None,
+            boundary_at_ms: 10,
+            established_by: "fusiform".into(),
+            established_at_ms: 10,
+            review_by_ms: 100,
+            source_ref: "https://example.invalid/prices".into(),
+        }],
+        resolved_at_ms: at_ms,
+        tier_vocabulary: "vendor".into(),
+        unit_policy: "list".into(),
+        quota_pools: vec![],
+        service_tier_models: vec![],
+    };
+    let mut used = test_plan_price("acct", "openai/plus", None);
+    fusiform_price(&served, "openai/plus", at_ms, &mut used);
+    used
+}
+
+#[test]
+fn a_plan_fee_requires_both_usd_and_a_monthly_period() {
+    for (currency, period) in [("EUR", "month"), ("USD", "year")] {
+        let used = plan_price_at_review(currency, period, 99);
+        assert_eq!(
+            (used.monthly_nanos, used.unpriceable_reason.as_deref()),
+            (None, Some("plan_price_not_usd_per_month")),
+        );
+    }
+}
+
+#[test]
+fn a_plan_fee_past_its_review_instant_is_overdue() {
+    let used = plan_price_at_review("USD", "month", 101);
+    assert_eq!(
+        (used.monthly_nanos, used.plan_price_overdue),
+        (Some(20_000_000_000), true)
+    );
+}
+
+#[test]
+fn a_plan_fee_at_its_review_instant_is_not_overdue() {
+    let used = plan_price_at_review("USD", "month", 100);
+    assert_eq!(
+        (used.monthly_nanos, used.plan_price_overdue),
+        (Some(20_000_000_000), false)
+    );
+}
+
 /// Decode the whole served reply before resolving every listed plan, so one
 /// incompatible row cannot silently remove the other providers' plan prices.
 #[test]

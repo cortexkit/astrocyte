@@ -1907,6 +1907,7 @@ mod tests {
     include!("multiplier/lineage_tests.rs");
     use super::*;
     use crate::test_support::conn;
+    use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse};
 
     /// The multiplier values a rate stated at any exponent, as whole nano-USD
     /// per million tokens: $30/M as 3000 hundredths or 30 dollars, and a finer
@@ -1942,6 +1943,11 @@ mod tests {
                 reason: "rate_exponent_unsupported".into()
             }
         );
+    }
+
+    #[test]
+    fn hundredths_of_a_nano_convert_to_whole_nanos() {
+        assert_eq!(rate_nanos_exact(400, 11), Some(4));
     }
 
     const DAY: i64 = 86_400_000;
@@ -4340,6 +4346,229 @@ mod tests {
     fn reference_rate(units: i64) -> Value {
         json!({"state":"priced","units":units,"exponent":9,"currency":"USD",
             "unit_provenance":{"kind":"stated"}})
+    }
+
+    fn selection_catalog<F>(history_start_ms: i64, reply: F) -> CatalogClient
+    where
+        F: Fn(CatalogGetRequest) -> Result<CatalogGetResponse, CatalogCallError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        struct Catalog<F>(F);
+        impl<F> crate::catalog_client::CatalogConnection for Catalog<F>
+        where
+            F: Fn(CatalogGetRequest) -> Result<CatalogGetResponse, CatalogCallError> + Send + Sync,
+        {
+            fn catalog_status(
+                &self,
+                _: fusiform_protocol::StatusRequest,
+            ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
+                unreachable!()
+            }
+
+            fn catalog_get(
+                &self,
+                request: CatalogGetRequest,
+            ) -> Result<CatalogGetResponse, CatalogCallError> {
+                (self.0)(request)
+            }
+        }
+        CatalogClient::new(std::sync::Arc::new(Catalog(reply)), history_start_ms)
+    }
+
+    fn selection_reply(facts: BTreeMap<String, Value>) -> CatalogGetResponse {
+        CatalogGetResponse {
+            overrides: vec![],
+            source: "synthetic".into(),
+            resolved_at_ms: 100,
+            catalog_version: 1,
+            models: BTreeMap::from([("openai/m".into(), facts)]),
+            withheld: vec![],
+            uncertain: vec![],
+            next_page_token: None,
+            curated: vec![],
+            quality_scores: None,
+            canonical_links: vec![],
+            wire_corrections: vec![],
+            fact_overrides: vec![],
+            retired: vec![],
+            aliased: vec![],
+            plane: None,
+            billing_rules: vec![],
+            login_methods: vec![],
+            speed_twins: vec![],
+        }
+    }
+
+    fn catalog_refusal(code: &str) -> CatalogCallError {
+        CatalogCallError {
+            code: code.into(),
+            message: "test catalog refusal".into(),
+        }
+    }
+
+    fn resolution_error(catalog: &CatalogClient) -> Option<&'static str> {
+        resolve_rates(
+            catalog,
+            &BTreeSet::from([("openai".into(), "m".into())]),
+            100,
+        )
+        .err()
+        .map(|error| error.code())
+    }
+
+    #[test]
+    fn an_empty_dated_base_card_does_not_prove_subset_membership() {
+        let conn = conn();
+        fixture_pool_schema_at_genesis(&conn);
+        fixture_vault_plan(&conn, "openai/pro_200");
+        reading(&conn, "acct", 10, 10.0, None);
+        reading(&conn, "acct", 90, 40.0, None);
+        conn.execute(
+            "UPDATE window_sample SET pool_key = ?1,
+             model_scope = 'subset', api_provider = 'openai'",
+            ["extra:5:Focus"],
+        )
+        .unwrap();
+        account_event(
+            &conn,
+            "reasoning",
+            "pi",
+            "openai",
+            "m-low",
+            "subscription_included",
+            20,
+            &[("input", "fixture", 100)],
+        );
+        let tx = conn.unchecked_transaction().unwrap();
+        let day = pools::capture_pool_day(&tx, "codex", 0, 100).unwrap();
+        tx.commit().unwrap();
+        let lists = [serde_json::from_value(json!({
+            "provider_id": "openai", "pool_id": "Focus", "models": ["openai/m"],
+            "established_at_ms": 0, "review_by_ms": 200, "quote": "test coverage",
+            "source_ref": "https://example.invalid/quota"
+        }))
+        .unwrap()];
+        let planned = pools::plan_pools(&day.readings, &lists);
+        let pool = planned.iter().find(|pool| pool.pool_id == "Focus").unwrap();
+        let models = day.models_for_subsets(&planned);
+        assert_eq!(models, BTreeSet::from([("openai".into(), "m-low".into())]));
+        let catalog = selection_catalog(0, |_| Ok(selection_reply(BTreeMap::new())));
+        let (identities, _) = pools::resolve_pool_models(&catalog, &models, 100).unwrap();
+        let selected = day.select_calls(pool, &identities).unwrap();
+        assert_eq!(selected.pool_member_models, Some(Vec::new()));
+        assert_eq!(selected.calls.len(), 0);
+    }
+
+    #[test]
+    fn prehistory_requires_a_current_identity_read_before_reasoning_fallback() {
+        let catalog = selection_catalog(101, |request| {
+            if request.model_id.as_deref() == Some("m") {
+                Ok(selection_reply(BTreeMap::from([(
+                    "rate.input".into(),
+                    reference_rate(13),
+                )])))
+            } else {
+                Err(catalog_refusal("timeout"))
+            }
+        });
+        let result = pools::resolve_pool_models(
+            &catalog,
+            &BTreeSet::from([("openai".into(), "m-low".into())]),
+            100,
+        );
+        assert_eq!(
+            result.err().map(|error| error.code()),
+            Some("catalog_unavailable")
+        );
+    }
+
+    #[test]
+    fn an_alias_timeout_after_an_empty_dated_card_fails_resolution() {
+        let catalog = selection_catalog(0, |request| {
+            if request.at_ms.is_some() {
+                Ok(selection_reply(BTreeMap::new()))
+            } else {
+                Err(catalog_refusal("timeout"))
+            }
+        });
+        assert_eq!(resolution_error(&catalog), Some("catalog_unavailable"));
+    }
+
+    #[test]
+    fn a_refused_alias_read_is_not_a_dated_coverage_verdict() {
+        let catalog = selection_catalog(0, |request| {
+            Err(catalog_refusal(if request.at_ms.is_some() {
+                "no_coverage"
+            } else {
+                "bad_request"
+            }))
+        });
+        assert_eq!(resolution_error(&catalog), Some("catalog_unavailable"));
+    }
+
+    fn proxy_refusal(reason: &'static str, code: &'static str) -> CatalogClient {
+        selection_catalog(0, move |request| {
+            if request.auth_method.as_deref() == Some("apikey") {
+                Err(catalog_refusal(code))
+            } else {
+                Ok(selection_reply(BTreeMap::from([(
+                    "rate.input".into(),
+                    json!({"state": "unpriced", "reason": reason}),
+                )])))
+            }
+        })
+    }
+
+    #[test]
+    fn a_proxy_timeout_does_not_confirm_that_a_rate_is_missing() {
+        let catalog = proxy_refusal("missing_rate", "timeout");
+        assert_eq!(resolution_error(&catalog), Some("catalog_unavailable"));
+    }
+
+    #[test]
+    fn a_refused_api_plane_lookup_leaves_the_rate_unknown() {
+        let catalog = proxy_refusal("unknown_charge_basis", "bad_request");
+        assert_eq!(resolution_error(&catalog), Some("catalog_unavailable"));
+    }
+
+    #[test]
+    fn a_dated_catalog_timeout_is_not_a_coverage_verdict() {
+        let catalog = selection_catalog(0, |_| Err(catalog_refusal("timeout")));
+        assert_eq!(resolution_error(&catalog), Some("catalog_unavailable"));
+    }
+
+    #[test]
+    fn a_refused_dated_request_does_not_leave_a_coverage_reason() {
+        let catalog = selection_catalog(0, |_| Err(catalog_refusal("bad_request")));
+        assert_eq!(resolution_error(&catalog), Some("catalog_unavailable"));
+    }
+
+    #[test]
+    fn an_unreadable_withheld_rate_key_fails_resolution() {
+        const WITHHELD_RATE: &str = "rate.input.above_context.large";
+        let catalog = selection_catalog(0, |_| {
+            let mut reply = selection_reply(BTreeMap::new());
+            reply.withheld.push(fusiform_protocol::WithheldFactWire {
+                model: "openai/m".into(),
+                fact_key: WITHHELD_RATE.into(),
+                corrections: vec![],
+            });
+            Ok(reply)
+        });
+        assert_eq!(resolution_error(&catalog), Some("rate_fact_unrecognized"));
+    }
+
+    #[test]
+    fn an_unreadable_dated_rate_value_fails_resolution() {
+        let catalog = selection_catalog(0, |_| {
+            Ok(selection_reply(BTreeMap::from([(
+                "rate.input".into(),
+                json!({"state": "future_variant"}),
+            )])))
+        });
+        assert_eq!(resolution_error(&catalog), Some("rate_fact_unrecognized"));
     }
 
     struct QuotaProxyCatalog {
