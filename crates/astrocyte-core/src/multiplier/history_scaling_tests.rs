@@ -109,3 +109,13 @@ fn report_latest_head_is_not_quadratic_in_observations() {
         "{small_steps} -> {large_steps} VM steps"
     );
 }
+
+#[test]
+fn scoped_series_skips_the_legacy_history_query() {
+    let conn = observation_history(1, true);
+    let report = latest_report(&conn);
+    let mut series = report["series"].as_array().unwrap().clone();
+    let (result, steps) = vm_steps(&conn, || keep_legacy_only_keys(&conn, &mut series));
+    result.unwrap();
+    assert_eq!((series.len(), steps), (1, 0));
+}

@@ -274,3 +274,26 @@ fn shared_valuer_bundles_keep_base_value_and_untested_counter() {
         assert_eq!(value.unvalued.measurements, 0);
     }
 }
+
+#[test]
+fn reciprocal_money_ratios_cancel_before_the_product_can_overflow() {
+    let ratio = NanoRatio::new(i128::MAX, 2).unwrap();
+    let reciprocal = NanoRatio::new(2, i128::MAX).unwrap();
+    assert_eq!(ratio.mul(reciprocal).and_then(NanoRatio::round), Ok(1));
+}
+
+#[test]
+fn subscription_allocation_reuses_a_shared_denominator() {
+    let share = NanoRatio::new(1, i128::from(MINUTES_PER_MONTH)).unwrap();
+    let shares = ["a", "b", "c", "d", "e"].map(|account| (account.into(), share));
+    assert_eq!(allocate_subscription(&shares, 0), Ok(vec![0; 5]));
+}
+
+#[test]
+fn subscription_allocation_awards_the_nano_to_the_largest_fraction() {
+    let shares = [
+        ("a".into(), NanoRatio::new(2, 5).unwrap()),
+        ("b".into(), NanoRatio::new(1, 2).unwrap()),
+    ];
+    assert_eq!(allocate_subscription(&shares, 1), Ok(vec![0, 1]));
+}
