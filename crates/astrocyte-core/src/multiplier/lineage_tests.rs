@@ -126,3 +126,63 @@ fn post_cut_observation_writers_keep_one_chain_per_pool() {
     );
     tx.commit().unwrap();
 }
+
+#[test]
+fn an_observation_can_store_the_unix_epoch_as_its_recording_instant() {
+    let mut conn = conn();
+    let mut observation = sample_observation(&conn);
+    observation.snapshot_at_ms = 0;
+    let tx = conn.transaction().unwrap();
+    let stored = insert_observation_in_tx(&tx, &observation)
+        .and_then(|()| {
+            tx.query_row(
+                "SELECT snapshot_at_ms FROM multiplier_observation",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(MultiplierError::from)
+        })
+        .map_err(|error| error.code());
+    assert_eq!(stored, Ok(0));
+}
+
+fn insert_refusal_reason(conn: &mut Connection, observation: &Observation) -> Option<String> {
+    let tx = conn.transaction().unwrap();
+    match insert_observation_in_tx(&tx, observation) {
+        Err(MultiplierError::InvalidObservation(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
+#[test]
+fn an_observation_with_a_finite_quality_share_above_one_is_refused() {
+    let mut conn = conn();
+    let mut observation = sample_observation(&conn);
+    observation.clean_hours_share = 1.25;
+    assert_eq!(
+        insert_refusal_reason(&mut conn, &observation).as_deref(),
+        Some("quality shares must be finite fractions in [0,1]"),
+    );
+}
+
+#[test]
+fn an_eligible_observation_cannot_list_an_unconfigured_account() {
+    let mut conn = conn();
+    let mut observation = eligible_plan_observation(&conn);
+    observation.unconfigured_accounts.push("acct".into());
+    assert_eq!(
+        insert_refusal_reason(&mut conn, &observation).as_deref(),
+        Some("an eligible row cannot carry a completeness refusal"),
+    );
+}
+
+#[test]
+fn an_eligible_observation_cannot_list_a_source_backlog() {
+    let mut conn = conn();
+    let mut observation = eligible_plan_observation(&conn);
+    observation.source_backlog.push("broca".into());
+    assert_eq!(
+        insert_refusal_reason(&mut conn, &observation).as_deref(),
+        Some("an eligible row cannot carry a completeness refusal"),
+    );
+}
