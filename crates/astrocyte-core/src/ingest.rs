@@ -2381,6 +2381,39 @@ mod tests {
         );
     }
 
+    /// The equivalence needs whole reasoning tokens: a stored reasoning count
+    /// with a non-zero exponent must not restate the inclusive output.
+    #[test]
+    fn derived_output_does_not_restate_with_a_scaled_reasoning_count() {
+        let mut conn = conn();
+        let reasoning = MeasurementInput {
+            quantity_exponent: Some(-1),
+            ..measurement("reasoning", Some(30))
+        };
+        let first = request(
+            "same",
+            None,
+            vec![
+                output_with_source(INCLUSIVE_OUTPUT_SOURCE, Some(100)),
+                reasoning.clone(),
+            ],
+        );
+        record_event(&mut conn, &first, 2_000).unwrap();
+        let second = request(
+            "same",
+            None,
+            vec![
+                output_with_source(DERIVED_OUTPUT_SOURCE, Some(70)),
+                reasoning,
+            ],
+        );
+        let outcome = record_event(&mut conn, &second, 3_000).unwrap();
+        assert_eq!(
+            (outcome.disposition, count(&conn, "rejected_delivery")),
+            (RecordDisposition::QuarantinedRedelivery, 1)
+        );
+    }
+
     fn record_via(
         conn: &mut Connection,
         request: &EventRecordRequest,
@@ -2917,6 +2950,259 @@ mod tests {
     }
 
     #[test]
+    fn same_identity_with_a_different_vendor_request_id_is_quarantined() {
+        let mut conn = conn();
+        let first = request("same-vendor", None, vec![measurement("input", Some(1))]);
+        record_event(&mut conn, &first, 2_000).unwrap();
+        let mut conflict = first.clone();
+        conflict.vendor_request_id = Some("vendor-other".into());
+        let outcome = record_event(&mut conn, &conflict, 3_000).unwrap();
+        let stored_vendor_request_id: String = conn
+            .query_row(
+                "SELECT vendor_request_id FROM usage_event WHERE event_id=?1",
+                [&outcome.event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.disposition,
+                stored_vendor_request_id.as_str(),
+                count(&conn, "rejected_delivery")
+            ),
+            (
+                RecordDisposition::QuarantinedRedelivery,
+                "vendor-same-vendor",
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn same_identity_with_a_different_harness_is_quarantined() {
+        let mut conn = conn();
+        let first = request("same-harness", None, vec![measurement("input", Some(1))]);
+        record_event(&mut conn, &first, 2_000).unwrap();
+        let mut conflict = first.clone();
+        conflict.harness = Some("other-connector".into());
+        let outcome = record_event(&mut conn, &conflict, 3_000).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT harness FROM usage_event WHERE event_id=?1",
+                [&outcome.event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.disposition,
+                stored,
+                count(&conn, "rejected_delivery")
+            ),
+            (
+                RecordDisposition::QuarantinedRedelivery,
+                "connector".to_string(),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn same_identity_with_a_different_project_root_is_quarantined() {
+        let mut conn = conn();
+        let first = request("same-project", None, vec![measurement("input", Some(1))]);
+        record_event(&mut conn, &first, 2_000).unwrap();
+        let mut conflict = first.clone();
+        conflict.project_root = Some("/other-project".into());
+        let outcome = record_event(&mut conn, &conflict, 3_000).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT project_root FROM usage_event WHERE event_id=?1",
+                [&outcome.event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.disposition,
+                stored,
+                count(&conn, "rejected_delivery")
+            ),
+            (
+                RecordDisposition::QuarantinedRedelivery,
+                "/project".to_string(),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn same_identity_with_a_different_session_is_quarantined() {
+        let mut conn = conn();
+        let first = request("same-session", None, vec![measurement("input", Some(1))]);
+        record_event(&mut conn, &first, 2_000).unwrap();
+        let mut conflict = first.clone();
+        conflict.session = Some("session-b".into());
+        let outcome = record_event(&mut conn, &conflict, 3_000).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT session FROM usage_event WHERE event_id=?1",
+                [&outcome.event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.disposition,
+                stored,
+                count(&conn, "rejected_delivery")
+            ),
+            (
+                RecordDisposition::QuarantinedRedelivery,
+                "session-a".to_string(),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn same_identity_with_a_different_run_ref_is_quarantined() {
+        let mut conn = conn();
+        let first = request("same-run", None, vec![measurement("input", Some(1))]);
+        record_event(&mut conn, &first, 2_000).unwrap();
+        let mut conflict = first.clone();
+        conflict.run_ref = Some("run-b".into());
+        let outcome = record_event(&mut conn, &conflict, 3_000).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT run_ref FROM usage_event WHERE event_id=?1",
+                [&outcome.event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.disposition,
+                stored,
+                count(&conn, "rejected_delivery")
+            ),
+            (
+                RecordDisposition::QuarantinedRedelivery,
+                "run-a".to_string(),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn same_identity_with_a_different_emission_time_is_quarantined() {
+        let mut conn = conn();
+        let first = request("same-emitted", None, vec![measurement("input", Some(1))]);
+        record_event(&mut conn, &first, 2_000).unwrap();
+        let mut conflict = first.clone();
+        conflict.emitted_at_ms = Some(1_020);
+        let outcome = record_event(&mut conn, &conflict, 3_000).unwrap();
+        let stored: i64 = conn
+            .query_row(
+                "SELECT emitted_at_ms FROM usage_event WHERE event_id=?1",
+                [&outcome.event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.disposition,
+                stored,
+                count(&conn, "rejected_delivery")
+            ),
+            (RecordDisposition::QuarantinedRedelivery, 1_010, 1)
+        );
+    }
+
+    #[test]
+    fn same_identity_with_a_different_terminal_status_is_quarantined() {
+        let mut conn = conn();
+        let first = request("same-status", None, vec![measurement("input", Some(1))]);
+        record_event(&mut conn, &first, 2_000).unwrap();
+        let mut conflict = first.clone();
+        conflict.terminal_status = Some("failed".into());
+        let outcome = record_event(&mut conn, &conflict, 3_000).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT terminal_status FROM usage_event WHERE event_id=?1",
+                [&outcome.event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.disposition,
+                stored,
+                count(&conn, "rejected_delivery")
+            ),
+            (
+                RecordDisposition::QuarantinedRedelivery,
+                "completed".to_string(),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn same_identity_with_a_different_attempt_ordinal_is_quarantined() {
+        let mut conn = conn();
+        let first = request("same-attempt", None, vec![measurement("input", Some(1))]);
+        record_event(&mut conn, &first, 2_000).unwrap();
+        let mut conflict = first.clone();
+        conflict.attempt_ordinal = Some(1);
+        let outcome = record_event(&mut conn, &conflict, 3_000).unwrap();
+        let stored: i64 = conn
+            .query_row(
+                "SELECT attempt_ordinal FROM usage_event WHERE event_id=?1",
+                [&outcome.event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.disposition,
+                stored,
+                count(&conn, "rejected_delivery")
+            ),
+            (RecordDisposition::QuarantinedRedelivery, 0, 1)
+        );
+    }
+
+    #[test]
+    fn same_identity_with_a_different_provider_is_quarantined() {
+        let mut conn = conn();
+        let first = request("same-provider", None, vec![measurement("input", Some(1))]);
+        record_event(&mut conn, &first, 2_000).unwrap();
+        let mut conflict = first.clone();
+        conflict.provider = Some("provider-b".into());
+        let outcome = record_event(&mut conn, &conflict, 3_000).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT provider FROM usage_event WHERE event_id=?1",
+                [&outcome.event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.disposition,
+                stored,
+                count(&conn, "rejected_delivery")
+            ),
+            (
+                RecordDisposition::QuarantinedRedelivery,
+                "provider-a".to_string(),
+                1
+            )
+        );
+    }
+
+    #[test]
     fn same_identity_comparison_covers_nonmeasurement_payload() {
         let mut conn = conn();
         let first = request("same-payload", None, vec![measurement("input", Some(1))]);
@@ -3389,6 +3675,128 @@ mod tests {
         ));
         assert_eq!(count(&conn, "adjustment"), 0);
         assert_eq!(count(&conn, "chargeability_transition"), 0);
+    }
+
+    #[test]
+    fn event_with_empty_producer_ref_is_refused() {
+        let mut conn = conn();
+        let result = record_event(&mut conn, &request("", None, vec![]), 2_000);
+        let refusal = match result {
+            Err(IngestError::Refused(refusal)) => Some(refusal),
+            _ => None,
+        };
+        assert_eq!(
+            (refusal, count(&conn, "usage_event")),
+            (Some(Refusal::Malformed), 0)
+        );
+    }
+
+    #[test]
+    fn event_with_empty_prior_event_ref_is_refused() {
+        let mut conn = conn();
+        let event = request("empty-prior", Some(""), vec![]);
+        let result = record_event(&mut conn, &event, 2_000);
+        let refusal = match result {
+            Err(IngestError::Refused(refusal)) => Some(refusal),
+            _ => None,
+        };
+        assert_eq!(
+            (refusal, count(&conn, "usage_event")),
+            (Some(Refusal::Malformed), 0)
+        );
+    }
+
+    #[test]
+    fn event_with_negative_recording_time_is_refused() {
+        let mut conn = conn();
+        let event = request("negative-time", None, vec![]);
+        let result = record_event(&mut conn, &event, -1);
+        let refusal = match result {
+            Err(IngestError::Refused(refusal)) => Some(refusal),
+            _ => None,
+        };
+        assert_eq!(
+            (refusal, count(&conn, "usage_event")),
+            (Some(Refusal::Malformed), 0)
+        );
+    }
+
+    #[test]
+    fn measurement_with_empty_unit_is_refused() {
+        let mut conn = conn();
+        let invalid = MeasurementInput {
+            unit: String::new(),
+            ..measurement("empty-unit", Some(1))
+        };
+        let result = record_event(
+            &mut conn,
+            &request("empty-unit", None, vec![invalid]),
+            2_000,
+        );
+        let refusal = match result {
+            Err(IngestError::Refused(refusal)) => Some(refusal),
+            _ => None,
+        };
+        assert_eq!(
+            (
+                refusal,
+                count(&conn, "usage_event"),
+                count(&conn, "measurement")
+            ),
+            (Some(Refusal::Malformed), 0, 0)
+        );
+    }
+
+    #[test]
+    fn measurement_with_empty_kind_is_refused() {
+        let mut conn = conn();
+        let invalid = MeasurementInput {
+            kind: String::new(),
+            ..measurement("empty-kind", Some(1))
+        };
+        let result = record_event(
+            &mut conn,
+            &request("empty-kind", None, vec![invalid]),
+            2_000,
+        );
+        let refusal = match result {
+            Err(IngestError::Refused(refusal)) => Some(refusal),
+            _ => None,
+        };
+        assert_eq!(
+            (
+                refusal,
+                count(&conn, "usage_event"),
+                count(&conn, "measurement")
+            ),
+            (Some(Refusal::Malformed), 0, 0)
+        );
+    }
+
+    #[test]
+    fn measurement_with_empty_source_is_refused() {
+        let mut conn = conn();
+        let invalid = MeasurementInput {
+            source: String::new(),
+            ..measurement("empty-source", Some(1))
+        };
+        let result = record_event(
+            &mut conn,
+            &request("empty-source", None, vec![invalid]),
+            2_000,
+        );
+        let refusal = match result {
+            Err(IngestError::Refused(refusal)) => Some(refusal),
+            _ => None,
+        };
+        assert_eq!(
+            (
+                refusal,
+                count(&conn, "usage_event"),
+                count(&conn, "measurement")
+            ),
+            (Some(Refusal::Malformed), 0, 0)
+        );
     }
 
     #[test]
