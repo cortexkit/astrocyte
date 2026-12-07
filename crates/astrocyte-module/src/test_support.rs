@@ -6,8 +6,8 @@
 //! healthy run needs, even on a heavily loaded machine, so it never decides
 //! whether a correct run passes.
 
-use std::io::Read;
-use std::process::{Command, Output, Stdio};
+use std::io::{ErrorKind, Read};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -249,17 +249,49 @@ impl<T> Drop for Background<T> {
     }
 }
 
+/// The time in which `spawn_retrying_busy` tries a start again after
+/// `ExecutableFileBusy`.
+///
+/// A child that a different thread starts gets a copy of each file that this
+/// process has open for writing. The child keeps that copy until it runs its
+/// own program. A test can write a program and start it immediately (the
+/// `ckdev` copy of the integration tests). Then Linux can refuse the start
+/// in that interval with `ETXTBSY`. The interval is short, also on a busy
+/// machine. It starts no new try after this time, and the last error then
+/// goes to the caller.
+const BUSY_RETRY: Duration = Duration::from_secs(2);
+
+/// Starts `command`. While the start gives `ExecutableFileBusy`, it starts it
+/// again after `POLL`, but it starts no new try after the time in `BUSY_RETRY`.
+/// It gives each other error immediately.
+fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<Child> {
+    let deadline = Instant::now() + BUSY_RETRY;
+    loop {
+        match command.spawn() {
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(left.min(POLL));
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Runs `command` to completion like `Command::output`, but kills the child
 /// and panics naming `what` if it has not exited within `HANG_GUARD`, with
 /// whatever it printed so far.
 #[track_caller]
 pub fn output_within(command: &mut Command, what: &str) -> Output {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| panic!("could not start {what}: {error}"));
+    let mut child = spawn_retrying_busy(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap_or_else(|error| panic!("could not start {what}: {error}"));
     // Drain both pipes while waiting: a child that fills a pipe nobody reads
     // blocks on its write and never exits.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
