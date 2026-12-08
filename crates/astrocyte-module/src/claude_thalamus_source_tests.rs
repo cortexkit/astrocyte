@@ -126,7 +126,7 @@ fn recorded_claude_refusal_and_retry_join_payer_rows_and_acknowledge_done_once()
     let manifest = fs::read_to_string(vector.join("SHA256SUMS")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(manifest.as_bytes())),
-        "6d78c751a92a376c4ff6c714682f3ea02df27d5c8df8dfd83d14fb06d7aaa70d"
+        "4d63688fa2107f35750fbacfb0dd6917ca3b1be7ff58f5302060744f608cd0ed"
     );
     let f = Fixture::with_state(test_state());
     let mut roots: Value =

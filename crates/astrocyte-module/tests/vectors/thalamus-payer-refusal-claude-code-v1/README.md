@@ -2,7 +2,7 @@
 
 Captured with real Claude Code 2.1.331 on Linux, Agent Runner build `9fdbeb675d43245fef29929adbdae1e48cf97135`,
 and a loopback Anthropic stand-in (no signed-in account or real usage).
-The `machineID` and `userID` in `.claude.json` came from the throwaway test rig and identify no person or account.
+The `machineID` and `userID` in `.claude.json` are zeroed. Claude Code generated them in the throwaway test rig, and the reader never reads them.
 
 - Refused request: `payer_record.seq = 1`, `req_sample_refused` (`stop_reason: refusal`).
 - Answered retry: `payer_record.seq = 2`, `req_sample_retry` (`stop_reason: end_turn`).
