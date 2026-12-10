@@ -358,7 +358,8 @@ pub fn append_runner_step(
         .filter(|(source, _)| source == FeedSource::File.wire_name())
     {
         // The durable read can beat the bus event. Its counts remain authoritative,
-        // but the event can add rewrite evidence and a cache-chain report.
+        // but the event can add the facts that explain a prompt rewrite (stored in
+        // `step_evidence`) and a cache-chain report.
         let mut enriched = None;
         if let Some(chain) = &step.cache_chain {
             let mut row: Value = serde_json::from_str(&body).map_err(to_sql)?;
@@ -371,7 +372,7 @@ pub fn append_runner_step(
             let body = enriched.map_or(body, |row| row.to_string());
             append_body(conn, now_ms, &body, true, old_position)?;
         } else if let Some(row) = enriched {
-            // A chain-only update does not change any rewrite evidence.
+            // A chain-only update leaves the stored `step_evidence` facts as they are.
             insert_body(conn, now_ms, harness, step_ref, &row, &row.to_string())?;
         } else {
             return Ok(RunnerAppend::Superseded);
