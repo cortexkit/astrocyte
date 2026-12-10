@@ -652,7 +652,7 @@ mod tests {
     }
 
     /// The durable read of the same step (matching `harness_step_ref`)
-    /// replaces the runner row: the feed serves only the file row.
+    /// replaces the runner row but keeps the runner's cache-chain report.
     #[test]
     fn a_file_row_for_the_step_supersedes_the_runner_row() {
         let state = test_state();
@@ -674,44 +674,193 @@ mod tests {
         assert_eq!(served.len(), 1, "{served:?}");
         assert_eq!(served[0]["source"], "file");
         assert_eq!(served[0]["step_ref"], "msg_x");
-        assert!(served[0].get("cache_chain").is_none());
+        assert_eq!(served[0]["cache_chain"], runner[0]["cache_chain"]);
         assert_eq!(feed_rows(&state), 2);
     }
 
-    /// A late runner event enriches the durable row with event-only evidence,
-    /// without replacing its authoritative counts. Redeliveries append nothing.
+    #[test]
+    fn a_file_row_uses_the_newest_chain_report_even_if_the_latest_row_has_none() {
+        let state = test_state();
+        let chain = json!({"continued": false, "reason": "expired"});
+        let (subject, body) = event("minimal", "thalamus-harness", |body| {
+            body["session"] = json!("s1");
+            body["harness_step_ref"] = json!("msg_x");
+        });
+        let mut body: Value = serde_json::from_slice(&body).unwrap();
+        for report in [json!({"continued": true}), chain.clone()] {
+            body["cache"] = json!({"chain": report});
+            admit(&state, &subject, &serde_json::to_vec(&body).unwrap());
+        }
+        body.as_object_mut().unwrap().remove("cache");
+        admit(&state, &subject, &serde_json::to_vec(&body).unwrap());
+        assert_eq!(feed_rows(&state), 3);
+        assert!(rows(&state, json!({}))[0].get("cache_chain").is_none());
+
+        record_steps_for_test(&state, "pi", &[TestStep::now("s1", "msg_x")], false).unwrap();
+        let served = rows(&state, json!({}));
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0]["source"], "file");
+        assert_eq!(served[0]["cache_chain"], chain);
+    }
+
+    /// A runner adding just a chain report re-emits the file row without
+    /// changing its authoritative counts or previously joined evidence.
     #[test]
     fn a_runner_event_after_the_file_row_leaves_the_file_row_newest() {
         let state = test_state();
         record_steps_for_test(&state, "pi", &[TestStep::now("s1", "msg_x")], false).unwrap();
-        let late = event("full", "thalamus-harness", |body| {
+        let (subject, body) = event("full", "thalamus-harness", |body| {
             body["harness"] = json!("pi");
             body["session"] = json!("s1");
             body["harness_step_ref"] = json!("msg_x");
-            body["cache"] = json!({"chain":{"continued":true}});
         });
-        admit_event(&state, &late);
+        admit(&state, &subject, &body);
+        assert_eq!(feed_rows(&state), 2);
+        let before = rows(&state, json!({}));
+        assert!(before[0].get("finished_at_ms").is_some());
+        assert!(before[0].get("cache_chain").is_none());
+
+        let chain = json!({"continued": true});
+        let mut late: Value = serde_json::from_slice(&body).unwrap();
+        late["cache"]["chain"] = chain.clone();
+        let late = serde_json::to_vec(&late).unwrap();
+        admit(&state, &subject, &late);
+        assert_eq!(feed_rows(&state), 3);
         let served = rows(&state, json!({}));
         assert_eq!(served.len(), 1);
         assert_eq!(served[0]["source"], "file");
-        assert_eq!(feed_rows(&state), 2);
-        assert!(served[0].get("finished_at_ms").is_some());
-        assert!(served[0].get("cache_chain").is_none());
-        admit_event(&state, &late);
-        assert_eq!(feed_rows(&state), 2);
+        assert_ne!(served[0]["cursor"], before[0]["cursor"]);
+        let mut expected = before[0].clone();
+        expected["cursor"] = served[0]["cursor"].clone();
+        expected["cache_chain"] = chain;
+        assert_eq!(served[0], expected);
+
+        admit(&state, &subject, &late);
+        assert_eq!(feed_rows(&state), 3);
+        assert_eq!(rows(&state, json!({})), served);
         let repeated = event("minimal", "broca", |_| {});
         admit_event(&state, &repeated);
         admit_event(&state, &repeated);
-        assert_eq!(feed_rows(&state), 3);
+        assert_eq!(feed_rows(&state), 4);
         assert_eq!(
             state.step_feed().runner_counts(),
             RunnerCounts {
-                appended: 2,
+                appended: 3,
                 unchanged: 1,
                 superseded: 1,
                 ..RunnerCounts::default()
             }
         );
+    }
+
+    #[test]
+    fn late_cache_chain_and_new_evidence_share_one_file_row() {
+        let state = test_state();
+        record_steps_for_test(&state, "pi", &[TestStep::now("s1", "msg_x")], false).unwrap();
+        let chain = json!({"continued": false, "reason": "history_changed"});
+        let late = event("full", "thalamus-harness", |body| {
+            body["session"] = json!("s1");
+            body["harness_step_ref"] = json!("msg_x");
+            body["cache"] = json!({"chain": chain});
+        });
+        admit_event(&state, &late);
+        let served = rows(&state, json!({}));
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0]["source"], "file");
+        assert_eq!(served[0]["cache_read"], 100);
+        assert_eq!(served[0]["cache_chain"], chain);
+        assert!(served[0].get("finished_at_ms").is_some());
+        assert_eq!(feed_rows(&state), 2);
+        let facts: String = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT facts_json FROM step_evidence WHERE harness='pi' AND step_ref='msg_x'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let facts: Value = serde_json::from_str(&facts).unwrap();
+        assert!(facts.get("finished_at_ms").is_some());
+        assert!(facts.get("cache_chain").is_none());
+    }
+
+    #[test]
+    fn a_chainless_late_event_without_new_evidence_appends_nothing() {
+        let state = test_state();
+        record_steps_for_test(&state, "pi", &[TestStep::now("s1", "msg_x")], false).unwrap();
+        let late = event("full", "thalamus-harness", |body| {
+            body["session"] = json!("s1");
+            body["harness_step_ref"] = json!("msg_x");
+        });
+        admit_event(&state, &late);
+        assert_eq!(feed_rows(&state), 2);
+        let served = rows(&state, json!({}));
+        assert!(served[0].get("cache_chain").is_none());
+
+        admit_event(&state, &late);
+        assert_eq!(feed_rows(&state), 2);
+        assert_eq!(rows(&state, json!({})), served);
+        assert_eq!(state.step_feed().runner_counts().superseded, 1);
+    }
+
+    #[test]
+    fn a_file_verdict_reappend_keeps_its_cache_chain_report() {
+        let state = test_state();
+        let at = now_ms() - 1_000;
+        record_steps_for_test(
+            &state,
+            "opencode",
+            &[TestStep {
+                occurred_at_ms: at,
+                cache_read: 0,
+                ..TestStep::now("s1", "msg_x")
+            }],
+            false,
+        )
+        .unwrap();
+        let chain = json!({"continued": false, "reason": "expired"});
+        admit_event(
+            &state,
+            &event("minimal", "thalamus-harness", |body| {
+                body["harness"] = json!("opencode");
+                body["session"] = json!("s1");
+                body["harness_step_ref"] = json!("msg_x");
+                body["started_at_ms"] = json!(at - 10);
+                body["finished_at_ms"] = json!(at);
+                body["cache"] = json!({"chain": chain});
+            }),
+        );
+        let before = rows(&state, json!({}));
+        assert_eq!(before[0]["source"], "file");
+        assert_eq!(before[0]["verdict"], "unknown");
+
+        record_steps_for_test(
+            &state,
+            "opencode",
+            &[TestStep {
+                occurred_at_ms: at + 1_000,
+                ..TestStep::now("s1", "msg_later")
+            }],
+            false,
+        )
+        .unwrap();
+        let served = rows(&state, json!({"after": before[0]["cursor"]}));
+        assert_eq!(served.len(), 2);
+        let reappended = served
+            .iter()
+            .find(|row| row["step_ref"] == "msg_x")
+            .unwrap();
+        assert_eq!(reappended["source"], "file");
+        assert_eq!(reappended["verdict"], "cold_start");
+        assert_eq!(reappended["cache_chain"], chain);
+        let later = served
+            .iter()
+            .find(|row| row["step_ref"] == "msg_later")
+            .unwrap();
+        assert_eq!(later["source"], "file");
+        assert!(later.get("cache_chain").is_none());
     }
 
     #[test]

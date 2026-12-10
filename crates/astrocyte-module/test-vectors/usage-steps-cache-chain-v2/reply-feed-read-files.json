@@ -1,0 +1,71 @@
+{
+  "result": {
+    "next": null,
+    "rows": [
+      {
+        "cache_chain": {
+          "continued": true
+        },
+        "cache_read": 100,
+        "cursor": "c2",
+        "finished_at_ms": 4000000000000,
+        "harness": "pi",
+        "input": 10,
+        "model": "model",
+        "occurred_at_ms": 4000000000000,
+        "output": 3,
+        "prompt": 110,
+        "prompt_dropped": false,
+        "provider": "anthropic",
+        "session": "synthetic-cache-chain-v2",
+        "source": "file",
+        "started_at_ms": 3999999999990,
+        "step_ref": "runner-then-file",
+        "verdict": "cold_start"
+      },
+      {
+        "cache_read": 100,
+        "cause": "unexplained",
+        "cursor": "c4",
+        "harness": "pi",
+        "input": 10,
+        "model": "model",
+        "occurred_at_ms": 4000000000200,
+        "output": 3,
+        "prompt": 110,
+        "prompt_dropped": false,
+        "provider": "anthropic",
+        "retention": 0.9090909090909091,
+        "session": "synthetic-cache-chain-v2",
+        "source": "file",
+        "step_ref": "file-only",
+        "verdict": "warning"
+      },
+      {
+        "cache_chain": {
+          "continued": false,
+          "reason": "expired"
+        },
+        "cache_read": 100,
+        "cause": "unexplained",
+        "cursor": "c5",
+        "finished_at_ms": 4000000000100,
+        "harness": "pi",
+        "input": 10,
+        "model": "model",
+        "occurred_at_ms": 4000000000100,
+        "output": 3,
+        "prompt": 110,
+        "prompt_dropped": false,
+        "provider": "anthropic",
+        "retention": 0.9090909090909091,
+        "session": "synthetic-cache-chain-v2",
+        "source": "file",
+        "started_at_ms": 4000000000090,
+        "step_ref": "file-then-runner",
+        "verdict": "warning"
+      }
+    ],
+    "through": "c5"
+  }
+}

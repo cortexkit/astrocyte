@@ -1,0 +1,28 @@
+{
+  "result": {
+    "next": null,
+    "rows": [
+      {
+        "cache_chain": {
+          "continued": true
+        },
+        "cursor": "c1",
+        "finish": "completed",
+        "finished_at_ms": 4000000000000,
+        "harness": "pi",
+        "model": "model_a",
+        "occurred_at_ms": 3999999999990,
+        "prompt": 0,
+        "prompt_dropped": false,
+        "provider": "provider_a",
+        "run_id": "run_a",
+        "session": "synthetic-cache-chain-v2",
+        "source": "runner",
+        "started_at_ms": 3999999999990,
+        "step_ref": "runner-then-file",
+        "verdict": "unknown"
+      }
+    ],
+    "through": "c1"
+  }
+}

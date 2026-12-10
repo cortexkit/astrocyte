@@ -118,11 +118,11 @@ impl Default for FeedHub {
 /// started. Every event lands in exactly one count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunnerCounts {
-    /// Appended to the feed as a `runner` row.
+    /// Caused a feed append, which can include a refreshed `file` row.
     pub appended: u64,
     /// The feed's newest row for the step was already this runner row.
     pub unchanged: u64,
-    /// The feed already serves the step from a durable read.
+    /// The feed already serves the step from a durable read and did not append.
     pub superseded: u64,
     /// The step finished before the feed's 24-hour window.
     pub outside_window: u64,
@@ -1214,11 +1214,124 @@ mod tests {
     }
 
     fn check_cache_chain_vectors(frames: [(&str, Vec<u8>); 2]) {
+        check_cache_chain_vector_set(
+            "usage-steps-cache-chain-v1",
+            "ASTROCYTE_REGENERATE_CACHE_CHAIN",
+            "# Usage step feed cache chain v1\n\n\
+Synthetic samples from astrocyte's `usage.steps.read` and `usage.steps.subscribe`\n\
+handlers after admitting llm-runner 0.10.7 step events. The read shows a continued\n\
+chain, `expired`, `first_request`, a non-continuation with no reason, and a step\n\
+with no chain report. The coalesced notice contains only the newest committed\n\
+cursor (`through`). All identities, timestamps and counts are invented.\n\n\
+Regenerate the files with `ASTROCYTE_REGENERATE_CACHE_CHAIN=1 cargo test\n\
+--workspace --locked cache_chain_published_vectors_match_real_step_feed_handlers`,\n\
+but only before the set is tagged and shared. Readers pin these bytes, so once\n\
+the set is shared a change goes in a new versioned folder instead.\n\
+The ordinary test compares the samples, SHA256SUMS and this README byte for byte.\n\n",
+            frames,
+        );
+    }
+
+    #[test]
+    fn cache_chain_v2_published_vectors_match_real_step_feed_handlers() {
+        use cortexkit_bus_naming::AccountNames;
+
+        const AT: i64 = 4_000_000_000_000;
+        const SESSION: &str = "synthetic-cache-chain-v2";
+        let state = test_state();
+        let names = AccountNames::derive("box_feed").unwrap();
+        let admit = |step_ref: &str, at: i64, chain: Value| {
+            let (subject, body) =
+                crate::runner_steps::test_event(&names, "minimal", "broca", |body| {
+                    body["harness_step_ref"] = json!(step_ref);
+                    body["session"] = json!(SESSION);
+                    body["started_at_ms"] = json!(at - 10);
+                    body["finished_at_ms"] = json!(at);
+                    body["cache"] = json!({"chain": chain});
+                });
+            crate::runner_steps::admit(&state, &subject, &body);
+        };
+        let read = || {
+            let HandlerOutcome::Response(reply) =
+                read_outcome(&state, json!({"harness": "pi", "session": SESSION}))
+            else {
+                panic!("step feed read refused");
+            };
+            check_wire_reply(&reply);
+            serde_json::from_slice::<Value>(&reply).unwrap()
+        };
+
+        let continued = json!({"continued": true});
+        admit("runner-then-file", AT, continued.clone());
+        let runner = read();
+        assert_eq!(runner["result"]["rows"][0]["source"], "runner");
+        assert_eq!(runner["result"]["rows"][0]["cache_chain"], continued);
+
+        record_steps_for_test(
+            &state,
+            "pi",
+            &[
+                step(SESSION, "runner-then-file", AT, 100),
+                step(SESSION, "file-then-runner", AT + 100, 100),
+                step(SESSION, "file-only", AT + 200, 100),
+            ],
+            false,
+        )
+        .unwrap();
+        let expired = json!({"continued": false, "reason": "expired"});
+        admit("file-then-runner", AT + 100, expired.clone());
+        let files = read();
+        let rows = files["result"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (step_ref, chain) in [
+            ("runner-then-file", Some(continued)),
+            ("file-then-runner", Some(expired)),
+            ("file-only", None),
+        ] {
+            let row = rows.iter().find(|row| row["step_ref"] == step_ref).unwrap();
+            assert_eq!(row["source"], "file");
+            assert_eq!(row.get("cache_chain"), chain.as_ref(), "{step_ref}");
+        }
+        assert_eq!(rows.last().unwrap()["step_ref"], "file-then-runner");
+
+        let pretty = |reply: &Value| {
+            let mut bytes = serde_json::to_vec_pretty(reply).unwrap();
+            bytes.push(b'\n');
+            bytes
+        };
+        check_cache_chain_vector_set(
+            "usage-steps-cache-chain-v2",
+            "ASTROCYTE_REGENERATE_CACHE_CHAIN_V2",
+            "# Usage step feed cache chain v2\n\n\
+Synthetic samples from astrocyte's `usage.steps.read` handler. The first reply\n\
+shows a runner row with a continued chain. In the second reply, its file row\n\
+keeps that chain, a late runner event has re-emitted a different file row\n\
+with an `expired` chain report, and a file-only step has no report. All\n\
+identities, timestamps and counts are invented.\n\n\
+Regenerate the files with `ASTROCYTE_REGENERATE_CACHE_CHAIN_V2=1 cargo test\n\
+--workspace --locked cache_chain_v2_published_vectors_match_real_step_feed_handlers`,\n\
+but only before the set is tagged and shared. Readers pin these bytes, so once\n\
+the set is shared a change goes in a new versioned folder instead.\n\
+The ordinary test compares the samples, SHA256SUMS and this README byte for byte.\n\n",
+            [
+                ("reply-feed-read-runner.json", pretty(&runner)),
+                ("reply-feed-read-files.json", pretty(&files)),
+            ],
+        );
+    }
+
+    fn check_cache_chain_vector_set(
+        set: &str,
+        regenerate_env: &str,
+        readme: &str,
+        frames: [(&str, Vec<u8>); 2],
+    ) {
         use sha2::{Digest, Sha256};
 
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("test-vectors/usage-steps-cache-chain-v1");
-        let regenerate = std::env::var_os("ASTROCYTE_REGENERATE_CACHE_CHAIN").is_some();
+            .join("test-vectors")
+            .join(set);
+        let regenerate = std::env::var_os(regenerate_env).is_some();
         if regenerate {
             std::fs::create_dir_all(&dir).unwrap();
         }
@@ -1238,22 +1351,11 @@ mod tests {
             table.push_str(&format!("| `{file}` | `{hash}` |\n"));
             check(file, bytes);
         }
-        let readme = format!(
-            "# Usage step feed cache chain v1\n\n\
-Synthetic samples from astrocyte's `usage.steps.read` and `usage.steps.subscribe`\n\
-handlers after admitting llm-runner 0.10.7 step events. The read shows a continued\n\
-chain, `expired`, `first_request`, a non-continuation with no reason, and a step\n\
-with no chain report. The coalesced notice contains only the newest committed\n\
-cursor (`through`). All identities, timestamps and counts are invented.\n\n\
-Regenerate the files with `ASTROCYTE_REGENERATE_CACHE_CHAIN=1 cargo test\n\
---workspace --locked cache_chain_published_vectors_match_real_step_feed_handlers`,\n\
-but only before the set is tagged and shared. Readers pin these bytes, so once\n\
-the set is shared a change goes in a new versioned folder instead.\n\
-The ordinary test compares the samples, SHA256SUMS and this README byte for byte.\n\n\
-| File | SHA-256 |\n| --- | --- |\n{table}"
-        );
         check("SHA256SUMS", sums.into_bytes());
-        check("README.md", readme.into_bytes());
+        check(
+            "README.md",
+            format!("{readme}| File | SHA-256 |\n| --- | --- |\n{table}").into_bytes(),
+        );
     }
 
     #[tokio::test]

@@ -1020,8 +1020,14 @@ step with no durable record stays a live-only row with `source: "runner"`.
   optional `reason`. A reason matching `^[a-z0-9_]{1,64}$` is passed through
   verbatim; an invalid reason is omitted without losing `continued`. An absent
   chain report omits `cache_chain` and does not mean `continued: false`.
-  The field is kept only in the 24-hour feed and is never present on a file row.
-  Pinned read and subscribe samples are in
+  A file row carries forward the step's newest cache-chain report from the feed,
+  including on subsequent file-row revisions. If a runner reports the chain
+  after a file row without one has arrived, the feed re-emits that file row with
+  the report. A file row for a step no runner has reported a chain for omits the
+  field. The report lives only in the 24-hour feed, not in durable step evidence
+  or the ledger. Pinned file-row read samples are in
+  `crates/astrocyte-module/test-vectors/usage-steps-cache-chain-v2/`;
+  the runner-row read and subscribe samples are in
   `crates/astrocyte-module/test-vectors/usage-steps-cache-chain-v1/`.
 - `view_version` is the applied compaction view (`last_prompt_view`), where
   zero means no applied view. `tools_digest` and `system_digest` are opaque

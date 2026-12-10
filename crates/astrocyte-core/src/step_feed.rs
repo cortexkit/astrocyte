@@ -72,7 +72,7 @@ pub struct RunnerStep {
     pub step: cache::StepRow,
     pub cache_write_5m: Option<u64>,
     pub cache_write_1h: Option<u64>,
-    /// Runner-only. Stored only in the feed row's JSON, which the feed keeps
+    /// Reported only by the runner. Stored in feed row JSON, which the feed keeps
     /// for a day, not in the 30-day `step_evidence` table.
     pub cache_chain: Option<CacheChain>,
     /// The id the runner serves for the assistant message the step's reply
@@ -217,7 +217,7 @@ fn row_body(
     source: FeedSource,
     step: &CacheStep,
     message_id: Option<&str>,
-) -> serde_json::Result<String> {
+) -> serde_json::Result<Value> {
     let Value::Object(mut row) = serde_json::to_value(step)? else {
         unreachable!("a cache step serializes as an object");
     };
@@ -229,7 +229,7 @@ fn row_body(
     if let Some(message_id) = message_id {
         row.insert("message_id".into(), Value::from(message_id));
     }
-    serde_json::to_string(&Value::Object(row))
+    Ok(Value::Object(row))
 }
 
 /// The `file` or `runner` source of the newest stored row for an identity,
@@ -327,8 +327,9 @@ fn runner_only_steps(
 }
 
 /// Add a step a runner announced to the feed as a `runner` row, unless the
-/// feed already serves a row for it from a durable read, or the same runner
-/// row. The served values are computed as for a recorded step of its session
+/// same runner row is already served or a durable `file` row takes precedence.
+/// A durable row can still gain evidence or a missing cache-chain report.
+/// Runner row values are computed as for a recorded step of its session
 /// (see `cache_diagnostics::unrecorded_step`). Must run on the writer's
 /// connection inside a transaction or savepoint of its own; it also deletes
 /// expired rows, as [`append_changes`] does.
@@ -343,6 +344,7 @@ pub fn append_runner_step(
     }
     let (harness, session) = (step.harness.as_str(), step.session.as_str());
     let step_ref = step.step.step_ref.as_str();
+    let to_sql = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     let old_position = evidence::position(conn, harness, step_ref)?;
     let facts_changed = evidence::save(
         conn,
@@ -352,26 +354,31 @@ pub fn append_runner_step(
         &step.runner,
         &step.evidence,
     )?;
-    let newest = newest_row(conn, harness, step_ref)?;
-    if newest
-        .as_ref()
-        .is_some_and(|(source, _)| source != FeedSource::Runner.wire_name())
+    if let Some((_, body)) = newest_row(conn, harness, step_ref)?
+        .filter(|(source, _)| source == FeedSource::File.wire_name())
     {
         // The durable read can beat the bus event. Its counts remain authoritative,
-        // but the non-replayed event is still the only source of rewrite facts.
-        if facts_changed {
-            append_body(
-                conn,
-                now_ms,
-                &newest.as_ref().unwrap().1,
-                true,
-                old_position,
-            )?;
-            prune(conn, window_start)?;
-            evidence::prune(conn, now_ms)?;
-            return Ok(RunnerAppend::Appended);
+        // but the event can add rewrite evidence and a cache-chain report.
+        let mut enriched = None;
+        if let Some(chain) = &step.cache_chain {
+            let mut row: Value = serde_json::from_str(&body).map_err(to_sql)?;
+            if row.get("cache_chain").is_none() {
+                row["cache_chain"] = serde_json::to_value(chain).map_err(to_sql)?;
+                enriched = Some(row);
+            }
         }
-        return Ok(RunnerAppend::Superseded);
+        if facts_changed {
+            let body = enriched.map_or(body, |row| row.to_string());
+            append_body(conn, now_ms, &body, true, old_position)?;
+        } else if let Some(row) = enriched {
+            // A chain-only update does not change any rewrite evidence.
+            insert_body(conn, now_ms, harness, step_ref, &row, &row.to_string())?;
+        } else {
+            return Ok(RunnerAppend::Superseded);
+        }
+        prune(conn, window_start)?;
+        evidence::prune(conn, now_ms)?;
+        return Ok(RunnerAppend::Appended);
     }
     let unrecorded = runner_only_steps(conn, harness, session, step_ref, step.step.occurred_at_ms)?;
     let first_positive = step.step.cache_read.is_some_and(|read| read > 0)
@@ -382,30 +389,23 @@ pub fn append_runner_step(
         && (!cache::CACHE_HARNESSES.contains(&harness)
             || !cache::session_reads_cache(conn, harness, session)?);
     let served = cache::unrecorded_step(conn, harness, session, step.step.clone(), &unrecorded)?;
-    let to_sql = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
-    let body = row_body(harness, session, FeedSource::Runner, &served, None).map_err(to_sql)?;
-    let Value::Object(mut row) = serde_json::from_str::<Value>(&body).map_err(to_sql)? else {
-        unreachable!("a row body is an object");
-    };
-    row.insert("run_id".into(), Value::from(step.run_id.as_str()));
+    let mut row = row_body(harness, session, FeedSource::Runner, &served, None).map_err(to_sql)?;
+    row["run_id"] = Value::from(step.run_id.as_str());
     if let Some(message_id) = &step.message_id {
-        row.insert("message_id".into(), Value::from(message_id.as_str()));
+        row["message_id"] = Value::from(message_id.as_str());
     }
     if let Some(chain) = &step.cache_chain {
-        row.insert(
-            "cache_chain".into(),
-            serde_json::to_value(chain).map_err(to_sql)?,
-        );
+        row["cache_chain"] = serde_json::to_value(chain).map_err(to_sql)?;
     }
     for (name, value) in [
         ("cache_write_5m", step.cache_write_5m),
         ("cache_write_1h", step.cache_write_1h),
     ] {
         if let Some(value) = value {
-            row.insert(name.into(), Value::from(value));
+            row[name] = Value::from(value);
         }
     }
-    let body = serde_json::to_string(&Value::Object(row)).map_err(to_sql)?;
+    let body = row.to_string();
     let mut appended = append_body(conn, now_ms, &body, facts_changed, old_position)?;
     if first_positive {
         if let Some(before) = step.step.occurred_at_ms.checked_sub(1) {
@@ -421,6 +421,29 @@ pub fn append_runner_step(
     })
 }
 
+fn insert_body(
+    conn: &Connection,
+    now_ms: i64,
+    harness: &str,
+    step_ref: &str,
+    row: &Value,
+    body: &str,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO step_feed(harness,step_ref,source,session,committed_at_ms,row_json)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+    )?
+    .execute(params![
+        harness,
+        step_ref,
+        row["source"].as_str(),
+        row["session"].as_str(),
+        now_ms,
+        body
+    ])?;
+    Ok(())
+}
+
 /// Append a changed row and corrections to its old and new successors' explanations.
 /// Evidence is joined when serving, never duplicated in immutable feed JSON.
 fn append_body(
@@ -433,31 +456,18 @@ fn append_body(
     let to_sql = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     let mut row: Map<String, Value> = serde_json::from_str(body).map_err(to_sql)?;
     let next = evidence::compute(conn, now_ms, &mut row, old_position)?;
-    let body = Value::Object(row.clone()).to_string();
+    let row = Value::Object(row);
+    let body = row.to_string();
     let harness = row["harness"].as_str().unwrap();
     let step_ref = row["step_ref"].as_str().unwrap();
     let changed = force || newest_body(conn, harness, step_ref)?.as_deref() != Some(&body);
-    let insert = |harness: &str, step_ref: &str, row: &Value, body: &str| {
-        conn.prepare_cached(
-            "INSERT INTO step_feed(harness,step_ref,source,session,committed_at_ms,row_json)
-             VALUES (?1,?2,?3,?4,?5,?6)",
-        )?
-        .execute(params![
-            harness,
-            step_ref,
-            row["source"].as_str(),
-            row["session"].as_str(),
-            now_ms,
-            body
-        ])
-    };
     if changed {
-        insert(harness, step_ref, &Value::Object(row.clone()), &body)?;
+        insert_body(conn, now_ms, harness, step_ref, &row, &body)?;
     }
     let corrected = !next.is_empty();
     for (harness, step_ref, body) in next {
         let row: Value = serde_json::from_str(&body).map_err(to_sql)?;
-        insert(&harness, &step_ref, &row, &body)?;
+        insert_body(conn, now_ms, &harness, &step_ref, &row, &body)?;
     }
     Ok(changed || corrected)
 }
@@ -588,6 +598,11 @@ fn newest_body(
     .optional()
 }
 
+const NEWEST_CACHE_CHAIN_SQL: &str = "SELECT json_extract(row_json,'$.cache_chain')
+    FROM step_feed WHERE harness=?1 AND step_ref=?2
+      AND json_extract(row_json,'$.cache_chain') IS NOT NULL
+    ORDER BY feed_cursor DESC LIMIT 1";
+
 /// Bring the feed up to date with what has been committed. Must run after
 /// the commit that recorded the steps, on the writer's connection, inside
 /// one transaction or savepoint of its own: it reads the cache cursor the
@@ -611,6 +626,7 @@ pub fn append_changes(
     pending_details.dedup();
     let window_start = now_ms.saturating_sub(FEED_WINDOW_MS);
     let mut appended = 0;
+    let to_sql = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     for changed in cache::changed_sessions(conn, caught_up, newest, &pending_details)? {
         let (producer, session) = (changed.producer.as_str(), changed.session.as_str());
         // A session whose steps had never read the cache before, and now do,
@@ -628,15 +644,24 @@ pub fn append_changes(
             let message_id: Option<String> = conn
                 .prepare_cached(MESSAGE_ID_SQL)?
                 .query_row([step.cursor], |row| row.get(0))?;
-            let body = row_body(
+            let mut row = row_body(
                 producer,
                 session,
                 FeedSource::File,
                 &step,
                 message_id.as_deref(),
             )
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            if append_body(conn, now_ms, &body, false, None)? {
+            .map_err(to_sql)?;
+            if row.get("cache_chain").is_none() {
+                let chain: Option<String> = conn
+                    .prepare_cached(NEWEST_CACHE_CHAIN_SQL)?
+                    .query_row(params![producer, step.step_ref], |row| row.get(0))
+                    .optional()?;
+                if let Some(chain) = chain {
+                    row["cache_chain"] = serde_json::from_str(&chain).map_err(to_sql)?;
+                }
+            }
+            if append_body(conn, now_ms, &row.to_string(), false, None)? {
                 appended += 1;
             }
             Ok(())
@@ -995,7 +1020,9 @@ mod tests {
         let earlier = runner_only_steps(&conn, "pi", "session", "current", current_at).unwrap();
         let served =
             cache::unrecorded_step(&conn, "pi", "session", current.step, &earlier).unwrap();
-        let body = row_body("pi", "session", FeedSource::Runner, &served, None).unwrap();
+        let body = row_body("pi", "session", FeedSource::Runner, &served, None)
+            .unwrap()
+            .to_string();
         evidence::save(
             &conn,
             current_at,
@@ -1078,14 +1105,17 @@ mod tests {
             &cache::unrecorded_step(&conn, "pi", "session", first.step, &[]).unwrap(),
             None,
         )
-        .unwrap();
+        .unwrap()
+        .to_string();
         append_body(&conn, first_at, &body, true, None).unwrap();
         let mut current = runner_step("current", current_at);
         current.step.cache_read = Some(0);
         let earlier = runner_only_steps(&conn, "pi", "session", "current", current_at).unwrap();
         let served =
             cache::unrecorded_step(&conn, "pi", "session", current.step, &earlier).unwrap();
-        let body = row_body("pi", "session", FeedSource::File, &served, None).unwrap();
+        let body = row_body("pi", "session", FeedSource::File, &served, None)
+            .unwrap()
+            .to_string();
         prune(&conn, current_at.saturating_sub(FEED_WINDOW_MS)).unwrap();
         assert_eq!(
             conn.query_row(
@@ -1161,7 +1191,9 @@ mod tests {
         last.step.cache_read = Some(0);
         let earlier = runner_only_steps(&conn, "pi", "session", "last", 200).unwrap();
         let served = cache::unrecorded_step(&conn, "pi", "session", last.step, &earlier).unwrap();
-        let body = row_body("pi", "session", FeedSource::File, &served, None).unwrap();
+        let body = row_body("pi", "session", FeedSource::File, &served, None)
+            .unwrap()
+            .to_string();
         append_body(&conn, 1_000, &body, true, None).unwrap();
         assert_eq!(
             evidence::cause(&conn, "pi", "last")
@@ -1440,7 +1472,8 @@ mod tests {
                     &expected,
                     None,
                 )
-                .unwrap();
+                .unwrap()
+                .to_string();
                 append_body(&conn, 20_000, &body, true, None).unwrap();
             } else {
                 append_runner_step(&conn, 20_000, &step).unwrap();
@@ -1590,6 +1623,22 @@ mod tests {
             assert!(plan.iter().any(|line| line.contains(&format!("SEARCH {table} USING INTEGER PRIMARY KEY"))), "{plan:?}");
         }
         assert!(!plan.iter().any(|line| line.contains("SCAN")), "{plan:?}");
+    }
+
+    #[test]
+    fn newest_cache_chain_lookup_seeks_the_step_feed_identity_index() {
+        let conn = conn();
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {NEWEST_CACHE_CHAIN_SQL}"))
+            .unwrap()
+            .query_map(["pi", "msg_a"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            plan,
+            ["SEARCH step_feed USING INDEX step_feed_identity (harness=? AND step_ref=?)"]
+        );
     }
 
     #[test]
