@@ -454,6 +454,293 @@ fn broca_attempt_vectors_match_sha256sums() {
     assert_eq!(names, [HANDOFF, LEGACY, POOLED, RETRIED, "README.md"]);
 }
 
+mod midrun {
+    use super::*;
+    use astrocyte_core::subscription::{
+        set_subscription_in_tx, SetSubscriptionRequest, SubscriptionPeriod,
+    };
+
+    #[derive(serde::Deserialize)]
+    struct ExportRow {
+        export_seq: i64,
+        fact_id: String,
+        run_id: String,
+        segment_json: String,
+    }
+
+    fn sample() -> Vec<ExportRow> {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors/broca-attempt-facts-midrun-v1");
+        let checksums = std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(checksums.as_bytes())),
+            "013fe2cb84614de0eadf64c3e7f0cc7be907c903b56d8d761a54edf1fc2f316f"
+        );
+        let entries: Vec<_> = checksums
+            .lines()
+            .map(|line| {
+                let (digest, name) = line.split_once("  ").unwrap();
+                let bytes = std::fs::read(directory.join(name)).unwrap();
+                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest, "{name}");
+                (name, bytes)
+            })
+            .collect();
+        let [("README.md", _), ("export-facts.jsonl", facts)] = entries.as_slice() else {
+            panic!("expected a README and an export in the checksum manifest");
+        };
+        let rows: Vec<ExportRow> = std::str::from_utf8(facts)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            rows.iter().map(|row| row.export_seq).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 16]
+        );
+        rows
+    }
+
+    fn append_export(path: &Path, rows: &[ExportRow]) {
+        let mut connection = Connection::open(path).unwrap();
+        let tx = connection.transaction().unwrap();
+        for row in rows {
+            // Only the wrapper is decoded. The inner JSON is the original SQLite TEXT.
+            tx.execute(
+                "INSERT INTO export_facts (export_seq,fact_id,run_id,segment_json)
+                 VALUES (?1,?2,?3,?4)",
+                rusqlite::params![row.export_seq, row.fact_id, row.run_id, row.segment_json],
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "UPDATE export_meta SET high_water=?1",
+            [rows.last().unwrap().export_seq],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn declare_plans(state: &SharedState) {
+        // The capture uses subscription billing. Price against active plans for both
+        // accounts and both serving providers without changing the producer bytes.
+        state
+            .ordered_write(|tx| {
+                for (provider, account_ref) in [
+                    ("stub", "acct-1"),
+                    ("stub", "synthetic-account-two"),
+                    ("anthropic", "synthetic-account-two"),
+                ] {
+                    set_subscription_in_tx(
+                        tx,
+                        &SetSubscriptionRequest {
+                            account_ref: account_ref.into(),
+                            provider: provider.into(),
+                            plan_name: "replay-plan".into(),
+                            recurring_cost_minor: 2_000,
+                            currency: "USD".into(),
+                            amount_exponent: 2,
+                            period: SubscriptionPeriod::Month,
+                            effective_from: 0,
+                        },
+                        None,
+                    )
+                    .map_err(|error| error.message())?;
+                }
+                Ok(((), true))
+            })
+            .unwrap();
+    }
+
+    fn ledger_rows(state: &SharedState, sql: &str) -> Vec<String> {
+        read_rows(state, sql, |row| row.get(0))
+    }
+
+    fn assert_attempts(state: &SharedState, rows: &[ExportRow], phase: &str, ended: bool) {
+        let actual = ledger_rows(
+            state,
+            "SELECT json_array(e.producer_ref,e.producer,e.provider,e.model,e.charge_basis,e.run_ref,
+                              a.step_id,a.attempt,a.outcome,a.http_status,
+                              (SELECT count(*) FROM measurement m WHERE m.event_key=e.event_key),
+                              (SELECT count(*) FROM measurement m WHERE m.event_key=e.event_key
+                               AND m.unit='token' AND m.quantity_exponent=0
+                               AND (m.role,m.quantity_units) IN (('input',100),('output',20))),
+                              (SELECT count(*) FROM priced_charge c WHERE c.event_key=e.event_key),
+                              (SELECT count(*) FROM priced_charge c WHERE c.event_key=e.event_key
+                               AND c.outcome='covered' AND c.charge_nanos=0 AND c.currency='USD'
+                               AND c.supersedes IS NULL))
+             FROM usage_event e LEFT JOIN broca_attempt_detail a USING (event_key)
+             ORDER BY e.producer_ref",
+        );
+        let mut expected = Vec::new();
+        for (index, step, attempt, outcome, status, provider, model, priced_roles) in [
+            (0, 1, 0, "http_error", 503, "stub", "m", 0),
+            (1, 1, 1, "complete", 200, "stub", "m", 2),
+            (2, 2, 0, "sealed_in_flight", 200, "stub", "m", 0),
+            (3, 2, 1, "complete", 200, "stub", "m", 2),
+            (
+                4,
+                2,
+                1,
+                "complete",
+                200,
+                "anthropic",
+                "synthetic-fallback-model",
+                2,
+            ),
+            (
+                5,
+                3,
+                0,
+                "complete",
+                200,
+                "anthropic",
+                "synthetic-fallback-model",
+                2,
+            ),
+            (
+                9,
+                4,
+                0,
+                "cancelled",
+                200,
+                "anthropic",
+                "synthetic-fallback-model",
+                0,
+            ),
+        ] {
+            if !ended && index == 9 {
+                continue;
+            }
+            expected.push(
+                json!([
+                    format!("model_attempt:{}:0", rows[index].fact_id),
+                    "broca",
+                    provider,
+                    model,
+                    "subscription_included",
+                    "r1",
+                    step,
+                    attempt,
+                    outcome,
+                    status,
+                    priced_roles,
+                    priced_roles,
+                    priced_roles,
+                    priced_roles
+                ])
+                .to_string(),
+            );
+        }
+        expected.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "{phase}: attempt events and per-call pricing"
+        );
+
+        let evidence = ledger_rows(
+            state,
+            "SELECT fact_id FROM broca_segment_evidence WHERE run_id='r1' ORDER BY fact_id",
+        );
+        let mut expected_evidence = Vec::new();
+        if ended {
+            expected_evidence.extend(rows[6..9].iter().map(|row| row.fact_id.clone()));
+            expected_evidence.sort_unstable();
+        }
+        assert_eq!(
+            evidence, expected_evidence,
+            "{phase}: marked segment evidence"
+        );
+        let aside = set_aside_rows(state);
+        assert!(
+            aside.is_empty(),
+            "{phase}: set-aside rows (including billing guard): {aside:?}"
+        );
+    }
+
+    struct Ledger {
+        events: Vec<String>,
+        measurements: Vec<String>,
+        charge_heads: Vec<String>,
+    }
+
+    fn ledger(state: &SharedState) -> Ledger {
+        // Compare by stable event identity across stores. Local write timestamps
+        // and surrogate keys may differ without changing the ledger.
+        Ledger {
+            events: ledger_rows(
+                state,
+                "SELECT json_array(event_id,producer,producer_lineage,producer_ref,prior_event_ref,
+                                   harness,project_root,session,run_ref,flow_ref,runner,work_class,
+                                   occurred_at_ms,emitted_at_ms,terminal_status,attempt_ordinal,
+                                   vendor_request_id,provider,model,account_ref,resolved_credential,
+                                   auth_selection,charge_basis,charge_basis_mapping_version,
+                                   charge_basis_overrides,pricing_generation,currency,media_facts)
+                 FROM usage_event ORDER BY event_id",
+            ),
+            measurements: ledger_rows(
+                state,
+                "SELECT json_array(e.event_id,m.role,m.unit,m.kind,m.source,
+                                   m.quantity_units,m.quantity_exponent)
+                 FROM measurement m JOIN usage_event e USING (event_key)
+                 ORDER BY e.event_id,m.role,m.unit",
+            ),
+            charge_heads: ledger_rows(
+                state,
+                "SELECT json_array(e.event_id,c.role,c.unit,c.pricing_generation,c.outcome,
+                                   c.charge_basis,c.basis_covered,c.currency,c.charge_nanos,
+                                   c.unpriced_reason,c.rate_units,c.rate_exponent,c.floor_state,
+                                   c.floor_units,c.catalog_source,c.resolved_at_ms,c.catalog_entry,c.origin)
+                 FROM priced_charge c JOIN usage_event e USING (event_key)
+                 WHERE NOT EXISTS (SELECT 1 FROM priced_charge child WHERE child.supersedes=c.charge_key)
+                 ORDER BY e.event_id,c.role,c.unit",
+            ),
+        }
+    }
+
+    fn replay(rows: &[ExportRow], mid_run: bool) -> Ledger {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "midrun-attempt-vectors", 1);
+        let state = test_state();
+        declare_plans(&state);
+        let reader = source(&path);
+        let drain = |ordinal, phase| {
+            let result = drain_once(&state, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 3000).unwrap();
+            assert_eq!(
+                result.consumed_ordinal,
+                Some(ordinal),
+                "{phase}: export cursor"
+            );
+            assert_eq!(result.quarantined_redeliveries, 0, "{phase}: redeliveries");
+            crate::refresher::price_unpriced_events(&state, 4000, &AtomicBool::new(false)).unwrap();
+        };
+
+        let phase = if mid_run {
+            append_export(&path, &rows[..6]);
+            drain(6, "mid-run first drain");
+            assert_attempts(&state, rows, "mid-run first drain", false);
+            append_export(&path, &rows[6..]);
+            "mid-run final drain"
+        } else {
+            append_export(&path, rows);
+            "run-end drain"
+        };
+        drain(16, phase);
+        assert_attempts(&state, rows, phase, true);
+        ledger(&state)
+    }
+
+    #[test]
+    fn broca_midrun_attempt_replay_matches_run_end_billing() {
+        let rows = sample();
+        let midrun = replay(&rows, true);
+        let run_end = replay(&rows, false);
+        assert_eq!(midrun.events, run_end.events, "usage events");
+        assert_eq!(midrun.measurements, run_end.measurements, "measurements");
+        assert_eq!(midrun.charge_heads, run_end.charge_heads, "charge heads");
+    }
+}
+
 #[test]
 fn broca_attempt_vectors_bill_attempts_without_double_billing() {
     // These are separate captures. Two deliberately reuse the same run and segment id.
