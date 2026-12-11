@@ -304,7 +304,7 @@ fn granted(hold: &Hold) -> Verdict {
     )
 }
 
-fn wire_amount(amount: i128) -> Option<u64> {
+pub(super) fn wire_amount(amount: i128) -> Option<u64> {
     u64::try_from(amount)
         .ok()
         .filter(|&amount| amount <= MAX_NANOS)

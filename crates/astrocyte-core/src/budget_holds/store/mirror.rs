@@ -124,12 +124,21 @@ pub fn append_event(tx: &Transaction<'_>, event: &LimitEvent) -> rusqlite::Resul
 }
 
 pub fn load_events(conn: &Connection) -> rusqlite::Result<Vec<(i64, LimitEvent)>> {
-    let mut statement = conn.prepare(
+    page_events(conn, 0, i64::MAX)
+}
+
+/// Return up to `limit` retained events strictly after the caller's cursor.
+pub fn page_events(
+    conn: &Connection,
+    after: i64,
+    limit: i64,
+) -> rusqlite::Result<Vec<(i64, LimitEvent)>> {
+    let mut statement = conn.prepare_cached(
         "SELECT cursor,at_ms,scope,scope_id,period_kind,period_start_ms,limit_nanos,spent_nanos,
                 resets_at_ms,decision,card_id,request_id,spender_module,agent_id,project_id
-         FROM spend_limit_event ORDER BY cursor",
+         FROM spend_limit_event WHERE cursor>?1 ORDER BY cursor LIMIT ?2",
     )?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map(params![after, limit], |row| {
         Ok((
             row.get(0)?,
             LimitEvent {

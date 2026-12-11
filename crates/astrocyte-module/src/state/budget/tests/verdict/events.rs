@@ -17,6 +17,242 @@ fn stored_events(state: &SharedState) -> Vec<(i64, store::LimitEvent)> {
         .unwrap()
 }
 
+fn limits_status(state: &SharedState, now: i64) -> Value {
+    dispatch_with_clock(state, "spend.limits.status", json!({}), || now).unwrap()
+}
+
+#[test]
+fn spend_limits_reads_status_lists_configured_and_spending_scopes() {
+    let state = test_state();
+    limits(
+        &state,
+        json!({"overall":{"day_usd":10}, "alfonso_default":{"day_usd":3},
+            "alfonso":{"override-only":{"day_usd":2,"month_usd":6}},
+            "project":{"configured":{"month_usd":9}},
+            "sign_in":{"configured-key":{"day_usd":1}}, "at_limit":"card"}),
+    );
+    let event = dispatch(&state, OP_EVENT_INGEST, json!({
+        "producer":"fixture", "producer_ref":"with-owner", "occurred_at_ms":NOW,
+        "charge_basis":"metered_api", "owner":{"agent_id":"inherited","project_id":"observed"},
+        "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
+    })).unwrap()["event_id"].as_str().unwrap().to_owned();
+    state
+        .ordered_write(|tx| {
+            let event_key = tx
+                .query_row(
+                    "SELECT event_key FROM usage_event WHERE event_id=?1",
+                    [&event],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            store::save_link(
+                tx,
+                event_key,
+                "earlier-grant",
+                &astrocyte_core::budget_holds::HoldOwner {
+                    credential_id: Some("vault-key".into()),
+                    ..Default::default()
+                },
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(((), false))
+        })
+        .unwrap();
+    price_amount(&state, &event, 1_000_000_000);
+    ingest(&state, "unmatched", NOW, "metered_api");
+    ingest(&state, "not-metered", NOW, "subscription_included");
+    state.reconcile_budget_at(NOW, zone("Europe/Madrid"));
+
+    let mut params = request("below-cap", 2);
+    params["agent_id"] = json!("inherited");
+    hold(&verdict(&state, params, NOW));
+    let status = limits_status(&state, NOW + 25);
+    assert_eq!(status["time_zone"], "Europe/Madrid");
+    assert_eq!(status["at_limit"], "card");
+    assert_eq!(
+        status["alfonso_default"],
+        json!({"day_nanos":3_000_000_000_u64})
+    );
+    assert_eq!(
+        status["alfonso"]["override-only"]["day"]["source"],
+        "override"
+    );
+    assert_eq!(
+        status["alfonso"]["override-only"]["month"]["limit_nanos"],
+        6_000_000_000_u64
+    );
+    assert_eq!(status["alfonso"]["inherited"]["day"]["source"], "default");
+    assert_eq!(status["alfonso"]["inherited"]["day"]["reached"], true);
+    assert_eq!(status["alfonso"]["inherited"]["month"]["source"], "none");
+    assert!(status["alfonso"]["inherited"]["month"]
+        .get("limit_nanos")
+        .is_none());
+    assert_eq!(
+        status["project"]["configured"]["month"]["limit_nanos"],
+        9_000_000_000_u64
+    );
+    assert_eq!(
+        status["project"]["observed"]["month"]["priced_nanos"],
+        1_000_000_000
+    );
+    assert_eq!(
+        status["sign_in"]["configured-key"]["day"]["limit_nanos"],
+        1_000_000_000
+    );
+    assert_eq!(
+        status["sign_in"]["vault-key"]["day"]["priced_nanos"],
+        1_000_000_000
+    );
+    assert_eq!(
+        status["overall"]["day"],
+        json!({
+            "priced_nanos":1_000_000_000, "held_nanos":2_000_000_000_u64, "estimated_nanos":0,
+            "limit_nanos":10_000_000_000_u64, "resets_at_ms":1_767_394_800_000_i64, "reached":false
+        })
+    );
+    assert_eq!(status["unresolved_unmatched_metered_calls"], 1);
+    assert_eq!(status["mirror_lag_ms"], 25);
+    assert!(state.flush_budget_mirror().unwrap());
+    let expired = limits_status(&state, NOW + 31 * 60_000);
+    assert_eq!(expired["overall"]["day"]["held_nanos"], 0);
+    assert_eq!(expired["mirror_lag_ms"], 0);
+    assert!(
+        expired["status_revision"].as_u64().unwrap() > status["status_revision"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn spend_limits_reads_events_pages_only_committed_latches() {
+    let state = test_state();
+    seed_eight_dollars(&state);
+    limits(&state, json!({"overall":{"day_usd":10,"month_usd":10}}));
+    let mut params = request("day-refusal", 3);
+    params["agent_id"] = json!("alfa");
+    params["project_id"] = json!("project");
+    let day = verdict(&state, params, NOW);
+    assert_eq!(day["limit"]["spent_nanos"], 8_000_000_000_u64);
+    assert_eq!(
+        limits_status(&state, NOW)["overall"]["day"]["reached"],
+        true
+    );
+    let page = |params| dispatch(&state, "spend.limits.events", params).unwrap();
+    assert_eq!(page(json!({})), json!({"rows":[], "through":"c0"}));
+
+    limits(&state, json!({"overall":{"day_usd":12,"month_usd":10}}));
+    assert_eq!(
+        limits_status(&state, NOW)["overall"]["day"]["reached"],
+        false
+    );
+    let month = verdict(&state, request("month-refusal", 3), NOW);
+    assert_eq!(month["limit"]["period"], "month");
+    assert!(state.flush_budget_mirror().unwrap());
+    assert_eq!(
+        page(json!({"limit":1})),
+        json!({"rows":[{
+        "cursor":"c1", "at_ms":NOW, "limit":day["limit"], "decision":"refuse", "request_id":"day-refusal",
+        "spender_module":"unknown", "agent_id":"alfa", "project_id":"project"
+    }], "through":"c2"})
+    );
+    assert_eq!(
+        page(json!({"after":"c1"})),
+        json!({"rows":[{
+        "cursor":"c2", "at_ms":NOW, "limit":month["limit"], "decision":"refuse", "request_id":"month-refusal",
+        "spender_module":"unknown"
+    }], "through":"c2"})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_limits_reads_watch_coalesces_to_a_trailing_latest_revision_and_committed_cursor() {
+    use crate::step_feed::NoticeSink;
+    use subc_client_rs::HandlerOutcome;
+    use tokio::sync::{mpsc, watch};
+
+    struct Sink(mpsc::UnboundedSender<Value>);
+    #[subc_client_rs::async_trait]
+    impl NoticeSink for Sink {
+        async fn emit(&self, notice: Vec<u8>) -> Result<(), String> {
+            self.0
+                .send(serde_json::from_slice(&notice).unwrap())
+                .map_err(|error| error.to_string())
+        }
+
+        async fn ended(&self) {
+            std::future::pending().await
+        }
+    }
+
+    async fn frame(receiver: &mut mpsc::UnboundedReceiver<Value>) -> Value {
+        tokio::time::timeout(HANG_GUARD, receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    let state = test_state();
+    seed_eight_dollars(&state);
+    set_day_limit(&state, 10);
+    let (stopping, stop) = watch::channel(false);
+    let (output, mut notices) = mpsc::unbounded_channel();
+    let serving = tokio::spawn({
+        let state = state.clone();
+        async move { crate::spend_limits_feed::subscribe(&state, json!({}), &Sink(output), stop).await }
+    });
+    let initial = frame(&mut notices).await;
+    let initial_revision = initial["status_revision"].as_u64().unwrap();
+    assert_eq!(initial["events_cursor"], "c0");
+
+    hold(&verdict(&state, request("fits", 1), NOW));
+    state.sample_budget_watch(NOW);
+    let grant = frame(&mut notices).await;
+    let grant_revision = grant["status_revision"].as_u64().unwrap();
+    assert!(grant_revision > initial_revision);
+    assert_eq!(grant["events_cursor"], "c0");
+
+    assert_eq!(
+        verdict(&state, request("crossed", 2), NOW)["decision"],
+        "refuse"
+    );
+    state.sample_budget_watch(NOW);
+    let staged = limits_status(&state, NOW);
+    assert_eq!(staged["overall"]["day"]["reached"], true);
+    assert_eq!(state.budget_events_cursor(), 0);
+    assert!(state.flush_budget_mirror().unwrap());
+    state.sample_budget_watch(NOW);
+    let committed = limits_status(&state, NOW)["status_revision"]
+        .as_u64()
+        .unwrap();
+    assert!(committed > staged["status_revision"].as_u64().unwrap());
+
+    for cap in [12, 14] {
+        set_day_limit(&state, cap);
+        state.sample_budget_watch(NOW);
+    }
+    let newest = limits_status(&state, NOW);
+    assert_eq!(newest["overall"]["day"]["limit_nanos"], 14_000_000_000_u64);
+    assert!(newest["status_revision"].as_u64().unwrap() > committed);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(notices.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(
+        frame(&mut notices).await,
+        json!({
+            "status_revision": newest["status_revision"], "events_cursor": "c1"
+        })
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(notices.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    stopping.send(true).unwrap();
+    assert!(matches!(
+        tokio::time::timeout(HANG_GUARD, serving)
+            .await
+            .unwrap()
+            .unwrap(),
+        HandlerOutcome::Streamed
+    ));
+}
+
 fn day_limit_reached(state: &SharedState) -> bool {
     let desired = state.0.desired.read().unwrap();
     let cap = desired
@@ -172,6 +408,15 @@ fn budget_limit_events_prune_only_rows_older_than_ninety_days() {
     );
     assert!(state.flush_budget_mirror().unwrap());
     assert_eq!(stored_events(&state), before[1..]);
+    let page = dispatch(
+        &state,
+        "spend.limits.events",
+        json!({"after":"c0","limit":1}),
+    )
+    .unwrap();
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["rows"][0]["request_id"], "on-the-boundary");
+    assert_eq!(page["rows"][0]["cursor"], page["through"]);
 
     state.reconcile_budget_inner(day_start + NINETY_DAYS + 1, zone("UTC"), true);
     assert!(state.flush_budget_mirror().unwrap());

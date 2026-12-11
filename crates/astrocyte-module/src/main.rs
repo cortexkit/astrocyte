@@ -784,6 +784,17 @@ impl ModuleHandler for AstrocyteHandler {
         if let Some(refused) = refuse_budget_principal(&request.method, route.principal.as_ref()) {
             return refused;
         }
+        if ops::is_spend_limits_read(&request.method)
+            && route.flow.is_none()
+            && !route.may_read_feed
+            && !matches!(&route.principal, Some(Principal::Reserved { module_id }) if module_id != "callosum")
+        {
+            return refusal(
+                "not_permitted",
+                "Spend limits are served to local and paired apps, phones, and reserved modules"
+                    .into(),
+            );
+        }
         let request = match request.decode_params() {
             Ok(request) => request,
             Err(refusal) => return refusal,
@@ -815,6 +826,15 @@ impl ModuleHandler for AstrocyteHandler {
                     ),
                 );
             }
+        }
+        if request.method == ops::OP_LIMITS_SUBSCRIBE {
+            return astrocyte_module::spend_limits_feed::subscribe(
+                &self.state,
+                request.params,
+                &ctx,
+                self.subscriptions_stopping.subscribe(),
+            )
+            .await;
         }
         if matches!(
             request.method.as_str(),
@@ -1193,6 +1213,9 @@ fn classify_request(body: &[u8]) -> RequestClass {
     {
         Some(ops::OP_STEPS_SUBSCRIBE) => RequestClass::long_held().with_op(ops::OP_STEPS_SUBSCRIBE),
         Some(ops::OP_RUNS_SUBSCRIBE) => RequestClass::long_held().with_op(ops::OP_RUNS_SUBSCRIBE),
+        Some(ops::OP_LIMITS_SUBSCRIBE) => {
+            RequestClass::long_held().with_op(ops::OP_LIMITS_SUBSCRIBE)
+        }
         _ => RequestClass::default_pool(),
     }
 }
@@ -1382,7 +1405,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     {"surface": "management", "name": ops::OP_CACHE_SESSIONS, "audience": ["app"]},
                     {"surface": "management", "name": ops::OP_CACHE_STEPS, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_STEPS_READ, "audience": ["app", "phone"]},
-                    {"surface": "management", "name": ops::OP_STEPS_SUBSCRIBE, "audience": ["app", "phone"]}
+                    {"surface": "management", "name": ops::OP_STEPS_SUBSCRIBE, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_LIMITS_STATUS, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_LIMITS_EVENTS, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_LIMITS_SUBSCRIBE, "audience": ["app", "phone"]}
                 ]
             }}))
             .expect("Callosum provider declarations are an object of objects"),
@@ -1422,6 +1448,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 OperationDelivery::WATCH,
             ),
             (ops::OP_RUNS_SUBSCRIBE.to_string(), OperationDelivery::WATCH),
+            (ops::OP_LIMITS_SUBSCRIBE.to_string(), OperationDelivery::WATCH),
         ]))
         .consumes(declared_consumers())
         // `watermark.get` is the one operation of `log-read-watermark/v1`.
@@ -2525,6 +2552,9 @@ mod tests {
             std::collections::BTreeSet::from([
                 "spend.charge.explain",
                 "spend.ledger.coverage",
+                "spend.limits.events",
+                "spend.limits.status",
+                "spend.limits.subscribe",
                 "spend.multiplier.pace",
                 "spend.multiplier.report",
                 "spend.reconcile",
@@ -3474,6 +3504,114 @@ mod tests {
         .expect("the subscriptions never opened");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spend_limits_reads_and_watch_are_routed_only_to_admitted_callers() {
+        let state = Arc::new(test_state());
+        let daemon = FakeDaemon::start().await;
+        let refresher = IdleRefresher::new();
+        let serving = serve_idle(&daemon, Arc::clone(&state), &refresher);
+        let mut stream = daemon.accept_and_ack().await;
+        let reserved = |module_id: &str| Principal::Reserved {
+            module_id: module_id.into(),
+        };
+        for (channel, principal, harness) in [
+            (5, Principal::Direct, "local"),
+            (
+                6,
+                reserved("callosum"),
+                "fed-app:fedcba9876543210fedcba9876543210",
+            ),
+            (
+                7,
+                reserved("callosum"),
+                "fed-phone:0123456789abcdef0123456789abcdef",
+            ),
+            (8, reserved("prefrontal"), "prefrontal"),
+        ] {
+            bind_as(&mut stream, channel, u64::from(channel), principal, harness).await;
+            send(
+                &mut stream,
+                request_frame(channel, 20, "spend.limits.status", json!({})),
+            )
+            .await;
+            let reply = frame_for(&mut stream, channel, 20).await;
+            assert_eq!(
+                reply.header.ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&reply.body)
+            );
+            let status: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(status["result"]["overall"]["day"]["priced_nanos"], 0);
+
+            let mut watch = request_frame(channel, 21, "spend.limits.subscribe", json!({}));
+            watch.header.flags = Flags(watch.header.flags.0 | subc_protocol::FLAG_SUBSCRIPTION);
+            send(&mut stream, watch).await;
+            let reply = frame_for(&mut stream, channel, 21).await;
+            assert_eq!(reply.header.ty, FrameType::StreamData);
+            let notice: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(notice["events_cursor"], "c0");
+            assert_eq!(
+                notice["status_revision"],
+                status["result"]["status_revision"]
+            );
+
+            send(
+                &mut stream,
+                request_frame(channel, 22, "spend.limits.events", json!({})),
+            )
+            .await;
+            let reply = frame_for(&mut stream, channel, 22).await;
+            assert_eq!(reply.header.ty, FrameType::Response);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&reply.body).unwrap()["result"],
+                json!({"rows":[],"through":"c0"})
+            );
+        }
+
+        bind_as(
+            &mut stream,
+            9,
+            9,
+            reserved("callosum"),
+            "fed-computer:remote",
+        )
+        .await;
+        send(
+            &mut stream,
+            request_frame(9, 20, "spend.limits.status", json!({})),
+        )
+        .await;
+        assert_eq!(
+            refusal_code_of(&frame_for(&mut stream, 9, 20).await),
+            "not_permitted"
+        );
+
+        send(
+            &mut stream,
+            control_request(10, bind_body(10, 1, Some("flow-a"))),
+        )
+        .await;
+        assert_eq!(
+            frame_for(&mut stream, 0, 10).await.header.ty,
+            FrameType::Response
+        );
+        for (method, expected) in [
+            ("spend.limits.status", FrameType::Response),
+            ("spend.limits.events", FrameType::Error),
+            ("spend.limits.subscribe", FrameType::Error),
+        ] {
+            send(&mut stream, request_frame(10, 20, method, json!({}))).await;
+            let reply = frame_for(&mut stream, 10, 20).await;
+            assert_eq!(reply.header.ty, expected, "{method}");
+            if expected == FrameType::Error {
+                assert_eq!(refusal_code_of(&reply), "flow_scopes_unsupported");
+            }
+        }
+        drop(stream);
+        let _ = served(serving, "serving did not end at EOF").await;
+    }
+
     #[test]
     fn watch_pool_follows_the_decoded_method() {
         let late = format!(
@@ -3483,6 +3621,7 @@ mod tests {
         for (body, method, class) in [
             (late.as_bytes(), ops::OP_STEPS_SUBSCRIBE, RequestClass::long_held().with_op(ops::OP_STEPS_SUBSCRIBE)),
             (br#"{"meth\u006fd":"usage.runs.subscr\u0069be","params":{}}"#, ops::OP_RUNS_SUBSCRIBE, RequestClass::long_held().with_op(ops::OP_RUNS_SUBSCRIBE)),
+            (br#"{"method":"spend.limits.subscribe","params":{}}"#, ops::OP_LIMITS_SUBSCRIBE, RequestClass::long_held().with_op(ops::OP_LIMITS_SUBSCRIBE)),
             (br#"{"method":"usage.cache.sessions","params":{"harness":"usage.steps.subscribe"}}"#, ops::OP_CACHE_SESSIONS, RequestClass::default_pool()),
         ] {
             assert_eq!(decode_route_request(body).unwrap().method, method);
@@ -3490,21 +3629,37 @@ mod tests {
         }
     }
 
-    /// The manifest declares both held subscriptions as watches, which lets
+    /// The manifest declares held subscriptions as watches, which lets
     /// the daemon route subscriptions to them.
     /// The surface is module-managed rather than serial: a held watch on a
     /// serial surface would block every other call, and callosum refuses to
     /// relay a watch from a serial module.
     #[test]
-    fn manifest_declares_the_step_and_runs_subscriptions_as_watches() {
+    fn manifest_declares_the_step_runs_and_spend_limits_subscriptions_as_watches() {
         let manifest = manifest("astrocyte");
         assert!(manifest.is_watch_operation(ops::OP_STEPS_SUBSCRIBE));
         assert!(manifest.is_watch_operation(ops::OP_RUNS_SUBSCRIBE));
+        assert!(manifest.is_watch_operation(ops::OP_LIMITS_SUBSCRIBE));
         let wire = serde_json::to_value(&manifest).unwrap();
         assert_eq!(
             wire["operation_delivery"],
-            json!({"usage.steps.subscribe": "watch", "usage.runs.subscribe":"watch"})
+            json!({"usage.steps.subscribe": "watch", "usage.runs.subscribe":"watch", "spend.limits.subscribe":"watch"})
         );
+        let relayed = wire["provider_declarations"]["callosum"]["phone_operations"]
+            .as_array()
+            .unwrap();
+        for name in [
+            ops::OP_LIMITS_STATUS,
+            ops::OP_LIMITS_EVENTS,
+            ops::OP_LIMITS_SUBSCRIBE,
+        ] {
+            assert!(
+                relayed.contains(
+                    &json!({"surface":"management", "name":name, "audience":["app", "phone"]})
+                ),
+                "{name}"
+            );
+        }
         let concurrency = manifest
             .provides
             .iter()
@@ -3547,6 +3702,7 @@ mod tests {
             .iter()
             .any(|capability| capability == subc_protocol::scope::FLOW_SCOPES_CAPABILITY));
         let expected = [
+            "spend.limits.status",
             "spend.report",
             "spend.subscription.report",
             "spend.workclass.report",

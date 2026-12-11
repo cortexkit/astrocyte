@@ -192,7 +192,7 @@ pub fn encode_cursor(cursor: i64) -> String {
 
 /// The feed cursor a string names, or `None` when it is not one astrocyte
 /// writes.
-fn decode_cursor(text: &str) -> Option<i64> {
+pub fn decode_cursor(text: &str) -> Option<i64> {
     let digits = text.strip_prefix('c')?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;

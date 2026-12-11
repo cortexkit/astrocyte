@@ -23,11 +23,21 @@ use crate::state::{now_ms, SharedState};
 
 pub const OP_VERDICT: &str = "budget.verdict";
 pub const OP_BUDGET_RELEASE: &str = "budget.release";
+pub const OP_LIMITS_STATUS: &str = "spend.limits.status";
+pub const OP_LIMITS_EVENTS: &str = "spend.limits.events";
+pub const OP_LIMITS_SUBSCRIBE: &str = "spend.limits.subscribe";
 const _: () = assert!(same_str(OP_VERDICT, cortexkit_role_budget::VERDICT));
 const _: () = assert!(same_str(OP_BUDGET_RELEASE, cortexkit_role_budget::RELEASE));
 
 pub fn is_budget_operation(name: &str) -> bool {
     matches!(name, OP_VERDICT | OP_BUDGET_RELEASE)
+}
+
+pub fn is_spend_limits_read(name: &str) -> bool {
+    matches!(
+        name,
+        OP_LIMITS_STATUS | OP_LIMITS_EVENTS | OP_LIMITS_SUBSCRIBE
+    )
 }
 
 pub const OP_REPORT: &str = "spend.report";
@@ -114,9 +124,12 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 28] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 31] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
+    OP_LIMITS_STATUS,
+    OP_LIMITS_EVENTS,
+    OP_LIMITS_SUBSCRIBE,
     OP_REPORT,
     OP_EVENT_INGEST,
     OP_CORRECTION_INGEST,
@@ -148,7 +161,8 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 28] = [
 /// Reads admitted on a flow's route, shared by the manifest and serving checks.
 /// The live step feed and log watermark remain unavailable to flows, and the
 /// run reads still require a principal allowed by `step_feed::may_read_feed`.
-pub const FLOW_OPERATION_NAMES: [&str; 12] = [
+pub const FLOW_OPERATION_NAMES: [&str; 13] = [
+    OP_LIMITS_STATUS,
     OP_REPORT,
     OP_SUBSCRIPTION_REPORT,
     OP_WORKCLASS_REPORT,
@@ -407,6 +421,10 @@ fn operation_params_schema(name: &str) -> Value {
                 "harness": optional_string, "session": optional_string,
             }),
         ),
+        OP_LIMITS_EVENTS => closed_object(
+            &[],
+            json!({"after": optional_string, "limit": optional_u32}),
+        ),
         OP_RUNS_LIST => closed_object(
             &["from_ms", "to_ms"],
             json!({"from_ms":i64_value,"to_ms":i64_value,"harness":optional_string,"limit":optional_u32,"after":optional_string}),
@@ -428,7 +446,9 @@ fn operation_params_schema(name: &str) -> Value {
                 "quota_providers": {"type": ["array", "null"], "items": string},
             }),
         ),
-        OP_WATERMARK_GET | OP_RUNS_SUBSCRIBE => closed_object(&[], json!({})),
+        OP_WATERMARK_GET | OP_RUNS_SUBSCRIBE | OP_LIMITS_STATUS | OP_LIMITS_SUBSCRIBE => {
+            closed_object(&[], json!({}))
+        }
         other => unreachable!("operation {other} is served without a params schema"),
     }
 }
@@ -503,6 +523,9 @@ pub(crate) fn dispatch_with_clock(
     match method {
         OP_VERDICT => op_verdict(state, &params, "unknown", clock),
         OP_BUDGET_RELEASE => op_budget_release(state, params, clock),
+        OP_LIMITS_STATUS => crate::spend_limits_feed::status(state, params, clock),
+        OP_LIMITS_EVENTS => crate::spend_limits_feed::events(state, params),
+        OP_LIMITS_SUBSCRIBE => crate::spend_limits_feed::dispatch_subscribe(params),
         OP_REPORT => op_report(state, params, clock),
         OP_EVENT_INGEST => op_event_ingest(state, params),
         OP_CORRECTION_INGEST => op_correction_ingest(state, params),
@@ -1710,6 +1733,9 @@ mod tests {
             "spend.event.ingest",
             "spend.event.reprice",
             "spend.ledger.coverage",
+            "spend.limits.events",
+            "spend.limits.status",
+            "spend.limits.subscribe",
             "spend.multiplier.pace",
             "spend.multiplier.recompute",
             "spend.multiplier.report",
@@ -1754,7 +1780,7 @@ mod tests {
     #[test]
     fn every_operation_name_reaches_its_own_handler() {
         // Each operation is paired with the marker its own handler writes.
-        const ROUTES: [(&str, &str); 26] = HANDLER_MARKERS;
+        const ROUTES: [(&str, &str); 29] = HANDLER_MARKERS;
 
         // The markers only discriminate while none of them is a prefix of
         // another: three of these begin with the word "subscription", and if
@@ -1825,7 +1851,10 @@ mod tests {
     /// request-decoding error. A refusal with code `malformed` and a message
     /// starting with that literal came from the decoder; any other answer
     /// means the decoder accepted the params.
-    const HANDLER_MARKERS: [(&str, &str); 26] = [
+    const HANDLER_MARKERS: [(&str, &str); 29] = [
+        (OP_LIMITS_STATUS, "limits status params: "),
+        (OP_LIMITS_EVENTS, "limits events params: "),
+        (OP_LIMITS_SUBSCRIBE, "limits subscribe params: "),
         (OP_REPORT, "report params: "),
         (OP_EVENT_INGEST, "event params: "),
         (OP_CORRECTION_INGEST, "correction params: "),
@@ -1895,6 +1924,17 @@ mod tests {
                 OP_BUDGET_RELEASE,
                 vec![json!({"hold_id":"hold"})],
                 json!({"hold_id": null}),
+            ),
+            sample(OP_LIMITS_STATUS, vec![json!({})], json!({"unknown":1})),
+            sample(OP_LIMITS_SUBSCRIBE, vec![json!({})], json!({"unknown":1})),
+            sample(
+                OP_LIMITS_EVENTS,
+                vec![
+                    json!({}),
+                    json!({"after":"c0","limit":200}),
+                    json!({"after":null,"limit":null}),
+                ],
+                json!({"after":0}),
             ),
             sample(
                 OP_REPORT,

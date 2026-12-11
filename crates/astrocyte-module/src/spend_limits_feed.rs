@@ -1,0 +1,208 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use astrocyte_core::budget_holds::store::{self, LimitEvent};
+use astrocyte_core::step_feed::{decode_cursor, encode_cursor, READ_DEFAULT_LIMIT, READ_MAX_LIMIT};
+use cortexkit_role_budget::{Period, Scope, SpendLimit, MAX_NANOS};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use subc_client_rs::HandlerOutcome;
+use tokio::sync::watch;
+
+use crate::ops::OpResult;
+use crate::state::SharedState;
+use crate::step_feed::{NoticeSink, MAX_FEED_SUBSCRIPTIONS};
+
+const NOTICE_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyRequest {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventsRequest {
+    after: Option<String>,
+    limit: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct EventRow {
+    cursor: String,
+    at_ms: i64,
+    limit: SpendLimit,
+    decision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card_id: Option<String>,
+    request_id: String,
+    spender_module: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+}
+
+fn decode<T: serde::de::DeserializeOwned>(
+    params: Value,
+    label: &str,
+) -> Result<T, (String, String)> {
+    serde_json::from_value(params)
+        .map_err(|error| ("malformed".into(), format!("{label} params: {error}")))
+}
+
+pub(crate) fn status(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+    decode::<EmptyRequest>(params, "limits status")?;
+    state
+        .read_budget_status(clock())
+        .map_err(|error| ("internal".into(), error))
+}
+
+pub(crate) fn events(state: &SharedState, params: Value) -> OpResult {
+    let request = decode::<EventsRequest>(params, "limits events")?;
+    let limit = request.limit.unwrap_or(READ_DEFAULT_LIMIT);
+    if limit == 0 {
+        return Err(("invalid_request".into(), "limit must be at least 1".into()));
+    }
+    if limit > READ_MAX_LIMIT {
+        return Err((
+            "range_too_large".into(),
+            format!("limit {limit} is above the maximum of {READ_MAX_LIMIT}"),
+        ));
+    }
+    state.with_read_op(|conn| {
+        let internal = |error: rusqlite::Error| ("internal".into(), error.to_string());
+        let through = store::newest_event_cursor(conn).map_err(internal)?;
+        let after = match request.after.as_deref() {
+            None => 0,
+            Some(text) => decode_cursor(text)
+                .filter(|&cursor| cursor <= through)
+                .ok_or_else(|| {
+                    (
+                        "invalid_request".into(),
+                        format!("after {text:?} is not a cursor astrocyte issued"),
+                    )
+                })?,
+        };
+        let rows = store::page_events(conn, after, i64::from(limit))
+            .map_err(internal)?
+            .into_iter()
+            .map(event_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ("internal".into(), error))?;
+        Ok(json!({"rows":rows,"through":encode_cursor(through)}))
+    })
+}
+
+fn event_row((cursor, event): (i64, LimitEvent)) -> Result<EventRow, String> {
+    let scope = match event.limit.scope.as_str() {
+        "overall" => Scope::Overall,
+        "alfonso" => Scope::Alfonso,
+        "project" => Scope::Project,
+        "sign_in" => Scope::SignIn,
+        other => return Err(format!("unknown stored spend limit scope {other:?}")),
+    };
+    let period = match event.limit.period_kind.as_str() {
+        "day" => Period::Day,
+        "month" => Period::Month,
+        other => return Err(format!("unknown stored spend limit period {other:?}")),
+    };
+    let money = |nanos| {
+        u64::try_from(nanos)
+            .ok()
+            .filter(|&nanos| nanos <= MAX_NANOS)
+            .ok_or_else(|| "stored spend limit event is outside the budget money range".to_string())
+    };
+    let mut limit = SpendLimit::new(
+        scope,
+        period,
+        money(event.limit.limit_nanos)?,
+        money(event.spent_nanos)?,
+        u64::try_from(event.resets_at_ms).map_err(|error| error.to_string())?,
+    );
+    if scope != Scope::Overall {
+        limit = limit.with_id(event.limit.scope_id);
+    }
+    Ok(EventRow {
+        cursor: encode_cursor(cursor),
+        at_ms: event.at_ms,
+        limit,
+        decision: event.decision,
+        card_id: event.card_id,
+        request_id: event.request_id,
+        spender_module: event.spender_module,
+        agent_id: event.agent_id,
+        project_id: event.project_id,
+    })
+}
+
+fn decode_subscribe(params: Value) -> Result<EmptyRequest, (String, String)> {
+    decode(params, "limits subscribe")
+}
+
+pub(crate) fn dispatch_subscribe(params: Value) -> OpResult {
+    decode_subscribe(params)?;
+    Err((
+        "invalid_request".into(),
+        "spend.limits.subscribe is served only as a stream".into(),
+    ))
+}
+
+fn refusal(code: impl Into<String>, message: impl Into<String>) -> HandlerOutcome {
+    HandlerOutcome::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// Serve a watch after the route has passed the read-principal check.
+pub async fn subscribe(
+    state: &SharedState,
+    params: Value,
+    sink: &dyn NoticeSink,
+    mut stopping: watch::Receiver<bool>,
+) -> HandlerOutcome {
+    if let Err((code, message)) = decode_subscribe(params) {
+        return refusal(code, message);
+    }
+    if *stopping.borrow() {
+        return refusal(
+            "draining",
+            "astrocyte is stopping; subscribe again once it is back",
+        );
+    }
+    let Ok(_slot) = Arc::clone(&state.step_feed().slots).try_acquire_owned() else {
+        return refusal(
+            "subscription_capacity",
+            format!("at most {MAX_FEED_SUBSCRIPTIONS} feed subscriptions may be open"),
+        );
+    };
+    let mut notices = match state.open_budget_watch() {
+        Ok(notices) => notices,
+        Err(error) => return refusal("internal", error),
+    };
+    let stream = async {
+        loop {
+            let notice = *notices.borrow_and_update();
+            let frame = json!({
+                "status_revision": notice.status_revision,
+                "events_cursor": encode_cursor(notice.events_cursor),
+            });
+            if sink.emit(frame.to_string().into_bytes()).await.is_err() {
+                return;
+            }
+            let next = tokio::time::Instant::now() + NOTICE_INTERVAL;
+            if notices.changed().await.is_err() {
+                return;
+            }
+            // Read the latest value after the wait, so a burst still sends its
+            // last revision even if nothing else changes after the burst.
+            tokio::time::sleep_until(next).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = sink.ended() => refusal("cancelled", "subscription cancelled"),
+        _ = stopping.wait_for(|stopping| *stopping) => HandlerOutcome::Streamed,
+        () = stream => HandlerOutcome::Streamed,
+    }
+}

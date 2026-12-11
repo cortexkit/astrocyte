@@ -84,6 +84,14 @@ fn budget_reconciliation_publishes_priced_held_and_estimated_together() {
             })
         );
     }
+    let status =
+        crate::ops::dispatch_with_clock(&state, "spend.limits.status", json!({}), || NOW).unwrap();
+    assert_eq!(
+        status["overall"]["day"]["estimated_nanos"],
+        7_000_000_000_u64
+    );
+    assert_eq!(status["overall"]["month"]["held_nanos"], 2_000_000_000_u64);
+    assert_eq!(status["unresolved_unmatched_metered_calls"], 0);
 }
 
 fn zone(name: &str) -> BudgetTimezone {

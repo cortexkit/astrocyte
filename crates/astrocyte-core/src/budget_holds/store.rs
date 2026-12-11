@@ -6,8 +6,8 @@ use super::{checked_add, Hold, HoldIndex, HoldOwner, Increment, MatchedByRequest
 
 mod mirror;
 pub use mirror::{
-    append_event, load_cards, load_events, newest_event_cursor, save_card, BudgetCard, LimitEvent,
-    LimitKey,
+    append_event, load_cards, load_events, newest_event_cursor, page_events, save_card, BudgetCard,
+    LimitEvent, LimitKey,
 };
 
 /// Save one hold and its grants in the caller's write transaction.
@@ -120,23 +120,41 @@ pub fn save_link(
     Ok(())
 }
 
+// Both reservation matching and the status count use the same current-head test.
+const CURRENT_HEAD: &str = "c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
+    AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)";
+const UNRESOLVED: &str = "c.charge_key IS NULL OR c.currency IS NOT 'USD' OR c.outcome='unpriced'";
+
+/// Count unmatched metered calls with at least one unresolved measurement.
+pub fn count_unresolved_unmatched(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.prepare_cached(&format!(
+        "SELECT COUNT(*) FROM usage_event e INDEXED BY usage_event_budget_occurred
+         WHERE e.charge_basis='metered_api'
+           AND NOT EXISTS (SELECT 1 FROM budget_event_link l WHERE l.event_id=e.event_key)
+           AND EXISTS (
+               SELECT 1 FROM measurement m LEFT JOIN priced_charge c ON {CURRENT_HEAD}
+               WHERE m.event_key=e.event_key AND ({UNRESOLVED})
+           )"
+    ))?
+    .query_row([], |row| row.get(0))
+}
+
 /// Recompute reservation inputs for linked calls, including any without a durable hold yet.
 /// The caller reads priced totals on the same ledger snapshot.
 pub fn read_matched(conn: &Connection) -> Result<MatchedByRequest, String> {
     // Starting from links avoids a ledger-wide scan. An inner measurement join
     // skips calls without measurements: they are already resolved at zero.
-    let mut statement = conn.prepare_cached(
+    let mut statement = conn.prepare_cached(&format!(
             "SELECT l.request_id,COALESCE(e.occurred_at_ms,e.recorded_at_ms),
                     CASE WHEN c.outcome='priced' AND c.currency='USD' AND c.charge_basis='metered_api'
                          THEN c.charge_nanos END,
-                    (c.charge_key IS NULL OR c.currency IS NOT 'USD' OR c.outcome='unpriced')
+                    ({UNRESOLVED})
              FROM budget_event_link l
              CROSS JOIN usage_event e ON e.event_key=l.event_id
              CROSS JOIN measurement m ON m.event_key=e.event_key
-             LEFT JOIN priced_charge c ON c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
-                  AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)
+             LEFT JOIN priced_charge c ON {CURRENT_HEAD}
              WHERE e.charge_basis='metered_api'",
-        ).map_err(|error| error.to_string())?;
+        )).map_err(|error| error.to_string())?;
     let rows = statement
         .query_map([], |row| {
             Ok((

@@ -32,6 +32,7 @@ mod runner_steps;
 pub mod runs_feed;
 #[cfg(test)]
 mod runs_vectors;
+pub mod spend_limits_feed;
 pub mod state;
 pub mod step_feed;
 mod wire_map;

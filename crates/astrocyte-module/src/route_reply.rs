@@ -49,7 +49,10 @@ pub(crate) fn finish_with_limit(
 ) -> HandlerOutcome {
     if !ops::PUBLIC_OPERATION_NAMES.contains(&method)
         || ops::LEDGER_WRITE_OPERATIONS.contains(&method)
-        || matches!(method, ops::OP_STEPS_SUBSCRIBE | ops::OP_RUNS_SUBSCRIBE)
+        || matches!(
+            method,
+            ops::OP_STEPS_SUBSCRIBE | ops::OP_RUNS_SUBSCRIBE | ops::OP_LIMITS_SUBSCRIBE
+        )
     {
         return outcome;
     }
@@ -161,6 +164,7 @@ mod tests {
             ops::OP_EVENT_INGEST,
             ops::OP_STEPS_SUBSCRIBE,
             ops::OP_RUNS_SUBSCRIBE,
+            ops::OP_LIMITS_SUBSCRIBE,
         ] {
             let HandlerOutcome::ErrorWithDetail { code, .. } =
                 finish_with_limit(method, reply(), bytes - 1)

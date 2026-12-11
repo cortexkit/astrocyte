@@ -38,7 +38,7 @@ see [operations](operations.md).
   stops with a non-zero exit, because a panic may have left shared state
   broken. Test: `handler_panic_replies_before_serving_ends_with_nonzero_exit`.
 - A route opened by an approved subc flow (work that runs for its owner without
-  the owner present) may call exactly these reads: `budget.verdict`,
+  the owner present) may call exactly these reads: `spend.limits.status`,
   `spend.report`, `spend.subscription.report`, `spend.workclass.report`,
   `spend.ledger.coverage`, `spend.charge.explain`, `spend.reconcile`,
   `spend.multiplier.report`, `spend.multiplier.pace`, `usage.cache.sessions`,
@@ -80,6 +80,9 @@ Test: `every_operation_name_reaches_its_own_handler`.
 |---|---|---|
 | `budget.verdict` | read | `project_root?`, `provider?`, `model?`, `est_cost_nanos?` |
 | `budget.release` | write | `hold_id` |
+| `spend.limits.status` | read | none |
+| `spend.limits.events` | read | `after?`, `limit?` |
+| `spend.limits.subscribe` | read, watch | none |
 | `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where` |
 | `spend.subscription.report` | read | none |
 | `spend.workclass.report` | read | none |
@@ -1402,6 +1405,36 @@ Samples, generated through the real handler and pinned by test, are in
 `crates/astrocyte-module/test-vectors/analytics-quota-history-v2/`. Tests:
 `quota_history_buckets_raw_percent_predecessor_resets_and_credentials`,
 `quota_history_refuses_invalid_ranges_and_empty_filters`.
+
+### Spend limits
+
+Local apps, Callosum's paired app and phone routes, and reserved modules such
+as prefrontal may read spend limits. Flows can call only the status read of
+these three operations.
+
+- `spend.limits.status` returns `status_revision`, `time_zone` (the IANA name in
+  use), `at_limit`, `overall`, `alfonso_default`, `alfonso`, `project`,
+  `sign_in`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
+  `overall` is a row; `alfonso`, `project` and `sign_in` map ids to rows. They
+  cover configured limits and current-month spend, with sign-ins keyed by
+  vault credential id. Each row has `day` and `month`, each with
+  `priced_nanos`, `held_nanos`, `estimated_nanos`, `resets_at_ms`, `reached`
+  and `limit_nanos` if set. Alfonso periods also have `source` (`override`,
+  `default` or `none`), and `alfonso_default` gives `day_nanos` and/or
+  `month_nanos` when configured. Money is unsigned integer USD nanodollars.
+- `spend.limits.events` returns `{rows, through}`. `through` is the newest
+  committed cursor, even when nothing is left in retention. Each row has
+  `cursor`, `at_ms`, `limit` (the budget/v1 `SpendLimit`), `decision` (`refuse`
+  or `pending`), `request_id`, `spender_module`, and `card_id`, `agent_id`
+  and `project_id` when present. `after` is an exclusive opaque cursor; an
+  older cursor reads from the oldest retained row. The default `limit` is
+  200 and the maximum is 1,000. Page from the last row's `cursor`, not
+  `through`, until caught up.
+- `spend.limits.subscribe` starts with `{status_revision, events_cursor}`.
+  Further frames are at least five seconds apart. A burst ends with a frame
+  carrying the newest values. Changes to status can advance `status_revision`
+  without advancing `events_cursor`, which only tracks committed events.
+  Re-read status and page events from the last cursor the client has read.
 
 ## 5. Calls astrocyte makes
 

@@ -130,7 +130,10 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
                 {"surface": "management", "name": "usage.cache.sessions", "audience": ["app"]},
                 {"surface": "management", "name": "usage.cache.steps", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "usage.steps.read", "audience": ["app", "phone"]},
-                {"surface": "management", "name": "usage.steps.subscribe", "audience": ["app", "phone"]}
+                {"surface": "management", "name": "usage.steps.subscribe", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "spend.limits.status", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "spend.limits.events", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "spend.limits.subscribe", "audience": ["app", "phone"]}
             ]
         }})
     );

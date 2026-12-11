@@ -13,6 +13,7 @@ use super::{now_ms, SharedState, StateStore, StoreFailure};
 mod admission;
 mod cards;
 mod mirror;
+mod status;
 pub use mirror::BudgetLedger;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
@@ -76,6 +77,8 @@ struct Published {
     detail: Option<String>,
     card_capabilities: Option<cards::Capabilities>,
     card_unavailable: bool,
+    unresolved_unmatched_metered_calls: i64,
+    last_status: Option<Arc<status::StatusBody>>,
 }
 
 impl Default for Published {
@@ -88,6 +91,8 @@ impl Default for Published {
             detail: None,
             card_capabilities: None,
             card_unavailable: false,
+            unresolved_unmatched_metered_calls: 0,
+            last_status: None,
         }
     }
 }
@@ -102,6 +107,7 @@ struct Signal {
 #[derive(Default)]
 pub(super) struct BudgetState {
     published: RwLock<Published>,
+    status_watch: status::StatusWatch,
     signal: Mutex<Signal>,
     ready: Condvar,
 }
@@ -289,7 +295,12 @@ impl SharedState {
             .ok_or_else(|| "could not resolve the current day and month".to_string())
             .and_then(|periods| {
                 self.with_budget_reader(|conn| {
-                    Ok((read_priced(conn, periods)?, store::read_matched(conn)?))
+                    Ok((
+                        read_priced(conn, periods)?,
+                        store::read_matched(conn)?,
+                        store::count_unresolved_unmatched(conn)
+                            .map_err(|error| error.to_string())?,
+                    ))
                 })
             });
         let mut published = self
@@ -298,7 +309,7 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = result.and_then(|(mut totals, matched)| {
+        let result = result.and_then(|(mut totals, matched, unresolved)| {
             totals.reservations =
                 published
                     .ledger
@@ -318,13 +329,14 @@ impl SharedState {
                     now.saturating_sub(EVENT_RETENTION_MS),
                 );
             }
-            Ok((totals, matched))
+            Ok((totals, matched, unresolved))
         });
         match result {
-            Ok((totals, matched)) => {
+            Ok((totals, matched, unresolved)) => {
                 published.totals = Some(Arc::new(totals));
                 published.matched = matched;
                 published.zone = zone;
+                published.unresolved_unmatched_metered_calls = unresolved;
                 published.detail = zone.health_detail().map(str::to_owned);
             }
             Err(error) => {
@@ -394,6 +406,7 @@ impl<'a> BudgetWorker<'a> {
                 if let Err(error) = state.flush_budget_mirror() {
                     tracing::warn!(%error, "could not flush the budget ledger");
                 }
+                state.sample_budget_watch(now_ms());
                 flush_at = Instant::now() + MIRROR_INTERVAL;
             }
         }
