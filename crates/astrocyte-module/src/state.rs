@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use crate::config::{self, AstrocyteConfig};
 
+mod budget;
 mod read_pool;
 use read_pool::ReadPool;
 
@@ -22,13 +23,14 @@ use read_pool::ReadPool;
 use astrocyte_core::store::MIGRATIONS;
 
 enum StateStore {
-    /// The production store: one leased writer and two read-only connections
-    /// to the same file, so a long report doesn't block writes or a short read.
+    /// The production store: one leased writer, two pooled read-only report
+    /// connections, and one read-only budget connection to the same WAL file.
     /// The store is boxed because it is much larger than the test-only
     /// variant; the state is built once per process, so the indirection is free.
     Leased {
         store: Box<SqliteStore>,
         readers: ReadPool,
+        budget_reader: Mutex<Connection>,
     },
     /// A single in-memory connection. An in-memory database cannot be opened
     /// by a second connection, so reads and writes share this one; tests that
@@ -58,6 +60,7 @@ struct DesiredSnapshot {
 struct Inner {
     store: StateStore,
     writer: Mutex<()>,
+    budget: budget::BudgetState,
     desired: RwLock<DesiredSnapshot>,
     catalog: RwLock<Option<CatalogClient>>,
     producer_degraded: RwLock<BTreeMap<String, String>>,
@@ -146,7 +149,7 @@ fn run_ordered_transaction<T, E>(
     conn: &Connection,
     operation: impl FnOnce(&Transaction<'_>) -> Result<(T, bool), E>,
     skip_unchanged: bool,
-) -> Result<(T, bool), StoreFailure<E>> {
+) -> Result<(T, bool, bool), StoreFailure<E>> {
     #[cfg(test)]
     TRANSACTION_ATTEMPTS.with(|count| count.set(count.get() + 1));
     let tx = conn.unchecked_transaction().map_err(sqlite_write_failure)?;
@@ -154,12 +157,13 @@ fn run_ordered_transaction<T, E>(
     let output = operation(&tx).map_err(StoreFailure::Operation)?;
     if skip_unchanged && tx.total_changes() == before {
         tx.rollback().map_err(sqlite_write_failure)?;
-        return Ok((output.0, false));
+        return Ok((output.0, false, false));
     }
+    let budget_dirty = budget::take_writer_marker(&tx);
     tx.commit().map_err(sqlite_write_failure)?;
     #[cfg(test)]
     TRANSACTION_COMMITS.with(|count| count.set(count.get() + 1));
-    Ok(output)
+    Ok((output.0, output.1, budget_dirty))
 }
 
 #[cfg(test)]
@@ -201,6 +205,7 @@ fn initialize_and_hydrate(conn: &Connection) -> Result<(AstrocyteConfig, u64), S
             "foreign key enforcement did not turn on".to_string()
         }
     })?;
+    budget::install_writer_marker(conn).map_err(|error| describe_sqlite_error(&error))?;
     hydrate_config(conn)
 }
 
@@ -309,10 +314,14 @@ impl SharedState {
             .unwrap_or_else(|| Err("the store did not run the hydration".to_string()))
             .map_err(|error| format!("hydrate state: {error}"))?;
         let readers = ReadPool::new([open_reader(&store)?, open_reader(&store)?]);
+        // Reports can hold both pooled readers. Keep the budget cadence
+        // independent of how long those reports run.
+        let budget_reader = Mutex::new(open_reader(&store)?);
         let state = Self::from_parts(
             StateStore::Leased {
                 store: Box::new(store),
                 readers,
+                budget_reader,
             },
             config,
             generation,
@@ -325,6 +334,7 @@ impl SharedState {
         Self(Arc::new(Inner {
             store,
             writer: Mutex::new(()),
+            budget: budget::BudgetState::default(),
             crash: tokio::sync::watch::channel(None).0,
             desired: RwLock::new(DesiredSnapshot {
                 config,
@@ -538,7 +548,7 @@ impl SharedState {
             self.report_crash("store writer fence poisoned".into());
             StoreFailure::Store("store writer fence poisoned".into())
         })?;
-        let (value, changed) = match &self.0.store {
+        let (value, changed, budget_dirty) = match &self.0.store {
             StateStore::Leased { store, .. } => {
                 // As in `with_conn`: the store wrapper's own error and the
                 // transaction's error are reported separately, and neither is
@@ -550,7 +560,7 @@ impl SharedState {
                         if committed.is_ok() {
                             self.0.runs_feed.committed(conn);
                         }
-                        if matches!(&committed, Ok((_, true))) {
+                        if matches!(&committed, Ok((_, true, _))) {
                             crate::bus_publications::publish_watermark_on_connection(self, conn);
                         }
                         outcome = Some(committed);
@@ -576,6 +586,9 @@ impl SharedState {
                 committed
             }
         };
+        if budget_dirty {
+            self.0.budget.wake();
+        }
         if changed {
             self.refresh_projection_or_mark_stale();
         }
@@ -1213,6 +1226,10 @@ impl PublicProjection {
                     .map(|(source, reason)| format!("producer {source} degraded: {reason}"))
             })
             .or_else(|| cold.then_some("ingest_freshness_unavailable".into()));
+        let degraded_reason = match (degraded_reason, self.0 .0.budget.detail()) {
+            (Some(other), Some(budget)) => Some(format!("{other}; {budget}")),
+            (other, budget) => other.or(budget),
+        };
         Health {
             status: if degraded_reason.is_some() {
                 SpendHealth::Degraded
@@ -1308,6 +1325,7 @@ pub fn test_state() -> SharedState {
     for migration in MIGRATIONS {
         conn.execute_batch(migration.statements).unwrap();
     }
+    budget::install_writer_marker(&conn).unwrap();
     let state = SharedState::from_parts(
         StateStore::Direct(Mutex::new(conn)),
         config::default_desired().config,
@@ -1342,7 +1360,7 @@ mod report_reader_tests {
     fn leased_report_reader_has_effective_mapping_and_cache_without_tuning_writer() {
         let directory = tempfile::tempdir().unwrap();
         let state = leased_test_state(&directory);
-        let StateStore::Leased { store, readers } = &state.0.store else {
+        let StateStore::Leased { store, readers, .. } = &state.0.store else {
             panic!("leased fixture must use the production reader");
         };
         let assert_reader_settings = |reader: &Connection| {

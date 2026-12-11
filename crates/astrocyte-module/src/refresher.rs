@@ -252,6 +252,7 @@ pub struct DrainOutcome {
 
 pub fn hydrate_startup(state: &SharedState) {
     state.use_production_cadence();
+    state.reconcile_budget();
     crate::bus_publications::publish_watermark(state);
     // Runs on a blocking thread before serving starts; a failure only leaves
     // `usage.cache.steps` reading the store.
@@ -660,6 +661,7 @@ fn spawn_refresher(
                     let capacity = configured_capacity(&state, &config, state.peer_access())?;
                     let (pending_catalog, plan_prices) =
                         configure_catalog(&state, state.catalog_access(), &stop)?;
+                    let budget_worker = state.start_budget_worker()?;
                     Ok((
                         producers,
                         opencode_source,
@@ -670,6 +672,7 @@ fn spawn_refresher(
                         pending_catalog,
                         plan_prices,
                         config.poll_interval_secs,
+                        budget_worker,
                     ))
                 })();
                 let ready_result = startup
@@ -687,6 +690,7 @@ fn spawn_refresher(
                     pending_catalog,
                     plan_prices,
                     poll_interval_secs,
+                    _budget_worker,
                 ) = startup?;
                 // The starter has already returned readiness to the serving
                 // loop. Run the first quota poll and catalog probe as soon as

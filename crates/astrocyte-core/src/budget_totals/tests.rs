@@ -259,6 +259,43 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
 }
 
 #[test]
+fn budget_reconciliation_uses_current_heads_and_totals_wider_than_i64() {
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    let record = |reference| {
+        call(
+            &tx,
+            json!({"producer":"push","producer_ref":reference,
+            "charge_basis":"metered_api","occurred_at_ms":NOW}),
+            NOW,
+        )
+    };
+    let revised = record("revised");
+    price(&tx, &revised, 17, "USD");
+    price(&tx, &record("second"), i64::MAX, "USD");
+    tx.execute(
+        "UPDATE usage_event SET pricing_generation=2 WHERE event_id=?1",
+        [&revised],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,
+        charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,
+        floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms,supersedes)
+        SELECT event_key,role,unit,2,outcome,c.charge_basis,basis_covered,c.currency,?2,
+        rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,
+        'operator_reprice',c.recorded_at_ms,charge_key FROM priced_charge c JOIN usage_event USING(event_key)
+        WHERE event_id=?1",
+        params![revised, i64::MAX],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let spend = read_priced(&conn, periods()).unwrap().scopes[&Scope::Overall];
+    assert_eq!(spend.day_nanos, 2 * i128::from(i64::MAX));
+    assert_eq!(spend.month_nanos, spend.day_nanos);
+}
+
+#[test]
 #[ignore = "requires a disposable store copy in ASTROCYTE_BUDGET_BENCH_STORE"]
 fn budget_reconciliation_live_store_cost() {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
