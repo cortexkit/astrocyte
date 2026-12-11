@@ -3,6 +3,8 @@ use crate::ops::OP_LIMITS_STATUS;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+mod usage_reports;
+
 const VERDICT_FILE: &str = "budget.verdict.request.json";
 const RELEASE_FILE: &str = "budget.release.request.json";
 const PLEXUS_SET: &str = "plexus-web-search-budget-v1";
@@ -14,11 +16,18 @@ fn vectors() -> PathBuf {
 
 #[test]
 fn plexus_budget_request_samples_match_the_published_checksums() {
-    let dir = vectors().join(PLEXUS_SET);
+    assert_checksums(
+        PLEXUS_SET,
+        "c1ce09040395d158dffa20994caeb9056ed518d0c4b201bd94859d93d9cd1984",
+    );
+}
+
+fn assert_checksums(set: &str, manifest_digest: &str) {
+    let dir = vectors().join(set);
     let checksums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(checksums.as_bytes())),
-        "c1ce09040395d158dffa20994caeb9056ed518d0c4b201bd94859d93d9cd1984"
+        manifest_digest
     );
     for line in checksums.lines() {
         let (expected, name) = line.split_once("  ").unwrap();
