@@ -8,6 +8,7 @@ pub mod attempt_usage;
 pub mod attribution;
 pub mod broca;
 pub mod budget_periods;
+pub mod budget_totals;
 pub mod cache_diagnostics;
 mod calendar;
 pub mod canon;

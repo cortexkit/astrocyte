@@ -1,0 +1,301 @@
+use super::*;
+use crate::attribution::{commit_page, Page, Publisher};
+use crate::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest};
+use rusqlite::{params, Transaction};
+use serde_json::{json, Value};
+
+const DAY: i64 = 86_400_000;
+const NOW: i64 = 1_767_340_800_000; // 2 January 2026, 08:00 UTC.
+const DOLLAR: i64 = 1_000_000_000;
+
+fn periods() -> BudgetPeriods {
+    BudgetPeriods::at(NOW, chrono_tz::UTC).unwrap()
+}
+
+fn call(tx: &Transaction<'_>, mut fields: Value, recorded: i64) -> String {
+    fields["measurements"] = json!([crate::test_support::measurement("input", Some(1))]);
+    let paying = fields
+        .as_object_mut()
+        .unwrap()
+        .remove("resolved_credential");
+    let mut request: EventRecordRequest = serde_json::from_value(fields).unwrap();
+    request.resolved_credential = paying.as_ref().and_then(Value::as_str).map(str::to_owned);
+    record_event_in_tx(tx, &request, recorded, DeliveryPath::Pushed)
+        .unwrap()
+        .event_id
+}
+
+fn price(tx: &Transaction<'_>, id: &str, nanos: i64, currency: &str) {
+    tx.execute(
+        "UPDATE usage_event SET pricing_generation=1,currency=?2 WHERE event_id=?1",
+        params![id, currency],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,
+             charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,
+             floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms)
+         SELECT event_key,'input','token',1,'priced','metered_api',0,?2,?3,1,9,
+             'none','fixture',?4,'{}','pricing_pass',?4 FROM usage_event WHERE event_id=?1",
+        params![id, currency, nanos, NOW],
+    )
+    .unwrap();
+}
+
+fn attribution(tx: &Transaction<'_>, run: &str, agent: &str, project: &str) {
+    let page = Page {
+        facts: vec![json!({"fact_id":format!("fact-{run}"),
+            "subject":{"kind":"run","harness":"broca","run_id":run},
+            "alfonso":agent,"workload":"interactive","project_id":project,
+            "effective_from_ms":NOW - DAY,"recorded_at_ms":NOW})],
+        next: None,
+        through: json!(run),
+    };
+    assert!(commit_page(tx, Publisher::Prefrontal, None, &page, NOW).unwrap());
+}
+
+fn link(tx: &Transaction<'_>, event_id: &str, agent: Option<&str>, project: Option<&str>) {
+    tx.execute(
+        "INSERT INTO budget_event_link(event_id,request_id,agent_id,project_id,credential_id,linked_at_ms)
+         SELECT event_key,producer_ref,?2,?3,'link-sign-in',?4 FROM usage_event WHERE event_id=?1",
+        params![event_id, agent, project, NOW],
+    )
+    .unwrap();
+}
+
+fn amounts(day: i64, month: i64) -> PricedSpend {
+    PricedSpend {
+        day_nanos: i128::from(day),
+        month_nanos: i128::from(month),
+    }
+}
+
+#[test]
+fn budget_reconciliation_counts_heads_by_budget_date_and_resolves_each_owner_field() {
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    attribution(&tx, "run", "publisher-agent", "publisher-project");
+    let partial = call(
+        &tx,
+        json!({"producer":"push","producer_ref":"partial",
+        "run_ref":"run","charge_basis":"metered_api","owner":{"agent_id":"stamped-agent"},
+        "occurred_at_ms":NOW,
+        "auth_selection":"not-a-sign-in","account_ref":"not-an-id"}),
+        NOW,
+    );
+    price(&tx, &partial, 5 * DOLLAR, "USD");
+    for (id, amount) in [("credit", -2 * DOLLAR), ("debit", 2 * DOLLAR)] {
+        let adjustment = serde_json::from_value(json!({"event_id":partial,"currency":"USD",
+            "amount_nanos":amount,"reason":"vendor_restatement","occurred_at_ms":NOW}))
+        .unwrap();
+        crate::ingest::record_adjustment_in_tx(
+            &tx,
+            &adjustment,
+            &crate::ingest::AdjustmentWriteContext::correction_ingest(id.into()),
+            NOW,
+        )
+        .unwrap();
+        // Check each adjustment independently, not only after they cancel out.
+        assert_eq!(
+            read_priced(&tx, periods()).unwrap().scopes[&Scope::Overall],
+            amounts(5 * DOLLAR, 5 * DOLLAR)
+        );
+    }
+    let broca = call(
+        &tx,
+        json!({"producer":"broca","producer_ref":"broca","run_ref":"run",
+        "charge_basis":"metered_api","auth_selection":"auth-route","project_root":"/not-a-project-id"}),
+        NOW,
+    );
+    tx.execute(
+        "INSERT INTO broca_scope_stamp(event_key,agent_id,call_kind)
+                SELECT event_key,'broca-agent','model_attempt' FROM usage_event WHERE event_id=?1",
+        [&broca],
+    )
+    .unwrap();
+    price(&tx, &broca, 7, "USD");
+    let yesterday = call(
+        &tx,
+        json!({"producer":"push","producer_ref":"yesterday","run_ref":"run",
+        "charge_basis":"metered_api","occurred_at_ms":NOW - DAY,"resolved_credential":"payer",
+        "owner":{"project_id":"stamped-project","agent_id":"ignored-agent"}}),
+        NOW,
+    );
+    link(&tx, &yesterday, Some("link-agent"), None);
+    price(&tx, &yesterday, 11, "USD");
+    let linked = call(
+        &tx,
+        json!({"producer":"push","producer_ref":"linked","run_ref":"run",
+        "charge_basis":"metered_api","owner":{"project_id":"ignored-project"}}),
+        NOW,
+    );
+    link(&tx, &linked, None, Some("link-project"));
+    price(&tx, &linked, 13, "USD");
+    tx.commit().unwrap();
+    let totals = read_priced(&conn, periods()).unwrap();
+    assert_eq!(
+        totals.scopes,
+        BTreeMap::from([
+            (Scope::Overall, amounts(5 * DOLLAR + 20, 5 * DOLLAR + 31)),
+            (
+                Scope::Alfonso("stamped-agent".into()),
+                amounts(5 * DOLLAR, 5 * DOLLAR)
+            ),
+            (Scope::Alfonso("broca-agent".into()), amounts(7, 7)),
+            (Scope::Alfonso("link-agent".into()), amounts(0, 11)),
+            (Scope::Alfonso("publisher-agent".into()), amounts(13, 13)),
+            (
+                Scope::Project("publisher-project".into()),
+                amounts(5 * DOLLAR + 7, 5 * DOLLAR + 7)
+            ),
+            (Scope::Project("stamped-project".into()), amounts(0, 11)),
+            (Scope::Project("link-project".into()), amounts(13, 13)),
+            (Scope::SignIn("payer".into()), amounts(0, 11)),
+            (Scope::SignIn("link-sign-in".into()), amounts(13, 13)),
+        ])
+    );
+}
+
+#[test]
+fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    attribution(&tx, "run", "fact-agent", "fact-project");
+    let periods = periods();
+    let mut seed = 0xbff1_7438_u32;
+    let mut random = |bound| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % bound
+    };
+    for i in 0..250 {
+        let at = match random(6) {
+            0 => periods.month.start_ms - 1,
+            1 => periods.month.start_ms,
+            2 => periods.day.start_ms - 1,
+            3 => periods.day.start_ms,
+            4 => periods.day.resets_at_ms,
+            _ => periods.month.resets_at_ms,
+        };
+        let dated = random(2) == 0;
+        let metered = random(4) != 0;
+        let pushed_agent = (random(3) == 0).then_some("stamp-agent");
+        let pushed_project = (random(3) == 0).then_some("stamp-project");
+        let resolved = (random(3) == 0).then_some("paid-sign-in");
+        let id = call(
+            &tx,
+            json!({"producer":"push","producer_ref":i.to_string(),"run_ref":"run",
+            "charge_basis": if metered { "metered_api" } else { "subscription_included" },
+            "occurred_at_ms":dated.then_some(at), "resolved_credential":resolved,
+            "auth_selection":"admission-route", "owner":{"agent_id":pushed_agent,"project_id":pushed_project}}),
+            if dated { NOW } else { at },
+        );
+        if random(3) == 0 {
+            link(
+                &tx,
+                &id,
+                (random(2) == 0).then_some("link-agent"),
+                (random(2) == 0).then_some("link-project"),
+            );
+        }
+        if metered && random(4) != 0 {
+            let currency = if random(4) == 0 { "EUR" } else { "USD" };
+            price(&tx, &id, i64::from(random(1_000)) + 1, currency);
+        }
+    }
+    tx.commit().unwrap();
+
+    // Visit every stored call, without a date or basis filter in SQL. Compute
+    // scope/period contributions independently from its facts and heads.
+    let mut expected = BTreeMap::from([(Scope::Overall, amounts(0, 0))]);
+    let mut all_calls = conn
+        .prepare(
+            "SELECT e.event_key,e.charge_basis,e.occurred_at_ms,e.recorded_at_ms,
+        l.agent_id,s.agent_id,l.project_id,s.project_id,e.resolved_credential,l.credential_id
+        FROM usage_event e NOT INDEXED LEFT JOIN budget_event_link l ON e.event_key=l.event_id
+        LEFT JOIN budget_event_stamp s ON e.event_key=s.event_id",
+        )
+        .unwrap();
+    let mut rows = all_calls.query([]).unwrap();
+    while let Some(row) = rows.next().unwrap() {
+        let basis: String = row.get(1).unwrap();
+        let at = row
+            .get::<_, Option<i64>>(2)
+            .unwrap()
+            .unwrap_or(row.get(3).unwrap());
+        let month = (periods.month.start_ms..periods.month.resets_at_ms).contains(&at);
+        let day = (periods.day.start_ms..periods.day.resets_at_ms).contains(&at);
+        if !month || basis != "metered_api" {
+            continue;
+        }
+        let event_key: i64 = row.get(0).unwrap();
+        let nanos: Option<i64> = conn
+            .query_row(
+                "SELECT SUM(charge_nanos) FROM priced_charge
+            WHERE event_key=?1 AND currency='USD' AND charge_key NOT IN
+                (SELECT supersedes FROM priced_charge WHERE supersedes IS NOT NULL)",
+                [event_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let Some(nanos) = nanos else { continue };
+        let text = |index| row.get::<_, Option<String>>(index).unwrap();
+        let agent = text(4).or(text(5)).unwrap_or_else(|| "fact-agent".into());
+        let project = text(6).or(text(7)).unwrap_or_else(|| "fact-project".into());
+        let scopes = [
+            Some(Scope::Overall),
+            Some(Scope::Alfonso(agent)),
+            Some(Scope::Project(project)),
+            text(8).or(text(9)).map(Scope::SignIn),
+        ];
+        for scope in scopes.into_iter().flatten() {
+            let total = expected.entry(scope).or_default();
+            total.month_nanos += i128::from(nanos);
+            total.day_nanos += i128::from(if day { nanos } else { 0 });
+        }
+    }
+    assert_eq!(read_priced(&conn, periods).unwrap().scopes, expected);
+}
+
+#[test]
+#[ignore = "requires a disposable store copy in ASTROCYTE_BUDGET_BENCH_STORE"]
+fn budget_reconciliation_live_store_cost() {
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    use crate::budget_periods::BudgetTimezone;
+    use crate::store::{migrate_store, storage_descriptor_at_store};
+
+    // The operator supplies a disposable copy because migration updates it.
+    let path = std::env::var("ASTROCYTE_BUDGET_BENCH_STORE").unwrap();
+    assert!(std::path::Path::new(&path).is_file());
+    let store = cortexkit_store::open_sqlite(&storage_descriptor_at_store(&path)).unwrap();
+    migrate_store(&store).unwrap();
+    drop(store);
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let periods = BudgetPeriods::at(now, BudgetTimezone::system().zone()).unwrap();
+    for run in 1..=3 {
+        let reader =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        crate::report::configure_report_reader(&reader).unwrap();
+        // "Cold" means a fresh SQLite connection, not an eviction of the OS cache.
+        for heat in ["cold", "warm"] {
+            let started = Instant::now();
+            let tx = reader.unchecked_transaction().unwrap();
+            let (totals, rows, vm_steps) = scan(&tx, periods).unwrap();
+            tx.commit().unwrap();
+            let ms = started.elapsed().as_secs_f64() * 1_000.0;
+            let count =
+                |matches: fn(&Scope) -> bool| totals.scopes.keys().filter(|s| matches(s)).count();
+            println!("run={run} cache={heat} charge_rows_returned={rows} charge_query_vm_steps={vm_steps} ms={ms:.3} overall={} alfonso={} project={} sign_in={}",
+                count(|s| matches!(s, Scope::Overall)), count(|s| matches!(s, Scope::Alfonso(_))),
+                count(|s| matches!(s, Scope::Project(_))), count(|s| matches!(s, Scope::SignIn(_))));
+        }
+    }
+}
