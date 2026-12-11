@@ -855,12 +855,27 @@ fn op_verdict(
     spender_module: &str,
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
-    let request =
-        validate_verdict_request(params).map_err(|error| (error.code.into(), error.field))?;
-    state
-        .budget_verdict(request, spender_module, clock())
-        .map(|verdict| json!(verdict))
-        .map_err(|error| ("internal".into(), error))
+    let outcome = validate_verdict_request(params)
+        .map_err(|error| (error.code.to_owned(), error.field))
+        .and_then(|request| {
+            state
+                .budget_verdict(request, spender_module, clock())
+                .map_err(|error| ("internal".to_owned(), error))
+        });
+    // A spender that gets no verdict proceeds as if the tracker were down, so
+    // without this line neither the spending module's log nor this one says
+    // why it got no verdict. Verdicts that are
+    // answered (allow, refuse, card) are recorded by the ledger and need no
+    // log line.
+    if let Err((code, detail)) = &outcome {
+        tracing::warn!(
+            caller = spender_module,
+            code = code.as_str(),
+            detail = detail.as_str(),
+            "budget.verdict call refused"
+        );
+    }
+    outcome.map(|verdict| json!(verdict))
 }
 
 fn op_budget_release(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
