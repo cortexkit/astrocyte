@@ -860,6 +860,13 @@ impl ModuleHandler for AstrocyteHandler {
                 ops::watermark_get(&self.state, route.principal.as_ref(), request.params)
             });
             route_reply::from_dispatch(method, outcome)
+        } else if let (ops::OP_VERDICT, Some(Principal::Reserved { module_id })) =
+            (method, route.principal.as_ref())
+        {
+            let outcome = tokio::task::block_in_place(|| {
+                ops::budget_verdict_for_module(&self.state, &request.params, module_id)
+            });
+            route_reply::from_dispatch(method, outcome)
         } else {
             dispatch_route_request(&self.state, method, request.params, route.flow)
         };
@@ -3170,6 +3177,57 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_flow_stamped_watermark_read_is_refused_before_dispatch() {
         assert_flow_read_refused(ops::OP_WATERMARK_GET, thalamus_harness()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn budget_limit_events_identify_the_module_attested_at_bind() {
+        let state = Arc::new(test_state());
+        let mut desired = config::default_desired().config;
+        desired.spend_limits = serde_json::from_value(json!({
+            "project":{"fixture-project":{"day_usd": 1}}
+        }))
+        .unwrap();
+        state.publish_desired(desired, 1);
+        astrocyte_module::hydrate_startup(&state);
+
+        let daemon = FakeDaemon::start().await;
+        let refresher = IdleRefresher::new();
+        let serving = serve_idle(&daemon, Arc::clone(&state), &refresher);
+        let mut stream = daemon.accept_and_ack().await;
+        bind_as(
+            &mut stream,
+            5,
+            1,
+            thalamus_harness(),
+            "fixture-transport-name",
+        )
+        .await;
+        send(
+            &mut stream,
+            request_frame(
+                5,
+                10,
+                ops::OP_VERDICT,
+                json!({
+                    "request_id":"run", "kind":"model", "est_cost_nanos":2_000_000_000_u64,
+                    "agent_id":"fixture-agent", "project_id":"fixture-project"
+                }),
+            ),
+        )
+        .await;
+        let reply = answer_of(&frame_for(&mut stream, 5, 10).await);
+        assert_eq!(reply["decision"], "refuse");
+        state.with_budget_ledger(|ledger, _, _| {
+            let event = ledger.events().values().next().unwrap();
+            assert_eq!(event.spender_module, "thalamus-harness");
+            assert_eq!(event.request_id, "run");
+            assert_eq!(event.agent_id.as_deref(), Some("fixture-agent"));
+            assert_eq!(event.project_id.as_deref(), Some("fixture-project"));
+            assert_eq!(event.limit.scope, "project");
+            assert_eq!(event.limit.scope_id, "fixture-project");
+        });
+        drop(stream);
+        let _ = served(serving, "serving did not end at EOF").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

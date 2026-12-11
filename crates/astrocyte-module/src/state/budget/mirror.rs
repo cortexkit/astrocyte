@@ -1,10 +1,26 @@
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use astrocyte_core::budget_holds::{store, Hold, HoldIndex};
+use astrocyte_core::budget_holds::{store, Hold, HoldIndex, HoldOwner};
+use cortexkit_role_budget::{Period, SpendLimit, Verdict};
 use store::{BudgetCard, LimitEvent, LimitKey};
 
-use super::SharedState;
+use super::{BudgetPeriods, SharedState};
+
+pub(super) fn limit_key(limit: &SpendLimit, periods: BudgetPeriods) -> LimitKey {
+    let start = if limit.period == Period::Day {
+        periods.day.start_ms
+    } else {
+        periods.month.start_ms
+    };
+    LimitKey {
+        scope: limit.scope.as_str().into(),
+        scope_id: limit.id.clone().unwrap_or_else(|| "overall".into()),
+        period_kind: limit.period.as_str().into(),
+        period_start_ms: start,
+        limit_nanos: i64::try_from(limit.limit_nanos).expect("budget wire amounts fit in i64"),
+    }
+}
 
 /// In-memory grants, cards and reached events, shared by verdicts and ingest.
 #[derive(Default)]
@@ -128,6 +144,45 @@ impl BudgetLedger {
 
     pub fn events(&self) -> &BTreeMap<LimitKey, LimitEvent> {
         &self.events
+    }
+
+    /// Interpret a configured limit with its current counted spend and period bounds.
+    pub fn limit_reached(&self, limit: &SpendLimit, periods: BudgetPeriods) -> bool {
+        limit.spent_nanos >= limit.limit_nanos
+            || self.events.contains_key(&limit_key(limit, periods))
+    }
+
+    pub(super) fn stage_verdict_event(
+        &mut self,
+        reply: &Verdict,
+        periods: BudgetPeriods,
+        request_id: &str,
+        spender_module: &str,
+        owner: &HoldOwner,
+        now: i64,
+    ) {
+        let (limit, decision, card_id) = match reply {
+            Verdict::Refuse { limit } => (limit, "refuse", None),
+            Verdict::Pending { limit, card_id } => (limit, "pending", Some(card_id.clone())),
+            _ => return,
+        };
+        self.stage_event(
+            LimitEvent {
+                at_ms: now,
+                limit: limit_key(limit, periods),
+                spent_nanos: i64::try_from(limit.spent_nanos)
+                    .expect("budget wire amounts fit in i64"),
+                resets_at_ms: i64::try_from(limit.resets_at_ms)
+                    .expect("budget reset boundary was computed as i64"),
+                decision: decision.into(),
+                card_id,
+                request_id: request_id.into(),
+                spender_module: spender_module.into(),
+                agent_id: owner.agent_id.clone(),
+                project_id: owner.project_id.clone(),
+            },
+            now,
+        );
     }
 
     /// Latch the event immediately in memory. Its database cursor is only visible after commit.

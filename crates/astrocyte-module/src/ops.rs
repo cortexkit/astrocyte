@@ -501,7 +501,7 @@ pub(crate) fn dispatch_with_clock(
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
     match method {
-        OP_VERDICT => op_verdict(state, &params, clock),
+        OP_VERDICT => op_verdict(state, &params, "unknown", clock),
         OP_BUDGET_RELEASE => op_budget_release(state, params, clock),
         OP_REPORT => op_report(state, params, clock),
         OP_EVENT_INGEST => op_event_ingest(state, params),
@@ -821,11 +821,21 @@ fn op_subscription_close(state: &SharedState, params: Value) -> OpResult {
     })
 }
 
-fn op_verdict(state: &SharedState, params: &Value, clock: impl FnOnce() -> i64) -> OpResult {
+/// Dispatch a verdict using the module identity the daemon supplied when it bound the route.
+pub fn budget_verdict_for_module(state: &SharedState, params: &Value, module_id: &str) -> OpResult {
+    op_verdict(state, params, module_id, now_ms)
+}
+
+fn op_verdict(
+    state: &SharedState,
+    params: &Value,
+    spender_module: &str,
+    clock: impl FnOnce() -> i64,
+) -> OpResult {
     let request =
         validate_verdict_request(params).map_err(|error| (error.code.into(), error.field))?;
     state
-        .budget_verdict(request, clock())
+        .budget_verdict(request, spender_module, clock())
         .map(|verdict| json!(verdict))
         .map_err(|error| ("internal".into(), error))
 }

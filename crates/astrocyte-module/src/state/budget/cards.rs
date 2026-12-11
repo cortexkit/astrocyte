@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use astrocyte_core::budget_holds::store::{BudgetCard, LimitKey};
 use astrocyte_core::budget_holds::HoldOwner;
-use cortexkit_role_budget::{Period, SpendLimit, Verdict, VerdictRequest};
+use cortexkit_role_budget::{SpendLimit, Verdict, VerdictRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, SubcConsumer};
@@ -45,21 +45,6 @@ impl Capabilities {
 
     fn can_file(self, card: &BudgetCard) -> bool {
         (!card.require_presence || self.presence) && (!card.explain_no_answer || self.no_answer)
-    }
-}
-
-pub(super) fn limit_key(limit: &SpendLimit, periods: BudgetPeriods) -> LimitKey {
-    let start = if limit.period == Period::Day {
-        periods.day.start_ms
-    } else {
-        periods.month.start_ms
-    };
-    LimitKey {
-        scope: limit.scope.as_str().into(),
-        scope_id: limit.id.clone().unwrap_or_else(|| "overall".into()),
-        period_kind: limit.period.as_str().into(),
-        period_start_ms: start,
-        limit_nanos: i64::try_from(limit.limit_nanos).expect("budget wire amounts fit in i64"),
     }
 }
 

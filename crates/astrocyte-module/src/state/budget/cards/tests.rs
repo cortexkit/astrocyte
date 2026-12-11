@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
 use crate::state::{leased_test_state, test_state};
+use astrocyte_core::budget_holds::store;
 
 const FIRST_OF_MONTH: i64 = 1_767_225_600_000;
 const FORTY_MINUTES: i64 = 40 * 60_000;
@@ -328,6 +329,38 @@ async fn budget_card_challenge_changes_and_release_ignore_late_answers() {
     let granted = verdict(&state, increment, late);
     assert_eq!(granted["hold_id"], hold);
     assert_eq!(granted["hold_expires_at_ms"], late + 30 * 60_000);
+}
+
+#[test]
+fn budget_limit_events_keep_both_day_and_month_cards_on_the_first() {
+    let state = test_state();
+    prepare(&state, 1, 1);
+    let request = request("run", 2, None);
+    let day = verdict(&state, request.clone(), FIRST_OF_MONTH);
+    assert_eq!(day["limit"]["period"], "day");
+    assert_eq!(
+        state.with_budget_ledger(|ledger, _, _| ledger.events().len()),
+        1
+    );
+
+    limits(&state, 10, 1);
+    let month = verdict(&state, request.clone(), FIRST_OF_MONTH);
+    assert_eq!(month["limit"]["period"], "month");
+    assert_ne!(pending_id(&day), pending_id(&month));
+    assert_eq!(verdict(&state, request, FIRST_OF_MONTH), month);
+    assert!(state.flush_budget_mirror().unwrap());
+
+    let rows = state
+        .with_conn(|conn| store::load_events(conn).map_err(|error| error.to_string()))
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for ((_, event), (reply, period)) in rows.iter().zip([(&day, "day"), (&month, "month")]) {
+        assert_eq!(event.limit.period_kind, period);
+        assert_eq!(event.limit.period_start_ms, FIRST_OF_MONTH);
+        assert_eq!(event.limit.scope_id, "overall");
+        assert_eq!(event.decision, "pending");
+        assert_eq!(event.card_id.as_deref(), Some(pending_id(reply)));
+    }
 }
 
 #[test]

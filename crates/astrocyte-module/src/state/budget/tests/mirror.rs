@@ -354,6 +354,8 @@ fn limit_event(card: &BudgetCard) -> LimitEvent {
     LimitEvent {
         at_ms: card.created_at_ms,
         limit: card.limit.clone(),
+        spent_nanos: card.counted_nanos,
+        resets_at_ms: card.limit.period_start_ms + 86_400_000,
         decision: "pending".into(),
         card_id: Some(card.card_id.clone()),
         request_id: card.request_id.clone(),

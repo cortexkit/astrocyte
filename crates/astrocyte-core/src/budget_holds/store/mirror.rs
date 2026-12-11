@@ -46,6 +46,8 @@ pub struct BudgetCard {
 pub struct LimitEvent {
     pub at_ms: i64,
     pub limit: LimitKey,
+    pub spent_nanos: i64,
+    pub resets_at_ms: i64,
     pub decision: String,
     pub card_id: Option<String>,
     pub request_id: String,
@@ -107,23 +109,24 @@ pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
 pub fn append_event(tx: &Transaction<'_>, event: &LimitEvent) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO spend_limit_event(at_ms,scope,scope_id,period_kind,period_start_ms,limit_nanos,
-            decision,card_id,request_id,spender_module,agent_id,project_id)
-         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12 WHERE NOT EXISTS (
+            spent_nanos,resets_at_ms,decision,card_id,request_id,spender_module,agent_id,project_id)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14 WHERE NOT EXISTS (
             SELECT 1 FROM spend_limit_event WHERE scope=?2 AND scope_id=?3 AND period_kind=?4
                  AND period_start_ms=?5 AND limit_nanos=?6
          )",
     )?.execute(params![
         event.at_ms, event.limit.scope, event.limit.scope_id, event.limit.period_kind,
-        event.limit.period_start_ms, event.limit.limit_nanos, event.decision, event.card_id,
-        event.request_id, event.spender_module, event.agent_id, event.project_id,
+        event.limit.period_start_ms, event.limit.limit_nanos, event.spent_nanos, event.resets_at_ms,
+        event.decision, event.card_id, event.request_id, event.spender_module, event.agent_id,
+        event.project_id,
     ])?;
     Ok(())
 }
 
 pub fn load_events(conn: &Connection) -> rusqlite::Result<Vec<(i64, LimitEvent)>> {
     let mut statement = conn.prepare(
-        "SELECT cursor,at_ms,scope,scope_id,period_kind,period_start_ms,limit_nanos,decision,
-                card_id,request_id,spender_module,agent_id,project_id
+        "SELECT cursor,at_ms,scope,scope_id,period_kind,period_start_ms,limit_nanos,spent_nanos,
+                resets_at_ms,decision,card_id,request_id,spender_module,agent_id,project_id
          FROM spend_limit_event ORDER BY cursor",
     )?;
     let rows = statement.query_map([], |row| {
@@ -132,12 +135,14 @@ pub fn load_events(conn: &Connection) -> rusqlite::Result<Vec<(i64, LimitEvent)>
             LimitEvent {
                 at_ms: row.get(1)?,
                 limit: LimitKey::read(row, 2)?,
-                decision: row.get(7)?,
-                card_id: row.get(8)?,
-                request_id: row.get(9)?,
-                spender_module: row.get(10)?,
-                agent_id: row.get(11)?,
-                project_id: row.get(12)?,
+                spent_nanos: row.get(7)?,
+                resets_at_ms: row.get(8)?,
+                decision: row.get(9)?,
+                card_id: row.get(10)?,
+                request_id: row.get(11)?,
+                spender_module: row.get(12)?,
+                agent_id: row.get(13)?,
+                project_id: row.get(14)?,
             },
         ))
     })?;

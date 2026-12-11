@@ -1,4 +1,6 @@
 use super::*;
+
+mod events;
 use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
 use serde_json::Value;
 
@@ -90,7 +92,13 @@ fn budget_card_requires_cingulate_capability_and_reports_why_it_refused() {
         verdict(&state, request("over", 2), NOW)["decision"],
         "refuse"
     );
-    assert_no_acknowledgement(&state, "over");
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_increment("over").is_none());
+        assert!(ledger.cards().is_empty());
+        let event = ledger.events().values().next().unwrap();
+        assert_eq!(event.decision, "refuse");
+        assert!(event.card_id.is_none());
+    });
     assert!(state
         .public_projection()
         .health(NOW)
@@ -186,7 +194,11 @@ fn budget_verdict_sign_ins_use_old_and_new_credentials_in_sorted_order_after_rel
     state.reload_budget().unwrap();
     state.reconcile_budget_at(NOW + 4, zone("UTC"));
     assert_eq!(verdict(&state, next, NOW + 4), crossed);
-    assert_no_acknowledgement(&state, "another-step");
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_increment("another-step").is_none());
+        assert_eq!(ledger.events().len(), 1);
+    });
+    assert!(!state.flush_budget_mirror().unwrap());
 }
 
 #[test]
@@ -310,7 +322,11 @@ fn budget_verdict_overflow_or_out_of_wire_range_names_the_first_set_limit() {
         assert_eq!(refused["decision"], "refuse");
         assert_eq!(refused["limit"]["id"], "a");
         assert_eq!(refused["limit"]["period"], "month");
-        assert_no_acknowledgement(&state, "run");
+        state.with_budget_ledger(|ledger, _, _| {
+            assert!(ledger.holds.by_increment("run").is_none());
+            assert!(ledger.cards().is_empty());
+            assert_eq!(ledger.events().len(), 1);
+        });
     }
 }
 
@@ -343,7 +359,7 @@ fn budget_verdict_at_rollover_refuses_without_side_effects_until_fresh_totals() 
 }
 
 #[test]
-fn budget_verdict_places_a_hold_while_the_store_writer_and_connection_are_unavailable() {
+fn budget_verdict_places_a_hold_and_stages_a_refusal_while_the_store_is_unavailable() {
     let state = test_state();
     limits(&state, json!({"overall": {"day_usd": 10}}));
     state.reconcile_budget_at(NOW, zone("UTC"));
@@ -355,16 +371,23 @@ fn budget_verdict_places_a_hold_while_the_store_writer_and_connection_are_unavai
     let (done, reply) = std::sync::mpsc::channel();
     let worker_state = state.clone();
     let thread = std::thread::spawn(move || {
-        let _ = done.send(verdict(&worker_state, request("run", 7), NOW));
+        let granted = verdict(&worker_state, request("run", 7), NOW);
+        let refused = verdict(&worker_state, request("second-run", 4), NOW);
+        let _ = done.send((granted, refused));
     });
     let result = reply.recv_timeout(HANG_GUARD);
     drop(store);
     drop(writer);
     crate::test_support::join_within(thread, "the budget verdict thread");
-    let reply = result.expect("verdict waited for a store lock");
-    let id = hold(&reply);
+    let (granted, refused) = result.expect("verdict waited for a store lock");
+    let id = hold(&granted);
+    assert_eq!(refused["decision"], "refuse");
     state.with_budget_ledger(|ledger, _, _| {
         assert_eq!(ledger.holds.by_increment("run").unwrap().hold_id(), id);
+        assert_eq!(
+            ledger.events().values().next().unwrap().request_id,
+            "second-run"
+        );
     });
     assert!(state.flush_budget_mirror().unwrap());
 }

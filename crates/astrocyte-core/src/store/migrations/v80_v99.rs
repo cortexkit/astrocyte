@@ -93,6 +93,8 @@ CREATE TABLE spend_limit_event (
     period_kind     TEXT NOT NULL CHECK (period_kind IN ('day', 'month')),
     period_start_ms INTEGER NOT NULL,
     limit_nanos     INTEGER NOT NULL CHECK (typeof(limit_nanos) = 'integer' AND limit_nanos >= 0),
+    spent_nanos     INTEGER NOT NULL CHECK (typeof(spent_nanos) = 'integer' AND spent_nanos >= 0),
+    resets_at_ms    INTEGER NOT NULL,
     decision        TEXT NOT NULL CHECK (decision IN ('refuse', 'pending')),
     card_id         TEXT,
     request_id      TEXT NOT NULL,

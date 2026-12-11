@@ -8,13 +8,14 @@ use cortexkit_role_budget::{
     Period, Scope as WireScope, SpendLimit, Verdict, VerdictRequest, MAX_NANOS,
 };
 
-use super::{cards, BudgetPeriods, Published, SharedState};
+use super::{cards, mirror::limit_key, BudgetLedger, BudgetPeriods, Published, SharedState};
 use crate::config::{AtLimit, PeriodLimits, SpendLimits};
 
 impl SharedState {
     pub(crate) fn budget_verdict(
         &self,
         request: VerdictRequest,
+        spender_module: &str,
         now: i64,
     ) -> Result<Verdict, String> {
         let desired = self
@@ -29,7 +30,7 @@ impl SharedState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A competing request must see the grant as soon as its limit check finishes.
-        published.verdict(&desired.config.spend_limits, request, now)
+        published.verdict(&desired.config.spend_limits, request, spender_module, now)
     }
 
     pub(crate) fn budget_release(&self, hold_id: &str, now: i64) -> bool {
@@ -53,6 +54,7 @@ impl Published {
         &mut self,
         settings: &SpendLimits,
         mut request: VerdictRequest,
+        spender_module: &str,
         now: i64,
     ) -> Result<Verdict, String> {
         if let Some(hold) = self.ledger.holds.by_increment(&request.request_id) {
@@ -117,15 +119,26 @@ impl Published {
             .map_or(request.request_id.as_str(), Hold::request_id)
             .to_owned();
         let hold_id = existing.map(|hold| hold.hold_id().to_owned());
+        let record = |ledger: &mut BudgetLedger, reply| {
+            ledger.stage_verdict_event(
+                &reply,
+                periods,
+                &request.request_id,
+                spender_module,
+                &owner,
+                now,
+            );
+            Ok(reply)
+        };
         let crossing = match projection {
             Ok(crossing) => crossing,
-            Err(limit) => return Ok(Verdict::Refuse { limit }),
+            Err(limit) => return record(&mut self.ledger, Verdict::Refuse { limit }),
         };
         if let Some(limit) = crossing {
-            let key = cards::limit_key(&limit, periods);
+            let key = limit_key(&limit, periods);
             let matching = active.as_ref().filter(|card| card.limit == key);
             if settings.at_limit != AtLimit::Card {
-                return Ok(Verdict::Refuse { limit });
+                return record(&mut self.ledger, Verdict::Refuse { limit });
             }
             // After a denial, a cheaper increment that now fits needs no exception.
             let fits = matching.is_some_and(|card| cards::refused(&card.state))
@@ -155,14 +168,14 @@ impl Published {
                 }
                 let Some(capabilities) = self.card_capabilities else {
                     self.card_unavailable = true;
-                    return Ok(Verdict::Refuse { limit });
+                    return record(&mut self.ledger, Verdict::Refuse { limit });
                 };
                 match &active {
                     Some(card) if card.state == "approved" => {}
                     Some(card) if card.state == "pending" => {
-                        return Ok(cards::pending(card, limit));
+                        return record(&mut self.ledger, cards::pending(card, limit));
                     }
-                    Some(_) => return Ok(Verdict::Refuse { limit }),
+                    Some(_) => return record(&mut self.ledger, Verdict::Refuse { limit }),
                     None => {
                         let card = cards::new_card(
                             &request,
@@ -175,7 +188,7 @@ impl Published {
                         );
                         let reply = cards::pending(&card, limit);
                         self.ledger.stage_card(card, now);
-                        return Ok(reply);
+                        return record(&mut self.ledger, reply);
                     }
                 }
             }
