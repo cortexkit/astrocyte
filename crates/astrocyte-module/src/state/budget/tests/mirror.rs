@@ -327,6 +327,7 @@ fn card(at: i64) -> BudgetCard {
         card_id: "fixture-card".into(),
         request_id: "fixture-increment".into(),
         hold_request_id: RUN.into(),
+        hold_id: None,
         limit: LimitKey {
             scope: "overall".into(),
             scope_id: "overall".into(),
@@ -335,6 +336,7 @@ fn card(at: i64) -> BudgetCard {
             limit_nanos: PRICE,
         },
         estimated_nanos: PRICE,
+        counted_nanos: 0,
         agent_id: owner().agent_id,
         project_id: owner().project_id,
         credential_id: owner().credential_id,
@@ -342,6 +344,9 @@ fn card(at: i64) -> BudgetCard {
         sent_state: "unsent".into(),
         state: "pending".into(),
         answered_at_ms: None,
+        require_presence: false,
+        explain_no_answer: false,
+        elicitation_id: None,
     }
 }
 

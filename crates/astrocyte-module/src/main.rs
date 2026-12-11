@@ -582,6 +582,8 @@ where
         );
     tokio::pin!(serving);
     tokio::pin!(stop_signal);
+    let cards = state.run_budget_cards();
+    tokio::pin!(cards);
 
     let mut served = false;
     let ended = tokio::select! {
@@ -599,6 +601,7 @@ where
             served = true;
             how_serving_ended(result, &connection_end)
         }
+        () = &mut cards => Err(ModuleError::Message("budget card task stopped".into())),
     };
     shutdown.begin(ended, &subscriptions_stopping);
     // When astrocyte stops on its own account, the helper finishes the
@@ -1441,6 +1444,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
 /// BROCA never is: its usage is read from its store, not over subc.
 /// Claustrum is always called for subscription tiers with a list-only grant.
 /// Reload can enable calls to Colliculus without sending a new HELLO.
+/// Cingulate is used when spend settings and its catalog capabilities allow cards.
 /// Attribution publishers are polled on scheduled refreshes (not the shorter
 /// pricing-only cycles) in every configuration;
 /// an absent or refusing publisher does not degrade ledger health.
@@ -1455,6 +1459,7 @@ fn declared_consumers() -> Vec<ConsumerRole> {
         "basal",
         "magic-context",
         "entorhinal",
+        "cingulate",
     ]
     .into_iter()
     .map(str::to_string)
@@ -2581,7 +2586,16 @@ mod tests {
 
     fn expected_modules(base: &[&str]) -> Vec<String> {
         base.iter()
-            .chain(["prefrontal", "basal", "magic-context", "entorhinal"].iter())
+            .chain(
+                [
+                    "prefrontal",
+                    "basal",
+                    "magic-context",
+                    "entorhinal",
+                    "cingulate",
+                ]
+                .iter(),
+            )
             .map(|name| (*name).into())
             .collect()
     }

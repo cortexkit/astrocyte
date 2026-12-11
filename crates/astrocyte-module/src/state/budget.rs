@@ -11,6 +11,7 @@ use rusqlite::{Connection, Transaction};
 use super::{now_ms, SharedState, StateStore, StoreFailure};
 
 mod admission;
+mod cards;
 mod mirror;
 pub use mirror::BudgetLedger;
 
@@ -73,6 +74,8 @@ struct Published {
     totals: Option<Arc<BudgetTotals>>,
     zone: BudgetTimezone,
     detail: Option<String>,
+    card_capabilities: Option<cards::Capabilities>,
+    card_unavailable: bool,
 }
 
 impl Default for Published {
@@ -83,6 +86,8 @@ impl Default for Published {
             totals: None,
             zone: BudgetTimezone::system(),
             detail: None,
+            card_capabilities: None,
+            card_unavailable: false,
         }
     }
 }
@@ -112,11 +117,23 @@ impl BudgetState {
     }
 
     pub(super) fn detail(&self) -> Option<String> {
-        self.published
+        let published = self
+            .published
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .detail
-            .clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !published.card_unavailable {
+            return published.detail.clone();
+        }
+        let card = format!(
+            "Spend limit cards require a serving Cingulate with {}",
+            cards::REQUESTER
+        );
+        Some(
+            published
+                .detail
+                .as_ref()
+                .map_or_else(|| card.clone(), |detail| format!("{detail}; {card}")),
+        )
     }
 
     fn wait(&self, deadline: Instant) -> Option<bool> {
@@ -137,6 +154,18 @@ impl BudgetState {
 }
 
 impl SharedState {
+    pub(super) fn disable_budget_cards(&self, now: i64) {
+        let mut published = self
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        published.ledger.abandon_all_cards(now);
+        published.card_capabilities = None;
+        published.card_unavailable = false;
+    }
+
     /// Snapshot the owner from the in-memory hold, even if it is closed or not yet durable.
     pub(crate) fn link_budget_event(
         &self,

@@ -65,19 +65,24 @@ CREATE TABLE budget_card (
     card_id         TEXT PRIMARY KEY NOT NULL,
     request_id      TEXT NOT NULL,
     hold_request_id TEXT NOT NULL,
+    hold_id         TEXT,
     scope           TEXT NOT NULL CHECK (scope IN ('overall', 'alfonso', 'project', 'sign_in')),
     scope_id        TEXT NOT NULL,
     period_kind     TEXT NOT NULL CHECK (period_kind IN ('day', 'month')),
     period_start_ms INTEGER NOT NULL,
     limit_nanos     INTEGER NOT NULL CHECK (typeof(limit_nanos) = 'integer' AND limit_nanos >= 0),
     estimated_nanos INTEGER NOT NULL CHECK (typeof(estimated_nanos) = 'integer' AND estimated_nanos >= 0),
+    counted_nanos   INTEGER NOT NULL DEFAULT 0 CHECK (typeof(counted_nanos) = 'integer' AND counted_nanos >= 0),
     agent_id        TEXT,
     project_id      TEXT,
     credential_id   TEXT,
     created_at_ms   INTEGER NOT NULL,
     sent_state      TEXT NOT NULL CHECK (sent_state IN ('unsent', 'sent', 'unknown')),
     state           TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'denied', 'dismissed', 'timed_out', 'abandoned')),
-    answered_at_ms  INTEGER
+    answered_at_ms  INTEGER,
+    require_presence INTEGER NOT NULL DEFAULT 0 CHECK (require_presence IN (0, 1)),
+    explain_no_answer INTEGER NOT NULL DEFAULT 0 CHECK (explain_no_answer IN (0, 1)),
+    elicitation_id  TEXT
 );
 
 CREATE TABLE spend_limit_event (

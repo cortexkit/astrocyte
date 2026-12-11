@@ -828,15 +828,23 @@ impl SharedState {
     pub fn publish_desired(&self, config: AstrocyteConfig, generation: u64) {
         // Replace the complete settings publication at once. Even after a
         // panic, readers see a coherent config, generation and degraded state.
-        *self
-            .0
-            .desired
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = DesiredSnapshot {
-            config,
-            generation,
-            degraded: None,
-        };
+        {
+            let mut desired = self
+                .0
+                .desired
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if desired.config.spend_limits.at_limit == config::AtLimit::Card
+                && config.spend_limits.at_limit == config::AtLimit::Refuse
+            {
+                self.disable_budget_cards(now_ms());
+            }
+            *desired = DesiredSnapshot {
+                config,
+                generation,
+                degraded: None,
+            };
+        }
         self.refresh_projection_or_mark_stale();
         crate::bus_publications::publish_watermark(self);
     }

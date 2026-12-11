@@ -78,6 +78,27 @@ fn budget_verdict_before_first_reconciliation_refuses_without_side_effects() {
 }
 
 #[test]
+fn budget_card_requires_cingulate_capability_and_reports_why_it_refused() {
+    let state = test_state();
+    limits(
+        &state,
+        json!({"overall": {"day_usd": 1}, "at_limit": "card"}),
+    );
+    state.reconcile_budget_at(NOW, zone("UTC"));
+
+    assert_eq!(
+        verdict(&state, request("over", 2), NOW)["decision"],
+        "refuse"
+    );
+    assert_no_acknowledgement(&state, "over");
+    assert!(state
+        .public_projection()
+        .health(NOW)
+        .degraded_reason
+        .is_some_and(|detail| detail.contains("card-requester-astrocyte/v1")));
+}
+
+#[test]
 fn budget_verdict_checks_the_full_projected_hold_and_replays_a_granted_extension() {
     let state = test_state();
     limits(&state, json!({"overall": {"day_usd": 10}}));

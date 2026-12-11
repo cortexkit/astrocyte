@@ -8,8 +8,8 @@ use cortexkit_role_budget::{
     Period, Scope as WireScope, SpendLimit, Verdict, VerdictRequest, MAX_NANOS,
 };
 
-use super::{BudgetPeriods, Published, SharedState};
-use crate::config::{PeriodLimits, SpendLimits};
+use super::{cards, BudgetPeriods, Published, SharedState};
+use crate::config::{AtLimit, PeriodLimits, SpendLimits};
 
 impl SharedState {
     pub(crate) fn budget_verdict(
@@ -17,14 +17,11 @@ impl SharedState {
         request: VerdictRequest,
         now: i64,
     ) -> Result<Verdict, String> {
-        let limits = self
+        let desired = self
             .0
             .desired
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .config
-            .spend_limits
-            .clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut published = self
             .0
             .budget
@@ -32,7 +29,7 @@ impl SharedState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A competing request must see the grant as soon as its limit check finishes.
-        published.verdict(&limits, request, now)
+        published.verdict(&desired.config.spend_limits, request, now)
     }
 
     pub(crate) fn budget_release(&self, hold_id: &str, now: i64) -> bool {
@@ -40,11 +37,12 @@ impl SharedState {
             let Some(hold) = ledger.holds.by_hold_id(hold_id) else {
                 return false;
             };
+            let request_id = hold.request_id().to_owned();
             if hold.is_open(now) && !hold.is_released() {
-                let request_id = hold.request_id().to_owned();
                 ledger.holds.release(hold_id, now);
                 ledger.stage_hold(&request_id, now);
             }
+            ledger.abandon_open_cards(&request_id, now);
             true
         })
     }
@@ -54,17 +52,35 @@ impl Published {
     fn verdict(
         &mut self,
         settings: &SpendLimits,
-        request: VerdictRequest,
+        mut request: VerdictRequest,
         now: i64,
     ) -> Result<Verdict, String> {
         if let Some(hold) = self.ledger.holds.by_increment(&request.request_id) {
             return Ok(granted(hold));
         }
 
-        let existing = request
-            .hold_id
-            .as_deref()
-            .and_then(|id| self.ledger.holds.by_hold_id(id));
+        let mut active = self.ledger.active_card(&request.request_id).cloned();
+        if settings.at_limit != AtLimit::Card {
+            self.card_unavailable = false;
+            if let Some(card) = active.take() {
+                self.ledger.abandon_card(card, now);
+            }
+        }
+        let retry_estimate = request.est_cost_nanos;
+        let existing = if let Some(card) = &active {
+            request.hold_id.clone_from(&card.hold_id);
+            request.credential_id.clone_from(&card.credential_id);
+            request.agent_id.clone_from(&card.agent_id);
+            request.project_id.clone_from(&card.project_id);
+            request.est_cost_nanos =
+                u64::try_from(card.estimated_nanos).map_err(|error| error.to_string())?;
+            self.ledger.holds.by_request(&card.hold_request_id)
+        } else {
+            request
+                .hold_id
+                .as_deref()
+                .and_then(|id| self.ledger.holds.by_hold_id(id))
+        };
         let owner = existing.map_or_else(
             || HoldOwner {
                 agent_id: request.agent_id.clone(),
@@ -78,6 +94,9 @@ impl Published {
         sign_ins.extend(request.credential_id.as_deref());
         let limits = configured_limits(settings, &owner, sign_ins);
         let Some(first) = limits.first() else {
+            if let Some(card) = active {
+                self.ledger.abandon_card(card, now);
+            }
             return Ok(Verdict::allow());
         };
 
@@ -91,15 +110,76 @@ impl Published {
             });
         };
 
-        if let Some(limit) =
-            self.first_crossing(totals, &limits, existing, &old_sign_ins, &request, now)
-        {
-            return Ok(Verdict::Refuse { limit });
-        }
-
+        let periods = totals.periods;
+        let projection =
+            self.first_crossing(totals, &limits, existing, &old_sign_ins, &request, now);
         let placement = existing
             .map_or(request.request_id.as_str(), Hold::request_id)
             .to_owned();
+        let hold_id = existing.map(|hold| hold.hold_id().to_owned());
+        let crossing = match projection {
+            Ok(crossing) => crossing,
+            Err(limit) => return Ok(Verdict::Refuse { limit }),
+        };
+        if let Some(limit) = crossing {
+            let key = cards::limit_key(&limit, periods);
+            let matching = active.as_ref().filter(|card| card.limit == key);
+            if settings.at_limit != AtLimit::Card {
+                return Ok(Verdict::Refuse { limit });
+            }
+            // After a denial, a cheaper increment that now fits needs no exception.
+            let fits = matching.is_some_and(|card| cards::refused(&card.state))
+                && retry_estimate < request.est_cost_nanos
+                && {
+                    let mut cheaper = request.clone();
+                    cheaper.est_cost_nanos = retry_estimate;
+                    matches!(
+                        self.first_crossing(
+                            totals,
+                            &limits,
+                            existing,
+                            &old_sign_ins,
+                            &cheaper,
+                            now
+                        ),
+                        Ok(None)
+                    )
+                };
+            if fits {
+                request.est_cost_nanos = retry_estimate;
+            } else {
+                if matching.is_none() {
+                    if let Some(card) = active.take() {
+                        self.ledger.abandon_card(card, now);
+                    }
+                }
+                let Some(capabilities) = self.card_capabilities else {
+                    self.card_unavailable = true;
+                    return Ok(Verdict::Refuse { limit });
+                };
+                match &active {
+                    Some(card) if card.state == "approved" => {}
+                    Some(card) if card.state == "pending" => {
+                        return Ok(cards::pending(card, limit));
+                    }
+                    Some(_) => return Ok(Verdict::Refuse { limit }),
+                    None => {
+                        let card = cards::new_card(
+                            &request,
+                            &owner,
+                            placement,
+                            key,
+                            &limit,
+                            capabilities,
+                            now,
+                        );
+                        let reply = cards::pending(&card, limit);
+                        self.ledger.stage_card(card, now);
+                        return Ok(reply);
+                    }
+                }
+            }
+        }
         let increment = Increment {
             request_id: request.request_id,
             estimated_nanos: i64::try_from(request.est_cost_nanos)
@@ -107,8 +187,7 @@ impl Published {
             credential_id: request.credential_id,
             granted_at_ms: now,
         };
-        let hold = if let Some(existing) = existing {
-            let id = existing.hold_id().to_owned();
+        let hold = if let Some(id) = hold_id {
             self.ledger.holds.extend(&id, increment)?
         } else {
             let id = request.hold_id.unwrap_or_else(|| self.mint_hold_id(now));
@@ -116,6 +195,9 @@ impl Published {
         };
         let reply = granted(hold);
         self.ledger.stage_hold(&placement, now);
+        if let Some(card) = active {
+            self.ledger.abandon_card(card, now);
+        }
         Ok(reply)
     }
 
@@ -127,8 +209,10 @@ impl Published {
         old_sign_ins: &BTreeSet<&str>,
         request: &VerdictRequest,
         now: i64,
-    ) -> Option<SpendLimit> {
-        let first = limits.first()?;
+    ) -> Result<Option<SpendLimit>, SpendLimit> {
+        let Some(first) = limits.first() else {
+            return Ok(None);
+        };
         let match_key = existing.map_or(request.request_id.as_str(), Hold::request_id);
         let matched = self.matched.get(match_key).copied().unwrap_or_default();
         let estimate = i128::from(request.est_cost_nanos);
@@ -153,7 +237,7 @@ impl Published {
         };
         let periods = Some(totals.periods);
         let Some((reservations, own_before, own_after)) = projection() else {
-            return Some(first.wire(periods, MAX_NANOS));
+            return Err(first.wire(periods, MAX_NANOS));
         };
 
         let mut first_spent = None;
@@ -179,13 +263,13 @@ impl Published {
             let first_spent = *first_spent.get_or_insert(spent_wire.unwrap_or(MAX_NANOS));
             let after = projection.after_nanos.and_then(wire_amount);
             let (Some(spent), Some(after)) = (spent_wire, after) else {
-                return Some(first.wire(periods, first_spent));
+                return Err(first.wire(periods, first_spent));
             };
             if after > limit.nanos && crossed.is_none() {
                 crossed = Some(limit.wire(periods, spent));
             }
         }
-        crossed
+        Ok(crossed)
     }
 
     fn mint_hold_id(&self, now: i64) -> String {

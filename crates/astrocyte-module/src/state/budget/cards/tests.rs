@@ -1,0 +1,445 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use super::*;
+use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
+use crate::state::{leased_test_state, test_state};
+
+const FIRST_OF_MONTH: i64 = 1_767_225_600_000;
+const FORTY_MINUTES: i64 = 40 * 60_000;
+const ONE_DOLLAR: u64 = 1_000_000_000;
+
+fn limits(state: &SharedState, day: u64, month: u64) {
+    state.0.desired.write().unwrap().config.spend_limits = serde_json::from_value(json!({
+        "overall": {"day_usd": day, "month_usd": month}, "at_limit": "card"
+    }))
+    .unwrap();
+}
+
+fn prepare(state: &SharedState, day: u64, month: u64) {
+    limits(state, day, month);
+    state.reconcile_budget_at(
+        FIRST_OF_MONTH,
+        super::super::BudgetTimezone::Local("UTC".parse().unwrap()),
+    );
+    state.publish_card_capabilities(Some(Capabilities {
+        presence: true,
+        no_answer: true,
+    }));
+}
+
+fn request(id: &str, dollars: u64, hold: Option<&str>) -> Value {
+    let mut request = json!({"request_id": id, "est_cost_nanos": dollars * ONE_DOLLAR,
+        "kind": "model", "agent_id": "sage", "credential_id": "original"});
+    if let Some(hold) = hold {
+        request["hold_id"] = json!(hold);
+    }
+    request
+}
+
+fn verdict(state: &SharedState, request: Value, now: i64) -> Value {
+    dispatch_with_clock(state, OP_VERDICT, request, || now).unwrap()
+}
+
+fn pending_id(reply: &Value) -> &str {
+    assert_eq!(reply["decision"], "pending", "{reply}");
+    reply["card_id"].as_str().unwrap()
+}
+
+async fn tick(state: &SharedState, peer: &Fake, now: i64) {
+    let cards = state.pending_card_work(now);
+    state
+        .poll_budget_cards(
+            peer,
+            Capabilities {
+                presence: true,
+                no_answer: true,
+            },
+            cards,
+            now,
+        )
+        .await;
+}
+
+#[derive(Default)]
+struct Fake(Mutex<FakeRows>);
+
+#[derive(Default)]
+struct FakeRows {
+    records: BTreeMap<String, Value>,
+    filings: Vec<Value>,
+    lose_next_reply: bool,
+    first_page_empty: bool,
+}
+
+impl Fake {
+    fn answer(&self, id: &str, state: &str, choice: Option<&str>, verified: bool) {
+        let mut rows = self.0.lock().unwrap();
+        let record = rows.records.get_mut(id).unwrap();
+        record["state"] = json!(state);
+        record["answered_choice_id"] = json!(choice);
+        if verified {
+            record["presence"] = json!("verified");
+        }
+    }
+}
+
+impl ConsentPeer for Fake {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, Unavailable> {
+        let mut rows = self.0.lock().unwrap();
+        let reply = match method {
+            "consent.request" => {
+                assert_eq!(params["kind"], "consent");
+                assert_eq!(params["dedup_key"], params["requester_ref"]);
+                rows.filings.push(params.clone());
+                let id = params["dedup_key"].as_str().unwrap();
+                let peer_id = format!("el_{}", rows.filings.len());
+                let record = rows.records.entry(id.to_owned()).or_insert_with(|| json!({
+                    "elicitation_id": peer_id, "kind": "consent", "requester_ref": id, "state": "pending"
+                }));
+                let reply = json!({"elicitation_id":record["elicitation_id"]});
+                if std::mem::take(&mut rows.lose_next_reply) {
+                    return Err(Unavailable::Peer);
+                }
+                reply
+            }
+            "consent.get" => rows
+                .records
+                .values()
+                .find(|record| record["elicitation_id"] == params["elicitation_id"])
+                .ok_or(Unavailable::MissingCard)?
+                .clone(),
+            "consent.answers" if rows.first_page_empty && params["since"] == 0 => {
+                json!({"records": [], "continuation": 1})
+            }
+            "consent.answers" => {
+                let records: Vec<_> = rows
+                    .records
+                    .values()
+                    .filter(|record| {
+                        matches!(record["state"].as_str(), Some("answered" | "expired"))
+                    })
+                    .collect();
+                json!({"records": records})
+            }
+            _ => panic!("unexpected Cingulate method: {method}"),
+        };
+        Ok(serde_json::to_vec(&json!({"result": reply})).unwrap())
+    }
+}
+
+#[tokio::test]
+async fn budget_card_persists_before_filing_and_recovers_after_restart_before_send() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&temp);
+    prepare(&state, 1, 10);
+    let peer = Fake::default();
+    let pending = verdict(&state, request("over", 2, None), FIRST_OF_MONTH);
+    let id = pending_id(&pending);
+    assert_eq!(
+        verdict(&state, request("over", 200, None), FIRST_OF_MONTH),
+        pending
+    );
+    tick(&state, &peer, FIRST_OF_MONTH).await;
+    assert!(peer.0.lock().unwrap().filings.is_empty());
+    assert!(state.flush_budget_mirror().unwrap());
+    drop(state);
+
+    let state = leased_test_state(&temp);
+    prepare(&state, 1, 10);
+    tick(&state, &peer, FIRST_OF_MONTH).await;
+    assert!(state.flush_budget_mirror().unwrap());
+    {
+        let rows = peer.0.lock().unwrap();
+        assert_eq!(rows.filings.len(), 1);
+        assert_eq!(rows.filings[0]["dedup_key"], id);
+        assert_eq!(rows.filings[0]["facts"][0]["value"], "sage");
+        assert_eq!(rows.filings[0]["facts"][3]["value"], "$2.00");
+    }
+    peer.answer(id, "answered", Some(ALLOW), true);
+    let late = FIRST_OF_MONTH + FORTY_MINUTES;
+    tick(&state, &peer, late).await;
+    assert!(state.flush_budget_mirror().unwrap());
+    state.with_budget_ledger(|ledger, _, _| assert!(ledger.holds.by_increment("over").is_none()));
+    drop(state);
+
+    let state = leased_test_state(&temp);
+    prepare(&state, 1, 10);
+    let mut retry = request("over", 200, None);
+    retry["agent_id"] = json!("different");
+    retry["credential_id"] = json!("different");
+    let allowed = verdict(&state, retry, late);
+    assert_eq!(allowed["decision"], "allow");
+    assert_eq!(allowed["hold_expires_at_ms"], late + 30 * 60_000);
+    state.with_budget_ledger(|ledger, _, _| {
+        let hold = ledger.holds.by_increment("over").unwrap();
+        assert_eq!(hold.owner().agent_id.as_deref(), Some("sage"));
+        assert_eq!(hold.owner().credential_id.as_deref(), Some("original"));
+        assert_eq!(
+            hold.reservation_after(Default::default(), 0).unwrap(),
+            2_000_000_000
+        );
+    });
+    assert_eq!(peer.0.lock().unwrap().records.len(), 1);
+}
+
+#[tokio::test]
+async fn budget_card_resends_unknown_pending_with_same_id_and_recovers_unknown_answers() {
+    let state = test_state();
+    prepare(&state, 1, 10);
+    let peer = Fake::default();
+    let now = FIRST_OF_MONTH;
+    for (request_id, answer_before_retry) in
+        [("pending-unknown", false), ("answered-unknown", true)]
+    {
+        let pending = verdict(&state, request(request_id, 2, None), now);
+        let id = pending_id(&pending);
+        assert!(state.flush_budget_mirror().unwrap());
+        let before = peer.0.lock().unwrap().filings.len();
+        peer.0.lock().unwrap().lose_next_reply = true;
+        tick(&state, &peer, now).await;
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        if answer_before_retry {
+            peer.answer(id, "answered", Some(DENY), false);
+            peer.0.lock().unwrap().first_page_empty = true;
+        }
+        tick(&state, &peer, now).await;
+        assert!(state.flush_budget_mirror().unwrap());
+        let rows = peer.0.lock().unwrap();
+        assert_eq!(
+            rows.records
+                .values()
+                .filter(|row| row["requester_ref"] == id)
+                .count(),
+            1
+        );
+        assert_eq!(rows.filings[before]["dedup_key"], id);
+        if answer_before_retry {
+            assert_eq!(rows.filings.len(), before + 1);
+            assert_eq!(
+                verdict(&state, request(request_id, 2, None), now)["decision"],
+                "refuse"
+            );
+        } else {
+            assert_eq!(rows.filings.len(), before + 2);
+            assert_eq!(rows.filings[before], rows.filings[before + 1]);
+            assert_eq!(verdict(&state, request(request_id, 2, None), now), pending);
+        }
+    }
+}
+
+#[tokio::test]
+async fn budget_card_denial_dismissal_expiry_and_missing_presence_refuse_after_reload() {
+    let state = test_state();
+    prepare(&state, 1, 10);
+    let peer = Fake::default();
+    let now = FIRST_OF_MONTH;
+    for (id, status, choice, stored_status) in [
+        ("denial", "answered", Some(DENY), "denied"),
+        ("dismissal", "withdrawn", None, "dismissed"),
+        ("expiry", "expired", None, "timed_out"),
+        ("no-presence", "answered", Some(ALLOW), "denied"),
+    ] {
+        let reply = verdict(&state, request(id, 2, None), now);
+        let card = pending_id(&reply);
+        assert!(state.flush_budget_mirror().unwrap());
+        tick(&state, &peer, now).await;
+        assert!(state.flush_budget_mirror().unwrap());
+        peer.answer(card, status, choice, false);
+        tick(&state, &peer, now).await;
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        assert_eq!(
+            verdict(&state, request(id, 2, None), now)["decision"],
+            "refuse"
+        );
+        state.with_budget_ledger(|ledger, _, _| {
+            assert_eq!(ledger.cards()[card].state, stored_status);
+            assert!(ledger.holds.by_increment(id).is_none());
+        });
+    }
+    assert_eq!(peer.0.lock().unwrap().filings.len(), 4);
+    let fits = verdict(&state, request("denial", 1, None), now);
+    assert_eq!(fits["decision"], "allow");
+    assert!(fits["hold_id"].is_string());
+}
+
+#[tokio::test]
+async fn budget_card_challenge_changes_and_release_ignore_late_answers() {
+    let state = test_state();
+    prepare(&state, 1, 1);
+    let peer = Fake::default();
+    let now = FIRST_OF_MONTH;
+    let placement = verdict(&state, request("run", 1, None), now);
+    let hold = placement["hold_id"].as_str().unwrap();
+    let increment = request("extension", 2, Some(hold));
+    let first = verdict(&state, increment.clone(), now);
+    assert_eq!(first["limit"]["period"], "day");
+    let day = pending_id(&first);
+    assert!(state.flush_budget_mirror().unwrap());
+    tick(&state, &peer, now).await;
+
+    limits(&state, 10, 1);
+    let second = verdict(&state, increment.clone(), now);
+    assert_eq!(second["limit"]["period"], "month");
+    let month = pending_id(&second);
+    assert_ne!(day, month);
+    peer.answer(day, "answered", Some(ALLOW), true);
+    assert!(state.flush_budget_mirror().unwrap());
+    tick(&state, &peer, now).await;
+    assert!(state.flush_budget_mirror().unwrap());
+    assert_eq!(verdict(&state, increment.clone(), now), second);
+
+    peer.answer(month, "answered", Some(DENY), false);
+    tick(&state, &peer, now).await;
+    assert_eq!(
+        verdict(&state, increment.clone(), now)["decision"],
+        "refuse"
+    );
+    limits(&state, 10, 2);
+    let third = verdict(&state, increment.clone(), now);
+    let changed = pending_id(&third);
+    assert_ne!(month, changed);
+    assert_eq!(third["limit"]["limit_nanos"], 2 * ONE_DOLLAR);
+    assert!(state.flush_budget_mirror().unwrap());
+    tick(&state, &peer, now).await;
+    assert_eq!(
+        dispatch_with_clock(&state, OP_BUDGET_RELEASE, json!({"hold_id": hold}), || now).unwrap(),
+        json!({"released": true})
+    );
+    assert!(state.flush_budget_mirror().unwrap());
+    peer.answer(changed, "answered", Some(ALLOW), true);
+    tick(&state, &peer, now).await;
+    let fourth = verdict(&state, increment.clone(), now);
+    assert_ne!(pending_id(&fourth), changed);
+    state.with_budget_ledger(|ledger, _, _| {
+        for id in [day, month, changed] {
+            assert_eq!(ledger.cards()[id].state, "abandoned");
+        }
+        assert!(ledger.holds.by_increment("extension").is_none());
+    });
+    assert!(state.flush_budget_mirror().unwrap());
+    tick(&state, &peer, now).await;
+    assert!(state.flush_budget_mirror().unwrap());
+    peer.answer(pending_id(&fourth), "answered", Some(ALLOW), true);
+    let late = now + FORTY_MINUTES;
+    tick(&state, &peer, late).await;
+    let granted = verdict(&state, increment, late);
+    assert_eq!(granted["hold_id"], hold);
+    assert_eq!(granted["hold_expires_at_ms"], late + 30 * 60_000);
+}
+
+#[test]
+fn budget_card_uses_cingulate_catalog_and_published_card_samples() {
+    macro_rules! sample {
+        ($file:literal) => {
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/test-vectors/cingulate-budget-consent/",
+                $file
+            ))
+        };
+    }
+    let advertised = |module: &str, state: &str, provides: &[&str]| {
+        serde_json::from_value(json!({"generation": 1, "modules": [{
+            "module_id": module, "state": state, "roles": [], "control_ops": [],
+            "capabilities": {"provides": provides}
+        }]}))
+        .unwrap()
+    };
+    assert!(Capabilities::from_catalog(&advertised("other", "running", &[REQUESTER])).is_none());
+    assert!(Capabilities::from_catalog(&advertised(PEER, "stopped", &[REQUESTER])).is_none());
+    assert!(Capabilities::from_catalog(&advertised(PEER, "running", &[NO_ANSWER])).is_none());
+    let bare = Capabilities::from_catalog(&advertised(PEER, "running", &[REQUESTER])).unwrap();
+    let full = Capabilities::from_catalog(&advertised(
+        PEER,
+        "running",
+        &[REQUESTER, PRESENCE, NO_ANSWER],
+    ))
+    .unwrap();
+
+    let state = test_state();
+    prepare(&state, 1, 10);
+    state.publish_card_capabilities(Some(bare));
+    let bare_reply = verdict(&state, request("bare", 2, None), FIRST_OF_MONTH);
+    state.publish_card_capabilities(Some(full));
+    let full_reply = verdict(&state, request("full", 2, None), FIRST_OF_MONTH);
+    let (bare_body, full_body) = state.with_budget_ledger(|ledger, _, _| {
+        (
+            filing(&ledger.cards()[pending_id(&bare_reply)]),
+            filing(&ledger.cards()[pending_id(&full_reply)]),
+        )
+    });
+    assert!(bare_body.get("require_presence").is_none());
+    assert!(bare_body.get("no_answer").is_none());
+    assert_eq!(full_body["require_presence"], true);
+
+    let request_sample: Value = serde_json::from_slice(sample!("file-request.json")).unwrap();
+    let filed: Envelope<Filed> = serde_json::from_slice(sample!("file-reply.json")).unwrap();
+    let get_sample: Envelope<ConsentRecord> =
+        serde_json::from_slice(sample!("requester-get-reply.json")).unwrap();
+    assert_eq!(request_sample["method"], "consent.request");
+    assert_eq!(
+        filed.result.elicitation_id,
+        get_sample.result.elicitation_id
+    );
+    assert_eq!(get_sample.result.state, "pending");
+    assert!(full_body["no_answer"].is_string());
+    for key in [
+        "no_answer",
+        "title",
+        "prompt",
+        "target",
+        "options",
+        "default",
+        "on_expiry",
+    ] {
+        assert_eq!(
+            std::mem::discriminant(&full_body[key]),
+            std::mem::discriminant(&request_sample["params"][key]),
+            "{key}"
+        );
+    }
+    let bad: Value =
+        serde_json::from_slice(sample!("dry-run-text-on-consent-request.json")).unwrap();
+    let refusal: Value =
+        serde_json::from_slice(sample!("dry-run-text-on-consent-reply.json")).unwrap();
+    assert_eq!(refusal["code"], "elicitation_invalid_request");
+    assert_eq!(full_body["kind"], bad["params"]["kind"]);
+    for field in ["source", "dry_run_text"] {
+        assert!(full_body.get(field).is_none());
+    }
+    assert!(full_body["facts"].is_array());
+}
+
+#[tokio::test]
+async fn budget_card_denial_does_not_latch_across_a_mode_or_period_change() {
+    let state = test_state();
+    prepare(&state, 1, 10);
+    let peer = Fake::default();
+    let now = FIRST_OF_MONTH;
+    let params = request("over", 2, None);
+    let first = verdict(&state, params.clone(), now);
+    assert!(state.flush_budget_mirror().unwrap());
+    tick(&state, &peer, now).await;
+    assert!(state.flush_budget_mirror().unwrap());
+    peer.answer(pending_id(&first), "answered", Some(DENY), false);
+    tick(&state, &peer, now).await;
+    assert_eq!(verdict(&state, params.clone(), now)["decision"], "refuse");
+    let mut disabled = state.desired_config();
+    disabled.spend_limits.at_limit = AtLimit::Refuse;
+    state.publish_desired(disabled, state.desired_generation());
+    limits(&state, 1, 10);
+    state.publish_card_capabilities(Some(Capabilities::default()));
+    let second = verdict(&state, params.clone(), now);
+    assert_ne!(pending_id(&first), pending_id(&second));
+
+    let tomorrow = now + 86_400_000;
+    state.reconcile_budget_at(
+        tomorrow,
+        super::super::BudgetTimezone::Local("UTC".parse().unwrap()),
+    );
+    let third = verdict(&state, params, tomorrow);
+    assert_ne!(pending_id(&second), pending_id(&third));
+}

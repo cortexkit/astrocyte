@@ -11,6 +11,7 @@ use super::SharedState;
 pub struct BudgetLedger {
     pub holds: HoldIndex,
     cards: BTreeMap<String, BudgetCard>,
+    active_cards: BTreeMap<String, String>,
     events: BTreeMap<LimitKey, LimitEvent>,
     newest_committed_cursor: i64,
     pending: Batch,
@@ -60,9 +61,69 @@ impl BudgetLedger {
         if self.cards.get(&card.card_id) == Some(&card) {
             return;
         }
+        if card.state == "abandoned" {
+            if self.active_cards.get(&card.request_id) == Some(&card.card_id) {
+                self.active_cards.remove(&card.request_id);
+            }
+        } else {
+            self.active_cards
+                .insert(card.request_id.clone(), card.card_id.clone());
+        }
         self.cards.insert(card.card_id.clone(), card.clone());
         self.pending.cards.insert(card.card_id.clone(), card);
         self.pending.note_acknowledgement(now);
+    }
+
+    pub(super) fn active_card(&self, request_id: &str) -> Option<&BudgetCard> {
+        self.cards.get(self.active_cards.get(request_id)?)
+    }
+
+    pub(super) fn abandon_card(&mut self, mut card: BudgetCard, now: i64) {
+        card.state = "abandoned".into();
+        self.stage_card(card, now);
+    }
+
+    pub(super) fn abandon_open_cards(&mut self, hold_request_id: &str, now: i64) {
+        let open: Vec<_> = self
+            .active_cards
+            .values()
+            .filter_map(|id| self.cards.get(id))
+            .filter(|card| {
+                card.hold_request_id == hold_request_id
+                    && (card.state == "pending"
+                        || (card.state == "approved"
+                            && self.holds.by_increment(&card.request_id).is_none()))
+            })
+            .cloned()
+            .collect();
+        for card in open {
+            self.abandon_card(card, now);
+        }
+    }
+
+    pub(super) fn abandon_all_cards(&mut self, now: i64) {
+        let active: Vec<_> = self
+            .active_cards
+            .values()
+            .filter_map(|id| self.cards.get(id))
+            .cloned()
+            .collect();
+        for card in active {
+            self.abandon_card(card, now);
+        }
+    }
+
+    pub(super) fn durable_pending_cards(&self) -> impl Iterator<Item = &BudgetCard> {
+        self.active_cards.values().filter_map(|id| {
+            let card = self.cards.get(id)?;
+            (card.state == "pending"
+                && !self.pending.cards.contains_key(id)
+                && !self
+                    .flushing
+                    .as_ref()
+                    .is_some_and(|batch| batch.cards.contains_key(id)))
+            .then_some(card)
+        })
     }
 
     pub fn events(&self) -> &BTreeMap<LimitKey, LimitEvent> {
@@ -102,6 +163,11 @@ impl BudgetLedger {
         let newest_committed_cursor = store::newest_event_cursor(conn)?;
         Ok(Self {
             holds,
+            active_cards: cards
+                .iter()
+                .filter(|card| card.state != "abandoned")
+                .map(|card| (card.request_id.clone(), card.card_id.clone()))
+                .collect(),
             cards: cards
                 .into_iter()
                 .map(|card| (card.card_id.clone(), card))
@@ -128,6 +194,8 @@ impl BudgetLedger {
         }
         self.cards
             .retain(|_, card| !requests.contains(&card.hold_request_id));
+        self.active_cards
+            .retain(|_, id| self.cards.contains_key(id));
         self.pending
             .cards
             .retain(|_, card| !requests.contains(&card.hold_request_id));

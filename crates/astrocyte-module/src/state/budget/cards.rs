@@ -1,0 +1,498 @@
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use astrocyte_core::budget_holds::store::{BudgetCard, LimitKey};
+use astrocyte_core::budget_holds::HoldOwner;
+use cortexkit_role_budget::{Period, SpendLimit, Verdict, VerdictRequest};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use subc_client_rs::{CallError, SubcConsumer};
+use subc_protocol::RouteTarget;
+
+use super::{now_ms, BudgetPeriods, SharedState};
+use crate::config::AtLimit;
+use crate::peer_exchange::{self, PeerAccess};
+
+pub(super) const REQUESTER: &str = "card-requester-astrocyte/v1";
+const PRESENCE: &str = "consent-card-picks/v1";
+const NO_ANSWER: &str = "card-no-answer/v1";
+const PEER: &str = "cingulate";
+const ALLOW: &str = "allow_once";
+const DENY: &str = "deny";
+const PEER_TIMEOUT: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Capabilities {
+    presence: bool,
+    no_answer: bool,
+}
+
+impl Capabilities {
+    fn from_catalog(catalog: &subc_client_rs::CatalogList) -> Option<Self> {
+        let cingulate = catalog
+            .modules
+            .iter()
+            .find(|module| module.module_id == PEER && module.is_running() && module.ready)?;
+        let provides = &cingulate.capabilities.as_ref()?.provides;
+        let has = |name| provides.iter().any(|claim| claim == name);
+        has(REQUESTER).then(|| Self {
+            presence: has(PRESENCE),
+            no_answer: has(NO_ANSWER),
+        })
+    }
+
+    fn can_file(self, card: &BudgetCard) -> bool {
+        (!card.require_presence || self.presence) && (!card.explain_no_answer || self.no_answer)
+    }
+}
+
+pub(super) fn limit_key(limit: &SpendLimit, periods: BudgetPeriods) -> LimitKey {
+    let start = if limit.period == Period::Day {
+        periods.day.start_ms
+    } else {
+        periods.month.start_ms
+    };
+    LimitKey {
+        scope: limit.scope.as_str().into(),
+        scope_id: limit.id.clone().unwrap_or_else(|| "overall".into()),
+        period_kind: limit.period.as_str().into(),
+        period_start_ms: start,
+        limit_nanos: i64::try_from(limit.limit_nanos).expect("budget wire amounts fit in i64"),
+    }
+}
+
+pub(super) fn new_card(
+    request: &VerdictRequest,
+    owner: &HoldOwner,
+    placement: String,
+    key: LimitKey,
+    limit: &SpendLimit,
+    capabilities: Capabilities,
+    now: i64,
+) -> BudgetCard {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    BudgetCard {
+        card_id: format!("budget-{stamp:x}-{pid:x}-{sequence:x}"),
+        request_id: request.request_id.clone(),
+        hold_request_id: placement,
+        hold_id: request.hold_id.clone(),
+        limit: key,
+        estimated_nanos: i64::try_from(request.est_cost_nanos)
+            .expect("budget wire amounts fit in i64"),
+        counted_nanos: i64::try_from(limit.spent_nanos).expect("budget wire amounts fit in i64"),
+        agent_id: owner.agent_id.clone(),
+        project_id: owner.project_id.clone(),
+        credential_id: request.credential_id.clone(),
+        created_at_ms: now,
+        sent_state: "unsent".into(),
+        state: "pending".into(),
+        answered_at_ms: None,
+        require_presence: capabilities.presence,
+        explain_no_answer: capabilities.no_answer,
+        elicitation_id: None,
+    }
+}
+
+pub(super) fn pending(card: &BudgetCard, mut limit: SpendLimit) -> Verdict {
+    if let Ok(counted) = u64::try_from(card.counted_nanos) {
+        limit.spent_nanos = counted;
+    }
+    Verdict::Pending {
+        card_id: card.card_id.clone(),
+        limit,
+    }
+}
+
+pub(super) fn refused(state: &str) -> bool {
+    matches!(state, "denied" | "dismissed" | "timed_out")
+}
+
+fn usd(nanos: i64) -> String {
+    let (dollars, remainder) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
+    let fraction = format!("{remainder:09}");
+    let digits = fraction.trim_end_matches('0').len().max(2);
+    format!("${dollars}.{}", &fraction[..digits])
+}
+
+fn filing(card: &BudgetCard) -> Value {
+    let scope = match card.limit.scope.as_str() {
+        "overall" => "Overall".to_owned(),
+        "sign_in" => format!("Sign-in {}", card.limit.scope_id),
+        "project" => format!("Project {}", card.limit.scope_id),
+        _ => format!("Alfonso {}", card.limit.scope_id),
+    };
+    let mut params = json!({
+        "kind": "consent",
+        "title": "Spending limit reached",
+        "prompt": "Allow this spend once?",
+        "target": {"kind": "spend", "label": "Spending Tracker"},
+        "facts": [
+            {"label": "Alfonso", "value": card.agent_id.as_deref().unwrap_or("Not named")},
+            {"label": "Limit", "value": format!("{scope}, {}: {}", card.limit.period_kind, usd(card.limit.limit_nanos))},
+            {"label": "Already counted", "value": usd(card.counted_nanos)},
+            {"label": "Estimated spend", "value": usd(card.estimated_nanos)},
+        ],
+        "args_digest": card.card_id,
+        "dedup_key": card.card_id,
+        "requester_ref": card.card_id,
+        "options": [
+            {"id": ALLOW, "label": "Allow once", "effect": "grant"},
+            {"id": DENY, "label": "Don't allow", "effect": "decline"},
+        ],
+        "default": DENY,
+        "urgency": "normal",
+        "material_damage": true,
+        "on_expiry": "deny",
+        "late_execution": "execute",
+        "expires_in_ms": 86_400_000,
+    });
+    if card.require_presence {
+        params["require_presence"] = json!(true);
+    }
+    if card.explain_no_answer {
+        params["no_answer"] = json!("The spend stays blocked while it exceeds the limit.");
+    }
+    params
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    result: T,
+}
+
+#[derive(Deserialize)]
+struct Filed {
+    elicitation_id: String,
+}
+
+#[derive(Deserialize)]
+struct Records {
+    records: Vec<ConsentRecord>,
+    continuation: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ConsentRecord {
+    elicitation_id: String,
+    state: String,
+    kind: Option<String>,
+    requester_ref: Option<String>,
+    answered_choice_id: Option<String>,
+    presence: Option<String>,
+}
+
+impl ConsentRecord {
+    fn outcome(&self, card: &BudgetCard) -> Option<&'static str> {
+        if self.requester_ref.as_deref() != Some(&card.card_id)
+            || self.kind.as_deref() != Some("consent")
+        {
+            return None;
+        }
+        match self.state.as_str() {
+            "answered"
+                if self.answered_choice_id.as_deref() == Some(ALLOW)
+                    && (!card.require_presence || self.presence.as_deref() == Some("verified")) =>
+            {
+                Some("approved")
+            }
+            "answered" => Some("denied"),
+            "withdrawn" | "dismissed" => Some("dismissed"),
+            "expired" => Some("timed_out"),
+            _ => None,
+        }
+    }
+}
+
+enum Unavailable {
+    MissingCard,
+    Peer,
+}
+
+trait ConsentPeer {
+    fn call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<Vec<u8>, Unavailable>> + Send;
+}
+
+struct Route<'a> {
+    consumer: &'a SubcConsumer,
+    handle: subc_client_rs::RouteHandle,
+}
+
+impl ConsentPeer for Route<'_> {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, Unavailable> {
+        let body = serde_json::to_vec(&json!({"method": method, "params": params}))
+            .map_err(|_| Unavailable::Peer)?;
+        match tokio::time::timeout(
+            PEER_TIMEOUT,
+            self.consumer
+                .request(&self.handle, body, peer_exchange::options(PEER_TIMEOUT)),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(CallError::Module(error))) if error.code == "elicitation_not_found" => {
+                Err(Unavailable::MissingCard)
+            }
+            _ => Err(Unavailable::Peer),
+        }
+    }
+}
+
+async fn call<T: serde::de::DeserializeOwned>(
+    peer: &impl ConsentPeer,
+    method: &str,
+    params: Value,
+) -> Result<T, Unavailable> {
+    let reply = peer.call(method, params).await?;
+    serde_json::from_slice::<Envelope<T>>(&reply)
+        .map(|envelope| envelope.result)
+        .map_err(|_| Unavailable::Peer)
+}
+
+async fn recovered(
+    peer: &impl ConsentPeer,
+    card: &BudgetCard,
+) -> Result<Option<&'static str>, Unavailable> {
+    tokio::time::timeout(PEER_TIMEOUT, async {
+        let mut since = 0;
+        loop {
+            let page: Records = call(peer, "consent.answers", json!({"since": since})).await?;
+            if let Some(answer) = page.records.iter().find_map(|record| record.outcome(card)) {
+                return Ok(Some(answer));
+            }
+            match page.continuation {
+                None => return Ok(None),
+                Some(next) if next > since => since = next,
+                Some(_) => return Err(Unavailable::Peer),
+            }
+        }
+    })
+    .await
+    .map_err(|_| Unavailable::Peer)?
+}
+
+impl SharedState {
+    /// Discover the serving requester capability and recover or poll durable cards.
+    /// The serving loop owns and cancels this future when the module stops.
+    pub async fn run_budget_cards(&self) {
+        let mut consumer = None;
+        loop {
+            if self.cards_enabled() {
+                if self.card_tick(&mut consumer).await.is_err() {
+                    consumer = None;
+                    self.publish_card_capabilities(None);
+                }
+            } else {
+                self.publish_card_capabilities(None);
+                consumer = None;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    fn cards_enabled(&self) -> bool {
+        self.0
+            .desired
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .spend_limits
+            .at_limit
+            == AtLimit::Card
+    }
+
+    fn publish_card_capabilities(&self, capabilities: Option<Capabilities>) {
+        let enabled = self.cards_enabled();
+        let mut published = self
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        published.card_capabilities = capabilities.filter(|_| enabled);
+        if !enabled || capabilities.is_some() {
+            published.card_unavailable = false;
+        }
+    }
+
+    async fn card_tick(&self, consumer: &mut Option<SubcConsumer>) -> Result<(), Unavailable> {
+        if consumer.is_none() {
+            let access: PeerAccess = self.peer_access().ok_or(Unavailable::Peer)?;
+            *consumer = Some(
+                access
+                    .connect(PEER_TIMEOUT)
+                    .await
+                    .map_err(|_| Unavailable::Peer)?,
+            );
+        }
+        let subc = consumer.as_ref().expect("consumer was just connected");
+        let catalog = tokio::time::timeout(PEER_TIMEOUT, subc.catalog_list())
+            .await
+            .map_err(|_| Unavailable::Peer)?
+            .map_err(|_| Unavailable::Peer)?;
+        let capabilities = Capabilities::from_catalog(&catalog);
+        self.publish_card_capabilities(capabilities);
+        if capabilities.is_none() {
+            return Ok(());
+        }
+        let cards = self.pending_card_work(now_ms());
+        if !cards.is_empty() {
+            let handle = tokio::time::timeout(
+                PEER_TIMEOUT,
+                peer_exchange::open_route(
+                    subc,
+                    RouteTarget::ManagementSurface {
+                        module_id: PEER.into(),
+                    },
+                    "budget-cards",
+                    peer_exchange::options(PEER_TIMEOUT),
+                ),
+            )
+            .await
+            .map_err(|_| Unavailable::Peer)?
+            .map_err(|_| Unavailable::Peer)?;
+            // A route handle cannot resend after Cingulate is replaced. Recheck
+            // the catalog after opening so the capability observation covers the bind.
+            let catalog = tokio::time::timeout(PEER_TIMEOUT, subc.catalog_list())
+                .await
+                .map_err(|_| Unavailable::Peer)?
+                .map_err(|_| Unavailable::Peer)?;
+            let capabilities = Capabilities::from_catalog(&catalog);
+            self.publish_card_capabilities(capabilities);
+            let Some(capabilities) = capabilities else {
+                return Ok(());
+            };
+            self.poll_budget_cards(
+                &Route {
+                    consumer: subc,
+                    handle,
+                },
+                capabilities,
+                cards,
+                now_ms(),
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    fn pending_card_work(&self, now: i64) -> Vec<BudgetCard> {
+        let published = self
+            .0
+            .budget
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(periods) = BudgetPeriods::at(now, published.zone.zone()) else {
+            return Vec::new();
+        };
+        published
+            .ledger
+            .durable_pending_cards()
+            .filter(|card| {
+                let start = if card.limit.period_kind == "day" {
+                    periods.day.start_ms
+                } else {
+                    periods.month.start_ms
+                };
+                card.limit.period_start_ms == start
+            })
+            .cloned()
+            .collect()
+    }
+
+    async fn poll_budget_cards(
+        &self,
+        peer: &impl ConsentPeer,
+        capabilities: Capabilities,
+        cards: Vec<BudgetCard>,
+        now: i64,
+    ) {
+        for card in cards {
+            if !self.is_current_card(&card) || !self.cards_enabled() {
+                continue;
+            }
+            let mut updated = card.clone();
+            if let Some(id) = &card.elicitation_id {
+                match call::<ConsentRecord>(peer, "consent.get", json!({"elicitation_id": id}))
+                    .await
+                {
+                    Ok(record) if record.elicitation_id == *id => {
+                        if let Some(outcome) = record.outcome(&card) {
+                            settle(&mut updated, outcome, now);
+                        }
+                    }
+                    Err(Unavailable::MissingCard) => settle(&mut updated, "timed_out", now),
+                    _ => {}
+                }
+            } else if capabilities.can_file(&card) {
+                match self
+                    .file_or_recover_card(peer, &card, &mut updated, now)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(_) => updated.sent_state = "unknown".into(),
+                }
+            }
+
+            self.with_budget_ledger(|ledger, _, _| {
+                // A verdict or release may have abandoned it while the peer was answering.
+                if ledger.active_card(&card.request_id) == Some(&card) {
+                    ledger.stage_card(updated, now);
+                }
+            });
+        }
+    }
+
+    async fn file_or_recover_card(
+        &self,
+        peer: &impl ConsentPeer,
+        card: &BudgetCard,
+        updated: &mut BudgetCard,
+        now: i64,
+    ) -> Result<(), Unavailable> {
+        // Even a durable "unsent" row may have reached Cingulate before a crash.
+        let prior = recovered(peer, card).await?;
+        if let Some(outcome) = prior {
+            settle(updated, outcome, now);
+            return Ok(());
+        }
+        if !self.is_current_card(card) || !self.cards_enabled() {
+            return Ok(());
+        }
+        let filed: Filed = call(peer, "consent.request", filing(card)).await?;
+        // Cingulate deduplicates pending cards only. A settlement between the lookup
+        // and refile can leave a second visible card. Prefer the earlier answer before
+        // tracking the new id so that the extra card cannot change the first decision.
+        if let Some(outcome) = recovered(peer, card).await? {
+            settle(updated, outcome, now);
+        }
+        updated.elicitation_id = Some(filed.elicitation_id);
+        updated.sent_state = "sent".into();
+        Ok(())
+    }
+
+    fn is_current_card(&self, card: &BudgetCard) -> bool {
+        self.with_budget_ledger(|ledger, _, _| ledger.active_card(&card.request_id) == Some(card))
+    }
+}
+
+fn settle(card: &mut BudgetCard, outcome: &str, now: i64) {
+    card.state = outcome.into();
+    card.answered_at_ms = Some(now);
+    card.sent_state = "sent".into();
+}
+
+#[cfg(test)]
+mod tests;
