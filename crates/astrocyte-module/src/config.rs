@@ -1,7 +1,12 @@
 //! Desired-configuration decoding for metering.
 
-use astrocyte_core::canon::{canonical_hash, jcs_serialize};
+use astrocyte_core::canon::jcs_serialize;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+mod spend_limits;
+pub(crate) use spend_limits::{decode_stored_spend_limits, MAX_LIMIT_USD};
+pub use spend_limits::{AtLimit, LimitAmount, PeriodLimits, SpendLimits};
 
 pub use astrocyte_core::store::MODULE_ID as DEFAULT_MODULE_ID;
 
@@ -13,6 +18,8 @@ pub(crate) const MAX_POLL_INTERVAL_SECS: u64 = 2_305_843_009_213_693;
 pub struct AstrocyteConfig {
     pub poll_interval_secs: u64,
     pub harness_ingest: HarnessIngest,
+    #[serde(default, skip_serializing_if = "SpendLimits::is_default")]
+    pub spend_limits: SpendLimits,
 }
 
 // Settings layers can omit members with defaults. Stored generations use the
@@ -21,6 +28,7 @@ pub struct AstrocyteConfig {
 #[serde(default, deny_unknown_fields)]
 struct Settings {
     harness_ingest: IngestSettings,
+    spend_limits: SpendLimits,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +55,7 @@ impl Settings {
                 enabled: self.harness_ingest.enabled,
                 exclude: self.harness_ingest.exclude,
             },
+            spend_limits: self.spend_limits,
         })
     }
 }
@@ -263,31 +272,33 @@ fn validate_closed_shape(value: &serde_json::Value) -> Result<(), ConfigError> {
     let object = value
         .as_object()
         .ok_or_else(|| ConfigError::Decode("desired root must be an object".into()))?;
-    if let Some(unknown) = object.keys().find(|member| *member != "harness_ingest") {
+    if let Some(unknown) = object
+        .keys()
+        .find(|member| !matches!(member.as_str(), "harness_ingest" | "spend_limits"))
+    {
         return Err(ConfigError::UnknownMember(unknown.clone()));
     }
-    if object
-        .get("harness_ingest")
-        .is_some_and(|ingest| !ingest.is_object())
-    {
-        return Err(ConfigError::Decode(
-            "harness_ingest must be an object".into(),
-        ));
+    for member in ["harness_ingest", "spend_limits"] {
+        if object.get(member).is_some_and(|value| !value.is_object()) {
+            return Err(ConfigError::Decode(format!("{member} must be an object")));
+        }
     }
     Ok(())
 }
 
 pub(crate) fn canonicalize(config: AstrocyteConfig) -> Result<DesiredContent, ConfigError> {
     validate_config(&config)?;
-    let value =
+    let mut value =
         serde_json::to_value(&config).map_err(|error| ConfigError::Canonical(error.to_string()))?;
-    let canonical =
-        jcs_serialize(&value).map_err(|error| ConfigError::Canonical(format!("{error:?}")))?;
-    let content_hash =
-        canonical_hash(&value).map_err(|error| ConfigError::Canonical(format!("{error:?}")))?;
+    // The ledger's canonical encoder only accepts integers. Desired settings
+    // retain the submitted dollar fractions in sorted JSON instead.
+    value.sort_all_objects();
+    let canonical_bytes =
+        serde_json::to_vec(&value).map_err(|error| ConfigError::Canonical(error.to_string()))?;
+    let content_hash = format!("{:x}", Sha256::digest(&canonical_bytes));
     Ok(DesiredContent {
         config,
-        canonical_bytes: canonical.into_bytes(),
+        canonical_bytes,
         content_hash,
     })
 }
@@ -296,6 +307,7 @@ pub fn default_desired() -> DesiredContent {
     canonicalize(AstrocyteConfig {
         poll_interval_secs: PRODUCTION_POLL_INTERVAL_SECS,
         harness_ingest: HarnessIngest::all_on(),
+        spend_limits: SpendLimits::default(),
     })
     .expect("the default desired settings are valid")
 }

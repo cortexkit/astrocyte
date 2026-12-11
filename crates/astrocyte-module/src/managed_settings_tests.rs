@@ -40,6 +40,143 @@ fn stored_settings(handler: &AstrocyteHandler) -> (i64, i64, String) {
         .unwrap()
 }
 
+#[test]
+fn managed_config_spend_limits_reload_for_the_next_snapshot_and_survive_restart() {
+    use astrocyte_module::config::{AtLimit, LimitAmount, SpendLimits};
+
+    let assert_effective = |limits: &SpendLimits, expected, at_limit| {
+        let nanos = |amount: &Option<LimitAmount>| amount.as_ref().map(LimitAmount::nanos);
+        assert_eq!(
+            [
+                nanos(&limits.overall.day),
+                nanos(&limits.overall.month),
+                nanos(&limits.alfonso_default.day),
+                nanos(&limits.alfonso_default.month),
+                nanos(&limits.alfonso["agent"].day),
+                nanos(&limits.project["project"].day),
+                nanos(&limits.sign_in["credential"].month),
+            ],
+            expected
+        );
+        assert!(limits.alfonso["agent"].month.is_none());
+        assert_eq!(limits.at_limit, at_limit);
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let state = state::leased_test_state(&directory);
+    let before = state.desired_config();
+    assert_eq!(before.spend_limits, SpendLimits::default());
+    let limits = json!({
+        "overall": {"day_usd": 0.07, "month_usd": 19.99},
+        "alfonso_default": {"day_usd": 0.1_f64 + 0.2, "month_usd": 1_000_000},
+        "alfonso": {"agent": {"day_usd": 0}},
+        "project": {"project": {"day_usd": 0.001}},
+        "sign_in": {"credential": {"month_usd": 19.99}},
+        "at_limit": "card"
+    });
+    let expected = [
+        70_000_000,
+        19_990_000_000,
+        300_000_000,
+        1_000_000_000_000_000,
+        0,
+        0,
+        19_990_000_000,
+    ]
+    .map(Some);
+    managed_settings::apply(&state, json!({"spend_limits": limits})).unwrap();
+    let applied = state.desired_config();
+    assert_effective(&applied.spend_limits, expected, AtLimit::Card);
+    let canonical_bytes = state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT canonical_bytes FROM desired_config WHERE id=1",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let canonical: Value = serde_json::from_slice(&canonical_bytes).unwrap();
+    assert_eq!(canonical["spend_limits"], limits);
+    drop(state);
+
+    let state = state::leased_test_state(&directory);
+    astrocyte_module::hydrate_startup(&state);
+    assert_effective(
+        &state.desired_config().spend_limits,
+        expected,
+        AtLimit::Card,
+    );
+
+    managed_settings::apply(
+        &state,
+        json!({"spend_limits": {
+            "overall": {"day_usd": 1_000_000, "month_usd": 0},
+            "alfonso_default": {"day_usd": 0.001, "month_usd": 0.1_f64 + 0.2},
+            "alfonso": {"agent": {"day_usd": 19.99}},
+            "project": {"project": {"day_usd": 0.07}},
+            "sign_in": {"credential": {"month_usd": 0}}
+        }}),
+    )
+    .unwrap();
+    assert_effective(
+        &state.desired_config().spend_limits,
+        [
+            1_000_000_000_000_000,
+            0,
+            0,
+            300_000_000,
+            19_990_000_000,
+            70_000_000,
+            0,
+        ]
+        .map(Some),
+        AtLimit::Refuse,
+    );
+    managed_settings::apply(&state, json!({})).unwrap();
+    assert_eq!(state.desired_config(), before);
+}
+
+#[tokio::test]
+async fn managed_config_spend_limits_review_reports_a_live_user_change() {
+    let handler = handler();
+    let base = view(json!({"harness_ingest": {"enabled": true, "exclude": []}}));
+    let reply = handler
+        .config_review(ConfigReviewRequest::new(
+            base.generation,
+            vec![ConfigLayerSnapshot::file(
+                DEFAULT_MODULE_ID,
+                ConfigLayer::User,
+                "never-read-this-file.jsonc",
+                Some(br#"{"spend_limits":{"project":{"project":{"day_usd":0.001}}}}"#.to_vec()),
+            )],
+            Some(base),
+        ))
+        .await;
+    assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
+    let [field] = reply.fields.as_slice() else {
+        panic!("expected one spend limits change: {:?}", reply.fields);
+    };
+    let default = json!({"overall": {}, "alfonso_default": {}, "alfonso": {}, "project": {}, "sign_in": {}, "at_limit": "refuse"});
+    let mut candidate = default.clone();
+    candidate["project"] = json!({"project": {"day_usd": 0.001}});
+    let mut expected = subc_client_rs::config::FieldChange::new(
+        DEFAULT_MODULE_ID,
+        "/spend_limits",
+        RecordedValue::new(default),
+        RecordedValue::new(candidate),
+        ApplyKind::Live,
+    );
+    expected.new_source = Layer::User;
+    assert_eq!(*field, expected);
+    assert!(handler
+        .state
+        .desired_config()
+        .spend_limits
+        .project
+        .is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_config_apply_commits_and_updates_live_exclusion() {
     let handler = handler();

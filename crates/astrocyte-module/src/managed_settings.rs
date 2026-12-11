@@ -5,11 +5,13 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path, sync::OnceLock};
 use subc_client_rs::config::{
     ApplyKind, ConfigDeclareRequest, ConfigReviewRefusal, ConfigReviewReply, ConfigReviewRequest,
-    FieldChange, Layer, LayerValue, RecordedValue, Schema, ValidationContext,
+    FieldChange, Layer, LayerValue, RecordedValue,
 };
+use subc_config::{Schema, ValidationContext};
 
 const ENABLED: &str = "/harness_ingest/enabled";
 const EXCLUDE: &str = "/harness_ingest/exclude";
+const SPEND_LIMITS: &str = "/spend_limits";
 
 pub fn declaration() -> Option<ConfigDeclareRequest> {
     let home = cortexkit_store_types::resolve_config_home();
@@ -71,9 +73,83 @@ fn document() -> Value {
                         }
                     }
                 }
+            },
+            "spend_limits": {
+                "type": "object",
+                "title": "Spend limits",
+                "description": "Limit paid usage per local day or month.",
+                "unevaluatedProperties": false,
+                "properties": {
+                    "overall": period_limits("Overall limits", true),
+                    "alfonso_default": period_limits("Default Alfonso limits", true),
+                    "alfonso": scope_limits("Alfonso overrides", false),
+                    "project": scope_limits("Project limits", true),
+                    "sign_in": scope_limits("Sign-in limits", true),
+                    "at_limit": {
+                        "type": "string",
+                        "title": "At a spend limit",
+                        "description": "Refuse paid usage or ask for approval when it would exceed a limit.",
+                        "enum": ["refuse", "card"],
+                        "default": "refuse",
+                        "x-ck-apply": "live",
+                        "x-ck-layers": ["user"],
+                        "x-ck-bound": "raise_only",
+                        "x-ck-ordering": ["refuse", "card"],
+                        "x-ck-safety": {
+                            "open": {"value": "refuse", "line": "Refuse spending above the limit."},
+                            "balanced": {"value": "refuse", "line": "Refuse spending above the limit."},
+                            "careful": {"value": "refuse", "line": "Refuse spending above the limit."},
+                            "locked": {"value": "card", "line": "Ask for approval before spending above the limit."}
+                        }
+                    }
+                }
             }
         }
     })
+}
+
+fn scope_limits(title: &str, absent_is_loosest: bool) -> Value {
+    let mut schema = json!({
+        "type": "object",
+        "title": title,
+        "unevaluatedProperties": false,
+        "default": {},
+        "patternProperties": {".*": period_limits("Limits by period", absent_is_loosest)}
+    });
+    if absent_is_loosest {
+        schema["x-ck-absent"] = json!("loosest");
+    }
+    schema
+}
+
+fn period_limits(title: &str, absent_is_loosest: bool) -> Value {
+    let dollars = |title: &str, description: &str| {
+        json!({
+            "type": "number",
+            "title": title,
+            "description": description,
+            "minimum": 0,
+            "maximum": config::MAX_LIMIT_USD,
+            "x-ck-required": false,
+            "x-ck-apply": "live",
+            "x-ck-layers": ["user"],
+            "x-ck-bound": "lower_only"
+        })
+    };
+    let mut schema = json!({
+        "type": "object",
+        "title": title,
+        "unevaluatedProperties": false,
+        "properties": {
+            "day_usd": dollars("Daily limit", "Maximum paid usage in a local day, in US dollars."),
+            "month_usd": dollars("Monthly limit", "Maximum paid usage in a local month, in US dollars.")
+        }
+    });
+    // An absent override inherits the default, which may be tighter than a new value.
+    if absent_is_loosest {
+        schema["x-ck-absent"] = json!("loosest");
+    }
+    schema
 }
 
 fn schema() -> &'static Schema {
@@ -150,9 +226,16 @@ fn review_fields(
     config::decode_view(tuple.effective.clone()).map_err(|error| decode_refusal(&error))?;
 
     let base = request.base.as_ref();
+    let defaults = schema().defaults();
     let mut fields = Vec::new();
-    for path in [ENABLED, EXCLUDE] {
+    for path in [ENABLED, EXCLUDE, SPEND_LIMITS] {
         let old = base.and_then(|view| view.effective.pointer(path));
+        // Older approved views predate the optional limits.
+        let old = if path == SPEND_LIMITS {
+            old.or_else(|| defaults.pointer(path))
+        } else {
+            old
+        };
         let new = tuple.effective.pointer(path);
         let old_source = base.map_or(Layer::Default, |view| source(&view.sources, path));
         let new_source = source(&tuple.sources, path);
@@ -173,20 +256,148 @@ fn review_fields(
 }
 
 fn source(sources: &BTreeMap<String, Layer>, path: &str) -> Layer {
-    // Review reports a replacement array as one field even if the source map
-    // attributes each item, then falls back to the nearest attributed parent.
+    // A user-layer child makes the whole group a user edit, even if other
+    // children still have defaults.
     let prefix = format!("{path}/");
     sources
         .iter()
-        .find_map(|(key, layer)| key.starts_with(&prefix).then_some(*layer))
+        .find_map(|(key, layer)| {
+            (key.starts_with(&prefix) && *layer == Layer::User).then_some(*layer)
+        })
         .or_else(|| sources.get(path).copied())
-        .or_else(|| sources.get("/harness_ingest").copied())
+        .or_else(|| {
+            path.rsplit_once('/')
+                .and_then(|(parent, _)| sources.get(parent).copied())
+        })
         .unwrap_or(Layer::Default)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_config_spend_limits_schema_is_closed_and_checks_dollar_range() {
+        let schema = Schema::new(document()).unwrap();
+        let ctx = ValidationContext::new(config::DEFAULT_MODULE_ID, None);
+        let review = |limits| {
+            schema.review_tuple(
+                &[LayerValue::new(
+                    Layer::User,
+                    json!({"spend_limits": limits}),
+                )],
+                &ctx,
+            )
+        };
+        review(json!({"overall": {"day_usd": 0.001, "month_usd": 1_000_000}})).unwrap();
+        for value in [json!(-1), json!(1_000_000.01), json!(null)] {
+            assert_eq!(
+                review(json!({"overall": {"day_usd": value}}))
+                    .unwrap_err()
+                    .path,
+                "/spend_limits/overall/day_usd",
+            );
+        }
+        for (invalid, path) in [
+            (json!({"unknown": {}}), "/spend_limits/unknown"),
+            (
+                json!({"project": {"p": {"week_usd": 1}}}),
+                "/spend_limits/project/p/week_usd",
+            ),
+        ] {
+            assert_eq!(review(invalid).unwrap_err().path, path);
+        }
+
+        let doc = document();
+        let limits = &doc["properties"]["spend_limits"]["properties"];
+        let day = &limits["overall"]["properties"]["day_usd"];
+        assert_eq!(day["x-ck-apply"], "live");
+        assert_eq!(day["x-ck-layers"], json!(["user"]));
+        assert_eq!(day["x-ck-required"], false);
+        assert_eq!(day["x-ck-bound"], "lower_only");
+        assert!(day.get("multipleOf").is_none());
+        assert_eq!(limits["project"]["x-ck-absent"], "loosest");
+        assert_eq!(limits["sign_in"]["x-ck-absent"], "loosest");
+        assert!(limits["alfonso"].get("x-ck-absent").is_none());
+        for (level, expected) in [
+            ("open", "refuse"),
+            ("balanced", "refuse"),
+            ("careful", "refuse"),
+            ("locked", "card"),
+        ] {
+            assert_eq!(limits["at_limit"]["x-ck-safety"][level]["value"], expected);
+        }
+    }
+
+    #[test]
+    fn managed_config_spend_limits_use_the_pinned_tightening_classifier() {
+        let schema = Schema::new(document()).unwrap();
+        let ctx = ValidationContext::new(config::DEFAULT_MODULE_ID, None);
+        let effective = |limits| {
+            schema
+                .review_tuple(
+                    &[LayerValue::new(
+                        Layer::User,
+                        json!({"spend_limits": limits}),
+                    )],
+                    &ctx,
+                )
+                .unwrap()
+                .effective
+        };
+        let absent = effective(json!({}));
+        for scope in [
+            "overall",
+            "alfonso_default",
+            "alfonso",
+            "project",
+            "sign_in",
+        ] {
+            for period in ["day_usd", "month_usd"] {
+                let with_limit = |dollars| {
+                    let periods = json!({(period): dollars});
+                    let scope_value = if ["overall", "alfonso_default"].contains(&scope) {
+                        periods
+                    } else {
+                        json!({"test-id": periods})
+                    };
+                    effective(json!({(scope): scope_value}))
+                };
+                let ten = with_limit(10);
+                let nine = with_limit(9);
+                assert!(
+                    schema.permits_tightening(&ten, &nine),
+                    "lower {scope}/{period}"
+                );
+                assert!(
+                    !schema.permits_tightening(&nine, &ten),
+                    "raise {scope}/{period}"
+                );
+                assert!(
+                    !schema.permits_tightening(&ten, &absent),
+                    "remove {scope}/{period}"
+                );
+                assert_eq!(
+                    schema.permits_tightening(&absent, &ten),
+                    scope != "alfonso",
+                    "add {scope}/{period}"
+                );
+            }
+        }
+        for scope in ["alfonso", "project", "sign_in"] {
+            let day = effective(json!({(scope): {"test-id": {"day_usd": 10}}}));
+            let both = effective(json!({(scope): {"test-id": {"day_usd": 10, "month_usd": 100}}}));
+            assert_eq!(
+                schema.permits_tightening(&day, &both),
+                scope != "alfonso",
+                "add period to {scope}"
+            );
+            assert!(
+                !schema.permits_tightening(&both, &day),
+                "remove period from {scope}"
+            );
+        }
+    }
 
     #[test]
     fn managed_config_declaration_passes_the_schema_check_and_accepts_the_production_file() {

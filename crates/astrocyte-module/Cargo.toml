@@ -61,9 +61,10 @@ futures-util = { workspace = true }
 subc-protocol = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
 subc-transport = { workspace = true }
-# subc-client-rs links subc-control; naming it here holds it to the exact
-# workspace pin, so the wire crates move together.
+# subc-client-rs links subc-control and subc-config; name them here to
+# hold the wire crates to the exact workspace pins.
 subc-control = { workspace = true }
+subc-config = { workspace = true }
 subc-os = { workspace = true }
 # The shared serve helper owns the daemon connection (src/main.rs).
 subc-client-rs = { workspace = true }
@@ -72,6 +73,7 @@ fusiform-protocol = { workspace = true }
 # `watermark.get` uses the `log-read-watermark/v1` wire types from this dependency.
 cortexkit-role-llm-runner = { workspace = true }
 cortexkit-role-media = { workspace = true }
+cortexkit-role-budget = { workspace = true }
 # The live step feed's row identity for runner-announced steps
 # (`live_row_identity`).
 cortexkit-usage-steps = { workspace = true }

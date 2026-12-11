@@ -1272,11 +1272,12 @@ pub fn now_ms() -> i64 {
 }
 
 fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
-    let (generation, poll_interval_secs, ingest_column): (i64, i64, Option<String>) = conn
+    let (generation, poll_interval_secs, ingest_column, canonical_bytes):
+        (i64, i64, Option<String>, Vec<u8>) = conn
         .query_row(
-            "SELECT generation,poll_interval_secs,harness_ingest FROM desired_config WHERE id=1",
+            "SELECT generation,poll_interval_secs,harness_ingest,canonical_bytes FROM desired_config WHERE id=1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(|error| error.to_string())?;
     let poll_interval_secs = u64::try_from(poll_interval_secs)
@@ -1286,9 +1287,12 @@ fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
     }
     let harness_ingest = config::decode_harness_ingest_column(ingest_column.as_deref())
         .map_err(|error| error.to_string())?;
+    let spend_limits = config::decode_stored_spend_limits(&canonical_bytes)
+        .map_err(|error| format!("invalid stored spend limits: {error}"))?;
     let validated = config::canonicalize(AstrocyteConfig {
         poll_interval_secs,
         harness_ingest,
+        spend_limits,
     })
     .map_err(|error| error.to_string())?;
     Ok((

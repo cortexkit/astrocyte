@@ -2341,6 +2341,7 @@ mod loop_tests {
         let config = config::AstrocyteConfig {
             poll_interval_secs: 11,
             harness_ingest: config::HarnessIngest::all_on(),
+            spend_limits: config::SpendLimits::default(),
         };
 
         let capacity = configured_capacity(&state, &config, None).unwrap();
@@ -2463,6 +2464,7 @@ mod loop_tests {
         let desired = config::canonicalize(config::AstrocyteConfig {
             poll_interval_secs: 60,
             harness_ingest: config::HarnessIngest::all_on(),
+            spend_limits: config::SpendLimits::default(),
         })
         .unwrap();
 
