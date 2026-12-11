@@ -1,6 +1,7 @@
 use super::*;
 
 mod events;
+mod samples;
 use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
 use serde_json::Value;
 
@@ -77,6 +78,86 @@ fn budget_verdict_before_first_reconciliation_refuses_without_side_effects() {
     let granted = dispatch(&state, OP_VERDICT, params).unwrap();
     assert_eq!(granted["decision"], "allow");
     assert!(granted["hold_id"].is_string());
+}
+
+#[test]
+fn budget_zero_estimate_places_and_reopens_a_hold_over_the_limit_without_a_card_or_event() {
+    let state = test_state();
+    limits(&state, json!({"overall":{"day_usd":4},"at_limit":"card"}));
+    state.0.budget.published.write().unwrap().card_capabilities =
+        Some(cards::Capabilities::default());
+    let event = ingest(&state, "already-over-limit", NOW, "metered_api");
+    price(&state, &event);
+    state.reconcile_budget_at(NOW, zone("UTC"));
+
+    let opening = request("run", 0);
+    let grant = verdict(&state, opening.clone(), NOW);
+    let id = hold(&grant);
+    assert_eq!(verdict(&state, opening, NOW + 1), grant);
+    let release =
+        dispatch_with_clock(&state, OP_BUDGET_RELEASE, json!({"hold_id":id}), || NOW + 2).unwrap();
+    assert_eq!(release["released"], true);
+    let reopened_at = NOW + 3 * 60_000;
+    let reopened = verdict(&state, extension("reopen", 0, id), reopened_at);
+    assert_eq!(hold(&reopened), id);
+    assert_eq!(reopened["hold_expires_at_ms"], reopened_at + 30 * 60_000);
+
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.cards().is_empty());
+        assert!(ledger.events().is_empty());
+        assert_eq!(
+            ledger.holds.by_increment("reopen").unwrap().request_id(),
+            "run"
+        );
+    });
+    let status =
+        dispatch_with_clock(&state, "spend.limits.status", json!({}), || reopened_at).unwrap();
+    assert_eq!(status["overall"]["day"]["priced_nanos"], PRICE);
+    assert_eq!(status["overall"]["day"]["held_nanos"], 0);
+}
+
+#[test]
+fn budget_zero_estimate_can_open_before_reconciliation_but_a_paid_step_still_refuses() {
+    let state = test_state();
+    let opening = request("run", 0);
+    assert_eq!(
+        verdict(&state, opening.clone(), NOW),
+        json!({"decision":"allow"})
+    );
+    limits(&state, json!({"overall":{"day_usd":4}}));
+    assert!(state.budget_totals().is_none());
+    let grant = verdict(&state, opening.clone(), NOW);
+    let charged = extension("run:step-1", 1, hold(&grant));
+    assert_eq!(verdict(&state, charged, NOW + 1)["decision"], "refuse");
+    assert_eq!(verdict(&state, opening, NOW + 2), grant);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_increment("run:step-1").is_none());
+        assert!(ledger.cards().is_empty());
+        assert!(ledger.events().is_empty());
+    });
+}
+
+#[test]
+fn budget_zero_estimate_retry_does_not_grant_the_pending_paid_terms() {
+    let state = test_state();
+    limits(&state, json!({"overall":{"day_usd":0},"at_limit":"card"}));
+    state.0.budget.published.write().unwrap().card_capabilities =
+        Some(cards::Capabilities::default());
+    state.reconcile_budget_at(NOW, zone("UTC"));
+
+    let pending = verdict(&state, request("run", 1), NOW);
+    assert_eq!(pending["decision"], "pending");
+    hold(&verdict(&state, request("run", 0), NOW + 1));
+    let status = dispatch_with_clock(&state, "spend.limits.status", json!({}), || NOW + 1).unwrap();
+    assert_eq!(status["overall"]["day"]["held_nanos"], 0);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.events().len(), 1);
+        assert_eq!(ledger.cards().len(), 1);
+        assert_eq!(
+            ledger.cards()[pending["card_id"].as_str().unwrap()].state,
+            "abandoned"
+        );
+    });
 }
 
 #[test]
@@ -390,6 +471,81 @@ fn budget_verdict_places_a_hold_and_stages_a_refusal_while_the_store_is_unavaila
         );
     });
     assert!(state.flush_budget_mirror().unwrap());
+}
+
+#[test]
+fn budget_owner_latency_is_bounded_even_when_the_store_cannot_read_or_write() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::mpsc;
+
+    for (decision, mode, dollars) in [
+        ("allow", "refuse", 1),
+        ("refuse", "refuse", 6),
+        ("pending", "card", 6),
+    ] {
+        let state = test_state();
+        limits(&state, json!({"overall":{"day_usd":10}, "at_limit":mode}));
+        let event = ingest(&state, "seed", NOW, "metered_api");
+        price(&state, &event);
+        state.reconcile_budget_at(NOW, zone("UTC"));
+        state.0.budget.published.write().unwrap().card_capabilities =
+            Some(cards::Capabilities::default());
+        let StateStore::Direct(connection) = &state.0.store else {
+            unreachable!()
+        };
+        // Poison only the test store lock, so every read fails instead of blocking.
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let _guard = connection.lock().unwrap();
+            panic!("simulate a store that cannot read after reconciliation");
+        }))
+        .is_err());
+        assert_eq!(
+            state.with_conn(|_| Ok(())).unwrap_err(),
+            "store mutex poisoned"
+        );
+
+        let writer = state.0.writer.lock().unwrap();
+        let (ready, start) = mpsc::sync_channel(0);
+        let (sent, reply) = mpsc::channel();
+        let worker_state = state.clone();
+        let thread = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            let answer = verdict(&worker_state, request("latency-request", dollars), NOW);
+            let _ = sent.send(answer);
+        });
+        start.recv_timeout(HANG_GUARD).unwrap();
+        let result = reply.recv_timeout(Duration::from_millis(50));
+        drop(writer);
+        crate::test_support::join_within(thread, "the budget latency verdict");
+        let result = result
+            .unwrap_or_else(|error| panic!("{decision} did not answer within 50 ms: {error}"));
+        assert_eq!(result["decision"], decision);
+        state.with_budget_ledger(|ledger, _, _| match decision {
+            "allow" => assert_eq!(
+                ledger
+                    .holds
+                    .by_increment("latency-request")
+                    .unwrap()
+                    .hold_id(),
+                hold(&result)
+            ),
+            "refuse" | "pending" => {
+                assert_eq!(result["limit"]["spent_nanos"], PRICE);
+                assert_eq!(ledger.events().len(), 1);
+                assert_eq!(
+                    ledger.events().values().next().unwrap().request_id,
+                    "latency-request"
+                );
+                if decision == "pending" {
+                    assert_eq!(ledger.cards().len(), 1);
+                    assert!(ledger
+                        .cards()
+                        .contains_key(result["card_id"].as_str().unwrap()));
+                }
+            }
+            _ => unreachable!(),
+        });
+    }
 }
 
 #[test]

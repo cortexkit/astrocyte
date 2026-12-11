@@ -1,0 +1,1 @@
+{"code":"spend_limit_reached","message":"The configured spending limit was reached.","detail":{"limit":{"limit_nanos":1000000000,"period":"day","resets_at_ms":1800003600000,"scope":"overall","spent_nanos":1000000000}}}

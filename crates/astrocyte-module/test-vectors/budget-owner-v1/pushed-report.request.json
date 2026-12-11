@@ -1,0 +1,26 @@
+{
+  "method": "spend.event.ingest",
+  "params": {
+    "budget_request_id": "example-refused",
+    "charge_basis": "metered_api",
+    "measurements": [
+      {
+        "kind": "billed",
+        "quantity_exponent": 0,
+        "quantity_units": 12,
+        "role": "input",
+        "source": "example-meter",
+        "unit": "token"
+      }
+    ],
+    "model": "example-model",
+    "occurred_at_ms": 1767268928000,
+    "owner": {
+      "agent_id": "example-alfonso",
+      "project_id": "example-project"
+    },
+    "producer": "example-spender",
+    "producer_ref": "example-call",
+    "provider": "example-provider"
+  }
+}

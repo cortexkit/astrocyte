@@ -45,11 +45,13 @@ see [operations](operations.md).
   `usage.cache.steps`, `usage.runs.list` and `usage.runs.detail`. The manifest
   declares `flow-scopes/v1` and names these in `flow_operations`; the same list
   controls dispatch. Run reads retain their principal checks on flow routes.
-- Every other operation on a flow route is refused `flow_scopes_unsupported`
-  before dispatch, including every write and the principal-checked reads
+- Except for the two budget operations, every other operation on a flow route
+  is refused `flow_scopes_unsupported` before dispatch, including every ledger
+  write and the principal-checked reads
   `usage.steps.subscribe`, `usage.steps.read`, `usage.runs.subscribe` and `watermark.get`. Without a
   flow, the step feed admits only local apps and Callosum phones and desktops, and
-  `watermark.get` admits only `thalamus-harness`. Tests:
+  `watermark.get` admits only `thalamus-harness`. `budget.verdict` and
+  `budget.release` refuse flows with `not_permitted`. Tests:
   `manifest_provides_flow_scopes_and_exact_read_operations`,
   `a_flow_stamped_subscription_report_is_advertised_and_served`,
   `a_flow_stamped_route_may_call_only_declared_operations`,
@@ -71,15 +73,16 @@ Integer bounds are the Rust type's range. Tests:
 ## 2. Operations
 
 `PUBLIC_OPERATION_NAMES` is the closed list. An unknown method is refused
-`unknown_method`. Writes are serialized through one writer. Each read uses one
-snapshot on one of two read-only connections and neither waits for nor blocks
-ingest.
+`unknown_method`. Ledger writes are serialized through one writer. Reads that
+query the store use a snapshot on a read-only connection and neither wait for
+nor block ingest. Budget admission and release change in-memory state and
+persist it asynchronously.
 Test: `every_operation_name_reaches_its_own_handler`.
 
 | Operation | Kind | Request fields (required unless marked `?`) |
 |---|---|---|
-| `budget.verdict` | read | `project_root?`, `provider?`, `model?`, `est_cost_nanos?` |
-| `budget.release` | write | `hold_id` |
+| `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?` |
+| `budget.release` | admission | `hold_id` |
 | `spend.limits.status` | read | none |
 | `spend.limits.events` | read | `after?`, `limit?` |
 | `spend.limits.subscribe` | read, watch | none |
@@ -156,9 +159,24 @@ Records one usage event pushed by a peer. Required: `producer`,
 `unknown`). Optional strings: `producer_lineage`, `prior_event_ref`,
 `harness`, `project_root`, `session`, `run_ref`, `work_class`,
 `terminal_status`, `vendor_request_id`, `provider`, `model`, `account_ref`,
-`auth_selection`. Optional integers: `occurred_at_ms`, `emitted_at_ms`,
+`auth_selection`, `budget_request_id`. Optional integers: `occurred_at_ms`, `emitted_at_ms`,
 `attempt_ordinal`. `measurements` defaults to empty; each item has `role`,
 `unit`, `kind`, `source` and optional `quantity_units`, `quantity_exponent`.
+
+After budget admission, set `budget_request_id` to the request ID that placed
+the hold, not an extension ID or the returned `hold_id`. The optional `owner`
+object carries `agent_id` and/or `project_id`, both optional strings, from the
+pusher's daemon route stamp. Omit fields the pusher does not know. The hold's
+recorded owner takes precedence; for each dimension
+without a hold owner, the pushed stamp takes precedence over producer owner and
+attribution facts.
+
+Stamps and any hold link are recorded in the ingest transaction without
+changing the event payload or identity. For an otherwise identical redelivery,
+omitted stamps or the same stamps are accepted as duplicates; conflicting
+stamps on an already stamped event return `quarantined_redelivery`. Adding
+stamps on redelivery of an unstamped event is a duplicate and does not change
+ownership or create a link.
 
 Reply: `event_id`, `disposition`, `transitions_written`,
 `quarantine_evidence_written`, `waiting_for_target`. `disposition` is one of:
@@ -333,12 +351,6 @@ Tests: `a_recompute_supersedes_the_day_and_the_report_serves_it`,
 
 Reads never write. A refusal on a read is one of the codes below.
 
-- `budget.verdict`: `decision` (always `allow`), `consumed_nanos` (current
-  heads plus adjustments, by currency, filtered by the optional fields),
-  `est_cost_nanos` (echoed), `limit_nanos` and `remaining_nanos` (always
-  `null`), `uncertainty` (`unpriced_events`, `events_total`),
-  `uncertainty_scope` (`machine`). Test:
-  `only_the_charge_nothing_supersedes_counts_toward_verdict_and_total`.
 - `spend.report`: `totals`, `rows`, `undated`, `ingest_freshness`,
   `rate_staleness`, and `hierarchy_resolution` (`unavailable`) when grouped by
   `project`. `grouping` names are `provider`, `model`, `account`,
@@ -1408,12 +1420,75 @@ Samples, generated through the real handler and pinned by test, are in
 
 ### Spend limits
 
+Astrocyte advertises `budget/v1`. Limits count current USD charges for
+`metered_api` calls and counted reservations. Subscription-included calls do not
+count. Periods follow the computer's local time zone, including daylight saving.
+Only reserved module principals may call
+`budget.verdict` and `budget.release`; apps and flows are refused
+`not_permitted`. Bad budget params are refused `malformed`, with the bad
+member in `detail.field`.
+
+#### Admission and release
+
+`budget.verdict` requires `request_id` (1–128 printable ASCII characters,
+excluding space, unique on the computer), `kind` (`model`, `media`, `search`,
+`connector` or `embedding`) and `est_cost_nanos`. Money on this surface is
+integer USD nanodollars, from 0 to 2^53 − 1. Optional strings are `agent_id`
+(from the spender's daemon route stamp, not its caller's request body),
+`project_id`, `credential_id` (the paying sign-in), `decision_id` (for
+correlation), and `hold_id` (extend an existing hold under a new `request_id`).
+
+- `{"decision":"allow"}` permits spend without a reservation. When a hold
+  is placed or extended, the reply includes `hold_id` and `hold_expires_at_ms`.
+- `{"decision":"refuse","limit":…}` means do not spend. The `limit` is
+  the first crossed limit, with `scope` (`sign_in`, `alfonso`, `project` or
+  `overall`), `id` (omitted for overall), `period` (`day` or `month`),
+  `limit_nanos`, the amount already counted in `spent_nanos`, and `resets_at_ms`.
+  Limits are checked in that scope order (sign-ins in credential ID order),
+  day before month within each scope.
+- `{"decision":"pending","limit":…, "card_id":…}` means do not spend yet.
+  It requires `at_limit` set to `card` and Cingulate's
+  `card-requester-astrocyte/v1`; without that capability Astrocyte refuses
+  and reports degraded health. Retry with the same `request_id` for the card
+  outcome. If approved, a positive-estimate retry grants the original terms,
+  not any new amount.
+
+A granted placement or extension replays the same hold and its current expiry
+and adds nothing, even if the limit has since been removed. A refusal or an
+allow without a hold is checked again on retry. A pending retry on the same
+challenge uses the same card. A card denial, dismissal or timeout refuses that
+challenge without a new card until the limit value, mode or period changes; a
+retry that fits can still be allowed. Before the first totals for the current
+period are available, a limited request with a positive estimate refuses
+without recording a card or event.
+
+A zero estimate always allows and never creates a card or crossing event,
+even over a limit or before the first reconciliation. It replays an existing
+grant or, if a limit applies, places or reopens a hold with a zero increment.
+If no limit applies, it allows without a hold. Later paid extensions still
+have to pass the limit check.
+
+`budget.release` takes `hold_id` and returns `{"released":true}` for a known
+hold or `{"released":false}` otherwise. It abandons its open cards. A hold
+normally expires 30 minutes after its last grant; release shortens the remaining
+reservation to at most two minutes. A new granted extension can reopen a closed
+hold. The reservation is the granted estimates minus current matched priced
+spend, never below zero. A closed hold can still count as estimated spend while
+a matched metered call is unresolved and its budget period has not ended.
+
+For Model Runner, the run ID is the placement's `request_id`. Astrocyte matches
+Voice and Media usage and `spend.event.ingest` only by the explicit
+`budget_request_id`; records without it remain unmatched. A media job, call or
+stream ID is not a fallback match key.
+
+#### Status, events and watch
+
 Local apps, Callosum's paired app and phone routes, and reserved modules such
 as prefrontal may read spend limits. Flows can call only the status read of
 these three operations.
 
 - `spend.limits.status` returns `status_revision`, `time_zone` (the IANA name in
-  use), `at_limit`, `overall`, `alfonso_default`, `alfonso`, `project`,
+  use), `at_limit` (`refuse` or `card`), `overall`, `alfonso_default`, `alfonso`, `project`,
   `sign_in`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
   `overall` is a row; `alfonso`, `project` and `sign_in` map ids to rows. They
   cover configured limits and current-month spend, with sign-ins keyed by
@@ -1422,19 +1497,28 @@ these three operations.
   and `limit_nanos` if set. Alfonso periods also have `source` (`override`,
   `default` or `none`), and `alfonso_default` gives `day_nanos` and/or
   `month_nanos` when configured. Money is unsigned integer USD nanodollars.
+  `reached` means the amount counted meets the limit or a crossing event has
+  already occurred for that period and limit value. `mirror_lag_ms` is the age
+  of the oldest unflushed acknowledgement (zero if there is none).
 - `spend.limits.events` returns `{rows, through}`. `through` is the newest
   committed cursor, even when nothing is left in retention. Each row has
   `cursor`, `at_ms`, `limit` (the budget/v1 `SpendLimit`), `decision` (`refuse`
   or `pending`), `request_id`, `spender_module`, and `card_id`, `agent_id`
   and `project_id` when present. `after` is an exclusive opaque cursor; an
   older cursor reads from the oldest retained row. The default `limit` is
-  200 and the maximum is 1,000. Page from the last row's `cursor`, not
+  200 and the maximum is 1,000; zero or an invalid cursor returns
+  `invalid_request` and a limit above the maximum returns `range_too_large`.
+  The first crossing per scope, period and limit value records one event;
+  events are retained for 90 days. Page from the last row's `cursor`, not
   `through`, until caught up.
 - `spend.limits.subscribe` starts with `{status_revision, events_cursor}`.
   Further frames are at least five seconds apart. A burst ends with a frame
   carrying the newest values. Changes to status can advance `status_revision`
   without advancing `events_cursor`, which only tracks committed events.
   Re-read status and page events from the last cursor the client has read.
+
+Synthetic frame bodies for these operations and the pushed report are in
+`crates/astrocyte-module/test-vectors/budget-owner-v1/`.
 
 ## 5. Calls astrocyte makes
 
@@ -1524,8 +1608,31 @@ reads their stores and files directly; see [harness readers](harness-readers.md)
 
 ## 6. Not guaranteed
 
-- `budget.verdict` enforces no cap. Callers must not read `allow` as approval
-  of a budget.
+- Standalone adjustments do not count toward limits. Status differs from
+  `spend.report` by the net adjustments when comparing the same priced spend.
+- A hold pools its increments. An earlier step that exceeds its estimate
+  shrinks the reservation for later steps until they are priced.
+- A hold's full reservation counts toward every sign-in named by any of its
+  increments, even when the money will be charged to only one sign-in.
+- Thalamus-paid calls under a routing hold count both as priced spend and as
+  the hold's estimate until the hold closes. Schema 1 of the
+  [Thalamus payer store](harness-readers.md#thalamus-payer-facts) has no match key.
+- A pushed call dated in the future counts in that future period, not when
+  received.
+- Verdicts use the latest published totals, not a fresh store read. Committed
+  batches are usually reflected within about a second and in-place corrections
+  within 30 seconds; failed reconciliation keeps the last published totals.
+- A crash loses budget acknowledgements made after the last successful flush.
+- A committed match link still counts under its stored owner and sign-in if a
+  crash lost the hold itself. A later placement under that ID adopts the link
+  and its priced spend reduces the new reservation.
+- Closed holds that no longer count and whose last grant predates the previous
+  month are pruned; older links are pruned too. A verdict under a pruned ID can
+  place a new hold, and a late record for the pruned hold is unmatched if the
+  ID has not been placed again; spenders must not reuse IDs.
+- Cingulate deduplicates pending cards only. After an unknown filing outcome,
+  if a card settles between lookup and refile, one extra card may be visible;
+  the earlier answer wins.
 - A timed-out write has an unknown outcome. Clients must not retry a write
   blindly; `spend.correction.ingest` is the one write with a retry key.
 - Served writes carry no operator identity. The caller is whoever subc

@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use astrocyte_core::budget_holds::{Hold, HoldOwner, Increment, ReservationAmounts, ReservedSpend};
+use astrocyte_core::budget_holds::{
+    store::BudgetCard, Hold, HoldOwner, Increment, ReservationAmounts, ReservedSpend,
+};
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use astrocyte_core::verdict::project_spend;
 use cortexkit_role_budget::{
@@ -74,8 +76,10 @@ impl Published {
             request.credential_id.clone_from(&card.credential_id);
             request.agent_id.clone_from(&card.agent_id);
             request.project_id.clone_from(&card.project_id);
-            request.est_cost_nanos =
-                u64::try_from(card.estimated_nanos).map_err(|error| error.to_string())?;
+            if retry_estimate != 0 {
+                request.est_cost_nanos =
+                    u64::try_from(card.estimated_nanos).map_err(|error| error.to_string())?;
+            }
             self.ledger.holds.by_request(&card.hold_request_id)
         } else {
             request
@@ -102,6 +106,12 @@ impl Published {
             return Ok(Verdict::allow());
         };
 
+        let hold_id = existing.map(|hold| hold.hold_id().to_owned());
+        // Opening a hold without spending does not need current totals or approval.
+        if retry_estimate == 0 {
+            return self.grant_increment(request, owner, hold_id, active, now);
+        }
+
         let totals = self.totals.as_deref().filter(|totals| {
             (totals.periods.day.start_ms..totals.periods.day.resets_at_ms).contains(&now)
         });
@@ -118,7 +128,6 @@ impl Published {
         let placement = existing
             .map_or(request.request_id.as_str(), Hold::request_id)
             .to_owned();
-        let hold_id = existing.map(|hold| hold.hold_id().to_owned());
         let record = |ledger: &mut BudgetLedger, reply| {
             ledger.stage_verdict_event(
                 &reply,
@@ -193,6 +202,17 @@ impl Published {
                 }
             }
         }
+        self.grant_increment(request, owner, hold_id, active, now)
+    }
+
+    fn grant_increment(
+        &mut self,
+        request: VerdictRequest,
+        owner: HoldOwner,
+        hold_id: Option<String>,
+        active: Option<BudgetCard>,
+        now: i64,
+    ) -> Result<Verdict, String> {
         let increment = Increment {
             request_id: request.request_id,
             estimated_nanos: i64::try_from(request.est_cost_nanos)
@@ -207,6 +227,7 @@ impl Published {
             self.ledger.holds.place(id, owner, increment)?
         };
         let reply = granted(hold);
+        let placement = hold.request_id().to_owned();
         self.ledger.stage_hold(&placement, now);
         if let Some(card) = active {
             self.ledger.abandon_card(card, now);

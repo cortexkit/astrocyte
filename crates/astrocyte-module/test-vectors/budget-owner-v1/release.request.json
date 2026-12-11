@@ -1,0 +1,6 @@
+{
+  "method": "budget.release",
+  "params": {
+    "hold_id": "example-hold"
+  }
+}

@@ -9,6 +9,8 @@ use subc_protocol::{Flags, Frame, Priority};
 
 #[path = "colliculus_source/feed_identity_tests.rs"]
 mod feed_identity;
+#[path = "colliculus_source/spend_limit_tests.rs"]
+mod spend_limit;
 
 type Reply = Arc<dyn Fn(&Value) -> (FrameType, Value) + Send + Sync>;
 type ByteReply = Arc<dyn Fn(&Value) -> (FrameType, Vec<u8>) + Send + Sync>;
@@ -1508,4 +1510,80 @@ fn colliculus_caller_samples_record_every_call_with_its_caller() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn media_budget_usage_links_only_the_explicit_request_id() {
+    let record: Value =
+        serde_json::from_str(include_str!("../test-vectors/media-v1/budget-usage.json")).unwrap();
+    let mut unmatched = record.clone();
+    unmatched["record_id"] = json!("usage-without-budget-request");
+    unmatched
+        .as_object_mut()
+        .unwrap()
+        .remove("budget_request_id");
+
+    let state = test_state();
+    let mut config = state.desired_config();
+    config.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":10}})).unwrap();
+    state.publish_desired(config, 1);
+    state.reconcile_budget();
+    for request_id in [&record["budget_request_id"], &record["call_id"]] {
+        let reply = crate::ops::budget_verdict_for_module(
+            &state,
+            &json!({"request_id":request_id,"kind":"media","est_cost_nanos":1_000_000_000,
+                "agent_id":"example-agent","project_id":"example-project"}),
+            SOURCE_KEY,
+        )
+        .unwrap();
+        assert!(reply["hold_id"].is_string(), "{reply}");
+    }
+
+    let peer = Peer::start(fixed_page(vec![
+        json!({"seq":1,"record":record}),
+        json!({"seq":2,"record":unmatched}),
+    ]));
+    tick(&state, &peer.source());
+
+    assert_eq!(count(&state, "usage_event"), 2);
+    assert_eq!(count(&state, "set_aside_record"), 0);
+    assert_eq!(count(&state, "budget_event_link"), 1);
+    let linked: (String, String, String, String) = state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT e.producer_ref, l.request_id, l.agent_id, l.project_id
+                 FROM budget_event_link l JOIN usage_event e ON e.event_key=l.event_id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        linked,
+        (
+            "usage-budgeted-call".into(),
+            "example-media:92d115b5-1bc7-4af6-bfd7-9f2d578025ac".into(),
+            "example-agent".into(),
+            "example-project".into(),
+        )
+    );
+}
+
+#[test]
+fn media_realtime_spend_limit_sample_keeps_terminal_details() {
+    use cortexkit_role_media::realtime::{check_watch_event, CallEndedAnswer, WatchEvent};
+
+    let sample: Value = serde_json::from_str(include_str!(
+        "../test-vectors/media-v1/realtime-spend-limit.json"
+    ))
+    .unwrap();
+    let event: WatchEvent = serde_json::from_value(sample["ended_event"].clone()).unwrap();
+    let answer: CallEndedAnswer = serde_json::from_value(sample["ended_answer"].clone()).unwrap();
+    check_watch_event(&event).unwrap();
+    assert_eq!(serde_json::to_value(event).unwrap(), sample["ended_event"]);
+    assert_eq!(
+        serde_json::to_value(answer).unwrap(),
+        sample["ended_answer"]
+    );
 }

@@ -506,6 +506,14 @@ impl ColliculusSource {
                             Ok(Some((event, media))) => {
                                 let outcome = record_media_event_in_tx(tx, &event, &media, now)
                                     .map_err(|error| format!("record media event: {error:?}"))?;
+                                state
+                                    .link_budget_event(
+                                        tx,
+                                        &outcome,
+                                        record.budget_request_id.as_deref(),
+                                        now,
+                                    )
+                                    .map_err(|error| format!("link media budget event: {error}"))?;
                                 quarantined |=
                                     outcome.disposition == RecordDisposition::QuarantinedRedelivery;
                             }

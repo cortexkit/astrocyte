@@ -1,0 +1,7 @@
+{
+  "method": "spend.limits.events",
+  "params": {
+    "after": "c0",
+    "limit": 10
+  }
+}

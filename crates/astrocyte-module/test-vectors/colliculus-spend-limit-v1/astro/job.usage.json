@@ -1,0 +1,25 @@
+{
+  "auth_method": "api_key",
+  "budget_request_id": "colliculus-00000000-0000-4000-8000-000000000101",
+  "charge_basis": "vendor",
+  "credential_ref": "fixture-credential",
+  "decision_id": "fixture-decision",
+  "finished_at_ms": 0,
+  "job_id": "example-job",
+  "measurements": [
+    {
+      "measure": "billed",
+      "quantity": "1",
+      "role": "input_audio",
+      "source": "vendor_reply",
+      "unit": "second"
+    }
+  ],
+  "model": "fixture-model",
+  "principal": "alice",
+  "provider": "fixture",
+  "record_id": "example-job/1",
+  "selectors": {},
+  "started_at_ms": 0,
+  "status": "done"
+}

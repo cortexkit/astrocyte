@@ -1,0 +1,3 @@
+{"method":"budget.verdict","params":{"decision_id":"invented-decision","est_cost_nanos":6000000,"kind":"media","request_id":"colliculus-00000000-0000-4000-8000-000000000103"}}
+{"method":"budget.verdict","params":{"credential_id":"invented-credential","decision_id":"invented-decision","est_cost_nanos":6000000,"hold_id":"example-stream-hold","kind":"media","request_id":"colliculus-00000000-0000-4000-8000-000000000103:minute-1"}}
+{"method":"budget.release","params":{"hold_id":"example-stream-hold"}}

@@ -1,0 +1,29 @@
+{
+  "auth_method": "api_key",
+  "budget_request_id": "colliculus-00000000-0000-4000-8000-000000000104",
+  "call_id": "invented-call",
+  "caller": {
+    "agent_id": "invented-agent",
+    "device": null
+  },
+  "charge_basis": "vendor",
+  "credential_ref": "invented-credential",
+  "decision_id": "invented-decision",
+  "finished_at_ms": 61000,
+  "measurements": [
+    {
+      "measure": "billed",
+      "quantity": "18.75",
+      "role": "input_audio",
+      "source": "vendor_reply",
+      "unit": "second"
+    }
+  ],
+  "model": "gpt-live-transcribe",
+  "principal": "reader",
+  "provider": "openai",
+  "record_id": "call:5b862f5e26ceb512ad86ec71468187693e4ab86ae5d2d3a509cba679fe292d81",
+  "selectors": {},
+  "started_at_ms": 1000,
+  "status": "ended"
+}

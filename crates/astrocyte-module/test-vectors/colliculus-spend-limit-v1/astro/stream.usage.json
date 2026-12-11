@@ -1,0 +1,25 @@
+{
+  "auth_method": "api_key",
+  "budget_request_id": "colliculus-00000000-0000-4000-8000-000000000103",
+  "charge_basis": "vendor",
+  "credential_ref": "invented-credential",
+  "decision_id": "invented-decision",
+  "finished_at_ms": 61000,
+  "measurements": [
+    {
+      "measure": "billed",
+      "quantity": "1.25",
+      "role": "input_audio",
+      "source": "vendor_reply",
+      "unit": "second"
+    }
+  ],
+  "model": "gpt-live-transcribe",
+  "principal": "direct",
+  "provider": "openai",
+  "record_id": "example-stream-usage",
+  "selectors": {},
+  "started_at_ms": 1000,
+  "status": "done",
+  "stream_id": "dictation café"
+}

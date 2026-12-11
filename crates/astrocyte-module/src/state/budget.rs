@@ -286,6 +286,11 @@ impl SharedState {
         self.reconcile_budget_at(now_ms(), BudgetTimezone::system());
     }
 
+    #[cfg(test)]
+    pub(crate) fn reconcile_budget_in_utc_for_test(&self, now: i64) {
+        self.reconcile_budget_at(now, BudgetTimezone::Local("UTC".parse().unwrap()));
+    }
+
     fn reconcile_budget_at(&self, now: i64, zone: BudgetTimezone) {
         self.reconcile_budget_inner(now, zone, false);
     }

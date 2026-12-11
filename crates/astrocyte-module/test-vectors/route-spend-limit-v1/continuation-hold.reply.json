@@ -1,0 +1,1 @@
+{"result":{"detail":{"limit":{"limit_nanos":1000000000,"period":"day","resets_at_ms":1800003600000,"scope":"overall","spent_nanos":1000000000}},"kind":"hold","routing_code":"spend_limit_reached","until_ms":1800003600000}}

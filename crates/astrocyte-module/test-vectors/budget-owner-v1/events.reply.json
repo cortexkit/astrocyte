@@ -1,0 +1,38 @@
+{
+  "result": {
+    "rows": [
+      {
+        "at_ms": 1767268804000,
+        "cursor": "c1",
+        "decision": "refuse",
+        "limit": {
+          "limit_nanos": 10000000000,
+          "period": "day",
+          "resets_at_ms": 1767312000000,
+          "scope": "overall",
+          "spent_nanos": 9000000000
+        },
+        "request_id": "example-refused",
+        "spender_module": "unknown"
+      },
+      {
+        "agent_id": "example-alfonso",
+        "at_ms": 1767268805000,
+        "card_id": "example-card",
+        "cursor": "c2",
+        "decision": "pending",
+        "limit": {
+          "limit_nanos": 11000000000,
+          "period": "day",
+          "resets_at_ms": 1767312000000,
+          "scope": "overall",
+          "spent_nanos": 9000000000
+        },
+        "project_id": "example-project",
+        "request_id": "example-challenge",
+        "spender_module": "unknown"
+      }
+    ],
+    "through": "c2"
+  }
+}

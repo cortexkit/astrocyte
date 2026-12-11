@@ -1,0 +1,11 @@
+{
+  "method": "budget.verdict",
+  "params": {
+    "agent_id": "example-alfonso",
+    "credential_id": "example-sign-in",
+    "est_cost_nanos": 7000000000,
+    "kind": "model",
+    "project_id": "example-project",
+    "request_id": "example-run"
+  }
+}

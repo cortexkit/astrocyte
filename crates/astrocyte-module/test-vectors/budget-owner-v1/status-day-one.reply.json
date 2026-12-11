@@ -1,0 +1,88 @@
+{
+  "result": {
+    "alfonso": {
+      "example-alfonso": {
+        "day": {
+          "estimated_nanos": 0,
+          "held_nanos": 7000000000,
+          "limit_nanos": 20000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1767312000000,
+          "source": "default"
+        },
+        "month": {
+          "estimated_nanos": 0,
+          "held_nanos": 7000000000,
+          "limit_nanos": 25000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1769904000000,
+          "source": "override"
+        }
+      }
+    },
+    "alfonso_default": {
+      "day_nanos": 20000000000
+    },
+    "at_limit": "refuse",
+    "mirror_lag_ms": 1000,
+    "overall": {
+      "day": {
+        "estimated_nanos": 0,
+        "held_nanos": 7000000000,
+        "limit_nanos": 10000000000,
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1767312000000
+      },
+      "month": {
+        "estimated_nanos": 0,
+        "held_nanos": 7000000000,
+        "limit_nanos": 30000000000,
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1769904000000
+      }
+    },
+    "project": {
+      "example-project": {
+        "day": {
+          "estimated_nanos": 0,
+          "held_nanos": 7000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1767312000000
+        },
+        "month": {
+          "estimated_nanos": 0,
+          "held_nanos": 7000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1769904000000
+        }
+      }
+    },
+    "sign_in": {
+      "example-sign-in": {
+        "day": {
+          "estimated_nanos": 0,
+          "held_nanos": 7000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1767312000000
+        },
+        "month": {
+          "estimated_nanos": 0,
+          "held_nanos": 7000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1769904000000
+        }
+      }
+    },
+    "status_revision": 1767268801000,
+    "time_zone": "UTC",
+    "unresolved_unmatched_metered_calls": 0
+  }
+}
