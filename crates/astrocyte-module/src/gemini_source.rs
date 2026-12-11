@@ -514,6 +514,8 @@ fn map_call(call: GeminiCall) -> Result<EventRecordRequest, String> {
         account_ref: None,
         auth_selection: None,
         resolved_credential: None,
+        budget_request_id: None,
+        owner: None,
         charge_basis_mapping_version: None,
         charge_basis_overrides: None,
         // No recording says how Gemini CLI authenticated.

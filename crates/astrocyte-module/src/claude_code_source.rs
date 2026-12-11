@@ -656,6 +656,8 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
         account_ref: None,
         auth_selection: None,
         resolved_credential: None,
+        budget_request_id: None,
+        owner: None,
         charge_basis_mapping_version: None,
         charge_basis_overrides: None,
         // Nothing in a transcript says who paid for the call.
@@ -1423,6 +1425,8 @@ mod tests {
                         account_ref: None,
                         auth_selection: None,
                         resolved_credential: None,
+                        budget_request_id: None,
+                        owner: None,
                         charge_basis_mapping_version: None,
                         charge_basis_overrides: None,
                         charge_basis: ChargeBasis::Unknown,

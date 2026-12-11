@@ -135,6 +135,8 @@ pub(super) fn record(steps: &[Step<'_>], state: &SharedState) {
             account_ref: None,
             auth_selection: None,
             resolved_credential: None,
+            budget_request_id: None,
+            owner: None,
             charge_basis: ChargeBasis::Unknown,
             charge_basis_mapping_version: None,
             charge_basis_overrides: None,

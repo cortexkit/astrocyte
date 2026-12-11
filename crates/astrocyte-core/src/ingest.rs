@@ -14,6 +14,9 @@ use serde_json::json;
 use crate::canon::{canonical_hash, jcs_serialize, CanonError};
 use crate::fact::{event_id, ChargeBasis};
 
+mod budget_stamp;
+pub use budget_stamp::EventOwner;
+
 #[derive(Debug)]
 pub enum IngestError {
     Store(rusqlite::Error),
@@ -167,6 +170,16 @@ pub struct EventRecordRequest {
     pub charge_basis_overrides: Option<String>,
     #[serde(default)]
     pub measurements: Vec<MeasurementInput>,
+    /// The budget admission this push names. Not part of the recorded usage fact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_request_id: Option<String>,
+    /// Owner fields supplied by the pusher, kept separately from usage facts.
+    #[serde(
+        default,
+        deserialize_with = "budget_stamp::deserialize_owner",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub owner: Option<EventOwner>,
     /// Diagnostic detail a harness reader keeps beside the event, stored in
     /// `step_detail` rather than in `usage_event`. It is not part of the
     /// event's payload: redelivery never compares it, so a reader that starts
@@ -563,7 +576,17 @@ fn record_event_with_facts_in_tx(
     if let Some((stored_event_id, stored_event_key, stored_payload)) =
         load_event_payload(tx, request, media.is_some())?
     {
-        if stored_payload.restated_by(request, media) {
+        if !stored_payload.restated_by(request, media) {
+            let incoming_payload = canonical_incoming_payload(request, media)?;
+            record_rejected_delivery_in_tx(
+                tx,
+                stored_event_key,
+                &incoming_payload,
+                recorded_at_ms,
+            )?;
+        } else if delivery != DeliveryPath::Pushed
+            || !budget_stamp::contradicts(tx, stored_event_key, request)?
+        {
             // An exact re-read may give an event recorded before its reader
             // kept this detail the row it lacks. It never changes a row.
             if record_step_detail(tx, &stored_event_id, &request.step_detail)? {
@@ -591,8 +614,6 @@ fn record_event_with_facts_in_tx(
                 waiting_for_target: false,
             });
         }
-        let incoming_payload = canonical_incoming_payload(request, media)?;
-        record_rejected_delivery_in_tx(tx, stored_event_key, &incoming_payload, recorded_at_ms)?;
         return Ok(EventRecordOutcome {
             event_id: stored_event_id,
             disposition: RecordDisposition::QuarantinedRedelivery,
@@ -604,6 +625,9 @@ fn record_event_with_facts_in_tx(
 
     let local_event_id =
         insert_event(tx, request, recorded_at_ms, media.map(|media| &media.facts))?;
+    if delivery == DeliveryPath::Pushed {
+        budget_stamp::insert(tx, &local_event_id, request)?;
+    }
     if let Some(caller) = media.and_then(|media| media.caller.as_ref()) {
         crate::media::insert_caller(tx, &local_event_id, caller)?;
     }
@@ -1435,6 +1459,8 @@ mod tests {
             account_ref: Some("account-a".into()),
             auth_selection: None,
             resolved_credential: None,
+            budget_request_id: None,
+            owner: None,
             charge_basis: ChargeBasis::MeteredApi,
             charge_basis_mapping_version: None,
             charge_basis_overrides: None,

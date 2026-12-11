@@ -600,6 +600,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 81,
         statements: migrations::v80_v99::V81,
     },
+    Migration {
+        version: 82,
+        statements: migrations::v80_v99::V82,
+    },
 ];
 
 #[cfg(test)]
@@ -1011,6 +1015,84 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.migrate("astrocyte", through_v81).unwrap().applied, 0);
+    }
+
+    #[test]
+    fn budget_stamp_schema_v82_migrates_existing_facts_without_backfill() {
+        use crate::ingest::{
+            record_event_in_tx, DeliveryPath, EventRecordOutcome, EventRecordRequest,
+            RecordDisposition,
+        };
+
+        let (_directory, store) = migration_store();
+        let before = &MIGRATIONS[..81];
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 81);
+        let push = |producer_ref: &str, charge_basis: &str, occurred_at_ms: Option<i64>| {
+            serde_json::from_value::<EventRecordRequest>(serde_json::json!({
+                "producer":"fixture", "producer_ref":producer_ref, "charge_basis":charge_basis,
+                "occurred_at_ms":occurred_at_ms,
+                "measurements":[{"role":"input", "unit":"token", "kind":"billed",
+                    "source":"fixture", "quantity_units":3, "quantity_exponent":0}]
+            }))
+            .unwrap()
+        };
+        let dated = push("dated", "metered_api", Some(10));
+        let recorded = store
+            .with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                let dated = record_event_in_tx(&tx, &dated, 20, DeliveryPath::Pushed).unwrap();
+                record_event_in_tx(
+                    &tx,
+                    &push("undated", "metered_api", None),
+                    21,
+                    DeliveryPath::Pushed,
+                )
+                .unwrap();
+                record_event_in_tx(
+                    &tx,
+                    &push("subscription", "subscription_included", None),
+                    22,
+                    DeliveryPath::Pushed,
+                )
+                .unwrap();
+                tx.commit()?;
+                Ok(dated)
+            })
+            .unwrap();
+        let facts = |conn: &Connection| {
+            ["usage_event", "measurement", "priced_charge"].map(|table| table_rows(conn, table))
+        };
+        let before = store.with_conn(|conn| Ok(facts(conn))).unwrap();
+
+        let outcome = store.migrate("astrocyte", MIGRATIONS).unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, 82));
+        store.with_conn(|conn| {
+            let mut payload = serde_json::to_value(&dated).unwrap();
+            payload["budget_request_id"] = serde_json::json!("req-1");
+            payload["owner"] = serde_json::json!({"agent_id":"agent-1"});
+            let stamped = serde_json::from_value(payload).unwrap();
+            let tx = conn.unchecked_transaction()?;
+            assert_eq!(
+                record_event_in_tx(&tx, &stamped, 30, DeliveryPath::Pushed).unwrap(),
+                EventRecordOutcome { disposition: RecordDisposition::ExactRedelivery, ..recorded }
+            );
+            tx.commit()?;
+            assert_eq!(facts(conn), before);
+
+            let scan = |sql: &str| -> rusqlite::Result<Vec<String>> {
+                conn.prepare(sql)?.query_map([], |row| row.get(0))?.collect()
+            };
+            assert_eq!(scan("SELECT producer_ref FROM usage_event INDEXED BY usage_event_budget_occurred
+                WHERE charge_basis='metered_api' AND occurred_at_ms BETWEEN 10 AND 30")?, ["dated"]);
+            assert_eq!(scan("SELECT producer_ref FROM usage_event INDEXED BY usage_event_budget_undated_recorded
+                WHERE charge_basis='metered_api' AND occurred_at_ms IS NULL AND recorded_at_ms BETWEEN 10 AND 30")?, ["undated"]);
+            for table in ["budget_event_stamp", "budget_event_link", "budget_hold", "budget_increment", "budget_card", "spend_limit_event"] {
+                let rows: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))?;
+                assert_eq!(rows, 0, "{table}");
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(store.migrate("astrocyte", MIGRATIONS).unwrap().applied, 0);
     }
 
     fn migration_store() -> (TempStoreDirectory, SqliteStore) {
@@ -2709,6 +2791,8 @@ mod tests {
             account_ref: event.account_ref,
             auth_selection: event.auth_selection,
             resolved_credential: None,
+            budget_request_id: None,
+            owner: None,
             charge_basis: event.charge_basis,
             charge_basis_mapping_version: None,
             charge_basis_overrides: None,

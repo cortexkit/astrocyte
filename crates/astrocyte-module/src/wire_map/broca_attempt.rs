@@ -105,6 +105,8 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
                 account_ref: wire.account_ref.clone(),
                 auth_selection: Some(wire.auth_selection.clone()),
                 resolved_credential: wire.resolved_credential_id.clone(),
+                budget_request_id: None,
+                owner: None,
                 charge_basis: wire.charge_basis,
                 charge_basis_mapping_version: wire.charge_basis_mapping_version,
                 charge_basis_overrides: wire.charge_basis_overrides.clone(),

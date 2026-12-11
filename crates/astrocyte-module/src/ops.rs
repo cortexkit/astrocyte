@@ -240,6 +240,16 @@ fn operation_params_schema(name: &str) -> Value {
                 "account_ref": optional_string,
                 "auth_selection": optional_string,
                 "charge_basis": charge_basis,
+                "budget_request_id": optional_string,
+                "owner": {
+                    "oneOf": [
+                        closed_object(&[], json!({
+                            "agent_id": optional_string,
+                            "project_id": optional_string,
+                        })),
+                        {"type": "null"},
+                    ],
+                },
                 "measurements": {
                     "type": "array",
                     "items": closed_object(
@@ -1187,6 +1197,10 @@ pub(crate) fn map_report_error(error: ReportError) -> (String, String) {
 }
 
 #[cfg(test)]
+#[path = "ops_budget_stamp_tests.rs"]
+mod ops_budget_stamp_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
@@ -1844,6 +1858,7 @@ mod tests {
                         "attempt_ordinal": 4_294_967_295_u32, "vendor_request_id": "v",
                         "provider": "openai", "model": "gpt", "account_ref": "a",
                         "auth_selection": "key", "charge_basis": "subscription_included",
+                        "budget_request_id": "req-a", "owner": {"agent_id": "agent-a", "project_id": "project-a"},
                         "measurements": [
                             {"role": "input", "unit": "token", "kind": "raw", "source": "usage",
                              "quantity_units": 1, "quantity_exponent": -2_147_483_648_i32},
@@ -1859,6 +1874,7 @@ mod tests {
                         "occurred_at_ms": null, "emitted_at_ms": null, "terminal_status": null,
                         "attempt_ordinal": null, "vendor_request_id": null, "provider": null,
                         "model": null, "account_ref": null, "auth_selection": null,
+                        "budget_request_id": null, "owner": null,
                         "charge_basis": "unknown", "measurements": []
                     }),
                 ],
@@ -2055,7 +2071,7 @@ mod tests {
     /// Checks `value` against the subset of JSON Schema the operation schemas
     /// use. Any other keyword panics rather than being skipped, so a schema can
     /// never pass here only because this checker ignored part of it.
-    fn schema_accepts(schema: &Value, value: &Value) -> Result<(), String> {
+    pub(super) fn schema_accepts(schema: &Value, value: &Value) -> Result<(), String> {
         let schema = schema.as_object().expect("a schema is an object");
         for keyword in schema.keys() {
             assert!(
