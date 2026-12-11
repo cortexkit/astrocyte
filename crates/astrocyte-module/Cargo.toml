@@ -62,7 +62,7 @@ subc-protocol = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
 subc-transport = { workspace = true }
 # subc-client-rs links subc-control and subc-config; name them here to
-# hold the wire crates to the exact workspace pins.
+# hold these dependencies to the exact workspace pins.
 subc-control = { workspace = true }
 subc-config = { workspace = true }
 subc-os = { workspace = true }

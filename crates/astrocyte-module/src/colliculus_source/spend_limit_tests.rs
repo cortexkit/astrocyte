@@ -217,7 +217,7 @@ fn colliculus_spend_limit_call_samples_extend_and_link_with_or_without_an_alfons
         &record,
         Some("invented-credential"),
     );
-    // The pinned call has a caller agent even though the hold did not name one.
+    // The call's usage record names a caller agent even though the hold did not.
     assert_priced_scopes(&state, 150_000_000, Some("invented-agent"));
 
     let (state, placement, _) = replay("call", requests);

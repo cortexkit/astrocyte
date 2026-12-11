@@ -276,7 +276,7 @@ impl RowSpend<'_> {
                         .and_then(wire_amount)
                         .unwrap_or(MAX_NANOS);
                     let mut limit = SpendLimit::new(
-                        scope,
+                        scope.clone(),
                         kind,
                         cap,
                         counted,

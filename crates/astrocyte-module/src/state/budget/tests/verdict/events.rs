@@ -365,7 +365,7 @@ fn budget_limit_events_retry_replaces_an_unflushed_event_lost_in_a_crash() {
         state.with_budget_ledger(|ledger, _, _| ledger.events().len()),
         1
     );
-    drop(state); // The verdict was acknowledged, but its event was not flushed.
+    drop(state); // The verdict was returned, but its event was not flushed.
 
     let state = leased_test_state(&directory);
     set_day_limit(&state, 10);

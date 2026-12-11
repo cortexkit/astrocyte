@@ -37,7 +37,7 @@ see [operations](operations.md).
 - A request whose handler panics is refused `internal`, and the module then
   stops with a non-zero exit, because a panic may have left shared state
   broken. Test: `handler_panic_replies_before_serving_ends_with_nonzero_exit`.
-- A route opened by an approved subc flow (work that runs for its owner without
+- A route opened by an approved flow (work that runs for its owner without
   the owner present) may call exactly these reads: `spend.limits.status`,
   `spend.report`, `spend.subscription.report`, `spend.workclass.report`,
   `spend.ledger.coverage`, `spend.charge.explain`, `spend.reconcile`,

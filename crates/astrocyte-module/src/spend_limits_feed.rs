@@ -112,6 +112,7 @@ fn event_row((cursor, event): (i64, LimitEvent)) -> Result<EventRow, String> {
             .filter(|&nanos| nanos <= MAX_NANOS)
             .ok_or_else(|| "stored spend limit event is outside the budget money range".to_string())
     };
+    let overall = scope == Scope::Overall;
     let mut limit = SpendLimit::new(
         scope,
         period,
@@ -119,7 +120,7 @@ fn event_row((cursor, event): (i64, LimitEvent)) -> Result<EventRow, String> {
         money(event.spent_nanos)?,
         u64::try_from(event.resets_at_ms).map_err(|error| error.to_string())?,
     );
-    if scope != Scope::Overall {
+    if !overall {
         limit = limit.with_id(event.limit.scope_id);
     }
     Ok(EventRow {
