@@ -1478,8 +1478,10 @@ a matched metered call is unresolved and its budget period has not ended.
 
 For Model Runner, the run ID is the placement's `request_id`. Astrocyte matches
 Voice and Media usage and `spend.event.ingest` only by the explicit
-`budget_request_id`; records without it remain unmatched. A media job, call or
-stream ID is not a fallback match key.
+`budget_request_id` of the initial verdict, not an extension ID or a media job,
+call or stream ID. Astrocyte records the ID and any matching hold link in the
+same transaction as the event; an absent or unmatched ID does not prevent
+recording the event.
 
 #### Status, events and watch
 

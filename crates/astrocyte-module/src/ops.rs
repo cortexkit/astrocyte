@@ -846,7 +846,16 @@ fn op_subscription_close(state: &SharedState, params: Value) -> OpResult {
 
 /// Dispatch a verdict using the module identity the daemon supplied when it bound the route.
 pub fn budget_verdict_for_module(state: &SharedState, params: &Value, module_id: &str) -> OpResult {
-    op_verdict(state, params, module_id, now_ms)
+    budget_verdict_for_module_with_clock(state, params, module_id, now_ms)
+}
+
+pub(crate) fn budget_verdict_for_module_with_clock(
+    state: &SharedState,
+    params: &Value,
+    module_id: &str,
+    clock: impl FnOnce() -> i64,
+) -> OpResult {
+    op_verdict(state, params, module_id, clock)
 }
 
 fn op_verdict(

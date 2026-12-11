@@ -572,6 +572,8 @@ fn record_event_with_facts_in_tx(
     media: Option<&crate::media::MediaEvidence>,
 ) -> Result<EventRecordOutcome, IngestError> {
     validate_event_request(request, recorded_at_ms)?;
+    // Media feed records can carry a budget request ID from the producer, just as pushes can.
+    let stamps_budget = delivery == DeliveryPath::Pushed || media.is_some();
 
     if let Some((stored_event_id, stored_event_key, stored_payload)) =
         load_event_payload(tx, request, media.is_some())?
@@ -584,9 +586,7 @@ fn record_event_with_facts_in_tx(
                 &incoming_payload,
                 recorded_at_ms,
             )?;
-        } else if delivery != DeliveryPath::Pushed
-            || !budget_stamp::contradicts(tx, stored_event_key, request)?
-        {
+        } else if !stamps_budget || !budget_stamp::contradicts(tx, stored_event_key, request)? {
             // An exact re-read may give an event recorded before its reader
             // kept this detail the row it lacks. It never changes a row.
             if record_step_detail(tx, &stored_event_id, &request.step_detail)? {
@@ -625,7 +625,7 @@ fn record_event_with_facts_in_tx(
 
     let local_event_id =
         insert_event(tx, request, recorded_at_ms, media.map(|media| &media.facts))?;
-    if delivery == DeliveryPath::Pushed {
+    if stamps_budget {
         budget_stamp::insert(tx, &local_event_id, request)?;
     }
     if let Some(caller) = media.and_then(|media| media.caller.as_ref()) {

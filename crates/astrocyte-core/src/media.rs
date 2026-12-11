@@ -140,6 +140,7 @@ pub fn map_record(
         "model": record.model,
         "auth_selection": record.credential_ref,
         "vendor_request_id": record.vendor_request_id,
+        "budget_request_id": record.budget_request_id,
         "charge_basis": basis,
         "occurred_at_ms": started,
         "emitted_at_ms": finished,

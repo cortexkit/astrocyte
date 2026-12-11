@@ -510,7 +510,7 @@ impl ColliculusSource {
                                     .link_budget_event(
                                         tx,
                                         &outcome,
-                                        record.budget_request_id.as_deref(),
+                                        event.budget_request_id.as_deref(),
                                         now,
                                     )
                                     .map_err(|error| format!("link media budget event: {error}"))?;
