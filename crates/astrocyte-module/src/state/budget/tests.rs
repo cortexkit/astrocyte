@@ -18,6 +18,7 @@ const NOW: i64 = 1_767_340_800_000;
 const PRICE: i64 = 5_000_000_000;
 
 mod mirror;
+mod verdict;
 
 #[test]
 fn budget_reconciliation_publishes_priced_held_and_estimated_together() {
@@ -98,6 +99,10 @@ fn ingest(state: &SharedState, reference: &str, at: i64, basis: &str) -> String 
 }
 
 fn price(state: &SharedState, id: &str) {
+    price_amount(state, id, PRICE);
+}
+
+fn price_amount(state: &SharedState, id: &str, nanos: i64) {
     state
         .ordered_write(|tx| {
             let seed = || -> rusqlite::Result<()> {
@@ -111,7 +116,7 @@ fn price(state: &SharedState, id: &str) {
                 floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms)
                 SELECT event_key,'input','token',1,'priced','metered_api',0,'USD',?2,1,9,
                 'none','fixture',?3,'{}','pricing_pass',?3 FROM usage_event WHERE event_id=?1",
-                    params![id, PRICE, NOW],
+                    params![id, nanos, NOW],
                 )?;
                 Ok(())
             };

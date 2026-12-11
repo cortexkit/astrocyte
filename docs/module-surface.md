@@ -79,6 +79,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | Operation | Kind | Request fields (required unless marked `?`) |
 |---|---|---|
 | `budget.verdict` | read | `project_root?`, `provider?`, `model?`, `est_cost_nanos?` |
+| `budget.release` | write | `hold_id` |
 | `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where` |
 | `spend.subscription.report` | read | none |
 | `spend.workclass.report` | read | none |

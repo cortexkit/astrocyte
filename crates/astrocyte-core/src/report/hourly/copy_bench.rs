@@ -1,7 +1,7 @@
 //! Opt-in native measurements against an explicitly supplied disposable copy.
 //! Replies are compared in memory; artifacts contain hashes, never account/project values.
 use super::*;
-use crate::{store, verdict};
+use crate::store;
 use cortexkit_store::{open_sqlite, SqliteStore};
 use rusqlite::OpenFlags;
 use sha2::{Digest, Sha256};
@@ -424,70 +424,6 @@ fn requests() -> Vec<ReportRequest> {
     cases
 }
 
-fn budget_requests(conn: &Connection) -> Vec<(&'static str, verdict::VerdictRequest)> {
-    let project = conn
-        .query_row(
-            "SELECT project_root FROM usage_event WHERE project_root IS NOT NULL LIMIT 1",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .unwrap();
-    let provider = conn
-        .query_row(
-            "SELECT provider FROM usage_event WHERE provider IS NOT NULL LIMIT 1",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .unwrap();
-    let model = conn
-        .query_row(
-            "SELECT model FROM usage_event WHERE model IS NOT NULL LIMIT 1",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .unwrap();
-    vec![
-        (
-            "budget_all",
-            verdict::VerdictRequest {
-                project_root: None,
-                provider: None,
-                model: None,
-                est_cost_nanos: Some(123),
-            },
-        ),
-        (
-            "budget_project",
-            verdict::VerdictRequest {
-                project_root: project,
-                provider: None,
-                model: None,
-                est_cost_nanos: None,
-            },
-        ),
-        (
-            "budget_provider",
-            verdict::VerdictRequest {
-                project_root: None,
-                provider,
-                model: None,
-                est_cost_nanos: None,
-            },
-        ),
-        (
-            "budget_model",
-            verdict::VerdictRequest {
-                project_root: None,
-                provider: None,
-                model,
-                est_cost_nanos: None,
-            },
-        ),
-    ]
-}
 fn matrix(path: &Path, half_dirty: bool) {
     if half_dirty {
         let store = writer(path);
@@ -594,21 +530,6 @@ fn matrix(path: &Path, half_dirty: bool) {
         true,
     );
     cases += 1;
-    for (name, request) in budget_requests(&tx) {
-        let start = Instant::now();
-        let expected = verdict::evaluate_base(&tx, &request).unwrap();
-        let actual = super::verdict(&tx, &request)
-            .unwrap()
-            .expect("budget summary path unavailable");
-        same(
-            name,
-            json(&expected),
-            json(&actual),
-            start.elapsed().as_secs_f64(),
-            true,
-        );
-        cases += 1;
-    }
     emit(
         serde_json::json!({"mode":"matrix_complete","half_dirty":half_dirty,"dirty_hours":dirty,"hours":hours,"cases":cases,"accelerated_spend_cases":accelerated,"case_offset":offset,"case_limit":if limit==usize::MAX {None}else{Some(limit)},"seconds":started.elapsed().as_secs_f64(),"load_before":initial_load,"load_after":load(),"oracle":"one full source-table snapshot, original reducer; optimized paths re-read summaries and live dirty/seam facts"}),
     );
@@ -620,12 +541,11 @@ enum Case {
     Subscription,
     Workclass,
     Coverage,
-    Budget(&'static str, verdict::VerdictRequest),
 }
 impl Case {
     fn name(&self) -> &str {
         match self {
-            Self::Spend(name, _) | Self::Budget(name, _) => name,
+            Self::Spend(name, _) => name,
             Self::Subscription => "subscription",
             Self::Workclass => "workclass",
             Self::Coverage => "coverage",
@@ -680,17 +600,6 @@ impl Case {
                     json(&ledger_coverage_base(conn, &LedgerCoverageRequest {}, NOW).unwrap())
                 }
             }
-            Self::Budget(_, request) => {
-                if summary {
-                    json(
-                        &super::verdict(conn, request)
-                            .unwrap()
-                            .expect("budget summary path unavailable"),
-                    )
-                } else {
-                    json(&verdict::evaluate_base(conn, request).unwrap())
-                }
-            }
         }
     }
 }
@@ -703,7 +612,7 @@ fn timings(path: &Path) {
         grouping: grouping.iter().map(|value| (*value).into()).collect(),
         ..ReportRequest::default()
     };
-    let mut cases = vec![
+    let cases = vec![
         Case::Spend("spend_month_utc", make("UTC", "month", &[])),
         Case::Spend(
             "spend_day_madrid_provider_model",
@@ -737,9 +646,6 @@ fn timings(path: &Path) {
         Case::Workclass,
         Case::Coverage,
     ];
-    for (name, request) in budget_requests(&conn) {
-        cases.push(Case::Budget(name, request));
-    }
     let tx = conn.unchecked_transaction().unwrap();
     for case in cases {
         let mut before = Vec::new();

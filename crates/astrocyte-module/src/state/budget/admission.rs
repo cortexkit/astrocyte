@@ -1,0 +1,310 @@
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use astrocyte_core::budget_holds::{Hold, HoldOwner, Increment, ReservationAmounts, ReservedSpend};
+use astrocyte_core::budget_totals::{BudgetTotals, Scope};
+use astrocyte_core::verdict::project_spend;
+use cortexkit_role_budget::{
+    Period, Scope as WireScope, SpendLimit, Verdict, VerdictRequest, MAX_NANOS,
+};
+
+use super::{BudgetPeriods, Published, SharedState};
+use crate::config::{PeriodLimits, SpendLimits};
+
+impl SharedState {
+    pub(crate) fn budget_verdict(
+        &self,
+        request: VerdictRequest,
+        now: i64,
+    ) -> Result<Verdict, String> {
+        let limits = self
+            .0
+            .desired
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .spend_limits
+            .clone();
+        let mut published = self
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A competing request must see the grant as soon as its limit check finishes.
+        published.verdict(&limits, request, now)
+    }
+
+    pub(crate) fn budget_release(&self, hold_id: &str, now: i64) -> bool {
+        self.with_budget_ledger(|ledger, _, _| {
+            let Some(hold) = ledger.holds.by_hold_id(hold_id) else {
+                return false;
+            };
+            if hold.is_open(now) && !hold.is_released() {
+                let request_id = hold.request_id().to_owned();
+                ledger.holds.release(hold_id, now);
+                ledger.stage_hold(&request_id, now);
+            }
+            true
+        })
+    }
+}
+
+impl Published {
+    fn verdict(
+        &mut self,
+        settings: &SpendLimits,
+        request: VerdictRequest,
+        now: i64,
+    ) -> Result<Verdict, String> {
+        if let Some(hold) = self.ledger.holds.by_increment(&request.request_id) {
+            return Ok(granted(hold));
+        }
+
+        let existing = request
+            .hold_id
+            .as_deref()
+            .and_then(|id| self.ledger.holds.by_hold_id(id));
+        let owner = existing.map_or_else(
+            || HoldOwner {
+                agent_id: request.agent_id.clone(),
+                project_id: request.project_id.clone(),
+                credential_id: request.credential_id.clone(),
+            },
+            |hold| hold.owner().clone(),
+        );
+        let old_sign_ins = existing.map_or_else(BTreeSet::new, Hold::sign_ins);
+        let mut sign_ins = old_sign_ins.clone();
+        sign_ins.extend(request.credential_id.as_deref());
+        let limits = configured_limits(settings, &owner, sign_ins);
+        let Some(first) = limits.first() else {
+            return Ok(Verdict::allow());
+        };
+
+        let totals = self.totals.as_deref().filter(|totals| {
+            (totals.periods.day.start_ms..totals.periods.day.resets_at_ms).contains(&now)
+        });
+        let Some(totals) = totals else {
+            let periods = BudgetPeriods::at(now, self.zone.zone());
+            return Ok(Verdict::Refuse {
+                limit: first.wire(periods, 0),
+            });
+        };
+
+        if let Some(limit) =
+            self.first_crossing(totals, &limits, existing, &old_sign_ins, &request, now)
+        {
+            return Ok(Verdict::Refuse { limit });
+        }
+
+        let placement = existing
+            .map_or(request.request_id.as_str(), Hold::request_id)
+            .to_owned();
+        let increment = Increment {
+            request_id: request.request_id,
+            estimated_nanos: i64::try_from(request.est_cost_nanos)
+                .map_err(|error| error.to_string())?,
+            credential_id: request.credential_id,
+            granted_at_ms: now,
+        };
+        let hold = if let Some(existing) = existing {
+            let id = existing.hold_id().to_owned();
+            self.ledger.holds.extend(&id, increment)?
+        } else {
+            let id = request.hold_id.unwrap_or_else(|| self.mint_hold_id(now));
+            self.ledger.holds.place(id, owner, increment)?
+        };
+        let reply = granted(hold);
+        self.ledger.stage_hold(&placement, now);
+        Ok(reply)
+    }
+
+    fn first_crossing(
+        &self,
+        totals: &BudgetTotals,
+        limits: &[ConfiguredLimit],
+        existing: Option<&Hold>,
+        old_sign_ins: &BTreeSet<&str>,
+        request: &VerdictRequest,
+        now: i64,
+    ) -> Option<SpendLimit> {
+        let first = limits.first()?;
+        let match_key = existing.map_or(request.request_id.as_str(), Hold::request_id);
+        let matched = self.matched.get(match_key).copied().unwrap_or_default();
+        let estimate = i128::from(request.est_cost_nanos);
+        let projection = || -> Option<_> {
+            let reservations = self
+                .ledger
+                .holds
+                .reservations(&self.matched, totals.periods, now)
+                .ok()?;
+            let (own_before, own_after) = if let Some(hold) = existing {
+                (
+                    hold.counted(matched, totals.periods, now).ok()?,
+                    hold.reservation_after(matched, estimate).ok()?,
+                )
+            } else {
+                (
+                    ReservedSpend::default(),
+                    matched.reservation_for(estimate).ok()?,
+                )
+            };
+            Some((reservations, own_before, own_after))
+        };
+        let periods = Some(totals.periods);
+        let Some((reservations, own_before, own_after)) = projection() else {
+            return Some(first.wire(periods, MAX_NANOS));
+        };
+
+        let mut first_spent = None;
+        let mut crossed = None;
+        for limit in limits {
+            let key = &limit.scope;
+            let before = limit.reservation(reservations.get(key).copied().unwrap_or_default());
+            let priced = totals.scopes.get(key).copied().unwrap_or_default();
+            let priced = match limit.period {
+                LimitPeriod::Day => priced.day_nanos,
+                LimitPeriod::Month => priced.month_nanos,
+            };
+            // A newly named sign-in did not count the old reservation. All other
+            // affected scopes already include this hold, so replace its contribution.
+            let own = match key {
+                Scope::SignIn(id) if !old_sign_ins.contains(id.as_str()) => {
+                    ReservationAmounts::default()
+                }
+                _ => limit.reservation(own_before),
+            };
+            let projection = project_spend(priced, before, own, own_after);
+            let spent_wire = projection.before_nanos.and_then(wire_amount);
+            let first_spent = *first_spent.get_or_insert(spent_wire.unwrap_or(MAX_NANOS));
+            let after = projection.after_nanos.and_then(wire_amount);
+            let (Some(spent), Some(after)) = (spent_wire, after) else {
+                return Some(first.wire(periods, first_spent));
+            };
+            if after > limit.nanos && crossed.is_none() {
+                crossed = Some(limit.wire(periods, spent));
+            }
+        }
+        crossed
+    }
+
+    fn mint_hold_id(&self, now: i64) -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let id = format!("hold-{now:x}-{sequence:x}");
+            if self.ledger.holds.by_hold_id(&id).is_none() {
+                return id;
+            }
+        }
+    }
+}
+
+fn granted(hold: &Hold) -> Verdict {
+    Verdict::allow_with_hold(
+        hold.hold_id(),
+        u64::try_from(hold.deadline_ms()).unwrap_or(0),
+    )
+}
+
+fn wire_amount(amount: i128) -> Option<u64> {
+    u64::try_from(amount)
+        .ok()
+        .filter(|&amount| amount <= MAX_NANOS)
+}
+
+#[derive(Clone, Copy)]
+enum LimitPeriod {
+    Day,
+    Month,
+}
+
+struct ConfiguredLimit {
+    scope: Scope,
+    period: LimitPeriod,
+    nanos: u64,
+}
+
+impl ConfiguredLimit {
+    fn reservation(&self, spend: ReservedSpend) -> ReservationAmounts {
+        match self.period {
+            LimitPeriod::Day => spend.day,
+            LimitPeriod::Month => spend.month,
+        }
+    }
+
+    fn wire(&self, periods: Option<BudgetPeriods>, spent_nanos: u64) -> SpendLimit {
+        let (scope, id) = match &self.scope {
+            Scope::Overall => (WireScope::Overall, None),
+            Scope::Alfonso(id) => (WireScope::Alfonso, Some(id)),
+            Scope::Project(id) => (WireScope::Project, Some(id)),
+            Scope::SignIn(id) => (WireScope::SignIn, Some(id)),
+        };
+        let (period, bounds) = match self.period {
+            LimitPeriod::Day => (Period::Day, periods.map(|p| p.day)),
+            LimitPeriod::Month => (Period::Month, periods.map(|p| p.month)),
+        };
+        let resets_at_ms = bounds
+            .and_then(|bounds| u64::try_from(bounds.resets_at_ms).ok())
+            .unwrap_or(0);
+        let limit = SpendLimit::new(scope, period, self.nanos, spent_nanos, resets_at_ms);
+        if let Some(id) = id {
+            limit.with_id(id)
+        } else {
+            limit
+        }
+    }
+}
+
+fn configured_limits(
+    settings: &SpendLimits,
+    owner: &HoldOwner,
+    sign_ins: BTreeSet<&str>,
+) -> Vec<ConfiguredLimit> {
+    let mut limits = Vec::new();
+    let mut push = |scope: Scope, amounts: Option<&PeriodLimits>, fallback: &PeriodLimits| {
+        for (period, amount) in [
+            (
+                LimitPeriod::Day,
+                amounts
+                    .and_then(|p| p.day.as_ref())
+                    .or(fallback.day.as_ref()),
+            ),
+            (
+                LimitPeriod::Month,
+                amounts
+                    .and_then(|p| p.month.as_ref())
+                    .or(fallback.month.as_ref()),
+            ),
+        ] {
+            if let Some(amount) = amount {
+                limits.push(ConfiguredLimit {
+                    scope: scope.clone(),
+                    period,
+                    // LimitAmount validates and rounds settings before admission sees them.
+                    nanos: u64::try_from(amount.nanos()).unwrap_or(0),
+                });
+            }
+        }
+    };
+    let unset = PeriodLimits::default();
+    for id in sign_ins {
+        push(
+            Scope::SignIn(id.to_owned()),
+            settings.sign_in.get(id),
+            &unset,
+        );
+    }
+    if let Some(id) = &owner.agent_id {
+        push(
+            Scope::Alfonso(id.clone()),
+            settings.alfonso.get(id),
+            &settings.alfonso_default,
+        );
+    }
+    if let Some(id) = &owner.project_id {
+        push(Scope::Project(id.clone()), settings.project.get(id), &unset);
+    }
+    push(Scope::Overall, Some(&settings.overall), &unset);
+    limits
+}

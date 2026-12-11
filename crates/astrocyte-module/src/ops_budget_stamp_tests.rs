@@ -155,7 +155,7 @@ fn budget_stamp_redelivery_keeps_the_first_stamp_and_report() {
     );
 
     let report = |state| {
-        dispatch_with_report_clock(state, OP_REPORT,
+        dispatch_with_clock(state, OP_REPORT,
         json!({"grouping":["provider"], "grain":"day", "timezone":"UTC", "from_ms":0, "to_ms":3_600_000}),
         || 3_600_000,
     ).unwrap()

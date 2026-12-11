@@ -21,7 +21,20 @@ pub fn from_dispatch(method: &str, outcome: ops::OpResult) -> HandlerOutcome {
                 }
             }
         },
+        Err((code, field))
+            if ops::is_budget_operation(method) && code == cortexkit_role_budget::MALFORMED =>
+        {
+            budget_malformed(&field)
+        }
         Err((code, message)) => HandlerOutcome::Error { code, message },
+    }
+}
+
+pub fn budget_malformed(field: &str) -> HandlerOutcome {
+    HandlerOutcome::ErrorWithDetail {
+        code: cortexkit_role_budget::MALFORMED.into(),
+        message: "Malformed budget request".into(),
+        detail: json!({"field": field}),
     }
 }
 

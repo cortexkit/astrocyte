@@ -469,7 +469,7 @@ fn same_bytes<T: Serialize>(left: T, right: T) {
 
 #[test]
 fn unknown_basis_derived_and_stored_heads_have_identical_reader_replies() {
-    use crate::{multiplier, runs, verdict};
+    use crate::{multiplier, runs};
     let (mut legacy, unknown, corrected) = basis_parity_store(true);
     let (mut headless, _, _) = basis_parity_store(false);
     let read = |old: &Connection, new: &Connection, rebuilt: bool| {
@@ -502,15 +502,6 @@ fn unknown_basis_derived_and_stored_heads_have_identical_reader_replies() {
         same_bytes(
             subscription_report(old, &SubscriptionReportRequest {}).unwrap(),
             subscription_report(new, &SubscriptionReportRequest {}).unwrap(),
-        );
-        let verdict = serde_json::from_value(json!({})).unwrap();
-        same_bytes(
-            verdict::evaluate(old, &verdict).unwrap(),
-            verdict::evaluate(new, &verdict).unwrap(),
-        );
-        same_bytes(
-            verdict::evaluate_base(old, &verdict).unwrap(),
-            verdict::evaluate_base(new, &verdict).unwrap(),
         );
         let list = runs::ListRequest {
             from_ms: 0,

@@ -778,6 +778,9 @@ impl ModuleHandler for AstrocyteHandler {
         {
             return refused;
         }
+        if let Some(refused) = refuse_budget_principal(&request.method, route.principal.as_ref()) {
+            return refused;
+        }
         let request = match request.decode_params() {
             Ok(request) => request,
             Err(refusal) => return refusal,
@@ -974,7 +977,7 @@ impl RouteBinds {
 }
 
 fn is_mutating_operation(name: &str) -> bool {
-    ops::LEDGER_WRITE_OPERATIONS.contains(&name)
+    ops::LEDGER_WRITE_OPERATIONS.contains(&name) || ops::is_budget_operation(name)
 }
 
 /// Gates the nine direct ledger writes through daemon operator confirmation.
@@ -1198,7 +1201,13 @@ impl RequestEnvelope<'_> {
         let params = self
             .params
             .map_or(Ok(Value::Null), request_params::decode)
-            .map_err(|error| refusal("malformed", error.to_string()))?;
+            .map_err(|error| {
+                if ops::is_budget_operation(&self.method) {
+                    route_reply::budget_malformed("params")
+                } else {
+                    refusal("malformed", error.to_string())
+                }
+            })?;
         Ok(RouteRequest {
             method: self.method,
             params,
@@ -1219,6 +1228,9 @@ fn handle_route_request(
             if let Some(refused) =
                 refuse_unsupported_flow_operation(&request.method, flow.as_deref())
             {
+                return refused;
+            }
+            if let Some(refused) = refuse_budget_principal(&request.method, None) {
                 return refused;
             }
             let request = match request.decode_params() {
@@ -1256,12 +1268,25 @@ fn dispatch_route_request(
 /// so an unlisted operation cannot touch the ledger or open a subscription.
 fn refuse_unsupported_flow_operation(method: &str, flow: Option<&str>) -> Option<HandlerOutcome> {
     let flow_id = flow?;
+    if ops::is_budget_operation(method) {
+        return refuse_budget_principal(method, None);
+    }
     (!ops::FLOW_OPERATION_NAMES.contains(&method)).then(|| {
         refusal(
             "flow_scopes_unsupported",
             format!("{method} is not served to a flow (flow {flow_id})"),
         )
     })
+}
+
+fn refuse_budget_principal(method: &str, principal: Option<&Principal>) -> Option<HandlerOutcome> {
+    (ops::is_budget_operation(method) && !matches!(principal, Some(Principal::Reserved { .. })))
+        .then(|| {
+            refusal(
+                cortexkit_role_budget::NOT_PERMITTED,
+                "Budget operations require a reserved module principal".into(),
+            )
+        })
 }
 
 /// The manifest is the public operation authority. Its operation entries and
@@ -1398,6 +1423,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
         .capabilities(Some(CapabilityDeclarations {
             provides: vec![
                 LOG_READ_WATERMARK_V1.to_string(),
+                cortexkit_role_budget::CONTRACT.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
             ],
@@ -2469,6 +2495,8 @@ mod tests {
         assert_eq!(
             named(ManagementOperationKind::Mutate),
             std::collections::BTreeSet::from([
+                "budget.release",
+                "budget.verdict",
                 "spend.basis.correct",
                 "spend.chargeability.settle",
                 "spend.correction.ingest",
@@ -2483,7 +2511,6 @@ mod tests {
         assert_eq!(
             named(ManagementOperationKind::Query),
             std::collections::BTreeSet::from([
-                "budget.verdict",
                 "spend.charge.explain",
                 "spend.ledger.coverage",
                 "spend.multiplier.pace",
@@ -2980,7 +3007,10 @@ mod tests {
                 "period": "month", "effective_from": 1}}))
             .unwrap()
         };
-        let read = serde_json::to_vec(&json!({"method": "budget.verdict", "params": {}})).unwrap();
+        let read = serde_json::to_vec(&json!({"method": ops::OP_REPORT, "params": {
+            "grouping": [], "grain": "day", "timezone": "UTC"
+        }}))
+        .unwrap();
 
         // Channel 5 is a flow's route; channel 6 was opened without one.
         // Binds go on control channel 0. The serve helper handles control
@@ -3126,6 +3156,88 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_flow_stamped_watermark_read_is_refused_before_dispatch() {
         assert_flow_read_refused(ops::OP_WATERMARK_GET, thalamus_harness()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn budget_verdict_and_release_admit_only_unscoped_reserved_modules() {
+        let state = Arc::new(test_state());
+        let daemon = FakeDaemon::start().await;
+        let refresher = IdleRefresher::new();
+        let serving = serve_idle(&daemon, Arc::clone(&state), &refresher);
+        let mut stream = daemon.accept_and_ack().await;
+        bind_as(&mut stream, 5, 1, Principal::Direct, "app").await;
+        bind_as(&mut stream, 6, 2, thalamus_harness(), "thalamus").await;
+        send(
+            &mut stream,
+            control_request(
+                3,
+                bind_body_as(7, 1, Some("flow-a"), thalamus_harness(), "thalamus"),
+            ),
+        )
+        .await;
+        assert_eq!(
+            frame_for(&mut stream, 0, 3).await.header.ty,
+            FrameType::Response
+        );
+
+        for (corr, method, params, expected) in [
+            (
+                10,
+                ops::OP_VERDICT,
+                json!({"request_id":"run", "kind":"model", "est_cost_nanos":1}),
+                json!({"decision":"allow"}),
+            ),
+            (
+                11,
+                ops::OP_BUDGET_RELEASE,
+                json!({"hold_id":"not-known"}),
+                json!({"released":false}),
+            ),
+        ] {
+            for channel in [5, 7] {
+                send(
+                    &mut stream,
+                    request_frame(channel, corr, method, params.clone()),
+                )
+                .await;
+                assert_eq!(
+                    refusal_code_of(&frame_for(&mut stream, channel, corr).await),
+                    "not_permitted"
+                );
+            }
+            send(&mut stream, request_frame(6, corr, method, params)).await;
+            assert_eq!(answer_of(&frame_for(&mut stream, 6, corr).await), expected);
+        }
+
+        for (corr, method, params, field) in [
+            (
+                12,
+                ops::OP_VERDICT,
+                json!({"est_cost_nanos":1,"project_root":"/retired"}),
+                "project_root",
+            ),
+            (
+                13,
+                ops::OP_VERDICT,
+                json!({"request_id":"run","kind":"model","est_cost_nanos":1.5}),
+                "est_cost_nanos",
+            ),
+            (
+                14,
+                ops::OP_BUDGET_RELEASE,
+                json!({"hold_id":null}),
+                "hold_id",
+            ),
+        ] {
+            send(&mut stream, request_frame(6, corr, method, params)).await;
+            let reply = frame_for(&mut stream, 6, corr).await;
+            assert_eq!(reply.header.ty, FrameType::Error);
+            let refusal: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(refusal.code, "malformed");
+            assert_eq!(refusal.detail, Some(json!({"field":field})));
+        }
+        drop(stream);
+        let _ = served(serving, "serving did not end at EOF").await;
     }
 
     /// The actual HELLO must admit the report before a daemon can open a
@@ -3346,6 +3458,7 @@ mod tests {
             wire["capabilities"]["provides"],
             json!([
                 "log-read-watermark/v1",
+                "budget/v1",
                 "bind-no-project/v1",
                 "flow-scopes/v1"
             ])
@@ -3362,7 +3475,6 @@ mod tests {
             .iter()
             .any(|capability| capability == subc_protocol::scope::FLOW_SCOPES_CAPABILITY));
         let expected = [
-            "budget.verdict",
             "spend.report",
             "spend.subscription.report",
             "spend.workclass.report",

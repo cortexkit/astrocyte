@@ -75,20 +75,29 @@ impl Hold {
         now < self.deadline_ms()
     }
 
+    pub fn is_released(&self) -> bool {
+        self.released_at_ms.is_some()
+    }
+
     pub fn reservation(&self, matched: MatchedSpend) -> Result<i128, String> {
+        self.reservation_after(matched, 0)
+    }
+
+    pub fn reservation_after(
+        &self,
+        matched: MatchedSpend,
+        increment_nanos: i128,
+    ) -> Result<i128, String> {
         let grants = self
             .increments
             .values()
-            .try_fold(0_i128, |sum, increment| {
+            .try_fold(increment_nanos, |sum, increment| {
                 checked_add(sum, i128::from(increment.estimated_nanos))
             })?;
-        grants
-            .checked_sub(matched.priced_nanos)
-            .map(|amount| amount.max(0))
-            .ok_or_else(overflow)
+        matched.reservation_for(grants)
     }
 
-    fn counted(
+    pub fn counted(
         &self,
         matched: MatchedSpend,
         periods: BudgetPeriods,
@@ -269,6 +278,15 @@ impl HoldIndex {
 pub struct MatchedSpend {
     pub priced_nanos: i128,
     pub earliest_unresolved_ms: Option<i64>,
+}
+
+impl MatchedSpend {
+    pub fn reservation_for(self, granted_nanos: i128) -> Result<i128, String> {
+        granted_nanos
+            .checked_sub(self.priced_nanos)
+            .map(|amount| amount.max(0))
+            .ok_or_else(overflow)
+    }
 }
 
 pub type MatchedByRequest = BTreeMap<String, MatchedSpend>;

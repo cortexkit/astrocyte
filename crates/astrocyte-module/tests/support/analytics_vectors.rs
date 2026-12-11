@@ -338,7 +338,7 @@ fn fixed_clock_vectors() -> Vec<(String, Value)> {
     let mut vectors = Vec::with_capacity(cases.len());
     for (name, state, force_limit, params) in cases {
         let method = ops::OP_REPORT;
-        let dispatched = super::dispatch_with_report_clock(state, method, params, || today + 3600);
+        let dispatched = super::dispatch_with_clock(state, method, params, || today + 3600);
         let reply = route_reply::from_dispatch(method, dispatched);
         let value = if force_limit {
             let HandlerOutcome::Response(body) = &reply else {
@@ -509,8 +509,7 @@ fn spend_report_range_90_day_timing() {
         let query = json!({"grain":grain,"grouping":["alfonso","model"],"timezone":"UTC","from_ms":0,"to_ms":DAYS*DAY_MS});
         let method = ops::OP_REPORT;
         let start = Instant::now();
-        let outcome =
-            super::dispatch_with_report_clock(&state, method, query, || (DAYS + 1) * DAY_MS);
+        let outcome = super::dispatch_with_clock(&state, method, query, || (DAYS + 1) * DAY_MS);
         let reply = route_reply::from_dispatch(method, outcome);
         // The pre-limit day path handed these exact bytes to the serve helper.
         // Include the production read check in the range timing.

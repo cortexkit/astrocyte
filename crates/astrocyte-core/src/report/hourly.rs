@@ -1995,125 +1995,12 @@ pub(super) fn subscription(
     }))
 }
 
-fn compatible_limb_population(contributions: u64) -> bool {
-    // A low limb has magnitude at most 2^32-1; 2^31 contributions cannot
-    // overflow SQLite's signed SUM, regardless of their signs or row order.
-    contributions <= 2_147_483_648
-}
-pub(super) fn verdict(
-    conn: &Connection,
-    request: &crate::verdict::VerdictRequest,
-) -> Result<Option<crate::verdict::VerdictResponse>, ReportError> {
-    let filtered =
-        request.project_root.is_some() || request.provider.is_some() || request.model.is_some();
-    let selected = |key: &Key| {
-        request
-            .project_root
-            .as_ref()
-            .is_none_or(|value| key.0[Grouping::Project as usize].as_ref() == Some(value))
-            && request
-                .provider
-                .as_ref()
-                .is_none_or(|value| key.0[Grouping::Provider as usize].as_ref() == Some(value))
-            && request
-                .model
-                .as_ref()
-                .is_none_or(|value| key.0[Grouping::Model as usize].as_ref() == Some(value))
-    };
-    let Some(mut frame) = frame(conn, |_, _, _| Ok(false), true, |key| selected(key))? else {
-        return Ok(None);
-    };
-    let mut total = 0_u64;
-    let mut uncertain = 0_u64;
-    let mut cells = BTreeSet::new();
-    let mut money: BTreeMap<String, i128> = BTreeMap::new();
-    let mut contributions = 0_u64;
-    for (id, _, key, cell) in &frame.cells {
-        if selected(key) {
-            cells.insert(*id);
-            add_count(&mut total, cell.events)?;
-            add_count(&mut uncertain, cell.budget_uncertain)?;
-        }
-    }
-    for (key, cell) in &frame.live.cells {
-        if selected(key) {
-            add_count(&mut total, cell.events)?;
-            add_count(&mut uncertain, cell.budget_uncertain)?;
-        }
-    }
-    for ((key, _, currency), amount) in &frame.live.money {
-        if selected(key) {
-            sum(money.entry(currency.clone()).or_default(), amount.nanos)?;
-            add_count(&mut contributions, amount.contributions)?;
-        }
-    }
-    if filtered {
-        // A filtered verdict reads the money of its own cells by primary key,
-        // in cell order, instead of scanning every summarised money row.
-        let mut statement = conn
-            .prepare("SELECT currency,nanos,contributions FROM summary_money WHERE cell_id=?1")?;
-        for id in &cells {
-            let mut rows = statement.query([id])?;
-            while let Some(row) = rows.next()? {
-                let currency = value(&mut frame.values, row.get(0)?)?
-                    .ok_or(ReportError::Integrity("summary money currency absent"))?;
-                sum(
-                    money.entry(currency).or_default(),
-                    parse_exact(row.get(1)?)?,
-                )?;
-                add_count(&mut contributions, read_sql_integer(row, 2)?)?;
-            }
-        }
-    } else {
-        // Unfiltered, every clean cell is selected, so one scan is cheaper
-        // than a lookup per cell.
-        let mut statement =
-            conn.prepare("SELECT cell_id,currency,nanos,contributions FROM summary_money")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            if cells.contains(&row.get::<_, i64>(0)?) {
-                let currency = value(&mut frame.values, row.get(1)?)?
-                    .ok_or(ReportError::Integrity("summary money currency absent"))?;
-                sum(
-                    money.entry(currency).or_default(),
-                    parse_exact(row.get(2)?)?,
-                )?;
-                add_count(&mut contributions, read_sql_integer(row, 3)?)?;
-            }
-        }
-    }
-    if !compatible_limb_population(contributions) {
-        return Ok(None);
-    }
-    let consumed_nanos = money
-        .into_iter()
-        .map(|(currency, nanos)| {
-            Ok((
-                currency,
-                i64::try_from(nanos).map_err(|_| ReportError::Arithmetic)?,
-            ))
-        })
-        .collect::<Result<_, ReportError>>()?;
-    Ok(Some(crate::verdict::VerdictResponse {
-        decision: crate::verdict::VerdictDecision::Allow,
-        consumed_nanos,
-        est_cost_nanos: request.est_cost_nanos,
-        limit_nanos: None,
-        remaining_nanos: None,
-        uncertainty: crate::verdict::VerdictUncertainty {
-            unpriced_events: uncertain,
-            events_total: total,
-        },
-        uncertainty_scope: "machine",
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fact::ChargeBasis;
     use crate::test_support::conn;
-    use crate::{ingest, pricing, subscription, verdict};
+    use crate::{ingest, pricing, subscription};
 
     #[test]
     fn media_skipped_local_coverage_is_live_on_base_and_hourly_paths() {
@@ -2476,22 +2363,6 @@ mod tests {
             &ledger_coverage(conn, &LedgerCoverageRequest {}, 10_000).unwrap(),
             &ledger_coverage_base(conn, &LedgerCoverageRequest {}, 10_000).unwrap(),
         );
-        for project in [None, Some("/fixture/project"), Some("absent")] {
-            for provider in [None, Some("provider"), Some("absent")] {
-                for model in [None, Some("model"), Some("absent")] {
-                    let request = verdict::VerdictRequest {
-                        project_root: project.map(str::to_owned),
-                        provider: provider.map(str::to_owned),
-                        model: model.map(str::to_owned),
-                        est_cost_nanos: Some(123),
-                    };
-                    equal(
-                        &verdict::evaluate(conn, &request).unwrap(),
-                        &verdict::evaluate_base(conn, &request).unwrap(),
-                    );
-                }
-            }
-        }
     }
 
     #[test]
@@ -3375,53 +3246,6 @@ mod tests {
     }
 
     #[test]
-    fn budget_compatibility_uses_the_signed_sqlite_limb_bound() {
-        let bound = 2_147_483_648_u64;
-        assert!(compatible_limb_population(bound));
-        assert!(!compatible_limb_population(bound + 1));
-        let maximum_limb = 4_294_967_295_i128;
-        assert!(i128::from(bound) * maximum_limb <= i128::from(i64::MAX));
-        assert!(i128::from(bound + 1) * maximum_limb > i128::from(i64::MAX));
-    }
-
-    #[test]
-    fn oversized_cached_budget_population_returns_to_the_original_source_sum() {
-        let mut conn = conn();
-        let id = record(&mut conn, "one", Some(1000), ChargeBasis::MeteredApi, None);
-        priced(&mut conn, &id, "USD", 100);
-        catch_up(&mut conn);
-        // A synthetic cached population exercises the overflow fence without billions of rows.
-        conn.execute(
-            "UPDATE summary_money SET contributions=2147483649,nanos='200'",
-            [],
-        )
-        .unwrap();
-        let request = verdict::VerdictRequest {
-            project_root: None,
-            provider: None,
-            model: None,
-            est_cost_nanos: None,
-        };
-        assert_eq!(
-            verdict::evaluate(&conn, &request).unwrap().consumed_nanos["USD"],
-            100
-        );
-        assert!(super::verdict(&conn, &request).unwrap().is_none());
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM priced_charge", [], |row| row
-                .get::<_, i64>(0))
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            conn.query_row("SELECT nanos FROM summary_money", [], |row| row
-                .get::<_, String>(0))
-                .unwrap(),
-            "200"
-        );
-    }
-
-    #[test]
     fn thalamus_payer_coverage_is_live_on_base_and_hourly_paths() {
         let mut conn = conn();
         let request:ingest::EventRecordRequest=serde_json::from_value(serde_json::json!({"producer":"fixture","producer_ref":"payer-coverage","charge_basis":"unknown","occurred_at_ms":1000,"measurements":[]})).unwrap();
@@ -3447,7 +3271,7 @@ mod tests {
     }
 
     #[test]
-    fn examined_declined_zero_is_report_priced_but_budget_uncertain() {
+    fn examined_declined_zero_is_visible_in_report_coverage() {
         let mut conn = conn();
         let mut request:ingest::EventRecordRequest=serde_json::from_value(serde_json::json!({"producer":"fixture","producer_ref":"zero","charge_basis":"unknown","occurred_at_ms":1000,
             "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":0,"quantity_exponent":0}]})).unwrap();
@@ -3463,18 +3287,6 @@ mod tests {
             report.unpriced_measurements_by_reason["charge_basis_unknown"],
             1
         );
-        let verdict = verdict::evaluate(
-            &conn,
-            &verdict::VerdictRequest {
-                project_root: None,
-                provider: None,
-                model: None,
-                est_cost_nanos: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(verdict.uncertainty.unpriced_events, 1);
-        assert!(verdict.consumed_nanos.is_empty());
         let report = work_class_report(&conn, &WorkClassReportRequest {}).unwrap();
         assert_eq!(report.rows[0].cost_sample_n, 0);
         assert_eq!(
@@ -4049,14 +3861,6 @@ mod tests {
         .unwrap();
         ingest::record_event(conn, &request, 1).unwrap().event_id
     }
-    fn project_request(project: Option<&str>) -> verdict::VerdictRequest {
-        verdict::VerdictRequest {
-            project_root: project.map(str::to_owned),
-            provider: None,
-            model: None,
-            est_cost_nanos: None,
-        }
-    }
     /// One clean hour holding a selected and an unselected project cell. The
     /// unselected cell then gets `extra` money and quantity rows in as many
     /// new dictionary values: summary history a filtered report never uses.
@@ -4083,20 +3887,10 @@ mod tests {
 
     #[test]
     fn filtered_and_scalar_reports_skip_unselected_summary_history() {
-        let mut verdicts = Vec::new();
         let mut subscriptions = Vec::new();
         let mut coverages = Vec::new();
         for extra in [100, 2_000] {
             let conn = unselected_summary_history(extra);
-            let request = project_request(Some("/fixture/selected"));
-            let counter = crate::store::VmCounter::start(&conn);
-            let hourly = super::verdict(&conn, &request)
-                .unwrap()
-                .expect("summaries used");
-            verdicts.push(counter.steps());
-            equal(&hourly, &verdict::evaluate_base(&conn, &request).unwrap());
-            assert_eq!(hourly.consumed_nanos["USD"], 100);
-
             let counter = crate::store::VmCounter::start(&conn);
             let report = super::subscription(&conn, &SubscriptionReportRequest {})
                 .unwrap()
@@ -4122,39 +3916,10 @@ mod tests {
             .unwrap();
             assert_eq!(frame.cells.len(), 1);
         }
-        assert!(verdicts[1] < verdicts[0] + 100, "verdict: {verdicts:?}");
         assert!(
             subscriptions[1] < subscriptions[0] + 100,
             "subscription: {subscriptions:?}"
         );
         assert!(coverages[1] < coverages[0] + 100, "coverage: {coverages:?}");
-    }
-
-    #[test]
-    fn deleting_a_selected_cell_out_of_band_still_reads_the_ledger_for_it() {
-        let mut conn = conn();
-        let selected = record_project(&mut conn, "selected", "/fixture/selected");
-        priced(&mut conn, &selected, "USD", 100);
-        let other = record_project(&mut conn, "other", "/fixture/other");
-        priced(&mut conn, &other, "USD", 50);
-        catch_up(&mut conn);
-        let request = project_request(Some("/fixture/selected"));
-        assert_eq!(
-            super::verdict(&conn, &request)
-                .unwrap()
-                .unwrap()
-                .consumed_nanos["USD"],
-            100
-        );
-        // A write that bypasses `replace`: the hour's cells no longer add up
-        // to its events_total, so the hour must be reduced from the ledger.
-        conn.execute_batch(
-            "DELETE FROM summary_cell WHERE project=(SELECT value_id FROM summary_value WHERE value='/fixture/selected')",
-        )
-        .unwrap();
-        let response = verdict::evaluate(&conn, &request).unwrap();
-        assert_eq!(response.consumed_nanos["USD"], 100);
-        assert_eq!(response.uncertainty.events_total, 1);
-        equal(&response, &verdict::evaluate_base(&conn, &request).unwrap());
     }
 }

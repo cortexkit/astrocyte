@@ -18,13 +18,6 @@ mod hourly;
 use analytics::{ParsedReport, Quantities};
 pub use analytics::{ReportTokens, UnitQuantity, UsageQuantities};
 pub use hourly::{valuation, SummaryMaintenance, SummaryOutcome};
-
-pub(crate) fn summary_verdict(
-    conn: &Connection,
-    request: &crate::verdict::VerdictRequest,
-) -> Option<crate::verdict::VerdictResponse> {
-    hourly::verdict(conn, request).ok().flatten()
-}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

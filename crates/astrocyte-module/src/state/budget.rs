@@ -10,6 +10,7 @@ use rusqlite::{Connection, Transaction};
 
 use super::{now_ms, SharedState, StateStore, StoreFailure};
 
+mod admission;
 mod mirror;
 pub use mirror::BudgetLedger;
 
@@ -66,12 +67,24 @@ pub(super) fn take_writer_marker(conn: &Connection) -> bool {
     }
 }
 
-#[derive(Default)]
 struct Published {
     ledger: BudgetLedger,
     matched: MatchedByRequest,
     totals: Option<Arc<BudgetTotals>>,
+    zone: BudgetTimezone,
     detail: Option<String>,
+}
+
+impl Default for Published {
+    fn default() -> Self {
+        Self {
+            ledger: BudgetLedger::default(),
+            matched: MatchedByRequest::default(),
+            totals: None,
+            zone: BudgetTimezone::system(),
+            detail: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -282,6 +295,7 @@ impl SharedState {
             Ok((totals, matched)) => {
                 published.totals = Some(Arc::new(totals));
                 published.matched = matched;
+                published.zone = zone;
                 published.detail = zone.health_detail().map(str::to_owned);
             }
             Err(error) => {
@@ -342,7 +356,7 @@ impl<'a> BudgetWorker<'a> {
             let prune = Instant::now() >= prune_at;
             if pending || prune || Instant::now() >= reconcile_at {
                 state.reconcile_budget_inner(now_ms(), BudgetTimezone::system(), prune);
-                reconcile_at = Instant::now() + interval;
+                reconcile_at = Instant::now() + next_reconcile_delay(state, interval, now_ms());
                 if prune {
                     prune_at = Instant::now() + PRUNE_INTERVAL;
                 }
@@ -366,6 +380,21 @@ impl<'a> BudgetWorker<'a> {
             }
         }
     }
+}
+
+fn next_reconcile_delay(state: &SharedState, interval: Duration, now: i64) -> Duration {
+    // At rollover the old day cannot answer limited verdicts. Do not retry a
+    // failed rollover in a tight loop if the previous snapshot is still published.
+    state.budget_totals().map_or(interval, |totals| {
+        let left = totals.periods.day.resets_at_ms.saturating_sub(now);
+        if left <= 0 {
+            interval
+        } else {
+            interval.min(Duration::from_millis(
+                u64::try_from(left).unwrap_or(u64::MAX),
+            ))
+        }
+    })
 }
 
 impl Drop for BudgetWorker<'_> {

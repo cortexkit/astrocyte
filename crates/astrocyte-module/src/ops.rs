@@ -8,7 +8,9 @@ use astrocyte_core::report::{ReportError, ReportRequest};
 #[cfg(test)]
 #[path = "../tests/support/analytics_vectors.rs"]
 mod analytics_vectors;
-use astrocyte_core::verdict::VerdictRequest;
+use cortexkit_role_budget::{
+    validate_verdict_request, ReleaseReply, ReleaseRequest, MALFORMED, MAX_NANOS,
+};
 use cortexkit_role_llm_runner::watermark::{
     WatermarkReply, WatermarkRequest, NOT_A_READ_SOURCE, WATERMARK_GET,
 };
@@ -20,6 +22,14 @@ use crate::refresher::opencode_thalamus_source;
 use crate::state::{now_ms, SharedState};
 
 pub const OP_VERDICT: &str = "budget.verdict";
+pub const OP_BUDGET_RELEASE: &str = "budget.release";
+const _: () = assert!(same_str(OP_VERDICT, cortexkit_role_budget::VERDICT));
+const _: () = assert!(same_str(OP_BUDGET_RELEASE, cortexkit_role_budget::RELEASE));
+
+pub fn is_budget_operation(name: &str) -> bool {
+    matches!(name, OP_VERDICT | OP_BUDGET_RELEASE)
+}
+
 pub const OP_REPORT: &str = "spend.report";
 pub const OP_EVENT_INGEST: &str = "spend.event.ingest";
 pub const OP_CORRECTION_INGEST: &str = "spend.correction.ingest";
@@ -104,8 +114,9 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 27] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 28] = [
     OP_VERDICT,
+    OP_BUDGET_RELEASE,
     OP_REPORT,
     OP_EVENT_INGEST,
     OP_CORRECTION_INGEST,
@@ -137,8 +148,7 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 27] = [
 /// Reads admitted on a flow's route, shared by the manifest and serving checks.
 /// The live step feed and log watermark remain unavailable to flows, and the
 /// run reads still require a principal allowed by `step_feed::may_read_feed`.
-pub const FLOW_OPERATION_NAMES: [&str; 13] = [
-    OP_VERDICT,
+pub const FLOW_OPERATION_NAMES: [&str; 12] = [
     OP_REPORT,
     OP_SUBSCRIPTION_REPORT,
     OP_WORKCLASS_REPORT,
@@ -198,14 +208,19 @@ fn operation_params_schema(name: &str) -> Value {
     match name {
         OP_CORRECTION_INGEST => correction_ingest_schema(),
         OP_VERDICT => closed_object(
-            &[],
+            &["request_id", "kind", "est_cost_nanos"],
             json!({
-                "project_root": optional_string,
-                "provider": optional_string,
-                "model": optional_string,
-                "est_cost_nanos": optional_i64,
+                "request_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+(?![\\s\\S])"},
+                "kind": {"enum": ["model", "media", "search", "connector", "embedding"]},
+                "est_cost_nanos": {"type": "integer", "minimum": 0, "maximum": MAX_NANOS},
+                "agent_id": string,
+                "project_id": string,
+                "credential_id": string,
+                "decision_id": string,
+                "hold_id": string,
             }),
         ),
+        OP_BUDGET_RELEASE => closed_object(&["hold_id"], json!({"hold_id": string})),
         OP_REPORT => closed_object(
             &["grouping", "grain", "timezone"],
             json!({
@@ -476,18 +491,19 @@ fn op_runs_detail(state: &SharedState, params: Value) -> OpResult {
 }
 
 pub fn dispatch(state: &SharedState, method: &str, params: Value) -> OpResult {
-    dispatch_with_report_clock(state, method, params, now_ms)
+    dispatch_with_clock(state, method, params, now_ms)
 }
 
-fn dispatch_with_report_clock(
+pub(crate) fn dispatch_with_clock(
     state: &SharedState,
     method: &str,
     params: Value,
-    report_now: impl FnOnce() -> i64,
+    clock: impl FnOnce() -> i64,
 ) -> OpResult {
     match method {
-        OP_VERDICT => op_verdict(state, params),
-        OP_REPORT => op_report(state, params, report_now),
+        OP_VERDICT => op_verdict(state, &params, clock),
+        OP_BUDGET_RELEASE => op_budget_release(state, params, clock),
+        OP_REPORT => op_report(state, params, clock),
         OP_EVENT_INGEST => op_event_ingest(state, params),
         OP_CORRECTION_INGEST => op_correction_ingest(state, params),
         OP_CHARGEABILITY_SETTLE => op_chargeability_settle(state, params),
@@ -805,14 +821,26 @@ fn op_subscription_close(state: &SharedState, params: Value) -> OpResult {
     })
 }
 
-fn op_verdict(state: &SharedState, params: Value) -> OpResult {
-    let request: VerdictRequest = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("verdict params: {error}")))?;
-    state.with_read_op(|conn| {
-        astrocyte_core::verdict::evaluate(conn, &request)
-            .map(|value| json!(value))
-            .map_err(|error| ("internal".into(), format!("verdict: {error:?}")))
-    })
+fn op_verdict(state: &SharedState, params: &Value, clock: impl FnOnce() -> i64) -> OpResult {
+    let request =
+        validate_verdict_request(params).map_err(|error| (error.code.into(), error.field))?;
+    state
+        .budget_verdict(request, clock())
+        .map(|verdict| json!(verdict))
+        .map_err(|error| ("internal".into(), error))
+}
+
+fn op_budget_release(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+    let malformed = |field: &str| (MALFORMED.into(), field.to_owned());
+    let members = params.as_object().ok_or_else(|| malformed("params"))?;
+    if let Some(field) = members.keys().find(|field| *field != "hold_id") {
+        return Err(malformed(field));
+    }
+    let request: ReleaseRequest =
+        serde_json::from_value(params).map_err(|_| malformed("hold_id"))?;
+    Ok(json!(ReleaseReply::new(
+        state.budget_release(&request.hold_id, clock())
+    )))
 }
 
 fn op_report(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
@@ -1663,6 +1691,7 @@ mod tests {
             .map(|item| item["name"].as_str().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
         let expected = [
+            "budget.release",
             "budget.verdict",
             "spend.basis.correct",
             "spend.charge.explain",
@@ -1715,7 +1744,7 @@ mod tests {
     #[test]
     fn every_operation_name_reaches_its_own_handler() {
         // Each operation is paired with the marker its own handler writes.
-        const ROUTES: [(&str, &str); 27] = HANDLER_MARKERS;
+        const ROUTES: [(&str, &str); 26] = HANDLER_MARKERS;
 
         // The markers only discriminate while none of them is a prefix of
         // another: three of these begin with the word "subscription", and if
@@ -1739,15 +1768,23 @@ mod tests {
         // And the table covers the surface rather than a subset of it: an
         // operation missing from ROUTES is an operation whose routing nothing
         // checks.
-        assert_eq!(ROUTES.len(), PUBLIC_OPERATION_NAMES.len());
         for name in PUBLIC_OPERATION_NAMES {
             assert!(
-                ROUTES.iter().any(|(routed, _)| *routed == name),
+                is_budget_operation(name) || ROUTES.iter().any(|(routed, _)| *routed == name),
                 "{name} is served but no expected handler is named for it"
             );
         }
 
         let state = test_state();
+        let hold_only = json!({"hold_id":"example"});
+        assert_eq!(
+            dispatch(&state, OP_VERDICT, hold_only.clone()),
+            Err(("malformed".into(), "request_id".into()))
+        );
+        assert_eq!(
+            dispatch(&state, OP_BUDGET_RELEASE, hold_only),
+            Ok(json!({"released": false}))
+        );
         for (name, marker) in ROUTES {
             let probe = if name == OP_EVENT_INGEST {
                 json!({"bad": true})
@@ -1778,8 +1815,7 @@ mod tests {
     /// request-decoding error. A refusal with code `malformed` and a message
     /// starting with that literal came from the decoder; any other answer
     /// means the decoder accepted the params.
-    const HANDLER_MARKERS: [(&str, &str); 27] = [
-        (OP_VERDICT, "verdict params: "),
+    const HANDLER_MARKERS: [(&str, &str); 26] = [
         (OP_REPORT, "report params: "),
         (OP_EVENT_INGEST, "event params: "),
         (OP_CORRECTION_INGEST, "correction params: "),
@@ -1839,11 +1875,16 @@ mod tests {
             sample(
                 OP_VERDICT,
                 vec![
-                    json!({}),
-                    json!({"project_root": "/work", "provider": "openai", "model": "gpt", "est_cost_nanos": 5}),
-                    json!({"project_root": null, "provider": null, "model": null, "est_cost_nanos": null}),
+                    json!({"request_id":"minimal", "kind":"model", "est_cost_nanos":0}),
+                    json!({"request_id":"x".repeat(128), "kind":"connector", "est_cost_nanos":MAX_NANOS,
+                        "agent_id":"agent", "project_id":"project", "credential_id":"sign-in", "decision_id":"route", "hold_id":"hold"}),
                 ],
-                json!({"est_cost_nanos": "5"}),
+                json!({"request_id":"newline\n", "kind":"model", "est_cost_nanos":0}),
+            ),
+            sample(
+                OP_BUDGET_RELEASE,
+                vec![json!({"hold_id":"hold"})],
+                json!({"hold_id": null}),
             ),
             sample(
                 OP_REPORT,
@@ -2091,6 +2132,7 @@ mod tests {
                     "maximum",
                     "minLength",
                     "maxLength",
+                    "pattern",
                     "properties",
                     "required",
                     "additionalProperties",
@@ -2158,6 +2200,12 @@ mod tests {
             }
         }
         if let Some(text) = value.as_str() {
+            if let Some(pattern) = schema.get("pattern") {
+                assert_eq!(pattern, "^[!-~]+(?![\\s\\S])", "unsupported schema pattern");
+                if text.is_empty() || !text.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+                    return Err(format!("{value} is not printable ASCII"));
+                }
+            }
             let length = u64::try_from(text.chars().count()).unwrap();
             if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64) {
                 if length < minimum {
@@ -2227,6 +2275,12 @@ mod tests {
     /// refused them. A refusal for any other reason (an unknown event, a
     /// missing statement file) means the decoder accepted them.
     fn decoder_refuses(state: &SharedState, name: &str, params: &Value) -> Option<String> {
+        if is_budget_operation(name) {
+            return dispatch(state, name, params.clone())
+                .err()
+                .filter(|(code, _)| code == MALFORMED)
+                .map(|(_, field)| field);
+        }
         let marker = HANDLER_MARKERS
             .iter()
             .find(|(routed, _)| *routed == name)

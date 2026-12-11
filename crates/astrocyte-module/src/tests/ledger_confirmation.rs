@@ -340,7 +340,12 @@ async fn ledger_confirmation_direct_read_never_prompts() {
     let before = store_snapshot(&rig.state);
     send(
         &mut rig.stream,
-        request_frame(5, 11, ops::OP_VERDICT, json!({})),
+        request_frame(
+            5,
+            11,
+            ops::OP_REPORT,
+            json!({"grouping": [], "grain": "day", "timezone": "UTC"}),
+        ),
     )
     .await;
     let read = next_frame(&mut rig.stream).await;

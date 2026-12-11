@@ -2076,7 +2076,7 @@ mod loop_tests {
 
     #[test]
     fn hourly_report_snapshot_keeps_old_summary_money_across_a_write_and_publication() {
-        use astrocyte_core::{ingest, verdict};
+        use astrocyte_core::{ingest, report};
         let directory = tempfile::tempdir().unwrap();
         let state = crate::state::leased_test_state(&directory);
         let result=crate::ops::dispatch(&state,"spend.event.ingest",serde_json::json!({"producer":"fixture","producer_ref":"snapshot-one","provider":"provider","model":"model","charge_basis":"metered_api","occurred_at_ms":1000,
@@ -2100,14 +2100,10 @@ mod loop_tests {
         reader.busy_timeout(Duration::from_secs(5)).unwrap();
         reader.pragma_update(None, "foreign_keys", true).unwrap();
         let snapshot = reader.unchecked_transaction().unwrap();
-        let request = verdict::VerdictRequest {
-            project_root: None,
-            provider: None,
-            model: None,
-            est_cost_nanos: None,
-        };
-        let before = verdict::evaluate(&snapshot, &request).unwrap();
-        assert_eq!(before.consumed_nanos["USD"], 100);
+        let params = serde_json::json!({"grouping": [], "grain": "day", "timezone": "UTC", "from_ms": 0, "to_ms": 86_400_000});
+        let request = serde_json::from_value(params.clone()).unwrap();
+        let before = report::spend_report(&snapshot, &request, 86_400_000).unwrap();
+        assert_eq!(before.totals[0].total_nanos, 100);
         state
             .ordered_write(|tx| {
                 ingest::record_adjustment_in_tx(
@@ -2129,12 +2125,15 @@ mod loop_tests {
             .unwrap();
         summary_tick(&state, &mut summaries, &stop);
         assert_eq!(
-            serde_json::to_vec(&verdict::evaluate(&snapshot, &request).unwrap()).unwrap(),
+            serde_json::to_vec(&report::spend_report(&snapshot, &request, 86_400_000).unwrap())
+                .unwrap(),
             serde_json::to_vec(&before).unwrap()
         );
         snapshot.commit().unwrap();
-        let after = crate::ops::dispatch(&state, "budget.verdict", serde_json::json!({})).unwrap();
-        assert_eq!(after["consumed_nanos"]["USD"], 75);
+        let after =
+            crate::ops::dispatch_with_clock(&state, crate::ops::OP_REPORT, params, || 86_400_000)
+                .unwrap();
+        assert_eq!(after["totals"][0]["total_nanos"], 75);
         let (facts,adjustments,dirty):(i64,i64,i64)=state.with_conn(|conn|conn.query_row("SELECT (SELECT count(*) FROM usage_event),(SELECT count(*) FROM adjustment),(SELECT count(*) FROM summary_dirty_hour)",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(|error|error.to_string())).unwrap();
         assert_eq!((facts, adjustments, dirty), (1, 1, 0));
     }

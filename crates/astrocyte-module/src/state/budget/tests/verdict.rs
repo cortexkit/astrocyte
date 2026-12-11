@@ -1,0 +1,415 @@
+use super::*;
+use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
+use serde_json::Value;
+
+fn limits(state: &SharedState, value: Value) {
+    state.0.desired.write().unwrap().config.spend_limits = serde_json::from_value(value).unwrap();
+}
+
+fn request(id: &str, dollars: u64) -> Value {
+    json!({"request_id": id, "kind": "model", "est_cost_nanos": dollars * 1_000_000_000})
+}
+
+fn verdict(state: &SharedState, params: Value, now: i64) -> Value {
+    dispatch_with_clock(state, OP_VERDICT, params, || now).unwrap()
+}
+
+fn hold(reply: &Value) -> &str {
+    assert_eq!(reply["decision"], "allow");
+    reply["hold_id"].as_str().expect("allow with a hold")
+}
+
+fn extension(id: &str, dollars: u64, hold_id: &str) -> Value {
+    let mut params = request(id, dollars);
+    params["hold_id"] = json!(hold_id);
+    params
+}
+
+fn assert_no_acknowledgement(state: &SharedState, id: &str) {
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_increment(id).is_none());
+        assert!(ledger.cards().is_empty());
+        assert!(ledger.events().is_empty());
+    });
+    assert!(!state.flush_budget_mirror().unwrap());
+}
+
+#[test]
+fn budget_verdict_no_limit_writes_nothing_and_a_repeat_can_place_a_hold() {
+    let state = test_state();
+    let params = request("run", 7);
+    assert_eq!(
+        dispatch(&state, OP_VERDICT, params.clone()).unwrap(),
+        json!({"decision":"allow"})
+    );
+    assert!(!state.flush_budget_mirror().unwrap());
+
+    limits(&state, json!({"overall": {"day_usd": 10}}));
+    state.reconcile_budget();
+    let granted = dispatch(&state, OP_VERDICT, params.clone()).unwrap();
+    assert_eq!(granted["decision"], "allow");
+    assert!(granted["hold_id"].is_string());
+    assert!(state.flush_budget_mirror().unwrap());
+
+    limits(&state, json!({}));
+    assert_eq!(dispatch(&state, OP_VERDICT, params).unwrap(), granted);
+    assert!(!state.flush_budget_mirror().unwrap());
+}
+
+#[test]
+fn budget_verdict_before_first_reconciliation_refuses_without_side_effects() {
+    let state = test_state();
+    limits(
+        &state,
+        json!({"overall": {"day_usd": 10}, "at_limit": "card"}),
+    );
+    let params = request("run", 7);
+    assert_eq!(
+        dispatch(&state, OP_VERDICT, params.clone()).unwrap()["decision"],
+        "refuse"
+    );
+    assert!(state.budget_totals().is_none());
+    assert_no_acknowledgement(&state, "run");
+
+    state.reconcile_budget();
+    let granted = dispatch(&state, OP_VERDICT, params).unwrap();
+    assert_eq!(granted["decision"], "allow");
+    assert!(granted["hold_id"].is_string());
+}
+
+#[test]
+fn budget_verdict_checks_the_full_projected_hold_and_replays_a_granted_extension() {
+    let state = test_state();
+    limits(&state, json!({"overall": {"day_usd": 10}}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let placed = verdict(&state, request("run", 7), NOW);
+    let id = hold(&placed);
+    let before =
+        state.with_budget_ledger(|ledger, _, _| ledger.holds.by_hold_id(id).unwrap().clone());
+    let crossed = verdict(&state, extension("step-too-big", 5, id), NOW + 60_000);
+    assert_eq!(crossed["decision"], "refuse");
+    assert_eq!(crossed["limit"]["spent_nanos"], 7_000_000_000_u64);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.holds.by_hold_id(id).unwrap(), &before);
+        assert!(ledger.holds.by_increment("step-too-big").is_none());
+    });
+    let extended = verdict(&state, extension("step", 3, id), NOW + 60_000);
+    assert_eq!(hold(&extended), id);
+    assert!(state.flush_budget_mirror().unwrap());
+    assert_eq!(
+        verdict(&state, extension("step", 100, "ignored"), NOW + 90_000),
+        extended
+    );
+    assert!(!state.flush_budget_mirror().unwrap());
+}
+
+#[test]
+fn budget_verdict_returns_a_grant_before_considering_failed_reconciliation() {
+    let state = test_state();
+    limits(&state, json!({"overall": {"day_usd": 10}}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let granted = verdict(&state, request("run", 7), NOW);
+    hold(&granted);
+    assert!(state.flush_budget_mirror().unwrap());
+    state
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE budget_event_stamp RENAME TO missing_budget_event_stamp",
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    state.reconcile_budget_at(NOW + 1, zone("UTC"));
+    assert!(state
+        .0
+        .budget
+        .detail()
+        .unwrap()
+        .contains("reconciliation failed"));
+    assert_eq!(verdict(&state, request("run", 7), NOW + 1), granted);
+    assert!(!state.flush_budget_mirror().unwrap());
+}
+
+#[test]
+fn budget_verdict_sign_ins_use_old_and_new_credentials_in_sorted_order_after_reload() {
+    let state = test_state();
+    limits(
+        &state,
+        json!({"sign_in":{"a":{"day_usd": 7}}, "overall":{"day_usd": 10}}),
+    );
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let mut a = request("run", 6);
+    a["credential_id"] = json!("a");
+    let placed = verdict(&state, a, NOW);
+    let id = hold(&placed);
+    let mut b = extension("step", 2, id);
+    b["credential_id"] = json!("b");
+    let crossed = verdict(&state, b.clone(), NOW + 1);
+    assert_eq!(crossed["decision"], "refuse");
+    assert_eq!(crossed["limit"]["id"], "a");
+    assert!(state.with_budget_ledger(|ledger, _, _| ledger.holds.by_increment("step").is_none()));
+
+    limits(&state, json!({"overall":{"day_usd": 10}}));
+    b["est_cost_nanos"] = json!(0);
+    assert_eq!(hold(&verdict(&state, b, NOW + 2)), id);
+    limits(
+        &state,
+        json!({"sign_in": {"b": {"day_usd": 7}, "a": {"day_usd": 7, "month_usd": 7}}}),
+    );
+    let mut next = extension("another-step", 2, id);
+    next["credential_id"] = json!("b");
+    let crossed = verdict(&state, next.clone(), NOW + 3);
+    assert_eq!(crossed["limit"]["id"], "a");
+    assert_eq!(crossed["limit"]["period"], "day");
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    state.reconcile_budget_at(NOW + 4, zone("UTC"));
+    assert_eq!(verdict(&state, next, NOW + 4), crossed);
+    assert_no_acknowledgement(&state, "another-step");
+}
+
+#[test]
+fn budget_verdict_extensions_keep_placement_scope_and_use_alfonso_period_fallback() {
+    let state = test_state();
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    limits(&state, json!({"overall":{"day_usd":10}}));
+    let mut params = request("run", 6);
+    params["agent_id"] = json!("original-agent");
+    params["project_id"] = json!("original-project");
+    let placed = verdict(&state, params, NOW);
+    let mut extension = extension("step", 2, hold(&placed));
+    extension["agent_id"] = json!("different-agent");
+    extension["project_id"] = json!("different-project");
+    for (settings, scope, id, period) in [
+        (
+            json!({"alfonso_default":{"day_usd":7,"month_usd":7},"alfonso":{"original-agent":{"day_usd":10}},
+            "project":{"original-project":{"day_usd":7}},"overall":{"day_usd":7}}),
+            "alfonso",
+            json!("original-agent"),
+            "month",
+        ),
+        (
+            json!({"project":{"original-project":{"day_usd":7,"month_usd":7}},"overall":{"day_usd":7}}),
+            "project",
+            json!("original-project"),
+            "day",
+        ),
+        (
+            json!({"overall":{"day_usd":7,"month_usd":7}}),
+            "overall",
+            Value::Null,
+            "day",
+        ),
+    ] {
+        limits(&state, settings);
+        let reply = verdict(&state, extension.clone(), NOW + 1);
+        assert_eq!(reply["decision"], "refuse");
+        assert_eq!(reply["limit"]["scope"], scope);
+        assert_eq!(reply["limit"]["id"], id);
+        assert_eq!(reply["limit"]["period"], period);
+    }
+}
+
+#[test]
+fn budget_verdict_parallel_calls_cannot_both_spend_the_same_headroom() {
+    let state = test_state();
+    limits(&state, json!({"overall": {"day_usd": 10}}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let (ready, waiting) = std::sync::mpsc::channel();
+    let (go, begin) = std::sync::mpsc::channel();
+    let other_state = state.clone();
+    let other = std::thread::spawn(move || {
+        ready.send(()).unwrap();
+        begin.recv_timeout(HANG_GUARD).unwrap();
+        verdict(&other_state, request("other", 7), NOW)
+    });
+    waiting.recv_timeout(HANG_GUARD).unwrap();
+    go.send(()).unwrap();
+    let first = verdict(&state, request("first", 7), NOW);
+    let other = crate::test_support::join_within(other, "the competing verdict");
+    let mut decisions = [first["decision"].as_str(), other["decision"].as_str()];
+    decisions.sort_unstable();
+    assert_eq!(decisions, [Some("allow"), Some("refuse")]);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_ne!(
+            ledger.holds.by_increment("first").is_some(),
+            ledger.holds.by_increment("other").is_some()
+        );
+    });
+}
+
+#[test]
+fn budget_verdict_release_keeps_only_the_unsettled_reservation_until_grace_ends() {
+    let state = test_state();
+    limits(&state, json!({"overall": {"day_usd": 10}}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let placed = verdict(&state, request("run", 7), NOW);
+    let id = hold(&placed);
+    let event = dispatch(&state, OP_EVENT_INGEST, json!({
+        "producer":"fixture", "producer_ref":"call", "budget_request_id":"run",
+        "occurred_at_ms":NOW, "charge_basis":"metered_api",
+        "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
+    })).unwrap();
+    price_amount(&state, event["event_id"].as_str().unwrap(), 3_000_000_000);
+    state.reconcile_budget_at(NOW + 1, zone("UTC"));
+    let release_at = NOW + 2;
+    let release = |id| {
+        dispatch_with_clock(&state, "budget.release", json!({"hold_id": id}), || {
+            release_at
+        })
+        .unwrap()
+    };
+    assert_eq!(release("unknown"), json!({"released": false}));
+    assert_eq!(release(id), json!({"released": true}));
+    let params = request("next", 5);
+    let refused = verdict(&state, params.clone(), release_at + 119_999);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["spent_nanos"], 7_000_000_000_u64);
+    hold(&verdict(&state, params, release_at + 120_000));
+}
+
+#[test]
+fn budget_verdict_overflow_or_out_of_wire_range_names_the_first_set_limit() {
+    use cortexkit_role_budget::MAX_NANOS;
+
+    let state = test_state();
+    limits(
+        &state,
+        json!({"sign_in":{"a":{"month_usd": 7}}, "overall":{"day_usd": 10}}),
+    );
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let mut params = request("run", 1);
+    params["credential_id"] = json!("a");
+    for outside in [i128::from(MAX_NANOS), i128::from(MAX_NANOS) + 1, i128::MAX] {
+        let mut published = state.0.budget.published.write().unwrap();
+        let totals = Arc::make_mut(published.totals.as_mut().unwrap());
+        totals.scopes.get_mut(&Scope::Overall).unwrap().day_nanos = outside;
+        drop(published);
+        let refused = verdict(&state, params.clone(), NOW);
+        assert_eq!(refused["decision"], "refuse");
+        assert_eq!(refused["limit"]["id"], "a");
+        assert_eq!(refused["limit"]["period"], "month");
+        assert_no_acknowledgement(&state, "run");
+    }
+}
+
+#[test]
+fn budget_verdict_at_rollover_refuses_without_side_effects_until_fresh_totals() {
+    let state = test_state();
+    limits(
+        &state,
+        json!({"overall": {"day_usd": 10}, "at_limit":"card"}),
+    );
+    let event = ingest(&state, "yesterday", NOW, "metered_api");
+    price(&state, &event);
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let next_day = state.budget_totals().unwrap().periods.day.resets_at_ms;
+    assert_eq!(
+        next_reconcile_delay(&state, RECONCILE_INTERVAL, next_day - 1),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        next_reconcile_delay(&state, RECONCILE_INTERVAL, next_day),
+        RECONCILE_INTERVAL
+    );
+    let params = request("run", 7);
+    let refused = verdict(&state, params.clone(), next_day);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["resets_at_ms"], next_day + 86_400_000);
+    assert_no_acknowledgement(&state, "run");
+    state.reconcile_budget_at(next_day, zone("UTC"));
+    hold(&verdict(&state, params, next_day));
+}
+
+#[test]
+fn budget_verdict_places_a_hold_while_the_store_writer_and_connection_are_unavailable() {
+    let state = test_state();
+    limits(&state, json!({"overall": {"day_usd": 10}}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let writer = state.0.writer.lock().unwrap();
+    let StateStore::Direct(connection) = &state.0.store else {
+        unreachable!()
+    };
+    let store = connection.lock().unwrap();
+    let (done, reply) = std::sync::mpsc::channel();
+    let worker_state = state.clone();
+    let thread = std::thread::spawn(move || {
+        let _ = done.send(verdict(&worker_state, request("run", 7), NOW));
+    });
+    let result = reply.recv_timeout(HANG_GUARD);
+    drop(store);
+    drop(writer);
+    crate::test_support::join_within(thread, "the budget verdict thread");
+    let reply = result.expect("verdict waited for a store lock");
+    let id = hold(&reply);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.holds.by_increment("run").unwrap().hold_id(), id);
+    });
+    assert!(state.flush_budget_mirror().unwrap());
+}
+
+#[test]
+fn budget_verdict_round_trips_the_published_budget_v1_samples() {
+    use cortexkit_role_budget::{
+        validate_verdict_request, ReleaseReply, ReleaseRequest, SpendLimitReached, Verdict,
+    };
+    use serde::de::DeserializeOwned;
+    use serde::Serialize;
+
+    fn round_trip<T: DeserializeOwned + Serialize>(sample: &str) -> Value {
+        let expected = serde_json::from_str::<Value>(sample).unwrap();
+        let encoded = serde_json::to_value(serde_json::from_str::<T>(sample).unwrap()).unwrap();
+        assert_eq!(encoded, expected);
+        expected
+    }
+
+    // Samples from cortexkit-role-budget 0.1.0, test-vectors/budget-v1.
+    let initial: Value = serde_json::from_str(r#"{"request_id":"example-admission-17","kind":"model","est_cost_nanos":1500000,"agent_id":"example-agent","project_id":"example-project","credential_id":"example-sign-in","decision_id":"example-decision","hold_id":"example-hold"}"#).unwrap();
+    let extension: Value = serde_json::from_str(r#"{"request_id":"example-step-18","kind":"model","est_cost_nanos":2000000,"hold_id":"example-hold"}"#).unwrap();
+    for sample in [&initial, &extension] {
+        assert_eq!(
+            serde_json::to_value(validate_verdict_request(sample).unwrap()).unwrap(),
+            *sample
+        );
+    }
+    let allow = round_trip::<Verdict>(r#"{"decision":"allow"}"#);
+    let granted = round_trip::<Verdict>(
+        r#"{"decision":"allow","hold_id":"example-hold","hold_expires_at_ms":1900000120000}"#,
+    );
+    round_trip::<Verdict>(
+        r#"{"decision":"refuse","limit":{"scope":"overall","period":"month","limit_nanos":1000000000,"spent_nanos":1000000000,"resets_at_ms":1900000900000}}"#,
+    );
+    round_trip::<Verdict>(
+        r#"{"decision":"pending","limit":{"scope":"project","id":"example-project","period":"day","limit_nanos":200000000,"spent_nanos":199000000,"resets_at_ms":1900000300000},"card_id":"example-card"}"#,
+    );
+    let release = round_trip::<ReleaseRequest>(r#"{"hold_id":"example-hold"}"#);
+    let released = round_trip::<ReleaseReply>(r#"{"released":true}"#);
+    let unknown = round_trip::<ReleaseReply>(r#"{"released":false}"#);
+    round_trip::<subc_protocol::ErrorBody>(
+        r#"{"code":"malformed","message":"The estimated cost must be an integer number of nanodollars.","detail":{"field":"est_cost_nanos"}}"#,
+    );
+    round_trip::<subc_protocol::ErrorBody>(
+        r#"{"code":"not_permitted","message":"Only reserved module principals can request budget verdicts."}"#,
+    );
+    let spender_refusal = round_trip::<subc_protocol::ErrorBody>(
+        r#"{"code":"spend_limit_reached","message":"The project spending limit was reached.","detail":{"limit":{"scope":"project","id":"example-project","period":"day","limit_nanos":200000000,"spent_nanos":199000000,"resets_at_ms":1900000300000},"card_id":"example-card"}}"#,
+    );
+    let detail = spender_refusal["detail"].clone();
+    assert_eq!(
+        serde_json::to_value(serde_json::from_value::<SpendLimitReached>(detail.clone()).unwrap())
+            .unwrap(),
+        detail
+    );
+
+    let state = test_state();
+    let now = 1_900_000_120_000 - 30 * 60_000;
+    let release_at =
+        |params| dispatch_with_clock(&state, OP_BUDGET_RELEASE, params, || now).unwrap();
+    assert_eq!(release_at(release.clone()), unknown);
+    assert_eq!(verdict(&state, initial.clone(), now), allow);
+    limits(&state, json!({"overall": {"day_usd": 1}}));
+    state.reconcile_budget_at(now, zone("UTC"));
+    assert_eq!(verdict(&state, initial, now), granted);
+    assert_eq!(verdict(&state, extension, now), granted);
+    assert_eq!(release_at(release), released);
+}
