@@ -2,7 +2,7 @@
 # Nothing under .cortexkit/ may be tracked except the allowed folders and files.
 #
 # The fleet layout keeps internal material (design notes, investigations, tool state)
-# under .cortexkit/, ignored by git. It tracks only release-notes/, skills/, rules/,
+# under .cortexkit/, ignored by git. It tracks only release-notes/, rules/,
 # WORKER.md, and top-level project settings named <module>.jsonc there. Check every
 # tracked path against that allowlist: ignore rules do not catch a private path that a
 # later negation makes visible.
@@ -35,7 +35,7 @@ disallowed=()
 while IFS= read -r path; do
   [ -n "$path" ] || continue
   case "$path" in
-    .cortexkit/release-notes/*|.cortexkit/skills/*|.cortexkit/rules/*|.cortexkit/WORKER.md)
+    .cortexkit/release-notes/*|.cortexkit/rules/*|.cortexkit/WORKER.md)
       continue
       ;;
   esac
