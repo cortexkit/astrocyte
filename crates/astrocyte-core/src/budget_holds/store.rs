@@ -1,0 +1,171 @@
+//! Durable grants and link facts. Reservations are never persisted.
+
+use rusqlite::{params, Connection, Transaction};
+
+use super::{checked_add, Hold, HoldIndex, HoldOwner, Increment, MatchedByRequest};
+
+/// Save one hold and its grants in the caller's write transaction.
+pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO budget_hold(request_id,hold_id,agent_id,project_id,credential_id,
+              placed_at_ms,last_granted_at_ms,released_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(request_id) DO UPDATE SET last_granted_at_ms=excluded.last_granted_at_ms,
+              released_at_ms=excluded.released_at_ms",
+        params![
+            hold.request_id,
+            hold.hold_id,
+            hold.owner.agent_id,
+            hold.owner.project_id,
+            hold.owner.credential_id,
+            hold.placed_at_ms,
+            hold.last_granted_at_ms,
+            hold.released_at_ms
+        ],
+    )?;
+    let mut statement = tx.prepare_cached(
+        "INSERT INTO budget_increment(request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms)
+         VALUES (?1,?2,?3,?4,?5) ON CONFLICT(request_id) DO NOTHING",
+    )?;
+    for increment in hold.increments.values() {
+        statement.execute(params![
+            increment.request_id,
+            hold.request_id,
+            increment.estimated_nanos,
+            increment.credential_id,
+            increment.granted_at_ms
+        ])?;
+    }
+    Ok(())
+}
+
+/// Reload the index in a read transaction that keeps holds and grants on one snapshot.
+pub fn load_holds(tx: &Transaction<'_>) -> rusqlite::Result<HoldIndex> {
+    let mut index = HoldIndex::default();
+    let mut holds = tx.prepare(
+        "SELECT request_id,hold_id,agent_id,project_id,credential_id,placed_at_ms,
+                last_granted_at_ms,released_at_ms FROM budget_hold",
+    )?;
+    let mut rows = holds.query([])?;
+    while let Some(row) = rows.next()? {
+        let hold = Hold {
+            request_id: row.get(0)?,
+            hold_id: row.get(1)?,
+            owner: HoldOwner {
+                agent_id: row.get(2)?,
+                project_id: row.get(3)?,
+                credential_id: row.get(4)?,
+            },
+            placed_at_ms: row.get(5)?,
+            last_granted_at_ms: row.get(6)?,
+            released_at_ms: row.get(7)?,
+            increments: Default::default(),
+        };
+        index
+            .by_hold_id
+            .insert(hold.hold_id.clone(), hold.request_id.clone());
+        index.holds.insert(hold.request_id.clone(), hold);
+    }
+    let mut increments = tx.prepare(
+        "SELECT request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms FROM budget_increment",
+    )?;
+    let mut rows = increments.query([])?;
+    while let Some(row) = rows.next()? {
+        let request_id: String = row.get(1)?;
+        let increment = Increment {
+            request_id: row.get(0)?,
+            estimated_nanos: row.get(2)?,
+            credential_id: row.get(3)?,
+            granted_at_ms: row.get(4)?,
+        };
+        let hold = index
+            .holds
+            .get_mut(&request_id)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        index
+            .by_increment
+            .insert(increment.request_id.clone(), request_id);
+        hold.increments
+            .insert(increment.request_id.clone(), increment);
+    }
+    Ok(index)
+}
+
+/// A link survives a lost hold row; its owner fields must not depend on reloading the hold.
+pub fn save_link(
+    tx: &Transaction<'_>,
+    event_key: i64,
+    request_id: &str,
+    owner: &HoldOwner,
+    linked_at_ms: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO budget_event_link(event_id,request_id,agent_id,project_id,credential_id,linked_at_ms)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+        params![event_key, request_id, owner.agent_id, owner.project_id, owner.credential_id, linked_at_ms],
+    )?;
+    Ok(())
+}
+
+/// Recompute reservation inputs for linked calls, including any without a durable hold yet.
+/// The caller reads priced totals on the same ledger snapshot.
+pub fn read_matched(conn: &Connection) -> Result<MatchedByRequest, String> {
+    // Starting from links avoids a ledger-wide scan. An inner measurement join
+    // skips calls without measurements: they are already resolved at zero.
+    let mut statement = conn.prepare_cached(
+            "SELECT l.request_id,COALESCE(e.occurred_at_ms,e.recorded_at_ms),
+                    CASE WHEN c.outcome='priced' AND c.currency='USD' AND c.charge_basis='metered_api'
+                         THEN c.charge_nanos END,
+                    (c.charge_key IS NULL OR c.currency IS NOT 'USD' OR c.outcome='unpriced')
+             FROM budget_event_link l
+             CROSS JOIN usage_event e ON e.event_key=l.event_id
+             CROSS JOIN measurement m ON m.event_key=e.event_key
+             LEFT JOIN priced_charge c ON c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
+                  AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)
+             WHERE e.charge_basis='metered_api'",
+        ).map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut matched = MatchedByRequest::new();
+    for row in rows {
+        let (request, at, nanos, unresolved) = row.map_err(|error| error.to_string())?;
+        let spend = matched.entry(request).or_default();
+        if let Some(nanos) = nanos {
+            spend.priced_nanos = checked_add(spend.priced_nanos, i128::from(nanos))?;
+        }
+        if unresolved {
+            spend.earliest_unresolved_ms = Some(
+                spend
+                    .earliest_unresolved_ms
+                    .map_or(at, |earliest| earliest.min(at)),
+            );
+        }
+    }
+    Ok(matched)
+}
+
+/// Delete holds selected by the index and age out old links, including orphan links.
+pub fn prune(
+    tx: &Transaction<'_>,
+    request_ids: &[String],
+    previous_month_start_ms: i64,
+) -> rusqlite::Result<()> {
+    let mut cards = tx.prepare_cached("DELETE FROM budget_card WHERE hold_request_id=?1")?;
+    let mut holds = tx.prepare_cached("DELETE FROM budget_hold WHERE request_id=?1")?;
+    for request_id in request_ids {
+        cards.execute([request_id])?;
+        holds.execute([request_id])?;
+    }
+    tx.execute(
+        "DELETE FROM budget_event_link WHERE linked_at_ms<?1",
+        [previous_month_start_ms],
+    )?;
+    Ok(())
+}

@@ -1,5 +1,6 @@
 use super::*;
 use crate::attribution::{commit_page, Page, Publisher};
+use crate::budget_holds::{store as durable, HoldIndex, HoldOwner, Increment, ReservedSpend};
 use crate::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest};
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
@@ -158,6 +159,14 @@ fn budget_reconciliation_counts_heads_by_budget_date_and_resolves_each_owner_fie
 
 #[test]
 fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
+    struct ReferenceHold {
+        granted: i64,
+        open: bool,
+        scopes: Vec<Scope>,
+        priced: i64,
+        unresolved: Option<i64>,
+    }
+
     let conn = crate::test_support::conn();
     let tx = conn.unchecked_transaction().unwrap();
     attribution(&tx, "run", "fact-agent", "fact-project");
@@ -169,6 +178,8 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
         seed ^= seed << 5;
         seed % bound
     };
+    let mut holds = HoldIndex::default();
+    let mut reference_holds = BTreeMap::new();
     for i in 0..250 {
         let at = match random(6) {
             0 => periods.month.start_ms - 1,
@@ -191,7 +202,8 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
             "auth_selection":"admission-route", "owner":{"agent_id":pushed_agent,"project_id":pushed_project}}),
             if dated { NOW } else { at },
         );
-        if random(3) == 0 {
+        let linked = random(3) != 0;
+        if linked {
             link(
                 &tx,
                 &id,
@@ -201,7 +213,69 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
         }
         if metered && random(4) != 0 {
             let currency = if random(4) == 0 { "EUR" } else { "USD" };
-            price(&tx, &id, i64::from(random(1_000)) + 1, currency);
+            let nanos = i64::from(random(1_000)) + 1;
+            price(&tx, &id, nanos, currency);
+        }
+        if i % 3 == 0 {
+            let request_id = i.to_string();
+            let hold_id = format!("hold-{i}");
+            let agent = format!("holder-{}", random(3));
+            let project = format!("project-{}", random(3));
+            let estimated = i64::from(random(700)) + 1;
+            let extended = random(2) == 0;
+            let additional = i64::from(random(700));
+            let open = random(2) == 0;
+            let granted_at_ms = NOW - if open { 60_000 } else { 40 * 60_000 };
+            let mut hold = holds
+                .place(
+                    hold_id.clone(),
+                    HoldOwner {
+                        agent_id: Some(agent.clone()),
+                        project_id: Some(project.clone()),
+                        credential_id: Some("first".into()),
+                    },
+                    Increment {
+                        request_id: request_id.clone(),
+                        estimated_nanos: estimated,
+                        credential_id: Some("first".into()),
+                        granted_at_ms,
+                    },
+                )
+                .unwrap();
+            if extended {
+                hold = holds
+                    .extend(
+                        &hold_id,
+                        Increment {
+                            request_id: format!("extension-{i}"),
+                            estimated_nanos: additional,
+                            credential_id: Some("second".into()),
+                            granted_at_ms,
+                        },
+                    )
+                    .unwrap();
+            }
+            durable::save_hold(&tx, hold).unwrap();
+
+            let mut scopes = vec![
+                Scope::Overall,
+                Scope::Alfonso(agent),
+                Scope::Project(project),
+                Scope::SignIn("first".into()),
+            ];
+            if extended {
+                scopes.push(Scope::SignIn("second".into()));
+            }
+            reference_holds.insert(
+                request_id,
+                ReferenceHold {
+                    granted: estimated + if extended { additional } else { 0 },
+                    open,
+                    scopes,
+                    priced: 0,
+                    unresolved: None,
+                },
+            );
         }
     }
     tx.commit().unwrap();
@@ -212,7 +286,7 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
     let mut all_calls = conn
         .prepare(
             "SELECT e.event_key,e.charge_basis,e.occurred_at_ms,e.recorded_at_ms,
-        l.agent_id,s.agent_id,l.project_id,s.project_id,e.resolved_credential,l.credential_id
+         l.agent_id,s.agent_id,l.project_id,s.project_id,e.resolved_credential,l.credential_id,l.request_id
         FROM usage_event e NOT INDEXED LEFT JOIN budget_event_link l ON e.event_key=l.event_id
         LEFT JOIN budget_event_stamp s ON e.event_key=s.event_id",
         )
@@ -226,7 +300,7 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
             .unwrap_or(row.get(3).unwrap());
         let month = (periods.month.start_ms..periods.month.resets_at_ms).contains(&at);
         let day = (periods.day.start_ms..periods.day.resets_at_ms).contains(&at);
-        if !month || basis != "metered_api" {
+        if basis != "metered_api" {
             continue;
         }
         let event_key: i64 = row.get(0).unwrap();
@@ -239,8 +313,19 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
                 |r| r.get(0),
             )
             .unwrap();
-        let Some(nanos) = nanos else { continue };
         let text = |index| row.get::<_, Option<String>>(index).unwrap();
+        if let Some(hold) = text(10).and_then(|id| reference_holds.get_mut(&id)) {
+            if let Some(nanos) = nanos {
+                hold.priced += nanos;
+            } else {
+                // Every call in this fixture has exactly one measurement.
+                hold.unresolved = Some(hold.unresolved.map_or(at, |earliest| earliest.min(at)));
+            }
+        }
+        if !month {
+            continue;
+        }
+        let Some(nanos) = nanos else { continue };
         let agent = text(4).or(text(5)).unwrap_or_else(|| "fact-agent".into());
         let project = text(6).or(text(7)).unwrap_or_else(|| "fact-project".into());
         let scopes = [
@@ -255,7 +340,39 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
             total.day_nanos += i128::from(if day { nanos } else { 0 });
         }
     }
-    assert_eq!(read_priced(&conn, periods).unwrap().scopes, expected);
+    let mut expected_reservations = BTreeMap::<Scope, ReservedSpend>::new();
+    for hold in reference_holds.into_values() {
+        let remaining = i128::from((hold.granted - hold.priced).max(0));
+        let day = hold
+            .unresolved
+            .is_some_and(|at| at >= periods.day.start_ms && at < periods.day.resets_at_ms);
+        let month = hold
+            .unresolved
+            .is_some_and(|at| at >= periods.month.start_ms && at < periods.month.resets_at_ms);
+        if remaining == 0 || !(hold.open || day || month) {
+            continue;
+        }
+        for scope in hold.scopes {
+            let expected = expected_reservations.entry(scope).or_default();
+            if hold.open {
+                expected.day.held_nanos += remaining;
+                expected.month.held_nanos += remaining;
+            } else {
+                expected.day.estimated_nanos += if day { remaining } else { 0 };
+                expected.month.estimated_nanos += if month { remaining } else { 0 };
+            }
+        }
+    }
+    assert!(expected_reservations[&Scope::Overall].day.held_nanos > 0);
+    assert!(expected_reservations[&Scope::Overall].day.estimated_nanos > 0);
+    let tx = conn.unchecked_transaction().unwrap();
+    let reloaded = durable::load_holds(&tx).unwrap();
+    let matched = durable::read_matched(&tx).unwrap();
+    assert_eq!(
+        reloaded.reservations(&matched, periods, NOW).unwrap(),
+        expected_reservations
+    );
+    assert_eq!(read_priced(&tx, periods).unwrap().scopes, expected);
 }
 
 #[test]

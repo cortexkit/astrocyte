@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, Row, StatementStatus};
 
 use crate::attribution::Resolver;
 use crate::broca::ScopeStamp;
+use crate::budget_holds::ReservedSpend;
 use crate::budget_periods::BudgetPeriods;
 
 // Keep the date branches separate so each uses its partial index. Drive the
@@ -49,6 +50,7 @@ pub struct PricedSpend {
 pub struct BudgetTotals {
     pub periods: BudgetPeriods,
     pub scopes: BTreeMap<Scope, PricedSpend>,
+    pub reservations: BTreeMap<Scope, ReservedSpend>,
 }
 
 /// Recompute priced spend from ledger facts in the caller's read transaction.
@@ -61,6 +63,7 @@ fn scan(conn: &Connection, periods: BudgetPeriods) -> Result<(BudgetTotals, u64,
     let mut totals = BudgetTotals {
         periods,
         scopes: BTreeMap::from([(Scope::Overall, PricedSpend::default())]),
+        reservations: BTreeMap::new(),
     };
     let mut resolver = Resolver::default();
     let mut statement = sql(conn.prepare(HEADS_SQL))?;

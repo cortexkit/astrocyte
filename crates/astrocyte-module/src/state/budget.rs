@@ -2,6 +2,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use astrocyte_core::budget_holds::{store::read_matched, HoldIndex};
 use astrocyte_core::budget_periods::{BudgetPeriods, BudgetTimezone};
 use astrocyte_core::budget_totals::{read_priced, BudgetTotals};
 use rusqlite::Connection;
@@ -60,6 +61,7 @@ pub(super) fn take_writer_marker(conn: &Connection) -> bool {
 
 #[derive(Default)]
 struct Published {
+    holds: HoldIndex,
     totals: Option<Arc<BudgetTotals>>,
     detail: Option<String>,
 }
@@ -115,7 +117,7 @@ impl BudgetState {
 }
 
 impl SharedState {
-    /// The last complete priced totals. `None` means no reconciliation has succeeded.
+    /// The last complete priced and reservation totals, or `None` before reconciliation.
     pub fn budget_totals(&self) -> Option<Arc<BudgetTotals>> {
         self.0
             .budget
@@ -142,10 +144,12 @@ impl SharedState {
                 let reader = reader
                     .lock()
                     .map_err(|_| "budget reader mutex poisoned".to_string())?;
-                self.run_read_transaction(&reader, |conn| read_priced(conn, periods))
-                    .map_err(|failure| match failure {
-                        StoreFailure::Operation(reason) | StoreFailure::Store(reason) => reason,
-                    })
+                self.run_read_transaction(&reader, |conn| {
+                    Ok((read_priced(conn, periods)?, read_matched(conn)?))
+                })
+                .map_err(|failure| match failure {
+                    StoreFailure::Operation(reason) | StoreFailure::Store(reason) => reason,
+                })
             });
         let mut published = self
             .0
@@ -153,12 +157,16 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = result.and_then(|(mut totals, matched)| {
+            totals.reservations = published
+                .holds
+                .reservations(&matched, totals.periods, now)?;
+            Ok(totals)
+        });
         match result {
             Ok(totals) => {
-                *published = Published {
-                    totals: Some(Arc::new(totals)),
-                    detail: zone.health_detail().map(str::to_owned),
-                };
+                published.totals = Some(Arc::new(totals));
+                published.detail = zone.health_detail().map(str::to_owned);
             }
             Err(error) => {
                 published.detail = Some(format!("Spend limit reconciliation failed: {error}"))

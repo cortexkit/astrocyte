@@ -1,0 +1,292 @@
+//! Granted spend estimates, keyed by their placement request and increment ids.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::budget_periods::{BudgetPeriods, PeriodBounds};
+use crate::budget_totals::Scope;
+
+pub mod store;
+
+const IDLE_MS: i64 = 30 * 60 * 1_000;
+const RELEASE_GRACE_MS: i64 = 2 * 60 * 1_000;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HoldOwner {
+    pub agent_id: Option<String>,
+    pub project_id: Option<String>,
+    pub credential_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Increment {
+    pub request_id: String,
+    pub estimated_nanos: i64,
+    pub credential_id: Option<String>,
+    pub granted_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Hold {
+    request_id: String,
+    hold_id: String,
+    owner: HoldOwner,
+    placed_at_ms: i64,
+    last_granted_at_ms: i64,
+    released_at_ms: Option<i64>,
+    increments: BTreeMap<String, Increment>,
+}
+
+impl Hold {
+    pub fn hold_id(&self) -> &str {
+        &self.hold_id
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub fn owner(&self) -> &HoldOwner {
+        &self.owner
+    }
+
+    pub fn sign_ins(&self) -> BTreeSet<&str> {
+        self.increments
+            .values()
+            .filter_map(|increment| increment.credential_id.as_deref())
+            .collect()
+    }
+
+    pub fn deadline_ms(&self) -> i64 {
+        let idle = self.last_granted_at_ms.saturating_add(IDLE_MS);
+        self.released_at_ms.map_or(idle, |release| {
+            idle.min(release.saturating_add(RELEASE_GRACE_MS))
+        })
+    }
+
+    pub fn is_open(&self, now: i64) -> bool {
+        now < self.deadline_ms()
+    }
+
+    pub fn reservation(&self, matched: MatchedSpend) -> Result<i128, String> {
+        let grants = self
+            .increments
+            .values()
+            .try_fold(0_i128, |sum, increment| {
+                checked_add(sum, i128::from(increment.estimated_nanos))
+            })?;
+        grants
+            .checked_sub(matched.priced_nanos)
+            .map(|amount| amount.max(0))
+            .ok_or_else(overflow)
+    }
+
+    fn counted(
+        &self,
+        matched: MatchedSpend,
+        periods: BudgetPeriods,
+        now: i64,
+    ) -> Result<ReservedSpend, String> {
+        let amount = self.reservation(matched)?;
+        let in_period = |period: PeriodBounds| {
+            if self.is_open(now) {
+                ReservationAmounts {
+                    held_nanos: amount,
+                    estimated_nanos: 0,
+                }
+            } else {
+                // A closed hold counts only in periods containing its earliest unresolved call.
+                let active = matched
+                    .earliest_unresolved_ms
+                    .is_some_and(|at| (period.start_ms..period.resets_at_ms).contains(&at));
+                ReservationAmounts {
+                    held_nanos: 0,
+                    estimated_nanos: if active { amount } else { 0 },
+                }
+            }
+        };
+        Ok(ReservedSpend {
+            day: in_period(periods.day),
+            month: in_period(periods.month),
+        })
+    }
+
+    fn scopes(&self) -> impl Iterator<Item = Scope> + '_ {
+        std::iter::once(Scope::Overall)
+            .chain(self.owner.agent_id.clone().map(Scope::Alfonso))
+            .chain(self.owner.project_id.clone().map(Scope::Project))
+            .chain(
+                self.sign_ins()
+                    .into_iter()
+                    .map(|id| Scope::SignIn(id.to_owned())),
+            )
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HoldIndex {
+    holds: BTreeMap<String, Hold>,
+    by_hold_id: BTreeMap<String, String>,
+    by_increment: BTreeMap<String, String>,
+}
+
+impl HoldIndex {
+    pub fn by_request(&self, request_id: &str) -> Option<&Hold> {
+        self.holds.get(request_id)
+    }
+
+    pub fn by_hold_id(&self, hold_id: &str) -> Option<&Hold> {
+        self.by_request(self.by_hold_id.get(hold_id)?)
+    }
+
+    pub fn by_increment(&self, request_id: &str) -> Option<&Hold> {
+        self.by_request(self.by_increment.get(request_id)?)
+    }
+
+    pub fn place(
+        &mut self,
+        hold_id: String,
+        mut owner: HoldOwner,
+        increment: Increment,
+    ) -> Result<&Hold, String> {
+        let request_id = increment.request_id.clone();
+        if self.by_increment.contains_key(&request_id) {
+            return Ok(&self.holds[&self.by_increment[&request_id]]);
+        }
+        if self.by_hold_id.contains_key(&hold_id) || increment.estimated_nanos < 0 {
+            return Err("invalid hold placement".into());
+        }
+        owner.credential_id.clone_from(&increment.credential_id);
+        let at = increment.granted_at_ms;
+        self.by_hold_id.insert(hold_id.clone(), request_id.clone());
+        self.by_increment
+            .insert(request_id.clone(), request_id.clone());
+        Ok(self
+            .holds
+            .entry(request_id.clone())
+            .or_insert_with(|| Hold {
+                increments: BTreeMap::from([(request_id.clone(), increment)]),
+                request_id,
+                hold_id,
+                owner,
+                placed_at_ms: at,
+                last_granted_at_ms: at,
+                released_at_ms: None,
+            }))
+    }
+
+    pub fn extend(&mut self, hold_id: &str, increment: Increment) -> Result<&Hold, String> {
+        if let Some(request_id) = self.by_increment.get(&increment.request_id) {
+            return Ok(&self.holds[request_id]);
+        }
+        if increment.estimated_nanos < 0 {
+            return Err("negative hold extension estimate".into());
+        }
+        let request_id = self.by_hold_id.get(hold_id).ok_or("unknown hold id")?;
+        let hold = self.holds.get_mut(request_id).expect("indexed hold exists");
+        hold.last_granted_at_ms = increment.granted_at_ms;
+        hold.released_at_ms = None;
+        self.by_increment
+            .insert(increment.request_id.clone(), request_id.clone());
+        hold.increments
+            .insert(increment.request_id.clone(), increment);
+        Ok(hold)
+    }
+
+    pub fn release(&mut self, hold_id: &str, now: i64) -> Option<&Hold> {
+        let hold = self.holds.get_mut(self.by_hold_id.get(hold_id)?)?;
+        if hold.is_open(now) && hold.released_at_ms.is_none() {
+            hold.released_at_ms = Some(now);
+        }
+        Some(hold)
+    }
+
+    pub fn remove(&mut self, request_id: &str) -> Option<Hold> {
+        let hold = self.holds.remove(request_id)?;
+        self.by_hold_id.remove(&hold.hold_id);
+        for id in hold.increments.keys() {
+            self.by_increment.remove(id);
+        }
+        Some(hold)
+    }
+
+    pub fn prunable(
+        &self,
+        matched: &MatchedByRequest,
+        periods: BudgetPeriods,
+        now: i64,
+        previous_month_start_ms: i64,
+    ) -> Result<Vec<String>, String> {
+        let mut prunable = Vec::new();
+        for (request_id, hold) in &self.holds {
+            if hold.is_open(now) || hold.last_granted_at_ms >= previous_month_start_ms {
+                continue;
+            }
+            let spend = matched.get(request_id).copied().unwrap_or_default();
+            if hold.counted(spend, periods, now)? == ReservedSpend::default() {
+                prunable.push(request_id.clone());
+            }
+        }
+        Ok(prunable)
+    }
+
+    pub fn reservations(
+        &self,
+        matched: &MatchedByRequest,
+        periods: BudgetPeriods,
+        now: i64,
+    ) -> Result<BTreeMap<Scope, ReservedSpend>, String> {
+        let mut totals: BTreeMap<Scope, ReservedSpend> = BTreeMap::new();
+        for (request_id, hold) in &self.holds {
+            let spend = matched.get(request_id).copied().unwrap_or_default();
+            let counted = hold.counted(spend, periods, now)?;
+            if counted == ReservedSpend::default() {
+                continue;
+            }
+            for scope in hold.scopes() {
+                let total = totals.entry(scope).or_default();
+                total.day.add(counted.day)?;
+                total.month.add(counted.month)?;
+            }
+        }
+        Ok(totals)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MatchedSpend {
+    pub priced_nanos: i128,
+    pub earliest_unresolved_ms: Option<i64>,
+}
+
+pub type MatchedByRequest = BTreeMap<String, MatchedSpend>;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReservationAmounts {
+    pub held_nanos: i128,
+    pub estimated_nanos: i128,
+}
+
+impl ReservationAmounts {
+    fn add(&mut self, other: Self) -> Result<(), String> {
+        self.held_nanos = checked_add(self.held_nanos, other.held_nanos)?;
+        self.estimated_nanos = checked_add(self.estimated_nanos, other.estimated_nanos)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReservedSpend {
+    pub day: ReservationAmounts,
+    pub month: ReservationAmounts,
+}
+
+fn checked_add(left: i128, right: i128) -> Result<i128, String> {
+    left.checked_add(right).ok_or_else(overflow)
+}
+
+fn overflow() -> String {
+    "hold reservation exceeds the signed 128-bit range".into()
+}
+
+#[cfg(test)]
+mod tests;

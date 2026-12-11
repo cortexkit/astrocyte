@@ -78,6 +78,12 @@ impl BudgetPeriods {
     }
 }
 
+/// Retention cutoff in the same local calendar as the current budget periods.
+pub fn previous_month_start_ms(instant_ms: i64, zone: Tz) -> Option<i64> {
+    let first = local_date(instant_ms, zone)?.with_day(1)?;
+    local_midnight_ms(zone, first.checked_sub_months(Months::new(1))?)
+}
+
 /// The same instant as `COALESCE(occurred_at_ms, recorded_at_ms)` in the ledger.
 /// A producer's occurred time is used as stated, even if it is in the future.
 pub const fn budget_date_ms(occurred_at_ms: Option<i64>, recorded_at_ms: i64) -> i64 {

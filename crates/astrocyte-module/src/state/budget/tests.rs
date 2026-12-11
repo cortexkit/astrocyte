@@ -16,6 +16,72 @@ use crate::test_support::{wait_until, HANG_GUARD};
 const NOW: i64 = 1_767_340_800_000;
 const PRICE: i64 = 5_000_000_000;
 
+#[test]
+fn budget_reconciliation_publishes_priced_held_and_estimated_together() {
+    use astrocyte_core::budget_holds::{store, HoldOwner, Increment, ReservationAmounts};
+
+    let state = test_state();
+    let open = ingest(&state, "open", NOW, "metered_api");
+    let closed = ingest(&state, "closed", NOW, "metered_api");
+    price(&state, &open);
+    let mut index = HoldIndex::default();
+    let owner = HoldOwner {
+        agent_id: Some("agent".into()),
+        ..HoldOwner::default()
+    };
+    let reloaded = state
+        .ordered_write(|tx| {
+            let mut seed = || -> rusqlite::Result<_> {
+                for (event, request, granted) in [
+                    (&open, "open", NOW - 1),
+                    (&closed, "closed", NOW - 31 * 60_000),
+                ] {
+                    let hold = index
+                        .place(
+                            request.into(),
+                            owner.clone(),
+                            Increment {
+                                request_id: request.into(),
+                                estimated_nanos: 7_000_000_000,
+                                credential_id: Some("payer".into()),
+                                granted_at_ms: granted,
+                            },
+                        )
+                        .unwrap();
+                    let key = tx.query_row(
+                        "SELECT event_key FROM usage_event WHERE event_id=?1",
+                        [event],
+                        |r| r.get(0),
+                    )?;
+                    store::save_hold(tx, hold)?;
+                    store::save_link(tx, key, request, hold.owner(), NOW)?;
+                }
+                store::load_holds(tx)
+            };
+            let reloaded = seed().map_err(|error| error.to_string())?;
+            Ok((reloaded, true))
+        })
+        .unwrap();
+    state.0.budget.published.write().unwrap().holds = reloaded;
+
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let totals = state.budget_totals().unwrap();
+    for scope in [
+        Scope::Overall,
+        Scope::Alfonso("agent".into()),
+        Scope::SignIn("payer".into()),
+    ] {
+        assert_eq!(totals.scopes[&scope].day_nanos, i128::from(PRICE));
+        assert_eq!(
+            totals.reservations.get(&scope).map(|total| total.day),
+            Some(ReservationAmounts {
+                held_nanos: 2_000_000_000,
+                estimated_nanos: 7_000_000_000,
+            })
+        );
+    }
+}
+
 fn zone(name: &str) -> BudgetTimezone {
     BudgetTimezone::Local(name.parse().unwrap())
 }
