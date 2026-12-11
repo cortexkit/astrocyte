@@ -1,0 +1,140 @@
+use rusqlite::{params, Connection, Row, Transaction};
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LimitKey {
+    pub scope: String,
+    pub scope_id: String,
+    pub period_kind: String,
+    pub period_start_ms: i64,
+    pub limit_nanos: i64,
+}
+
+impl LimitKey {
+    fn read(row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            scope: row.get(start)?,
+            scope_id: row.get(start + 1)?,
+            period_kind: row.get(start + 2)?,
+            period_start_ms: row.get(start + 3)?,
+            limit_nanos: row.get(start + 4)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BudgetCard {
+    pub card_id: String,
+    pub request_id: String,
+    pub hold_request_id: String,
+    pub limit: LimitKey,
+    pub estimated_nanos: i64,
+    pub agent_id: Option<String>,
+    pub project_id: Option<String>,
+    pub credential_id: Option<String>,
+    pub created_at_ms: i64,
+    pub sent_state: String,
+    pub state: String,
+    pub answered_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LimitEvent {
+    pub at_ms: i64,
+    pub limit: LimitKey,
+    pub decision: String,
+    pub card_id: Option<String>,
+    pub request_id: String,
+    pub spender_module: String,
+    pub agent_id: Option<String>,
+    pub project_id: Option<String>,
+}
+
+pub fn save_card(tx: &Transaction<'_>, card: &BudgetCard) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO budget_card(card_id,request_id,hold_request_id,scope,scope_id,period_kind,
+            period_start_ms,limit_nanos,estimated_nanos,agent_id,project_id,credential_id,created_at_ms,
+            sent_state,state,answered_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+         ON CONFLICT(card_id) DO UPDATE SET sent_state=excluded.sent_state,state=excluded.state,
+            answered_at_ms=excluded.answered_at_ms",
+    )?.execute(params![
+        card.card_id, card.request_id, card.hold_request_id, card.limit.scope, card.limit.scope_id,
+        card.limit.period_kind, card.limit.period_start_ms, card.limit.limit_nanos,
+        card.estimated_nanos, card.agent_id, card.project_id, card.credential_id, card.created_at_ms,
+        card.sent_state, card.state, card.answered_at_ms,
+    ])?;
+    Ok(())
+}
+
+pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
+    let mut statement = conn.prepare(
+        "SELECT card_id,request_id,hold_request_id,scope,scope_id,period_kind,period_start_ms,limit_nanos,
+                estimated_nanos,agent_id,project_id,credential_id,created_at_ms,sent_state,state,answered_at_ms
+         FROM budget_card",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(BudgetCard {
+            card_id: row.get(0)?,
+            request_id: row.get(1)?,
+            hold_request_id: row.get(2)?,
+            limit: LimitKey::read(row, 3)?,
+            estimated_nanos: row.get(8)?,
+            agent_id: row.get(9)?,
+            project_id: row.get(10)?,
+            credential_id: row.get(11)?,
+            created_at_ms: row.get(12)?,
+            sent_state: row.get(13)?,
+            state: row.get(14)?,
+            answered_at_ms: row.get(15)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn append_event(tx: &Transaction<'_>, event: &LimitEvent) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO spend_limit_event(at_ms,scope,scope_id,period_kind,period_start_ms,limit_nanos,
+            decision,card_id,request_id,spender_module,agent_id,project_id)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12 WHERE NOT EXISTS (
+            SELECT 1 FROM spend_limit_event WHERE scope=?2 AND scope_id=?3 AND period_kind=?4
+                 AND period_start_ms=?5 AND limit_nanos=?6
+         )",
+    )?.execute(params![
+        event.at_ms, event.limit.scope, event.limit.scope_id, event.limit.period_kind,
+        event.limit.period_start_ms, event.limit.limit_nanos, event.decision, event.card_id,
+        event.request_id, event.spender_module, event.agent_id, event.project_id,
+    ])?;
+    Ok(())
+}
+
+pub fn load_events(conn: &Connection) -> rusqlite::Result<Vec<(i64, LimitEvent)>> {
+    let mut statement = conn.prepare(
+        "SELECT cursor,at_ms,scope,scope_id,period_kind,period_start_ms,limit_nanos,decision,
+                card_id,request_id,spender_module,agent_id,project_id
+         FROM spend_limit_event ORDER BY cursor",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get(0)?,
+            LimitEvent {
+                at_ms: row.get(1)?,
+                limit: LimitKey::read(row, 2)?,
+                decision: row.get(7)?,
+                card_id: row.get(8)?,
+                request_id: row.get(9)?,
+                spender_module: row.get(10)?,
+                agent_id: row.get(11)?,
+                project_id: row.get(12)?,
+            },
+        ))
+    })?;
+    rows.collect()
+}
+
+pub fn newest_event_cursor(conn: &Connection) -> rusqlite::Result<i64> {
+    // Keep the committed high-water mark even after retention deletes the last event.
+    conn.query_row(
+        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='spend_limit_event'),0)",
+        [],
+        |row| row.get(0),
+    )
+}

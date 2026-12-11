@@ -30,6 +30,7 @@ pub struct Hold {
     request_id: String,
     hold_id: String,
     owner: HoldOwner,
+    latest_credential_id: Option<String>,
     placed_at_ms: i64,
     last_granted_at_ms: i64,
     released_at_ms: Option<i64>,
@@ -47,6 +48,13 @@ impl Hold {
 
     pub fn owner(&self) -> &HoldOwner {
         &self.owner
+    }
+
+    pub fn link_owner(&self) -> HoldOwner {
+        HoldOwner {
+            credential_id: self.latest_credential_id.clone(),
+            ..self.owner.clone()
+        }
     }
 
     pub fn sign_ins(&self) -> BTreeSet<&str> {
@@ -164,6 +172,7 @@ impl HoldIndex {
             .holds
             .entry(request_id.clone())
             .or_insert_with(|| Hold {
+                latest_credential_id: increment.credential_id.clone(),
                 increments: BTreeMap::from([(request_id.clone(), increment)]),
                 request_id,
                 hold_id,
@@ -185,6 +194,10 @@ impl HoldIndex {
         let hold = self.holds.get_mut(request_id).expect("indexed hold exists");
         hold.last_granted_at_ms = increment.granted_at_ms;
         hold.released_at_ms = None;
+        if increment.credential_id.is_some() {
+            hold.latest_credential_id
+                .clone_from(&increment.credential_id);
+        }
         self.by_increment
             .insert(increment.request_id.clone(), request_id.clone());
         hold.increments

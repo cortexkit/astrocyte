@@ -596,6 +596,77 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn budget_matching_model_runner_links_segments_and_attempt_shares_by_run_ref() {
+        use astrocyte_core::budget_holds::{HoldOwner, Increment};
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "instance-a", 1);
+        add_fact(&path, 1, "segment");
+        let attempt = include_str!("../test-vectors/broca-fact-owners-v1/agent-attempt.json");
+        let attempt_id = serde_json::from_str::<Value>(attempt).unwrap()["fact_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        add_segment(&path, 2, &attempt_id, attempt);
+        let state = test_state();
+        state.with_budget_ledger(|ledger, _, _| {
+            for run in ["run-1", "agent-run"] {
+                ledger
+                    .holds
+                    .place(
+                        format!("hold-{run}"),
+                        HoldOwner {
+                            agent_id: Some("fixture-owner".into()),
+                            ..HoldOwner::default()
+                        },
+                        Increment {
+                            request_id: run.into(),
+                            estimated_nanos: 100,
+                            credential_id: None,
+                            granted_at_ms: 1,
+                        },
+                    )
+                    .unwrap();
+            }
+        });
+        drain_once(&state, &source(&path), BROCA_SOURCE_KEY, PAGE_LIMIT, 2).unwrap();
+        state
+            .with_conn(|conn| {
+                let mut query = conn
+                    .prepare(
+                        "SELECT e.run_ref,l.request_id,l.agent_id FROM usage_event e
+                JOIN budget_event_link l ON e.event_key=l.event_id ORDER BY e.run_ref",
+                    )
+                    .unwrap();
+                let links = query
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(
+                    links,
+                    [
+                        (
+                            "agent-run".into(),
+                            "agent-run".into(),
+                            "fixture-owner".into()
+                        ),
+                        ("run-1".into(), "run-1".into(), "fixture-owner".into()),
+                    ]
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// The wire fixture as BROCA stores it: no `export_seq`, its own fact id.
     fn stored_segment(fact_id: &str) -> String {
         let mut segment = wire_fixture();

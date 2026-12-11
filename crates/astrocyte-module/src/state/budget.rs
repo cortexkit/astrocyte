@@ -2,14 +2,21 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use astrocyte_core::budget_holds::{store::read_matched, HoldIndex};
-use astrocyte_core::budget_periods::{BudgetPeriods, BudgetTimezone};
+use astrocyte_core::budget_holds::{store, MatchedByRequest};
+use astrocyte_core::budget_periods::{previous_month_start_ms, BudgetPeriods, BudgetTimezone};
 use astrocyte_core::budget_totals::{read_priced, BudgetTotals};
-use rusqlite::Connection;
+use astrocyte_core::ingest::{EventRecordOutcome, RecordDisposition};
+use rusqlite::{Connection, Transaction};
 
 use super::{now_ms, SharedState, StateStore, StoreFailure};
 
+mod mirror;
+pub use mirror::BudgetLedger;
+
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+const MIRROR_INTERVAL: Duration = Duration::from_secs(1);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const EVENT_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 
 pub(super) fn install_writer_marker(conn: &Connection) -> rusqlite::Result<()> {
     // The marker follows transaction and savepoint rollback. Keep its table
@@ -61,7 +68,8 @@ pub(super) fn take_writer_marker(conn: &Connection) -> bool {
 
 #[derive(Default)]
 struct Published {
-    holds: HoldIndex,
+    ledger: BudgetLedger,
+    matched: MatchedByRequest,
     totals: Option<Arc<BudgetTotals>>,
     detail: Option<String>,
 }
@@ -98,7 +106,7 @@ impl BudgetState {
             .clone()
     }
 
-    fn wait(&self, deadline: Instant) -> bool {
+    fn wait(&self, deadline: Instant) -> Option<bool> {
         let signal = self
             .signal
             .lock()
@@ -111,12 +119,110 @@ impl BudgetState {
                 |signal| !signal.stopping && !signal.pending,
             )
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        signal.pending = false;
-        !signal.stopping
+        (!signal.stopping).then(|| std::mem::take(&mut signal.pending))
     }
 }
 
 impl SharedState {
+    /// Snapshot the owner from the in-memory hold, even if it is closed or not yet durable.
+    pub(crate) fn link_budget_event(
+        &self,
+        tx: &Transaction<'_>,
+        outcome: &EventRecordOutcome,
+        request_id: Option<&str>,
+        at: i64,
+    ) -> rusqlite::Result<()> {
+        let Some(request_id) =
+            request_id.filter(|_| outcome.disposition == RecordDisposition::Recorded)
+        else {
+            return Ok(());
+        };
+        let owner = self
+            .0
+            .budget
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ledger
+            .holds
+            .by_request(request_id)
+            .map(astrocyte_core::budget_holds::Hold::link_owner);
+        if let Some(owner) = owner {
+            let event_key = tx
+                .prepare_cached("SELECT event_key FROM usage_event WHERE event_id=?1")?
+                .query_row([&outcome.event_id], |row| row.get(0))?;
+            store::save_link(tx, event_key, request_id, &owner, at)?;
+        }
+        Ok(())
+    }
+
+    /// Read or update the budget ledger with the matching totals snapshot. The closure must
+    /// not perform I/O or call back into shared state while the budget lock is held.
+    pub fn with_budget_ledger<T>(
+        &self,
+        operation: impl FnOnce(&mut BudgetLedger, Option<&BudgetTotals>, &MatchedByRequest) -> T,
+    ) -> T {
+        let mut published = self
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Published {
+            ledger,
+            totals,
+            matched,
+            ..
+        } = &mut *published;
+        operation(ledger, totals.as_deref(), matched)
+    }
+
+    fn with_budget_reader<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let reader = match &self.0.store {
+            StateStore::Leased { budget_reader, .. } => budget_reader,
+            #[cfg(any(test, feature = "test-support"))]
+            StateStore::Direct(connection) => connection,
+        };
+        let reader = reader
+            .lock()
+            .map_err(|_| "budget reader mutex poisoned".to_string())?;
+        self.run_read_transaction(&reader, read)
+            .map_err(|failure| match failure {
+                StoreFailure::Operation(reason) | StoreFailure::Store(reason) => reason,
+            })
+    }
+
+    pub(super) fn reload_budget(&self) -> Result<(), String> {
+        let loaded = self
+            .with_budget_reader(|conn| BudgetLedger::load(conn).map_err(|error| error.to_string()))
+            .map_err(|error| format!("reload budget ledger: {error}"))?;
+        self.with_budget_ledger(|ledger, _, _| *ledger = loaded);
+        Ok(())
+    }
+
+    pub fn budget_mirror_lag_ms(&self, now: i64) -> i64 {
+        self.0
+            .budget
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ledger
+            .mirror_lag_ms(now)
+    }
+
+    pub fn budget_events_cursor(&self) -> i64 {
+        self.0
+            .budget
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ledger
+            .newest_committed_cursor()
+    }
+
     /// The last complete priced and reservation totals, or `None` before reconciliation.
     pub fn budget_totals(&self) -> Option<Arc<BudgetTotals>> {
         self.0
@@ -133,22 +239,15 @@ impl SharedState {
     }
 
     fn reconcile_budget_at(&self, now: i64, zone: BudgetTimezone) {
+        self.reconcile_budget_inner(now, zone, false);
+    }
+
+    fn reconcile_budget_inner(&self, now: i64, zone: BudgetTimezone, prune: bool) {
         let result = BudgetPeriods::at(now, zone.zone())
             .ok_or_else(|| "could not resolve the current day and month".to_string())
             .and_then(|periods| {
-                let reader = match &self.0.store {
-                    StateStore::Leased { budget_reader, .. } => budget_reader,
-                    #[cfg(any(test, feature = "test-support"))]
-                    StateStore::Direct(connection) => connection,
-                };
-                let reader = reader
-                    .lock()
-                    .map_err(|_| "budget reader mutex poisoned".to_string())?;
-                self.run_read_transaction(&reader, |conn| {
-                    Ok((read_priced(conn, periods)?, read_matched(conn)?))
-                })
-                .map_err(|failure| match failure {
-                    StoreFailure::Operation(reason) | StoreFailure::Store(reason) => reason,
+                self.with_budget_reader(|conn| {
+                    Ok((read_priced(conn, periods)?, store::read_matched(conn)?))
                 })
             });
         let mut published = self
@@ -158,14 +257,31 @@ impl SharedState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = result.and_then(|(mut totals, matched)| {
-            totals.reservations = published
-                .holds
-                .reservations(&matched, totals.periods, now)?;
-            Ok(totals)
+            totals.reservations =
+                published
+                    .ledger
+                    .holds
+                    .reservations(&matched, totals.periods, now)?;
+            if prune {
+                let cutoff = previous_month_start_ms(now, zone.zone())
+                    .ok_or("could not resolve the budget retention cutoff")?;
+                let requests =
+                    published
+                        .ledger
+                        .holds
+                        .prunable(&matched, totals.periods, now, cutoff)?;
+                published.ledger.stage_prune(
+                    requests,
+                    cutoff,
+                    now.saturating_sub(EVENT_RETENTION_MS),
+                );
+            }
+            Ok((totals, matched))
         });
         match result {
-            Ok(totals) => {
+            Ok((totals, matched)) => {
                 published.totals = Some(Arc::new(totals));
+                published.matched = matched;
                 published.detail = zone.health_detail().map(str::to_owned);
             }
             Err(error) => {
@@ -199,11 +315,7 @@ impl<'a> BudgetWorker<'a> {
             .name("astrocyte-budget".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut deadline = Instant::now() + interval;
-                    while owned.0.budget.wait(deadline) {
-                        deadline = Instant::now() + interval;
-                        owned.reconcile_budget();
-                    }
+                    Self::run(&owned, interval);
                 }));
                 if result.is_err() {
                     owned.report_crash("budget reconciliation worker panicked".into());
@@ -216,6 +328,43 @@ impl<'a> BudgetWorker<'a> {
             state,
             thread: Some(thread),
         })
+    }
+
+    fn run(state: &SharedState, interval: Duration) {
+        let mut reconcile_at = Instant::now() + interval;
+        let mut prune_at = Instant::now();
+        let mut flush_at = prune_at;
+        while let Some(pending) = state
+            .0
+            .budget
+            .wait(reconcile_at.min(flush_at).min(prune_at))
+        {
+            let prune = Instant::now() >= prune_at;
+            if pending || prune || Instant::now() >= reconcile_at {
+                state.reconcile_budget_inner(now_ms(), BudgetTimezone::system(), prune);
+                reconcile_at = Instant::now() + interval;
+                if prune {
+                    prune_at = Instant::now() + PRUNE_INTERVAL;
+                }
+            }
+            if Instant::now() >= flush_at {
+                if let Err(error) = state.flush_budget_mirror() {
+                    tracing::warn!(%error, "could not flush the budget ledger");
+                }
+                flush_at = Instant::now() + MIRROR_INTERVAL;
+            }
+        }
+        // Finish any acknowledged work on graceful stop, including work staged during a flush.
+        loop {
+            match state.flush_budget_mirror() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "could not flush the budget ledger at shutdown");
+                    break;
+                }
+            }
+        }
     }
 }
 

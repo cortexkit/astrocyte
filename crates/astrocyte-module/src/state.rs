@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::config::{self, AstrocyteConfig};
 
 mod budget;
+pub use budget::BudgetLedger;
 mod read_pool;
 use read_pool::ReadPool;
 
@@ -326,6 +327,7 @@ impl SharedState {
             config,
             generation,
         );
+        state.reload_budget()?;
         state.refresh_projection()?;
         Ok(state)
     }

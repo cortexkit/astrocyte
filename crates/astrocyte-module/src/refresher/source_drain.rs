@@ -83,7 +83,13 @@ pub(super) fn drain_once_in_lane(
             let mut events_recorded = 0;
             let mut quarantined_redeliveries = 0;
             for event in &page.events {
-                quarantined_redeliveries += usize::from(record_read_call(tx, event, now_ms)?);
+                quarantined_redeliveries += usize::from(record_read_call(
+                    state,
+                    tx,
+                    event,
+                    now_ms,
+                    source_key == broca_source::BROCA_SOURCE_KEY,
+                )?);
                 events_recorded += 1;
             }
             let mut set_aside = page.set_aside;
@@ -91,8 +97,20 @@ pub(super) fn drain_once_in_lane(
                 let locator = || format!("{discovery_path:?}:{}:export_seq:{seq}", cursor.lineage);
                 let keep_stamp = match fact {
                     broca_source::BrocaFact::Attempt(attempt, _) => {
-                        let outcome = broca::record_attempt_in_tx(tx, attempt, now_ms)
-                            .map_err(|error| format!("record BROCA attempt: {error:?}"))?;
+                        let outcome = broca::record_attempt_with_in_tx(
+                            tx,
+                            attempt,
+                            now_ms,
+                            |event, outcome| {
+                                state.link_budget_event(
+                                    tx,
+                                    outcome,
+                                    event.run_ref.as_deref(),
+                                    now_ms,
+                                )
+                            },
+                        )
+                        .map_err(|error| format!("record BROCA attempt: {error:?}"))?;
                         events_recorded += attempt.calls.len() - outcome.skipped_shares.len();
                         if outcome.disposition == RecordDisposition::QuarantinedRedelivery {
                             quarantined_redeliveries += 1;
@@ -129,7 +147,7 @@ pub(super) fn drain_once_in_lane(
                             });
                             false
                         } else {
-                            let quarantined = record_read_call(tx, event, now_ms)?;
+                            let quarantined = record_read_call(state, tx, event, now_ms, true)?;
                             quarantined_redeliveries += usize::from(quarantined);
                             events_recorded += 1;
                             !quarantined
@@ -185,20 +203,27 @@ pub(super) fn drain_once_in_lane(
 }
 
 fn record_read_call(
+    state: &SharedState,
     tx: &Transaction<'_>,
     event: &EventRecordRequest,
     now_ms: i64,
+    model_runner: bool,
 ) -> Result<bool, String> {
     // Re-reading a local store is not a producer redelivery and does not write
     // redelivery_log. A conflicting payload is still quarantined.
-    astrocyte_core::ingest::record_event_in_tx(
+    let outcome = astrocyte_core::ingest::record_event_in_tx(
         tx,
         event,
         now_ms,
         astrocyte_core::ingest::DeliveryPath::Read,
     )
-    .map(|outcome| outcome.disposition == RecordDisposition::QuarantinedRedelivery)
-    .map_err(|error| format!("record producer event: {error:?}"))
+    .map_err(|error| format!("record producer event: {error:?}"))?;
+    if model_runner {
+        state
+            .link_budget_event(tx, &outcome, event.run_ref.as_deref(), now_ms)
+            .map_err(|error| format!("link Model Runner event to budget hold: {error}"))?;
+    }
+    Ok(outcome.disposition == RecordDisposition::QuarantinedRedelivery)
 }
 
 /// The stored cursor, or `None` when there is none yet or no row at all.

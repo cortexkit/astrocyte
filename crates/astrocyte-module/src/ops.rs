@@ -587,13 +587,22 @@ fn op_event_ingest(state: &SharedState, params: Value) -> OpResult {
     let request: astrocyte_core::ingest::EventRecordRequest = serde_json::from_value(params)
         .map_err(|error| ("malformed".into(), format!("event params: {error}")))?;
     state.ordered_op_write(|tx| {
+        let recorded_at = now_ms();
         let outcome = astrocyte_core::ingest::record_event_in_tx(
             tx,
             &request,
-            now_ms(),
+            recorded_at,
             astrocyte_core::ingest::DeliveryPath::Pushed,
         )
         .map_err(map_ingest_error)?;
+        state
+            .link_budget_event(
+                tx,
+                &outcome,
+                request.budget_request_id.as_deref(),
+                recorded_at,
+            )
+            .map_err(|error| map_ingest_error(error.into()))?;
         Ok((json!(outcome), true))
     })
 }

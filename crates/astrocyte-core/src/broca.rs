@@ -303,6 +303,19 @@ pub fn record_attempt_in_tx<'a>(
     attempt: &'a Attempt,
     recorded_at_ms: i64,
 ) -> Result<AttemptRecordOutcome<'a>, IngestError> {
+    record_attempt_with_in_tx(tx, attempt, recorded_at_ms, |_, _| Ok(()))
+}
+
+/// Apply caller-supplied evidence to each newly recorded share in this transaction.
+pub fn record_attempt_with_in_tx<'a>(
+    tx: &Transaction<'_>,
+    attempt: &'a Attempt,
+    recorded_at_ms: i64,
+    mut record_evidence: impl FnMut(
+        &EventRecordRequest,
+        &ingest::EventRecordOutcome,
+    ) -> rusqlite::Result<()>,
+) -> Result<AttemptRecordOutcome<'a>, IngestError> {
     let AttemptShares {
         eligible,
         skipped: skipped_shares,
@@ -367,6 +380,7 @@ pub fn record_attempt_in_tx<'a>(
             )
             .into());
         }
+        record_evidence(&call.event, &outcome)?;
         insert.execute(params![
             outcome.event_id,
             attempt.fact_id,

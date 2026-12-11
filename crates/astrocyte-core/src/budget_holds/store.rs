@@ -4,19 +4,25 @@ use rusqlite::{params, Connection, Transaction};
 
 use super::{checked_add, Hold, HoldIndex, HoldOwner, Increment, MatchedByRequest};
 
+mod mirror;
+pub use mirror::{
+    append_event, load_cards, load_events, newest_event_cursor, save_card, BudgetCard, LimitEvent,
+    LimitKey,
+};
+
 /// Save one hold and its grants in the caller's write transaction.
 pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO budget_hold(request_id,hold_id,agent_id,project_id,credential_id,
               placed_at_ms,last_granted_at_ms,released_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
          ON CONFLICT(request_id) DO UPDATE SET last_granted_at_ms=excluded.last_granted_at_ms,
-              released_at_ms=excluded.released_at_ms",
+              released_at_ms=excluded.released_at_ms, credential_id=excluded.credential_id",
         params![
             hold.request_id,
             hold.hold_id,
             hold.owner.agent_id,
             hold.owner.project_id,
-            hold.owner.credential_id,
+            hold.latest_credential_id,
             hold.placed_at_ms,
             hold.last_granted_at_ms,
             hold.released_at_ms
@@ -39,7 +45,7 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
 }
 
 /// Reload the index in a read transaction that keeps holds and grants on one snapshot.
-pub fn load_holds(tx: &Transaction<'_>) -> rusqlite::Result<HoldIndex> {
+pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
     let mut index = HoldIndex::default();
     let mut holds = tx.prepare(
         "SELECT request_id,hold_id,agent_id,project_id,credential_id,placed_at_ms,
@@ -53,8 +59,9 @@ pub fn load_holds(tx: &Transaction<'_>) -> rusqlite::Result<HoldIndex> {
             owner: HoldOwner {
                 agent_id: row.get(2)?,
                 project_id: row.get(3)?,
-                credential_id: row.get(4)?,
+                credential_id: None,
             },
+            latest_credential_id: row.get(4)?,
             placed_at_ms: row.get(5)?,
             last_granted_at_ms: row.get(6)?,
             released_at_ms: row.get(7)?,
@@ -81,6 +88,13 @@ pub fn load_holds(tx: &Transaction<'_>) -> rusqlite::Result<HoldIndex> {
             .holds
             .get_mut(&request_id)
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        // The placement grant keeps its original sign-in. The hold row keeps the
+        // last explicitly named sign-in so links can use it even after a restart.
+        if increment.request_id == request_id {
+            hold.owner
+                .credential_id
+                .clone_from(&increment.credential_id);
+        }
         index
             .by_increment
             .insert(increment.request_id.clone(), request_id);
@@ -156,16 +170,16 @@ pub fn prune(
     tx: &Transaction<'_>,
     request_ids: &[String],
     previous_month_start_ms: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let mut cards = tx.prepare_cached("DELETE FROM budget_card WHERE hold_request_id=?1")?;
     let mut holds = tx.prepare_cached("DELETE FROM budget_hold WHERE request_id=?1")?;
     for request_id in request_ids {
         cards.execute([request_id])?;
         holds.execute([request_id])?;
     }
-    tx.execute(
+    let links = tx.execute(
         "DELETE FROM budget_event_link WHERE linked_at_ms<?1",
         [previous_month_start_ms],
     )?;
-    Ok(())
+    Ok(links != 0)
 }

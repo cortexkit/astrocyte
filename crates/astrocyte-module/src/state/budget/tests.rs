@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use astrocyte_core::attribution::{commit_page, Page, Publisher};
+use astrocyte_core::budget_holds::HoldIndex;
 use astrocyte_core::budget_totals::{PricedSpend, Scope};
 use rusqlite::params;
 use serde_json::json;
@@ -15,6 +16,8 @@ use crate::test_support::{wait_until, HANG_GUARD};
 
 const NOW: i64 = 1_767_340_800_000;
 const PRICE: i64 = 5_000_000_000;
+
+mod mirror;
 
 #[test]
 fn budget_reconciliation_publishes_priced_held_and_estimated_together() {
@@ -62,7 +65,7 @@ fn budget_reconciliation_publishes_priced_held_and_estimated_together() {
             Ok((reloaded, true))
         })
         .unwrap();
-    state.0.budget.published.write().unwrap().holds = reloaded;
+    state.0.budget.published.write().unwrap().ledger.holds = reloaded;
 
     state.reconcile_budget_at(NOW, zone("UTC"));
     let totals = state.budget_totals().unwrap();
@@ -319,14 +322,14 @@ fn budget_reconciliation_only_signals_committed_metered_batches() {
     assert!(!pending());
     let id = ingest(&state, "metered", NOW, "metered_api");
     assert!(pending());
-    state.0.budget.wait(Instant::now());
+    assert_eq!(state.0.budget.wait(Instant::now()), Some(true));
     assert!(!pending());
     price(&state, &id);
     assert!(
         pending(),
         "pricing an existing metered call must wake the worker"
     );
-    state.0.budget.wait(Instant::now());
+    assert_eq!(state.0.budget.wait(Instant::now()), Some(true));
     state.ordered_write(|_| Ok(((), false))).unwrap();
     assert!(
         !pending(),
@@ -347,7 +350,7 @@ fn budget_reconciliation_start_and_periodic_pass_cover_untriggered_writes() {
         i128::from(PRICE)
     );
 
-    state.0.budget.wait(Instant::now());
+    assert_eq!(state.0.budget.wait(Instant::now()), Some(true));
     late_fact(&state, at);
     assert!(!state.0.budget.signal.lock().unwrap().pending);
     let _worker = BudgetWorker::start(&state, Duration::from_millis(10)).unwrap();
