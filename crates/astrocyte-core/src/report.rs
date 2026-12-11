@@ -1531,12 +1531,7 @@ fn bucket_bounds(ms: i64, timezone: Tz, grain: Grain) -> Result<(i64, i64), Repo
 
 /// The wall-clock date instant `ms` falls on in `timezone`.
 fn local_date(ms: i64, timezone: Tz) -> Result<NaiveDate, ReportError> {
-    Ok(Utc
-        .timestamp_millis_opt(ms)
-        .single()
-        .ok_or(ReportError::Calendar)?
-        .with_timezone(&timezone)
-        .date_naive())
+    crate::calendar::local_date(ms, timezone).ok_or(ReportError::Calendar)
 }
 
 /// The bounds of the calendar bucket containing local `date`: from local
@@ -1575,19 +1570,9 @@ fn bucket_bounds_for_date(
         }
     };
     Ok((
-        local_midnight_ms(timezone, start_date)?,
-        local_midnight_ms(timezone, end_date)?,
+        crate::calendar::local_midnight_ms(timezone, start_date).ok_or(ReportError::Calendar)?,
+        crate::calendar::local_midnight_ms(timezone, end_date).ok_or(ReportError::Calendar)?,
     ))
-}
-
-fn local_midnight_ms(timezone: Tz, date: NaiveDate) -> Result<i64, ReportError> {
-    let midnight = date.and_hms_opt(0, 0, 0).ok_or(ReportError::Calendar)?;
-    timezone
-        .from_local_datetime(&midnight)
-        .earliest()
-        .or_else(|| chrono_tz::GapInfo::new(&midnight, &timezone).and_then(|gap| gap.end))
-        .map(|instant| instant.timestamp_millis())
-        .ok_or(ReportError::Calendar)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
