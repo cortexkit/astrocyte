@@ -1,6 +1,6 @@
 use super::{store as durable, *};
 use crate::budget_periods::previous_month_start_ms;
-use crate::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest};
+use crate::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest, MeasurementInput};
 use rusqlite::{params, Connection, Transaction};
 use serde_json::json;
 
@@ -36,6 +36,16 @@ fn event(tx: &Transaction<'_>, id: &str, basis: &str, date: i64, measures: usize
         .take(measures)
         .map(|role| crate::test_support::measurement(role, Some(1)))
         .collect();
+    event_with_measurements(tx, id, basis, date, &measurements)
+}
+
+fn event_with_measurements(
+    tx: &Transaction<'_>,
+    id: &str,
+    basis: &str,
+    date: i64,
+    measurements: &[MeasurementInput],
+) -> i64 {
     let request: EventRecordRequest = serde_json::from_value(json!({
         "producer":"fixture", "producer_ref":id, "charge_basis":basis,
         "measurements": measurements,
@@ -85,6 +95,59 @@ fn reload(conn: &Connection) -> HoldIndex {
     let holds = durable::load_holds(&tx).unwrap();
     tx.commit().unwrap();
     holds
+}
+
+#[test]
+fn budget_holds_observed_measurements_do_not_keep_an_estimate_unresolved() {
+    let conn = crate::test_support::conn();
+    let mut index = HoldIndex::default();
+    index
+        .place("hold".into(), owner(), grant("request", 7, "a", NOW))
+        .unwrap();
+    let hold = index.release("hold", NOW + 1).unwrap();
+    let after_close = hold.deadline_ms();
+    let mut observed = crate::test_support::measurement("output", Some(1));
+    observed.kind = "observed".into();
+    let measurements = [crate::test_support::measurement("input", Some(1)), observed];
+    let tx = conn.unchecked_transaction().unwrap();
+    durable::save_hold(&tx, hold).unwrap();
+    let linked = event_with_measurements(&tx, "linked", "metered_api", NOW, &measurements);
+    let unmatched = event_with_measurements(&tx, "unmatched", "metered_api", NOW, &measurements);
+    durable::save_link(&tx, linked, "request", &owner(), NOW).unwrap();
+    tx.commit().unwrap();
+
+    let matched = durable::read_matched(&conn).unwrap();
+    let counted = index
+        .reservations(&matched, periods(after_close), after_close)
+        .unwrap();
+    assert_eq!(counted[&Scope::Overall].day.held_nanos, 0);
+    assert_eq!(
+        counted[&Scope::Overall].day.estimated_nanos,
+        i128::from(7 * DOLLAR)
+    );
+    assert_eq!(durable::count_unresolved_unmatched(&conn).unwrap(), 1);
+
+    let tx = conn.unchecked_transaction().unwrap();
+    for key in [linked, unmatched] {
+        price(&tx, key, "input", 1, Some(3 * DOLLAR), "USD");
+    }
+    event_with_measurements(&tx, "observed-only", "metered_api", NOW, &measurements[1..]);
+    tx.commit().unwrap();
+
+    let matched = durable::read_matched(&conn).unwrap();
+    assert_eq!(matched["request"].priced_nanos, i128::from(3 * DOLLAR));
+    let counted = index
+        .reservations(&matched, periods(after_close), after_close)
+        .unwrap();
+    let estimated = counted
+        .get(&Scope::Overall)
+        .map_or(0, |overall| overall.day.estimated_nanos);
+    let unresolved = durable::count_unresolved_unmatched(&conn).unwrap();
+    assert_eq!(
+        (estimated, unresolved),
+        (0, 0),
+        "closed estimate, unmatched unresolved calls"
+    );
 }
 
 #[test]

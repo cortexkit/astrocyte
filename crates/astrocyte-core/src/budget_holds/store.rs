@@ -120,6 +120,8 @@ pub fn save_link(
     Ok(())
 }
 
+// Observations are never priced, so they cannot keep a metered call unresolved.
+const PRICEABLE_MEASUREMENT: &str = "m.kind <> 'observed'";
 // Both reservation matching and the status count use the same current-head test.
 const CURRENT_HEAD: &str = "c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
     AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)";
@@ -133,7 +135,7 @@ pub fn count_unresolved_unmatched(conn: &Connection) -> rusqlite::Result<i64> {
            AND NOT EXISTS (SELECT 1 FROM budget_event_link l WHERE l.event_id=e.event_key)
            AND EXISTS (
                SELECT 1 FROM measurement m LEFT JOIN priced_charge c ON {CURRENT_HEAD}
-               WHERE m.event_key=e.event_key AND ({UNRESOLVED})
+               WHERE m.event_key=e.event_key AND {PRICEABLE_MEASUREMENT} AND ({UNRESOLVED})
            )"
     ))?
     .query_row([], |row| row.get(0))
@@ -143,7 +145,7 @@ pub fn count_unresolved_unmatched(conn: &Connection) -> rusqlite::Result<i64> {
 /// The caller reads priced totals on the same ledger snapshot.
 pub fn read_matched(conn: &Connection) -> Result<MatchedByRequest, String> {
     // Starting from links avoids a ledger-wide scan. An inner measurement join
-    // skips calls without measurements: they are already resolved at zero.
+    // skips calls without priceable measurements: they are already resolved at zero.
     let mut statement = conn.prepare_cached(&format!(
             "SELECT l.request_id,COALESCE(e.occurred_at_ms,e.recorded_at_ms),
                     CASE WHEN c.outcome='priced' AND c.currency='USD' AND c.charge_basis='metered_api'
@@ -153,7 +155,7 @@ pub fn read_matched(conn: &Connection) -> Result<MatchedByRequest, String> {
              CROSS JOIN usage_event e ON e.event_key=l.event_id
              CROSS JOIN measurement m ON m.event_key=e.event_key
              LEFT JOIN priced_charge c ON {CURRENT_HEAD}
-             WHERE e.charge_basis='metered_api'",
+             WHERE e.charge_basis='metered_api' AND {PRICEABLE_MEASUREMENT}",
         )).map_err(|error| error.to_string())?;
     let rows = statement
         .query_map([], |row| {
