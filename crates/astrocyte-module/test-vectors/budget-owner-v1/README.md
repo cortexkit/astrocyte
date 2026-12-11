@@ -28,6 +28,8 @@ The fixture runs without a daemon route stamp, so events show `unknown` for
 | `release` | The owner releases the original hold, subject to its two-minute grace period. |
 | `retry-refuse` | After grace, a retry of the refused request now fits and places a hold. |
 | `pushed-report` | Usage links by the placement's `budget_request_id`; `owner` supplies independent ownership fields. |
+| `card-consent-request` | The `consent.request` envelope the Tracker files for `run-1` crossing the Alfonso `alfa` day limit, with full card capabilities. |
+| `card-consent-request-overall` | The `consent.request` envelope the Tracker files for `run-1` crossing the overall month limit, with full card capabilities. |
 
 The `budget_owner_v1_samples_round_trip_through_dispatch` test checks these
 frame bodies against dispatch and the subscribe stream. From this directory,

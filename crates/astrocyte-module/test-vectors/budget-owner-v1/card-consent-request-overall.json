@@ -1,0 +1,53 @@
+{
+  "method": "consent.request",
+  "params": {
+    "args_digest": "example-card",
+    "dedup_key": "example-card",
+    "default": "deny",
+    "expires_in_ms": 86400000,
+    "facts": [
+      {
+        "label": "Alfonso",
+        "value": "alfa"
+      },
+      {
+        "label": "Limit",
+        "value": "Overall, month: $1.00"
+      },
+      {
+        "label": "Already counted",
+        "value": "$0.00"
+      },
+      {
+        "label": "Estimated spend",
+        "value": "$2.00"
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "no_answer": "The spend stays blocked while it exceeds the limit.",
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_once",
+        "label": "Allow once"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow this spend once?",
+    "requester_ref": "example-card",
+    "require_presence": true,
+    "target": {
+      "kind": "spend",
+      "label": "Spending Tracker"
+    },
+    "title": "Spending limit reached",
+    "urgency": "normal"
+  }
+}

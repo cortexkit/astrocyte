@@ -485,3 +485,87 @@ async fn budget_card_denial_does_not_latch_across_a_mode_or_period_change() {
     let third = verdict(&state, params, tomorrow);
     assert_ne!(pending_id(&second), pending_id(&third));
 }
+
+#[test]
+fn budget_card_consent_requests_match_pinned_vectors() {
+    // Build the exact Cingulate `consent.request` envelope through the
+    // production card builder, so a change to the card text fails the test.
+    // Both cards use the synthetic Alfonso `alfa`, project `project` and
+    // request `run-1`; the random card id is replaced with `example-card`
+    // so the pinned files stay deterministic.
+    fn consent_envelope(settings: Value) -> Value {
+        let state = test_state();
+        state.0.desired.write().unwrap().config.spend_limits =
+            serde_json::from_value(settings).unwrap();
+        state.reconcile_budget_at(
+            FIRST_OF_MONTH,
+            super::super::BudgetTimezone::Local("UTC".parse().unwrap()),
+        );
+        // Live Cingulate advertises presence and no-answer handling.
+        state.publish_card_capabilities(Some(Capabilities {
+            presence: true,
+            no_answer: true,
+        }));
+        let params = json!({
+            "request_id": "run-1",
+            "est_cost_nanos": 2 * ONE_DOLLAR,
+            "kind": "model",
+            "agent_id": "alfa",
+            "project_id": "project",
+        });
+        let reply = verdict(&state, params, FIRST_OF_MONTH);
+        let card_id = pending_id(&reply);
+        let mut body = state.with_budget_ledger(|ledger, _, _| filing(&ledger.cards()[card_id]));
+        for key in ["args_digest", "dedup_key", "requester_ref"] {
+            body[key] = json!("example-card");
+        }
+        assert_eq!(body["require_presence"], true);
+        assert_eq!(
+            body["no_answer"],
+            "The spend stays blocked while it exceeds the limit."
+        );
+        json!({"method": "consent.request", "params": body})
+    }
+
+    // Follow the budget-owner-v1 regeneration pattern: setting
+    // `ASTROCYTE_WRITE_BUDGET_OWNER_VECTORS` rewrites the files, otherwise
+    // the test compares the file bytes exactly.
+    fn check_pinned(name: &str, body: &Value) {
+        let bytes = format!("{}\n", serde_json::to_string_pretty(body).unwrap());
+        if let Some(output) = std::env::var_os("ASTROCYTE_WRITE_BUDGET_OWNER_VECTORS") {
+            let output = std::path::PathBuf::from(output);
+            std::fs::create_dir_all(&output).unwrap();
+            std::fs::write(output.join(format!("{name}.json")), &bytes).unwrap();
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-vectors/budget-owner-v1")
+            .join(format!("{name}.json"));
+        let expected =
+            std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert_eq!(expected, bytes.as_bytes(), "{name}");
+    }
+
+    let alfonso = consent_envelope(json!({
+        "alfonso": {"alfa": {"day_usd": 1}},
+        "overall": {"day_usd": 10, "month_usd": 30},
+        "at_limit": "card"
+    }));
+    assert_eq!(alfonso["params"]["facts"][0]["value"], "alfa");
+    assert_eq!(
+        alfonso["params"]["facts"][1]["value"],
+        "Alfonso alfa, day: $1.00"
+    );
+    check_pinned("card-consent-request", &alfonso);
+
+    let overall = consent_envelope(json!({
+        "overall": {"day_usd": 10, "month_usd": 1},
+        "at_limit": "card"
+    }));
+    assert_eq!(overall["params"]["facts"][0]["value"], "alfa");
+    assert_eq!(
+        overall["params"]["facts"][1]["value"],
+        "Overall, month: $1.00"
+    );
+    check_pinned("card-consent-request-overall", &overall);
+}
