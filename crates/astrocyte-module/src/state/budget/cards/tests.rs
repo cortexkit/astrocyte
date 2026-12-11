@@ -163,8 +163,8 @@ async fn budget_card_persists_before_filing_and_recovers_after_restart_before_se
         let rows = peer.0.lock().unwrap();
         assert_eq!(rows.filings.len(), 1);
         assert_eq!(rows.filings[0]["dedup_key"], id);
-        assert_eq!(rows.filings[0]["facts"][0]["value"], "sage");
-        assert_eq!(rows.filings[0]["facts"][3]["value"], "$2.00");
+        assert_eq!(rows.filings[0]["scope"]["agent_id"], "sage");
+        assert_eq!(rows.filings[0]["facts"][2]["value"], "$2.00");
     }
     peer.answer(id, "answered", Some(ALLOW), true);
     let late = FIRST_OF_MONTH + FORTY_MINUTES;
@@ -551,10 +551,10 @@ fn budget_card_consent_requests_match_pinned_vectors() {
         "overall": {"day_usd": 10, "month_usd": 30},
         "at_limit": "card"
     }));
-    assert_eq!(alfonso["params"]["facts"][0]["value"], "alfa");
+    assert_eq!(alfonso["params"]["scope"]["agent_id"], "alfa");
     assert_eq!(
-        alfonso["params"]["facts"][1]["value"],
-        "Alfonso alfa, day: $1.00"
+        alfonso["params"]["prompt"],
+        "This Alfonso reached its $1.00 daily limit. This needs about $2.00 more. Allow it once?"
     );
     check_pinned("card-consent-request", &alfonso);
 
@@ -562,10 +562,145 @@ fn budget_card_consent_requests_match_pinned_vectors() {
         "overall": {"day_usd": 10, "month_usd": 1},
         "at_limit": "card"
     }));
-    assert_eq!(overall["params"]["facts"][0]["value"], "alfa");
+    assert_eq!(overall["params"]["scope"]["agent_id"], "alfa");
     assert_eq!(
-        overall["params"]["facts"][1]["value"],
-        "Overall, month: $1.00"
+        overall["params"]["prompt"],
+        "Your $1.00 monthly limit is reached. This needs about $2.00 more. Allow it once?"
     );
     check_pinned("card-consent-request-overall", &overall);
+}
+
+#[test]
+fn budget_card_words_name_the_reached_limit_per_scope() {
+    // The prompt is all the phone shows in its approval list, so each scope
+    // must say which limit was reached and how much more the spend needs.
+    // The apps draw facts as plain text, so facts stay in words and the ids
+    // the apps turn into names travel in `scope`.
+    fn card_text(
+        settings: Value,
+        credential: Option<&str>,
+    ) -> (String, Vec<(String, String)>, Value) {
+        let state = test_state();
+        state.0.desired.write().unwrap().config.spend_limits =
+            serde_json::from_value(settings).unwrap();
+        state.reconcile_budget_at(
+            FIRST_OF_MONTH,
+            super::super::BudgetTimezone::Local("UTC".parse().unwrap()),
+        );
+        state.publish_card_capabilities(Some(Capabilities {
+            presence: true,
+            no_answer: true,
+        }));
+        let mut params = json!({
+            "request_id": "run-1",
+            "est_cost_nanos": 2 * ONE_DOLLAR,
+            "kind": "model",
+            "agent_id": "alfa",
+            "project_id": "project",
+        });
+        if let Some(credential) = credential {
+            params["credential_id"] = json!(credential);
+        }
+        let reply = verdict(&state, params, FIRST_OF_MONTH);
+        let card_id = pending_id(&reply);
+        let body = state.with_budget_ledger(|ledger, _, _| filing(&ledger.cards()[card_id]));
+        let facts = body["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|fact| {
+                (
+                    fact["label"].as_str().unwrap().to_owned(),
+                    fact["value"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        (
+            body["prompt"].as_str().unwrap().to_owned(),
+            facts,
+            body["scope"].clone(),
+        )
+    }
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(label, value)| ((*label).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    let (prompt, facts, scope) = card_text(
+        json!({"alfonso": {"alfa": {"month_usd": 1}}, "at_limit": "card"}),
+        None,
+    );
+    assert_eq!(scope, json!({"limit": "alfonso", "agent_id": "alfa"}));
+    assert_eq!(
+        prompt,
+        "This Alfonso reached its $1.00 monthly limit. This needs about $2.00 more. Allow it once?"
+    );
+    assert_eq!(
+        facts,
+        pairs(&[
+            ("Monthly limit", "$1.00"),
+            ("Spent this month", "$0.00"),
+            ("This needs about", "$2.00"),
+        ])
+    );
+
+    let (prompt, facts, scope) = card_text(
+        json!({"project": {"project": {"day_usd": 1}}, "at_limit": "card"}),
+        None,
+    );
+    assert_eq!(
+        scope,
+        json!({"limit": "project", "agent_id": "alfa", "project_id": "project"})
+    );
+    assert_eq!(
+        prompt,
+        "This project reached its $1.00 daily limit. This needs about $2.00 more. Allow it once?"
+    );
+    assert_eq!(
+        facts,
+        pairs(&[
+            ("Daily limit", "$1.00"),
+            ("Spent today", "$0.00"),
+            ("This needs about", "$2.00"),
+        ])
+    );
+
+    let (prompt, facts, scope) = card_text(
+        json!({"sign_in": {"apikey:openai": {"month_usd": 1}}, "at_limit": "card"}),
+        Some("apikey:openai"),
+    );
+    assert_eq!(
+        scope,
+        json!({"limit": "sign_in", "agent_id": "alfa", "credential_id": "apikey:openai"})
+    );
+    assert_eq!(
+        prompt,
+        "This sign-in reached its $1.00 monthly limit. This needs about $2.00 more. Allow it once?"
+    );
+    assert_eq!(
+        facts,
+        pairs(&[
+            ("Monthly limit", "$1.00"),
+            ("Spent this month", "$0.00"),
+            ("This needs about", "$2.00"),
+        ])
+    );
+
+    let (prompt, facts, scope) =
+        card_text(json!({"overall": {"day_usd": 1}, "at_limit": "card"}), None);
+    assert_eq!(scope, json!({"limit": "overall", "agent_id": "alfa"}));
+    assert_eq!(
+        prompt,
+        "Your $1.00 daily limit is reached. This needs about $2.00 more. Allow it once?"
+    );
+    assert_eq!(
+        facts,
+        pairs(&[
+            ("Daily limit", "$1.00"),
+            ("Spent today", "$0.00"),
+            ("This needs about", "$2.00"),
+        ])
+    );
 }

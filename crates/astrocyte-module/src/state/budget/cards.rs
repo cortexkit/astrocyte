@@ -108,23 +108,46 @@ fn usd(nanos: i64) -> String {
 }
 
 fn filing(card: &BudgetCard) -> Value {
-    let scope = match card.limit.scope.as_str() {
-        "overall" => "Overall".to_owned(),
-        "sign_in" => format!("Sign-in {}", card.limit.scope_id),
-        "project" => format!("Project {}", card.limit.scope_id),
-        _ => format!("Alfonso {}", card.limit.scope_id),
+    // The phone's approval list and its notification show only the prompt, so
+    // the prompt itself says which limit was reached and how much more the
+    // spend needs. The tracker knows ids, not display names, and the apps
+    // draw facts as plain text, so the sentence and the facts stay in words
+    // and the ids go in `scope`, which Cingulate serves to the apps unchanged
+    // for them to turn into names. `scope` is display data only: Cingulate
+    // grants nothing from it, and the card's subject stays this module.
+    let limit = usd(card.limit.limit_nanos);
+    let more = usd(card.estimated_nanos);
+    let (adjective, limit_label, spent_label) = match card.limit.period_kind.as_str() {
+        "day" => ("daily", "Daily limit", "Spent today"),
+        _ => ("monthly", "Monthly limit", "Spent this month"),
     };
+    let reached = match card.limit.scope.as_str() {
+        "overall" => format!("Your {limit} {adjective} limit is reached."),
+        "sign_in" => format!("This sign-in reached its {limit} {adjective} limit."),
+        "project" => format!("This project reached its {limit} {adjective} limit."),
+        _ => format!("This Alfonso reached its {limit} {adjective} limit."),
+    };
+    let mut scope = json!({"limit": card.limit.scope});
+    if let Some(agent_id) = &card.agent_id {
+        scope["agent_id"] = json!(agent_id);
+    }
+    match card.limit.scope.as_str() {
+        "project" => scope["project_id"] = json!(card.limit.scope_id),
+        "sign_in" => scope["credential_id"] = json!(card.limit.scope_id),
+        _ => {}
+    }
+    let facts = [
+        json!({"label": limit_label, "value": limit}),
+        json!({"label": spent_label, "value": usd(card.counted_nanos)}),
+        json!({"label": "This needs about", "value": more}),
+    ];
     let mut params = json!({
         "kind": "consent",
         "title": "Spending limit reached",
-        "prompt": "Allow this spend once?",
+        "prompt": format!("{reached} This needs about {more} more. Allow it once?"),
         "target": {"kind": "spend", "label": "Spending Tracker"},
-        "facts": [
-            {"label": "Alfonso", "value": card.agent_id.as_deref().unwrap_or("Not named")},
-            {"label": "Limit", "value": format!("{scope}, {}: {}", card.limit.period_kind, usd(card.limit.limit_nanos))},
-            {"label": "Already counted", "value": usd(card.counted_nanos)},
-            {"label": "Estimated spend", "value": usd(card.estimated_nanos)},
-        ],
+        "facts": facts,
+        "scope": scope,
         "args_digest": card.card_id,
         "dedup_key": card.card_id,
         "requester_ref": card.card_id,

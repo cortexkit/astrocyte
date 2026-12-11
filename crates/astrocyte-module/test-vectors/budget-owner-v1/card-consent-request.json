@@ -7,19 +7,15 @@
     "expires_in_ms": 86400000,
     "facts": [
       {
-        "label": "Alfonso",
-        "value": "alfa"
+        "label": "Daily limit",
+        "value": "$1.00"
       },
       {
-        "label": "Limit",
-        "value": "Alfonso alfa, day: $1.00"
-      },
-      {
-        "label": "Already counted",
+        "label": "Spent today",
         "value": "$0.00"
       },
       {
-        "label": "Estimated spend",
+        "label": "This needs about",
         "value": "$2.00"
       }
     ],
@@ -40,9 +36,13 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow this spend once?",
+    "prompt": "This Alfonso reached its $1.00 daily limit. This needs about $2.00 more. Allow it once?",
     "requester_ref": "example-card",
     "require_presence": true,
+    "scope": {
+      "agent_id": "alfa",
+      "limit": "alfonso"
+    },
     "target": {
       "kind": "spend",
       "label": "Spending Tracker"
