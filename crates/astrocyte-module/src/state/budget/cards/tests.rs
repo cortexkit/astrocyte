@@ -62,6 +62,15 @@ async fn tick(state: &SharedState, peer: &Fake, now: i64) {
         .await;
 }
 
+pub(in crate::state::budget) async fn approve_once(state: &SharedState, id: &str, now: i64) {
+    let peer = Fake::default();
+    assert!(state.flush_budget_mirror().unwrap());
+    tick(state, &peer, now).await;
+    assert!(state.flush_budget_mirror().unwrap());
+    peer.answer(id, "answered", Some(ALLOW), true);
+    tick(state, &peer, now).await;
+}
+
 #[derive(Default)]
 struct Fake(Mutex<FakeRows>);
 

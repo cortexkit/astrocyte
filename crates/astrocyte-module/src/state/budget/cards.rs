@@ -480,4 +480,4 @@ fn settle(card: &mut BudgetCard, outcome: &str, now: i64) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
