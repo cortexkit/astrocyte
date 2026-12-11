@@ -1,5 +1,6 @@
 use super::*;
 
+mod aft_spend_samples;
 mod broca_samples;
 mod events;
 mod mc_spend_samples;
