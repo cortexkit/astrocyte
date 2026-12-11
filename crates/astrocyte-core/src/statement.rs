@@ -520,6 +520,7 @@ fn correlated_events(
     let Some(correlation_ref) = correlation_ref else {
         return Ok(Vec::new());
     };
+    // Plan-covered calls cost nothing and never appear on a vendor statement.
     let mut stmt = tx.prepare_cached(
         "SELECT event.event_id,event.currency,
                 NOT EXISTS (
@@ -528,6 +529,7 @@ fn correlated_events(
                 ) AS unresolved
          FROM usage_event event
          WHERE event.provider=?1 AND event.account_ref=?2 AND event.producer_ref=?3
+           AND event.charge_basis <> 'subscription_included'
            AND (event.occurred_at_ms IS NULL OR
                 (event.occurred_at_ms>=?4 AND event.occurred_at_ms<?5))
          ORDER BY event.event_id",

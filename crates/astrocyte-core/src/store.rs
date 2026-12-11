@@ -604,6 +604,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 82,
         statements: migrations::v80_v99::V82,
     },
+    Migration {
+        version: 83,
+        statements: migrations::v80_v99::V83,
+    },
 ];
 
 #[cfg(test)]
@@ -1025,7 +1029,7 @@ mod tests {
         };
 
         let (_directory, store) = migration_store();
-        let before = &MIGRATIONS[..81];
+        let (before, v82) = migration_parts(82);
         assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 81);
         let push = |producer_ref: &str, charge_basis: &str, occurred_at_ms: Option<i64>| {
             serde_json::from_value::<EventRecordRequest>(serde_json::json!({
@@ -1062,10 +1066,11 @@ mod tests {
         let facts = |conn: &Connection| {
             ["usage_event", "measurement", "priced_charge"].map(|table| table_rows(conn, table))
         };
-        let before = store.with_conn(|conn| Ok(facts(conn))).unwrap();
+        let before_facts = store.with_conn(|conn| Ok(facts(conn))).unwrap();
 
-        let outcome = store.migrate("astrocyte", MIGRATIONS).unwrap();
-        assert_eq!((outcome.applied, outcome.recorded), (1, 82));
+        let through_v82 = &MIGRATIONS[..=before.len()];
+        let outcome = store.migrate("astrocyte", through_v82).unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, v82.version));
         store.with_conn(|conn| {
             let mut payload = serde_json::to_value(&dated).unwrap();
             payload["budget_request_id"] = serde_json::json!("req-1");
@@ -1077,7 +1082,7 @@ mod tests {
                 EventRecordOutcome { disposition: RecordDisposition::ExactRedelivery, ..recorded }
             );
             tx.commit()?;
-            assert_eq!(facts(conn), before);
+            assert_eq!(facts(conn), before_facts);
 
             let scan = |sql: &str| -> rusqlite::Result<Vec<String>> {
                 conn.prepare(sql)?.query_map([], |row| row.get(0))?.collect()
@@ -1092,7 +1097,58 @@ mod tests {
             }
             Ok(())
         }).unwrap();
-        assert_eq!(store.migrate("astrocyte", MIGRATIONS).unwrap().applied, 0);
+        assert_eq!(store.migrate("astrocyte", through_v82).unwrap().applied, 0);
+    }
+
+    #[test]
+    fn schema_v83_replaces_statement_index_without_changing_events() {
+        let (_directory, store) = migration_store();
+        let (before, v83) = migration_parts(83);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 82);
+        let is_partial = |conn: &Connection| {
+            conn.query_row(
+                "SELECT partial FROM pragma_index_list('usage_event')
+                 WHERE name='usage_event_statement_match'",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        let before_rows = store
+            .with_conn(|conn| {
+                assert!(!is_partial(conn)?);
+                for basis in ["metered_api", "subscription_included", "unknown"] {
+                    conn.execute(
+                        "INSERT INTO usage_event (event_id,producer,producer_ref,recorded_at_ms,
+                            provider,account_ref,charge_basis,pricing_generation)
+                         VALUES (?1,'fixture',?1,100,'vendor','acct',?1,0)",
+                        [basis],
+                    )?;
+                }
+                Ok(table_rows(conn, "usage_event"))
+            })
+            .unwrap();
+
+        let through_v83 = &MIGRATIONS[..=before.len()];
+        let outcome = store.migrate("astrocyte", through_v83).unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, v83.version));
+        store
+            .with_conn(|conn| {
+                assert!(is_partial(conn)?);
+                assert_eq!(table_rows(conn, "usage_event"), before_rows);
+                let indexed: Vec<String> = conn
+                    .prepare(
+                        "SELECT producer_ref FROM usage_event INDEXED BY usage_event_statement_match
+                         WHERE provider='vendor' AND account_ref='acct'
+                           AND charge_basis <> 'subscription_included'
+                         ORDER BY producer_ref",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(indexed, ["metered_api", "unknown"]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.migrate("astrocyte", through_v83).unwrap().applied, 0);
     }
 
     fn migration_store() -> (TempStoreDirectory, SqliteStore) {
@@ -3012,6 +3068,13 @@ mod tests {
             tx.execute_batch(migration.statements).unwrap();
             tx.commit().unwrap();
         }
+        conn.execute(
+            "INSERT INTO usage_event (event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,
+                provider,account_ref,charge_basis,pricing_generation)
+             VALUES ('metered-call','codex','metered-ref',3000,1,'openai','a','metered_api',0)",
+            [],
+        )
+        .unwrap();
         let indexes: Vec<(String, String)> = conn.prepare("SELECT name,sql FROM sqlite_schema WHERE name IN ('priced_charge_subscription_backfill','usage_event_statement_match','adjustment_event_lookup','usage_event_multiplier_scope_time')")
             .unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?))).unwrap().map(Result::unwrap).collect();
         assert_eq!(indexes.len(), 4);
@@ -3043,7 +3106,7 @@ mod tests {
             vec![
                 Text("openai".into()),
                 Text("a".into()),
-                Text("3000".into()),
+                Text("metered-ref".into()),
                 Integer(i64::MIN),
                 Integer(i64::MAX),
             ],

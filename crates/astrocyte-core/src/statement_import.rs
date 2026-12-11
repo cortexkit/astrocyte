@@ -1237,6 +1237,35 @@ mod tests {
     }
 
     #[test]
+    fn statement_correlates_metered_and_unknown_but_not_subscription_calls() {
+        for (charge_basis, expected_outcome) in [
+            ("metered_api", "unpriced_target"),
+            ("unknown", "unpriced_target"),
+            ("subscription_included", "unmatched"),
+        ] {
+            let mut conn = conn();
+            let event = serde_json::from_value::<crate::ingest::EventRecordRequest>(json!({
+                "producer":"producer-a", "producer_ref":"corr", "provider":"vendor", "account_ref":"acct",
+                "charge_basis":charge_basis, "occurred_at_ms":150, "measurements":[]
+            }))
+            .unwrap();
+            let event_id = crate::ingest::record_event(&mut conn, &event, 250)
+                .unwrap()
+                .event_id;
+
+            import_statement(&mut conn, &request(), &standard_line("corr"), None, 300).unwrap();
+
+            let matched_event = (expected_outcome == "unpriced_target").then_some(event_id);
+            assert_eq!(
+                line_outcome(&conn),
+                (expected_outcome.into(), matched_event),
+                "{charge_basis}"
+            );
+            assert_eq!(statement_state(&conn), (1, 1, 1, 1, 0, 0));
+        }
+    }
+
+    #[test]
     fn multiple_unresolved_candidates_record_ambiguity_with_zero_transitions() {
         let mut conn = conn();
         seed_event(&conn, "event-1", "producer-a", "corr", Some("JPY"), 1);
