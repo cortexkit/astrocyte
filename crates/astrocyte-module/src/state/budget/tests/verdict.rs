@@ -2,11 +2,40 @@ use super::*;
 
 mod broca_samples;
 mod events;
+mod mc_spend_samples;
 mod plexus_samples;
 mod routing_samples;
 mod samples;
 use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+
+fn sample_dir(set: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors")
+        .join(set)
+}
+
+fn assert_checksums(set: &str, manifest_digest: &str) {
+    let dir = sample_dir(set);
+    let checksums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(checksums.as_bytes())),
+        manifest_digest
+    );
+    for line in checksums.lines() {
+        let (expected, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(dir.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected, "{name}");
+    }
+}
+
+fn read_sample(set: &str, name: &str) -> Value {
+    let path = sample_dir(set).join(name);
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
 
 fn limits(state: &SharedState, value: Value) {
     state.0.desired.write().unwrap().config.spend_limits = serde_json::from_value(value).unwrap();

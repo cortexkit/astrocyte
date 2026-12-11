@@ -1,7 +1,5 @@
 use super::*;
 use crate::ops::OP_LIMITS_STATUS;
-use sha2::{Digest, Sha256};
-use std::path::PathBuf;
 
 mod usage_reports;
 
@@ -10,36 +8,12 @@ const RELEASE_FILE: &str = "budget.release.request.json";
 const PLEXUS_SET: &str = "plexus-web-search-budget-v1";
 const ESTIMATE: u64 = 15_000_000;
 
-fn vectors() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors")
-}
-
 #[test]
 fn plexus_budget_request_samples_match_the_published_checksums() {
     assert_checksums(
         PLEXUS_SET,
         "c1ce09040395d158dffa20994caeb9056ed518d0c4b201bd94859d93d9cd1984",
     );
-}
-
-fn assert_checksums(set: &str, manifest_digest: &str) {
-    let dir = vectors().join(set);
-    let checksums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
-    assert_eq!(
-        format!("{:x}", Sha256::digest(checksums.as_bytes())),
-        manifest_digest
-    );
-    for line in checksums.lines() {
-        let (expected, name) = line.split_once("  ").unwrap();
-        let bytes = std::fs::read(dir.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected, "{name}");
-    }
-}
-
-fn read_sample(set: &str, name: &str) -> Value {
-    let path = vectors().join(set).join(name);
-    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
 fn send(state: &SharedState, name: &str, body: &Value, now: i64) -> Value {
