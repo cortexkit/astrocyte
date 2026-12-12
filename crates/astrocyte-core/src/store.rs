@@ -608,6 +608,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 83,
         statements: migrations::v80_v99::V83,
     },
+    Migration {
+        version: 84,
+        statements: migrations::v80_v99::V84,
+    },
 ];
 
 #[cfg(test)]
@@ -1149,6 +1153,59 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.migrate("astrocyte", through_v83).unwrap().applied, 0);
+    }
+
+    #[test]
+    fn schema_v84_preserves_payer_mirrors_with_no_admission_id() {
+        let (_directory, store) = migration_store();
+        let (before, v84) = migration_parts(84);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 83);
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,
+                        request_kind,step_ref,recorded_at_ms,provider,model,auth_selection)
+                     VALUES ('old-attempt',1,'first','opencode','ses_1','main','msg_old',17,
+                        'anthropic','opus','old-credential')",
+                    [],
+                )
+            })
+            .unwrap();
+
+        let through_v84 = &MIGRATIONS[..=before.len()];
+        let outcome = store.migrate("astrocyte", through_v84).unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, v84.version));
+        store
+            .with_conn(|conn| {
+                let old_row = conn.query_row(
+                    "SELECT seq,auth_selection,admission_id FROM thalamus_payer_record
+                     WHERE attempt_id='old-attempt'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )?;
+                assert_eq!(old_row, (1, "old-credential".into(), None));
+                for (statement, trigger_error) in [
+                    (
+                        "INSERT INTO thalamus_payer_record SELECT * FROM thalamus_payer_record",
+                        "thalamus_payer_record_insert_once",
+                    ),
+                    (
+                        "UPDATE thalamus_payer_record SET admission_id='rewritten'",
+                        "thalamus_payer_record is append-only",
+                    ),
+                ] {
+                    let error = conn.execute(statement, []).unwrap_err().to_string();
+                    assert!(error.contains(trigger_error), "{error}");
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn migration_store() -> (TempStoreDirectory, SqliteStore) {

@@ -1154,6 +1154,7 @@ pub(crate) fn record_calls(
             payer.ready = kept;
         }
         let mut dispositions = record_events_in_tx(
+            state,
             tx,
             "Pi",
             &payer.ready,
@@ -1199,6 +1200,7 @@ pub(crate) fn record_calls(
                 continue;
             }
             dispositions.extend(record_events_in_tx(
+                state,
                 tx,
                 "Pi",
                 std::slice::from_ref(request),

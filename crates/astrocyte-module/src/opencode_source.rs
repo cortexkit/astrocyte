@@ -1333,13 +1333,9 @@ fn commit_page_in_lane(
                     continue;
                 }
             }
-            let result = astrocyte_core::ingest::record_event_in_tx(
-                tx,
-                request,
-                recorded_at_ms,
-                astrocyte_core::ingest::DeliveryPath::Read,
-            )
-            .map_err(|error| format!("record OpenCode event: {error:?}"))?;
+            let result = state
+                .record_read_event_in_tx(tx, request, recorded_at_ms)
+                .map_err(|error| format!("record OpenCode event: {error:?}"))?;
             dispositions.push(result.disposition);
         }
         let updated = if !mode.is_full() {

@@ -751,9 +751,9 @@ The binding [payer contract](thalamus-payer-records-contract.md) defines the
 read-only `thalamus-payer` source. It is enabled by default and may be excluded
 with `harness_ingest.exclude`. The source resolves the same absolute data home
 as the declared-session readers. An absent store creates no runtime row and
-changes no health. An unknown schema version reads nothing and degrades the
-source. Every external read closes its SQLite connection before recording any
-ledger rows, on every operating system.
+changes no health. The reader accepts schemas 1 and 2. An unknown schema
+version reads nothing and degrades the source. Every external read closes its
+SQLite connection before recording any ledger rows, on every operating system.
 
 Both refresher lanes drain payer facts before transcript readers. Full ticks
 always read the store; incremental cycles first compare the size and modification
@@ -785,6 +785,16 @@ OpenCode's message id or Pi's shared `pi_step_ref`. Only `subscription_included`
 are known bases; other values and NULL stay unknown. A matching row supplies
 `auth_selection` and `account_ref` without guessing from the login's type.
 On first recording, an exact two-part `main` cache-write split replaces the transcript's total with 5-minute and 1-hour measurements only when their sum matches that total; otherwise the original measurements remain, with mismatches counted in payer coverage (see the [contract amendment](thalamus-payer-records-contract.md#amendment-2026-11-15-cache-write-lifetimes-on-main-rows)).
+
+Schema 2 adds nullable `payer_record.admission_id`, the `request_id` of the
+routing `budget.verdict` that placed the hold. For both row-less calls and
+joined transcript calls, the reader records that ID and links it to a matching
+hold in the same transaction as the call. Once priced, the linked spend reduces
+the reservation. Schema 1 has no match key; a null or unmatched ID also leaves
+the call unlinked. When otherwise compatible payer rows join the same call,
+their non-null IDs must agree to name a hold. Disagreeing IDs leave the call
+unlinked without changing its other payer facts.
+
 Without a matching row, the parsed call can wait in the reader's bounded queue
 up to ten minutes after completion. If completion is undated or in the future,
 the reader uses the persisted first observed time; a later usable completion

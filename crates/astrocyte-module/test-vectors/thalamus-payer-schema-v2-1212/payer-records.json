@@ -1,0 +1,43 @@
+{
+  "schema_version": "2",
+  "payer_record": [
+    {
+      "seq": 1,
+      "attempt_id": "before-upgrade",
+      "harness": "opencode",
+      "session": "ses_1",
+      "request_kind": "main",
+      "step_ref": "msg_old",
+      "recorded_at_ms": 17,
+      "provider": "anthropic",
+      "model": "opus",
+      "charge_basis": null,
+      "auth_selection": "old-credential",
+      "account_ref": null,
+      "outcome": "completed",
+      "provider_request_id": null,
+      "provider_response_id": null,
+      "usage_json": null,
+      "admission_id": null
+    },
+    {
+      "seq": 2,
+      "attempt_id": "held",
+      "harness": "opencode",
+      "session": "ses_1",
+      "request_kind": "main",
+      "step_ref": "msg_held",
+      "recorded_at_ms": 23,
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "charge_basis": "metered_api",
+      "auth_selection": "cred-1",
+      "account_ref": "acct-1",
+      "outcome": "completed",
+      "provider_request_id": "req_held",
+      "provider_response_id": "msg_held",
+      "usage_json": null,
+      "admission_id": "placement-for-hold"
+    }
+  ]
+}

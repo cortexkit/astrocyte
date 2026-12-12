@@ -313,12 +313,14 @@ impl WaitQueue {
                     basis,
                     auth,
                     account,
+                    admission_id,
                     cache_split,
                     provider_model,
                 } => {
                     ready.charge_basis = basis;
                     ready.auth_selection = Some(auth);
                     ready.account_ref = account;
+                    ready.budget_request_id = admission_id;
                     // A different provider's wire model might not be a catalog id
                     // in the transcript's provider namespace.
                     if let Some((_, model)) = provider_model.filter(|(provider, _)| {

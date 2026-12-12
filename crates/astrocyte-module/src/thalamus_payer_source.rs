@@ -131,7 +131,7 @@ impl ThalamusPayerSource {
                 }
                 for record in &page.rows {
                     if !mirror(tx, &page.incarnation, record)? { continue; }
-                    if let Some(reason) = record_row(tx,record,at)? {
+                    if let Some(reason) = record_row(state,tx,record,at)? {
                         evidence.push(SetAsideRecord {locator:format!("{}:seq:{}:attempt:{}",self.path.display(),record.seq,record.attempt_id),reason});
                         count_coverage(tx,"set_aside",&record.attempt_id)?;
                     }
@@ -228,6 +228,7 @@ struct Record {
     provider_request_id: Option<String>,
     provider_response_id: Option<String>,
     usage_json: Option<String>,
+    admission_id: Option<String>,
 }
 
 struct Page {
@@ -264,12 +265,16 @@ fn read_page(
         .map_err(sql)
     };
     let version = meta("schema_version")?;
-    if version != "1" {
-        return Err(format!(
-            "unknown payer schema_version {}",
-            harness_drain::bounded_producer_string(&version)
-        ));
-    }
+    let admission_column = match version.as_str() {
+        "1" => "NULL",
+        "2" => "admission_id",
+        _ => {
+            return Err(format!(
+                "unknown payer schema_version {}",
+                harness_drain::bounded_producer_string(&version)
+            ))
+        }
+    };
     let incarnation = meta("incarnation")?;
     if incarnation.is_empty() {
         return Err("payer incarnation is empty".into());
@@ -298,7 +303,14 @@ fn read_page(
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql)?
     };
-    let mut statement = tx.prepare("SELECT seq,attempt_id,harness,session,request_kind,step_ref,recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref,outcome,provider_request_id,provider_response_id,usage_json FROM payer_record WHERE seq>?1 ORDER BY seq LIMIT ?2").map_err(sql)?;
+    let mut statement = tx
+        .prepare(&format!(
+            "SELECT seq,attempt_id,harness,session,request_kind,step_ref,recorded_at_ms,
+                provider,model,charge_basis,auth_selection,account_ref,outcome,
+                provider_request_id,provider_response_id,usage_json,{admission_column}
+         FROM payer_record WHERE seq>?1 ORDER BY seq LIMIT ?2"
+        ))
+        .map_err(sql)?;
     let mut query = statement.query(params![after, PAGE_LIMIT]).map_err(sql)?;
     let mut through = after;
     let mut rows = Vec::new();
@@ -324,6 +336,7 @@ fn read_page(
                 provider_request_id: row.get(13)?,
                 provider_response_id: row.get(14)?,
                 usage_json: row.get(15)?,
+                admission_id: row.get(16)?,
             })
         })();
         match decoded {
@@ -374,7 +387,7 @@ fn mirror(tx: &Transaction<'_>, incarnation: &str, record: &Record) -> Result<bo
     if exists {
         return Ok(false);
     }
-    tx.execute("INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,request_kind,step_ref,recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref,outcome,provider_request_id,provider_response_id,usage_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",params![record.attempt_id,record.seq,incarnation,record.harness,record.session,record.request_kind,record.step_ref,record.recorded_at,record.provider,record.model,record.charge_basis,record.auth_selection,record.account_ref,record.outcome,record.provider_request_id,record.provider_response_id,record.usage_json]).map_err(sql)?;
+    tx.execute("INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,request_kind,step_ref,recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref,outcome,provider_request_id,provider_response_id,usage_json,admission_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",params![record.attempt_id,record.seq,incarnation,record.harness,record.session,record.request_kind,record.step_ref,record.recorded_at,record.provider,record.model,record.charge_basis,record.auth_selection,record.account_ref,record.outcome,record.provider_request_id,record.provider_response_id,record.usage_json,record.admission_id]).map_err(sql)?;
     Ok(true)
 }
 
@@ -391,7 +404,12 @@ pub(crate) fn count_coverage(
     Ok(())
 }
 
-fn record_row(tx: &Transaction<'_>, record: &Record, at: i64) -> Result<Option<String>, String> {
+fn record_row(
+    state: &SharedState,
+    tx: &Transaction<'_>,
+    record: &Record,
+    at: i64,
+) -> Result<Option<String>, String> {
     if !matches!(record.harness.as_str(), "claude-code" | "opencode" | "pi") {
         return Ok(Some("unknown payer harness".into()));
     }
@@ -492,7 +510,7 @@ fn record_row(tx: &Transaction<'_>, record: &Record, at: i64) -> Result<Option<S
             account_ref: record.account_ref.clone(),
             auth_selection: Some(record.auth_selection.clone()),
             resolved_credential: None,
-            budget_request_id: None,
+            budget_request_id: record.admission_id.clone(),
             owner: None,
             charge_basis: basis(record.charge_basis.as_deref()),
             charge_basis_mapping_version: None,
@@ -500,13 +518,9 @@ fn record_row(tx: &Transaction<'_>, record: &Record, at: i64) -> Result<Option<S
             measurements: usage.measurements,
             step_detail: Default::default(),
         };
-        astrocyte_core::ingest::record_event_in_tx(
-            tx,
-            &request,
-            at,
-            astrocyte_core::ingest::DeliveryPath::Read,
-        )
-        .map_err(|error| format!("record payer call: {error:?}"))?;
+        state
+            .record_read_event_in_tx(tx, &request, at)
+            .map_err(|error| format!("record payer call: {error:?}"))?;
     }
     Ok(None)
 }
@@ -519,6 +533,7 @@ pub(crate) enum PayerMatch {
         basis: ChargeBasis,
         auth: String,
         account: Option<String>,
+        admission_id: Option<String>,
         cache_split: CacheSplitMatch,
         provider_model: Option<(String, String)>,
     },
@@ -554,6 +569,7 @@ struct MirroredPayer {
     charge: Option<String>,
     auth: String,
     account: Option<String>,
+    admission_id: Option<String>,
     provider: String,
     model: String,
     cache_split: Option<CacheWriteSplit>,
@@ -565,7 +581,7 @@ fn payer_rows(
     session: &str,
     step: &str,
 ) -> Result<Vec<MirroredPayer>, String> {
-    let mut statement = tx.prepare("SELECT attempt_id,charge_basis,auth_selection,account_ref,usage_json,provider,model FROM thalamus_payer_record WHERE harness=?1 AND step_ref=?2 AND session=?3 AND request_kind='main' ORDER BY attempt_id").map_err(sql)?;
+    let mut statement = tx.prepare("SELECT attempt_id,charge_basis,auth_selection,account_ref,usage_json,provider,model,admission_id FROM thalamus_payer_record WHERE harness=?1 AND step_ref=?2 AND session=?3 AND request_kind='main' ORDER BY attempt_id").map_err(sql)?;
     let mut query = statement
         .query(params![harness, step, session])
         .map_err(sql)?;
@@ -583,6 +599,7 @@ fn payer_rows(
             account: row.get(3).map_err(sql)?,
             provider: row.get(5).map_err(sql)?,
             model: row.get(6).map_err(sql)?,
+            admission_id: row.get(7).map_err(sql)?,
             cache_split,
         });
     }
@@ -618,10 +635,18 @@ pub(crate) fn payer_match(
             .iter()
             .all(|row| row.provider == first.provider && row.model == first.model))
     .then(|| (first.provider.clone(), first.model.clone()));
+    // A missing key says nothing about the hold. Conflicting keys leave only
+    // the hold unknown; the payer's other agreed facts still apply.
+    let mut admissions = rows.iter().filter_map(|row| row.admission_id.as_ref());
+    let admission_id = admissions
+        .next()
+        .filter(|first| admissions.all(|other| other == *first))
+        .cloned();
     Ok(PayerMatch::Found {
         basis: basis(first.charge.as_deref()),
         auth: first.auth.clone(),
         account: first.account.clone(),
+        admission_id,
         cache_split,
         provider_model,
     })
@@ -668,6 +693,10 @@ mod lookup_tests;
 #[cfg(test)]
 #[path = "thalamus_payer_gateway_tests.rs"]
 mod gateway_tests;
+
+#[cfg(test)]
+#[path = "thalamus_payer_schema_tests.rs"]
+mod schema_tests;
 
 #[cfg(test)]
 #[path = "tests/payer_refusal_fallback_218.rs"]
@@ -1389,7 +1418,7 @@ mod tests {
         insert(&store, "bad");
         store
             .execute(
-                "UPDATE payer_meta SET value='2' WHERE key='schema_version'",
+                "UPDATE payer_meta SET value='3' WHERE key='schema_version'",
                 [],
             )
             .unwrap();

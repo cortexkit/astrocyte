@@ -646,6 +646,7 @@ fn record_requests(
         }
         let newly_seen = record_set_aside_in_tx(tx, CODEX_SOURCE_KEY, set_aside, recorded_at_ms)?;
         let dispositions = record_events_in_tx(
+            state,
             tx,
             "Codex",
             requests,

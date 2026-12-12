@@ -170,7 +170,7 @@ pub struct EventRecordRequest {
     pub charge_basis_overrides: Option<String>,
     #[serde(default)]
     pub measurements: Vec<MeasurementInput>,
-    /// The budget admission this push names. Not part of the recorded usage fact.
+    /// The budget admission this delivery names. Not part of the recorded usage fact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_request_id: Option<String>,
     /// Owner fields supplied by the pusher, kept separately from usage facts.
@@ -572,8 +572,9 @@ fn record_event_with_facts_in_tx(
     media: Option<&crate::media::MediaEvidence>,
 ) -> Result<EventRecordOutcome, IngestError> {
     validate_event_request(request, recorded_at_ms)?;
-    // Media feed records can carry a budget request ID from the producer, just as pushes can.
-    let stamps_budget = delivery == DeliveryPath::Pushed || media.is_some();
+    // Payer reads can name a hold without supplying any owner fields.
+    let stamps_budget =
+        delivery == DeliveryPath::Pushed || media.is_some() || request.budget_request_id.is_some();
 
     if let Some((stored_event_id, stored_event_key, stored_payload)) =
         load_event_payload(tx, request, media.is_some())?

@@ -668,6 +668,7 @@ pub(crate) fn mark_current_in_tx(
 }
 
 pub(crate) fn record_events_in_tx(
+    state: &SharedState,
     tx: &rusqlite::Transaction<'_>,
     label: &str,
     requests: &[EventRecordRequest],
@@ -681,13 +682,9 @@ pub(crate) fn record_events_in_tx(
             *stopped = true;
             return Err(format!("{label} ingest stopped"));
         }
-        let result = astrocyte_core::ingest::record_event_in_tx(
-            tx,
-            request,
-            recorded_at_ms,
-            astrocyte_core::ingest::DeliveryPath::Read,
-        )
-        .map_err(|error| format!("record {label} event: {error:?}"))?;
+        let result = state
+            .record_read_event_in_tx(tx, request, recorded_at_ms)
+            .map_err(|error| format!("record {label} event: {error:?}"))?;
         dispositions.push(result.disposition);
     }
     Ok(dispositions)
@@ -776,6 +773,7 @@ fn record_requests_and_progress(
             return Err(format!("{key} ingest stopped"));
         }
         let dispositions = record_events_in_tx(
+            state,
             tx,
             key,
             requests,

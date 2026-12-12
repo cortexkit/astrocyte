@@ -1617,8 +1617,9 @@ reads their stores and files directly; see [harness readers](harness-readers.md)
 - A hold's full reservation counts toward every sign-in named by any of its
   increments, even when the money will be charged to only one sign-in.
 - Thalamus-paid calls under a routing hold count both as priced spend and as
-  the hold's estimate until the hold closes. Schema 1 of the
-  [Thalamus payer store](harness-readers.md#thalamus-payer-facts) has no match key.
+  the hold's estimate until the hold closes when the
+  [Thalamus payer store](harness-readers.md#thalamus-payer-facts) is schema 1
+  or the payer row has no `admission_id`.
 - A pushed call dated in the future counts in that future period, not when
   received.
 - Verdicts use the latest published totals, not a fresh store read. Committed

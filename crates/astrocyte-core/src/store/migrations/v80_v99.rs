@@ -110,3 +110,7 @@ DROP INDEX usage_event_statement_match;
 CREATE INDEX usage_event_statement_match ON usage_event (provider, account_ref, producer_ref)
     WHERE charge_basis <> 'subscription_included';
 "#;
+
+pub(in crate::store) const V84: &str = r#"
+ALTER TABLE thalamus_payer_record ADD COLUMN admission_id TEXT;
+"#;

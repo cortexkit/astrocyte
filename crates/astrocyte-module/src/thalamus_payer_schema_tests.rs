@@ -1,0 +1,394 @@
+use super::ThalamusPayerSource;
+use crate::ops::{budget_verdict_for_module_with_clock, dispatch_with_clock, OP_LIMITS_STATUS};
+use crate::refresher::{
+    harness_drain::HarnessSource,
+    opencode_source::{CursorHome, OpenCodeSource},
+    opencode_thalamus_source,
+};
+use crate::state::{test_state, SharedState};
+use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+const README: &str = include_str!("../test-vectors/thalamus-payer-schema-v2-1212/README.md");
+const CHECKSUMS: &str = include_str!("../test-vectors/thalamus-payer-schema-v2-1212/SHA256SUMS");
+const SCHEMA_ONE_ROW: &str =
+    include_str!("../test-vectors/thalamus-payer-schema-v2-1212/schema-one-row.sql");
+const PAYER_RECORDS: &str =
+    include_str!("../test-vectors/thalamus-payer-schema-v2-1212/payer-records.json");
+const AT: i64 = 10_000;
+const ADMISSION: &str = "placement-for-hold";
+const ESTIMATE: i64 = 3_000;
+const PRICE: i64 = 3_000;
+static STOP: AtomicBool = AtomicBool::new(false);
+
+#[test]
+fn thalamus_payer_schema_two_samples_match_upstream_checksums() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(CHECKSUMS)),
+        "1c39ac62356a2398e9f2914e4dc66257c058d754d5199a5a5feb53bb411063af"
+    );
+    for (name, sample) in [
+        ("README.md", README),
+        ("schema-one-row.sql", SCHEMA_ONE_ROW),
+        ("payer-records.json", PAYER_RECORDS),
+    ] {
+        let actual = format!("{:x}  {name}", Sha256::digest(sample));
+        assert!(CHECKSUMS.lines().any(|line| line == actual), "{actual}");
+    }
+}
+
+fn samples() -> Value {
+    serde_json::from_str(PAYER_RECORDS).unwrap()
+}
+
+fn upgrade(store: &Connection, version: &str) {
+    store
+        .execute_batch("ALTER TABLE payer_record ADD COLUMN admission_id TEXT")
+        .unwrap();
+    store
+        .execute(
+            "UPDATE payer_meta SET value=?1 WHERE key='schema_version'",
+            [version],
+        )
+        .unwrap();
+}
+
+fn insert_schema_two_row(store: &Connection, row: &Value) {
+    insert_recorded_row(store, row);
+    assert_eq!(
+        store
+            .execute(
+                "UPDATE payer_record SET admission_id=?1 WHERE attempt_id=?2",
+                params![
+                    row["admission_id"].as_str(),
+                    row["attempt_id"].as_str().unwrap()
+                ],
+            )
+            .unwrap(),
+        1
+    );
+}
+
+fn mirrored_records(state: &SharedState) -> Value {
+    state
+        .with_conn(|conn| {
+            let mut rows = conn
+                .prepare(
+                    "SELECT json_object('seq',seq,'attempt_id',attempt_id,'harness',harness,
+                        'session',session,'request_kind',request_kind,'step_ref',step_ref,
+                        'recorded_at_ms',recorded_at_ms,'provider',provider,'model',model,
+                        'charge_basis',charge_basis,'auth_selection',auth_selection,
+                        'account_ref',account_ref,'outcome',outcome,
+                        'provider_request_id',provider_request_id,
+                        'provider_response_id',provider_response_id,'usage_json',usage_json,
+                        'admission_id',admission_id)
+                     FROM thalamus_payer_record ORDER BY seq",
+                )
+                .map_err(|e| e.to_string())?;
+            let records = rows
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+                .collect();
+            Ok(Value::Array(records))
+        })
+        .unwrap()
+}
+
+#[test]
+fn thalamus_payer_schema_two_reads_both_pinned_rows_and_schema_one_still_reads() {
+    let home = tempfile::tempdir().unwrap();
+    let store = open_store(home.path());
+    let source = ThalamusPayerSource::from_data_home(home.path().to_owned());
+    let pinned = samples();
+    let rows = pinned["payer_record"].as_array().unwrap();
+    store.execute_batch(SCHEMA_ONE_ROW).unwrap();
+
+    let schema_one = test_state();
+    source.drain_for_health(&schema_one, AT, &STOP).unwrap();
+    assert_eq!(mirrored_records(&schema_one), json!([rows[0]]));
+
+    upgrade(&store, pinned["schema_version"].as_str().unwrap());
+    insert_schema_two_row(&store, &rows[1]);
+    let schema_two = test_state();
+    source.drain_for_health(&schema_two, AT, &STOP).unwrap();
+    assert_eq!(mirrored_records(&schema_two), pinned["payer_record"]);
+}
+
+fn payer_store(home: &Path) -> (Connection, ThalamusPayerSource) {
+    let store = open_store(home);
+    upgrade(&store, "2");
+    store
+        .execute(
+            "INSERT INTO payer_session VALUES ('opencode','ses_1','owner-a',?1)",
+            [AT - 1],
+        )
+        .unwrap();
+    (store, ThalamusPayerSource::from_data_home(home.to_owned()))
+}
+
+fn held_row() -> Value {
+    let mut row = samples()["payer_record"][1].clone();
+    row["recorded_at_ms"] = json!(AT);
+    row["model"] = json!("claude"); // The pricing peer serves this model.
+    row
+}
+
+fn rowless(row: &mut Value) {
+    row["request_kind"] = json!("keep_warm");
+    row["step_ref"] = Value::Null;
+    row["usage_json"] = json!(r#"{"usage":{"input_tokens":1000000}}"#);
+}
+
+fn transcript(home: &Path) -> (Connection, OpenCodeSource) {
+    let path = home.join("opencode.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+          time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+         CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL,
+          tokens_output INTEGER NOT NULL);",
+    )
+    .unwrap();
+    let data = json!({
+        "role":"assistant", "agent":"build", "modelID":"transcript-model",
+        "providerID":"anthropic", "path":{"root":"/project"}, "finish":"stop",
+        "time":{"created":AT,"completed":AT}, "tokens":{"input":1_000_000}
+    });
+    db.execute(
+        "INSERT INTO message VALUES ('msg_held','ses_1',?1,?1,?2)",
+        params![AT, data.to_string()],
+    )
+    .unwrap();
+    let cursor = CursorHome::Declared {
+        source_key: opencode_thalamus_source::SOURCE_KEY,
+        store: path.to_str().unwrap().into(),
+        layout: "opencode-1",
+    };
+    (db, OpenCodeSource::declared(path, cursor))
+}
+
+fn place_hold(state: &SharedState) {
+    let mut config = state.desired_config();
+    config.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":1}})).unwrap();
+    state.publish_desired(config, 1);
+    state.reconcile_budget_in_utc_for_test(AT);
+    // The reserved route supplies the daemon-verified module ID to this handler.
+    let reply = budget_verdict_for_module_with_clock(
+        state,
+        &json!({"request_id": ADMISSION, "kind": "model", "est_cost_nanos": ESTIMATE,
+                "credential_id": "hold-credential"}),
+        "thalamus-harness",
+        || AT,
+    )
+    .unwrap();
+    assert_eq!(reply["decision"], "allow");
+    assert!(reply["hold_id"].is_string());
+    assert_status(state, AT, 0, ESTIMATE);
+}
+
+fn assert_status(state: &SharedState, at: i64, priced: i64, held: i64) {
+    let reply = dispatch_with_clock(state, OP_LIMITS_STATUS, json!({}), || at).unwrap();
+    let day = &reply["overall"]["day"];
+    assert_eq!(day["priced_nanos"], priced);
+    assert_eq!(day["held_nanos"], held);
+}
+
+fn price_call(state: &SharedState) {
+    use astrocyte_core::catalog_client::CatalogClient;
+    use std::sync::Arc;
+
+    let peer = crate::test_support::catalog::CatalogPeer::start(AT - 1, 9, AT);
+    let connection = crate::fusiform_client::FusiformClient::for_test(peer.path.clone()).unwrap();
+    state
+        .install_catalog(Some(CatalogClient::connect(Arc::new(connection)).unwrap()))
+        .unwrap();
+    assert_eq!(
+        crate::refresher::price_unpriced_events(state, AT, &STOP).unwrap(),
+        1
+    );
+    state.install_catalog(None).unwrap();
+    let _ = peer.finish();
+    state.reconcile_budget_in_utc_for_test(AT);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RecordedCall {
+    id: String,
+    producer: String,
+    basis: String,
+    credential: String,
+    model: String,
+    stamp: Option<String>,
+    link: Option<String>,
+    link_credential: Option<String>,
+    linked_at: Option<i64>,
+}
+
+fn recorded_call(state: &SharedState) -> RecordedCall {
+    state
+        .with_conn(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT e.event_id,e.producer,e.charge_basis,e.auth_selection,e.model,
+                            s.budget_request_id,l.request_id,l.credential_id,l.linked_at_ms
+                     FROM usage_event e
+                     LEFT JOIN budget_event_stamp s ON s.event_id=e.event_key
+                     LEFT JOIN budget_event_link l ON l.event_id=e.event_key",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = statement
+                .query_map([], |r| {
+                    Ok(RecordedCall {
+                        id: r.get(0)?,
+                        producer: r.get(1)?,
+                        basis: r.get(2)?,
+                        credential: r.get(3)?,
+                        model: r.get(4)?,
+                        stamp: r.get(5)?,
+                        link: r.get(6)?,
+                        link_credential: r.get(7)?,
+                        linked_at: r.get(8)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+            let [call]: [RecordedCall; 1] = rows.try_into().expect("one recorded call");
+            Ok(call)
+        })
+        .unwrap()
+}
+
+fn assert_payer_facts(call: &RecordedCall, producer: &str) {
+    assert_eq!(call.producer, producer);
+    assert_eq!(call.basis, "metered_api");
+    assert_eq!(call.credential, "cred-1");
+    assert_eq!(call.model, "claude");
+}
+
+fn assert_call_priced_under_hold(state: &SharedState, producer: &str) -> RecordedCall {
+    let call = recorded_call(state);
+    assert_payer_facts(&call, producer);
+    assert_eq!(call.stamp.as_deref(), Some(ADMISSION));
+    assert_eq!(call.link.as_deref(), Some(ADMISSION));
+    assert_eq!(call.link_credential.as_deref(), Some("hold-credential"));
+    assert_status(state, AT, 0, ESTIMATE);
+    price_call(state);
+    assert_status(state, AT, PRICE, 0);
+    call
+}
+
+#[test]
+fn thalamus_payer_schema_two_held_rowless_call_settles_reservation() {
+    let home = tempfile::tempdir().unwrap();
+    let (store, source) = payer_store(home.path());
+    let state = test_state();
+    place_hold(&state);
+    let mut row = held_row();
+    rowless(&mut row);
+    insert_schema_two_row(&store, &row);
+    source.drain_for_health(&state, AT, &STOP).unwrap();
+    let first = assert_call_priced_under_hold(&state, "thalamus-harness");
+
+    // A replacement history replays the same attempt, not just an empty cursor page.
+    store
+        .execute(
+            "UPDATE payer_meta SET value='second' WHERE key='incarnation'",
+            [],
+        )
+        .unwrap();
+    source.drain_for_health(&state, AT + 1, &STOP).unwrap();
+    assert_eq!(mirrored_records(&state).as_array().unwrap().len(), 1);
+    assert_eq!(recorded_call(&state), first);
+    assert_status(&state, AT + 1, PRICE, 0);
+}
+
+#[test]
+fn thalamus_payer_schema_two_held_transcript_call_settles_reservation() {
+    let home = tempfile::tempdir().unwrap();
+    let (store, source) = payer_store(home.path());
+    let (db, transcript) = transcript(home.path());
+    let state = test_state();
+    place_hold(&state);
+    insert_schema_two_row(&store, &held_row());
+    source.drain_for_health(&state, AT, &STOP).unwrap();
+    assert_eq!(
+        transcript.drain(&state, AT, &STOP).unwrap().rows_recorded,
+        1
+    );
+    let first = assert_call_priced_under_hold(&state, "opencode");
+
+    // Moving the row past the cursor makes OpenCode deliver the same call again.
+    db.execute("UPDATE message SET time_updated=?1", [AT + 1])
+        .unwrap();
+    transcript.require_full_pass();
+    assert_eq!(
+        transcript
+            .drain(&state, AT + 1, &STOP)
+            .unwrap()
+            .exact_redeliveries,
+        1
+    );
+    assert_eq!(recorded_call(&state), first);
+    assert_status(&state, AT + 1, PRICE, 0);
+}
+
+#[test]
+fn thalamus_payer_schema_two_null_and_unmatched_ids_record_without_links() {
+    for admission in [None, Some("unmatched")] {
+        let home = tempfile::tempdir().unwrap();
+        let (store, source) = payer_store(home.path());
+        let state = test_state();
+        place_hold(&state);
+        let mut row = held_row();
+        rowless(&mut row);
+        row["admission_id"] = json!(admission);
+        insert_schema_two_row(&store, &row);
+        source.drain_for_health(&state, AT, &STOP).unwrap();
+
+        let call = recorded_call(&state);
+        assert_payer_facts(&call, "thalamus-harness");
+        assert_eq!(call.stamp.as_deref(), admission);
+        assert_eq!(call.link, None);
+        price_call(&state);
+        assert_status(&state, AT, PRICE, ESTIMATE);
+    }
+}
+
+fn transcript_with_sibling(admission: Option<&str>) -> RecordedCall {
+    let home = tempfile::tempdir().unwrap();
+    let (store, source) = payer_store(home.path());
+    let (_db, transcript) = transcript(home.path());
+    let state = test_state();
+    let mut sibling = held_row();
+    sibling["attempt_id"] = json!("first-sibling");
+    sibling["admission_id"] = json!(admission);
+    insert_schema_two_row(&store, &sibling);
+    insert_schema_two_row(&store, &held_row());
+    source.drain_for_health(&state, AT, &STOP).unwrap();
+    assert_eq!(
+        transcript.drain(&state, AT, &STOP).unwrap().rows_recorded,
+        1
+    );
+    recorded_call(&state)
+}
+
+#[test]
+fn thalamus_payer_schema_two_transcript_uses_non_null_id_among_siblings() {
+    let call = transcript_with_sibling(None);
+    assert_payer_facts(&call, "opencode");
+    assert_eq!(call.stamp.as_deref(), Some(ADMISSION));
+}
+
+#[test]
+fn thalamus_payer_schema_two_transcript_disagreement_leaves_only_the_id_unset() {
+    let call = transcript_with_sibling(Some("different-admission"));
+    assert_payer_facts(&call, "opencode");
+    assert_eq!(call.stamp, None);
+    assert_eq!(call.link, None);
+}

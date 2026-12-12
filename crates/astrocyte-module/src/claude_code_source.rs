@@ -769,13 +769,9 @@ pub(crate) fn record_requests_in_lane(
                     continue;
                 }
             }
-            let result = astrocyte_core::ingest::record_event_in_tx(
-                tx,
-                request,
-                recorded_at_ms,
-                astrocyte_core::ingest::DeliveryPath::Read,
-            )
-            .map_err(|error| format!("record Claude Code event: {error:?}"))?;
+            let result = state
+                .record_read_event_in_tx(tx, request, recorded_at_ms)
+                .map_err(|error| format!("record Claude Code event: {error:?}"))?;
             if result.disposition
                 == astrocyte_core::ingest::RecordDisposition::QuarantinedRedelivery
             {
