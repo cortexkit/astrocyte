@@ -157,7 +157,8 @@ async fn managed_config_spend_limits_review_reports_a_live_user_change() {
     let [field] = reply.fields.as_slice() else {
         panic!("expected one spend limits change: {:?}", reply.fields);
     };
-    let default = json!({"overall": {}, "alfonso_default": {}, "alfonso": {}, "project": {}, "sign_in": {}, "at_limit": "refuse"});
+    let default = json!({"overall": {}, "alfonso_default": {}, "alfonso": {}, "project": {}, "sign_in": {},
+        "at_limit": "refuse", "when_unreachable": "keep_going"});
     let mut candidate = default.clone();
     candidate["project"] = json!({"project": {"day_usd": 0.001}});
     let mut expected = subc_client_rs::config::FieldChange::new(

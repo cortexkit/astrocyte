@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub(crate) const MAX_LIMIT_USD: u32 = 1_000_000;
@@ -14,6 +15,20 @@ pub enum AtLimit {
     #[default]
     Refuse,
     Card,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenUnreachable {
+    #[default]
+    KeepGoing,
+    Stop,
+}
+
+impl WhenUnreachable {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Keep the submitted dollars in the stored config; consumers use the rounded nanos.
@@ -66,7 +81,7 @@ pub struct PeriodLimits {
 }
 
 impl PeriodLimits {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.day.is_none() && self.month.is_none()
     }
 }
@@ -85,11 +100,20 @@ pub struct SpendLimits {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sign_in: BTreeMap<String, PeriodLimits>,
     pub at_limit: AtLimit,
+    #[serde(skip_serializing_if = "WhenUnreachable::is_default")]
+    pub when_unreachable: WhenUnreachable,
 }
 
 impl SpendLimits {
     pub(super) fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    pub(crate) fn fingerprint(&self) -> String {
+        let mut value = serde_json::to_value(self).expect("spend limits serialize to JSON");
+        value.sort_all_objects();
+        let bytes = serde_json::to_vec(&value).expect("JSON values serialize to bytes");
+        format!("{:x}", Sha256::digest(bytes))
     }
 }
 

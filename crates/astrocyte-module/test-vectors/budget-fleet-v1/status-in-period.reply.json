@@ -1,0 +1,75 @@
+{
+  "result": {
+    "alfonso": {},
+    "alfonso_default": {},
+    "at_limit": "refuse",
+    "computers": [
+      {
+        "computer": "00000000000000000000000000000001",
+        "in_period": true,
+        "limits_match": true,
+        "stale": false,
+        "this": true,
+        "written_at_ms": null
+      },
+      {
+        "computer": "00000000000000000000000000000002",
+        "in_period": true,
+        "limits_match": true,
+        "stale": false,
+        "this": false,
+        "written_at_ms": 1767340800000
+      }
+    ],
+    "mirror_lag_ms": 0,
+    "overall": {
+      "day": {
+        "by_computer": {
+          "00000000000000000000000000000001": {
+            "estimated_nanos": 0,
+            "held_nanos": 2000000000,
+            "priced_nanos": 5000000000
+          },
+          "00000000000000000000000000000002": {
+            "estimated_nanos": 1000000000,
+            "held_nanos": 1000000000,
+            "priced_nanos": 2000000000
+          }
+        },
+        "estimated_nanos": 1000000000,
+        "held_nanos": 3000000000,
+        "limit_nanos": 12000000000,
+        "priced_nanos": 7000000000,
+        "reached": false,
+        "resets_at_ms": 1767398400000
+      },
+      "month": {
+        "by_computer": {
+          "00000000000000000000000000000001": {
+            "estimated_nanos": 0,
+            "held_nanos": 2000000000,
+            "priced_nanos": 5000000000
+          },
+          "00000000000000000000000000000002": {
+            "estimated_nanos": 1000000000,
+            "held_nanos": 1000000000,
+            "priced_nanos": 2000000000
+          }
+        },
+        "estimated_nanos": 1000000000,
+        "held_nanos": 3000000000,
+        "limit_nanos": 30000000000,
+        "priced_nanos": 7000000000,
+        "reached": false,
+        "resets_at_ms": 1769904000000
+      }
+    },
+    "project": {},
+    "sign_in": {},
+    "status_revision": 1767340800001,
+    "synced_at_ms": null,
+    "time_zone": "UTC",
+    "unresolved_unmatched_metered_calls": 0,
+    "when_unreachable": "keep_going"
+  }
+}

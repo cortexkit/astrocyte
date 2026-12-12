@@ -1423,6 +1423,10 @@ Samples, generated through the real handler and pinned by test, are in
 Astrocyte advertises `budget/v1`. Limits count current USD charges for
 `metered_api` calls and counted reservations. Subscription-included calls do not
 count. Periods follow the computer's local time zone, including daylight saving.
+For each scope and period, Astrocyte adds the latest known spend from other
+computers whose period start matches the local one. A different limits
+fingerprint does not exclude spend; each computer enforces its own settings.
+Admission reads memory only. Spend reports and ledger rows remain local.
 Only reserved module principals may call
 `budget.verdict` and `budget.release`; apps and flows are refused
 `not_permitted`. Bad budget params are refused `malformed`, with the bad
@@ -1462,6 +1466,14 @@ retry that fits can still be allowed. Before the first totals for the current
 period are available, a limited request with a positive estimate refuses
 without recording a card or event.
 
+Under `keep_going`, stale records still count when their period starts match.
+Under `stop`, a limited request with a positive estimate also refuses when this
+computer has not both published its totals and read the fleet totals within the
+last 60 seconds. This refusal reports the most specific applicable limit and
+its fleet counted amount without filing a card or recording a crossing event.
+The age of another computer's record does not decide whether this computer is
+synced. Until the fleet transport is available, `stop` remains unsynced.
+
 A zero estimate always allows and never creates a card or crossing event,
 even over a limit or before the first reconciliation. It replays an existing
 grant or, if a limit applies, places or reopens a hold with a zero increment.
@@ -1490,13 +1502,25 @@ as prefrontal may read spend limits. Flows can call only the status read of
 these three operations.
 
 - `spend.limits.status` returns `status_revision`, `time_zone` (the IANA name in
-  use), `at_limit` (`refuse` or `card`), `overall`, `alfonso_default`, `alfonso`, `project`,
-  `sign_in`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
+  use), `at_limit` (`refuse` or `card`), `when_unreachable` (`keep_going` or
+  `stop`), `synced_at_ms`, `computers`, `overall`, `alfonso_default`, `alfonso`,
+  `project`, `sign_in`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
+  `synced_at_ms` is the last full sync time (the older of the last successful
+  publish and read), or null when either has never succeeded. `computers` has
+  entries with `computer`, `this`, `written_at_ms`, `stale`, `limits_match`, and
+  `in_period`. The local entry's `written_at_ms` is null until it publishes.
+  An entry is stale after five minutes. `limits_match` compares the settings
+  fingerprints; `in_period` means both day and month starts match. An old day
+  stops contributing even when the month still matches and contributes.
   `overall` is a row; `alfonso`, `project` and `sign_in` map ids to rows. They
   cover configured limits and current-month spend, with sign-ins keyed by
   vault credential id. Each row has `day` and `month`, each with
   `priced_nanos`, `held_nanos`, `estimated_nanos`, `resets_at_ms`, `reached`
-  and `limit_nanos` if set. Alfonso periods also have `source` (`override`,
+  and `limit_nanos` if set. Each period's amounts are fleet totals. Its
+  `by_computer` object maps contributing computer IDs to their priced, held
+  and estimated amounts, including this computer. If the daemon does not
+  supply the local machine ID, Astrocyte uses only local totals and leaves
+  `computers` and `by_computer` empty. Alfonso periods also have `source` (`override`,
   `default` or `none`), and `alfonso_default` gives `day_nanos` and/or
   `month_nanos` when configured. Money is unsigned integer USD nanodollars.
   `reached` means the amount counted meets the limit or a crossing event has
@@ -1515,12 +1539,13 @@ these three operations.
   `through`, until caught up.
 - `spend.limits.subscribe` starts with `{status_revision, events_cursor}`.
   Further frames are at least five seconds apart. A burst ends with a frame
-  carrying the newest values. Changes to status can advance `status_revision`
+  carrying the newest values. Changes to status, including fleet totals, can advance `status_revision`
   without advancing `events_cursor`, which only tracks committed events.
   Re-read status and page events from the last cursor the client has read.
 
 Synthetic frame bodies for these operations and the pushed report are in
-`crates/astrocyte-module/test-vectors/budget-owner-v1/`.
+`crates/astrocyte-module/test-vectors/budget-owner-v1/`. Current fleet status
+and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1/`.
 
 ## 5. Calls astrocyte makes
 

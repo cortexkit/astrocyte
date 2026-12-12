@@ -1,15 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use astrocyte_core::budget_holds::{ReservationAmounts, ReservedSpend};
-use astrocyte_core::budget_totals::{PricedSpend, Scope};
+use astrocyte_core::budget_totals::Scope;
 use cortexkit_role_budget::{Period, Scope as WireScope, SpendLimit, MAX_NANOS};
 use serde::Serialize;
 use serde_json::Value;
+use subc_protocol::MachineId;
 use tokio::sync::watch;
 
+use super::fleet::{configured_scopes, ComputerStatus, FleetTotals, LocalSpend, Spend, WideSpend};
 use super::{admission::wire_amount, now_ms, BudgetLedger, BudgetPeriods, Published, SharedState};
-use crate::config::{AtLimit, PeriodLimits, SpendLimits};
+use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
 
 #[derive(Clone, Copy)]
 pub(crate) struct BudgetNotice {
@@ -36,6 +37,9 @@ fn revision_clock(now: i64) -> u64 {
 pub(super) struct StatusBody {
     time_zone: &'static str,
     at_limit: AtLimit,
+    when_unreachable: WhenUnreachable,
+    synced_at_ms: Option<i64>,
+    computers: Vec<ComputerStatus>,
     overall: StatusRow,
     alfonso_default: EffectiveLimits,
     alfonso: BTreeMap<String, StatusRow>,
@@ -76,9 +80,9 @@ struct StatusRow {
 
 #[derive(PartialEq, Eq, Serialize)]
 struct PeriodStatus {
-    priced_nanos: u64,
-    held_nanos: u64,
-    estimated_nanos: u64,
+    #[serde(flatten)]
+    totals: Spend,
+    by_computer: BTreeMap<MachineId, Spend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit_nanos: Option<u64>,
     resets_at_ms: i64,
@@ -125,6 +129,14 @@ impl SharedState {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::state::budget) fn reset_budget_watch_clock_for_test(&self) {
+        self.0.budget.status_watch.0.send_replace(BudgetNotice {
+            status_revision: 0,
+            events_cursor: 0,
+        });
+    }
+
     fn refresh_budget_status(&self, now: i64) -> Result<(u64, Arc<StatusBody>), String> {
         // Use the same lock order as verdicts. The status uses the last reconciled
         // prices, but a grant or expiry can change reservations between reconciliations.
@@ -164,43 +176,33 @@ impl SharedState {
 
 impl Published {
     fn status(&self, settings: &SpendLimits, now: i64) -> Result<StatusBody, String> {
-        let periods = self
-            .totals
-            .as_ref()
-            .map(|totals| totals.periods)
-            .or_else(|| BudgetPeriods::at(now, self.zone.zone()))
+        let periods = BudgetPeriods::at(now, self.zone.zone())
             .ok_or("could not resolve spend limit periods")?;
         let reservations = self
             .ledger
             .holds
             .reservations(&self.matched, periods, now)?;
-        let empty = BTreeMap::new();
-        let priced = self.totals.as_ref().map_or(&empty, |totals| &totals.scopes);
-        let month_scopes = priced
-            .iter()
-            .filter(|(_, amounts)| amounts.month_nanos != 0)
-            .map(|(scope, _)| scope.clone());
-        let mut scopes: BTreeSet<_> = month_scopes.chain(reservations.keys().cloned()).collect();
-        for (configured, scope) in [
-            (&settings.alfonso, Scope::Alfonso as fn(String) -> Scope),
-            (&settings.project, Scope::Project),
-            (&settings.sign_in, Scope::SignIn),
-        ] {
-            scopes.extend(
-                configured
-                    .iter()
-                    .filter(|(_, limits)| limits.day.is_some() || limits.month.is_some())
-                    .map(|(id, _)| scope(id.clone())),
-            );
-        }
+        let local = LocalSpend {
+            totals: self.totals.as_deref(),
+            reservations: &reservations,
+            periods,
+        };
+        let mut scopes: BTreeSet<_> = local
+            .scopes()
+            .filter(|scope| {
+                reservations.contains_key(*scope) || local.month(scope) != WideSpend::default()
+            })
+            .chain(self.fleet.scopes(periods))
+            .cloned()
+            .collect();
+        configured_scopes(settings, &mut scopes);
 
         let row = |key: &Scope, caps: Option<&PeriodLimits>, default| {
             let caps = caps.map(EffectiveLimits::from).unwrap_or_default();
             RowSpend {
                 ledger: &self.ledger,
-                periods,
-                priced: priced.get(key).copied().unwrap_or_default(),
-                reserved: reservations.get(key).copied().unwrap_or_default(),
+                local: &local,
+                fleet: &self.fleet,
             }
             .row(key, caps, default)
         };
@@ -208,6 +210,9 @@ impl Published {
         let mut status = StatusBody {
             time_zone: self.zone.zone().name(),
             at_limit: settings.at_limit,
+            when_unreachable: settings.when_unreachable,
+            synced_at_ms: self.fleet.synced_at_ms(),
+            computers: self.fleet.computers(periods, settings, now).collect(),
             overall: row(&Scope::Overall, Some(&settings.overall), None),
             alfonso_default,
             alfonso: BTreeMap::new(),
@@ -243,9 +248,8 @@ impl Published {
 
 struct RowSpend<'a> {
     ledger: &'a BudgetLedger,
-    periods: BudgetPeriods,
-    priced: PricedSpend,
-    reserved: ReservedSpend,
+    local: &'a LocalSpend<'a>,
+    fleet: &'a FleetTotals,
 }
 
 impl RowSpend<'_> {
@@ -261,54 +265,56 @@ impl RowSpend<'_> {
             Scope::Project(id) => (WireScope::Project, Some(id)),
             Scope::SignIn(id) => (WireScope::SignIn, Some(id)),
         };
-        let period_status =
-            |(kind, resets_at_ms), priced: i128, reserved: ReservationAmounts, cap, fallback| {
-                let source = default.map(|_| match (cap, fallback) {
-                    (Some(_), _) => LimitSource::Override,
-                    (None, Some(_)) => LimitSource::Default,
-                    (None, None) => LimitSource::None,
-                });
-                let limit_nanos = cap.or(fallback);
-                let reached = limit_nanos.is_some_and(|cap| {
-                    let counted = priced
-                        .checked_add(reserved.held_nanos)
-                        .and_then(|amount| amount.checked_add(reserved.estimated_nanos))
-                        .and_then(wire_amount)
-                        .unwrap_or(MAX_NANOS);
-                    let mut limit = SpendLimit::new(
-                        scope.clone(),
-                        kind,
-                        cap,
-                        counted,
-                        u64::try_from(resets_at_ms).unwrap_or(0),
-                    );
-                    if let Some(id) = id {
-                        limit = limit.with_id(id);
-                    }
-                    self.ledger.limit_reached(&limit, self.periods)
-                });
-                PeriodStatus {
-                    priced_nanos: wire_amount(priced).unwrap_or(MAX_NANOS),
-                    held_nanos: wire_amount(reserved.held_nanos).unwrap_or(MAX_NANOS),
-                    estimated_nanos: wire_amount(reserved.estimated_nanos).unwrap_or(MAX_NANOS),
-                    limit_nanos,
-                    resets_at_ms,
-                    reached,
-                    source,
+        let periods = self.local.periods;
+        let period_status = |(kind, resets_at_ms), local: WideSpend, cap, fallback| {
+            let mut totals = local.as_status();
+            let mut by_computer = BTreeMap::new();
+            if let Some(own) = self.fleet.own() {
+                by_computer.insert(own.clone(), totals);
+            }
+            for (computer, spend) in self.fleet.contributions(key, &kind, periods) {
+                totals = totals.add(spend);
+                by_computer.insert(computer.clone(), spend);
+            }
+            let source = default.map(|_| match (cap, fallback) {
+                (Some(_), _) => LimitSource::Override,
+                (None, Some(_)) => LimitSource::Default,
+                (None, None) => LimitSource::None,
+            });
+            let limit_nanos = cap.or(fallback);
+            let reached = limit_nanos.is_some_and(|cap| {
+                let counted = wire_amount(totals.counted()).unwrap_or(MAX_NANOS);
+                let mut limit = SpendLimit::new(
+                    scope.clone(),
+                    kind,
+                    cap,
+                    counted,
+                    u64::try_from(resets_at_ms).unwrap_or(0),
+                );
+                if let Some(id) = id {
+                    limit = limit.with_id(id);
                 }
-            };
+                self.ledger.limit_reached(&limit, periods)
+            });
+            PeriodStatus {
+                totals,
+                by_computer,
+                limit_nanos,
+                resets_at_ms,
+                reached,
+                source,
+            }
+        };
         StatusRow {
             day: period_status(
-                (Period::Day, self.periods.day.resets_at_ms),
-                self.priced.day_nanos,
-                self.reserved.day,
+                (Period::Day, periods.day.resets_at_ms),
+                self.local.day(key),
                 caps.day_nanos,
                 default.and_then(|limits| limits.day_nanos),
             ),
             month: period_status(
-                (Period::Month, self.periods.month.resets_at_ms),
-                self.priced.month_nanos,
-                self.reserved.month,
+                (Period::Month, periods.month.resets_at_ms),
+                self.local.month(key),
                 caps.month_nanos,
                 default.and_then(|limits| limits.month_nanos),
             ),

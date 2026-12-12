@@ -2,7 +2,7 @@
 
 Astrocyte (`ck-astrocyte`) records local AI usage and prices it in nanodollars
 against fusiform. It serves spend and usage diagnostics over subc.
-`budget.verdict` always answers `allow`.
+`budget.verdict` enforces spend limits using local and in-memory fleet totals.
 `STRUCTURE.md` maps the files; `docs/` holds the contracts.
 
 ## Rules the design keeps

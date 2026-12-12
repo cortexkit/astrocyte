@@ -85,6 +85,15 @@ fn document() -> Value {
                     "alfonso": scope_limits("Alfonso overrides", false),
                     "project": scope_limits("Project limits", true),
                     "sign_in": scope_limits("Sign-in limits", true),
+                    "when_unreachable": {
+                        "type": "string",
+                        "title": "When this computer can't reach the others",
+                        "description": "Keep checking spend with the last known totals, or refuse paid usage under a limit until this computer syncs.",
+                        "enum": ["keep_going", "stop"],
+                        "default": "keep_going",
+                        "x-ck-apply": "live",
+                        "x-ck-layers": ["user"]
+                    },
                     "at_limit": {
                         "type": "string",
                         "title": "At a spend limit",
@@ -290,6 +299,10 @@ mod tests {
             )
         };
         review(json!({"overall": {"day_usd": 0.001, "month_usd": 1_000_000}})).unwrap();
+        for mode in ["keep_going", "stop"] {
+            let reviewed = review(json!({"when_unreachable": mode})).unwrap();
+            assert_eq!(reviewed.effective["spend_limits"]["when_unreachable"], mode);
+        }
         for value in [json!(-1), json!(1_000_000.01), json!(null)] {
             assert_eq!(
                 review(json!({"overall": {"day_usd": value}}))
@@ -300,6 +313,10 @@ mod tests {
         }
         for (invalid, path) in [
             (json!({"unknown": {}}), "/spend_limits/unknown"),
+            (
+                json!({"when_unreachable": "ignore"}),
+                "/spend_limits/when_unreachable",
+            ),
             (
                 json!({"project": {"p": {"week_usd": 1}}}),
                 "/spend_limits/project/p/week_usd",

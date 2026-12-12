@@ -139,9 +139,9 @@ async fn budget_owner_v1_samples_round_trip_through_dispatch() {
     );
     let mut first_status = first_status;
     first_status["status_revision"] = json!(DAY_ONE + 1_000);
-    sample_reply("status-day-one", &first_status);
+    sample_reply("status-day-one", &before_fleet_status(first_status));
     crossed["status_revision"] = json!(DAY_ONE + 7_000);
-    sample_reply("status-crossed", &crossed);
+    sample_reply("status-crossed", &before_fleet_status(crossed));
 
     let mut events = invoke(
         "events",
@@ -205,6 +205,34 @@ async fn budget_owner_v1_samples_round_trip_through_dispatch() {
     );
     push["event_id"] = json!("example-event");
     sample_reply("pushed-report", &push);
+}
+
+fn before_fleet_status(mut status: Value) -> Value {
+    // Keep the published budget-owner-v1 bytes unchanged while checking that
+    // consumers of its original members still see the same local-only values.
+    // The full current reply is pinned separately in budget-fleet-v1.
+    let root = status.as_object_mut().unwrap();
+    for member in ["computers", "synced_at_ms", "when_unreachable"] {
+        root.remove(member);
+    }
+    let trim_row = |row: &mut Value| {
+        for period in ["day", "month"] {
+            row[period].as_object_mut().unwrap().remove("by_computer");
+        }
+    };
+    trim_row(root.get_mut("overall").unwrap());
+    for scope in ["alfonso", "project", "sign_in"] {
+        for row in root
+            .get_mut(scope)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            trim_row(row);
+        }
+    }
+    status
 }
 
 async fn watch_sample(state: &SharedState, through: &Value) {

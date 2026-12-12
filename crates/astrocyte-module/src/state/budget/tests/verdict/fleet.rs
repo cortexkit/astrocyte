@@ -1,0 +1,380 @@
+use super::*;
+use cortexkit_role_budget::MAX_NANOS;
+use subc_protocol::MachineId;
+
+mod vectors;
+
+const OWN: &str = "00000000000000000000000000000001";
+const PEER: &str = "00000000000000000000000000000002";
+const OTHER: &str = "00000000000000000000000000000003";
+const DOLLAR: u64 = 1_000_000_000;
+const SIX_MINUTES: i64 = 360_000;
+
+fn tracked_state() -> SharedState {
+    let state = test_state();
+    state.identify_budget_computer(Some(MachineId::parse(OWN).unwrap()));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    state
+}
+
+fn settings_fingerprint(state: &SharedState) -> String {
+    state
+        .0
+        .desired
+        .read()
+        .unwrap()
+        .config
+        .spend_limits
+        .fingerprint()
+}
+
+fn record(computer: &str, written_at_ms: i64, scopes: Vec<Value>) -> Value {
+    let periods = BudgetPeriods::at(written_at_ms, zone("UTC").zone()).unwrap();
+    json!({
+        "v":1, "computer":computer, "written_at_ms":written_at_ms, "time_zone":"UTC",
+        "day_start_ms":periods.day.start_ms, "month_start_ms":periods.month.start_ms,
+        "limits_fingerprint":"a".repeat(64), "scopes": scopes,
+    })
+}
+
+fn amounts(priced: u64, held: u64, estimated: u64) -> Value {
+    json!({"priced_nanos":priced*DOLLAR,"held_nanos":held*DOLLAR,"estimated_nanos":estimated*DOLLAR})
+}
+
+fn receive(state: &SharedState, record: &Value, received_at_ms: i64) -> Result<bool, String> {
+    let key = MachineId::parse(record["computer"].as_str().unwrap()).unwrap();
+    state.receive_fleet_totals(&key, &serde_json::to_vec(record).unwrap(), received_at_ms)
+}
+
+fn status(state: &SharedState, at: i64) -> Value {
+    dispatch_with_clock(state, "spend.limits.status", json!({}), || at).unwrap()
+}
+
+fn scoped_request(request_id: &str, dollars: u64) -> Value {
+    let mut params = request(request_id, dollars);
+    params["agent_id"] = json!("example-agent");
+    params["project_id"] = json!("example-project");
+    params["credential_id"] = json!("example-sign-in");
+    params
+}
+
+#[test]
+fn budget_fleet_verdict_sums_each_scope_and_period_across_computers() {
+    for (scope, id) in [
+        ("overall", None),
+        ("alfonso", Some("example-agent")),
+        ("project", Some("example-project")),
+        ("sign_in", Some("example-sign-in")),
+    ] {
+        for (period, setting) in [("day", "day_usd"), ("month", "month_usd")] {
+            let state = tracked_state();
+            let cap = json!({(setting):10});
+            limits(
+                &state,
+                match id {
+                    Some(id) => json!({(scope):{(id):cap}}),
+                    None => json!({(scope):cap}),
+                },
+            );
+            hold(&verdict(&state, scoped_request("local-work", 2), NOW));
+            for (computer, spend) in [(PEER, amounts(4, 2, 1)), (OTHER, amounts(1, 0, 0))] {
+                // Only the chosen scope and period sum to the amount at the limit.
+                let mut row = json!({"scope":scope,(period):spend});
+                let mut scopes = vec![];
+                if let Some(id) = id {
+                    row["id"] = json!(id);
+                    scopes.push(json!({"scope":"overall", "month":amounts(40, 0, 0)}));
+                    scopes
+                        .push(json!({"scope":scope, "id":"unrelated", (period):amounts(50, 0, 0)}));
+                }
+                scopes.push(row);
+                assert!(receive(&state, &record(computer, NOW, scopes), NOW).unwrap());
+            }
+            let reply = verdict(&state, scoped_request("would-cross", 1), NOW);
+            assert_eq!(reply["decision"], "refuse", "{scope}/{period}");
+            assert_eq!(reply["limit"]["scope"], scope);
+            assert_eq!(reply["limit"]["period"], period);
+            assert_eq!(reply["limit"]["spent_nanos"], 10 * DOLLAR);
+            let status = status(&state, NOW);
+            let row = id.map_or(&status[scope], |id| &status[scope][id]);
+            assert_eq!(row[period]["priced_nanos"], 5 * DOLLAR);
+            assert_eq!(row[period]["held_nanos"], 4 * DOLLAR);
+            assert_eq!(row[period]["estimated_nanos"], DOLLAR);
+            assert_eq!(row[period]["by_computer"][OWN], amounts(0, 2, 0));
+            assert_eq!(row[period]["by_computer"][PEER], amounts(4, 2, 1));
+            assert_eq!(row[period]["by_computer"][OTHER], amounts(1, 0, 0));
+            assert_eq!(row[period]["reached"], true);
+            state.with_budget_ledger(|ledger, _, _| {
+                assert!(ledger.holds.by_increment("would-cross").is_none())
+            });
+        }
+    }
+}
+
+#[test]
+fn budget_fleet_verdict_counts_stale_totals_whenever_local_mode_permits_checking() {
+    for mode in ["keep_going", "stop"] {
+        let state = tracked_state();
+        limits(
+            &state,
+            json!({"when_unreachable":mode,"overall":{"day_usd":10}}),
+        );
+        let later = NOW + SIX_MINUTES;
+        state.note_fleet_totals_published(later - 1, later - 1);
+        state.note_fleet_totals_read(later);
+        assert!(receive(
+            &state,
+            &record(
+                PEER,
+                NOW,
+                vec![json!({"scope":"overall","day":amounts(10, 0, 0)})]
+            ),
+            later
+        )
+        .unwrap());
+        let status = status(&state, later);
+        assert_eq!(status["computers"][1]["stale"], true);
+        assert_eq!(status["synced_at_ms"], later - 1);
+        let reply = verdict(&state, request("stale-crossing", 1), later);
+        assert_eq!(reply["decision"], "refuse");
+        assert_eq!(reply["limit"]["spent_nanos"], 10 * DOLLAR);
+        assert!(state.flush_budget_mirror().unwrap());
+        assert_eq!(status["overall"]["day"]["priced_nanos"], 10 * DOLLAR);
+    }
+}
+
+#[test]
+fn budget_fleet_excludes_old_periods_independently_and_ignores_own_id() {
+    let state = tracked_state();
+    let older = NOW - 24 * 60 * 60_000;
+    let last_month = older - 24 * 60 * 60_000;
+    let scopes =
+        vec![json!({"scope":"overall", "day":amounts(10, 0, 0), "month":amounts(10, 0, 0)})];
+    assert!(!receive(&state, &record(OWN, NOW, scopes.clone()), NOW).unwrap());
+    assert!(receive(&state, &record(PEER, older, scopes.clone()), NOW).unwrap());
+    assert!(receive(&state, &record(OTHER, last_month, scopes), NOW).unwrap());
+    let status = status(&state, NOW);
+    assert_eq!(status["computers"].as_array().unwrap().len(), 3);
+    assert_eq!(status["computers"][1]["in_period"], false);
+    assert_eq!(status["overall"]["day"]["priced_nanos"], 0);
+    assert_eq!(status["overall"]["month"]["priced_nanos"], 10 * DOLLAR);
+    assert!(status["overall"]["month"]["by_computer"]
+        .get(OTHER)
+        .is_none());
+    limits(&state, json!({"overall":{"day_usd":10,"month_usd":11}}));
+    hold(&verdict(&state, request("fits-both-periods", 1), NOW));
+}
+
+#[test]
+fn budget_fleet_stop_needs_both_recent_operations_and_never_cards_unsynced() {
+    let state = tracked_state();
+    limits(
+        &state,
+        json!({"when_unreachable":"stop", "at_limit":"card", "overall":{"day_usd":9},
+        "sign_in":{"example-sign-in":{"day_usd":10}}}),
+    );
+    state.0.budget.published.write().unwrap().card_capabilities =
+        Some(cards::Capabilities::default());
+    let scopes = vec![
+        json!({"scope":"overall", "day":amounts(2, 0, 0)}),
+        json!({"scope":"sign_in", "id":"example-sign-in", "day":amounts(1, 0, 0)}),
+    ];
+    assert!(receive(&state, &record(PEER, NOW, scopes), NOW).unwrap());
+    let refuse = |id, at| {
+        let reply = verdict(&state, scoped_request(id, 1), at);
+        assert_eq!(reply["decision"], "refuse");
+        assert_eq!(reply["limit"]["scope"], "sign_in");
+        assert_eq!(reply["limit"]["spent_nanos"], DOLLAR);
+        assert_no_acknowledgement(&state, id);
+    };
+    refuse("no-sync", NOW);
+    state.note_fleet_totals_read(NOW);
+    refuse("only-read", NOW);
+    state.note_fleet_totals_published(NOW + 1, NOW + 2);
+    refuse("expired-read", NOW + 60_001);
+    state.note_fleet_totals_read(NOW + 60_001);
+    refuse("expired-write", NOW + 60_003);
+    state.note_fleet_totals_published(NOW + 60_003, NOW + 60_004);
+    let synced = status(&state, NOW + 60_004);
+    assert_eq!(synced["synced_at_ms"], NOW + 60_001);
+    assert_eq!(synced["computers"][0]["written_at_ms"], NOW + 60_003);
+    hold(&verdict(&state, scoped_request("synced", 1), NOW + 60_004));
+}
+
+#[test]
+fn budget_fleet_without_machine_id_keeps_local_totals_and_is_never_synced() {
+    let (state, _) = fixture();
+    state.identify_budget_computer(None);
+    limits(&state, json!({"overall":{"day_usd":10}}));
+    let scopes = vec![json!({"scope":"overall", "day":amounts(9, 0, 0)})];
+    assert!(!receive(&state, &record(PEER, NOW, scopes), NOW).unwrap());
+    assert!(state.fleet_totals_record(NOW).unwrap().is_none());
+    let local = status(&state, NOW);
+    assert_eq!(local["overall"]["day"]["priced_nanos"], PRICE);
+    assert_eq!(local["overall"]["day"]["by_computer"], json!({}));
+    assert_eq!(local["computers"], json!([]));
+    hold(&verdict(&state, request("local-only", 1), NOW));
+    assert!(state.flush_budget_mirror().unwrap());
+    limits(
+        &state,
+        json!({"overall":{"day_usd":10}, "when_unreachable":"stop"}),
+    );
+    state.note_fleet_totals_read(NOW);
+    state.note_fleet_totals_published(NOW, NOW);
+    assert!(status(&state, NOW)["synced_at_ms"].is_null());
+    assert_eq!(
+        verdict(&state, request("missing-id", 1), NOW)["decision"],
+        "refuse"
+    );
+    assert_no_acknowledgement(&state, "missing-id");
+    hold(&verdict(&state, request("free", 0), NOW));
+    limits(&state, json!({"when_unreachable":"stop"}));
+    assert_eq!(
+        verdict(&state, request("no-limit", 1), NOW),
+        json!({"decision":"allow"})
+    );
+}
+
+#[test]
+fn budget_fleet_status_watch_advances_for_changed_remote_status_only() {
+    let state = tracked_state();
+    let mut watch = state.open_budget_watch().unwrap();
+    let before = watch.borrow_and_update().status_revision;
+    let scopes = vec![json!({"scope":"overall", "day":amounts(9, 0, 0)})];
+    let mut remote = record(PEER, NOW, scopes);
+    remote["limits_fingerprint"] = json!(settings_fingerprint(&state));
+    assert!(receive(&state, &remote, NOW).unwrap());
+    assert!(watch.has_changed().unwrap());
+    assert!(watch.borrow_and_update().status_revision > before);
+    assert!(receive(&state, &remote, NOW + 1).unwrap());
+    assert!(!watch.has_changed().unwrap());
+    let current = status(&state, NOW + 1);
+    assert_eq!(current["computers"][1]["limits_match"], true);
+    let older = record(PEER, NOW - 1, vec![json!({"scope":"overall"})]);
+    assert!(!receive(&state, &older, NOW + 1).unwrap());
+    remote["written_at_ms"] = json!(NOW + 2);
+    remote["limits_fingerprint"] = json!("0".repeat(64));
+    assert!(receive(&state, &remote, NOW + 2).unwrap());
+    let mismatched = status(&state, NOW + 2);
+    assert!(watch.has_changed().unwrap());
+    assert_eq!(mismatched["computers"][1]["limits_match"], false);
+    assert_eq!(mismatched["overall"]["day"]["priced_nanos"], 9 * DOLLAR);
+    assert_eq!(watch.borrow_and_update().events_cursor, 0);
+}
+
+#[test]
+fn budget_fleet_record_keeps_configured_scopes_and_nonzero_default_alfonsos() {
+    let state = tracked_state();
+    limits(
+        &state,
+        json!({"overall":{"day_usd":10}, "alfonso_default":{"day_usd":12},
+        "alfonso":{"example-override":{"month_usd":20}}, "project":{"configured":{"day_usd":30}},
+        "sign_in":{"configured":{"month_usd":40}}}),
+    );
+    hold(&verdict(&state, scoped_request("example-work", 2), NOW));
+    let bytes = state.fleet_totals_record(NOW).unwrap().unwrap();
+    let record: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        record["scopes"],
+        json!([
+            {"scope":"overall", "day":amounts(0, 2, 0), "month":amounts(0, 2, 0)},
+            {"scope":"alfonso", "id":"example-agent", "day":amounts(0, 2, 0), "month":amounts(0, 2, 0)},
+            {"scope":"alfonso", "id":"example-override"}, {"scope":"project", "id":"configured"},
+            {"scope":"sign_in", "id":"configured"},
+        ])
+    );
+    let peer = test_state();
+    peer.identify_budget_computer(Some(MachineId::parse(PEER).unwrap()));
+    assert!(peer
+        .receive_fleet_totals(&MachineId::parse(OWN).unwrap(), &bytes, NOW)
+        .unwrap());
+    assert_eq!(
+        status(&state, NOW)["project"]["example-project"]["day"]["held_nanos"],
+        2 * DOLLAR
+    );
+}
+
+#[test]
+fn budget_fleet_decoder_rejects_bad_records_without_changing_totals() {
+    let state = tracked_state();
+    let row = json!({"scope":"overall", "day":amounts(3, 0, 0)});
+    let good = record(PEER, NOW, vec![row.clone()]);
+    assert!(receive(&state, &good, NOW).unwrap());
+    for (field, invalid) in [
+        ("v", json!(2)),
+        ("v", json!("1")),
+        ("unknown", json!(false)),
+        ("limits_fingerprint", json!("not-a-digest")),
+        ("written_at_ms", json!(false)),
+        ("time_zone", json!("Not/An_IANA_Zone")),
+        ("scopes", json!([])),
+        ("scopes", json!([row, row])),
+        ("scopes", json!([{"scope":"overall", "id":null}])),
+        ("scopes", json!([{"scope":"overall", "day":null}])),
+        (
+            "scopes",
+            json!([{"scope":"overall", "day":amounts(0, 0, 0)}]),
+        ),
+        (
+            "scopes",
+            json!([{"scope":"overall", "day":{"priced_nanos":MAX_NANOS + 1, "held_nanos":0, "estimated_nanos":0}}]),
+        ),
+        (
+            "scopes",
+            json!([{"scope":"overall", "day":{"priced_nanos":-1, "held_nanos":0, "estimated_nanos":0}}]),
+        ),
+        (
+            "scopes",
+            json!([{"scope":"overall", "day":{"priced_nanos":1, "held_nanos":0, "estimated_nanos":0, "other":0}}]),
+        ),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = invalid;
+        assert!(receive(&state, &bad, NOW + 1).is_err(), "accepted {bad}");
+    }
+    let bytes = serde_json::to_string(&good).unwrap();
+    let peer = MachineId::parse(PEER).unwrap();
+    let duplicate = format!("{{\"v\":1,{}", &bytes[1..]);
+    assert!(state
+        .receive_fleet_totals(&peer, duplicate.as_bytes(), NOW + 1)
+        .is_err());
+    assert!(state
+        .receive_fleet_totals(&MachineId::parse(OTHER).unwrap(), bytes.as_bytes(), NOW + 1)
+        .is_err());
+    assert!(state
+        .receive_fleet_totals(&peer, &vec![b' '; 64 * 1024], NOW + 1)
+        .is_err());
+    assert_eq!(
+        status(&state, NOW + 1)["overall"]["day"]["priced_nanos"],
+        3 * DOLLAR
+    );
+}
+
+#[test]
+fn budget_fleet_oversize_local_record_requires_a_fresh_publication() {
+    let state = tracked_state();
+    let base = json!({"when_unreachable":"stop", "overall":{"day_usd":10}});
+    let mut large = base.clone();
+    large["project"] = (0..1000)
+        .map(|id| {
+            (
+                format!("project-{id:04}-{}", "x".repeat(40)),
+                json!({"day_usd":2}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    limits(&state, large);
+    state.note_fleet_totals_published(NOW, NOW);
+    state.note_fleet_totals_read(NOW);
+    assert!(state.fleet_totals_record(NOW).unwrap().is_none());
+    limits(&state, base);
+    assert!(state.fleet_totals_record(NOW).unwrap().is_some());
+    assert_eq!(
+        verdict(&state, request("oversize-record", 1), NOW)["decision"],
+        "refuse"
+    );
+    assert_no_acknowledgement(&state, "oversize-record");
+    state.note_fleet_totals_published(NOW, NOW);
+    hold(&verdict(&state, request("record-published", 1), NOW));
+}

@@ -1,0 +1,12 @@
+{
+  "result": {
+    "decision": "refuse",
+    "limit": {
+      "limit_nanos": 12000000000,
+      "period": "day",
+      "resets_at_ms": 1767398400000,
+      "scope": "overall",
+      "spent_nanos": 11000000000
+    }
+  }
+}

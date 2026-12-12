@@ -21,8 +21,11 @@ impl BudgetTimezone {
     }
 
     fn from_system_name(name: Option<&str>) -> Self {
-        name.and_then(|name| name.parse().ok())
-            .map_or(Self::UtcFallback, Self::Local)
+        name.and_then(Self::from_iana).unwrap_or(Self::UtcFallback)
+    }
+
+    pub fn from_iana(name: &str) -> Option<Self> {
+        name.parse().ok().map(Self::Local)
     }
 
     pub const fn zone(self) -> Tz {

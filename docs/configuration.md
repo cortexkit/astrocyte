@@ -85,6 +85,21 @@ the [Pi sessions contract](thalamus-pi-sessions-contract.md). It is enabled
 unless excluded. The new exclusion value adds no config member: existing
 documents and stored generations remain compatible without naming it.
 
+### `spend_limits.when_unreachable`
+
+```jsonc
+"spend_limits": { "when_unreachable": "keep_going" }
+```
+
+**When this computer can't reach the others** controls how spend limits work
+without a current fleet connection. `keep_going` (the default) checks against
+the last known totals for the matching day or month, even if those totals are
+stale. `stop` refuses new paid requests under a limit without asking for
+approval unless this computer has published its totals and read the fleet
+totals within the last 60 seconds. Requests with no applicable limit or a zero
+estimate are unchanged. Until the fleet transport is available, `stop` always
+treats this computer as unsynced.
+
 ## Served quota coverage and pricing
 
 There are no settings for quota providers, pools, model lists, plan prices or

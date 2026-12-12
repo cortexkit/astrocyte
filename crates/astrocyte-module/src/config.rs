@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 mod spend_limits;
 pub(crate) use spend_limits::{decode_stored_spend_limits, MAX_LIMIT_USD};
-pub use spend_limits::{AtLimit, LimitAmount, PeriodLimits, SpendLimits};
+pub use spend_limits::{AtLimit, LimitAmount, PeriodLimits, SpendLimits, WhenUnreachable};
 
 pub use astrocyte_core::store::MODULE_ID as DEFAULT_MODULE_ID;
 

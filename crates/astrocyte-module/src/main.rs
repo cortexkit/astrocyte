@@ -739,7 +739,9 @@ mod managed_settings_tests;
 
 #[async_trait]
 impl ModuleHandler for AstrocyteHandler {
-    async fn on_hello_ack(&self, _ack: &subc_protocol::ModuleHelloAckBody) {
+    async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
+        self.state
+            .identify_budget_computer(ack.machine_id.as_deref().and_then(|id| id.parse().ok()));
         self.state.acknowledge_module_hello();
     }
 

@@ -15,6 +15,7 @@ use super::{now_ms, SharedState, StateStore, StoreFailure};
 
 mod admission;
 mod cards;
+mod fleet;
 mod mirror;
 mod status;
 pub use mirror::BudgetLedger;
@@ -74,6 +75,7 @@ pub(super) fn take_writer_marker(conn: &Connection) -> bool {
 
 struct Published {
     ledger: BudgetLedger,
+    fleet: fleet::FleetTotals,
     matched: MatchedByRequest,
     totals: Option<Arc<BudgetTotals>>,
     zone: BudgetTimezone,
@@ -88,6 +90,7 @@ impl Default for Published {
     fn default() -> Self {
         Self {
             ledger: BudgetLedger::default(),
+            fleet: fleet::FleetTotals::default(),
             matched: MatchedByRequest::default(),
             totals: None,
             zone: BudgetTimezone::system(),

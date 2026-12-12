@@ -108,7 +108,8 @@ fn spend_limits_reads_status_lists_configured_and_spending_scopes() {
         status["overall"]["day"],
         json!({
             "priced_nanos":1_000_000_000, "held_nanos":2_000_000_000_u64, "estimated_nanos":0,
-            "limit_nanos":10_000_000_000_u64, "resets_at_ms":1_767_394_800_000_i64, "reached":false
+            "limit_nanos":10_000_000_000_u64, "resets_at_ms":1_767_394_800_000_i64, "reached":false,
+            "by_computer":{}
         })
     );
     assert_eq!(status["unresolved_unmatched_metered_calls"], 1);

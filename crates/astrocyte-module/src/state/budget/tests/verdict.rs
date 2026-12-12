@@ -3,6 +3,7 @@ use super::*;
 mod aft_spend_samples;
 mod broca_samples;
 mod events;
+mod fleet;
 mod mc_spend_samples;
 mod plexus_samples;
 mod routing_samples;

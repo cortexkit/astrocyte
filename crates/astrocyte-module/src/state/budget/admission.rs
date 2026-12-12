@@ -10,8 +10,11 @@ use cortexkit_role_budget::{
     Period, Scope as WireScope, SpendLimit, Verdict, VerdictRequest, MAX_NANOS,
 };
 
-use super::{cards, mirror::limit_key, BudgetLedger, BudgetPeriods, Published, SharedState};
-use crate::config::{AtLimit, PeriodLimits, SpendLimits};
+use super::{
+    cards, fleet::LocalSpend, mirror::limit_key, BudgetLedger, BudgetPeriods, Published,
+    SharedState,
+};
+use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
 
 impl SharedState {
     pub(crate) fn budget_verdict(
@@ -110,6 +113,13 @@ impl Published {
         // Opening a hold without spending does not need current totals or approval.
         if retry_estimate == 0 {
             return self.grant_increment(request, owner, hold_id, active, now);
+        }
+        if settings.when_unreachable == WhenUnreachable::Stop && !self.fleet.synced(now) {
+            let periods = BudgetPeriods::at(now, self.zone.zone());
+            let spent = periods.map_or(0, |periods| {
+                self.counted_for_unsynced_refusal(first, periods, now)
+            });
+            return Ok(refuse_totals_unsynced(first.wire(periods, spent)));
         }
 
         let totals = self.totals.as_deref().filter(|totals| {
@@ -293,9 +303,11 @@ impl Published {
                 _ => limit.reservation(own_before),
             };
             let projection = project_spend(priced, before, own, own_after);
-            let spent_wire = projection.before_nanos.and_then(wire_amount);
+            let remote = self.fleet.counted(key, limit.wire_period(), totals.periods);
+            let fleet_amount = |local: i128| local.checked_add(remote).and_then(wire_amount);
+            let spent_wire = projection.before_nanos.and_then(fleet_amount);
             let first_spent = *first_spent.get_or_insert(spent_wire.unwrap_or(MAX_NANOS));
-            let after = projection.after_nanos.and_then(wire_amount);
+            let after = projection.after_nanos.and_then(fleet_amount);
             let (Some(spent), Some(after)) = (spent_wire, after) else {
                 return Err(first.wire(periods, first_spent));
             };
@@ -304,6 +316,32 @@ impl Published {
             }
         }
         Ok(crossed)
+    }
+
+    fn counted_for_unsynced_refusal(
+        &self,
+        limit: &ConfiguredLimit,
+        periods: BudgetPeriods,
+        now: i64,
+    ) -> u64 {
+        let Ok(reservations) = self.ledger.holds.reservations(&self.matched, periods, now) else {
+            return MAX_NANOS;
+        };
+        let local = LocalSpend {
+            totals: self.totals.as_deref(),
+            reservations: &reservations,
+            periods,
+        };
+        let local = match limit.period {
+            LimitPeriod::Day => local.day(&limit.scope),
+            LimitPeriod::Month => local.month(&limit.scope),
+        }
+        .as_status()
+        .counted();
+        let remote = self
+            .fleet
+            .counted(&limit.scope, limit.wire_period(), periods);
+        wire_amount(local.saturating_add(remote)).unwrap_or(MAX_NANOS)
     }
 
     fn mint_hold_id(&self, now: i64) -> String {
@@ -325,6 +363,11 @@ fn granted(hold: &Hold) -> Verdict {
     )
 }
 
+fn refuse_totals_unsynced(limit: SpendLimit) -> Verdict {
+    // Set the totals_unsynced reason here once budget/v1 can encode it.
+    Verdict::Refuse { limit }
+}
+
 pub(super) fn wire_amount(amount: i128) -> Option<u64> {
     u64::try_from(amount)
         .ok()
@@ -344,6 +387,13 @@ struct ConfiguredLimit {
 }
 
 impl ConfiguredLimit {
+    fn wire_period(&self) -> Period {
+        match self.period {
+            LimitPeriod::Day => Period::Day,
+            LimitPeriod::Month => Period::Month,
+        }
+    }
+
     fn reservation(&self, spend: ReservedSpend) -> ReservationAmounts {
         match self.period {
             LimitPeriod::Day => spend.day,
