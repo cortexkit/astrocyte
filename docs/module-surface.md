@@ -38,7 +38,7 @@ see [operations](operations.md).
   stops with a non-zero exit, because a panic may have left shared state
   broken. Test: `handler_panic_replies_before_serving_ends_with_nonzero_exit`.
 - A route opened by an approved flow (work that runs for its owner without
-  the owner present) may call exactly these reads: `spend.limits.status`,
+  the owner present) may call exactly these reads: `spend.limits.status`, `spend.limits.media_check`,
   `spend.report`, `spend.subscription.report`, `spend.workclass.report`,
   `spend.ledger.coverage`, `spend.charge.explain`, `spend.reconcile`,
   `spend.multiplier.report`, `spend.multiplier.pace`, `usage.cache.sessions`,
@@ -82,9 +82,10 @@ Test: `every_operation_name_reaches_its_own_handler`.
 
 | Operation | Kind | Request fields (required unless marked `?`) |
 |---|---|---|
-| `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?` |
+ | `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?` |
 | `budget.release` | admission | `hold_id` |
-| `spend.limits.status` | read | none |
+ | `spend.limits.status` | read | none |
+ | `spend.limits.media_check` | read | `agent_id`, `project_id?` |
 | `spend.limits.events` | read | `after?`, `limit?` |
 | `spend.limits.subscribe` | read, watch | none |
 | `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where` |
@@ -1504,13 +1505,15 @@ Samples, generated through the real handler and pinned by test, are in
 
 ### Spend limits
 
-Astrocyte advertises `budget/v1`. Limits count current USD charges for
+Astrocyte advertises `budget/v1` and `budget-media/v1`. Limits count current USD charges for
 `metered_api` calls and counted reservations. Subscription-included calls do not
 count. Periods follow the computer's local time zone, including daylight saving.
 For each scope and period, Astrocyte adds the latest known spend from other
 computers whose period start matches the local one. A different limits
 fingerprint does not exclude spend; each computer enforces its own settings.
-Admission reads memory only. Spend reports and ledger rows remain local.
+Ordinary admission reads memory only. Alfonso media admission also resolves
+the project's current workspace from stored placement facts. Spend reports and
+ledger rows remain local.
 Only reserved module principals may call
 `budget.verdict` and `budget.release`; apps and flows are refused
 `not_permitted`. Bad budget params are refused `malformed`, with the bad
@@ -1525,6 +1528,8 @@ integer USD nanodollars, from 0 to 2^53 − 1. Optional strings are `agent_id`
 (from the spender's daemon route stamp, not its caller's request body),
 `project_id`, `credential_id` (the paying sign-in), `decision_id` (for
 correlation), and `hold_id` (extend an existing hold under a new `request_id`).
+When present, `max_cost_nanos` must be at least `est_cost_nanos`; the maximum
+becomes the amount checked and reserved.
 
 - `{"decision":"allow"}` permits spend without a reservation. When a hold
   is placed or extended, the reply includes `hold_id` and `hold_expires_at_ms`.
@@ -1540,6 +1545,31 @@ correlation), and `hold_id` (extend an existing hold under a new `request_id`).
   and reports degraded health. Retry with the same `request_id` for the card
   outcome. If approved, a positive-estimate retry grants the original terms,
   not any new amount.
+
+For `kind: "media"`, optional `media` describes what is being made:
+`kind` (`image`, `video`, `speech`, `transcription` or `music`), `use`
+(`alfonso` or `stack`), `provider` and `model` (each 1–256 Unicode scalar
+values), and `output` (1–200 Unicode scalar values on one line). `alfonso`
+requires `agent_id` and forbids `hold_id`; no request can extend an Alfonso
+media hold. Stack use, including media requests without `media`, ignores media
+rules. Retries of a media request must keep the original media and both costs;
+a changed member is refused as `malformed`, naming that member.
+
+For Alfonso media, an ordinary refusal always wins. Otherwise a matching media
+ask rule, no matching rule, or a crossed media allowance returns `ask` with
+`rule` and `card_id` (not a `SpendLimit`). `rule` has `scope`, optional scope
+target `id`, `covers` (`media` or one kind), and `mode` (`ask` or `limit`). A
+default ask has `scope: "overall"`, `covers: "media"`, `mode: "ask"` and
+`default: true`. An allowance includes `period`, `limit_nanos`, `spent_nanos`
+and, except for `once`, `resets_at_ms`. An ordinary card uses `pending` if
+the media rules would otherwise allow. One card lists the crossed media and
+ordinary limits. The same request ID replays that card until it is approved
+(`allow` with a hold) or denied (`declined` for a media card, `refuse` for an
+ordinary card). Approval covers only that request; its spend still counts
+toward every applicable limit. If approvals are unavailable when a new card is
+needed, the operation returns `unavailable` without placing a hold or filing a
+card; the spender must not proceed without a verdict. Budget examples are in
+`crates/astrocyte-module/test-vectors/budget-media-v1/`.
 
 A granted placement or extension replays the same hold and its current expiry
 and adds nothing, even if the limit has since been removed. A refusal or an
@@ -1560,7 +1590,8 @@ The age of another computer's record does not decide whether this computer is
 synced. Without the hub, local totals remain available; only `stop` degrades
 health for an unsynced fleet connection.
 
-A zero estimate always allows and never creates a card or crossing event,
+A zero estimate without a positive maximum always allows ordinary and stack
+requests and never creates a card or crossing event,
 even over a limit or before the first reconciliation. It replays an existing
 grant or, if a limit applies, places or reopens a hold with a zero increment.
 If no limit applies, it allows without a hold. Later paid extensions still
@@ -1584,13 +1615,20 @@ recording the event.
 #### Status, events and watch
 
 Local apps, Callosum's paired app and phone routes, and reserved modules such
-as prefrontal may read spend limits. Flows can call only the status read of
-these three operations.
+as prefrontal may read spend limits. Of these operations, flows can call
+`spend.limits.status` and `spend.limits.media_check`.
+
+Media allowance totals count matched Alfonso media usage and its reservations
+on this computer only. Stack use and calls without a matching hold only count
+toward ordinary limits. Fleet totals do not carry media allowance totals.
 
 - `spend.limits.status` returns `status_revision`, `time_zone` (the IANA name in
   use), `at_limit` (`refuse` or `card`), `when_unreachable` (`keep_going` or
   `stop`), `synced_at_ms`, `computers`, `overall`, `alfonso_default`, `alfonso`,
-  `project`, `sign_in`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
+   `project`, `sign_in`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
+   When configured, `media` lists the rules, each as the media verdict's `rule`
+   plus its settings `rule_id`. Allowance rows also include `priced_nanos`,
+   `held_nanos`, `estimated_nanos` and `reached`.
   `synced_at_ms` is the last full sync time (the older of the last successful
   publish and read), or null when either has never succeeded. `computers` has
   entries with `computer`, `this`, `written_at_ms`, `stale`, `limits_match`, and
@@ -1613,6 +1651,15 @@ these three operations.
   `reached` means the amount counted meets the limit or a crossing event has
   already occurred for that period and limit value. `mirror_lag_ms` is the age
   of the oldest unflushed acknowledgement (zero if there is none).
+- `spend.limits.media_check` takes `agent_id` and optional `project_id`.
+  The reply includes `workspace_id` only if a placement resolves, and `media`
+  entries keyed by `image`, `video`, `speech`, `transcription` and `music`.
+  Each entry gives the deciding `mode`, either the deciding `rule_id` or
+  `default: true`, and every matching allowance in `limits` (the same rows as
+  status plus `remaining_nanos`, never negative). `ordinary_limits` lists the
+  applicable overall, Alfonso and project limits, also with remaining spend.
+  Sign-in limits need the credential from the actual verdict and are not
+  listed by this check. The check neither places holds nor requests cards.
 - `spend.limits.events` returns `{rows, through}`. `through` is the newest
   committed cursor, even when nothing is left in retention. Each row has
   `cursor`, `at_ms`, `limit` (the budget/v1 `SpendLimit`), `decision` (`refuse`

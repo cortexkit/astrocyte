@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use astrocyte_core::budget_holds::{
-    store::BudgetCard, Hold, HoldOwner, Increment, ReservationAmounts, ReservedSpend,
+    store::{BudgetCard, CardContext},
+    Hold, HoldOwner, Increment, RequestTerms, ReservationAmounts, ReservedSpend,
 };
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use astrocyte_core::verdict::project_spend;
@@ -11,18 +12,47 @@ use cortexkit_role_budget::{
 };
 
 use super::{
-    cards, fleet::LocalSpend, mirror::limit_key, BudgetLedger, BudgetPeriods, Published,
+    cards, fleet::LocalSpend, media, mirror::limit_key, BudgetLedger, BudgetPeriods, Published,
     SharedState,
 };
 use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
 
+mod media_admission;
+
+type VerdictResult = Result<Verdict, (String, String)>;
+
+fn malformed(field: &str) -> (String, String) {
+    (
+        cortexkit_role_budget::MALFORMED.to_owned(),
+        field.to_owned(),
+    )
+}
+
+fn internal(error: String) -> (String, String) {
+    ("internal".to_owned(), error)
+}
+
 impl SharedState {
     pub(crate) fn budget_verdict(
         &self,
-        request: VerdictRequest,
+        mut request: VerdictRequest,
         spender_module: &str,
         now: i64,
-    ) -> Result<Verdict, String> {
+    ) -> VerdictResult {
+        let mut terms = media::request_terms(&request);
+        let alfonso_media = terms
+            .as_ref()
+            .and_then(RequestTerms::alfonso_kind)
+            .is_some();
+        if alfonso_media {
+            let workspace = self
+                .media_workspace(request.project_id.as_deref(), now)
+                .map_err(internal)?;
+            terms
+                .as_mut()
+                .expect("Alfonso media has request terms")
+                .workspace_id = workspace;
+        }
         let desired = self
             .0
             .desired
@@ -35,7 +65,55 @@ impl SharedState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A competing request must see the grant as soon as its limit check finishes.
-        published.verdict(&desired.config.spend_limits, request, spender_module, now)
+        let settings = &desired.config.spend_limits;
+        if request
+            .hold_id
+            .as_deref()
+            .and_then(|id| published.ledger.holds.by_hold_id(id))
+            .and_then(Hold::placement_terms)
+            .and_then(RequestTerms::alfonso_kind)
+            .is_some()
+        {
+            return Err(malformed("hold_id"));
+        }
+        if let Some(hold) = published.ledger.holds.by_increment(&request.request_id) {
+            if let Some(field) = media::differing_terms(
+                hold.terms(&request.request_id),
+                terms.as_ref(),
+                hold.original_estimate(&request.request_id)
+                    .unwrap_or_default(),
+                request.est_cost_nanos,
+            ) {
+                return Err(malformed(field));
+            }
+            return Ok(granted(hold));
+        }
+        if let Some(card) = published.ledger.active_card(&request.request_id) {
+            if let Some(field) = media::differing_terms(
+                card.media_context.as_ref().map(|context| &context.terms),
+                terms.as_ref(),
+                u64::try_from(card.estimated_nanos).unwrap_or_default(),
+                request.est_cost_nanos,
+            ) {
+                return Err(malformed(field));
+            }
+        }
+        if let Some(maximum) = terms.as_ref().and_then(|terms| terms.max_cost_nanos) {
+            request.est_cost_nanos = maximum;
+        }
+        if alfonso_media {
+            published.media_verdict(
+                settings,
+                request,
+                terms.expect("Alfonso media has request terms"),
+                spender_module,
+                now,
+            )
+        } else {
+            published
+                .verdict(settings, request, terms, spender_module, now)
+                .map_err(internal)
+        }
     }
 
     pub(crate) fn budget_release(&self, hold_id: &str, now: i64) -> bool {
@@ -59,13 +137,10 @@ impl Published {
         &mut self,
         settings: &SpendLimits,
         mut request: VerdictRequest,
+        terms: Option<RequestTerms>,
         spender_module: &str,
         now: i64,
     ) -> Result<Verdict, String> {
-        if let Some(hold) = self.ledger.holds.by_increment(&request.request_id) {
-            return Ok(granted(hold));
-        }
-
         let mut active = self.ledger.active_card(&request.request_id).cloned();
         if settings.at_limit != AtLimit::Card {
             self.card_unavailable = false;
@@ -112,7 +187,7 @@ impl Published {
         let hold_id = existing.map(|hold| hold.hold_id().to_owned());
         // Opening a hold without spending does not need current totals or approval.
         if retry_estimate == 0 {
-            return self.grant_increment(request, owner, hold_id, active, now);
+            return self.grant_increment(request, owner, hold_id, active, terms, now);
         }
         if settings.when_unreachable == WhenUnreachable::Stop && !self.fleet.synced(now) {
             let periods = BudgetPeriods::at(now, self.zone.zone());
@@ -133,8 +208,7 @@ impl Published {
         };
 
         let periods = totals.periods;
-        let projection =
-            self.first_crossing(totals, &limits, existing, &old_sign_ins, &request, now);
+        let projection = self.crossings(totals, &limits, existing, &old_sign_ins, &request, now);
         let placement = existing
             .map_or(request.request_id.as_str(), Hold::request_id)
             .to_owned();
@@ -150,7 +224,7 @@ impl Published {
             Ok(reply)
         };
         let crossing = match projection {
-            Ok(crossing) => crossing,
+            Ok(crossed) => crossed.into_iter().next(),
             Err(limit) => return record(&mut self.ledger, Verdict::Refuse { limit }),
         };
         if let Some(limit) = crossing {
@@ -165,17 +239,8 @@ impl Published {
                 && {
                     let mut cheaper = request.clone();
                     cheaper.est_cost_nanos = retry_estimate;
-                    matches!(
-                        self.first_crossing(
-                            totals,
-                            &limits,
-                            existing,
-                            &old_sign_ins,
-                            &cheaper,
-                            now
-                        ),
-                        Ok(None)
-                    )
+                    self.crossings(totals, &limits, existing, &old_sign_ins, &cheaper, now)
+                        .is_ok_and(|limits| limits.is_empty())
                 };
             if fits {
                 request.est_cost_nanos = retry_estimate;
@@ -196,7 +261,7 @@ impl Published {
                     }
                     Some(_) => return record(&mut self.ledger, Verdict::Refuse { limit }),
                     None => {
-                        let card = cards::new_card(
+                        let mut card = cards::new_card(
                             &request,
                             &owner,
                             placement,
@@ -205,6 +270,13 @@ impl Published {
                             capabilities,
                             now,
                         );
+                        card.media_context = terms.map(|terms| CardContext {
+                            terms,
+                            rule_id: None,
+                            rule: None,
+                            crossed_media: Vec::new(),
+                            crossed_ordinary: Vec::new(),
+                        });
                         let reply = cards::pending(&card, limit);
                         self.ledger.stage_card(card, now);
                         return record(&mut self.ledger, reply);
@@ -212,7 +284,7 @@ impl Published {
                 }
             }
         }
-        self.grant_increment(request, owner, hold_id, active, now)
+        self.grant_increment(request, owner, hold_id, active, terms, now)
     }
 
     fn grant_increment(
@@ -221,10 +293,12 @@ impl Published {
         owner: HoldOwner,
         hold_id: Option<String>,
         active: Option<BudgetCard>,
+        terms: Option<RequestTerms>,
         now: i64,
     ) -> Result<Verdict, String> {
+        let request_id = request.request_id;
         let increment = Increment {
-            request_id: request.request_id,
+            request_id: request_id.clone(),
             estimated_nanos: i64::try_from(request.est_cost_nanos)
                 .map_err(|error| error.to_string())?,
             credential_id: request.credential_id,
@@ -238,6 +312,9 @@ impl Published {
         };
         let reply = granted(hold);
         let placement = hold.request_id().to_owned();
+        if let Some(terms) = terms {
+            self.ledger.holds.set_terms(&request_id, terms);
+        }
         self.ledger.stage_hold(&placement, now);
         if let Some(card) = active {
             self.ledger.abandon_card(card, now);
@@ -245,7 +322,7 @@ impl Published {
         Ok(reply)
     }
 
-    fn first_crossing(
+    fn crossings(
         &self,
         totals: &BudgetTotals,
         limits: &[ConfiguredLimit],
@@ -253,9 +330,9 @@ impl Published {
         old_sign_ins: &BTreeSet<&str>,
         request: &VerdictRequest,
         now: i64,
-    ) -> Result<Option<SpendLimit>, SpendLimit> {
+    ) -> Result<Vec<SpendLimit>, SpendLimit> {
         let Some(first) = limits.first() else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let match_key = existing.map_or(request.request_id.as_str(), Hold::request_id);
         let matched = self.matched.get(match_key).copied().unwrap_or_default();
@@ -285,7 +362,7 @@ impl Published {
         };
 
         let mut first_spent = None;
-        let mut crossed = None;
+        let mut crossed = Vec::new();
         for limit in limits {
             let key = &limit.scope;
             let before = limit.reservation(reservations.get(key).copied().unwrap_or_default());
@@ -311,8 +388,8 @@ impl Published {
             let (Some(spent), Some(after)) = (spent_wire, after) else {
                 return Err(first.wire(periods, first_spent));
             };
-            if after > limit.nanos && crossed.is_none() {
-                crossed = Some(limit.wire(periods, spent));
+            if after > limit.nanos {
+                crossed.push(limit.wire(periods, spent));
             }
         }
         Ok(crossed)

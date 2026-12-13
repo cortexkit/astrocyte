@@ -85,6 +85,7 @@ fn document() -> Value {
                     "alfonso": scope_limits("Alfonso overrides", false),
                     "project": scope_limits("Project limits", true),
                     "sign_in": scope_limits("Sign-in limits", true),
+                    "media": media_rules(),
                     "when_unreachable": {
                         "type": "string",
                         "title": "When this computer can't reach the others",
@@ -114,6 +115,56 @@ fn document() -> Value {
                         }
                     }
                 }
+            }
+        }
+    })
+}
+
+fn media_rules() -> Value {
+    let scope = |name: &str, value: Value| {
+        json!({
+            "type": "object", "additionalProperties": false,
+            "required": [name], "properties": { (name): value }
+        })
+    };
+    let allowance = |period: &str| {
+        let mut properties = json!({
+            "limit": {"type": "number", "minimum": 0, "maximum": config::MAX_LIMIT_USD},
+            "period": {"const": period}
+        });
+        let mut required = vec!["limit", "period"];
+        if period == "once" {
+            properties["since_ms"] = json!({"type": "integer"});
+            required.push("since_ms");
+        }
+        json!({
+            "type": "object", "additionalProperties": false,
+            "required": required, "properties": properties
+        })
+    };
+    json!({
+        "type": "array",
+        "title": "Alfonso media rules",
+        "description": "Ask for approval or set an allowance for media an Alfonso requests.",
+        "x-ck-kind": "json",
+        "x-ck-required": false,
+        "x-ck-apply": "live",
+        "x-ck-layers": ["user"],
+        "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["id", "scope", "kind", "mode"],
+            "properties": {
+                "id": {"type": "string"},
+                "scope": {"oneOf": [
+                    scope("alfonso", json!({"type": "string"})),
+                    scope("project", json!({"type": "string"})),
+                    scope("workspace", json!({"type": "string"})),
+                    scope("overall", json!({"const": true}))
+                ]},
+                "kind": {"enum": ["all", "image", "video", "speech", "transcription", "music"]},
+                "mode": {"oneOf": [
+                    {"const": "ask"}, allowance("day"), allowance("month"), allowance("once")
+                ]}
             }
         }
     })
@@ -287,6 +338,62 @@ fn source(sources: &BTreeMap<String, Layer>, path: &str) -> Layer {
 mod tests {
     mod vectors;
     use super::*;
+
+    #[test]
+    fn media_rules_settings_validate_shape_and_retain_the_committed_rules_on_refusal() {
+        let state = crate::state::test_state();
+        let valid = json!({"id":"first","scope":{"overall":true},"kind":"image",
+            "mode":{"limit":1.129,"period":"once","since_ms":123}});
+        let document = |rules| json!({"spend_limits":{"media":rules}});
+        let accepted = document(vec![valid.clone()]);
+        let ctx = ValidationContext::new(config::DEFAULT_MODULE_ID, None);
+        schema()
+            .review_tuple(&[LayerValue::new(Layer::User, accepted.clone())], &ctx)
+            .unwrap();
+        apply(&state, accepted).unwrap();
+        let committed = state.desired_config();
+        let config::MediaRuleMode::Limit(limit) = &committed.spend_limits.media[0].mode else {
+            panic!("expected a media allowance");
+        };
+        assert_eq!(limit.amount().nanos(), 1_120_000_000);
+
+        let mut bad_rules = vec![vec![valid.clone(), valid.clone()]];
+        for (field, value) in [
+            ("kind", json!("audio")),
+            ("mode", json!("allow")),
+            ("scope", json!({"overall":false})),
+            ("scope", json!({"everyone":true})),
+            ("scope", json!({"overall":true,"project":"other"})),
+            ("scope", json!({"project":"other","extra":0})),
+            ("mode", json!({"limit":1,"period":"once"})),
+            ("mode", json!({"limit":1,"period":"day","since_ms":123})),
+            ("mode", json!({"limit":1,"period":"month","since_ms":123})),
+            ("mode", json!({"limit":1,"period":"week"})),
+            ("mode", json!({"limit":1,"period":"day","extra":0})),
+            ("mode", json!({"limit":-1,"period":"day"})),
+            ("mode", json!({"limit":1_000_000.01,"period":"month"})),
+            ("mode", json!({"limit":"1.00","period":"month"})),
+            ("extra", json!(true)),
+        ] {
+            let mut rule = valid.clone();
+            rule[field] = value;
+            bad_rules.push(vec![rule]);
+        }
+        let mut same_id = valid.clone();
+        same_id["kind"] = json!("video");
+        bad_rules.push(vec![valid.clone(), same_id]);
+        let mut same_target = valid.clone();
+        same_target["id"] = json!("different");
+        bad_rules.push(vec![valid, same_target]);
+        for rules in bad_rules {
+            let desired = document(rules);
+            assert!(
+                apply(&state, desired.clone()).is_err(),
+                "accepted {desired}"
+            );
+            assert_eq!(state.desired_config(), committed);
+        }
+    }
 
     #[test]
     fn managed_config_spend_limits_schema_is_closed_and_checks_dollar_range() {

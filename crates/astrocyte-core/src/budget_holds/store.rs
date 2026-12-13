@@ -2,13 +2,38 @@
 
 use rusqlite::{params, Connection, Transaction};
 
-use super::{checked_add, Hold, HoldIndex, HoldOwner, Increment, MatchedByRequest};
+use super::{checked_add, Hold, HoldIndex, HoldOwner, Increment, MatchedByRequest, RequestTerms};
+use serde::{de::DeserializeOwned, Serialize};
 
 mod mirror;
 pub use mirror::{
     append_event, load_cards, load_events, newest_event_cursor, page_events, save_card, BudgetCard,
-    LimitEvent, LimitKey,
+    CardContext, LimitEvent, LimitKey,
 };
+
+fn encode<T: Serialize>(value: Option<&T>) -> rusqlite::Result<Option<String>> {
+    value
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+fn decode<T: DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<String>>(index)?
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
 
 /// Save one hold and its grants in the caller's write transaction.
 pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
@@ -29,8 +54,8 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
         ],
     )?;
     let mut statement = tx.prepare_cached(
-        "INSERT INTO budget_increment(request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms)
-         VALUES (?1,?2,?3,?4,?5) ON CONFLICT(request_id) DO NOTHING",
+        "INSERT INTO budget_increment(request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms,request_terms)
+         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(request_id) DO NOTHING",
     )?;
     for increment in hold.increments.values() {
         statement.execute(params![
@@ -38,7 +63,8 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
             hold.request_id,
             increment.estimated_nanos,
             increment.credential_id,
-            increment.granted_at_ms
+            increment.granted_at_ms,
+            encode(hold.terms(&increment.request_id))?,
         ])?;
     }
     Ok(())
@@ -66,6 +92,7 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
             last_granted_at_ms: row.get(6)?,
             released_at_ms: row.get(7)?,
             increments: Default::default(),
+            request_terms: Default::default(),
         };
         index
             .by_hold_id
@@ -73,7 +100,7 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
         index.holds.insert(hold.request_id.clone(), hold);
     }
     let mut increments = tx.prepare(
-        "SELECT request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms FROM budget_increment",
+        "SELECT request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms,request_terms FROM budget_increment",
     )?;
     let mut rows = increments.query([])?;
     while let Some(row) = rows.next()? {
@@ -98,6 +125,10 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
         index
             .by_increment
             .insert(increment.request_id.clone(), request_id);
+        if let Some(terms) = decode(row, 5)? {
+            hold.request_terms
+                .insert(increment.request_id.clone(), terms);
+        }
         hold.increments
             .insert(increment.request_id.clone(), increment);
     }
@@ -112,12 +143,59 @@ pub fn save_link(
     owner: &HoldOwner,
     linked_at_ms: i64,
 ) -> rusqlite::Result<()> {
+    save_link_with_terms(tx, event_key, request_id, owner, linked_at_ms, None)
+}
+
+pub fn save_link_with_terms(
+    tx: &Transaction<'_>,
+    event_key: i64,
+    request_id: &str,
+    owner: &HoldOwner,
+    linked_at_ms: i64,
+    terms: Option<&RequestTerms>,
+) -> rusqlite::Result<()> {
+    let media_kind = terms.and_then(RequestTerms::alfonso_kind);
+    let workspace_id = terms.and_then(|terms| terms.workspace_id.as_deref());
     tx.execute(
-        "INSERT INTO budget_event_link(event_id,request_id,agent_id,project_id,credential_id,linked_at_ms)
-         VALUES (?1,?2,?3,?4,?5,?6)",
-        params![event_key, request_id, owner.agent_id, owner.project_id, owner.credential_id, linked_at_ms],
+        "INSERT INTO budget_event_link(event_id,request_id,agent_id,project_id,credential_id,linked_at_ms,media_kind,workspace_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![event_key, request_id, owner.agent_id, owner.project_id, owner.credential_id, linked_at_ms, media_kind, workspace_id],
     )?;
     Ok(())
+}
+
+pub struct MediaCharge {
+    pub at_ms: i64,
+    pub nanos: i64,
+    pub kind: String,
+    pub agent_id: Option<String>,
+    pub project_id: Option<String>,
+    pub workspace_id: Option<String>,
+}
+
+pub fn read_media_charges(conn: &Connection) -> rusqlite::Result<Vec<MediaCharge>> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT COALESCE(e.occurred_at_ms,e.recorded_at_ms),c.charge_nanos,
+                l.media_kind,l.agent_id,l.project_id,l.workspace_id
+         FROM budget_event_link l INDEXED BY budget_event_link_media
+         CROSS JOIN usage_event e ON e.event_key=l.event_id
+         CROSS JOIN measurement m ON m.event_key=e.event_key
+         CROSS JOIN priced_charge c ON {CURRENT_HEAD}
+         WHERE l.media_kind IS NOT NULL AND e.charge_basis='metered_api'
+           AND {PRICEABLE_MEASUREMENT} AND c.outcome='priced' AND c.currency='USD'
+           AND c.charge_basis='metered_api' AND c.charge_nanos IS NOT NULL"
+    ))?;
+    let rows = statement.query_map([], |row| {
+        Ok(MediaCharge {
+            at_ms: row.get(0)?,
+            nanos: row.get(1)?,
+            kind: row.get(2)?,
+            agent_id: row.get(3)?,
+            project_id: row.get(4)?,
+            workspace_id: row.get(5)?,
+        })
+    })?;
+    rows.collect()
 }
 
 // Observations are never priced, so they cannot keep a metered call unresolved.
@@ -198,7 +276,7 @@ pub fn prune(
         holds.execute([request_id])?;
     }
     let links = tx.execute(
-        "DELETE FROM budget_event_link WHERE linked_at_ms<?1",
+        "DELETE FROM budget_event_link WHERE linked_at_ms<?1 AND media_kind IS NULL",
         [previous_month_start_ms],
     )?;
     Ok(links != 0)

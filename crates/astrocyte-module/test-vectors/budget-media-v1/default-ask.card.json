@@ -1,0 +1,62 @@
+{
+  "args_digest": "example-card",
+  "dedup_key": "example-card",
+  "default": "deny",
+  "expires_in_ms": 86400000,
+  "facts": [
+    {
+      "label": "Output",
+      "value": "one 10-second video"
+    },
+    {
+      "label": "Provider",
+      "value": "example-provider"
+    },
+    {
+      "label": "Model",
+      "value": "example-model"
+    },
+    {
+      "label": "Estimated cost",
+      "value": "$1.12"
+    },
+    {
+      "label": "Why approval is needed",
+      "value": "No allowance set."
+    },
+    {
+      "label": "Maximum cost",
+      "value": "$1.68"
+    }
+  ],
+  "kind": "consent",
+  "late_execution": "execute",
+  "material_damage": true,
+  "on_expiry": "deny",
+  "options": [
+    {
+      "effect": "grant",
+      "id": "allow_once",
+      "label": "Allow once"
+    },
+    {
+      "effect": "decline",
+      "id": "deny",
+      "label": "Don't allow"
+    }
+  ],
+  "prompt": "Make one 10-second video for about $1.12, up to $1.68? No allowance set. Allow it once?",
+  "requester_ref": "example-card",
+  "scope": {
+    "agent_id": "example-agent",
+    "limit": "overall",
+    "project_id": "example-project",
+    "request_id": "example-default"
+  },
+  "target": {
+    "kind": "spend",
+    "label": "Spending Tracker"
+  },
+  "title": "Approve media spending",
+  "urgency": "normal"
+}

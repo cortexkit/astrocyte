@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const MAX_LIMIT_USD: u32 = 1_000_000;
 const NANOS_PER_CENT: u32 = 10_000_000;
@@ -42,6 +42,12 @@ pub struct LimitAmount {
 impl LimitAmount {
     pub fn nanos(&self) -> i64 {
         self.nanos
+    }
+
+    fn in_range(&self) -> bool {
+        self.usd
+            .as_f64()
+            .is_some_and(|usd| (0.0..=f64::from(MAX_LIMIT_USD)).contains(&usd))
     }
 }
 
@@ -86,6 +92,90 @@ impl PeriodLimits {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaRule {
+    pub id: String,
+    pub scope: MediaRuleScope,
+    pub kind: MediaRuleKind,
+    pub mode: MediaRuleMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaRuleScope {
+    Alfonso(String),
+    Project(String),
+    Workspace(String),
+    Overall(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaRuleKind {
+    All,
+    Image,
+    Video,
+    Speech,
+    Transcription,
+    Music,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum MediaRuleMode {
+    Ask(AskMode),
+    Limit(MediaAllowance),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskMode {
+    Ask,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "period", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaAllowance {
+    Day { limit: LimitAmount },
+    Month { limit: LimitAmount },
+    Once { limit: LimitAmount, since_ms: i64 },
+}
+
+impl MediaAllowance {
+    pub(crate) fn amount(&self) -> &LimitAmount {
+        match self {
+            Self::Day { limit } | Self::Month { limit } | Self::Once { limit, .. } => limit,
+        }
+    }
+}
+
+fn media_rules<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<MediaRule>, D::Error> {
+    use serde::de::Error as _;
+    let rules = Vec::<MediaRule>::deserialize(input)?;
+    let mut ids = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+    for rule in &rules {
+        if !ids.insert(&rule.id) {
+            return Err(D::Error::custom("duplicate media rule id"));
+        }
+        if !targets.insert((&rule.scope, rule.kind)) {
+            return Err(D::Error::custom("duplicate media rule scope and kind"));
+        }
+        if rule.scope == MediaRuleScope::Overall(false) {
+            return Err(D::Error::custom("media rule scope overall must be true"));
+        }
+        if let MediaRuleMode::Limit(allowance) = &rule.mode {
+            if !allowance.amount().in_range() {
+                return Err(D::Error::custom(
+                    "media allowance is outside the USD limit range",
+                ));
+            }
+        }
+    }
+    Ok(rules)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpendLimits {
@@ -99,6 +189,11 @@ pub struct SpendLimits {
     pub project: BTreeMap<String, PeriodLimits>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sign_in: BTreeMap<String, PeriodLimits>,
+    #[serde(
+        deserialize_with = "media_rules",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub media: Vec<MediaRule>,
     pub at_limit: AtLimit,
     #[serde(skip_serializing_if = "WhenUnreachable::is_default")]
     pub when_unreachable: WhenUnreachable,
@@ -111,6 +206,11 @@ impl SpendLimits {
 
     pub(crate) fn fingerprint(&self) -> String {
         let mut value = serde_json::to_value(self).expect("spend limits serialize to JSON");
+        // Fleet peers compare ordinary limits only. Local media edits must not invalidate their totals.
+        value
+            .as_object_mut()
+            .expect("spend limits are an object")
+            .remove("media");
         value.sort_all_objects();
         let bytes = serde_json::to_vec(&value).expect("JSON values serialize to bytes");
         format!("{:x}", Sha256::digest(bytes))

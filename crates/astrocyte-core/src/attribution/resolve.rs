@@ -426,7 +426,8 @@ impl Resolver {
         })
     }
 
-    fn workspace(
+    /// Resolve the project's placement at the time supplied by the caller.
+    pub fn workspace(
         &mut self,
         conn: &Connection,
         project_id: Option<&str>,

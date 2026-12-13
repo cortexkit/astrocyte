@@ -1,4 +1,6 @@
+use super::{decode, encode, RequestTerms};
 use rusqlite::{params, Connection, Row, Transaction};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LimitKey {
@@ -40,6 +42,16 @@ pub struct BudgetCard {
     pub require_presence: bool,
     pub explain_no_answer: bool,
     pub elicitation_id: Option<String>,
+    pub media_context: Option<CardContext>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct CardContext {
+    pub terms: RequestTerms,
+    pub rule_id: Option<String>,
+    pub rule: Option<serde_json::Value>,
+    pub crossed_media: Vec<serde_json::Value>,
+    pub crossed_ordinary: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,8 +73,8 @@ pub fn save_card(tx: &Transaction<'_>, card: &BudgetCard) -> rusqlite::Result<()
         "INSERT INTO budget_card(card_id,request_id,hold_request_id,scope,scope_id,period_kind,
             period_start_ms,limit_nanos,estimated_nanos,agent_id,project_id,credential_id,created_at_ms,
             sent_state,state,answered_at_ms,hold_id,counted_nanos,require_presence,explain_no_answer,
-            elicitation_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
-            ?17,?18,?19,?20,?21)
+             elicitation_id,media_context) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
+             ?17,?18,?19,?20,?21,?22)
          ON CONFLICT(card_id) DO UPDATE SET sent_state=excluded.sent_state,state=excluded.state,
             answered_at_ms=excluded.answered_at_ms,elicitation_id=excluded.elicitation_id",
     )?.execute(params![
@@ -70,7 +82,8 @@ pub fn save_card(tx: &Transaction<'_>, card: &BudgetCard) -> rusqlite::Result<()
         card.limit.period_kind, card.limit.period_start_ms, card.limit.limit_nanos,
         card.estimated_nanos, card.agent_id, card.project_id, card.credential_id, card.created_at_ms,
         card.sent_state, card.state, card.answered_at_ms, card.hold_id, card.counted_nanos,
-        card.require_presence, card.explain_no_answer, card.elicitation_id,
+         card.require_presence, card.explain_no_answer, card.elicitation_id,
+         encode(card.media_context.as_ref())?,
     ])?;
     Ok(())
 }
@@ -79,7 +92,7 @@ pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
     let mut statement = conn.prepare(
         "SELECT card_id,request_id,hold_request_id,scope,scope_id,period_kind,period_start_ms,limit_nanos,
                 estimated_nanos,agent_id,project_id,credential_id,created_at_ms,sent_state,state,
-                answered_at_ms,hold_id,counted_nanos,require_presence,explain_no_answer,elicitation_id
+                 answered_at_ms,hold_id,counted_nanos,require_presence,explain_no_answer,elicitation_id,media_context
          FROM budget_card",
     )?;
     let rows = statement.query_map([], |row| {
@@ -101,6 +114,7 @@ pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
             require_presence: row.get(18)?,
             explain_no_answer: row.get(19)?,
             elicitation_id: row.get(20)?,
+            media_context: decode(row, 21)?,
         })
     })?;
     rows.collect()

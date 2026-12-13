@@ -16,6 +16,7 @@ use super::{now_ms, SharedState, StateStore, StoreFailure};
 mod admission;
 mod cards;
 mod fleet;
+mod media;
 mod mirror;
 mod status;
 pub use mirror::BudgetLedger;
@@ -77,6 +78,7 @@ struct Published {
     ledger: BudgetLedger,
     fleet: fleet::FleetTotals,
     matched: MatchedByRequest,
+    media_prices: media::Prices,
     totals: Option<Arc<BudgetTotals>>,
     zone: BudgetTimezone,
     detail: Option<String>,
@@ -92,6 +94,7 @@ impl Default for Published {
             ledger: BudgetLedger::default(),
             fleet: fleet::FleetTotals::default(),
             matched: MatchedByRequest::default(),
+            media_prices: media::Prices::default(),
             totals: None,
             zone: BudgetTimezone::system(),
             detail: None,
@@ -173,8 +176,7 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        published.ledger.abandon_all_cards(now);
-        published.card_capabilities = None;
+        published.ledger.abandon_ordinary_cards(now);
         published.card_unavailable = false;
     }
 
@@ -203,7 +205,7 @@ impl SharedState {
         else {
             return Ok(());
         };
-        let owner = self
+        let hold = self
             .0
             .budget
             .published
@@ -212,12 +214,12 @@ impl SharedState {
             .ledger
             .holds
             .by_request(request_id)
-            .map(astrocyte_core::budget_holds::Hold::link_owner);
-        if let Some(owner) = owner {
+            .map(|hold| (hold.link_owner(), hold.placement_terms().cloned()));
+        if let Some((owner, terms)) = hold {
             let event_key = tx
                 .prepare_cached("SELECT event_key FROM usage_event WHERE event_id=?1")?
                 .query_row([&outcome.event_id], |row| row.get(0))?;
-            store::save_link(tx, event_key, request_id, &owner, at)?;
+            store::save_link_with_terms(tx, event_key, request_id, &owner, at, terms.as_ref())?;
         }
         Ok(())
     }
@@ -321,18 +323,22 @@ impl SharedState {
                     Ok((
                         read_priced(conn, periods)?,
                         store::read_matched(conn)?,
+                        store::read_media_charges(conn).map_err(|error| error.to_string())?,
                         store::count_unresolved_unmatched(conn)
                             .map_err(|error| error.to_string())?,
                     ))
                 })
             });
+        let result = result.map(|(totals, matched, charges, unresolved)| {
+            (totals, matched, media::Prices::from(charges), unresolved)
+        });
         let mut published = self
             .0
             .budget
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = result.and_then(|(mut totals, matched, unresolved)| {
+        let result = result.and_then(|(mut totals, matched, prices, unresolved)| {
             totals.reservations =
                 published
                     .ledger
@@ -352,12 +358,13 @@ impl SharedState {
                     now.saturating_sub(EVENT_RETENTION_MS),
                 );
             }
-            Ok((totals, matched, unresolved))
+            Ok((totals, matched, prices, unresolved))
         });
         match result {
-            Ok((totals, matched, unresolved)) => {
+            Ok((totals, matched, prices, unresolved)) => {
                 published.totals = Some(Arc::new(totals));
                 published.matched = matched;
+                published.media_prices = prices;
                 published.zone = zone;
                 published.unresolved_unmatched_metered_calls = unresolved;
                 published.detail = zone.health_detail().map(str::to_owned);

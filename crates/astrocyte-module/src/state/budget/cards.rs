@@ -57,6 +57,24 @@ pub(super) fn new_card(
     capabilities: Capabilities,
     now: i64,
 ) -> BudgetCard {
+    draft(
+        request,
+        owner,
+        placement,
+        (key, limit.spent_nanos),
+        capabilities,
+        now,
+    )
+}
+
+pub(super) fn draft(
+    request: &VerdictRequest,
+    owner: &HoldOwner,
+    placement: String,
+    (key, counted): (LimitKey, u64),
+    capabilities: Capabilities,
+    now: i64,
+) -> BudgetCard {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
     let stamp = SystemTime::now()
@@ -72,7 +90,7 @@ pub(super) fn new_card(
         limit: key,
         estimated_nanos: i64::try_from(request.est_cost_nanos)
             .expect("budget wire amounts fit in i64"),
-        counted_nanos: i64::try_from(limit.spent_nanos).expect("budget wire amounts fit in i64"),
+        counted_nanos: i64::try_from(counted).expect("budget wire amounts fit in i64"),
         agent_id: owner.agent_id.clone(),
         project_id: owner.project_id.clone(),
         credential_id: request.credential_id.clone(),
@@ -83,6 +101,7 @@ pub(super) fn new_card(
         require_presence: capabilities.presence,
         explain_no_answer: capabilities.no_answer,
         elicitation_id: None,
+        media_context: None,
     }
 }
 
@@ -107,7 +126,7 @@ fn usd(nanos: i64) -> String {
     format!("${dollars}.{}", &fraction[..digits])
 }
 
-fn filing(card: &BudgetCard) -> Value {
+pub(super) fn filing(card: &BudgetCard) -> Value {
     // The phone's approval list and its notification show only the prompt, so
     // the prompt itself says which limit was reached and how much more the
     // spend needs. The tracker knows ids, not display names, and the apps
@@ -168,7 +187,101 @@ fn filing(card: &BudgetCard) -> Value {
     if card.explain_no_answer {
         params["no_answer"] = json!("The spend stays blocked while it exceeds the limit.");
     }
+    if super::media::is_alfonso_card(card) {
+        describe_media(card, &mut params);
+    }
     params
+}
+
+fn describe_media(card: &BudgetCard, params: &mut Value) {
+    let context = card
+        .media_context
+        .as_ref()
+        .expect("Alfonso card has media context");
+    let media = context
+        .terms
+        .media
+        .as_ref()
+        .expect("Alfonso card has media details");
+    let estimate =
+        usd(i64::try_from(context.terms.est_cost_nanos).expect("budget wire amounts fit in i64"));
+    let maximum = context
+        .terms
+        .max_cost_nanos
+        .map(|amount| usd(i64::try_from(amount).expect("budget wire amounts fit in i64")));
+    let cost = maximum.as_ref().map_or_else(
+        || format!("about {estimate}"),
+        |maximum| format!("about {estimate}, up to {maximum}"),
+    );
+    let reason = match &context.rule {
+        Some(rule) if rule["default"] == true => "No allowance set.",
+        Some(rule) if rule["mode"] == "ask" => "A media rule requires approval.",
+        Some(_) => "This would exceed a media allowance.",
+        None => "This would exceed a spending limit.",
+    };
+    params["title"] = json!("Approve media spending");
+    params["prompt"] = json!(format!(
+        "Make {} for {cost}? {reason} Allow it once?",
+        media.output
+    ));
+    let mut facts = vec![
+        json!({"label":"Output", "value":media.output}),
+        json!({"label":"Provider", "value":media.provider}),
+        json!({"label":"Model", "value":media.model}),
+        json!({"label":"Estimated cost", "value":estimate}),
+        json!({"label":"Why approval is needed", "value":reason}),
+    ];
+    if let Some(maximum) = maximum {
+        facts.push(json!({"label":"Maximum cost", "value":maximum}));
+    }
+    for (limits, media) in [
+        (&context.crossed_media, true),
+        (&context.crossed_ordinary, false),
+    ] {
+        for limit in limits {
+            let scope = match limit["scope"].as_str() {
+                Some("alfonso") => "Alfonso",
+                Some("project") => "Project",
+                Some("workspace") => "Workspace",
+                Some("sign_in") => "Sign-in",
+                _ => "Overall",
+            };
+            let label = if media {
+                let kind = limit["covers"].as_str().unwrap_or("media");
+                format!("{scope} {kind} allowance")
+            } else {
+                let period = limit["period"].as_str().unwrap_or("spending");
+                format!("{scope} {period} limit")
+            };
+            let cap = usd(limit["limit_nanos"].as_i64().unwrap_or_default());
+            let left = usd(limit["remaining_nanos"].as_i64().unwrap_or_default());
+            facts.push(json!({"label":label, "value":format!("{cap} limit, {left} left")}));
+        }
+    }
+    params["facts"] = json!(facts);
+    let scope = &mut params["scope"];
+    scope["request_id"] = json!(card.request_id);
+    if let Some(project_id) = &card.project_id {
+        scope["project_id"] = json!(project_id);
+    }
+    if let Some(workspace_id) = &context.terms.workspace_id {
+        scope["workspace_id"] = json!(workspace_id);
+    }
+    if let Some(rule) = &context.rule {
+        scope["limit"] = rule["scope"].clone();
+    }
+    if let Some(rule_id) = &context.rule_id {
+        scope["rule_id"] = json!(rule_id);
+    }
+    if !context.crossed_media.is_empty() {
+        scope["crossed_media"] = json!(context.crossed_media);
+    }
+    if !context.crossed_ordinary.is_empty() {
+        scope["crossed_ordinary"] = json!(context.crossed_ordinary);
+    }
+    if card.explain_no_answer {
+        params["no_answer"] = json!("The media request stays blocked without approval.");
+    }
 }
 
 #[derive(Deserialize)]
@@ -291,45 +404,42 @@ async fn recovered(
 }
 
 impl SharedState {
+    fn card_enabled(&self, card: &BudgetCard) -> bool {
+        super::media::is_alfonso_card(card)
+            || self
+                .0
+                .desired
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .config
+                .spend_limits
+                .at_limit
+                == AtLimit::Card
+    }
+
     /// Discover the serving requester capability and recover or poll durable cards.
     /// The serving loop owns and cancels this future when the module stops.
     pub async fn run_budget_cards(&self) {
         let mut consumer = None;
         loop {
-            if self.cards_enabled() {
-                if self.card_tick(&mut consumer).await.is_err() {
-                    consumer = None;
-                    self.publish_card_capabilities(None);
-                }
-            } else {
-                self.publish_card_capabilities(None);
+            // Even with no rules and ordinary limits set to refuse, Alfonso media needs cards.
+            if self.card_tick(&mut consumer).await.is_err() {
                 consumer = None;
+                self.publish_card_capabilities(None);
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
 
-    fn cards_enabled(&self) -> bool {
-        self.0
-            .desired
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .config
-            .spend_limits
-            .at_limit
-            == AtLimit::Card
-    }
-
-    fn publish_card_capabilities(&self, capabilities: Option<Capabilities>) {
-        let enabled = self.cards_enabled();
+    pub(super) fn publish_card_capabilities(&self, capabilities: Option<Capabilities>) {
         let mut published = self
             .0
             .budget
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        published.card_capabilities = capabilities.filter(|_| enabled);
-        if !enabled || capabilities.is_some() {
+        published.card_capabilities = capabilities;
+        if capabilities.is_some() {
             published.card_unavailable = false;
         }
     }
@@ -409,6 +519,9 @@ impl SharedState {
             .ledger
             .durable_pending_cards()
             .filter(|card| {
+                if super::media::is_alfonso_card(card) {
+                    return true;
+                }
                 let start = if card.limit.period_kind == "day" {
                     periods.day.start_ms
                 } else {
@@ -428,7 +541,7 @@ impl SharedState {
         now: i64,
     ) {
         for card in cards {
-            if !self.is_current_card(&card) || !self.cards_enabled() {
+            if !self.is_current_card(&card) || !self.card_enabled(&card) {
                 continue;
             }
             let mut updated = card.clone();
@@ -476,7 +589,7 @@ impl SharedState {
             settle(updated, outcome, now);
             return Ok(());
         }
-        if !self.is_current_card(card) || !self.cards_enabled() {
+        if !self.is_current_card(card) || !self.card_enabled(card) {
             return Ok(());
         }
         let filed: Filed = call(peer, "consent.request", filing(card)).await?;

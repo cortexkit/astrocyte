@@ -1,0 +1,413 @@
+use serde_json::Value;
+
+use super::*;
+use crate::ops::{dispatch_with_clock, OP_LIMITS_MEDIA_CHECK, OP_LIMITS_STATUS, OP_VERDICT};
+
+const AGENT: &str = "example-agent";
+const PROJECT: &str = "example-project";
+const WORKSPACE: &str = "example-workspace";
+const DOLLAR: u64 = 1_000_000_000;
+
+mod vectors;
+
+fn settings(state: &SharedState, limits: Value) {
+    crate::managed_settings::apply(state, json!({"spend_limits": limits})).unwrap();
+}
+
+fn prepared() -> SharedState {
+    let state = test_state();
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    enable_cards(&state);
+    state
+}
+
+fn enable_cards(state: &SharedState) {
+    state.publish_card_capabilities(Some(cards::Capabilities::default()));
+}
+
+fn rule(id: &str, scope: Value, kind: &str, mode: Value) -> Value {
+    json!({"id":id,"scope":scope,"kind":kind,"mode":mode})
+}
+
+fn once(amount: u64, since: i64) -> Value {
+    json!({"limit": amount,"period":"once","since_ms":since})
+}
+
+fn request(id: &str, usage: &str, estimate: u64) -> Value {
+    json!({"request_id": id, "kind": "media", "agent_id": AGENT, "project_id": PROJECT,
+        "est_cost_nanos": estimate, "media": {"kind":"video", "use":usage,
+        "provider":"example-provider", "model":"example-model", "output":"one short video"}})
+}
+
+fn verdict(state: &SharedState, request: Value, now: i64) -> Value {
+    dispatch_with_clock(state, OP_VERDICT, request, || now).unwrap()
+}
+
+fn status(state: &SharedState, now: i64) -> Value {
+    dispatch_with_clock(state, OP_LIMITS_STATUS, json!({}), || now).unwrap()
+}
+
+fn check(state: &SharedState, project: Option<&str>, now: i64) -> Value {
+    dispatch_with_clock(
+        state,
+        OP_LIMITS_MEDIA_CHECK,
+        json!({"agent_id":AGENT,"project_id":project}),
+        || now,
+    )
+    .unwrap()
+}
+
+fn placement(state: &SharedState, id: &str, workspace: &str, since: i64) {
+    state
+        .ordered_write(|tx| {
+            let page = Page {
+                facts: vec![
+                    json!({"fact_id":id,"project_id":PROJECT,"workspace_id":workspace,
+                "effective_from_ms":since,"recorded_at_ms":since}),
+                ],
+                next: None,
+                through: json!(id),
+            };
+            let changed = commit_page(tx, Publisher::Entorhinal, None, &page, since)?;
+            Ok(((), changed))
+        })
+        .unwrap();
+}
+
+fn pushed(state: &SharedState, request: &str, at: i64) -> String {
+    dispatch(state, OP_EVENT_INGEST, json!({
+        "producer":"media-fixture", "producer_ref":request, "budget_request_id":request,
+        "provider":"example-provider", "model":"example-model", "occurred_at_ms":at, "charge_basis":"metered_api",
+        "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
+    })).unwrap()["event_id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn media_rules_scope_beats_kind_and_maximum_is_held() {
+    let state = prepared();
+    settings(
+        &state,
+        json!({"media":[
+            rule("public-video", json!({"overall":true}), "video", json!("ask")),
+            rule("agent-all", json!({"alfonso":AGENT}), "all", once(20, NOW)),
+        ]}),
+    );
+    let mut body = request("video-1", "alfonso", DOLLAR);
+    body["max_cost_nanos"] = json!(2 * DOLLAR);
+    let reply = verdict(&state, body.clone(), NOW);
+    assert_eq!(reply["decision"], "allow");
+    assert!(reply["hold_id"].is_string());
+    assert_eq!(verdict(&state, body, NOW), reply);
+    assert_eq!(status(&state, NOW)["media"][1]["held_nanos"], 2 * DOLLAR);
+    assert_eq!(
+        check(&state, Some(PROJECT), NOW)["media"]["video"]["rule_id"],
+        "agent-all"
+    );
+    state.with_budget_ledger(|ledger, _, _| assert!(ledger.cards().is_empty()));
+}
+
+#[test]
+fn media_rules_ordinary_refusal_wins_and_crossed_project_names_its_rule() {
+    let state = prepared();
+    let rules = json!([
+        rule("agent-all", json!({"alfonso":AGENT}), "all", once(20, NOW)),
+        rule(
+            "project-video",
+            json!({"project":PROJECT}),
+            "video",
+            once(1, NOW)
+        ),
+    ]);
+    settings(&state, json!({"media":rules,"overall":{"day_usd":1}}));
+    let ordinary = verdict(&state, request("ordinary-wins", "alfonso", 2 * DOLLAR), NOW);
+    assert_eq!(ordinary["decision"], "refuse");
+    assert_eq!(ordinary["limit"]["scope"], "overall");
+    assert!(ordinary.get("rule").is_none());
+    state.with_budget_ledger(|ledger, _, _| assert!(ledger.cards().is_empty()));
+    settings(&state, json!({"media":rules}));
+    let reply = verdict(
+        &state,
+        request("project-crossed", "alfonso", 2 * DOLLAR),
+        NOW,
+    );
+    assert_eq!(reply["decision"], "ask");
+    assert_eq!(reply["rule"]["scope"], "project");
+    assert_eq!(reply["rule"]["id"], PROJECT);
+    assert_eq!(reply["rule"]["covers"], "video");
+
+    settings(
+        &state,
+        json!({"media":[rule("project-all", json!({"project":PROJECT}), "all", once(20, NOW))],"overall":{"day_usd":1}}),
+    );
+    let no_bypass = verdict(
+        &state,
+        request("project-cannot-bypass", "alfonso", 2 * DOLLAR),
+        NOW,
+    );
+    assert_eq!(no_bypass["decision"], "refuse");
+    assert_eq!(no_bypass["limit"]["scope"], "overall");
+}
+
+#[test]
+fn media_rules_stack_keeps_ordinary_limits_and_missing_cards_fail_closed() {
+    let state = test_state();
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let params = request("approval-unavailable", "alfonso", DOLLAR);
+    assert_eq!(
+        dispatch_with_clock(&state, OP_VERDICT, params, || NOW),
+        Err((
+            "unavailable".into(),
+            "Media spending approval is unavailable.".into()
+        ))
+    );
+    settings(
+        &state,
+        json!({"media":[rule("everyone",json!({"overall":true}),"all",once(0,NOW))],"overall":{"day_usd":2}}),
+    );
+    let stack = verdict(&state, request("stack-use", "stack", DOLLAR), NOW);
+    assert_eq!(stack["decision"], "allow");
+    assert!(stack["hold_id"].is_string());
+    let mut legacy = request("legacy-use", "stack", 2 * DOLLAR);
+    legacy.as_object_mut().unwrap().remove("media");
+    let legacy = verdict(&state, legacy, NOW);
+    assert_eq!(legacy["decision"], "refuse");
+    assert_eq!(legacy["limit"]["scope"], "overall");
+    assert_eq!(status(&state, NOW)["media"][0]["held_nanos"], 0);
+    state.with_budget_ledger(|ledger, _, _| assert!(ledger.cards().is_empty()));
+}
+
+#[test]
+fn media_rules_workspace_at_verdict_and_check_share_the_deciding_rule() {
+    let state = prepared();
+    settings(
+        &state,
+        json!({"media":[
+            rule("workspace-all", json!({"workspace":WORKSPACE}), "all", once(20,NOW)),
+            rule("workspace-video", json!({"workspace":WORKSPACE}), "video", json!("ask"))
+        ]}),
+    );
+    placement(&state, "old-placement", WORKSPACE, NOW);
+    placement(&state, "future-placement", "other-workspace", NOW + 100);
+    let result = check(&state, Some(PROJECT), NOW);
+    assert_eq!(result["workspace_id"], WORKSPACE);
+    assert_eq!(result["media"]["video"]["rule_id"], "workspace-video");
+    assert_eq!(
+        result["media"]["video"]["limits"][0]["rule_id"],
+        "workspace-all"
+    );
+    let asked = verdict(&state, request("located", "alfonso", DOLLAR), NOW);
+    assert_eq!(
+        asked["rule"],
+        json!({"scope":"workspace","id":WORKSPACE,"covers":"video","mode":"ask"})
+    );
+    for project in [None, Some("unplaced-project")] {
+        let result = check(&state, project, NOW);
+        assert!(result.get("workspace_id").is_none());
+        assert_eq!(result["media"]["video"]["default"], true);
+    }
+    let mut unplaced = request("unplaced", "alfonso", DOLLAR);
+    unplaced["project_id"] = json!("unplaced-project");
+    assert_eq!(verdict(&state, unplaced, NOW)["rule"]["default"], true);
+    assert_eq!(
+        check(&state, Some(PROJECT), NOW + 100)["workspace_id"],
+        "other-workspace"
+    );
+}
+
+#[test]
+fn media_rules_once_counts_only_matched_alfonso_spend_since_creation_across_pruning_and_edits() {
+    let state = prepared();
+    let allowance = |limit, since| rule("once", json!({"overall":true}), "all", once(limit, since));
+    settings(
+        &state,
+        json!({"media":[allowance(30,NOW-10)],"overall":{"month_usd":100}}),
+    );
+    for (id, usage, at, amount) in [
+        ("pre-rule", "alfonso", NOW - 5, 3 * DOLLAR),
+        ("matches-rule", "alfonso", NOW + 1, 5 * DOLLAR),
+        ("stack-priced", "stack", NOW + 1, 7 * DOLLAR),
+    ] {
+        let reply = verdict(&state, request(id, usage, 10 * DOLLAR), at);
+        assert!(reply["hold_id"].is_string(), "{reply}");
+        price_amount(
+            &state,
+            &pushed(&state, id, at),
+            i64::try_from(amount).unwrap(),
+        );
+    }
+    let unmatched = pushed(&state, "no-hold", NOW + 1);
+    price(&state, &unmatched);
+    let unresolved = verdict(
+        &state,
+        request("unresolved-media", "alfonso", 2 * DOLLAR),
+        NOW + 1,
+    );
+    assert_eq!(unresolved["decision"], "allow");
+    pushed(&state, "unresolved-media", NOW + 1);
+    assert!(state.flush_budget_mirror().unwrap());
+    settings(
+        &state,
+        json!({"media":[allowance(8,NOW)],"overall":{"month_usd":100}}),
+    );
+    let future = NOW + 68 * 24 * 60 * 60 * 1_000;
+    state.reconcile_budget_inner(future, zone("UTC"), true);
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    state.reconcile_budget_at(future, zone("UTC"));
+    let totals = &status(&state, future)["media"][0];
+    assert_eq!(totals["priced_nanos"], 5 * DOLLAR);
+    assert_eq!(totals["held_nanos"], 0);
+    assert_eq!(totals["estimated_nanos"], 2 * DOLLAR);
+    assert!(totals.get("resets_at_ms").is_none());
+    let reply = verdict(
+        &state,
+        request("one-off-exhausted", "alfonso", 2 * DOLLAR),
+        future,
+    );
+    assert_eq!(reply["decision"], "ask");
+    assert_eq!(reply["rule"]["spent_nanos"], 7 * DOLLAR);
+    settings(&state, json!({"media":[allowance(10,NOW)]}));
+    let check = check(&state, Some(PROJECT), future);
+    assert_eq!(
+        check["media"]["video"]["limits"][0]["remaining_nanos"],
+        3 * DOLLAR
+    );
+    assert_eq!(
+        verdict(
+            &state,
+            request("amount-edited", "alfonso", 2 * DOLLAR),
+            future
+        )["decision"],
+        "allow"
+    );
+}
+
+#[tokio::test]
+async fn media_rules_default_card_approves_once_and_pins_exact_request_across_reload() {
+    let state = prepared();
+    let mut body = request("approval", "alfonso", DOLLAR);
+    body["max_cost_nanos"] = json!(2 * DOLLAR);
+    let ask = verdict(&state, body.clone(), NOW);
+    assert_eq!(ask["decision"], "ask");
+    assert_eq!(
+        ask["rule"],
+        json!({"scope":"overall", "covers":"media", "mode":"ask", "default":true})
+    );
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    assert_eq!(verdict(&state, body.clone(), NOW), ask);
+    for (path, value, field) in [
+        ("/media/provider", json!("changed-provider"), "media"),
+        ("/media/model", json!("changed-model"), "media"),
+        ("/media/output", json!("another video"), "media"),
+        ("/est_cost_nanos", json!(0), "est_cost_nanos"),
+        ("/max_cost_nanos", json!(3 * DOLLAR), "max_cost_nanos"),
+    ] {
+        let mut changed = body.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert_eq!(
+            dispatch_with_clock(&state, OP_VERDICT, changed, || NOW),
+            Err(("malformed".into(), field.into()))
+        );
+    }
+    settings(
+        &state,
+        json!({"media":[rule("new-rule",json!({"overall":true}),"all",once(0,NOW))]}),
+    );
+    assert_eq!(
+        verdict(&state, body.clone(), NOW),
+        ask,
+        "setting edits do not replace a pending card"
+    );
+    cards::tests::approve_once(&state, ask["card_id"].as_str().unwrap(), NOW).await;
+    let granted = verdict(&state, body.clone(), NOW);
+    assert_eq!(granted["decision"], "allow");
+    assert_eq!(status(&state, NOW)["media"][0]["held_nanos"], 2 * DOLLAR);
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    assert_eq!(verdict(&state, body.clone(), NOW), granted);
+    body["media"]["provider"] = json!("changed-provider");
+    assert_eq!(
+        dispatch_with_clock(&state, OP_VERDICT, body, || NOW),
+        Err(("malformed".into(), "media".into()))
+    );
+}
+
+#[tokio::test]
+async fn media_rules_decline_replays_and_an_ordinary_card_stays_pending_when_media_fits() {
+    let state = prepared();
+    let ask_terms = request("declined-media", "alfonso", DOLLAR);
+    let ask = verdict(&state, ask_terms.clone(), NOW);
+    cards::tests::deny_once(&state, ask["card_id"].as_str().unwrap(), NOW).await;
+    let mut declined = ask.clone();
+    declined["decision"] = json!("declined");
+    assert_eq!(verdict(&state, ask_terms.clone(), NOW), declined);
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    assert_eq!(verdict(&state, ask_terms, NOW), declined);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_request("declined-media").is_none());
+        assert_eq!(ledger.cards().len(), 1);
+    });
+    settings(
+        &state,
+        json!({"media":[rule("allow",json!({"overall":true}),"all",once(5,NOW))],
+        "overall":{"day_usd":0},"at_limit":"card"}),
+    );
+    let ordinary_terms = request("ordinary-card", "alfonso", DOLLAR);
+    let ordinary = verdict(&state, ordinary_terms.clone(), NOW);
+    assert_eq!(ordinary["decision"], "pending");
+    assert!(ordinary.get("rule").is_none());
+    cards::tests::approve_once(&state, ordinary["card_id"].as_str().unwrap(), NOW).await;
+    assert_eq!(verdict(&state, ordinary_terms, NOW)["decision"], "allow");
+    assert_eq!(status(&state, NOW)["media"][0]["held_nanos"], DOLLAR);
+}
+
+#[test]
+fn media_rules_validate_terms_and_forbid_alfonso_hold_extensions_both_ways() {
+    let state = prepared();
+    for (path, value, field) in [
+        ("/kind", json!("model"), "media"),
+        ("/media/kind", json!("unknown"), "media.kind"),
+        ("/media/use", json!("unknown"), "media.use"),
+        ("/media/provider", json!("é".repeat(257)), "media.provider"),
+        ("/media/model", json!(""), "media.model"),
+        ("/media/output", json!("two\nlines"), "media.output"),
+        ("/media/output", json!("two\u{b}lines"), "media.output"),
+    ] {
+        let mut body = request("bad-terms", "alfonso", DOLLAR);
+        *body.pointer_mut(path).unwrap() = value;
+        assert_eq!(
+            dispatch_with_clock(&state, OP_VERDICT, body, || NOW),
+            Err(("malformed".into(), field.into()))
+        );
+    }
+    for (member, value, field) in [
+        ("agent_id", None, "agent_id"),
+        ("max_cost_nanos", Some(json!(1)), "max_cost_nanos"),
+        ("hold_id", Some(json!("ordinary-hold")), "hold_id"),
+    ] {
+        let mut body = request("bad-terms", "alfonso", DOLLAR);
+        if let Some(value) = value {
+            body[member] = value;
+        } else {
+            body.as_object_mut().unwrap().remove(member);
+        }
+        assert_eq!(
+            dispatch_with_clock(&state, OP_VERDICT, body, || NOW),
+            Err(("malformed".into(), field.into()))
+        );
+    }
+    settings(
+        &state,
+        json!({"media":[rule("allow",json!({"overall":true}),"all",once(20,NOW))]}),
+    );
+    let reply = verdict(&state, request("alfonso-hold", "alfonso", DOLLAR), NOW);
+    let mut extension = request("stack-extension", "stack", DOLLAR);
+    extension["hold_id"] = reply["hold_id"].clone();
+    assert_eq!(
+        dispatch_with_clock(&state, OP_VERDICT, extension, || NOW),
+        Err(("malformed".into(), "hold_id".into()))
+    );
+    assert_eq!(status(&state, NOW)["media"][0]["held_nanos"], DOLLAR);
+}

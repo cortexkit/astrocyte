@@ -841,3 +841,11 @@ CREATE INDEX valuation_run_cell_extra ON valuation_run_cell(extra) WHERE extra I
 CREATE INDEX valuation_run_day_extra ON valuation_run_day(extra) WHERE extra IS NOT NULL;
 CREATE INDEX valuation_run_hour_global_extra ON valuation_run_hour_global(extra) WHERE extra IS NOT NULL;
 "#;
+
+pub(in crate::store) const V97: &str = r#"
+ALTER TABLE budget_increment ADD COLUMN request_terms TEXT;
+ALTER TABLE budget_card ADD COLUMN media_context TEXT;
+ALTER TABLE budget_event_link ADD COLUMN media_kind TEXT;
+ALTER TABLE budget_event_link ADD COLUMN workspace_id TEXT;
+CREATE INDEX budget_event_link_media ON budget_event_link(event_id) WHERE media_kind IS NOT NULL;
+"#;

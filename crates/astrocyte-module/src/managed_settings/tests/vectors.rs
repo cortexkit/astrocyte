@@ -18,7 +18,7 @@ fn settings_declaration_vectors_match_served_schema() {
     schema.push(b'\n');
 
     let dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/settings-declaration-v1");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/settings-declaration-v2");
     let mut hashes = String::new();
     for (name, bytes) in [
         ("README.md", std::fs::read(dir.join("README.md")).unwrap()),

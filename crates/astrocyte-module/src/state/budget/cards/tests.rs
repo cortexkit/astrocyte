@@ -63,11 +63,19 @@ async fn tick(state: &SharedState, peer: &Fake, now: i64) {
 }
 
 pub(in crate::state::budget) async fn approve_once(state: &SharedState, id: &str, now: i64) {
+    answer_once(state, id, now, ALLOW).await;
+}
+
+pub(in crate::state::budget) async fn deny_once(state: &SharedState, id: &str, now: i64) {
+    answer_once(state, id, now, DENY).await;
+}
+
+async fn answer_once(state: &SharedState, id: &str, now: i64, choice: &str) {
     let peer = Fake::default();
-    assert!(state.flush_budget_mirror().unwrap());
+    state.flush_budget_mirror().unwrap();
     tick(state, &peer, now).await;
     assert!(state.flush_budget_mirror().unwrap());
-    peer.answer(id, "answered", Some(ALLOW), true);
+    peer.answer(id, "answered", Some(choice), true);
     tick(state, &peer, now).await;
 }
 

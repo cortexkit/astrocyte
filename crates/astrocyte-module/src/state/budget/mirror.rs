@@ -117,11 +117,12 @@ impl BudgetLedger {
         }
     }
 
-    pub(super) fn abandon_all_cards(&mut self, now: i64) {
+    pub(super) fn abandon_ordinary_cards(&mut self, now: i64) {
         let active: Vec<_> = self
             .active_cards
             .values()
             .filter_map(|id| self.cards.get(id))
+            .filter(|card| !super::media::is_alfonso_card(card))
             .cloned()
             .collect();
         for card in active {

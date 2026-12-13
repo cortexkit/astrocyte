@@ -1421,6 +1421,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     {"surface": "management", "name": ops::OP_STEPS_READ, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_STEPS_SUBSCRIBE, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_LIMITS_STATUS, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_LIMITS_MEDIA_CHECK, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_LIMITS_EVENTS, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_LIMITS_SUBSCRIBE, "audience": ["app", "phone"]}
                 ]
@@ -1475,6 +1476,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
             provides: vec![
                 LOG_READ_WATERMARK_V1.to_string(),
                 cortexkit_role_budget::CONTRACT.to_string(),
+                cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
             ],
@@ -3624,6 +3626,21 @@ mod tests {
                 serde_json::from_slice::<Value>(&reply.body).unwrap()["result"],
                 json!({"rows":[],"through":"c0"})
             );
+
+            send(
+                &mut stream,
+                request_frame(
+                    channel,
+                    23,
+                    ops::OP_LIMITS_MEDIA_CHECK,
+                    json!({"agent_id":"example-agent"}),
+                ),
+            )
+            .await;
+            let reply = frame_for(&mut stream, channel, 23).await;
+            assert_eq!(reply.header.ty, FrameType::Response);
+            let check: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(check["result"]["media"]["video"]["default"], true);
         }
 
         bind_as(
@@ -3643,6 +3660,20 @@ mod tests {
             refusal_code_of(&frame_for(&mut stream, 9, 20).await),
             "not_permitted"
         );
+        send(
+            &mut stream,
+            request_frame(
+                9,
+                23,
+                ops::OP_LIMITS_MEDIA_CHECK,
+                json!({"agent_id":"example-agent"}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            refusal_code_of(&frame_for(&mut stream, 9, 23).await),
+            "not_permitted"
+        );
 
         send(
             &mut stream,
@@ -3653,12 +3684,17 @@ mod tests {
             frame_for(&mut stream, 0, 10).await.header.ty,
             FrameType::Response
         );
-        for (method, expected) in [
-            ("spend.limits.status", FrameType::Response),
-            ("spend.limits.events", FrameType::Error),
-            ("spend.limits.subscribe", FrameType::Error),
+        for (method, params, expected) in [
+            ("spend.limits.status", json!({}), FrameType::Response),
+            (
+                ops::OP_LIMITS_MEDIA_CHECK,
+                json!({"agent_id":"example-agent"}),
+                FrameType::Response,
+            ),
+            ("spend.limits.events", json!({}), FrameType::Error),
+            ("spend.limits.subscribe", json!({}), FrameType::Error),
         ] {
-            send(&mut stream, request_frame(10, 20, method, json!({}))).await;
+            send(&mut stream, request_frame(10, 20, method, params)).await;
             let reply = frame_for(&mut stream, 10, 20).await;
             assert_eq!(reply.header.ty, expected, "{method}");
             if expected == FrameType::Error {
@@ -3707,6 +3743,7 @@ mod tests {
             .unwrap();
         for name in [
             ops::OP_LIMITS_STATUS,
+            ops::OP_LIMITS_MEDIA_CHECK,
             ops::OP_LIMITS_EVENTS,
             ops::OP_LIMITS_SUBSCRIBE,
         ] {
@@ -3743,6 +3780,7 @@ mod tests {
             json!([
                 "log-read-watermark/v1",
                 "budget/v1",
+                "budget-media/v1",
                 "bind-no-project/v1",
                 "flow-scopes/v1"
             ])

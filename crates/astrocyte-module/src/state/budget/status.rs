@@ -45,6 +45,8 @@ pub(super) struct StatusBody {
     alfonso: BTreeMap<String, StatusRow>,
     project: BTreeMap<String, StatusRow>,
     sign_in: BTreeMap<String, StatusRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    media: Vec<Value>,
     unresolved_unmatched_metered_calls: i64,
     mirror_lag_ms: i64,
 }
@@ -100,6 +102,131 @@ enum LimitSource {
 }
 
 impl SharedState {
+    pub(crate) fn read_media_check(
+        &self,
+        agent: String,
+        project: Option<String>,
+        now: i64,
+    ) -> Result<Value, String> {
+        use super::media;
+        use astrocyte_core::budget_holds::HoldOwner;
+        use serde_json::json;
+
+        let workspace = self.media_workspace(project.as_deref(), now)?;
+        let owner = HoldOwner {
+            agent_id: Some(agent.clone()),
+            project_id: project.clone(),
+            credential_id: None,
+        };
+        let desired = self
+            .0
+            .desired
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let published = self
+            .0
+            .budget
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let settings = &desired.config.spend_limits;
+        let periods = BudgetPeriods::at(now, published.zone.zone())
+            .ok_or("could not resolve spend limit periods")?;
+        let mut decisions = serde_json::Map::new();
+        for kind in media::KINDS.map(media::kind_name) {
+            let rules = media::matching(&settings.media, &owner, workspace.as_deref(), kind);
+            let deciding = rules.first();
+            let limits = rules
+                .iter()
+                .filter(|rule| matches!(rule.mode, crate::config::MediaRuleMode::Limit(_)))
+                .map(|rule| {
+                    let row = published.media_row(rule, periods, now)?;
+                    let mut value = json!(row);
+                    value["remaining_nanos"] = json!(row.remaining());
+                    Ok(value)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let mut decision = json!({"limits": limits, "mode": "ask"});
+            if let Some(rule) = deciding {
+                decision["rule_id"] = json!(rule.id);
+                if matches!(rule.mode, crate::config::MediaRuleMode::Limit(_)) {
+                    decision["mode"] = json!("limit");
+                }
+            } else {
+                decision["default"] = json!(true);
+            }
+            decisions.insert(kind.into(), decision);
+        }
+
+        let reservations = published
+            .ledger
+            .holds
+            .reservations(&published.matched, periods, now)?;
+        let local = LocalSpend {
+            totals: published.totals.as_deref(),
+            reservations: &reservations,
+            periods,
+        };
+        let rows = RowSpend {
+            local: &local,
+            ledger: &published.ledger,
+            fleet: &published.fleet,
+        };
+        let alfonso = rows.row(
+            &Scope::Alfonso(agent.clone()),
+            settings
+                .alfonso
+                .get(&agent)
+                .map(EffectiveLimits::from)
+                .unwrap_or_default(),
+            Some(EffectiveLimits::from(&settings.alfonso_default)),
+        );
+        let overall = rows.row(
+            &Scope::Overall,
+            EffectiveLimits::from(&settings.overall),
+            None,
+        );
+        let mut ordinary = Vec::new();
+        let mut add = |scope: &str, id: Option<&str>, row: StatusRow| {
+            for (period, row) in [("day", row.day), ("month", row.month)] {
+                if let Some(cap) = row.limit_nanos {
+                    let remaining = if row.reached {
+                        0
+                    } else {
+                        cap.saturating_sub(wire_amount(row.totals.counted()).unwrap_or(MAX_NANOS))
+                    };
+                    let mut value = json!(row);
+                    value["period"] = json!(period);
+                    value["scope"] = json!(scope);
+                    if let Some(id) = id {
+                        value["id"] = json!(id);
+                    }
+                    value["remaining_nanos"] = json!(remaining);
+                    ordinary.push(value);
+                }
+            }
+        };
+        add("alfonso", Some(&agent), alfonso);
+        if let Some(project) = &project {
+            let caps = settings
+                .project
+                .get(project)
+                .map(EffectiveLimits::from)
+                .unwrap_or_default();
+            add(
+                "project",
+                Some(project),
+                rows.row(&Scope::Project(project.clone()), caps, None),
+            );
+        }
+        add("overall", None, overall);
+        let mut reply = json!({"media": decisions, "ordinary_limits": ordinary});
+        if let Some(workspace) = workspace {
+            reply["workspace_id"] = json!(workspace);
+        }
+        Ok(reply)
+    }
+
     pub(crate) fn read_budget_status(&self, now: i64) -> Result<Value, String> {
         let (status_revision, body) = self.refresh_budget_status(now)?;
         #[derive(Serialize)]
@@ -218,6 +345,14 @@ impl Published {
             alfonso: BTreeMap::new(),
             project: BTreeMap::new(),
             sign_in: BTreeMap::new(),
+            media: settings
+                .media
+                .iter()
+                .map(|rule| {
+                    self.media_row(rule, periods, now)
+                        .map(|row| serde_json::json!(row))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
             unresolved_unmatched_metered_calls: self.unresolved_unmatched_metered_calls,
             mirror_lag_ms: self.ledger.mirror_lag_ms(now),
         };

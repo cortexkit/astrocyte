@@ -1,5 +1,6 @@
 //! Granted spend estimates, keyed by their placement request and increment ids.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::budget_periods::{BudgetPeriods, PeriodBounds};
@@ -25,6 +26,32 @@ pub struct Increment {
     pub granted_at_ms: i64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct MediaDetails {
+    pub kind: String,
+    #[serde(rename = "use")]
+    pub usage: String,
+    pub provider: String,
+    pub model: String,
+    pub output: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct RequestTerms {
+    pub media: Option<MediaDetails>,
+    pub est_cost_nanos: u64,
+    pub max_cost_nanos: Option<u64>,
+    pub workspace_id: Option<String>,
+}
+
+impl RequestTerms {
+    pub fn alfonso_kind(&self) -> Option<&str> {
+        self.media
+            .as_ref()
+            .and_then(|media| (media.usage == "alfonso").then_some(media.kind.as_str()))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hold {
     request_id: String,
@@ -35,6 +62,7 @@ pub struct Hold {
     last_granted_at_ms: i64,
     released_at_ms: Option<i64>,
     increments: BTreeMap<String, Increment>,
+    request_terms: BTreeMap<String, RequestTerms>,
 }
 
 impl Hold {
@@ -48,6 +76,24 @@ impl Hold {
 
     pub fn owner(&self) -> &HoldOwner {
         &self.owner
+    }
+
+    pub fn terms(&self, request_id: &str) -> Option<&RequestTerms> {
+        self.request_terms.get(request_id)
+    }
+
+    pub fn placement_terms(&self) -> Option<&RequestTerms> {
+        self.terms(self.request_id())
+    }
+
+    pub fn original_estimate(&self, request_id: &str) -> Option<u64> {
+        self.increments
+            .get(request_id)
+            .and_then(|grant| grant.estimated_nanos.try_into().ok())
+    }
+
+    pub fn placed_at_ms(&self) -> i64 {
+        self.placed_at_ms
     }
 
     pub fn link_owner(&self) -> HoldOwner {
@@ -183,6 +229,7 @@ impl HoldIndex {
             .or_insert_with(|| Hold {
                 latest_credential_id: increment.credential_id.clone(),
                 increments: BTreeMap::from([(request_id.clone(), increment)]),
+                request_terms: BTreeMap::new(),
                 request_id,
                 hold_id,
                 owner,
@@ -222,6 +269,23 @@ impl HoldIndex {
         Some(hold)
     }
 
+    pub fn set_terms(&mut self, request_id: &str, terms: RequestTerms) {
+        let placement = &self.by_increment[request_id];
+        self.holds
+            .get_mut(placement)
+            .expect("indexed hold exists")
+            .request_terms
+            .insert(request_id.to_owned(), terms);
+    }
+
+    pub fn media_holds(&self) -> impl Iterator<Item = &Hold> {
+        self.holds.values().filter(|hold| {
+            hold.placement_terms()
+                .and_then(RequestTerms::alfonso_kind)
+                .is_some()
+        })
+    }
+
     pub fn remove(&mut self, request_id: &str) -> Option<Hold> {
         let hold = self.holds.remove(request_id)?;
         self.by_hold_id.remove(&hold.hold_id);
@@ -244,6 +308,16 @@ impl HoldIndex {
                 continue;
             }
             let spend = matched.get(request_id).copied().unwrap_or_default();
+            // An unresolved Alfonso media call can still count toward a one-off rule.
+            if hold
+                .placement_terms()
+                .and_then(RequestTerms::alfonso_kind)
+                .is_some()
+                && spend.earliest_unresolved_ms.is_some()
+                && hold.reservation(spend)? > 0
+            {
+                continue;
+            }
             if hold.counted(spend, periods, now)? == ReservedSpend::default() {
                 prunable.push(request_id.clone());
             }

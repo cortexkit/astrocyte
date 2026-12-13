@@ -347,6 +347,7 @@ fn card(at: i64) -> BudgetCard {
         require_presence: false,
         explain_no_answer: false,
         elicitation_id: None,
+        media_context: None,
     }
 }
 

@@ -1,0 +1,137 @@
+{
+  "alfonso": {
+    "example-agent": {
+      "day": {
+        "by_computer": {},
+        "estimated_nanos": 0,
+        "held_nanos": 1680000000,
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1767398400000,
+        "source": "none"
+      },
+      "month": {
+        "by_computer": {},
+        "estimated_nanos": 0,
+        "held_nanos": 1680000000,
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1769904000000,
+        "source": "none"
+      }
+    }
+  },
+  "alfonso_default": {},
+  "at_limit": "refuse",
+  "computers": [],
+  "media": [
+    {
+      "covers": "video",
+      "estimated_nanos": 0,
+      "held_nanos": 1680000000,
+      "id": "example-agent",
+      "limit_nanos": 2000000000,
+      "mode": "limit",
+      "period": "once",
+      "priced_nanos": 0,
+      "reached": false,
+      "rule_id": "agent-videos",
+      "scope": "alfonso",
+      "spent_nanos": 1680000000
+    },
+    {
+      "covers": "media",
+      "estimated_nanos": 0,
+      "held_nanos": 1680000000,
+      "id": "example-project",
+      "limit_nanos": 3000000000,
+      "mode": "limit",
+      "period": "month",
+      "priced_nanos": 0,
+      "reached": false,
+      "resets_at_ms": 1769904000000,
+      "rule_id": "project-media",
+      "scope": "project",
+      "spent_nanos": 1680000000
+    },
+    {
+      "covers": "image",
+      "estimated_nanos": 0,
+      "held_nanos": 0,
+      "id": "example-workspace",
+      "limit_nanos": 6000000000,
+      "mode": "limit",
+      "period": "day",
+      "priced_nanos": 0,
+      "reached": false,
+      "resets_at_ms": 1767398400000,
+      "rule_id": "workspace-images",
+      "scope": "workspace",
+      "spent_nanos": 0
+    },
+    {
+      "covers": "speech",
+      "mode": "ask",
+      "rule_id": "speech",
+      "scope": "overall"
+    },
+    {
+      "covers": "transcription",
+      "mode": "ask",
+      "rule_id": "transcription",
+      "scope": "overall"
+    },
+    {
+      "covers": "music",
+      "mode": "ask",
+      "rule_id": "music",
+      "scope": "overall"
+    }
+  ],
+  "mirror_lag_ms": 0,
+  "overall": {
+    "day": {
+      "by_computer": {},
+      "estimated_nanos": 0,
+      "held_nanos": 1680000000,
+      "priced_nanos": 0,
+      "reached": false,
+      "resets_at_ms": 1767398400000
+    },
+    "month": {
+      "by_computer": {},
+      "estimated_nanos": 0,
+      "held_nanos": 1680000000,
+      "limit_nanos": 100000000000,
+      "priced_nanos": 0,
+      "reached": false,
+      "resets_at_ms": 1769904000000
+    }
+  },
+  "project": {
+    "example-project": {
+      "day": {
+        "by_computer": {},
+        "estimated_nanos": 0,
+        "held_nanos": 1680000000,
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1767398400000
+      },
+      "month": {
+        "by_computer": {},
+        "estimated_nanos": 0,
+        "held_nanos": 1680000000,
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1769904000000
+      }
+    }
+  },
+  "sign_in": {},
+  "status_revision": 1767340800000,
+  "synced_at_ms": null,
+  "time_zone": "UTC",
+  "unresolved_unmatched_metered_calls": 0,
+  "when_unreachable": "keep_going"
+}

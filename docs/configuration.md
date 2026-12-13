@@ -102,8 +102,37 @@ local totals are still served. An unsynced connection degrades health only in
 `stop` mode. Changing to `stop` makes the setting stricter; the settings
 declaration orders `keep_going` before `stop` and marks it `raise_only`.
 
+### `spend_limits.media`
+
+```jsonc
+"spend_limits": {
+  "media": [
+    {"id":"video-review", "scope":{"overall":true}, "kind":"video", "mode":"ask"},
+    {"id":"agent-allowance", "scope":{"alfonso":"example-agent"}, "kind":"all",
+     "mode":{"limit":20.00, "period":"once", "since_ms":1797200000000}}
+  ]
+}
+```
+
+These live user settings apply to media requested by Alfonsos, not to the
+stack's own voice, dictation or calls. `scope` has exactly one member:
+`alfonso`, `project`, `workspace` (each with its ID), or `overall: true`.
+`kind` is `all`, `image`, `video`, `speech`, `transcription` or `music`.
+Rule IDs and scope-target/kind pairs must be unique. Invalid settings leave
+the previous configuration in effect.
+
+The most specific matching rule decides whether to ask or try an allowance:
+Alfonso, project, workspace, then overall; at the same scope a specific kind
+beats `all`. With no rule, ask each time. Allowances use the same USD numeric
+amounts as ordinary limits ($0–$1,000,000, rounded down to cents). Day and
+month use local calendar boundaries. `once` requires `since_ms`, has no reset,
+and keeps its prior spend when only the amount changes. Other periods refuse
+`since_ms`. Every matching allowance and every applicable ordinary limit still
+counts the request. Media allowance totals are local to this computer; ordinary
+limit totals still include the fleet.
+
 The full declared settings schema is pinned in
-`crates/astrocyte-module/test-vectors/settings-declaration-v1/`.
+`crates/astrocyte-module/test-vectors/settings-declaration-v2/`.
 
 ## Served quota coverage and pricing
 

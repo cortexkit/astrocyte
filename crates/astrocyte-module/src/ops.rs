@@ -24,6 +24,7 @@ use crate::state::{now_ms, SharedState};
 pub const OP_VERDICT: &str = "budget.verdict";
 pub const OP_BUDGET_RELEASE: &str = "budget.release";
 pub const OP_LIMITS_STATUS: &str = "spend.limits.status";
+pub const OP_LIMITS_MEDIA_CHECK: &str = "spend.limits.media_check";
 pub const OP_LIMITS_EVENTS: &str = "spend.limits.events";
 pub const OP_LIMITS_SUBSCRIBE: &str = "spend.limits.subscribe";
 const _: () = assert!(same_str(OP_VERDICT, cortexkit_role_budget::VERDICT));
@@ -36,7 +37,7 @@ pub fn is_budget_operation(name: &str) -> bool {
 pub fn is_spend_limits_read(name: &str) -> bool {
     matches!(
         name,
-        OP_LIMITS_STATUS | OP_LIMITS_EVENTS | OP_LIMITS_SUBSCRIBE
+        OP_LIMITS_STATUS | OP_LIMITS_MEDIA_CHECK | OP_LIMITS_EVENTS | OP_LIMITS_SUBSCRIBE
     )
 }
 
@@ -125,10 +126,11 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 32] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 33] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
     OP_LIMITS_STATUS,
+    OP_LIMITS_MEDIA_CHECK,
     OP_LIMITS_EVENTS,
     OP_LIMITS_SUBSCRIBE,
     OP_REPORT,
@@ -163,8 +165,9 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 32] = [
 /// Reads admitted on a flow's route, shared by the manifest and serving checks.
 /// The live step feed and log watermark remain unavailable to flows, and the
 /// run reads still require a principal allowed by `step_feed::may_read_feed`.
-pub const FLOW_OPERATION_NAMES: [&str; 14] = [
+pub const FLOW_OPERATION_NAMES: [&str; 15] = [
     OP_LIMITS_STATUS,
+    OP_LIMITS_MEDIA_CHECK,
     OP_REPORT,
     OP_SUBSCRIPTION_REPORT,
     OP_WORKCLASS_REPORT,
@@ -230,11 +233,19 @@ fn operation_params_schema(name: &str) -> Value {
                 "request_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+(?![\\s\\S])"},
                 "kind": {"enum": ["model", "media", "search", "connector", "embedding"]},
                 "est_cost_nanos": {"type": "integer", "minimum": 0, "maximum": MAX_NANOS},
+                "max_cost_nanos": {"type": "integer", "minimum": 0, "maximum": MAX_NANOS},
                 "agent_id": string,
                 "project_id": string,
                 "credential_id": string,
                 "decision_id": string,
                 "hold_id": string,
+                "media": closed_object(&["kind", "use", "provider", "model", "output"], json!({
+                    "kind": {"enum": ["image", "video", "speech", "transcription", "music"]},
+                    "use": {"enum": ["alfonso", "stack"]},
+                    "provider": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "model": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "output": {"type": "string", "minLength": 1, "maxLength": 200},
+                })),
             }),
         ),
         OP_BUDGET_RELEASE => closed_object(&["hold_id"], json!({"hold_id": string})),
@@ -427,6 +438,10 @@ fn operation_params_schema(name: &str) -> Value {
         OP_LIMITS_EVENTS => closed_object(
             &[],
             json!({"after": optional_string, "limit": optional_u32}),
+        ),
+        OP_LIMITS_MEDIA_CHECK => closed_object(
+            &["agent_id"],
+            json!({"agent_id": string, "project_id": optional_string}),
         ),
         OP_RUNS_LIST => runs_list_params_schema(i64_value, optional_u32, string, optional_string),
         OP_RUNS_ROWS => closed_object(
@@ -697,6 +712,7 @@ pub(crate) fn dispatch_with_clock(
         OP_VERDICT => op_verdict(state, &params, "unknown", clock),
         OP_BUDGET_RELEASE => op_budget_release(state, params, clock),
         OP_LIMITS_STATUS => crate::spend_limits_feed::status(state, params, clock),
+        OP_LIMITS_MEDIA_CHECK => op_media_check(state, params, clock),
         OP_LIMITS_EVENTS => crate::spend_limits_feed::events(state, params),
         OP_LIMITS_SUBSCRIBE => crate::spend_limits_feed::dispatch_subscribe(params),
         OP_REPORT => op_report(state, params, clock),
@@ -1040,11 +1056,7 @@ fn op_verdict(
 ) -> OpResult {
     let outcome = validate_verdict_request(params)
         .map_err(|error| (error.code.to_owned(), error.field))
-        .and_then(|request| {
-            state
-                .budget_verdict(request, spender_module, clock())
-                .map_err(|error| ("internal".to_owned(), error))
-        });
+        .and_then(|request| state.budget_verdict(request, spender_module, clock()));
     // A spender that gets no verdict proceeds as if the tracker were down, so
     // without this line neither the spending module's log nor this one says
     // why it got no verdict. Verdicts that are
@@ -1072,6 +1084,20 @@ fn op_budget_release(state: &SharedState, params: Value, clock: impl FnOnce() ->
     Ok(json!(ReleaseReply::new(
         state.budget_release(&request.hold_id, clock())
     )))
+}
+
+fn op_media_check(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        agent_id: String,
+        project_id: Option<String>,
+    }
+    let request: Request = serde_json::from_value(params)
+        .map_err(|error| ("malformed".into(), format!("media check params: {error}")))?;
+    state
+        .read_media_check(request.agent_id, request.project_id, clock())
+        .map_err(|error| ("internal".into(), error))
 }
 
 fn op_report(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
@@ -1974,7 +2000,7 @@ mod tests {
     #[test]
     fn every_operation_name_reaches_its_own_handler() {
         // Each operation is paired with the marker its own handler writes.
-        const ROUTES: [(&str, &str); 30] = HANDLER_MARKERS;
+        const ROUTES: [(&str, &str); 31] = HANDLER_MARKERS;
 
         // The markers only discriminate while none of them is a prefix of
         // another: three of these begin with the word "subscription", and if
@@ -2045,8 +2071,9 @@ mod tests {
     /// request-decoding error. A refusal with code `malformed` and a message
     /// starting with that literal came from the decoder; any other answer
     /// means the decoder accepted the params.
-    const HANDLER_MARKERS: [(&str, &str); 30] = [
+    const HANDLER_MARKERS: [(&str, &str); 31] = [
         (OP_LIMITS_STATUS, "limits status params: "),
+        (OP_LIMITS_MEDIA_CHECK, "media check params: "),
         (OP_LIMITS_EVENTS, "limits events params: "),
         (OP_LIMITS_SUBSCRIBE, "limits subscribe params: "),
         (OP_REPORT, "report params: "),
@@ -2112,6 +2139,9 @@ mod tests {
                     json!({"request_id":"minimal", "kind":"model", "est_cost_nanos":0}),
                     json!({"request_id":"x".repeat(128), "kind":"connector", "est_cost_nanos":MAX_NANOS,
                         "agent_id":"agent", "project_id":"project", "credential_id":"sign-in", "decision_id":"route", "hold_id":"hold"}),
+                    json!({"request_id":"example-stack", "kind":"media", "est_cost_nanos":0,
+                        "max_cost_nanos":1, "media":{"kind":"speech", "use":"stack",
+                            "provider":"example-provider", "model":"example-model", "output":"one greeting"}}),
                 ],
                 json!({"request_id":"newline\n", "kind":"model", "est_cost_nanos":0}),
             ),
@@ -2121,6 +2151,14 @@ mod tests {
                 json!({"hold_id": null}),
             ),
             sample(OP_LIMITS_STATUS, vec![json!({})], json!({"unknown":1})),
+            sample(
+                OP_LIMITS_MEDIA_CHECK,
+                vec![
+                    json!({"agent_id":"example-agent"}),
+                    json!({"agent_id":"example-agent","project_id":"example-project"}),
+                ],
+                json!({"project_id":"example-project"}),
+            ),
             sample(OP_LIMITS_SUBSCRIBE, vec![json!({})], json!({"unknown":1})),
             sample(
                 OP_LIMITS_EVENTS,

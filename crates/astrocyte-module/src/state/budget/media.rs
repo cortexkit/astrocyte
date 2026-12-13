@@ -1,0 +1,344 @@
+use std::collections::BTreeMap;
+
+use astrocyte_core::budget_holds::{
+    store::{BudgetCard, MediaCharge},
+    HoldOwner, MediaDetails, RequestTerms,
+};
+use cortexkit_role_budget::{
+    Covers, MediaPeriod, MediaRule as WireRule, MediaScope, VerdictRequest, MAX_NANOS,
+};
+use serde::Serialize;
+
+use super::{admission::wire_amount, BudgetPeriods, Published, SharedState};
+use crate::config::{MediaAllowance, MediaRule, MediaRuleKind, MediaRuleMode, MediaRuleScope};
+
+pub(super) fn is_alfonso_card(card: &BudgetCard) -> bool {
+    card.media_context
+        .as_ref()
+        .and_then(|context| context.terms.alfonso_kind())
+        .is_some()
+}
+
+pub(super) fn request_terms(request: &VerdictRequest) -> Option<RequestTerms> {
+    (request.media.is_some() || request.max_cost_nanos.is_some()).then(|| RequestTerms {
+        media: request.media.as_ref().map(|media| MediaDetails {
+            kind: media.kind.as_str().to_owned(),
+            usage: media.media_use.as_str().to_owned(),
+            provider: media.provider.clone(),
+            model: media.model.clone(),
+            output: media.output.clone(),
+        }),
+        est_cost_nanos: request.est_cost_nanos,
+        max_cost_nanos: request.max_cost_nanos,
+        workspace_id: None,
+    })
+}
+
+/// A pre-media grant has no recorded media or maximum. Only media-aware retries
+/// pin the estimate; other senders retain the ordinary hold retry semantics.
+pub(super) fn differing_terms(
+    stored: Option<&RequestTerms>,
+    retry: Option<&RequestTerms>,
+    stored_estimate: u64,
+    retry_estimate: u64,
+) -> Option<&'static str> {
+    if stored.is_none() && retry.is_none() {
+        return None;
+    }
+    if stored.and_then(|terms| terms.media.as_ref()) != retry.and_then(|terms| terms.media.as_ref())
+    {
+        return Some("media");
+    }
+    if stored.map_or(stored_estimate, |terms| terms.est_cost_nanos) != retry_estimate {
+        return Some("est_cost_nanos");
+    }
+    if stored.and_then(|terms| terms.max_cost_nanos) != retry.and_then(|terms| terms.max_cost_nanos)
+    {
+        return Some("max_cost_nanos");
+    }
+    None
+}
+
+impl SharedState {
+    pub(super) fn media_workspace(
+        &self,
+        project: Option<&str>,
+        now: i64,
+    ) -> Result<Option<String>, String> {
+        match project {
+            None => Ok(None),
+            Some(project) => self.with_budget_reader(|conn| {
+                astrocyte_core::attribution::Resolver::default().workspace(
+                    conn,
+                    Some(project),
+                    Some(now),
+                )
+            }),
+        }
+    }
+}
+
+pub(super) const KINDS: [MediaRuleKind; 5] = [
+    MediaRuleKind::Image,
+    MediaRuleKind::Video,
+    MediaRuleKind::Speech,
+    MediaRuleKind::Transcription,
+    MediaRuleKind::Music,
+];
+
+pub(super) fn kind_name(kind: MediaRuleKind) -> &'static str {
+    match kind {
+        MediaRuleKind::All => "media",
+        MediaRuleKind::Image => "image",
+        MediaRuleKind::Video => "video",
+        MediaRuleKind::Speech => "speech",
+        MediaRuleKind::Transcription => "transcription",
+        MediaRuleKind::Music => "music",
+    }
+}
+
+fn scope_wire(scope: &MediaRuleScope) -> (MediaScope, Option<&str>) {
+    match scope {
+        MediaRuleScope::Alfonso(id) => (MediaScope::Alfonso, Some(id)),
+        MediaRuleScope::Project(id) => (MediaScope::Project, Some(id)),
+        MediaRuleScope::Workspace(id) => (MediaScope::Workspace, Some(id)),
+        MediaRuleScope::Overall(_) => (MediaScope::Overall, None),
+    }
+}
+
+fn applies(scope: &MediaRuleScope, owner: &HoldOwner, workspace: Option<&str>) -> bool {
+    match scope {
+        MediaRuleScope::Alfonso(id) => owner.agent_id.as_ref() == Some(id),
+        MediaRuleScope::Project(id) => owner.project_id.as_ref() == Some(id),
+        MediaRuleScope::Workspace(id) => workspace == Some(id.as_str()),
+        MediaRuleScope::Overall(_) => true,
+    }
+}
+
+pub(super) fn matching<'a>(
+    rules: &'a [MediaRule],
+    owner: &HoldOwner,
+    workspace: Option<&str>,
+    kind: &str,
+) -> Vec<&'a MediaRule> {
+    let mut matched: Vec<_> = rules
+        .iter()
+        .filter(|rule| {
+            (rule.kind == MediaRuleKind::All || kind_name(rule.kind) == kind)
+                && applies(&rule.scope, owner, workspace)
+        })
+        .collect();
+    matched.sort_by_key(|rule| {
+        let scope = match rule.scope {
+            MediaRuleScope::Alfonso(_) => 0,
+            MediaRuleScope::Project(_) => 1,
+            MediaRuleScope::Workspace(_) => 2,
+            MediaRuleScope::Overall(_) => 3,
+        };
+        (scope, rule.kind == MediaRuleKind::All)
+    });
+    matched
+}
+
+/// Cumulative priced spend by scope, kind and event date. An amount or start-date
+/// edit can reuse this snapshot rather than waiting for reconciliation.
+#[derive(Default)]
+pub(super) struct Prices(BTreeMap<(MediaRuleScope, &'static str), Vec<(i64, i128)>>);
+
+impl From<Vec<MediaCharge>> for Prices {
+    fn from(mut charges: Vec<MediaCharge>) -> Self {
+        let mut prices = Self::default();
+        charges.sort_unstable_by_key(|charge| charge.at_ms);
+        for charge in charges {
+            let Some(kind) = KINDS
+                .into_iter()
+                .map(kind_name)
+                .find(|kind| *kind == charge.kind)
+            else {
+                continue;
+            };
+            let scopes = [
+                Some(MediaRuleScope::Overall(true)),
+                charge.agent_id.map(MediaRuleScope::Alfonso),
+                charge.project_id.map(MediaRuleScope::Project),
+                charge.workspace_id.map(MediaRuleScope::Workspace),
+            ];
+            for scope in scopes.into_iter().flatten() {
+                let points = prices.0.entry((scope, kind)).or_default();
+                let prior = points.last().map_or(0, |(_, sum)| *sum);
+                points.push((charge.at_ms, prior.saturating_add(i128::from(charge.nanos))));
+            }
+        }
+        prices
+    }
+}
+
+impl Prices {
+    fn sum(&self, rule: &MediaRule, period: &Window) -> i128 {
+        KINDS
+            .into_iter()
+            .filter(|kind| rule.kind == MediaRuleKind::All || rule.kind == *kind)
+            .filter_map(|kind| self.0.get(&(rule.scope.clone(), kind_name(kind))))
+            .map(|points| {
+                let before = |bound| {
+                    points
+                        .partition_point(|(at, _)| *at < bound)
+                        .checked_sub(1)
+                        .map_or(0, |index| points[index].1)
+                };
+                let through = period
+                    .end
+                    .map_or_else(|| points.last().map_or(0, |point| point.1), before);
+                through.saturating_sub(before(period.start))
+            })
+            .fold(0, i128::saturating_add)
+    }
+}
+
+struct Window {
+    period: MediaPeriod,
+    start: i64,
+    end: Option<i64>,
+}
+
+impl Window {
+    fn new(allowance: &MediaAllowance, periods: BudgetPeriods) -> Self {
+        match allowance {
+            MediaAllowance::Day { .. } => Self {
+                period: MediaPeriod::Day,
+                start: periods.day.start_ms,
+                end: Some(periods.day.resets_at_ms),
+            },
+            MediaAllowance::Month { .. } => Self {
+                period: MediaPeriod::Month,
+                start: periods.month.start_ms,
+                end: Some(periods.month.resets_at_ms),
+            },
+            MediaAllowance::Once { since_ms, .. } => Self {
+                period: MediaPeriod::Once,
+                start: *since_ms,
+                end: None,
+            },
+        }
+    }
+
+    fn contains(&self, at: i64) -> bool {
+        at >= self.start && self.end.is_none_or(|end| at < end)
+    }
+}
+
+pub(super) fn ask_rule(rule: Option<&MediaRule>) -> WireRule {
+    let Some(rule) = rule else {
+        return WireRule::new_ask(MediaScope::Overall, Covers::Media).with_default();
+    };
+    let (scope, id) = scope_wire(&rule.scope);
+    let mut wire = WireRule::new_ask(scope, Covers::from(kind_name(rule.kind).to_owned()));
+    wire.id = id.map(str::to_owned);
+    wire
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(super) struct RuleStatus<'a> {
+    pub rule_id: &'a str,
+    #[serde(flatten)]
+    pub rule: WireRule,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    spend: Option<Spend>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+struct Spend {
+    priced_nanos: u64,
+    held_nanos: u64,
+    estimated_nanos: u64,
+    reached: bool,
+}
+
+impl RuleStatus<'_> {
+    pub(super) fn remaining(&self) -> u64 {
+        self.rule
+            .limit_nanos
+            .unwrap_or_default()
+            .saturating_sub(self.rule.spent_nanos.unwrap_or_default())
+    }
+
+    pub(super) fn crosses(&self, reservation: i128) -> bool {
+        reservation > i128::from(self.remaining())
+            || self
+                .rule
+                .spent_nanos
+                .zip(self.rule.limit_nanos)
+                .is_some_and(|(spent, limit)| spent > limit)
+    }
+}
+
+impl Published {
+    pub(super) fn media_row<'a>(
+        &self,
+        rule: &'a MediaRule,
+        periods: BudgetPeriods,
+        now: i64,
+    ) -> Result<RuleStatus<'a>, String> {
+        let MediaRuleMode::Limit(allowance) = &rule.mode else {
+            return Ok(RuleStatus {
+                rule_id: &rule.id,
+                rule: ask_rule(Some(rule)),
+                spend: None,
+            });
+        };
+        let window = Window::new(allowance, periods);
+        let priced = self.media_prices.sum(rule, &window);
+        let (mut held, mut estimated) = (0_i128, 0_i128);
+        for hold in self.ledger.holds.media_holds() {
+            let Some(terms) = hold.placement_terms() else {
+                continue;
+            };
+            if (rule.kind != MediaRuleKind::All
+                && terms.alfonso_kind() != Some(kind_name(rule.kind)))
+                || !applies(&rule.scope, hold.owner(), terms.workspace_id.as_deref())
+            {
+                continue;
+            }
+            let matched = self
+                .matched
+                .get(hold.request_id())
+                .copied()
+                .unwrap_or_default();
+            if hold.is_open(now) {
+                if window.end.is_some() || window.contains(hold.placed_at_ms()) {
+                    held = held.saturating_add(hold.reservation(matched)?);
+                }
+            } else if matched
+                .earliest_unresolved_ms
+                .is_some_and(|at| window.contains(at))
+            {
+                estimated = estimated.saturating_add(hold.reservation(matched)?);
+            }
+        }
+        let counted = priced.saturating_add(held).saturating_add(estimated);
+        let limit_nanos = u64::try_from(allowance.amount().nanos()).unwrap_or_default();
+        let cap = |nanos| wire_amount(nanos).unwrap_or(MAX_NANOS);
+        let (scope, id) = scope_wire(&rule.scope);
+        let mut wire = WireRule::new_limit(
+            scope,
+            Covers::from(kind_name(rule.kind).to_owned()),
+            window.period,
+            limit_nanos,
+            cap(counted),
+        );
+        wire.id = id.map(str::to_owned);
+        wire.resets_at_ms = window
+            .end
+            .map(|time| u64::try_from(time).unwrap_or_default());
+        Ok(RuleStatus {
+            rule_id: &rule.id,
+            rule: wire,
+            spend: Some(Spend {
+                priced_nanos: cap(priced),
+                held_nanos: cap(held),
+                estimated_nanos: cap(estimated),
+                reached: counted >= i128::from(limit_nanos),
+            }),
+        })
+    }
+}
