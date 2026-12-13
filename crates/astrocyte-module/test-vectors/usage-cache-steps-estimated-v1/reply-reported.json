@@ -1,0 +1,1 @@
+{"result":{"earlier_steps":false,"harness":"opencode","session":"ses_00000000000000000000000000000001","steps":[{"cursor":1,"finish":"stop","input":3,"model":"probe","occurred_at_ms":1000,"output":2,"prompt":3,"prompt_dropped":false,"provider":"probe","step_ref":"msg_example_after_reply","verdict":"unknown"}],"undated_steps":0}}

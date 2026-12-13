@@ -392,6 +392,102 @@ fn thalamus_stopped_opencode2_sample_uses_payer_counts() {
     );
 }
 
+fn cache_steps_params(row: &Value) -> Value {
+    json!({"harness": row["harness"], "session": row["session"]})
+}
+
+fn served_cache_steps(replay: &Replay, params: Value) -> Value {
+    crate::ops::dispatch(&replay.state, crate::ops::OP_CACHE_STEPS, params).unwrap()
+}
+
+#[test]
+fn cache_steps_estimated_from_thalamus_on_both_paths() {
+    use astrocyte_core::cache_diagnostics::CacheStepsRequest;
+
+    let replay = Replay::new();
+    let row = sample("claude-code.json")["payer_row"].clone();
+    replay.declare_payer(text(&row, "harness"), text(&row, "session"));
+    replay.payer(&row);
+    let host = replay.host(&row, json!({"input_tokens":13,"output_tokens":0}), None);
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    replay.drain(host.as_ref(), AT + PAYER_WAIT_MS);
+    assert_usage(&replay, CLAUDE_COUNTS);
+
+    let params = cache_steps_params(&row);
+    let query = serde_json::from_value::<CacheStepsRequest>(params.clone())
+        .unwrap()
+        .validate()
+        .unwrap();
+    assert!(replay.state.recent_steps_answer(&query).is_none());
+    let from_store = served_cache_steps(&replay, params.clone());
+    let steps = from_store["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1);
+    let step = &steps[0];
+    assert_eq!(step["step_ref"], row["step_ref"]);
+    assert_eq!(step["input"], 13);
+    assert_eq!(step["output"], 13);
+    assert_eq!(step["reasoning"], 4);
+    assert_eq!(step["estimated"], json!(["output", "reasoning"]));
+
+    replay.state.set_recent_steps_now_for_test(AT);
+    replay.state.rebuild_recent_steps();
+    assert!(replay.state.recent_steps_answer(&query).is_some());
+    assert_eq!(served_cache_steps(&replay, params), from_store);
+}
+
+#[test]
+fn cache_steps_estimated_vectors_match_dispatch() {
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/usage-cache-steps-estimated-v1");
+    let print = std::env::var_os("ASTROCYTE_PRINT_CACHE_ESTIMATE_VECTORS").is_some();
+    let mut sums = String::new();
+    for (file, stopped) in [
+        ("reply-estimated.json", true),
+        ("reply-reported.json", false),
+    ] {
+        let replay = Replay::new();
+        let mut row = sample("opencode2.json")["payer_row"].clone();
+        let (counts, finish) = if stopped {
+            (json!({"input":0,"output":0}), None)
+        } else {
+            row["usage_json"] = Value::Null;
+            row["outcome"] = json!("success");
+            row["charge_basis"] = json!("metered_api");
+            (json!({"input":3,"output":2}), Some("stop"))
+        };
+        replay.declare_payer(text(&row, "harness"), text(&row, "session"));
+        replay.payer(&row);
+        let host = replay.host(&row, counts, finish);
+        replay.drain(&replay.payer, AT);
+        replay.drain(host.as_ref(), AT);
+
+        let result = served_cache_steps(&replay, cache_steps_params(&row));
+        assert_eq!(result["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(result["steps"][0]["step_ref"], row["step_ref"]);
+        let bytes = serde_json::to_string(&json!({"result": result})).unwrap();
+        use std::fmt::Write as _;
+        writeln!(sums, "{:x}  {file}", Sha256::digest(&bytes)).unwrap();
+        if print {
+            println!("{file}: {bytes}");
+        } else {
+            assert_eq!(
+                fs::read(directory.join(file)).unwrap(),
+                bytes.as_bytes(),
+                "{file}"
+            );
+        }
+    }
+    if print {
+        print!("{sums}");
+    } else {
+        assert_eq!(
+            fs::read_to_string(directory.join("SHA256SUMS")).unwrap(),
+            sums
+        );
+    }
+}
+
 #[test]
 fn thalamus_stopped_payer_call_keeps_estimates_and_links_to_execution() {
     let replay = Replay::new();

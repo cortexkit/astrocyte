@@ -1127,6 +1127,89 @@ pub fn served_output(output: Option<u64>, reasoning: Option<u64>) -> Option<u64>
     output.map(|output| output.saturating_add(reasoning.unwrap_or(0)))
 }
 
+// The page's durable cursor identifies the exact call, even when two events
+// share a harness step reference. Keep the page as the outer loop so each
+// lookup starts with the cursor, not the history of estimated measurements.
+const STEP_ESTIMATES_SQL: &str = "SELECT p.key,x.role,x.unit FROM json_each(?1) p
+     CROSS JOIN cache_step_sequence s ON s.cursor=p.value
+     CROSS JOIN measurement_estimate x ON x.event_key=s.event_key
+     CROSS JOIN measurement m ON (m.event_key,m.role,m.unit)=(x.event_key,x.role,x.unit)
+     WHERE m.quantity_exponent=0";
+
+fn estimated_row_names(measurements: &[(String, String)]) -> Vec<String> {
+    // Both lifetime measurements contribute to the cache_write total. Use the
+    // live feed's translation for the wire names, in counter order.
+    const COUNTERS: [(&str, &[&str], &str); 7] = [
+        ("input", &["token"], "input_tokens"),
+        ("cache_read", &["token"], "cached_input_tokens"),
+        (
+            "cache_write",
+            &["token", "token_cache_5m", "token_cache_1h"],
+            "cache_write_tokens",
+        ),
+        ("cache_write", &["token_cache_5m"], "cache_write_5m_tokens"),
+        ("cache_write", &["token_cache_1h"], "cache_write_1h_tokens"),
+        ("output", &["token"], "output_tokens"),
+        ("reasoning", &["token"], "reasoning_tokens"),
+    ];
+    let estimated = COUNTERS
+        .iter()
+        .filter(|(role, units, _)| {
+            measurements
+                .iter()
+                .any(|(r, u)| r == role && units.contains(&u.as_str()))
+        })
+        .map(|&(_, _, name)| name.to_owned())
+        .collect::<Vec<_>>();
+    cortexkit_usage_steps::live_row_estimated(&estimated)
+}
+
+fn hydrate_step_estimates(conn: &Connection, steps: &mut [CacheStep]) -> rusqlite::Result<()> {
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let cursors = steps.iter().map(|step| step.cursor).collect::<Vec<_>>();
+    let cursors = serde_json::to_string(&cursors)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let mut statement = conn.prepare_cached(STEP_ESTIMATES_SQL)?;
+    let mut rows = statement.query([cursors])?;
+    let mut measurements = vec![Vec::new(); steps.len()];
+    while let Some(row) = rows.next()? {
+        let index: usize = crate::store::read_sql_integer(row, 0)?;
+        measurements[index].push((row.get(1)?, row.get(2)?));
+    }
+    for (step, measurements) in steps.iter_mut().zip(measurements) {
+        if measurements.is_empty() {
+            continue;
+        }
+        // History serves the combined cache_write, not lifetime-specific counters.
+        step.estimated = estimated_row_names(&measurements)
+            .into_iter()
+            .filter(|name| match name.as_str() {
+                "input" => step.input.is_some(),
+                "cache_read" => step.cache_read.is_some(),
+                "cache_write" => step.cache_write.is_some(),
+                "output" => step.output.is_some(),
+                "reasoning" => step.reasoning.is_some(),
+                _ => false,
+            })
+            .collect();
+    }
+    Ok(())
+}
+
+/// Attach facts and estimate marks to the final page, whether its counters came
+/// from the recent window in memory or the stored session.
+pub fn hydrate_steps(
+    conn: &Connection,
+    harness: &str,
+    steps: &mut [CacheStep],
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    crate::rewrite_evidence::hydrate_cache_steps(conn, harness, steps, now_ms)?;
+    hydrate_step_estimates(conn, steps)
+}
+
 /// `usage.cache.steps` answered from the store.
 pub fn steps_from_store(conn: &Connection, query: &StepsQuery) -> rusqlite::Result<StepsReply> {
     let loaded = load_session(conn, &query.producer, &query.session, query.limit)?;
@@ -1137,7 +1220,7 @@ pub fn steps_from_store(conn: &Connection, query: &StepsQuery) -> rusqlite::Resu
         loaded.reads_cache,
         loaded.undated,
     );
-    crate::rewrite_evidence::hydrate_cache_steps(
+    hydrate_steps(
         conn,
         &query.producer,
         &mut reply.steps,
@@ -1730,6 +1813,69 @@ mod tests {
             limit,
             after_cursor,
         }
+    }
+
+    #[test]
+    fn cache_steps_estimated_names_match_model_runner_live_feed() {
+        let measurements = [
+            ("reasoning", "token"),
+            ("cache_write", "token_cache_1h"),
+            ("output", "token"),
+            ("cache_write", "token_cache_5m"),
+            ("cache_read", "token"),
+            ("input", "token"),
+        ]
+        .map(|(role, unit)| (role.to_owned(), unit.to_owned()));
+        let runner_marks = [
+            "input_tokens",
+            "cached_input_tokens",
+            "cache_write_tokens",
+            "cache_write_5m_tokens",
+            "cache_write_1h_tokens",
+            "output_tokens",
+            "reasoning_tokens",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            estimated_row_names(&measurements),
+            cortexkit_usage_steps::live_row_estimated(&runner_marks)
+        );
+    }
+
+    #[test]
+    fn cache_steps_estimated_marks_only_present_counters_of_the_call() {
+        let mut conn = conn();
+        record(
+            &mut conn,
+            &[
+                step("pi", "s", 1, Some(1_000), counts(Some(10), None, None)),
+                step(
+                    "claude-code",
+                    "s",
+                    1,
+                    Some(1_000),
+                    counts(Some(0), Some(3), Some(7)),
+                ),
+            ],
+        );
+        conn.execute_batch(
+            "INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+             VALUES (2,'reasoning','token','billed','fixture',NULL,NULL);
+             INSERT INTO measurement_estimate(event_key,role,unit) VALUES
+                (2,'input','token'),(2,'cache_write','token_cache_5m'),
+                (2,'cache_write','token_cache_1h'),(2,'reasoning','token');",
+        )
+        .unwrap();
+        let reply = steps_from_store(&conn, &query("claude-code", "s", 1, None)).unwrap();
+        let row = &reply.steps[0];
+        assert_eq!(row.input, Some(0));
+        assert_eq!(row.cache_write, Some(7));
+        assert_eq!(row.reasoning, None);
+        assert_eq!(row.estimated, ["input", "cache_write"]);
+
+        let reply = steps_from_store(&conn, &query("pi", "s", 1, None)).unwrap();
+        assert_eq!(reply.steps[0].step_ref, "s:1");
+        assert!(reply.steps[0].estimated.is_empty());
     }
 
     /// A 1,000-step session among other sessions and producers.
@@ -2841,6 +2987,50 @@ mod tests {
             .map(Result::unwrap)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn cache_steps_estimated_lookup_seeks_only_the_page() {
+        let cost = |history| {
+            let conn = cache_free_history(history);
+            conn.execute(
+                "INSERT INTO measurement_estimate SELECT event_key,role,unit
+                 FROM measurement WHERE role='input'",
+                [],
+            )
+            .unwrap();
+            let mut statement = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {STEP_ESTIMATES_SQL}"))
+                .unwrap();
+            let plan = statement
+                .query_map(["[1]"], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n");
+            assert!(plan.contains("SCAN p VIRTUAL TABLE"), "{plan}");
+            assert!(
+                plan.contains("SEARCH s USING INTEGER PRIMARY KEY"),
+                "{plan}"
+            );
+            assert!(
+                plan.contains("SEARCH x USING PRIMARY KEY (event_key=?)"),
+                "{plan}"
+            );
+            assert!(plan.contains("SEARCH m USING INDEX"), "{plan}");
+            assert_eq!(plan.matches("SCAN ").count(), 1, "{plan}");
+            let reply = steps_from_store(&conn, &query("claude-code", "s", 10, None)).unwrap();
+            assert_eq!(reply.steps.len(), 10);
+            let steps = conn
+                .prepare_cached(STEP_ESTIMATES_SQL)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::VmStep);
+            println!("{history} older steps: {steps} VM steps\n{plan}");
+            steps
+        };
+        let short = cost(100);
+        assert!(short > 0);
+        assert_eq!(short, cost(2_000));
     }
 
     /// The baseline is one backwards seek in the session's cache-read steps

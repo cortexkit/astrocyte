@@ -789,6 +789,8 @@ not placed on the timeline). Each step has these fields:
 - `input`, `cache_read`, `cache_write`, `output` and `reasoning`, each omitted
   when the reader did not store it. `cache_write` sums every cache lifetime
   Claude Code reports.
+- `estimated` lists the host-harness step counters marked as estimated in the ledger
+  and is omitted when none of the served counters are estimated.
 - `output` includes reasoning, the fleet convention: `reasoning` is a
   breakdown inside `output`. The ledger stores the two disjoint, and a served
   row adds them: `output` is the stored output plus the stored reasoning when

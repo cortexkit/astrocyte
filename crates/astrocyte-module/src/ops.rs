@@ -1250,13 +1250,13 @@ fn op_cache_steps(state: &SharedState, params: Value) -> OpResult {
     read_value(state, |conn| {
         let reply = match state.recent_steps_answer(&query) {
             Some(mut reply) => {
-                astrocyte_core::rewrite_evidence::hydrate_cache_steps(
+                astrocyte_core::cache_diagnostics::hydrate_steps(
                     conn,
                     &query.producer,
                     &mut reply.steps,
                     crate::state::now_ms(),
                 )
-                .map_err(|error| ("internal".into(), format!("cache step evidence: {error}")))?;
+                .map_err(|error| ("internal".into(), format!("cache steps: {error}")))?;
                 reply
             }
             None => astrocyte_core::cache_diagnostics::steps_from_store(conn, &query)
