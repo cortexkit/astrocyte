@@ -351,7 +351,7 @@ pub fn try_parse_kimi_wire_resumable(
         previous.map(|point| point.0),
         ReadOptions::live(check, stop),
         KimiParseState::default,
-        |state, payload, _| {
+        |state, _, payload, _| {
             counts.lines += 1;
             if let Some(payload) = payload {
                 parse_line(

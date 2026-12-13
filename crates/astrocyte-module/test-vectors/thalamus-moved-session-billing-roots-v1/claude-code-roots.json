@@ -1,0 +1,15 @@
+{
+  "roots": [
+    {
+      "done_at_ms": null,
+      "imported_through_bytes": 13273,
+      "owner_principal": "prefrontal-core",
+      "owner_session": "moved-example",
+      "path": "/example/thalamus/claude-code/sessions/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/config",
+      "session": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "session_ref": "47e4d39dedb7b57f8cb19a3245894c4b",
+      "state": "active"
+    }
+  ],
+  "version": 1
+}

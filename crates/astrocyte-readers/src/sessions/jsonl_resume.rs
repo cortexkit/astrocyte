@@ -124,14 +124,15 @@ impl<'a> ReadOptions<'a> {
 }
 
 /// Reads complete records after the verified resume offset. The callback gets
-/// `None` instead of bytes for an oversized record, and a range only for an
-/// explicitly final unterminated tail. No result is accepted after an I/O error.
+/// the line's starting byte offset, `None` instead of bytes for an oversized
+/// record, and a range only for an explicitly final unterminated tail. No result
+/// is accepted after an I/O error.
 pub(crate) fn read_appended_lines<S>(
     path: &Path,
     previous: Option<JsonlResumePoint<S>>,
     options: ReadOptions<'_>,
     fresh: impl FnOnce() -> S,
-    mut on_line: impl FnMut(&mut S, Option<&[u8]>, Option<std::ops::Range<u64>>),
+    mut on_line: impl FnMut(&mut S, u64, Option<&[u8]>, Option<std::ops::Range<u64>>),
 ) -> io::Result<JsonlRead<S>> {
     check_stop(options.stop)?;
     let mut file = crate::read_io::open(path)?;
@@ -235,6 +236,7 @@ pub(crate) fn read_appended_lines<S>(
         });
         on_line(
             &mut state,
+            consumed,
             payload,
             (!terminated).then_some(consumed..observed_len),
         );
@@ -309,7 +311,7 @@ mod tests {
             None,
             ReadOptions::live(PrefixCheck::Window, &AtomicBool::new(false)),
             Vec::<Vec<u8>>::new,
-            |lines, payload, _| lines.push(payload.unwrap().to_vec()),
+            |lines, _, payload, _| lines.push(payload.unwrap().to_vec()),
         );
         assert!(read.is_err(), "a read error is not an empty transcript");
     }
@@ -346,7 +348,7 @@ mod tests {
             None,
             ReadOptions::live(PrefixCheck::Window, &stop),
             || (),
-            |_, _, _| {
+            |_, _, _, _| {
                 lines_seen += 1;
                 stop.store(true, Ordering::Relaxed);
             },
@@ -368,7 +370,7 @@ mod tests {
             previous,
             ReadOptions::live(check, &AtomicBool::new(false)),
             Vec::new,
-            |seen, line, _| {
+            |seen, _, line, _| {
                 seen.push(line.map_or_else(
                     || "<oversized>".into(),
                     |line| String::from_utf8_lossy(line).into_owned(),

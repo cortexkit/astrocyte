@@ -11,6 +11,10 @@ use std::sync::atomic::Ordering;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+#[path = "moved_session_vectors.rs"]
+pub(super) mod moved_session_vectors;
+
 #[derive(PartialEq, Deserialize, Serialize)]
 pub(crate) struct Ack {
     pub(crate) version: u64,
@@ -125,6 +129,43 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path, label: &str) -> RootsFile<T
     match serde_json::from_value::<File<T>>(value) {
         Ok(file) => RootsFile::Declared(file.roots),
         Err(error) => RootsFile::Unusable(format!("decode {label}: {error}")),
+    }
+}
+
+pub(crate) fn imported_through_bytes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    // Only absence means no boundary; an explicit null is not an integer.
+    u64::deserialize(deserializer).map(Some)
+}
+
+pub(crate) fn changed_cutoff(
+    path: &Path,
+    previous: Option<&Option<u64>>,
+    declared: Option<u64>,
+) -> Option<super::SetAsideRecord> {
+    let &previous = previous?;
+    (previous != declared).then(|| {
+        let show = |cutoff: Option<u64>| cutoff.map_or_else(|| "absent".into(), |n| n.to_string());
+        super::SetAsideRecord {
+            locator: format!("{path:?}:imported_through_bytes"),
+            reason: format!(
+                "refuse folder {}: imported_through_bytes changed from {} to {}",
+                path.display(),
+                show(previous),
+                show(declared)
+            ),
+        }
+    })
+}
+
+pub(crate) fn drain_health(
+    problems: Vec<String>,
+    cutoff_problems: Vec<String>,
+) -> super::harness_drain::DrainHealth {
+    super::harness_drain::DrainHealth {
+        unreported: (!problems.is_empty()).then(|| problems.join("; ")),
+        reported: (!cutoff_problems.is_empty()).then(|| cutoff_problems.join("; ")),
     }
 }
 

@@ -174,6 +174,13 @@ impl WaitQueue {
         }
     }
 
+    pub(crate) fn remove_native_sessions(&mut self, sessions: &HashSet<&str>) {
+        self.waiting.retain(|_, call| {
+            call.native_session()
+                .is_none_or(|session| !sessions.contains(session))
+        });
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }

@@ -60,6 +60,11 @@ THALAMUS atomically replaces
   again. `done_at_ms` is null while active and the Unix millisecond completion
   time when done; astrocyte uses `state`, not this time,
   to decide whether the session can be acknowledged.
+- `imported_through_bytes` is optional and must be a non-negative integer when
+  present: lines starting before it are copied history, which counts as read but
+  produces neither calls nor steps. Astrocyte sets a folder aside if the value
+  changes after the folder was read in the current process; the next process
+  uses the declared value.
 
 Known required fields and their types must decode, and unknown fields at the
 top level or in an entry are ignored. `done_at_ms` is not interpreted by the

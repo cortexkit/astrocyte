@@ -396,7 +396,7 @@ pub fn try_parse_omp_file_resumable(
         previous.map(|point| point.0),
         ReadOptions::live(check, stop),
         OmpParseState::default,
-        |state, payload, _| {
+        |state, _, payload, _| {
             counts.lines += 1;
             if let Some(payload) = payload {
                 parse_line(payload, &mut buffer, state, &mut counts, &mut calls);

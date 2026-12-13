@@ -447,7 +447,7 @@ pub fn try_parse_gemini_jsonl_resumable(
         previous.map(|point| point.0),
         ReadOptions::live(check, stop),
         GeminiParseState::default,
-        |state, payload, _| {
+        |state, _, payload, _| {
             counts.lines += 1;
             if let Some(payload) = payload {
                 parse_jsonl_line(payload, &mut buffer, state, &mut counts, &mut calls);

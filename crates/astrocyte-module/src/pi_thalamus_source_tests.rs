@@ -98,6 +98,107 @@ impl Fixture {
 mod recorded_vector;
 
 #[test]
+fn moved_session_root_pi_bills_only_at_and_after_the_sample_cutoff() {
+    use declared_roots::moved_session_vectors as vectors;
+    use std::io::Write;
+
+    let f = Fixture::new();
+    let mut root = vectors::root(vectors::PI);
+    root["path"] = json!(f.folder);
+    let session = root["session"].as_str().unwrap();
+    let lines: Vec<_> = TRANSCRIPT.lines().collect();
+    let header = lines[0]
+        .replace("pi-synthetic-one", session)
+        .replace("/synthetic/project", "/réécrit/project");
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let turn = |id: &str, input| {
+        let mut line: Value = serde_json::from_str(lines[1]).unwrap();
+        line["id"] = json!(id);
+        line["timestamp"] = json!(timestamp);
+        line["message"]["responseId"] = json!(id);
+        line["message"]["usage"]["input"] = json!(input);
+        format!("{line}\n")
+    };
+    let copied = vectors::pad_copied_prefix(format!("{header}\n{}", turn("copied", 11)), &root);
+    let path = f.folder.join("session.jsonl");
+    fs::write(&path, copied + &turn("first-live", 23)).unwrap();
+    f.declare(vec![root.clone()]);
+    assert_eq!(f.tick(100), None);
+    let assert_billed = |inputs: &[u64]| {
+        assert_eq!(f.count("usage_event"), i64::try_from(inputs.len()).unwrap());
+        let seen: Vec<_> = vectors::feed(&f.state)
+            .iter()
+            .map(|row| row["input"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seen, inputs);
+    };
+    assert_billed(&[23]);
+
+    let next = turn("second-live", 29);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(next.as_bytes())
+        .unwrap();
+    root["state"] = json!("done");
+    root["done_at_ms"] = json!(200);
+    f.declare(vec![root.clone()]);
+    assert_eq!(f.tick(199), None);
+    assert_eq!(
+        f.source.cache.lock().unwrap().last_read.0,
+        u64::try_from(next.len()).unwrap()
+    );
+    assert_billed(&[23, 29]);
+    assert_eq!(f.acks()["read_through"], json!([]));
+    assert_eq!(f.tick(200), None);
+    assert_eq!(
+        f.acks()["read_through"],
+        json!([{"session":root["owner_session"],"at_ms":200}])
+    );
+
+    root.as_object_mut()
+        .unwrap()
+        .remove("imported_through_bytes");
+    f.declare(vec![root]);
+    for now in [201, 202] {
+        assert!(f
+            .tick(now)
+            .unwrap()
+            .contains("imported_through_bytes changed"));
+        assert_billed(&[23, 29]);
+        assert_eq!(f.acks()["read_through"], json!([]));
+    }
+    let evidence = vectors::cutoff_refusals(&f.state, SOURCE_KEY);
+    assert_eq!(evidence.len(), 1);
+    assert!(evidence[0].contains("imported_through_bytes changed"));
+}
+
+#[test]
+fn moved_session_root_pi_rejects_malformed_cutoffs() {
+    let f = Fixture::new();
+    f.call();
+    for bad in [
+        json!(null),
+        json!(-1),
+        json!(1.0),
+        json!(1.5),
+        json!("0"),
+        json!(false),
+    ] {
+        let mut root = f.root();
+        root["imported_through_bytes"] = bad.clone();
+        f.declare(vec![root]);
+        assert!(
+            f.tick(100).unwrap().contains("decode Pi session roots"),
+            "{bad}"
+        );
+        assert_eq!(f.count("usage_event"), 0, "{bad}");
+        assert!(!f.ack.exists(), "{bad}");
+    }
+}
+
+#[test]
 fn done_pi_torn_tail_blocks_deletion_until_repaired() {
     let f = Fixture::new();
     let path = f.folder.join("session.jsonl");

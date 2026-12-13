@@ -1,0 +1,15 @@
+{
+  "roots": [
+    {
+      "done_at_ms": null,
+      "imported_through_bytes": 5286,
+      "owner_principal": "prefrontal-core",
+      "owner_session": "moved-example",
+      "path": "/example/thalamus/pi-sessions/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "session": "11111111-2222-4333-8444-555555555555",
+      "session_ref": "d4a41ae9326c0f87c8d4366d9bec34c8",
+      "state": "active"
+    }
+  ],
+  "version": 1
+}

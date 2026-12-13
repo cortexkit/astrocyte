@@ -1035,7 +1035,7 @@ pub fn parse_codex_file_with_stop(
         previous.map(|point| point.0),
         super::jsonl_resume::ReadOptions::live(check, stop),
         || fresh,
-        |state, payload, _| {
+        |state, _, payload, _| {
             state.lines += 1;
             counts.lines += 1;
             let skipped = counts.skipped_lines;

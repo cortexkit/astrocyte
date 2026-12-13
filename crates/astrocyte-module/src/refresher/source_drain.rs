@@ -338,7 +338,7 @@ pub(super) fn drain_harness(
     finish_harness_drain(
         state,
         harness.source_key(),
-        harness.drain_for_health(state, now_ms, stop),
+        harness.drain_health_report(state, now_ms, stop),
     );
 }
 
@@ -365,20 +365,30 @@ pub(super) fn drain_media_if_due(
     finish_harness_drain(
         state,
         harness.source_key(),
-        result.map(|drain| drain.health_reason),
+        result.map(|drain| harness_drain::DrainHealth {
+            unreported: drain.health_reason,
+            reported: None,
+        }),
     );
 }
 
 fn finish_harness_drain(
     state: &SharedState,
     key: &str,
-    result: Result<Option<String>, SourceDrainError>,
+    result: Result<harness_drain::DrainHealth, SourceDrainError>,
 ) {
     match result {
-        Ok(None) => state.clear_producer_degraded(key),
+        Ok(report) => {
+            let warn_reason = report.unreported.clone();
+            if let Some(reason) = report.into_reason() {
+                harness_drain::mark_drain_degraded(state, key, &reason, warn_reason.as_deref());
+            } else {
+                state.clear_producer_degraded(key);
+            }
+        }
         // A stopped drain committed nothing and says nothing about health.
         Err(SourceDrainError::Stopped | SourceDrainError::Deferred) => {}
-        Ok(Some(reason)) | Err(SourceDrainError::Failed(reason)) => {
+        Err(SourceDrainError::Failed(reason)) => {
             harness_drain::mark_drain_failed(state, key, reason)
         }
     }

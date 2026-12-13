@@ -52,6 +52,11 @@ THALAMUS atomically replaces
 - `state` is exactly `active` or `done`. Once done, the folder will never write
   again. A done entry must include the Unix millisecond completion time in
   `done_at_ms`. Astrocyte cannot acknowledge it before that time.
+- `imported_through_bytes` is optional and must be a non-negative integer when
+  present: lines starting before it are copied history (including the rewritten
+  working-directory header), which counts as read but produces neither calls
+  nor steps. Astrocyte sets a folder aside if the value changes after the folder
+  was read in the current process; the next process uses the declared value.
 
 Known fields and their types must decode; unknown top-level and entry fields
 are ignored. An absent roots file means no source row and no health change.

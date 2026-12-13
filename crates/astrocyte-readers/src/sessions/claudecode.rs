@@ -795,10 +795,11 @@ fn parse_line(
     buffer: &mut Vec<u8>,
     state: &mut ClaudeParseState,
     counts: &mut ClaudeParseCounts,
+    copied: bool,
 ) {
     state.lines += 1;
     let Ok(text) = std::str::from_utf8(payload) else {
-        counts.skipped_lines += 1;
+        counts.skipped_lines += u64::from(!copied);
         return;
     };
     let trimmed = text.trim();
@@ -806,6 +807,9 @@ fn parse_line(
         return;
     }
     let Some(entry) = parse_json_line::<ClaudeEntry>(trimmed, buffer) else {
+        if copied {
+            return;
+        }
         // A record of another type may legitimately have a shape the typed
         // decode rejects; only an unreadable line or an unreadable assistant
         // record is a skipped line.
@@ -817,6 +821,11 @@ fn parse_line(
     };
     if entry.entry_type == "system" && entry.subtype.as_deref() == Some("compact_boundary") {
         state.observe_compact_boundary(parse_rfc3339_millis(entry.timestamp.as_deref()));
+        return;
+    }
+    // Keep compaction context for the first new call, but never create a
+    // pending or completed call from a copied assistant record.
+    if copied {
         return;
     }
     // Filter by record TYPE, never by position: bookkeeping records carry no
@@ -954,9 +963,19 @@ pub fn parse_claude_file_with_final_tail(
         check,
         now_ms,
         quiet_window_ms,
-        final_tail,
+        ClaudeFileOptions {
+            final_tail,
+            ..ClaudeFileOptions::default()
+        },
         &std::sync::atomic::AtomicBool::new(false),
     )
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ClaudeFileOptions {
+    pub final_tail: bool,
+    /// Lines starting before this offset are copied history, not billable usage.
+    pub imported_through_bytes: u64,
 }
 
 pub fn parse_claude_file_with_stop(
@@ -965,7 +984,7 @@ pub fn parse_claude_file_with_stop(
     check: ClaudePrefixCheck,
     now_ms: i64,
     quiet_window_ms: i64,
-    final_tail: bool,
+    options: ClaudeFileOptions,
     stop: &std::sync::atomic::AtomicBool,
 ) -> (ClaudeResumableParse, ReadTransaction) {
     let mut transaction = ReadTransaction::default();
@@ -986,16 +1005,20 @@ pub fn parse_claude_file_with_stop(
         previous.map(|point| point.0),
         super::jsonl_resume::ReadOptions {
             check,
-            final_tail,
+            final_tail: options.final_tail,
             stop,
         },
         // A first read, or a full re-read, counts as growth.
         || fresh,
-        |state, payload, tail| {
+        |state, start, payload, tail| {
             counts.lines += 1;
+            let copied = start < options.imported_through_bytes;
             let Some(payload) = payload else {
-                counts.skipped_lines += 1;
                 state.parse.lines += 1;
+                if copied {
+                    return;
+                }
+                counts.skipped_lines += 1;
                 set_aside.push((
                     state.parse.lines,
                     "Claude Code JSONL record exceeds 16 MiB".into(),
@@ -1004,7 +1027,7 @@ pub fn parse_claude_file_with_stop(
             };
             let skipped = counts.skipped_lines;
             let unidentified = counts.records_with_unidentified_usage;
-            parse_line(payload, &mut buffer, &mut state.parse, &mut counts);
+            parse_line(payload, &mut buffer, &mut state.parse, &mut counts, copied);
             if counts.records_with_unidentified_usage > unidentified {
                 set_aside.push((
                     state.parse.lines,
@@ -1208,6 +1231,7 @@ mod tests {
                 &mut buffer,
                 &mut state,
                 &mut counts,
+                false,
             );
         }
         assert_eq!(state.take_emissions(false).len(), 32);
@@ -1250,6 +1274,7 @@ mod tests {
                 &mut buffer,
                 &mut state,
                 &mut counts,
+                false,
             );
         }
         let first = state.take_emissions(false);
@@ -1266,6 +1291,7 @@ mod tests {
             &mut buffer,
             &mut state,
             &mut counts,
+            false,
         );
         assert_eq!(state.pending_calls(), 1);
         parse_line(
@@ -1273,6 +1299,7 @@ mod tests {
             &mut buffer,
             &mut state,
             &mut counts,
+            false,
         );
         let quiet = state.take_emissions(true);
         assert_eq!(
@@ -1292,6 +1319,7 @@ mod tests {
             &mut buffer,
             &mut state,
             &mut counts,
+            false,
         );
         assert!(state.take_emissions(true).is_empty());
     }

@@ -163,6 +163,23 @@ pub(crate) struct WakeDrainOutcome {
     pub more: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct DrainHealth {
+    pub unreported: Option<String>,
+    /// Set-aside evidence has its own one-time WARN. Keep it visible in health
+    /// without logging another warning on every drain.
+    pub reported: Option<String>,
+}
+
+impl DrainHealth {
+    pub(crate) fn into_reason(self) -> Option<String> {
+        match (self.unreported, self.reported) {
+            (Some(other), Some(reported)) => Some(format!("{other}; {reported}")),
+            (other, reported) => other.or(reported),
+        }
+    }
+}
+
 /// A harness store drained once per refresher tick.
 pub(crate) trait HarnessSource: Send + Sync {
     /// The `source_runtime` key and the ledger's `producer`.
@@ -177,6 +194,19 @@ pub(crate) trait HarnessSource: Send + Sync {
         recorded_at_ms: i64,
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError>;
+
+    fn drain_health_report(
+        &self,
+        state: &SharedState,
+        recorded_at_ms: i64,
+        stop: &AtomicBool,
+    ) -> Result<DrainHealth, SourceDrainError> {
+        self.drain_for_health(state, recorded_at_ms, stop)
+            .map(|unreported| DrainHealth {
+                unreported,
+                reported: None,
+            })
+    }
 
     /// A durable notice requires an actual read, not an absence-backoff hit.
     fn drain_after_notice(
@@ -804,16 +834,27 @@ fn record_requests_and_progress(
 /// unknown: after a failed or anomalous drain, what is left to read is
 /// not known.
 pub(crate) fn mark_drain_failed(state: &SharedState, key: &str, reason: String) {
+    mark_drain_degraded(state, key, &reason, Some(&reason));
+}
+
+pub(crate) fn mark_drain_degraded(
+    state: &SharedState,
+    key: &str,
+    reason: &str,
+    warn_reason: Option<&str>,
+) {
     let degraded = state.ordered_write(|tx| {
         mark_pending_unknown_in_tx(tx, key)?;
         Ok(((), true))
     });
     let health_reason = match &degraded {
-        Ok(()) => reason.clone(),
+        Ok(()) => reason.to_owned(),
         Err(error) => format!("{reason}; store failure marking drain: {error}"),
     };
     state.mark_producer_degraded(key, health_reason);
-    tracing::warn!(target: "drain", producer = key, %reason, ?degraded, "producer drain failed");
+    if let Some(reason) = warn_reason.or_else(|| degraded.is_err().then_some(reason)) {
+        tracing::warn!(target: "drain", producer = key, %reason, ?degraded, "producer drain failed");
+    }
 }
 
 fn mark_pending_unknown_in_tx(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<(), String> {

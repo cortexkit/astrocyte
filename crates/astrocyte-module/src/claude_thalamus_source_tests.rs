@@ -637,7 +637,7 @@ fn claude_payer_mirrored_facts_are_stated_and_other_call_facts_stay_unchanged() 
         Some("prefrontal-core verbatim"),
         &AtomicBool::new(false),
         harness_drain::DrainMode::Full,
-        false,
+        ClaudeFileOptions::default(),
     )
     .unwrap();
     claude_code_source::record_requests_in_lane(
@@ -848,4 +848,135 @@ fn claude_payer_wait_holds_deletion_ack_but_keeps_health_current() {
         PAYER_COMPLETION_MS + 2
     );
     assert_eq!(f.events().len(), 2);
+}
+#[test]
+fn moved_session_root_claude_bills_only_at_and_after_the_sample_cutoff() {
+    use declared_roots::moved_session_vectors as vectors;
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    struct Warnings(Arc<AtomicUsize>);
+    impl Subscriber for Warnings {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() == Level::WARN
+                && (metadata.target() == "drain" || metadata.target().ends_with("::harness_drain"))
+        }
+        fn event(&self, event: &Event<'_>) {
+            if self.enabled(event.metadata()) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    let f = Fixture::new();
+    let mut root = vectors::root(vectors::CLAUDE);
+    let session = root["session"].as_str().unwrap().to_owned();
+    let config = f.config(&session);
+    root["path"] = json!(&config);
+    let projects = config.join("projects/work");
+    fs::create_dir_all(&projects).unwrap();
+    let path = projects.join(format!("{session}.jsonl"));
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let turn = |id: &str, complete| {
+        let record = json!({"type":"assistant","sessionId":session,"requestId":id,
+            "cwd":"/réécrit/work","timestamp":timestamp,
+            "message":{"id":format!("msg_{id}"),"model":"claude-opus-5",
+                       "stop_reason":if complete {Some("end_turn")} else {None},
+                       "usage":{"input_tokens":3,"output_tokens":5}}});
+        format!("{record}\n")
+    };
+    let copied =
+        vectors::pad_copied_prefix(turn("copied", true) + &turn("copied-open", false), &root);
+    fs::write(&path, copied + &turn("first-live", true)).unwrap();
+    f.declare(vec![root.clone()]);
+    f.tick(100);
+    let assert_billed = |expected: &[&str]| {
+        assert_eq!(
+            f.events()
+                .iter()
+                .map(|event| event.0.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            vectors::feed(&f.state)
+                .iter()
+                .map(|row| row["step_ref"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    };
+    assert_billed(&["first-live"]);
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(turn("second-live", true).as_bytes())
+        .unwrap();
+    root["state"] = json!("done");
+    root["done_at_ms"] = json!(200);
+    f.declare(vec![root.clone()]);
+    f.tick(200);
+    assert_billed(&["first-live", "second-live"]);
+    assert_eq!(
+        f.acks()["read_through"],
+        json!([{"session":session,"at_ms":200}])
+    );
+
+    root["imported_through_bytes"] = json!(0);
+    f.declare(vec![root]);
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let _subscriber = tracing::subscriber::set_default(Warnings(warnings.clone()));
+    for now in [201, 202, 203] {
+        f.tick(now);
+        assert!(f
+            .state
+            .producer_degraded_reason(SOURCE_KEY)
+            .unwrap()
+            .contains("imported_through_bytes changed"));
+        assert_billed(&["first-live", "second-live"]);
+        assert_eq!(f.acks()["read_through"], json!([]));
+    }
+    let evidence = vectors::cutoff_refusals(&f.state, SOURCE_KEY);
+    assert_eq!(evidence.len(), 1);
+    assert!(evidence[0].contains("imported_through_bytes changed"));
+    assert_eq!(warnings.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn moved_session_root_claude_rejects_malformed_cutoffs() {
+    let f = Fixture::new();
+    f.call(SESSION, "unread", true);
+    for bad in [
+        json!(null),
+        json!(-1),
+        json!(1.0),
+        json!(1.5),
+        json!("0"),
+        json!(false),
+    ] {
+        let mut root = f.root(SESSION, true);
+        root["imported_through_bytes"] = bad.clone();
+        f.declare(vec![root]);
+        f.tick(100);
+        assert!(f.events().is_empty(), "{bad}");
+        assert!(
+            f.state
+                .producer_degraded_reason(SOURCE_KEY)
+                .unwrap()
+                .contains("decode Claude Code session roots"),
+            "{bad}"
+        );
+        assert!(!f.ack.exists(), "{bad}");
+    }
 }

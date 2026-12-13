@@ -1855,6 +1855,30 @@ mod tests {
     }
 
     #[test]
+    fn moved_session_root_opencode_bills_only_after_the_sample_seq() {
+        use super::super::declared_roots::moved_session_vectors as vectors;
+
+        let f = Fixture::new();
+        let mut root = vectors::root(vectors::OPENCODE);
+        root["path"] = json!(f.shared_path());
+        let session = root["sessions"][0]["session"].as_str().unwrap();
+        for (id, seq) in [("copied", 6), ("copied-boundary", 7), ("live", 8)] {
+            f.shared_call(session, id, true, T0);
+            Connection::open(f.shared_path().join("opencode.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE session_message SET seq=?1 WHERE id=?2",
+                    params![seq, id],
+                )
+                .unwrap();
+        }
+        f.declare(vec![root]);
+        f.tick(T0);
+        assert_eq!(f.refs(), ["live"]);
+        assert_eq!(f.degraded(), None);
+    }
+
+    #[test]
     fn shared_copy_cutoff_rejects_bad_values_as_unreadable_roots() {
         for bad in [
             json!(-1),

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use super::declared_roots::{
     self, write_ack_and_publish as write_ack, Ack, Contained, ReadThrough, RootsFile,
 };
-use super::harness_drain::{self, HarnessSource};
+use super::harness_drain::{self, DrainHealth, HarnessSource};
 use super::pi_source::{self, PiDrainOutcome, PiFileState};
 use super::thalamus_payer_join::{WaitQueue, WaitingCall};
 use super::SourceDrainError;
@@ -29,6 +29,8 @@ struct Root {
     owner_principal: String,
     state: SessionState,
     done_at_ms: Option<i64>,
+    #[serde(default, deserialize_with = "declared_roots::imported_through_bytes")]
+    imported_through_bytes: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -44,6 +46,8 @@ struct Cache {
     ack: Option<Ack>,
     payer_wait: WaitQueue,
     files: HashMap<PathBuf, CachedFile>,
+    // Like the resume points, these boundaries are known only in this process.
+    cutoffs: HashMap<PathBuf, Option<u64>>,
     #[cfg(test)]
     last_read: (u64, u64),
 }
@@ -87,7 +91,7 @@ impl PiThalamusSource {
         state: &SharedState,
         at: i64,
         stop: &AtomicBool,
-    ) -> Result<Option<String>, SourceDrainError> {
+    ) -> Result<DrainHealth, SourceDrainError> {
         let paths = self
             .paths
             .as_ref()
@@ -113,11 +117,14 @@ impl PiThalamusSource {
                     )?;
                     state.set_payer_waiting(SOURCE_KEY, cache.payer_wait.len());
                     if !cache.payer_wait.is_empty() {
-                        return Ok(None);
+                        return Ok(DrainHealth::default());
                     }
                 }
                 harness_drain::remove_runtime_row(state, SOURCE_KEY)?;
-                *cache = Cache::default();
+                *cache = Cache {
+                    cutoffs: std::mem::take(&mut cache.cutoffs),
+                    ..Cache::default()
+                };
                 if paths.ack.exists() {
                     write_ack(
                         state,
@@ -138,7 +145,7 @@ impl PiThalamusSource {
                         read_through: vec![],
                     },
                 );
-                return Ok(None);
+                return Ok(DrainHealth::default());
             }
             RootsFile::UnknownVersion => {
                 harness_drain::ensure_runtime_row(state, SOURCE_KEY)?;
@@ -208,6 +215,8 @@ impl PiThalamusSource {
         let mut set_aside = Vec::new();
         let mut outcome = PiDrainOutcome::default();
         let mut next_files = HashMap::new();
+        let mut new_cutoffs = Vec::new();
+        let mut cutoff_problems = Vec::new();
         let mut reread_files = HashSet::new();
         for (root, canonical) in roots.iter().zip(resolved) {
             let refuse = if root.owner_session.is_empty() {
@@ -251,6 +260,16 @@ impl PiThalamusSource {
                 ));
                 continue;
             }
+            if let Some(record) = declared_roots::changed_cutoff(
+                &canonical,
+                cache.cutoffs.get(&canonical),
+                root.imported_through_bytes,
+            ) {
+                cutoff_problems.push(record.reason.clone());
+                set_aside.push(record);
+                continue;
+            }
+            let cutoff = root.imported_through_bytes.unwrap_or_default();
             let mut folder_calls = Vec::new();
             let mut folder_problems = Vec::new();
             let mut folder_files = HashMap::new();
@@ -287,20 +306,31 @@ impl PiThalamusSource {
                     continue;
                 }
                 let mut blocked = previous.blocked;
+                let mut unread_tail = read.has_unread_tail;
                 if let Some(parsed) = read.parsed {
                     if !parsed.resumed {
                         reread_files.insert(path.clone());
                     }
-                    blocked = (previous.blocked && parsed.resumed)
-                        || parsed.resume.is_none()
-                        || parsed.skipped_lines > 0;
+                    blocked = (previous.blocked && parsed.resumed) || parsed.resume.is_none();
+                    if let Some(resume) = &parsed.resume {
+                        unread_tail &= resume.offset() >= cutoff;
+                    }
+                    // The parser still reads the copied header and session metadata, and
+                    // advances its verified cursor through the prefix normally.
                     for (offset, reason) in parsed.set_aside {
+                        if offset < cutoff {
+                            continue;
+                        }
+                        blocked = true;
                         set_aside.push(super::SetAsideRecord {
                             locator: format!("{path:?}:byte:{offset}"),
                             reason,
                         });
                     }
                     for record in parsed.messages {
+                        if record.source_offset < cutoff {
+                            continue;
+                        }
                         // An unconsumed final line may change before the next
                         // read. Only queue records covered by the resume point.
                         if read.has_unread_tail
@@ -342,7 +372,7 @@ impl PiThalamusSource {
                         path.display()
                     ));
                 }
-                if root.state == SessionState::Done && read.has_unread_tail {
+                if root.state == SessionState::Done && unread_tail {
                     folder_problems.push(format!("unread tail in {}", path.display()));
                 }
                 folder_files.insert(
@@ -365,6 +395,9 @@ impl PiThalamusSource {
             }
             if header_mismatch {
                 continue;
+            }
+            if !cache.cutoffs.contains_key(&canonical) {
+                new_cutoffs.push((canonical, root.imported_through_bytes));
             }
             // Good records commit even if another line was refused, as in
             // Pi's normal reader. Otherwise advancing their offsets would
@@ -397,6 +430,7 @@ impl PiThalamusSource {
         )?;
         cache.payer_wait = next;
         cache.files = next_files;
+        cache.cutoffs.extend(new_cutoffs);
         for path in &outcome.conflicting_copies {
             if let Some(owner) = cache.block_copy(path) {
                 ready.remove(owner);
@@ -451,7 +485,7 @@ impl PiThalamusSource {
             }
             declared_roots::publish_ack(state, SOURCE_KEY, cache.ack.as_ref().expect("ack loaded"));
         }
-        Ok((!problems.is_empty()).then(|| problems.join("; ")))
+        Ok(declared_roots::drain_health(problems, cutoff_problems))
     }
 }
 
@@ -466,6 +500,15 @@ impl HarnessSource for PiThalamusSource {
         at: i64,
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
+        self.drain(state, at, stop).map(DrainHealth::into_reason)
+    }
+
+    fn drain_health_report(
+        &self,
+        state: &SharedState,
+        at: i64,
+        stop: &AtomicBool,
+    ) -> Result<DrainHealth, SourceDrainError> {
         self.drain(state, at, stop)
     }
 

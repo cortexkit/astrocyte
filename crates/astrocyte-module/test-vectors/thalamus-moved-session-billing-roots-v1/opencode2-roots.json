@@ -1,0 +1,19 @@
+{
+  "roots": [
+    {
+      "kind": "shared",
+      "path": "/example/thalamus/opencode2-server/data/opencode",
+      "sessions": [
+        {
+          "done_at_ms": null,
+          "imported_through_seq": 7,
+          "owner_principal": "prefrontal-core",
+          "session": "ses_example_moved",
+          "session_ref": "69632c4e16a7c6224f708940393cc209",
+          "state": "active"
+        }
+      ]
+    }
+  ],
+  "version": 1
+}

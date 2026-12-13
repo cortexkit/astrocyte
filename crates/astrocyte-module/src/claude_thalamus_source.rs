@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use astrocyte_readers::sessions::claudecode::{ClaudeFileOptions, CLAUDE_CODE_QUIET_WINDOW_MS};
 use serde::Deserialize;
 
 use super::claude_code_source::{self, ClaudeCodeCache, ClaudeCodeDrainOutcome};
 use super::declared_roots::{
     self, write_ack_and_publish as write_ack, Ack, Contained, ReadThrough, RootsFile,
 };
-use super::harness_drain::{self, HarnessSource};
+use super::harness_drain::{self, DrainHealth, HarnessSource};
 use super::thalamus_payer_join::{WaitQueue, WaitingCall};
 use super::SourceDrainError;
 use crate::harness_paths::ClaudeSessionPaths;
@@ -29,6 +30,8 @@ struct Root {
     #[serde(default, deserialize_with = "deserialize_owner_session")]
     owner_session: Option<String>,
     state: SessionState,
+    #[serde(default, deserialize_with = "declared_roots::imported_through_bytes")]
+    imported_through_bytes: Option<u64>,
 }
 
 fn deserialize_owner_session<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -55,6 +58,8 @@ enum SessionState {
 struct Cache {
     roots: Vec<Root>,
     resumes: HashMap<PathBuf, ClaudeCodeCache>,
+    // Like the resume points, these boundaries are known only in this process.
+    cutoffs: HashMap<PathBuf, Option<u64>>,
     // Resumed reads emit a refused call only once; an empty later read must
     // not authorize deletion of a transcript containing that call.
     blocked: HashSet<String>,
@@ -80,7 +85,7 @@ impl ClaudeThalamusSource {
         state: &SharedState,
         at: i64,
         stop: &AtomicBool,
-    ) -> Result<Option<String>, SourceDrainError> {
+    ) -> Result<DrainHealth, SourceDrainError> {
         let mut transactions = Vec::new();
         let result = self.drain_staged(state, at, stop, &mut transactions);
         for transaction in transactions.into_iter().rev() {
@@ -95,7 +100,7 @@ impl ClaudeThalamusSource {
         at: i64,
         stop: &AtomicBool,
         transactions: &mut Vec<astrocyte_readers::sessions::claudecode::ReadTransaction>,
-    ) -> Result<Option<String>, SourceDrainError> {
+    ) -> Result<DrainHealth, SourceDrainError> {
         let paths = self
             .paths
             .as_ref()
@@ -121,11 +126,14 @@ impl ClaudeThalamusSource {
                             Some((&mut cache.payer_wait, &[])),
                         )?;
                         if !cache.payer_wait.is_empty() {
-                            return Ok(None);
+                            return Ok(DrainHealth::default());
                         }
                     }
                     harness_drain::remove_runtime_row(state, SOURCE_KEY)?;
-                    *cache = Cache::default();
+                    *cache = Cache {
+                        cutoffs: std::mem::take(&mut cache.cutoffs),
+                        ..Cache::default()
+                    };
                     // Prune acknowledgements for sessions the harness removed.
                     if paths.ack.exists() {
                         write_ack(
@@ -147,7 +155,7 @@ impl ClaudeThalamusSource {
                             read_through: vec![],
                         },
                     );
-                    return Ok(None);
+                    return Ok(DrainHealth::default());
                 }
                 RootsFile::UnknownVersion => {
                     harness_drain::ensure_runtime_row(state, SOURCE_KEY)?;
@@ -160,20 +168,6 @@ impl ClaudeThalamusSource {
                     false
                 }
                 RootsFile::Declared(roots) => {
-                    let aliases = roots
-                        .iter()
-                        .filter_map(|root| {
-                            root.owner_session.as_ref().map(|owner| {
-                                astrocyte_core::attribution::SessionAliases {
-                                    runner: "thalamus-harness".into(),
-                                    harness: "claude-code".into(),
-                                    recorded: owner.clone(),
-                                    names: vec![root.session.clone(), root.session_ref.clone()],
-                                }
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    super::attribution_source::append_roots(state, &aliases, stop)?;
                     cache.roots = roots;
                     true
                 }
@@ -231,6 +225,9 @@ impl ClaudeThalamusSource {
         let mut set_aside = Vec::new();
         let mut outcome = ClaudeCodeDrainOutcome::default();
         let mut accepted = HashSet::new();
+        let mut new_cutoffs = Vec::new();
+        let mut cutoff_problems = Vec::new();
+        let mut cutoff_sessions = HashSet::new();
         for (root, canonical) in roots.iter().zip(resolved) {
             if ids[root.session.as_str()] > 1 {
                 problems.push(format!(
@@ -249,6 +246,16 @@ impl ClaudeThalamusSource {
             }
             if stop.load(Ordering::Relaxed) {
                 return Err(SourceDrainError::Stopped);
+            }
+            if let Some(record) = declared_roots::changed_cutoff(
+                &canonical,
+                cache.cutoffs.get(&canonical),
+                root.imported_through_bytes,
+            ) {
+                cutoff_problems.push(record.reason.clone());
+                cutoff_sessions.insert(root.session.as_str());
+                set_aside.push(record);
+                continue;
             }
             accepted.insert(root.session.clone());
             let projects = match declared_roots::contain_directory(
@@ -269,11 +276,14 @@ impl ClaudeThalamusSource {
                     &projects,
                     &previous,
                     at,
-                    astrocyte_readers::sessions::claudecode::CLAUDE_CODE_QUIET_WINDOW_MS,
+                    CLAUDE_CODE_QUIET_WINDOW_MS,
                     Some(&root.owner_principal),
                     stop,
                     harness_drain::DrainMode::Full,
-                    root.state == SessionState::Done,
+                    ClaudeFileOptions {
+                        final_tail: root.state == SessionState::Done,
+                        imported_through_bytes: root.imported_through_bytes.unwrap_or_default(),
+                    },
                 )?,
                 None => claude_code_source::ClaudeCodeRead {
                     outcome: ClaudeCodeDrainOutcome::default(),
@@ -284,6 +294,9 @@ impl ClaudeThalamusSource {
                     transactions: Vec::new(),
                 },
             };
+            if !cache.cutoffs.contains_key(&canonical) {
+                new_cutoffs.push((canonical.clone(), root.imported_through_bytes));
+            }
             transactions.extend(read.transactions);
             if read.outcome.counts.calls_refused > 0 || !read.set_aside.is_empty() {
                 blocked.insert(root.session.clone());
@@ -327,7 +340,33 @@ impl ClaudeThalamusSource {
             set_aside.extend(read.set_aside);
             resumes.insert(canonical, read.cache);
         }
-        if !cache.payer_wait.is_empty() {
+        if registry_valid {
+            let aliases = roots
+                .iter()
+                .filter(|root| !cutoff_sessions.contains(root.session.as_str()))
+                .filter_map(|root| {
+                    root.owner_session.as_ref().map(|owner| {
+                        astrocyte_core::attribution::SessionAliases {
+                            runner: "thalamus-harness".into(),
+                            harness: "claude-code".into(),
+                            recorded: owner.clone(),
+                            names: vec![root.session.clone(), root.session_ref.clone()],
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            super::attribution_source::append_roots(state, &aliases, stop)?;
+        }
+        // A refused folder loses both its offsets and its unrecorded waits. If
+        // the original declaration returns, the next scan discovers them again.
+        let mut staged_queue = (!cutoff_sessions.is_empty()).then(|| cache.payer_wait.clone());
+        let queue = if let Some(queue) = &mut staged_queue {
+            queue.remove_native_sessions(&cutoff_sessions);
+            queue
+        } else {
+            &mut cache.payer_wait
+        };
+        if !queue.is_empty() {
             let sessions = roots
                 .iter()
                 .filter(|root| accepted.contains(&root.session))
@@ -338,7 +377,7 @@ impl ClaudeThalamusSource {
                     )
                 })
                 .collect();
-            cache.payer_wait.update_recorded_sessions(&sessions);
+            queue.update_recorded_sessions(&sessions);
         }
         claude_code_source::record_requests_in_lane(
             state,
@@ -349,12 +388,16 @@ impl ClaudeThalamusSource {
             &mut outcome,
             &|| stop.load(Ordering::Relaxed),
             harness_drain::DrainMode::Full,
-            Some((&mut cache.payer_wait, &requests)),
+            Some((queue, &requests)),
         )?;
+        if let Some(queue) = staged_queue {
+            cache.payer_wait = queue;
+        }
         for transaction in transactions.drain(..) {
             transaction.commit();
         }
         cache.resumes = resumes;
+        cache.cutoffs.extend(new_cutoffs);
         for (session, refs) in refs_by_session {
             if outcome.quarantined_refs.iter().any(|r| refs.contains(r)) {
                 blocked.insert(session);
@@ -410,7 +453,7 @@ impl ClaudeThalamusSource {
             }
             declared_roots::publish_ack(state, SOURCE_KEY, cache.ack.as_ref().expect("ack loaded"));
         }
-        Ok((!problems.is_empty()).then(|| problems.join("; ")))
+        Ok(declared_roots::drain_health(problems, cutoff_problems))
     }
 }
 
@@ -454,6 +497,15 @@ impl HarnessSource for ClaudeThalamusSource {
         at: i64,
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
+        self.drain(state, at, stop).map(DrainHealth::into_reason)
+    }
+
+    fn drain_health_report(
+        &self,
+        state: &SharedState,
+        at: i64,
+        stop: &AtomicBool,
+    ) -> Result<DrainHealth, SourceDrainError> {
         self.drain(state, at, stop)
     }
 }
@@ -563,6 +615,14 @@ mod tests {
                     stop: &AtomicBool,
                 ) -> Result<Option<String>, SourceDrainError> {
                     self.0.drain_for_health(state, self.1, stop)
+                }
+                fn drain_health_report(
+                    &self,
+                    state: &SharedState,
+                    _: i64,
+                    stop: &AtomicBool,
+                ) -> Result<DrainHealth, SourceDrainError> {
+                    self.0.drain_health_report(state, self.1, stop)
                 }
             }
             run_iteration_with_harness(
