@@ -85,7 +85,7 @@ struct LoginPlans {
 
 impl LoginPlans {
     fn from_history(mut history: Vec<VaultPlan>) -> Self {
-        let credentials = history
+        let mut credentials: BTreeMap<_, _> = history
             .iter()
             .filter(|row| row.account_id.is_none())
             .filter_map(|row| Some((row.credential_id.clone(), row.plan_key.clone()?)))
@@ -124,7 +124,12 @@ impl LoginPlans {
                 let multiple = providers
                     .get(id.as_str())
                     .is_some_and(|keys| keys.len() > 1);
-                (!multiple && !ambiguous.contains(id.as_str())).then_some((id, row.plan_key?))
+                let plan = row.plan_key?;
+                if multiple || ambiguous.contains(id.as_str()) {
+                    return None;
+                }
+                credentials.insert(row.credential_id, plan.clone());
+                Some((id, plan))
             })
             .collect();
         Self {

@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{types::Value, Connection};
 
 use crate::catalog_client::CatalogClient;
-use crate::subscription::plan_lookup_key;
 use crate::valuation::EventTokens;
 
 use super::super::{
     for_events, resolve_rate_inputs, MultiplierError, ResolvedRates, PLAN_CALL_PREDICATE,
 };
-use super::{capture_pool_readings, PlannedPool, PoolCoverage, PoolLogin, PoolReadingCapture};
+use super::{
+    call_logins, capture_pool_readings, PlannedPool, PoolCoverage, PoolLogin, PoolReadingCapture,
+};
 
 #[derive(Debug)]
 pub struct PoolDayCapture {
@@ -121,7 +122,7 @@ fn capture_calls_in_snapshot(
     let logins: BTreeSet<_> = readings
         .streams
         .iter()
-        .map(|stream| (stream.login.ledger, stream.login.id.as_str()))
+        .map(|stream| readings.stream_login(&stream.login))
         .collect();
     let mut calls = Vec::new();
     if logins.is_empty() {
@@ -135,22 +136,26 @@ fn capture_calls_in_snapshot(
             Value::Integer(readings.interval_end_ms),
         ],
         |event, paying_credential| {
-            let Some((ledger, login)) =
-                plan_lookup_key(event.account_ref.as_deref(), paying_credential.as_deref())
-            else {
-                return Ok(());
-            };
-            if !logins.contains(&(ledger, login)) {
-                return Ok(());
-            }
-            if let Some(plan) = readings.plan_at(ledger, login, event.occurred_at_ms) {
+            let mut candidates = call_logins(
+                &readings.aliases,
+                event.account_ref.as_deref(),
+                paying_credential.as_deref(),
+            );
+            if let Some((login, plan)) = candidates.find_map(|(ledger, id)| {
+                let login = PoolLogin {
+                    ledger,
+                    id: id.into(),
+                };
+                if !logins.contains(&login) {
+                    return None;
+                }
+                let plan = readings.plan_at(ledger, id, event.occurred_at_ms)?;
+                Some((login, plan))
+            }) {
                 calls.push(PoolCall {
                     id: event.id,
                     occurred_at_ms: event.occurred_at_ms,
-                    login: PoolLogin {
-                        ledger,
-                        id: login.into(),
-                    },
+                    login,
                     plan: plan.into(),
                     tokens: event.tokens,
                 });

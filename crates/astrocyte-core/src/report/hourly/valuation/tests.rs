@@ -113,6 +113,7 @@ fn valuation_migration_requeues_existing_media_and_unavailable_rate_hours_only()
         conn.execute_batch(step.statements).unwrap();
     }
     crate::test_support::add_scope_schema_for_historical_summary(&conn);
+    crate::test_support::add_vault_label_for_historical_report(&conn);
     let history = serde_json::from_value(json!({"source":"test","provider_id":"provider","model_id":"media","fact_prefix":"rate.","eras":[],"served_by_key":{
         "rate.input_audio.per_second":[{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"priced","units":7,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"},"per":1}}]
     }})).unwrap();
@@ -248,6 +249,7 @@ fn spend_report_values_media_tokens_with_exact_quality_selector() {
         conn.execute_batch(step.statements).unwrap();
     }
     let token_rate = |units| json!({"state":"priced","units":units,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}});
+    crate::test_support::add_vault_label_for_historical_report(&conn);
     let history = serde_json::from_value(json!({"source":"test","provider_id":"provider","model_id":"media","fact_prefix":"rate.","eras":[],"served_by_key":{
         "rate.output_image":[{"from_ms":0,"until_ms":null,"state":"value","value":token_rate(2_000_000)}],
         "rate.output_image.quality.high":[{"from_ms":0,"until_ms":2,"state":"value","value":token_rate(250_000)}, {"from_ms":2,"until_ms":null,"state":"value","value":token_rate(500_000)}]
@@ -479,6 +481,7 @@ fn spend_report_revalues_media_cache_writes_in_preupgrade_hour() {
     for step in previous {
         conn.execute_batch(step.statements).unwrap();
     }
+    crate::test_support::add_vault_label_for_historical_report(&conn);
     record_media_cache_write(&mut conn);
     let following_day = fees::DAY_MS / HOUR_MS;
     for (offset, role, selectors) in [

@@ -11,6 +11,9 @@ use crate::subscription::{
 
 pub const VAULT_OPERATOR: &str = "vault";
 
+mod aliases;
+pub(crate) use aliases::VaultAliases;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Diagnostics {
     pub unknown_plans: Vec<VaultPlan>,
@@ -111,11 +114,9 @@ pub struct AccountMismatch {
 /// plans are eligible to close; `spend.subscription.set` writes a NULL operator,
 /// which identifies a hand-recorded plan.
 ///
-/// A record with an account id is reconciled into the account ledger, keyed by
-/// `(provider, account)`. A record with no account id (an API key, or a login
-/// whose vault record has no account) is reconciled into the credential
-/// ledger, keyed by `(provider, credential id)`, with the same start rule,
-/// hand-plan protection, close-on-change and pricing.
+/// Vault plans are reconciled on the credential ledger. Account observations
+/// identify aliases, not successor plan intervals. An exact hand plan still
+/// prevents the Vault from opening a plan for that account.
 ///
 /// `vault_tiers` maps each credential in the vault's latest listing to the plan
 /// key the vault states for it now. Config seeds are skipped, except a seed of
@@ -175,32 +176,10 @@ pub fn prepare_reconciliation(
     for plan in plans.iter().filter(|plan| plan.source != "config") {
         close_obsolete_credential_keys(conn, plan, now, &mut changes)?;
     }
-    for plan in &winners {
-        if plan.source == "config" {
-            continue;
-        }
-        let Some(provider) = &plan.provider else {
-            continue;
-        };
-        let Some(account) = &plan.account_id else {
-            continue;
-        };
-        reconcile_key(
-            conn,
-            PlanLedger::Account,
-            provider,
-            account,
-            plan,
-            false,
-            prices,
-            now,
-            &mut diagnostics,
-            &mut changes,
-        )?;
-    }
-    // One history row per credential reaches here, so a credential with no
-    // account id is its own winner.
-    for plan in plans.iter().filter(|plan| plan.account_id.is_none()) {
+    for plan in winners
+        .iter()
+        .chain(plans.iter().filter(|plan| plan.account_id.is_none()))
+    {
         let seed = confirmed_seed(plan);
         if plan.source == "config" && !seed {
             continue;
@@ -208,11 +187,26 @@ pub fn prepare_reconciliation(
         let Some(provider) = &plan.provider else {
             continue;
         };
+        // A more recently observed record can win the tier for a shared
+        // account. While the open plan's owner still lists that account, keep
+        // one fee interval rather than opening another on the winning record.
+        let owner = if let Some(account) = &plan.account_id {
+            subscription::open_vault_credential(conn, provider, account)
+                .map_err(|error| error.to_string())?
+                .filter(|owner| {
+                    plans.iter().any(|other| {
+                        other.credential_id == *owner
+                            && other.provider.as_ref() == Some(provider)
+                            && other.account_id.as_ref() == Some(account)
+                    })
+                })
+        } else {
+            None
+        };
         reconcile_key(
             conn,
-            PlanLedger::Credential,
             provider,
-            &plan.credential_id,
+            owner.as_deref().unwrap_or(&plan.credential_id),
             plan,
             seed,
             prices,
@@ -233,38 +227,30 @@ fn close_obsolete_credential_keys(
     now: i64,
     changes: &mut Vec<LedgerChange>,
 ) -> Result<(), String> {
-    // The credential id stays stable when its billing key changes. A plan tier's
-    // effective date can predate that change, so close at the first observation
-    // of the new identity after the last evidence for the old one.
+    // A provider change can retire a plan; an account alias change cannot.
     let mut query = conn
         .prepare_cached(
             "SELECT s.provider, (
              SELECT changed.observed_at_ms FROM vault_plan_history changed
              WHERE changed.credential_id=s.credential_ref AND changed.source<>'config'
-               AND changed.effective_from_ms<=?4
-               AND (changed.account_id IS NOT NULL OR changed.provider<>s.provider)
+               AND changed.effective_from_ms<=?3
+               AND changed.provider<>s.provider
                AND changed.history_id > (
                    SELECT previous.history_id FROM vault_plan_history previous
                    WHERE previous.credential_id=s.credential_ref AND previous.provider=s.provider
-                     AND previous.account_id IS NULL AND previous.effective_from_ms<=?4
+                     AND previous.effective_from_ms<=?3
                    ORDER BY previous.history_id DESC LIMIT 1
                )
              ORDER BY changed.history_id LIMIT 1
          ) FROM credential_subscription s
-         WHERE s.credential_ref=?1 AND s.effective_to_ms IS NULL AND s.operator=?5
-           AND (?2 IS NOT NULL OR s.provider<>?3)
+         WHERE s.credential_ref=?1 AND s.effective_to_ms IS NULL AND s.operator=?4
+           AND s.provider<>?2
          ORDER BY s.provider",
         )
         .map_err(|error| error.to_string())?;
     let rows = query
         .query_map(
-            params![
-                plan.credential_id,
-                plan.account_id,
-                plan.provider,
-                now,
-                VAULT_OPERATOR
-            ],
+            params![plan.credential_id, plan.provider, now, VAULT_OPERATOR],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
         )
         .map_err(|error| error.to_string())?;
@@ -290,7 +276,6 @@ fn close_obsolete_credential_keys(
 #[allow(clippy::too_many_arguments)]
 fn reconcile_key(
     conn: &Connection,
-    ledger: PlanLedger,
     provider: &str,
     key: &str,
     plan: &VaultPlan,
@@ -300,17 +285,27 @@ fn reconcile_key(
     diagnostics: &mut Diagnostics,
     changes: &mut Vec<LedgerChange>,
 ) -> Result<(), String> {
-    let (table, key_column) = match ledger {
-        PlanLedger::Account => ("account_subscription", "account_ref"),
-        PlanLedger::Credential => ("credential_subscription", "credential_ref"),
-    };
+    let ledger = PlanLedger::Credential;
+    if let Some(account) = &plan.account_id {
+        let hand = subscription::subscription_in_force(conn, provider, account, now)
+            .map_err(|error| error.message())?;
+        if let Some(hand) = hand {
+            if plan.plan_key.as_ref() != Some(&hand.plan_name) {
+                diagnostics.hand_vault_differences.push(HandDifference {
+                    provider: provider.into(),
+                    account_id: account.clone(),
+                    ledger_plan: hand.plan_name,
+                    vault_plan: plan.plan_key.clone(),
+                });
+            }
+            return Ok(());
+        }
+    }
     let open = conn
         .query_row(
-            &format!(
-                "SELECT {key_column},provider,plan_name,recurring_cost_minor,currency,
-                        amount_exponent,period,effective_from_ms,effective_to_ms,operator FROM {table}
-             WHERE provider=?1 AND {key_column}=?2 AND effective_to_ms IS NULL"
-            ),
+            "SELECT credential_ref,provider,plan_name,recurring_cost_minor,currency,
+                    amount_exponent,period,effective_from_ms,effective_to_ms,operator
+             FROM credential_subscription WHERE provider=?1 AND credential_ref=?2 AND effective_to_ms IS NULL",
             params![provider, key],
             subscription::read_subscription,
         )
@@ -347,6 +342,7 @@ fn reconcile_key(
                             open.plan_name.clone(),
                             price.boundary_at_ms,
                         ),
+                        plan.account_id.clone(),
                     ));
                 }
             }
@@ -355,7 +351,7 @@ fn reconcile_key(
     }
     let has_history: bool = conn
         .query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE provider=?1 AND {key_column}=?2)"),
+            "SELECT EXISTS(SELECT 1 FROM credential_subscription WHERE provider=?1 AND credential_ref=?2)",
             params![provider, key],
             |row| row.get(0),
         )
@@ -379,19 +375,20 @@ fn reconcile_key(
     let Some(price) = price else {
         return Ok(());
     };
-    // A credential's calls are the account-less calls whose paying credential
-    // is the key, by the rule coverage matches them with.
-    let first_call_sql = match ledger {
-        PlanLedger::Account => {
-            "SELECT min(occurred_at_ms) FROM usage_event WHERE provider=?1 AND account_ref=?2"
-        }
-        PlanLedger::Credential => {
-            "SELECT min(occurred_at_ms) FROM usage_event WHERE provider=?1 AND account_ref IS NULL
-               AND COALESCE(resolved_credential,auth_selection)=?2"
-        }
-    };
     let first_call: Option<i64> = conn
-        .query_row(first_call_sql, params![provider, key], |row| row.get(0))
+        .query_row(
+            "SELECT min(first_call) FROM (
+                 SELECT min(occurred_at_ms) AS first_call FROM usage_event WHERE provider=?1
+                   AND (COALESCE(resolved_credential,auth_selection)=?2 OR account_ref=?3)
+                 UNION ALL
+                 SELECT min(e.occurred_at_ms) FROM vault_plan_history h CROSS JOIN usage_event e
+                   ON e.provider=?1 AND e.account_ref=h.account_id
+                 WHERE (h.provider=?1 OR h.provider IS NULL) AND h.credential_id=?2 AND h.source<>'config'
+                   AND h.account_id IS NOT NULL
+             )",
+            params![provider, key, plan.account_id],
+            |row| row.get(0),
+        )
         .map_err(|error| error.to_string())?;
     let Some(first_call) = first_call else {
         return Ok(());
@@ -404,6 +401,7 @@ fn reconcile_key(
     changes.push(LedgerChange::Set(
         ledger,
         price.set_request(provider, key, plan.plan_key.clone().unwrap(), from),
+        plan.account_id.clone(),
     ));
     Ok(())
 }
@@ -451,14 +449,14 @@ pub struct Reconciliation {
 
 enum LedgerChange {
     Close(PlanLedger, CloseSubscriptionRequest),
-    Set(PlanLedger, SetSubscriptionRequest),
+    Set(PlanLedger, SetSubscriptionRequest, Option<String>),
 }
 
 impl LedgerChange {
     fn key(&self) -> (PlanLedger, &str, &str) {
         match self {
             Self::Close(ledger, request) => (*ledger, &request.provider, &request.account_ref),
-            Self::Set(ledger, request) => (*ledger, &request.provider, &request.account_ref),
+            Self::Set(ledger, request, _) => (*ledger, &request.provider, &request.account_ref),
         }
     }
 
@@ -467,9 +465,14 @@ impl LedgerChange {
             Self::Close(ledger, request) => {
                 subscription::close_plan_in_tx(tx, *ledger, request).map(|_| ())
             }
-            Self::Set(ledger, request) => {
-                subscription::set_plan_in_tx(tx, *ledger, request, Some(VAULT_OPERATOR)).map(|_| ())
-            }
+            Self::Set(ledger, request, alias) => subscription::set_plan_with_alias_in_tx(
+                tx,
+                *ledger,
+                request,
+                Some(VAULT_OPERATOR),
+                alias.as_deref(),
+            )
+            .map(|_| ()),
         }
     }
 }
@@ -640,11 +643,15 @@ pub fn append_in_tx(tx: &Transaction<'_>, plan: &VaultPlan) -> rusqlite::Result<
     if !differs_from_latest(tx, plan)? {
         return Ok(false);
     }
+    let distinct_alias = aliases::is_new_alias(tx, plan)?;
     tx.execute(
         "INSERT INTO vault_plan_history(credential_id,provider,account_id,plan_tier,plan_key,source,effective_from_ms,observed_at_ms)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![plan.credential_id,plan.provider,plan.account_id,plan.plan_tier,plan.plan_key,plan.source,plan.effective_from_ms,plan.observed_at_ms],
     )?;
+    if distinct_alias {
+        aliases::invalidate_coverage_in_tx(tx, plan)?;
+    }
     Ok(true)
 }
 
@@ -781,6 +788,7 @@ mod tests {
                     period: SubscriptionPeriod::Month,
                     effective_from: 3000,
                 },
+                None,
             );
             let changes = if refused_first {
                 vec![refused, allowed]
@@ -1078,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn reconciliation_closes_obsolete_credential_keys_at_first_identity_observation() {
+    fn reconciliation_retires_a_provider_key_but_not_an_account_alias() {
         for (next_provider, next_account) in [("openai", Some("account")), ("anthropic", None)] {
             let mut conn = crate::test_support::conn();
             let mut plan = VaultPlan {
@@ -1129,7 +1137,11 @@ mod tests {
                 intervals,
                 [
                     ("manual".into(), 175, None),
-                    ("openai".into(), 150, Some(400))
+                    (
+                        "openai".into(),
+                        150,
+                        (next_provider != "openai").then_some(400)
+                    )
                 ]
             );
         }

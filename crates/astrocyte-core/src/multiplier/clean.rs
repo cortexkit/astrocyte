@@ -1,6 +1,5 @@
 //! Reset-aware, matched account-hour calibration. Do not pool readings across
 //! plans: a point on one plan is not interchangeable with a point on another.
-use crate::subscription::PlanLedger;
 
 use super::calibration::{CalibrationBin, MIN_ACTIVE_DAYS};
 use super::measurement::{
@@ -322,8 +321,12 @@ pub(super) fn measure_pool(
 
     let mut counters = BTreeMap::<_, PoolCounter>::new();
     for run in reading_runs {
+        let price = &prices[run.login];
         let delta = measure_run(
-            &run.login.id,
+            price
+                .credential_ref
+                .as_deref()
+                .unwrap_or(&price.account_ref),
             run.readings.iter().map(|r| {
                 (
                     r.fetched_at_instant_ns,
@@ -400,16 +403,24 @@ pub(super) fn measure_pool(
     }
     let token_interval = Some(interval);
     let usage = measure_usage(clean_calls, token_interval, &lookup)?;
+    let mut counter_fees: Vec<_> = counters
+        .iter()
+        .map(|(&login, counter)| (counter, &prices[login]))
+        .collect();
+    counter_fees.sort_by(|(_, a), (_, b)| {
+        (&a.credential_ref, &a.account_ref).cmp(&(&b.credential_ref, &b.account_ref))
+    });
     let quota = measure_quota(
         row.window_minutes,
         token_interval,
-        counters.iter().map(|(&login, counter)| CounterFee {
+        counter_fees.into_iter().map(|(counter, price)| CounterFee {
             counter: &counter.delta,
-            identity_field: match login.ledger {
-                PlanLedger::Account => "account_ref",
-                PlanLedger::Credential => "credential_ref",
+            identity_field: if price.credential_ref.is_some() {
+                "credential_ref"
+            } else {
+                "account_ref"
             },
-            price: prices.get(login),
+            price: Some(price),
             segments: counter.segments,
         }),
     )?;

@@ -180,6 +180,16 @@ pub fn migrate_store(store: &SqliteStore) -> Result<MigrationOutcome, StoreError
         }
     }
     let mut outcome = store.migrate("astrocyte", MIGRATIONS)?;
+    if outcome.applied > 0 && outcome.recorded == 93 {
+        let moved: i64 = store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM credential_subscription WHERE account_alias_at_open IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+        })?;
+        tracing::info!(target: "astrocyte", moved, "re-anchored vault subscription intervals on credentials");
+    }
     outcome.applied += applied;
     Ok(outcome)
 }
@@ -644,6 +654,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 92,
         statements: migrations::v80_v99::V92,
     },
+    Migration {
+        version: 93,
+        statements: migrations::v80_v99::V93,
+    },
 ];
 
 #[cfg(test)]
@@ -718,6 +732,7 @@ mod tests {
     include!("store/v69_tests.rs");
     include!("store/v70_tests.rs");
     include!("store/v85_tests.rs");
+    include!("store/v93_tests.rs");
 
     #[test]
     fn vm_counter_measures_transaction_before_connection_closes() {

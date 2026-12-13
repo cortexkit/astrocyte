@@ -54,8 +54,8 @@ copies that timeout without running the table-creating probes.
 | `priced_charge` | Each row records a charge-chain entry for a measurement and the origin of the pricing act. | insert only |
 | `pricing_pending` | Each row identifies an event with a measurement that has no current charge head. | queue |
 | `pricing_selection_state` | The row tracks subscription-plan generations, the last generation whose history has been repriced, and the last completed pricing queue check. | one row |
-| `account_subscription` | Each row declares an effective-dated subscription plan for a provider account. | insert; close once |
-| `credential_subscription` | Each row declares an effective-dated subscription plan for a vault credential that has no account id, recorded only by vault-plan reconciliation. | insert; close once |
+| `account_subscription` | Each row declares a hand-entered plan for an exact provider account. | insert; close once |
+| `credential_subscription` | Each row declares an effective-dated Vault plan for a credential. An opening account label, when present, is separate from the key. | insert; close once |
 | `vault_plan_history` | Each row preserves a vault record's changed plan key, raw provider and tier, optional account, source, effective time and observation time. | insert only, including unknown-plan changes |
 | `vault_plan_seed` | The singleton marks completion of the committed config's one-time plan-history import. | insert once |
 | `statement` | Each row records a vendor statement identity. | insert only |
@@ -857,6 +857,14 @@ overlap trigger is created after the insert-once trigger, so an overlapping
 plan is refused as an overlap.
 The migration leaves `account_subscription` and every stored row unchanged.
 Test: `schema_v47_adds_an_empty_guarded_credential_ledger_and_changes_no_rows`.
+
+Migration 93 moves Vault-owned account plans to the credential ledger without
+changing their dates, prices, plan names or provenance. The prior account key
+becomes the opening account label. Each moved interval must match exactly one
+credential in Vault history by provider, account and plan key. Missing or
+ambiguous ownership, or an overlap in the destination ledger, refuses the
+migration before any changes commit. Hand plans, usage, measurements and
+charges are unchanged. The store logs the number of moved intervals.
 
 Migration 50 advances the shared spend/Run summary format to 6 and adds
 `runner` and the derived host `harness` to the spend summary cell key. Host

@@ -241,6 +241,24 @@ pub fn set_subscription_in_tx(
     request: &SetSubscriptionRequest,
     operator: Option<&str>,
 ) -> Result<AccountSubscription, SubscriptionError> {
+    if operator != Some(crate::vault_plan::VAULT_OPERATOR) {
+        if let Some(credential) =
+            open_vault_credential(tx, &request.provider, &request.account_ref)?
+        {
+            validate_request(request, operator)?;
+            let close = CloseSubscriptionRequest {
+                provider: request.provider.clone(),
+                account_ref: credential,
+                effective_to: request.effective_from,
+            };
+            close_plan_in_tx(tx, PlanLedger::Credential, &close).map_err(|error| match error {
+                SubscriptionError::Refused(SubscriptionRefusal::CloseBeforeEffectiveFrom) => {
+                    SubscriptionError::Refused(SubscriptionRefusal::OverlappingEffectiveRange)
+                }
+                error => error,
+            })?;
+        }
+    }
     set_plan_in_tx(tx, PlanLedger::Account, request, operator)
 }
 
@@ -248,8 +266,8 @@ pub fn set_subscription_in_tx(
 ///
 /// An account plan is keyed by the provider account a call reports
 /// (`usage_event.account_ref`). A credential plan is keyed by the vault
-/// credential that paid for a call reporting no account; only vault-plan
-/// reconciliation writes one. Both tables have the same columns and guards.
+/// credential, whether or not a call also reports an account. Vault-plan
+/// reconciliation opens those intervals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PlanLedger {
     Account,
@@ -279,6 +297,16 @@ pub fn set_plan_in_tx(
     ledger: PlanLedger,
     request: &SetSubscriptionRequest,
     operator: Option<&str>,
+) -> Result<AccountSubscription, SubscriptionError> {
+    set_plan_with_alias_in_tx(tx, ledger, request, operator, None)
+}
+
+pub(crate) fn set_plan_with_alias_in_tx(
+    tx: &Transaction<'_>,
+    ledger: PlanLedger,
+    request: &SetSubscriptionRequest,
+    operator: Option<&str>,
+    account_alias: Option<&str>,
 ) -> Result<AccountSubscription, SubscriptionError> {
     validate_request(request, operator)?;
     recurring_cost_nanos(request.recurring_cost_minor, request.amount_exponent)?;
@@ -325,25 +353,36 @@ pub fn set_plan_in_tx(
             request.effective_from
         ],
     )?;
-    tx.execute(
-        &format!(
-            "INSERT INTO {table} (
-             {key},provider,plan_name,recurring_cost_minor,currency,
-             amount_exponent,period,effective_from_ms,effective_to_ms,operator
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL,?9)"
-        ),
-        params![
-            request.account_ref,
-            request.provider,
-            request.plan_name,
-            request.recurring_cost_minor,
-            request.currency,
-            i64::from(request.amount_exponent),
-            request.period.as_str(),
-            request.effective_from,
-            operator,
-        ],
-    )?;
+    let fields = format!(
+        "{key},provider,plan_name,recurring_cost_minor,currency,
+                         amount_exponent,period,effective_from_ms,effective_to_ms,operator"
+    );
+    let values = "?1,?2,?3,?4,?5,?6,?7,?8,NULL,?9";
+    let args = params![
+        request.account_ref,
+        request.provider,
+        request.plan_name,
+        request.recurring_cost_minor,
+        request.currency,
+        i64::from(request.amount_exponent),
+        request.period.as_str(),
+        request.effective_from,
+        operator,
+    ];
+    if let Some(alias) = account_alias {
+        debug_assert_eq!(ledger, PlanLedger::Credential);
+        tx.execute(
+            &format!("INSERT INTO {table} ({fields},account_alias_at_open) VALUES ({values},?10)"),
+            rusqlite::params_from_iter(
+                args.iter().copied().chain([&alias as &dyn rusqlite::ToSql]),
+            ),
+        )?;
+    } else {
+        tx.execute(
+            &format!("INSERT INTO {table} ({fields}) VALUES ({values})"),
+            args,
+        )?;
+    }
     advance_plan_generation_in_tx(tx)?;
 
     Ok(AccountSubscription {
@@ -401,7 +440,54 @@ pub fn close_subscription_in_tx(
     tx: &Transaction<'_>,
     request: &CloseSubscriptionRequest,
 ) -> Result<ClosedSubscription, SubscriptionError> {
-    close_plan_in_tx(tx, PlanLedger::Account, request)
+    match close_plan_in_tx(tx, PlanLedger::Account, request) {
+        Err(SubscriptionError::Refused(SubscriptionRefusal::NoOpenSubscription)) => {
+            let Some(credential) =
+                open_vault_credential(tx, &request.provider, &request.account_ref)?
+            else {
+                return Err(SubscriptionError::Refused(
+                    SubscriptionRefusal::NoOpenSubscription,
+                ));
+            };
+            let mut closed = close_plan_in_tx(
+                tx,
+                PlanLedger::Credential,
+                &CloseSubscriptionRequest {
+                    account_ref: credential,
+                    ..request.clone()
+                },
+            )?;
+            closed
+                .subscription
+                .account_ref
+                .clone_from(&request.account_ref);
+            Ok(closed)
+        }
+        result => result,
+    }
+}
+
+pub(crate) fn open_vault_credential(
+    conn: &Connection,
+    provider: &str,
+    account: &str,
+) -> rusqlite::Result<Option<String>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT p.credential_ref FROM credential_subscription p
+         WHERE p.provider=?1 AND p.operator='vault' AND p.effective_to_ms IS NULL
+         AND COALESCE((SELECT h.account_id FROM vault_plan_history h
+             WHERE h.credential_id=p.credential_ref AND (h.provider=p.provider OR h.provider IS NULL)
+               AND h.source<>'config' AND h.account_id IS NOT NULL AND h.account_id<>''
+             ORDER BY h.history_id DESC LIMIT 1),p.account_alias_at_open)=?2 LIMIT 2",
+    )?;
+    let mut rows =
+        statement.query_map(params![provider, account], |row| row.get::<_, String>(0))?;
+    let first = rows.next().transpose()?;
+    Ok(if rows.next().transpose()?.is_some() {
+        None
+    } else {
+        first
+    })
 }
 
 /// [`close_subscription_in_tx`] for either ledger. For the credential
@@ -557,20 +643,28 @@ pub fn coverage_backfill_page(
          )
          SELECT c.event_key,c.charge_key,CASE WHEN NOT EXISTS (
              SELECT 1 FROM priced_charge AS child WHERE child.supersedes=c.charge_key
-         ) AND CASE WHEN e.account_ref IS NOT NULL THEN EXISTS (
+          ) AND (EXISTS (
              SELECT 1 FROM account_subscription AS p
              WHERE p.provider=e.provider AND p.account_ref=e.account_ref
                AND p.effective_from_ms=(SELECT MAX(a.effective_from_ms) FROM account_subscription a
                    WHERE a.provider=e.provider AND a.account_ref=e.account_ref AND a.effective_from_ms<=e.occurred_at_ms)
                AND (p.effective_to_ms IS NULL OR p.effective_to_ms>e.occurred_at_ms)
-         ) ELSE EXISTS (
+          ) OR EXISTS (
              SELECT 1 FROM credential_subscription AS p
              WHERE p.provider=e.provider AND p.credential_ref=COALESCE(e.resolved_credential,e.auth_selection)
                AND p.effective_from_ms=(SELECT MAX(a.effective_from_ms) FROM credential_subscription a
                    WHERE a.provider=e.provider AND a.credential_ref=COALESCE(e.resolved_credential,e.auth_selection)
                      AND a.effective_from_ms<=e.occurred_at_ms)
-               AND (p.effective_to_ms IS NULL OR p.effective_to_ms>e.occurred_at_ms)
-         ) END THEN e.event_id END
+                AND (p.effective_to_ms IS NULL OR p.effective_to_ms>e.occurred_at_ms)
+                AND (e.account_ref IS NULL OR p.operator='vault')
+          ) OR (SELECT COUNT(*)=1 FROM (
+              SELECT DISTINCT p.credential_ref FROM vault_plan_history h
+              CROSS JOIN credential_subscription p ON p.provider=e.provider AND p.credential_ref=h.credential_id
+              WHERE (h.provider=e.provider OR h.provider IS NULL) AND h.account_id=e.account_ref AND h.source<>'config'
+                AND p.operator='vault' AND p.effective_from_ms<=e.occurred_at_ms
+                AND (p.effective_to_ms IS NULL OR p.effective_to_ms>e.occurred_at_ms)
+              LIMIT 2
+          ))) THEN e.event_id END
          FROM candidates AS c CROSS JOIN usage_event AS e ON e.event_key=c.event_key
          ORDER BY c.event_key,c.charge_key",
     )?;
@@ -670,28 +764,16 @@ pub(crate) fn read_subscription(row: &rusqlite::Row<'_>) -> rusqlite::Result<Acc
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CoverageExpectation {
     NotApplicable,
-    Missing {
-        ledger: PlanLedger,
-        provider: String,
-        plan_ref: String,
-        instant_ms: i64,
-    },
+    Missing,
     Covered {
         ledger: PlanLedger,
-        provider: String,
         plan_ref: String,
-        instant_ms: i64,
         effective_from: i64,
         currency: String,
     },
 }
 
-/// The ledger and key a subscription call's plan is looked up by. A call that
-/// reports an account matches account plans by that account, as it always
-/// has. A call with no account (NULL, not empty) matches credential plans by
-/// its paying credential: `resolved_credential` when recorded, otherwise
-/// `auth_selection`, compared exactly. Every place that decides or reports
-/// coverage uses this one rule.
+/// The legacy identity used for unaliased account and credential streams.
 pub fn plan_lookup_key<'a>(
     account_ref: Option<&'a str>,
     paying_credential: Option<&'a str>,
@@ -703,6 +785,50 @@ pub fn plan_lookup_key<'a>(
         }
         _ => None,
     }
+}
+
+/// Resolve one active plan. A hand-entered plan matches only the exact account.
+/// Vault plans match the paying credential first, or one unambiguous account
+/// alias from Vault history, regardless of when the Vault observed that alias.
+pub(crate) fn covering_plan(
+    conn: &Connection,
+    provider: &str,
+    account: Option<&str>,
+    payer: Option<&str>,
+    at: i64,
+) -> Result<Option<(PlanLedger, AccountSubscription)>, SubscriptionError> {
+    if let Some(account) = account.filter(|account| !account.is_empty()) {
+        if let Some(plan) = plan_in_force(conn, PlanLedger::Account, provider, account, at)? {
+            return Ok(Some((PlanLedger::Account, plan)));
+        }
+    }
+    if let Some(payer) = payer.filter(|payer| !payer.is_empty()) {
+        if let Some(plan) = plan_in_force(conn, PlanLedger::Credential, provider, payer, at)? {
+            if account.is_none()
+                || plan.operator.as_deref() == Some(crate::vault_plan::VAULT_OPERATOR)
+            {
+                return Ok(Some((PlanLedger::Credential, plan)));
+            }
+        }
+    }
+    let Some(account) = account.filter(|account| !account.is_empty()) else {
+        return Ok(None);
+    };
+    let mut statement = conn.prepare_cached(
+        "SELECT p.credential_ref,p.provider,p.plan_name,p.recurring_cost_minor,p.currency,
+                p.amount_exponent,p.period,p.effective_from_ms,p.effective_to_ms,p.operator
+         FROM (SELECT DISTINCT credential_id FROM vault_plan_history
+               WHERE (provider=?1 OR provider IS NULL) AND account_id=?2 AND source<>'config') h
+         CROSS JOIN credential_subscription p ON p.provider=?1 AND p.credential_ref=h.credential_id
+         WHERE p.operator='vault' AND p.effective_from_ms<=?3
+           AND (p.effective_to_ms IS NULL OR p.effective_to_ms>?3) LIMIT 2",
+    )?;
+    let mut plans = statement.query_map(params![provider, account, at], read_subscription)?;
+    let first = plans.next().transpose()?;
+    if plans.next().transpose()?.is_some() {
+        return Ok(None);
+    }
+    Ok(first.map(|plan| (PlanLedger::Credential, plan)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -760,46 +886,43 @@ fn read_plan_in_tx(
         None => pricing::read_reprice_in_tx(tx, event_id)?,
     };
 
-    let identity = pricing.subscription_coverage_identity();
-    let lookup = plan_lookup_key(identity.account_ref, identity.paying_credential);
-    let coverage = match (
-        identity.provider,
-        lookup,
-        identity.instant_ms,
-        identity.charge_basis,
-    ) {
-        (
-            Some(provider),
-            Some((ledger, plan_ref)),
-            Some(instant_ms),
-            ChargeBasis::SubscriptionIncluded,
-        ) if !provider.is_empty() => {
-            let provider = provider.to_string();
-            let plan_ref = plan_ref.to_string();
-            match plan_in_force(tx, ledger, &provider, &plan_ref, instant_ms)? {
-                Some(subscription) => CoverageExpectation::Covered {
-                    ledger,
-                    provider,
-                    plan_ref,
-                    instant_ms,
-                    effective_from: subscription.effective_from,
-                    currency: subscription.currency,
-                },
-                None => CoverageExpectation::Missing {
-                    ledger,
-                    provider,
-                    plan_ref,
-                    instant_ms,
-                },
-            }
-        }
-        _ => CoverageExpectation::NotApplicable,
-    };
+    let coverage = coverage_expectation(tx, &pricing)?;
     Ok(SubscriptionRepricePlan {
         event_id: event_id.to_string(),
         pricing,
         coverage,
     })
+}
+
+fn coverage_expectation(
+    conn: &Connection,
+    pricing: &RepricePlan,
+) -> Result<CoverageExpectation, SubscriptionError> {
+    let identity = pricing.subscription_coverage_identity();
+    let (Some(provider), Some(at), ChargeBasis::SubscriptionIncluded) = (
+        identity.provider,
+        identity.instant_ms,
+        identity.charge_basis,
+    ) else {
+        return Ok(CoverageExpectation::NotApplicable);
+    };
+    Ok(
+        match covering_plan(
+            conn,
+            provider,
+            identity.account_ref,
+            identity.paying_credential,
+            at,
+        )? {
+            Some((ledger, plan)) => CoverageExpectation::Covered {
+                ledger,
+                plan_ref: plan.account_ref,
+                effective_from: plan.effective_from,
+                currency: plan.currency,
+            },
+            None => CoverageExpectation::Missing,
+        },
+    )
 }
 
 pub fn resolve_reprice(
@@ -829,11 +952,10 @@ fn resolve_reprice_with_catalog(
         (CoverageExpectation::Covered { currency, .. }, _) => {
             pricing::resolve_subscription_coverage(&plan.pricing, currency)?
         }
-        (
-            CoverageExpectation::NotApplicable | CoverageExpectation::Missing { .. },
-            Some(catalog),
-        ) => pricing::resolve_reprice(&plan.pricing, catalog)?,
-        (CoverageExpectation::NotApplicable | CoverageExpectation::Missing { .. }, None) => {
+        (CoverageExpectation::NotApplicable | CoverageExpectation::Missing, Some(catalog)) => {
+            pricing::resolve_reprice(&plan.pricing, catalog)?
+        }
+        (CoverageExpectation::NotApplicable | CoverageExpectation::Missing, None) => {
             pricing::resolve_reprice_without_catalog(&plan.pricing)?
         }
     };
@@ -853,50 +975,13 @@ pub fn commit_reprice_in_tx(
     // an operator may have closed or re-dated a plan in between. Re-check it
     // here and refuse rather than write money computed against a plan that no
     // longer applies.
-    if !coverage_expectation_still_holds(tx, &plan.coverage)? {
+    if coverage_expectation(tx, &plan.pricing)? != plan.coverage {
         return Err(SubscriptionError::Refused(
             SubscriptionRefusal::CoverageSuperseded,
         ));
     }
     pricing::commit_reprice_in_tx(tx, &plan.pricing, &resolved.pricing, recorded_at_ms, origin)
         .map_err(SubscriptionError::Pricing)
-}
-
-fn coverage_expectation_still_holds(
-    conn: &Connection,
-    expectation: &CoverageExpectation,
-) -> Result<bool, SubscriptionError> {
-    let (ledger, provider, plan_ref, instant_ms) = match expectation {
-        CoverageExpectation::NotApplicable => return Ok(true),
-        CoverageExpectation::Missing {
-            ledger,
-            provider,
-            plan_ref,
-            instant_ms,
-        }
-        | CoverageExpectation::Covered {
-            ledger,
-            provider,
-            plan_ref,
-            instant_ms,
-            ..
-        } => (*ledger, provider, plan_ref, *instant_ms),
-    };
-    let current = plan_in_force(conn, ledger, provider, plan_ref, instant_ms)?;
-    match (expectation, current) {
-        (CoverageExpectation::Missing { .. }, None) => Ok(true),
-        (
-            CoverageExpectation::Covered {
-                effective_from,
-                currency,
-                ..
-            },
-            Some(subscription),
-        ) => Ok(
-            subscription.effective_from == *effective_from && subscription.currency == *currency
-        ),
-        _ => Ok(false),
-    }
 }
 
 #[cfg(test)]
@@ -2285,7 +2370,7 @@ mod tests {
     }
 
     #[test]
-    fn credential_plan_covers_account_less_calls_by_exact_paying_credential() {
+    fn vault_plan_covers_exact_paying_credential_with_or_without_an_account() {
         let mut conn = conn();
         set_credential_plan(&mut conn, "apikey:plan", 100);
         for (event_id, at, account, auth, resolved) in [
@@ -2330,7 +2415,7 @@ mod tests {
             ("no-credential", &no_plan),
             ("other-credential", &no_plan),
             ("case-differs", &no_plan),
-            ("has-account", &no_plan),
+            ("has-account", &covered),
             ("before-plan", &no_plan),
         ] {
             assert_eq!(

@@ -58,7 +58,7 @@ fn selected_ids(day: &PoolDayCapture, pool: &PlannedPool<'_>) -> Vec<i64> {
 }
 
 #[test]
-fn sql_plan_login_filter_matches_plan_lookup_key() {
+fn sql_plan_login_filter_accepts_a_payer_even_with_an_empty_account() {
     use crate::multiplier::{for_events, PLAN_CALL_PREDICATE};
 
     let conn = fixture();
@@ -74,7 +74,7 @@ fn sql_plan_login_filter_matches_plan_lookup_key() {
                     (account, resolved, selected),
                     (START, "unknown"),
                 );
-                if subscription::plan_lookup_key(account, resolved.or(selected)).is_some() {
+                if account == Some("login") || resolved.or(selected) == Some("login") {
                     expected.push(id);
                 }
             }

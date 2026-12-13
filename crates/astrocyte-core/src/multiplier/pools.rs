@@ -31,6 +31,24 @@ pub struct PoolLogin {
     pub id: String,
 }
 
+pub(super) fn call_logins<'a>(
+    aliases: &'a crate::vault_plan::VaultAliases,
+    account: Option<&'a str>,
+    payer: Option<&'a str>,
+) -> impl Iterator<Item = (PlanLedger, &'a str)> {
+    [
+        payer
+            .filter(|id| !id.is_empty())
+            .map(|id| (PlanLedger::Credential, id)),
+        account
+            .and_then(|id| aliases.unique_login(id))
+            .map(|id| (PlanLedger::Credential, id)),
+        crate::subscription::plan_lookup_key(account, payer),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PoolReading {
     pub fetched_at_instant_ns: i64,
@@ -68,6 +86,8 @@ pub struct PoolReadingCapture {
     pub interval_end_ms: i64,
     streams: Vec<Stream>,
     history: history::VaultPlanTimeline,
+    logins: BTreeMap<PoolLogin, PoolLogin>,
+    aliases: crate::vault_plan::VaultAliases,
 }
 
 impl PoolReadingCapture {
@@ -75,6 +95,22 @@ impl PoolReadingCapture {
     /// the captured interval and any readings used to anchor its counters.
     pub fn plan_at(&self, ledger: PlanLedger, login: &str, at_ms: i64) -> Option<&str> {
         self.history.plan_at(ledger, login, at_ms)
+    }
+
+    fn stream_login<'a>(&'a self, raw: &'a PoolLogin) -> &'a PoolLogin {
+        self.logins.get(raw).unwrap_or(raw)
+    }
+
+    fn display_login<'a>(&'a self, plan: &str, login: &'a PoolLogin) -> (PlanLedger, &'a str) {
+        if login.ledger == PlanLedger::Credential {
+            if let Some(account) = plan
+                .split_once('/')
+                .and_then(|(provider, _)| self.aliases.current(provider, &login.id))
+            {
+                return (PlanLedger::Account, account);
+            }
+        }
+        (login.ledger, &login.id)
     }
 }
 
@@ -301,19 +337,16 @@ pub fn plan_pools<'a>(
         .collect();
     let mut shapes = BTreeMap::<(&str, &str), PoolShape<'a>>::new();
     for stream in &capture.streams {
+        let login = capture.stream_login(&stream.login);
         let plan_at = |reading: &PoolReading| {
-            capture.plan_at(
-                stream.login.ledger,
-                &stream.login.id,
-                reading.fetched_at_ms(),
-            )
+            capture.plan_at(login.ledger, &login.id, reading.fetched_at_ms())
         };
         for readings in stream.readings.chunk_by(|a, b| {
             plan_at(a).is_some_and(|plan| {
                 plan_at(b) == Some(plan)
                     && capture.history.unchanged(
-                        stream.login.ledger,
-                        &stream.login.id,
+                        login.ledger,
+                        &login.id,
                         (a.fetched_at_ms(), b.fetched_at_ms()),
                         plan,
                     )
@@ -348,7 +381,7 @@ pub fn plan_pools<'a>(
                 shape.observe(reading, stream);
             }
             shape.runs.push(PoolReadingRun {
-                login: &stream.login,
+                login,
                 readings: &readings[..pair_end],
             });
         }

@@ -708,7 +708,7 @@ pub(crate) fn dispatch_with_clock(
         OP_SUBSCRIPTION_CLOSE => op_subscription_close(state, params),
         OP_SUBSCRIPTION_REPORT => op_subscription_report(state, params),
         OP_WORKCLASS_REPORT => op_workclass_report(state, params),
-        OP_LEDGER_COVERAGE => op_ledger_coverage(state, params),
+        OP_LEDGER_COVERAGE => op_ledger_coverage(state, params, clock),
         OP_CHARGE_EXPLAIN => op_charge_explain(state, params),
         OP_RECONCILE => op_reconcile(state, params),
         OP_EVENT_REPRICE => op_event_reprice(state, params),
@@ -1118,11 +1118,11 @@ fn op_workclass_report(state: &SharedState, params: Value) -> OpResult {
     })
 }
 
-fn op_ledger_coverage(state: &SharedState, params: Value) -> OpResult {
+fn op_ledger_coverage(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
     let request: astrocyte_core::report::LedgerCoverageRequest = serde_json::from_value(params)
         .map_err(|error| ("malformed".into(), format!("coverage params: {error}")))?;
     read_value(state, |conn| {
-        astrocyte_core::report::ledger_coverage(conn, &request, now_ms())
+        astrocyte_core::report::ledger_coverage(conn, &request, clock())
             .map(|mut value| {
                 let waiting = state.payer_waiting();
                 if !waiting.is_empty() {

@@ -83,12 +83,32 @@ pub fn capture_pool_readings(
     if needs_metadata {
         inherit_metadata(tx, quota_provider, cut_ns, &history, &keys, &mut streams)?;
     }
+    let aliases = crate::vault_plan::VaultAliases::load(tx)?;
+    let logins = streams
+        .iter()
+        .filter_map(|stream| {
+            let account = &stream.login;
+            if account.ledger != PlanLedger::Account {
+                return None;
+            }
+            let credential = aliases.unique_login(&account.id)?;
+            Some((
+                account.clone(),
+                PoolLogin {
+                    ledger: PlanLedger::Credential,
+                    id: credential.into(),
+                },
+            ))
+        })
+        .collect();
     Ok(PoolReadingCapture {
         quota_provider: quota_provider.into(),
         interval_start_ms,
         interval_end_ms,
         streams: merge_pool_aliases(streams),
         history,
+        logins,
+        aliases,
     })
 }
 

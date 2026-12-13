@@ -720,3 +720,53 @@ CREATE TRIGGER runs_figure_rate_changed AFTER UPDATE OF generation ON rate_cache
     UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
 END;
 "#;
+
+pub(in crate::store) const V93: &str = r#"
+-- Keep the opening account for cached plan membership and billing presentation.
+-- The credential, not this label, is the ledger key.
+ALTER TABLE credential_subscription ADD COLUMN account_alias_at_open TEXT;
+CREATE TRIGGER credential_subscription_alias_guard BEFORE UPDATE OF account_alias_at_open
+ON credential_subscription WHEN NEW.account_alias_at_open IS NOT OLD.account_alias_at_open
+BEGIN SELECT RAISE(ABORT, 'credential_subscription_alias_guard'); END;
+CREATE INDEX vault_plan_alias ON vault_plan_history(provider,account_id,credential_id)
+    WHERE source<>'config' AND account_id IS NOT NULL;
+CREATE UNIQUE INDEX vault_subscription_one_open ON credential_subscription(credential_ref)
+    WHERE operator='vault' AND effective_to_ms IS NULL;
+
+-- Old ledger rows do not name their owner. A matching Vault plan must name
+-- exactly one credential; do not guess if the evidence is absent or shared.
+CREATE TEMP TABLE vault_subscription_transfer (
+    provider TEXT NOT NULL, account_ref TEXT NOT NULL, effective_from_ms INTEGER NOT NULL,
+    credential_ref TEXT, owners INTEGER NOT NULL CONSTRAINT unique_vault_subscription_owner CHECK(owners=1),
+    PRIMARY KEY(provider,account_ref,effective_from_ms)
+);
+INSERT INTO vault_subscription_transfer
+SELECT s.provider,s.account_ref,s.effective_from_ms,MIN(h.credential_id),COUNT(DISTINCT h.credential_id)
+FROM account_subscription s
+LEFT JOIN vault_plan_history h ON h.provider=s.provider AND h.account_id=s.account_ref
+    AND h.plan_key=s.plan_name AND h.source<>'config'
+WHERE s.operator='vault'
+GROUP BY s.provider,s.account_ref,s.effective_from_ms;
+
+DROP TRIGGER valuation_credential_insert;
+INSERT INTO credential_subscription (
+    credential_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,
+    effective_from_ms,effective_to_ms,operator,account_alias_at_open
+)
+SELECT t.credential_ref,s.provider,s.plan_name,s.recurring_cost_minor,s.currency,s.amount_exponent,
+    s.period,s.effective_from_ms,s.effective_to_ms,s.operator,s.account_ref
+FROM vault_subscription_transfer t JOIN account_subscription s
+USING(provider,account_ref,effective_from_ms);
+CREATE TRIGGER valuation_credential_insert AFTER INSERT ON credential_subscription BEGIN
+    UPDATE valuation_hour SET state='dirty',revision=revision+1 WHERE kind=0
+      AND hour_number BETWEEN NEW.effective_from_ms/3600000
+        AND COALESCE((NEW.effective_to_ms-1)/3600000,9223372036854775807);
+    UPDATE valuation_state SET plan_generation=plan_generation+1 WHERE id=1;
+END;
+
+DROP TRIGGER account_subscription_no_delete;
+DELETE FROM account_subscription WHERE operator='vault';
+CREATE TRIGGER account_subscription_no_delete BEFORE DELETE ON account_subscription
+BEGIN SELECT RAISE(ABORT, 'account_subscription_no_delete'); END;
+DROP TABLE vault_subscription_transfer;
+"#;

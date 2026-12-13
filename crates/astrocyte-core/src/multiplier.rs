@@ -1111,10 +1111,9 @@ fn decode_role(row: &Row<'_>) -> rusqlite::Result<MeasuredRole> {
     ))
 }
 
-// Match subscription::plan_lookup_key before joining and decoding measurements.
+// Skip calls with neither an account nor a paying credential before decoding measurements.
 const PLAN_CALL_PREDICATE: &str = "e.charge_basis IN ('subscription_included', 'unknown')
-    AND (e.account_ref <> '' OR (e.account_ref IS NULL
-         AND COALESCE(e.resolved_credential,e.auth_selection) <> ''))";
+    AND (e.account_ref <> '' OR COALESCE(e.resolved_credential,e.auth_selection) <> '')";
 
 #[cfg(test)]
 thread_local! {

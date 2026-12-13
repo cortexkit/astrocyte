@@ -19,22 +19,21 @@ settings select which usage sources it reads.
 
 ## Account and credential identities
 
-An account-bearing quota reading always joins by `account_ref`, even when it
-also carries a vault credential reference. A reading without an account can
-instead use its exact `credential_ref`. Credential history is keyed by quota
-provider, credential, pool and source instant; two keys for one provider never
-share a counter. Readings with neither identity remain latest-only and cannot
-produce a multiplier. Earlier latest-only readings cannot be reconstructed as
-credential history.
+Quota readings retain their original streams, keyed by quota provider, account
+or credential, pool and source instant. Account aliases reported by the Vault
+for the same credential contribute to one login. The calculator does not form
+a reading pair across an alias switch; the delta between the streams is lost.
+Readings with neither identity remain latest-only and cannot produce a
+multiplier. Earlier latest-only readings cannot be reconstructed as history.
 
 Plans come from `vault_plan_history`. A quota-reading pair counts toward a plan
 only if the login holds that plan at both readings. A call counts toward a plan
 only if its login held the plan when the call occurred and its current charge
 basis is `subscription_included` or `unknown`. Reporting tools do not always
 identify the payer. Calls marked `metered_api` never count.
-This rule does not change recorded spend. The call joins by account, or when
-there is no account, by paying credential (resolved credential first, then
-selected credential). No usable login or no plan means the call counts toward
+This rule does not change recorded spend. A call joins its paying credential
+(resolved credential first, then selected credential) or an account alias
+known from Vault history. No usable login or no plan means the call counts toward
 no pool. Both readers of plan calls, the daily multiplier for one provider and
 the pace estimate, skip calls without a usable login before decoding their
 measurements.
@@ -43,8 +42,9 @@ The insula quota provider's name need not match the vault or catalog provider.
 
 Credential counters use the same reset, high-water, clean-hour, saturation
 and stability rules as account counters. The historically named
-`accounts_included` and `accounts_excluded` lists use `credential_ref` for
-credential-keyed logins, and `plan_prices` shows the identity actually priced.
+`accounts_included`, `accounts_excluded` and `plan_prices` show the account
+label when the Vault knows one and `credential_ref` when it does not. The fee
+share counts the login once even when several streams contributed readings.
 
 The vault reader uses only `credential.list_scoped` and `auth.watch_scoped`
 under the reserved module's `list` grants on the `llm-provider` category or on
@@ -230,8 +230,9 @@ that day's pool set by appending rows and retiring heads for dropped pools;
 it never rewrites older observations. See the [module surface](module-surface.md)
 for how `latest`, `series` and `last_eligible` handle historical rows.
 
-For account-bearing plans the same vault history creates ledger coverage from
-the account's first recorded call, using fusiform's sourced recurring price.
+Vault plan reconciliation creates ledger coverage from the login's first
+recorded call, using Fusiform's sourced recurring price. Changing the account
+alias neither opens a new interval nor restarts its fee period.
 Ledger plans retain any representable sourced currency and monthly or annual
 period, including a zero price; the multiplier's USD/month pricing restrictions
 remain unchanged. Decimal scales are normalized only when the amount is exact.
@@ -248,14 +249,14 @@ records, ChatGPT credential/account mismatches and vault-read status. Existing
 coverage backfill covers waiting calls; the multiplier itself never changes
 recorded ledger money.
 
-A vault credential with no account id, such as an API key, gets the same kind
-of ledger plan keyed by `(provider, credential id)` in `credential_subscription`,
-with the same start rule, close-on-change, hand-plan protection and pricing.
-It covers subscription calls that record no account and whose paying
-credential, `resolved_credential` when recorded and otherwise
-`auth_selection`, equals the credential id exactly; past calls are re-covered
-by the coverage backfill. Calls with neither fact stay uncovered: a credential
-is never guessed from the provider. Config seeds stay skipped, with one
+An in-force Vault plan covers a subscription call whose paying credential
+matches or whose account was reported by the Vault for that credential.
+The alias can be learned after the call or remain in use after the Vault
+reports a new alias. A changed listing starts coverage backfill without
+waiting for the daily check. Hand plans still match only an exact account.
+Spend reports keep the recorded account and sign-in dimensions; fee allocation
+uses the one ledger interval rather than charging for each alias. Calls with
+neither identity stay uncovered. Config seeds stay skipped, with one
 exception. When the vault states a seeded credential's tier with no start
 date, the listing appends no history row because the plan key and start are
 unchanged, so the seed remains the newest row. If the vault's latest listing

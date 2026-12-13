@@ -89,6 +89,7 @@ fn runs_v2_backfill_keeps_spend_report_on_clean_summaries() {
     for migration in before {
         conn.execute_batch(migration.statements).unwrap();
     }
+    crate::test_support::add_vault_label_for_historical_report(&conn);
     rate(&conn, "a", 100);
     call(
         &mut conn,
@@ -145,7 +146,8 @@ fn runs_v2_backfill_keeps_spend_report_on_clean_summaries() {
         .iter()
         .any(|sql| sql.contains("FROM attribution_valuation_cell WHERE")));
 
-    for migration in &crate::store::MIGRATIONS[before.len()..] {
+    let (through_runs_v2, _) = crate::store::migration_parts(93);
+    for migration in &through_runs_v2[before.len()..] {
         conn.execute_batch(migration.statements).unwrap();
     }
     let queued = |table| {

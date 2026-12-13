@@ -1772,19 +1772,19 @@ pub(super) fn spend(
     }))
 }
 
-fn plan_key(plan: &SubscriptionView, time: i64) -> Result<SubscriptionBucketKey, ReportError> {
-    subscription_bucket(plan, &plan.plan_ref, &plan.provider, time)
+fn plan_key(
+    found: &SubscriptionMatch<'_>,
+    time: i64,
+) -> Result<SubscriptionBucketKey, ReportError> {
+    subscription_bucket(found.plan, found.label, &found.plan.provider, time)
 }
 /// The subscription report reads clean cells unless a matching plan or billing
 /// period boundary falls inside their hour. Such seam hours need event times
 /// from the ledger; credential identity itself is retained in summary cells.
 fn subscription_frame<'c>(
     conn: &'c Connection,
-    plans: &[SubscriptionView],
-    index: &SubscriptionIndex<'_>,
-    credential_plans: &[SubscriptionView],
+    plans: &SubscriptionMatches<'_>,
 ) -> Result<Option<Frame<'c>>, ReportError> {
-    let credential_index = SubscriptionIndex::new(credential_plans);
     let mut seams = BTreeMap::new();
     frame(
         conn,
@@ -1795,42 +1795,34 @@ fn subscription_frame<'c>(
             let Some(provider) = &key.0[Grouping::Provider as usize] else {
                 return Ok(false);
             };
-            let Some((ledger, plan_ref)) = plan_lookup_key(
-                key.0[Grouping::Account as usize].as_deref(),
-                key.2.as_deref(),
-            ) else {
-                return Ok(false);
-            };
-            let credential = ledger == PlanLedger::Credential;
-            if credential && cell.subscription_complete == 0 {
+            if cell.subscription_complete == 0 {
                 return Ok(false);
             }
-            let (plans, index) = if credential {
-                (credential_plans, &credential_index)
-            } else {
-                (plans, index)
-            };
-            let cache = (hour, credential, provider.clone(), plan_ref.to_owned());
+            let account = &key.0[Grouping::Account as usize];
+            let payer = &key.2;
+            let cache = (hour, provider.clone(), account.clone(), payer.clone());
             if let Some(seam) = seams.get(&cache) {
                 return Ok(*seam);
             }
             let (start, end) = interval(hour)?;
-            let boundary = plans
-                .iter()
-                .filter(|plan| plan.provider == *provider && plan.plan_ref == plan_ref)
-                .any(|plan| {
-                    (plan.effective_from_ms > start && plan.effective_from_ms <= end)
-                        || plan
-                            .effective_to_ms
-                            .is_some_and(|to| to > start && to <= end)
-                });
-            let from = index
-                .find(provider, plan_ref, start)
-                .map(|plan| plan_key(plan, start))
+            let account = account.as_deref();
+            let payer = payer.as_deref();
+            if payer.is_none()
+                && account.is_some_and(|account| {
+                    plans.summary_needs_payer(provider, account, (start, end))
+                })
+            {
+                seams.insert(cache, true);
+                return Ok(true);
+            }
+            let boundary = plans.has_boundary(provider, account, payer, (start, end));
+            let from = plans
+                .find(provider, account, payer, start)
+                .map(|plan| plan_key(&plan, start))
                 .transpose()?;
-            let to = index
-                .find(provider, plan_ref, end)
-                .map(|plan| plan_key(plan, end))
+            let to = plans
+                .find(provider, account, payer, end)
+                .map(|plan| plan_key(&plan, end))
                 .transpose()?;
             let seam = boundary || from != to;
             seams.insert(cache, seam);
@@ -1845,11 +1837,10 @@ pub(super) fn subscription(
     conn: &Connection,
     request: &SubscriptionReportRequest,
 ) -> Result<Option<SubscriptionReport>, ReportError> {
-    let plans = load_subscriptions(conn, PlanLedger::Account)?;
+    let account_plans = load_subscriptions(conn, PlanLedger::Account)?;
     let credential_plans = load_subscriptions(conn, PlanLedger::Credential)?;
-    let index = SubscriptionIndex::new(&plans);
-    let credential_index = SubscriptionIndex::new(&credential_plans);
-    let Some(mut frame) = subscription_frame(conn, &plans, &index, &credential_plans)? else {
+    let plans = SubscriptionMatches::new(conn, &account_plans, &credential_plans)?;
+    let Some(mut frame) = subscription_frame(conn, &plans)? else {
         return Ok(None);
     };
     let base = subscription_report_base(conn, request, Some(&frame.dirty))?;
@@ -1927,27 +1918,23 @@ pub(super) fn subscription(
         if cell.subscription_complete == 0 {
             continue;
         }
-        let lookup = plan_lookup_key(
-            key.0[Grouping::Account as usize].as_deref(),
-            key.2.as_deref(),
-        );
-        let credential = lookup.is_some_and(|(ledger, _)| ledger == PlanLedger::Credential);
-        let plan_index = if credential {
-            &credential_index
-        } else {
-            &index
-        };
-        let plan = match (&key.0[Grouping::Provider as usize], lookup) {
-            (Some(provider), Some((_, plan_ref))) => {
-                plan_index.find(provider, plan_ref, interval(hour)?.0)
-            }
-            _ => None,
-        };
+        let at = interval(hour)?.0;
+        let plan = key.0[Grouping::Provider as usize]
+            .as_deref()
+            .and_then(|provider| {
+                plans.find(
+                    provider,
+                    key.0[Grouping::Account as usize].as_deref(),
+                    key.2.as_deref(),
+                    at,
+                )
+            });
         let Some(plan) = plan else {
             add_count(&mut coverage.events_unpriced, cell.subscription_complete)?;
             continue;
         };
-        let bucket = plan_key(plan, interval(hour)?.0)?;
+        let bucket = plan_key(&plan, at)?;
+        let credential = plan.credential_row;
         let bucket_rows = if credential {
             add_count(
                 &mut coverage.events_covered_by_credential,
@@ -2866,8 +2853,8 @@ mod tests {
 
         let plans = load_subscriptions(&conn, PlanLedger::Account).unwrap();
         let credential_plans = load_subscriptions(&conn, PlanLedger::Credential).unwrap();
-        let index = SubscriptionIndex::new(&plans);
-        let frame = subscription_frame(&conn, &plans, &index, &credential_plans)
+        let matches = SubscriptionMatches::new(&conn, &plans, &credential_plans).unwrap();
+        let frame = subscription_frame(&conn, &matches)
             .unwrap()
             .expect("summaries used");
         let hour = |number| Hour { kind: 0, number };

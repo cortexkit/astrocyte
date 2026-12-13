@@ -710,8 +710,10 @@ fn pre_cut_pool_inherits_only_unanimous_peer_metadata_without_adding_counters() 
         let pool = by_id(&pools, "Fable");
         assert_eq!(pool.diagnostic, expected);
         assert_eq!(pool.reading_runs.len(), 1);
-        assert_eq!(pool.reading_runs[0].login.ledger, PlanLedger::Account);
-        assert_eq!(pool.reading_runs[0].login.id, ACCOUNT.1);
+        assert_eq!(
+            readings.display_login(pool.plan, pool.reading_runs[0].login),
+            ACCOUNT
+        );
         assert_eq!(pool.reading_runs[0].readings.len(), 2);
         assert_eq!(
             pool.catalog_provider,
@@ -781,8 +783,7 @@ fn login_plan_pairs_do_not_bridge_a_switch_or_mix_denominators() {
         (&account.reading_runs[0], START, START + 100),
         (&account.reading_runs[1], END - 100, END),
     ] {
-        assert_eq!(run.login.ledger, PlanLedger::Account);
-        assert_eq!(run.login.id, ACCOUNT.1);
+        assert_eq!(readings.display_login(account.plan, run.login), ACCOUNT);
         assert_eq!(
             run.readings
                 .iter()

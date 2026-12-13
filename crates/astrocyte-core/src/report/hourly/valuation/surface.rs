@@ -273,12 +273,12 @@ pub(super) fn summary_members(
     let mut members: BTreeSet<_> = instants
         .map(|at| plan_member(book, provider, basis, account, key.2.as_deref(), Some(at)))
         .collect();
-    if account.is_none() && key.2.is_none() && basis != "metered_api" {
-        // Summaries retain the resolved payer only for subscription-included
-        // calls. Other non-metered calls may still match a credential plan.
-        // Defer those candidate fees until the valuation knows the exact payer.
+    if key.2.is_none() && basis != "metered_api" {
+        // A summary may omit the payer, including when a call names an account.
+        // Defer candidate fees until valuation reads the exact payer, unless
+        // an exact hand plan already covers the whole cell.
         members.extend(
-            book.possible_credentials(provider, from, to)
+            book.possible_credentials(provider, from, to, account)
                 .map(plans::PlanRecord::member),
         );
     }

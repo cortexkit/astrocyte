@@ -25,7 +25,7 @@ use crate::broca::{self, ModeSource};
 use crate::capacity::CapacityWindow;
 use crate::fact::{ChargeBasis, Measurement, UsageEvent};
 use crate::store::{read_sql_integer, sql_integer};
-use crate::subscription::{plan_lookup_key, recurring_cost_nanos, PlanLedger, SubscriptionPeriod};
+use crate::subscription::{recurring_cost_nanos, PlanLedger, SubscriptionPeriod};
 
 const INGEST_FRESHNESS_REASON: &str = "producer_relationship_state_unavailable";
 
@@ -1592,8 +1592,7 @@ pub struct SubscriptionRow {
     pub quantities: Vec<CoveredQuantity>,
 }
 
-/// A [`SubscriptionRow`] for a credential-keyed plan: the plan covers calls
-/// that report no account and were paid for by `credential_ref`.
+/// A [`SubscriptionRow`] for a Vault plan that has no account label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CredentialSubscriptionRow {
     pub provider: String,
@@ -1619,8 +1618,8 @@ pub struct SubscriptionCoverage {
     /// these read as usage nobody attributed to an account rather than as
     /// usage no plan was declared for.
     pub events_without_account: u64,
-    /// Dated events with no account that a credential-keyed plan covers. They
-    /// are counted in `credential_rows`, not in `events_unpriced`.
+    /// Dated events covered by a plan with no account label. They are counted
+    /// in `credential_rows`, not in `events_unpriced`.
     pub events_covered_by_credential: u64,
 }
 
@@ -1644,6 +1643,8 @@ struct SubscriptionView {
     period: SubscriptionPeriod,
     effective_from_ms: i64,
     effective_to_ms: Option<i64>,
+    is_vault: bool,
+    opening_account: Option<String>,
 }
 
 struct IndexedSubscription<'a> {
@@ -1691,6 +1692,137 @@ impl<'a> SubscriptionIndex<'a> {
             .partition_point(|entry| entry.latest_end_ms.is_some_and(|end| end <= instant_ms));
         let plan = entries.get(position)?.plan;
         (plan.effective_from_ms <= instant_ms).then_some(plan)
+    }
+
+    fn has_boundary(&self, provider: &str, key: &str, (start, end): (i64, i64)) -> bool {
+        self.accounts
+            .get(provider)
+            .and_then(|plans| plans.get(key))
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                let plan = entry.plan;
+                (plan.effective_from_ms > start && plan.effective_from_ms <= end)
+                    || plan
+                        .effective_to_ms
+                        .is_some_and(|to| to > start && to <= end)
+            })
+    }
+}
+
+struct SubscriptionMatches<'a> {
+    accounts: SubscriptionIndex<'a>,
+    credentials: SubscriptionIndex<'a>,
+    aliases: crate::vault_plan::VaultAliases,
+}
+
+struct SubscriptionMatch<'a> {
+    plan: &'a SubscriptionView,
+    label: &'a str,
+    credential_row: bool,
+}
+
+impl<'a> SubscriptionMatches<'a> {
+    fn new(
+        conn: &Connection,
+        accounts: &'a [SubscriptionView],
+        credentials: &'a [SubscriptionView],
+    ) -> Result<Self, ReportError> {
+        Ok(Self {
+            accounts: SubscriptionIndex::new(accounts),
+            credentials: SubscriptionIndex::new(credentials),
+            aliases: crate::vault_plan::VaultAliases::load(conn)?,
+        })
+    }
+
+    fn find(
+        &self,
+        provider: &str,
+        account: Option<&str>,
+        payer: Option<&str>,
+        at: i64,
+    ) -> Option<SubscriptionMatch<'_>> {
+        if let Some(plan) = account
+            .filter(|account| !account.is_empty())
+            .and_then(|account| self.accounts.find(provider, account, at))
+        {
+            return Some(SubscriptionMatch {
+                plan,
+                label: &plan.plan_ref,
+                credential_row: false,
+            });
+        }
+        let direct = payer
+            .filter(|payer| !payer.is_empty())
+            .and_then(|payer| self.credentials.find(provider, payer, at))
+            .filter(|plan| account.is_none() || plan.is_vault);
+        let plan = if let Some(plan) = direct {
+            plan
+        } else {
+            let mut matching = account
+                .filter(|account| !account.is_empty())
+                .into_iter()
+                .flat_map(|account| self.aliases.credentials(provider, account))
+                .filter_map(|credential| self.credentials.find(provider, credential, at))
+                .filter(|plan| plan.is_vault);
+            let first = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            first
+        };
+        let account_label = plan
+            .is_vault
+            .then(|| self.aliases.current(provider, &plan.plan_ref))
+            .flatten()
+            .or(plan.opening_account.as_deref());
+        Some(SubscriptionMatch {
+            plan,
+            label: account_label.unwrap_or(&plan.plan_ref),
+            credential_row: account_label.is_none(),
+        })
+    }
+
+    fn has_boundary(
+        &self,
+        provider: &str,
+        account: Option<&str>,
+        payer: Option<&str>,
+        span: (i64, i64),
+    ) -> bool {
+        account.is_some_and(|account| self.accounts.has_boundary(provider, account, span))
+            || payer.is_some_and(|payer| self.credentials.has_boundary(provider, payer, span))
+            || account
+                .into_iter()
+                .flat_map(|account| self.aliases.credentials(provider, account))
+                .any(|credential| self.credentials.has_boundary(provider, credential, span))
+    }
+
+    fn summary_needs_payer(&self, provider: &str, account: &str, (start, end): (i64, i64)) -> bool {
+        // Account-bearing summary cells do not retain the payer. An exact
+        // account plan still wins; otherwise the cell is safe only when the
+        // only possible Vault payer is the one the account already matches.
+        if self.accounts.find(provider, account, start).is_some()
+            && !self.accounts.has_boundary(provider, account, (start, end))
+        {
+            return false;
+        }
+        let alias = self
+            .find(provider, Some(account), None, start)
+            .map(|found| found.plan);
+        self.credentials
+            .accounts
+            .get(provider)
+            .into_iter()
+            .flat_map(|plans| plans.values())
+            .flatten()
+            .map(|entry| entry.plan)
+            .any(|plan| {
+                plan.is_vault
+                    && plan.effective_from_ms <= end
+                    && plan.effective_to_ms.is_none_or(|until| start < until)
+                    && !alias.is_some_and(|alias| std::ptr::eq(alias, plan))
+            })
     }
 }
 
@@ -1760,8 +1892,7 @@ fn subscription_report_base(
     let events = load_subscription_events(conn, filter)?;
     let account_plans = load_subscriptions(conn, PlanLedger::Account)?;
     let credential_plans = load_subscriptions(conn, PlanLedger::Credential)?;
-    let plans = SubscriptionIndex::new(&account_plans);
-    let credential_index = SubscriptionIndex::new(&credential_plans);
+    let plans = SubscriptionMatches::new(conn, &account_plans, &credential_plans)?;
     let mut rows: BTreeMap<SubscriptionBucketKey, SubscriptionAccumulator> = BTreeMap::new();
     let mut credential_rows: BTreeMap<SubscriptionBucketKey, SubscriptionAccumulator> =
         BTreeMap::new();
@@ -1810,28 +1941,22 @@ fn subscription_report_base(
             add_count(&mut coverage.events_unpriced, 1)?;
             continue;
         };
-        // The same lookup rule repricing decides coverage with.
-        let lookup = plan_lookup_key(
+        let Some(found) = plans.find(
+            provider,
             event.account_ref.as_deref(),
             event.paying_credential.as_deref(),
-        );
-        let found = match lookup {
-            Some((PlanLedger::Account, plan_ref)) => plans
-                .find(provider, plan_ref, occurred_at_ms)
-                .map(|plan| (plan, plan_ref, &mut rows)),
-            Some((PlanLedger::Credential, plan_ref)) => credential_index
-                .find(provider, plan_ref, occurred_at_ms)
-                .map(|plan| (plan, plan_ref, &mut credential_rows)),
-            None => None,
-        };
-        let Some((plan, plan_ref, bucket_rows)) = found else {
+            occurred_at_ms,
+        ) else {
             add_count(&mut coverage.events_unpriced, 1)?;
             continue;
         };
-        if lookup.is_some_and(|(ledger, _)| ledger == PlanLedger::Credential) {
+        let bucket_rows = if found.credential_row {
             add_count(&mut coverage.events_covered_by_credential, 1)?;
-        }
-        let key = subscription_bucket(plan, plan_ref, provider, occurred_at_ms)?;
+            &mut credential_rows
+        } else {
+            &mut rows
+        };
+        let key = subscription_bucket(found.plan, found.label, provider, occurred_at_ms)?;
         let accumulator = bucket_rows.entry(key).or_default();
         // The ordered loader yields each event once, and each event enters one bucket.
         add_count(&mut accumulator.covered_events, 1)?;
@@ -2051,9 +2176,14 @@ fn load_subscriptions(
     ledger: PlanLedger,
 ) -> Result<Vec<SubscriptionView>, ReportError> {
     let (table, key) = (ledger.table(), ledger.key_column());
+    let opening_account = if ledger == PlanLedger::Credential {
+        "account_alias_at_open"
+    } else {
+        "NULL"
+    };
     let mut statement = conn.prepare(&format!(
         "SELECT {key},provider,recurring_cost_minor,amount_exponent,period,
-                effective_from_ms,effective_to_ms
+                effective_from_ms,effective_to_ms,operator,{opening_account}
          FROM {table} ORDER BY provider,{key},effective_from_ms"
     ))?;
     let rows = statement.query_map([], |row| {
@@ -2071,6 +2201,8 @@ fn load_subscriptions(
             period,
             effective_from_ms: row.get(5)?,
             effective_to_ms: row.get(6)?,
+            is_vault: row.get_ref(7)?.as_str_or_null()? == Some(crate::vault_plan::VAULT_OPERATOR),
+            opening_account: row.get(8)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -3339,6 +3471,8 @@ mod tests {
                     period,
                     effective_from_ms: anchor,
                     effective_to_ms: None,
+                    is_vault: false,
+                    opening_account: None,
                 };
                 let anchor_date = Utc.timestamp_millis_opt(anchor).unwrap();
                 let mut previous = anchor;
@@ -3458,6 +3592,8 @@ mod tests {
                     period: SubscriptionPeriod::Month,
                     effective_from_ms: from,
                     effective_to_ms: to,
+                    is_vault: false,
+                    opening_account: None,
                 }
             });
         let index = SubscriptionIndex::new(&plans);

@@ -5,6 +5,9 @@ use fusiform_protocol::{PlanAmount, PlanPriceWire, PlanPricesResponse};
 use subc_protocol::{Flags, Frame, FrameType};
 use subc_transport::{connection_file, read_frame, write_frame};
 
+#[path = "vault_source/claude_org_replay.rs"]
+mod claude_org_replay;
+
 fn stage() -> Stage {
     let (ticks, _) = mpsc::unbounded_channel();
     Stage {
@@ -307,7 +310,9 @@ fn ingest(state: &SharedState, at: i64) -> String {
 type LedgerRow = (String, i64, Option<i64>, i64, Option<String>);
 
 fn rows(state: &SharedState) -> Vec<LedgerRow> {
-    state.with_conn(|conn| conn.prepare("SELECT plan_name,effective_from_ms,effective_to_ms,recurring_cost_minor,operator FROM account_subscription ORDER BY effective_from_ms")
+    state.with_conn(|conn| conn.prepare("SELECT plan_name,effective_from_ms,effective_to_ms,recurring_cost_minor,operator FROM account_subscription
+        UNION ALL SELECT plan_name,effective_from_ms,effective_to_ms,recurring_cost_minor,operator FROM credential_subscription
+        WHERE account_alias_at_open IS NOT NULL ORDER BY effective_from_ms")
         .and_then(|mut stmt| stmt.query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?.collect()).map_err(|e|e.to_string())).unwrap()
 }
 
@@ -1007,7 +1012,7 @@ fn vault_annual_non_usd_and_zero_sourced_prices_use_existing_ledger_rules() {
         ingest(&state, 10);
         stage().apply(&state, vec![snapshot("pro_200", 100)], Some(&amount), 101);
         let stored: (i64,u32,String,String) = state.with_conn(|conn|conn.query_row(
-            "SELECT recurring_cost_minor,amount_exponent,currency,period FROM account_subscription",[],
+            "SELECT recurring_cost_minor,amount_exponent,currency,period FROM credential_subscription",[],
             |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(|error|error.to_string())).unwrap();
         assert_eq!(
             stored,

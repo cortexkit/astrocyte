@@ -284,6 +284,7 @@ pub fn multiplier_pace(
         )));
     }
     let timeline = pools::VaultPlanTimeline::capture(conn, (from, to))?;
+    let aliases = crate::vault_plan::VaultAliases::load(conn)?;
     let mut hours: BTreeMap<i64, BTreeMap<String, BTreeMap<String, PaceClass>>> = (from..to)
         .step_by(usize::try_from(HOUR_MS).expect("one hour in milliseconds fits usize"))
         .map(|hour| (hour, BTreeMap::new()))
@@ -293,13 +294,13 @@ pub fn multiplier_pace(
         PLAN_CALL_PREDICATE,
         &[SqlValue::Integer(from), SqlValue::Integer(to)],
         |event, paying_credential| {
-            let Some((ledger, login)) = crate::subscription::plan_lookup_key(
+            let plan = pools::call_logins(
+                &aliases,
                 event.account_ref.as_deref(),
                 paying_credential.as_deref(),
-            ) else {
-                return Ok(());
-            };
-            if timeline.plan_at(ledger, login, event.occurred_at_ms) != Some(head.plan.as_str()) {
+            )
+            .find_map(|(ledger, login)| timeline.plan_at(ledger, login, event.occurred_at_ms));
+            if plan != Some(head.plan.as_str()) {
                 return Ok(());
             }
             if head.pool_scope == "subset" {

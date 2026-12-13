@@ -1,6 +1,5 @@
 //! Independent list-value partitions. Recorded spend uses the summary reducer unchanged.
 use super::*;
-use crate::subscription::plan_lookup_key;
 use crate::valuation::{list_value_event, EventTokens, ListValue, Unvalued};
 
 // Older cache keys encoded pricing settings. Never decode those keys or serve
@@ -57,9 +56,8 @@ pub(crate) struct ValuedCell {
 
 type Cells = BTreeMap<(Key, PlanMember), ValuedCell>;
 
-/// Membership deliberately matches ledger coverage: a present account selects
-/// account plans, and only a NULL account selects the exact paying credential.
-/// An empty account selects neither ledger; it is not an absent account.
+/// Plan membership follows subscription coverage, without rewriting the account
+/// or sign-in dimensions recorded by the producer.
 pub fn plan_member(
     book: &PlanBook,
     provider: &str,
@@ -71,16 +69,10 @@ pub fn plan_member(
     if basis == "metered_api" {
         return PlanMember::non_pool("api");
     }
-    let (Some((ledger, identity)), Some(at)) = (plan_lookup_key(account, paying_credential), at_ms)
-    else {
-        return PlanMember::non_pool("none");
-    };
-    let mut records = book.active(ledger, provider, identity, at);
-    match (records.next(), records.next()) {
-        (Some(_), Some(_)) => PlanMember::non_pool("pool_conflict"),
-        (Some(record), None) => record.member(),
-        (None, _) => PlanMember::non_pool("none"),
-    }
+    at_ms.map_or_else(
+        || PlanMember::non_pool("none"),
+        |at| book.matching(provider, account, paying_credential, at),
+    )
 }
 
 fn merge_unvalued(target: &mut Unvalued, value: &Unvalued) -> Result<(), ReportError> {

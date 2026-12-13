@@ -9,7 +9,7 @@ use super::super::{
     clean, fusiform_price, utc_day, MultiplierError, Observation, PlanPriceUsed, ResolvedRates,
     RoleTokens, ERROR_DEFLATING,
 };
-use super::{PlannedPool, PoolDayCapture, PoolDiagnostic, PoolLogin, PoolModelIdentities};
+use super::{PlannedPool, PoolDayCapture, PoolDiagnostic, PoolModelIdentities};
 
 const POOL_ERROR_INFLATING: &str = "Estimate, not a marginal tariff. Bounded boundary pairs are time-interpolated; unseen pre-reset burn and unrecorded traffic remain unknown.";
 
@@ -31,9 +31,14 @@ pub fn compute_pool_observations(
     for pool in pools {
         let mut prices = BTreeMap::new();
         for run in &pool.reading_runs {
-            prices
-                .entry(run.login)
-                .or_insert_with(|| price_login(served, pool.plan, run.login, end));
+            prices.entry(run.login).or_insert_with(|| {
+                price_login(
+                    served,
+                    pool.plan,
+                    capture.readings.display_login(pool.plan, run.login),
+                    end,
+                )
+            });
         }
         let mut row = empty_row(
             pool,
@@ -43,6 +48,9 @@ pub fn compute_pool_observations(
             rates.resolved_at_ms,
         );
         row.plan_prices = prices.values().cloned().collect();
+        row.plan_prices.sort_by(|a, b| {
+            (&a.credential_ref, &a.account_ref).cmp(&(&b.credential_ref, &b.account_ref))
+        });
         if let Some(reason) = pool
             .diagnostic
             .filter(|reason| *reason != PoolDiagnostic::WindowTie)
@@ -83,16 +91,16 @@ pub fn compute_pool_observations(
 fn price_login(
     served: &PlanPricesResponse,
     plan: &str,
-    login: &PoolLogin,
+    (ledger, id): (PlanLedger, &str),
     at_ms: i64,
 ) -> PlanPriceUsed {
     let mut used = PlanPriceUsed {
-        account_ref: if login.ledger == PlanLedger::Account {
-            login.id.clone()
+        account_ref: if ledger == PlanLedger::Account {
+            id.into()
         } else {
             String::new()
         },
-        credential_ref: (login.ledger == PlanLedger::Credential).then(|| login.id.clone()),
+        credential_ref: (ledger == PlanLedger::Credential).then(|| id.into()),
         plan: plan.into(),
         source: None,
         monthly_nanos: None,
