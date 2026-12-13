@@ -1056,7 +1056,10 @@ fn op_verdict(
 ) -> OpResult {
     let outcome = validate_verdict_request(params)
         .map_err(|error| (error.code.to_owned(), error.field))
-        .and_then(|request| state.budget_verdict(request, spender_module, clock()));
+        .and_then(|request| state.budget_verdict(request, spender_module, clock()))
+        .and_then(|verdict| {
+            serde_json::to_value(verdict).map_err(|error| ("internal".into(), error.to_string()))
+        });
     // A spender that gets no verdict proceeds as if the tracker were down, so
     // without this line neither the spending module's log nor this one says
     // why it got no verdict. Verdicts that are
@@ -1070,7 +1073,7 @@ fn op_verdict(
             "budget.verdict call refused"
         );
     }
-    outcome.map(|verdict| json!(verdict))
+    outcome
 }
 
 fn op_budget_release(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {

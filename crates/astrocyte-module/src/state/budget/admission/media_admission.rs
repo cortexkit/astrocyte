@@ -17,7 +17,7 @@ impl Published {
             let context = card
                 .media_context
                 .as_ref()
-                .expect("media retry has matching card terms");
+                .ok_or_else(|| malformed("media"))?;
             if card.state == "approved" {
                 let owner = HoldOwner {
                     agent_id: card.agent_id.clone(),
@@ -69,20 +69,19 @@ impl Published {
                 now,
             );
             match projected {
-                Ok(limits) if limits.is_empty() || settings.at_limit == AtLimit::Card => limits,
+                Ok(limits) if settings.at_limit == AtLimit::Card => limits,
                 Ok(limits) => {
-                    let limit = limits
-                        .into_iter()
-                        .next()
-                        .expect("at least one crossed limit");
-                    return Ok(self.record_media_ordinary(
-                        Verdict::Refuse { limit },
-                        totals.periods,
-                        &request,
-                        spender,
-                        &owner,
-                        now,
-                    ));
+                    if let Some(limit) = limits.into_iter().next() {
+                        return Ok(self.record_media_ordinary(
+                            Verdict::Refuse { limit },
+                            totals.periods,
+                            &request,
+                            spender,
+                            &owner,
+                            now,
+                        ));
+                    }
+                    Vec::new()
                 }
                 Err(limit) => {
                     return Ok(self.record_media_ordinary(
@@ -101,7 +100,7 @@ impl Published {
 
         let kind = terms
             .alfonso_kind()
-            .expect("media verdict is for Alfonso media");
+            .ok_or_else(|| internal("Missing Alfonso media details for a media verdict.".into()))?;
         let matching =
             media::matching(&settings.media, &owner, terms.workspace_id.as_deref(), kind);
         let deciding = matching.first().copied();
@@ -149,8 +148,16 @@ impl Published {
                 "Media spending approval is unavailable.".into(),
             ));
         };
-        let mut card = if let Some(limit) = ordinary.first().filter(|_| media_approval.is_none()) {
-            let periods = periods.expect("ordinary spending has period bounds");
+        let ordinary_card = ordinary
+            .first()
+            .filter(|_| media_approval.is_none())
+            .map(|limit| {
+                periods.map(|periods| (limit, periods)).ok_or_else(|| {
+                    internal("Missing period bounds for a spending limit card.".into())
+                })
+            })
+            .transpose()?;
+        let mut card = if let Some((limit, periods)) = ordinary_card {
             cards::new_card(
                 &request,
                 &owner,
@@ -206,14 +213,10 @@ impl Published {
         let reply = card_reply(&card, &context)?;
         card.media_context = Some(context);
         self.ledger.stage_card(card.clone(), now);
-        if let Some(limit) = ordinary.into_iter().next().filter(|_| {
-            card.media_context
-                .as_ref()
-                .is_some_and(|c| c.rule.is_none())
-        }) {
+        if let Some((limit, periods)) = ordinary_card {
             self.record_media_ordinary(
-                cards::pending(&card, limit),
-                periods.expect("ordinary spending has period bounds"),
+                cards::pending(&card, limit.clone()),
+                periods,
                 &request,
                 spender,
                 &owner,

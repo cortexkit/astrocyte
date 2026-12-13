@@ -2,8 +2,8 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use astrocyte_core::budget_holds::store::{BudgetCard, LimitKey};
-use astrocyte_core::budget_holds::HoldOwner;
+use astrocyte_core::budget_holds::store::{BudgetCard, CardContext, LimitKey};
+use astrocyte_core::budget_holds::{HoldOwner, MediaDetails};
 use cortexkit_role_budget::{SpendLimit, Verdict, VerdictRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -88,8 +88,10 @@ pub(super) fn draft(
         hold_request_id: placement,
         hold_id: request.hold_id.clone(),
         limit: key,
+        // The budget request decoder bounds both estimate and maximum at 2^53 - 1 nanos.
         estimated_nanos: i64::try_from(request.est_cost_nanos)
             .expect("budget wire amounts fit in i64"),
+        // The limit verdict's counted spend is bounded by the same budget/v1 wire maximum.
         counted_nanos: i64::try_from(counted).expect("budget wire amounts fit in i64"),
         agent_id: owner.agent_id.clone(),
         project_id: owner.project_id.clone(),
@@ -126,7 +128,8 @@ fn usd(nanos: i64) -> String {
     format!("${dollars}.{}", &fraction[..digits])
 }
 
-pub(super) fn filing(card: &BudgetCard) -> Value {
+pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
+    let media = super::media::saved_card_media(card)?;
     // The phone's approval list and its notification show only the prompt, so
     // the prompt itself says which limit was reached and how much more the
     // spend needs. The tracker knows ids, not display names, and the apps
@@ -187,28 +190,27 @@ pub(super) fn filing(card: &BudgetCard) -> Value {
     if card.explain_no_answer {
         params["no_answer"] = json!("The spend stays blocked while it exceeds the limit.");
     }
-    if super::media::is_alfonso_card(card) {
-        describe_media(card, &mut params);
+    if let Some((context, media)) = media {
+        describe_media(card, context, media, &mut params)?;
     }
-    params
+    Ok(params)
 }
 
-fn describe_media(card: &BudgetCard, params: &mut Value) {
-    let context = card
-        .media_context
-        .as_ref()
-        .expect("Alfonso card has media context");
-    let media = context
-        .terms
-        .media
-        .as_ref()
-        .expect("Alfonso card has media details");
-    let estimate =
-        usd(i64::try_from(context.terms.est_cost_nanos).expect("budget wire amounts fit in i64"));
-    let maximum = context
-        .terms
-        .max_cost_nanos
-        .map(|amount| usd(i64::try_from(amount).expect("budget wire amounts fit in i64")));
+fn describe_media(
+    card: &BudgetCard,
+    context: &CardContext,
+    media: &MediaDetails,
+    params: &mut Value,
+) -> Result<(), &'static str> {
+    // The request decoder bounds both costs at 2^53 - 1 nanos. Stored terms
+    // must still convert safely if the card was edited after admission.
+    let display = |amount| {
+        i64::try_from(amount)
+            .map(usd)
+            .map_err(|_| "Saved media card has an invalid request cost.")
+    };
+    let estimate = display(context.terms.est_cost_nanos)?;
+    let maximum = context.terms.max_cost_nanos.map(display).transpose()?;
     let cost = maximum.as_ref().map_or_else(
         || format!("about {estimate}"),
         |maximum| format!("about {estimate}, up to {maximum}"),
@@ -282,6 +284,7 @@ fn describe_media(card: &BudgetCard, params: &mut Value) {
     if card.explain_no_answer {
         params["no_answer"] = json!("The media request stays blocked without approval.");
     }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -333,6 +336,7 @@ impl ConsentRecord {
 }
 
 enum Unavailable {
+    InvalidCard,
     MissingCard,
     Peer,
 }
@@ -592,7 +596,11 @@ impl SharedState {
         if !self.is_current_card(card) || !self.card_enabled(card) {
             return Ok(());
         }
-        let filed: Filed = call(peer, "consent.request", filing(card)).await?;
+        let params = filing(card).map_err(|error| {
+            tracing::error!(card_id = %card.card_id, error, "Could not file saved budget card");
+            Unavailable::InvalidCard
+        })?;
+        let filed: Filed = call(peer, "consent.request", params).await?;
         // Cingulate deduplicates pending cards only. A settlement between the lookup
         // and refile can leave a second visible card. Prefer the earlier answer before
         // tracking the new id so that the extra card cannot change the first decision.

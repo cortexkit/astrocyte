@@ -18,6 +18,7 @@ pub(super) fn limit_key(limit: &SpendLimit, periods: BudgetPeriods) -> LimitKey 
         scope_id: limit.id.clone().unwrap_or_else(|| "overall".into()),
         period_kind: limit.period.as_str().into(),
         period_start_ms: start,
+        // Settings cap allowance amounts below the budget/v1 maximum of 2^53 - 1 nanos.
         limit_nanos: i64::try_from(limit.limit_nanos).expect("budget wire amounts fit in i64"),
     }
 }
@@ -171,6 +172,7 @@ impl BudgetLedger {
             LimitEvent {
                 at_ms: now,
                 limit: limit_key(limit, periods),
+                // Verdict projection caps counted spend at the budget/v1 maximum of 2^53 - 1 nanos.
                 spent_nanos: i64::try_from(limit.spent_nanos)
                     .expect("budget wire amounts fit in i64"),
                 resets_at_ms: i64::try_from(limit.resets_at_ms)

@@ -417,8 +417,8 @@ fn budget_card_uses_cingulate_catalog_and_published_card_samples() {
     let full_reply = verdict(&state, request("full", 2, None), FIRST_OF_MONTH);
     let (bare_body, full_body) = state.with_budget_ledger(|ledger, _, _| {
         (
-            filing(&ledger.cards()[pending_id(&bare_reply)]),
-            filing(&ledger.cards()[pending_id(&full_reply)]),
+            filing(&ledger.cards()[pending_id(&bare_reply)]).unwrap(),
+            filing(&ledger.cards()[pending_id(&full_reply)]).unwrap(),
         )
     });
     assert!(bare_body.get("require_presence").is_none());
@@ -523,7 +523,8 @@ fn budget_card_consent_requests_match_pinned_vectors() {
         });
         let reply = verdict(&state, params, FIRST_OF_MONTH);
         let card_id = pending_id(&reply);
-        let mut body = state.with_budget_ledger(|ledger, _, _| filing(&ledger.cards()[card_id]));
+        let mut body =
+            state.with_budget_ledger(|ledger, _, _| filing(&ledger.cards()[card_id]).unwrap());
         for key in ["args_digest", "dedup_key", "requester_ref"] {
             body[key] = json!("example-card");
         }
@@ -611,7 +612,8 @@ fn budget_card_words_name_the_reached_limit_per_scope() {
         }
         let reply = verdict(&state, params, FIRST_OF_MONTH);
         let card_id = pending_id(&reply);
-        let body = state.with_budget_ledger(|ledger, _, _| filing(&ledger.cards()[card_id]));
+        let body =
+            state.with_budget_ledger(|ledger, _, _| filing(&ledger.cards()[card_id]).unwrap());
         let facts = body["facts"]
             .as_array()
             .unwrap()

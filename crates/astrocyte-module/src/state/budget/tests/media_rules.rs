@@ -364,6 +364,52 @@ async fn media_rules_decline_replays_and_an_ordinary_card_stays_pending_when_med
 }
 
 #[test]
+fn media_rules_ordinary_card_retry_refuses_changed_media_without_replacing_the_card() {
+    let state = prepared();
+    settings(&state, json!({"overall":{"day_usd":0},"at_limit":"card"}));
+    let mut ordinary = request("shared-card-id", "alfonso", DOLLAR);
+    ordinary.as_object_mut().unwrap().remove("media");
+    ordinary["kind"] = json!("model");
+    let pending = verdict(&state, ordinary.clone(), NOW);
+    assert_eq!(pending["decision"], "pending");
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+
+    let media = request("shared-card-id", "alfonso", DOLLAR);
+    let reply = dispatch_with_clock(&state, OP_VERDICT, media, || NOW);
+    assert_eq!(reply, Err(("malformed".into(), "media".into())));
+    assert_eq!(verdict(&state, ordinary, NOW), pending);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards().len(), 1);
+        assert!(ledger.holds.by_request("shared-card-id").is_none());
+    });
+}
+
+#[test]
+fn media_rules_corrupt_saved_card_returns_internal_instead_of_granting_or_refiling() {
+    let state = prepared();
+    let body = request("corrupt-card", "alfonso", DOLLAR);
+    assert_eq!(verdict(&state, body.clone(), NOW)["decision"], "ask");
+    assert!(state.flush_budget_mirror().unwrap());
+    state.ordered_write(|tx| {
+        let changed = tx.execute(
+            "UPDATE budget_card SET media_context=json_remove(media_context,'$.terms.media') WHERE request_id='corrupt-card'",
+            [],
+        ).map_err(|error| error.to_string())?;
+        assert_eq!(changed, 1);
+        Ok(((), true))
+    }).unwrap();
+    state.reload_budget().unwrap();
+
+    let (code, _) = dispatch_with_clock(&state, OP_VERDICT, body, || NOW).unwrap_err();
+    assert_eq!(code, "internal");
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards().len(), 1);
+        assert!(ledger.holds.by_request("corrupt-card").is_none());
+    });
+}
+
+#[test]
 fn media_rules_validate_terms_and_forbid_alfonso_hold_extensions_both_ways() {
     let state = prepared();
     for (path, value, field) in [
@@ -374,6 +420,7 @@ fn media_rules_validate_terms_and_forbid_alfonso_hold_extensions_both_ways() {
         ("/media/model", json!(""), "media.model"),
         ("/media/output", json!("two\nlines"), "media.output"),
         ("/media/output", json!("two\u{b}lines"), "media.output"),
+        ("/est_cost_nanos", json!(1_u64 << 63), "est_cost_nanos"),
     ] {
         let mut body = request("bad-terms", "alfonso", DOLLAR);
         *body.pointer_mut(path).unwrap() = value;
@@ -385,6 +432,7 @@ fn media_rules_validate_terms_and_forbid_alfonso_hold_extensions_both_ways() {
     for (member, value, field) in [
         ("agent_id", None, "agent_id"),
         ("max_cost_nanos", Some(json!(1)), "max_cost_nanos"),
+        ("max_cost_nanos", Some(json!(1_u64 << 63)), "max_cost_nanos"),
         ("hold_id", Some(json!("ordinary-hold")), "hold_id"),
     ] {
         let mut body = request("bad-terms", "alfonso", DOLLAR);

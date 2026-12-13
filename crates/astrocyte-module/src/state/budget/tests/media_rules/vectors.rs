@@ -23,7 +23,7 @@ fn card_sample(state: &SharedState, reply: &mut Value) -> Value {
     let mut card = state.with_budget_ledger(|ledger, _, _| ledger.cards()[id].clone());
     card.card_id = "example-card".into();
     reply["card_id"] = json!(card.card_id);
-    cards::filing(&card)
+    cards::filing(&card).unwrap()
 }
 
 fn body(id: &str, usage: &str) -> Value {

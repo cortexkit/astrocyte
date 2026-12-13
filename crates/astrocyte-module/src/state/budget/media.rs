@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use astrocyte_core::budget_holds::{
-    store::{BudgetCard, MediaCharge},
+    store::{BudgetCard, CardContext, MediaCharge},
     HoldOwner, MediaDetails, RequestTerms,
 };
 use cortexkit_role_budget::{
@@ -17,6 +17,39 @@ pub(super) fn is_alfonso_card(card: &BudgetCard) -> bool {
         .as_ref()
         .and_then(|context| context.terms.alfonso_kind())
         .is_some()
+}
+
+pub(super) fn saved_card_media(
+    card: &BudgetCard,
+) -> Result<Option<(&CardContext, &MediaDetails)>, &'static str> {
+    let valid_amount = |amount| u64::try_from(amount).is_ok_and(|amount| amount <= MAX_NANOS);
+    if !valid_amount(card.estimated_nanos) || !valid_amount(card.counted_nanos) {
+        return Err("Saved budget card has an invalid amount.");
+    }
+    let Some(context) = &card.media_context else {
+        return Ok(None);
+    };
+    let terms = &context.terms;
+    if terms.est_cost_nanos > MAX_NANOS
+        || terms
+            .max_cost_nanos
+            .is_some_and(|max| !(terms.est_cost_nanos..=MAX_NANOS).contains(&max))
+    {
+        return Err("Saved budget card has an invalid request cost.");
+    }
+    // Ordinary cards may save request costs too, but only Alfonso media cards save rule or crossing details.
+    let has_approval_context = context.rule.is_some()
+        || context.rule_id.is_some()
+        || !context.crossed_media.is_empty()
+        || !context.crossed_ordinary.is_empty();
+    match &terms.media {
+        Some(media) if media.usage == "alfonso" && has_approval_context => {
+            Ok(Some((context, media)))
+        }
+        Some(media) if media.usage == "alfonso" => Err("Saved Alfonso media card has no limit."),
+        _ if has_approval_context => Err("Saved Alfonso media card has no Alfonso media details."),
+        _ => Ok(None),
+    }
 }
 
 pub(super) fn request_terms(request: &VerdictRequest) -> Option<RequestTerms> {

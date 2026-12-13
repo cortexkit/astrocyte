@@ -40,18 +40,13 @@ impl SharedState {
         now: i64,
     ) -> VerdictResult {
         let mut terms = media::request_terms(&request);
-        let alfonso_media = terms
-            .as_ref()
-            .and_then(RequestTerms::alfonso_kind)
-            .is_some();
-        if alfonso_media {
-            let workspace = self
+        if let Some(terms) = terms
+            .as_mut()
+            .filter(|terms| terms.alfonso_kind().is_some())
+        {
+            terms.workspace_id = self
                 .media_workspace(request.project_id.as_deref(), now)
                 .map_err(internal)?;
-            terms
-                .as_mut()
-                .expect("Alfonso media has request terms")
-                .workspace_id = workspace;
         }
         let desired = self
             .0
@@ -89,6 +84,7 @@ impl SharedState {
             return Ok(granted(hold));
         }
         if let Some(card) = published.ledger.active_card(&request.request_id) {
+            media::saved_card_media(card).map_err(|error| internal(error.into()))?;
             if let Some(field) = media::differing_terms(
                 card.media_context.as_ref().map(|context| &context.terms),
                 terms.as_ref(),
@@ -101,18 +97,13 @@ impl SharedState {
         if let Some(maximum) = terms.as_ref().and_then(|terms| terms.max_cost_nanos) {
             request.est_cost_nanos = maximum;
         }
-        if alfonso_media {
-            published.media_verdict(
-                settings,
-                request,
-                terms.expect("Alfonso media has request terms"),
-                spender_module,
-                now,
-            )
-        } else {
-            published
+        match terms {
+            Some(terms) if terms.alfonso_kind().is_some() => {
+                published.media_verdict(settings, request, terms, spender_module, now)
+            }
+            terms => published
                 .verdict(settings, request, terms, spender_module, now)
-                .map_err(internal)
+                .map_err(internal),
         }
     }
 
