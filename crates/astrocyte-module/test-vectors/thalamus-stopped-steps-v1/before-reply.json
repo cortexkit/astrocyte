@@ -1,0 +1,24 @@
+{
+  "run_usage": {"by_model": [], "steps": 0, "unreported_steps": 0},
+  "step_finished": {
+    "attempt": 1,
+    "finish_reason": "error",
+    "finished_at_ms": 1044,
+    "harness": "opencode2",
+    "harness_step_ref": "msg_example_before_reply",
+    "log_incarnation": "lin_000000000000000000000003",
+    "model": "probe",
+    "provider": "probe",
+    "run_id": "run_619356e0689903ed8df93c06",
+    "runner": "thalamus-harness",
+    "seq": 4,
+    "session": "ses_stopbefore",
+    "session_ref": "33499e1a8715a1efccf79ef7d522c44f",
+    "started_at_ms": 1000,
+    "step_id": "msg_example_before_reply",
+    "system_digest": "b068c7092f6bd61d54b6f8e9ea37634aa70e23ce98a11765f60e7bd6997890ea",
+    "terminal_status": "cancelled",
+    "tools_digest": "c895e642e0afcca53eb5c720f332dd9b898ad5350f39283387b1d3d74ae47ba3",
+    "view_version": 0
+  }
+}

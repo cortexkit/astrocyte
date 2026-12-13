@@ -1,0 +1,714 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::AtomicBool, Arc};
+
+use astrocyte_core::catalog_client::{CatalogCallError, CatalogClient, CatalogConnection};
+use cortexkit_bus_naming::AccountNames;
+use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse, StatusRequest, StatusResponse};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::super::{
+    claude_thalamus_source::ClaudeThalamusSource, harness_drain::HarnessSource,
+    opencode_thalamus_source::OpenCodeThalamusSource, pi_thalamus_source::PiThalamusSource,
+    price_unpriced_events, thalamus_payer_join::PAYER_WAIT_MS,
+};
+use super::payer_refusal_fallback_218::{write_opencode, write_pi};
+use super::schema_tests::{assert_status, insert_schema_two_row, place_hold, upgrade};
+use super::ThalamusPayerSource;
+use crate::state::{test_state, SharedState};
+use crate::test_support::thalamus_payer::open_store;
+
+const AT: i64 = 10_000;
+const ADMISSION: &str = "placement-for-hold";
+const HOLD_NANOS: i64 = 3_000;
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn vectors() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-stopped-steps-v1")
+}
+
+fn sample(name: &str) -> Value {
+    serde_json::from_slice(&fs::read(vectors().join(name)).unwrap()).unwrap()
+}
+
+fn text<'a>(row: &'a Value, key: &str) -> &'a str {
+    row[key].as_str().unwrap_or_else(|| panic!("missing {key}"))
+}
+
+#[test]
+fn thalamus_stopped_samples_match_upstream_checksums() {
+    let sums = fs::read_to_string(vectors().join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&sums)),
+        "5e539d8cc4667916c2a0be807fa0f144e96f6d21f834c971001d17c1b8448fbc"
+    );
+    for line in sums.lines() {
+        let (expected, path) = line.split_once("  ").unwrap();
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(fs::read(vectors().join(path)).unwrap())
+            ),
+            expected,
+            "{path}"
+        );
+    }
+}
+
+struct Replay {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    db: Connection,
+    payer: ThalamusPayerSource,
+    state: SharedState,
+}
+
+impl Replay {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let db = open_store(&home);
+        upgrade(&db, "2");
+        let payer = ThalamusPayerSource::from_data_home(home.clone());
+        let state = test_state();
+        state
+            .install_catalog(Some(CatalogClient::connect(Arc::new(Rates)).unwrap()))
+            .unwrap();
+        Self {
+            _temp: temp,
+            home,
+            db,
+            payer,
+            state,
+        }
+    }
+
+    fn declare_payer(&self, harness: &str, session: &str) {
+        self.db
+            .execute(
+                "INSERT INTO payer_session VALUES (?1,?2,'payer-refusal-replay',0)",
+                (harness, session),
+            )
+            .unwrap();
+    }
+
+    fn payer(&self, row: &Value) {
+        insert_schema_two_row(&self.db, row);
+    }
+
+    fn host(&self, row: &Value, counts: Value, finish: Option<&str>) -> Box<dyn HarnessSource> {
+        let session = text(row, "session");
+        let step = text(row, "step_ref");
+        let provider = text(row, "provider");
+        let model = text(row, "model");
+        match text(row, "harness") {
+            "opencode" => {
+                write_opencode(
+                    &self.home,
+                    &json!({"session_part":[], "session_message":[{
+                        "id":step,"session_id":session,"type":"assistant","seq":1,"time_created":1000,"time_updated":1050,
+                        "data":{"type":"assistant","model":{"providerID":provider,"id":model},
+                            "finish":finish,"time":{"created":1000,"completed":1050},"tokens":counts}
+                    }]}),
+                    session,
+                );
+                Box::new(OpenCodeThalamusSource::from_data_home(self.home.clone()))
+            }
+            "pi" => {
+                write_pi(
+                    &self.home,
+                    &json!({"journal":[
+                        {"type":"session","id":session,"timestamp":"1970-01-01T00:00:00Z","cwd":"/repo"},
+                        {"type":"message","id":"00000004","timestamp":"1970-01-01T00:00:01Z",
+                         "message":{"role":"assistant","provider":provider,"model":model,
+                            "responseId":step.strip_prefix("pi:response:").unwrap(),"stopReason":finish,"usage":counts}}
+                    ]}),
+                    session,
+                );
+                Box::new(PiThalamusSource::from_data_home(self.home.clone()))
+            }
+            "claude-code" => {
+                let roots = self.home.join("cortexkit/thalamus-harness/claude-code");
+                let folder = roots.join("sessions").join(session).join("config");
+                let project = folder.join("projects/encoded-cwd");
+                fs::create_dir_all(&project).unwrap();
+                let record = json!({"type":"assistant","sessionId":session,"cwd":"/repo",
+                    "requestId":row["provider_request_id"],"timestamp":"1970-01-01T00:00:01Z",
+                    "message":{"id":row["provider_response_id"],"model":model,
+                        "usage":counts,"stop_reason":finish}});
+                fs::write(
+                    project.join(format!("{session}.jsonl")),
+                    format!("{record}\n"),
+                )
+                .unwrap();
+                fs::write(roots.join("roots.json"), json!({"version":1,"roots":[{
+                    "session":session,"session_ref":session,"path":folder,"owner_principal":"payer-refusal-replay","state":"active"
+                }]}).to_string()).unwrap();
+                Box::new(ClaudeThalamusSource::from_data_home(self.home.clone()))
+            }
+            harness => panic!("unknown harness {harness}"),
+        }
+    }
+
+    fn drain(&self, source: &dyn HarnessSource, at: i64) {
+        assert_eq!(
+            source.drain_for_health(&self.state, at, &STOP).unwrap(),
+            None
+        );
+    }
+
+    fn price(&self, at: i64) -> usize {
+        price_unpriced_events(&self.state, at, &STOP).unwrap()
+    }
+
+    fn column(&self, query: &str) -> Vec<String> {
+        self.state
+            .with_conn(|conn| {
+                Ok(conn
+                    .prepare(query)
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap())
+            })
+            .unwrap()
+    }
+}
+
+struct Rates;
+
+impl CatalogConnection for Rates {
+    fn catalog_status(&self, _: StatusRequest) -> Result<StatusResponse, CatalogCallError> {
+        Ok(
+            serde_json::from_value(json!({"source":"fixture","catalog_version":1,
+            "model_count":2,"era_count":1,"recent_polls":[]}))
+            .unwrap(),
+        )
+    }
+
+    fn catalog_get(
+        &self,
+        request: CatalogGetRequest,
+    ) -> Result<CatalogGetResponse, CatalogCallError> {
+        if request.at_ms == Some(0) {
+            return Err(CatalogCallError {
+                code: "no_coverage".into(),
+                message: "fusiform's history begins at 1".into(),
+            });
+        }
+        let rate = |units| {
+            json!({"state":"priced","units":units,"exponent":9,
+                "currency":"USD","unit_provenance":{"kind":"stated"}})
+        };
+        let rates = json!({"rate.input":rate(1_000_000_000_i64),"rate.output":rate(2_000_000_000_i64),
+            "rate.cache_read":rate(3_000_000_000_i64),"rate.cache_write":rate(4_000_000_000_i64),
+            "rate.cache_write.ttl.5m":rate(5_000_000_000_i64),"rate.cache_write.ttl.1h":rate(6_000_000_000_i64),
+            "rate.reasoning":rate(7_000_000_000_i64)});
+        Ok(
+            serde_json::from_value(json!({"source":"fixture","resolved_at_ms":request.at_ms,
+            "catalog_version":1,"models":{"anthropic/claude-haiku-5-5":rates,
+                "probe/probe":rates},"withheld":[],"uncertain":[],"overridden":[]}))
+            .unwrap(),
+        )
+    }
+}
+
+fn assert_usage(replay: &Replay, expected: &[&str]) {
+    assert_eq!(
+        replay.column(
+            "SELECT m.role || '/' || m.unit || '=' || m.quantity_units ||
+            CASE WHEN x.event_key IS NULL THEN '' ELSE '*' END
+         FROM measurement m LEFT JOIN measurement_estimate x USING(event_key,role,unit)
+         ORDER BY m.role,m.unit"
+        ),
+        expected
+    );
+}
+
+fn assert_charge(replay: &Replay, priced: Option<i64>, dimensions: usize) {
+    let rows = replay
+        .column("SELECT outcome || ':' || COALESCE(charge_nanos,'unknown') FROM priced_charge");
+    if let Some(priced) = priced {
+        assert_eq!(rows.len(), dimensions, "{rows:?}");
+        assert!(
+            rows.iter().all(|row| row.starts_with("priced:")),
+            "{rows:?}"
+        );
+        let sum: i64 = rows
+            .iter()
+            .map(|row| row.strip_prefix("priced:").unwrap().parse::<i64>().unwrap())
+            .sum();
+        assert_eq!(sum, priced);
+    } else {
+        assert!(
+            rows.is_empty(),
+            "unknown payer basis must not produce charges: {rows:?}"
+        );
+    }
+}
+
+fn immutable_snapshot(replay: &Replay) -> String {
+    // Include every column of the call, measurement, stamp and charge rows,
+    // not the independently maintained hold link.
+    let mut sha = Sha256::new();
+    replay
+        .state
+        .with_conn(|conn| {
+            for query in [
+                "SELECT * FROM usage_event ORDER BY event_key",
+                "SELECT * FROM measurement ORDER BY event_key,role,unit",
+                "SELECT * FROM budget_event_stamp ORDER BY event_id",
+                "SELECT * FROM priced_charge ORDER BY charge_key",
+            ] {
+                let mut stmt = conn.prepare(query).unwrap();
+                let n = stmt.column_count();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    for index in 0..n {
+                        sha.update(format!("{:?};", row.get_ref(index).unwrap()));
+                    }
+                    sha.update(b"\n");
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    format!("{:x}", sha.finalize())
+}
+
+#[test]
+fn thalamus_stopped_completed_opencode_and_pi_write_hold_links() {
+    // Both digests were taken before the OpenCode 2 writer linked any holds.
+    for (name, snapshot) in [
+        (
+            "pi.json",
+            "3880562496734254c7f90e3b729381d23ba4029c175d98d49f71c8ef4841b574",
+        ),
+        (
+            "opencode2.json",
+            "40d641f23d845189b2628e074044a2cb9101113fc51e38ad5d93af50f2035a5b",
+        ),
+    ] {
+        let replay = Replay::new();
+        let mut row = sample(name)["payer_row"].clone();
+        row["usage_json"] = Value::Null;
+        row["charge_basis"] = json!("metered_api");
+        row["admission_id"] = json!(ADMISSION);
+        row["outcome"] = json!("success");
+        replay.declare_payer(text(&row, "harness"), text(&row, "session"));
+        let host = replay.host(&row, json!({"input":3}), Some("stop"));
+        place_hold(&replay.state);
+        replay.payer(&row);
+        replay.drain(&replay.payer, AT);
+        replay.drain(host.as_ref(), AT);
+        assert_eq!(replay.price(AT), 1);
+        assert_usage(&replay, &["input/token=3"]);
+        assert_charge(&replay, Some(3_000), 1);
+        assert_eq!(
+            immutable_snapshot(&replay),
+            snapshot,
+            "{name}: completed rows changed"
+        );
+        assert_eq!(
+            replay.column("SELECT request_id FROM budget_event_link"),
+            [ADMISSION],
+            "{name}"
+        );
+    }
+}
+
+const CLAUDE_COUNTS: &[&str] = &[
+    "cache_read/token=19",
+    "cache_write/token_cache_1h=5",
+    "cache_write/token_cache_5m=2",
+    "input/token=13",
+    "output/token=9*",
+    "reasoning/token=4*",
+];
+const OPENCODE_COUNTS: &[&str] = &["input/token=7*", "output/token=3*"];
+const PI_COUNTS: &[&str] = &["input/token=11", "output/token=3*"];
+
+fn assert_sample(name: &str, host_counts: Value, expected: &[&str], nanos: i64) {
+    for metered in [false, true] {
+        let replay = Replay::new();
+        let mut row = sample(name)["payer_row"].clone();
+        if metered {
+            // Samples do not assert a charge basis. Keep that case verbatim
+            // and also give a copy a metered payer to check the arithmetic.
+            row["charge_basis"] = json!("metered_api");
+        }
+        replay.declare_payer(text(&row, "harness"), text(&row, "session"));
+        replay.payer(&row);
+        let host = replay.host(&row, host_counts.clone(), None);
+        replay.drain(&replay.payer, AT);
+        replay.drain(host.as_ref(), AT);
+        let at = if name == "claude-code.json" {
+            AT + PAYER_WAIT_MS
+        } else {
+            AT
+        };
+        replay.drain(host.as_ref(), at);
+        assert_eq!(
+            replay.column("SELECT producer_ref FROM usage_event"),
+            [text(&row, "step_ref")],
+            "{name}"
+        );
+        assert_eq!(
+            replay.column("SELECT usage_json FROM thalamus_payer_record"),
+            [text(&row, "usage_json")]
+        );
+        assert_usage(&replay, expected);
+        replay.price(at);
+        assert_charge(&replay, metered.then_some(nanos), expected.len());
+        assert!(
+            replay
+                .column("SELECT reason FROM set_aside_record")
+                .is_empty(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn thalamus_stopped_claude_code_sample_uses_payer_counts() {
+    assert_sample(
+        "claude-code.json",
+        json!({"input_tokens":13,"output_tokens":0}),
+        CLAUDE_COUNTS,
+        156_000,
+    );
+}
+
+#[test]
+fn thalamus_stopped_opencode2_sample_uses_payer_counts() {
+    assert_sample(
+        "opencode2.json",
+        json!({"input":0,"output":0}),
+        OPENCODE_COUNTS,
+        13_000,
+    );
+}
+
+#[test]
+fn thalamus_stopped_pi_sample_uses_payer_counts() {
+    assert_sample("pi.json", json!({"input":11,"output":0}), PI_COUNTS, 17_000);
+}
+
+#[test]
+fn thalamus_stopped_claude_reconciliation_sample_matches_request_and_message() {
+    let captured = sample("claude-reconciliation.json");
+    for (case, expected, nanos) in [
+        (
+            "report_first",
+            &[
+                "cache_write/token_cache_1h=7",
+                "cache_write/token_cache_5m=0",
+                "input/token=13",
+                "output/token=2*",
+            ][..],
+            59_000,
+        ),
+        (
+            "entry_first",
+            &[
+                "cache_write/token_cache_1h=7",
+                "cache_write/token_cache_5m=0",
+                "input/token=13",
+                "output/token=2*",
+            ][..],
+            59_000,
+        ),
+        (
+            "unmatched",
+            &[
+                "cache_write/token_cache_1h=7",
+                "cache_write/token_cache_5m=0",
+                "input/token=13",
+            ][..],
+            55_000,
+        ),
+    ] {
+        for metered in [false, true] {
+            let mut row = captured[case]["payer_row"].clone();
+            // The queue fixture does not include the payer row's recorded_at_ms.
+            row["recorded_at_ms"] = json!(AT);
+            if metered {
+                row["charge_basis"] = json!("metered_api");
+                // The queue fixture's literal "unknown" model does not name a
+                // provider in a Claude Code transcript. Use a catalog model.
+                row["model"] = json!("claude-haiku-5-5");
+            }
+            let replay = Replay::new();
+            replay.declare_payer("claude-code", text(&row, "session"));
+            let host = row["step_ref"]
+                .as_str()
+                .map(|_| replay.host(&row, json!({"input_tokens":3,"output_tokens":0}), None));
+            if case == "entry_first" {
+                replay.drain(&replay.payer, AT);
+                replay.drain(host.as_deref().unwrap(), AT);
+                assert!(replay
+                    .column("SELECT producer_ref FROM usage_event")
+                    .is_empty());
+            }
+            replay.payer(&row);
+            replay.drain(&replay.payer, AT + 1);
+            if let Some(host) = host {
+                replay.drain(host.as_ref(), AT + 1);
+                replay.drain(host.as_ref(), AT + 1 + PAYER_WAIT_MS);
+            }
+            let reference = row["step_ref"]
+                .as_str()
+                .unwrap_or_else(|| text(&row, "attempt_id"));
+            assert_eq!(
+                replay.column("SELECT producer_ref FROM usage_event"),
+                [reference],
+                "{case}"
+            );
+            assert_usage(&replay, expected);
+            replay.price(AT + 1 + PAYER_WAIT_MS);
+            assert_charge(&replay, metered.then_some(nanos), expected.len());
+        }
+    }
+}
+
+#[test]
+fn thalamus_stopped_before_reply_sample_has_no_bill() {
+    let replay = Replay::new();
+    let sample = sample("before-reply.json");
+    let event = &sample["step_finished"];
+    assert!(sample.get("payer_row").is_none());
+    let host = replay.host(
+        &json!({"harness":"opencode", "session":event["session"], "step_ref":event["step_id"],
+        "provider":event["provider"], "model":event["model"]}),
+        json!({}),
+        Some("error"),
+    );
+    replay.declare_payer("opencode", text(event, "session"));
+    let at = AT + PAYER_WAIT_MS;
+    replay.drain(&replay.payer, at);
+    replay.drain(host.as_ref(), at);
+    assert_eq!(replay.price(at), 0);
+    assert_usage(&replay, &[]);
+    assert_charge(&replay, None, 0);
+}
+
+#[test]
+fn thalamus_stopped_samples_keep_step_finished_marks_on_the_feed() {
+    let subject = AccountNames::derive("box_feed")
+        .unwrap()
+        .live_subject("thalamus-harness", "step.finished", 1)
+        .unwrap();
+    for (name, expected) in [
+        ("claude-code.json", Some(json!(["output", "reasoning"]))),
+        ("opencode2.json", Some(json!(["input", "output"]))),
+        ("pi.json", Some(json!(["output"]))),
+        ("before-reply.json", None),
+    ] {
+        let mut body = sample(name)["step_finished"].clone();
+        // Feed retention uses wall time. Keep the captured elapsed duration.
+        let now = crate::state::now_ms();
+        let duration =
+            body["finished_at_ms"].as_i64().unwrap() - body["started_at_ms"].as_i64().unwrap();
+        body["started_at_ms"] = json!(now - duration);
+        body["finished_at_ms"] = json!(now);
+        let state = test_state();
+        crate::runner_steps::admit(&state, &subject, &serde_json::to_vec(&body).unwrap());
+        let feed = crate::ops::dispatch(&state, crate::ops::OP_STEPS_READ, json!({})).unwrap();
+        let [row] = feed["rows"].as_array().unwrap().as_slice() else {
+            panic!("{name}: {feed}")
+        };
+        assert_eq!(row["source"], "runner", "{name}");
+        assert_eq!(row["step_ref"], body["harness_step_ref"], "{name}");
+        assert_eq!(row.get("estimated"), expected.as_ref(), "{name}");
+        for (field, counter) in [
+            ("input", "input_tokens"),
+            ("output", "output_tokens"),
+            ("reasoning", "reasoning_tokens"),
+            ("cache_read", "cached_input_tokens"),
+            ("cache_write", "cache_write_tokens"),
+            ("cache_write_5m", "cache_write_5m_tokens"),
+            ("cache_write_1h", "cache_write_1h_tokens"),
+        ] {
+            assert_eq!(row.get(field), body.get(counter), "{name}: {field}");
+        }
+    }
+}
+
+#[test]
+fn thalamus_stopped_join_is_order_independent_until_recorded() {
+    let mut snapshots = Vec::new();
+    for payer_first in [true, false] {
+        let replay = Replay::new();
+        let mut row = sample("opencode2.json")["payer_row"].clone();
+        row["charge_basis"] = json!("metered_api");
+        replay.declare_payer("opencode", text(&row, "session"));
+        let host = replay.host(&row, json!({"input":0,"output":0}), Some("error"));
+        if payer_first {
+            replay.payer(&row);
+            replay.drain(&replay.payer, AT);
+        } else {
+            replay.drain(&replay.payer, AT);
+            replay.drain(host.as_ref(), AT);
+            assert!(replay
+                .column("SELECT producer_ref FROM usage_event")
+                .is_empty());
+            replay.payer(&row);
+        }
+        replay.drain(&replay.payer, AT + 1);
+        replay.drain(host.as_ref(), AT + 1);
+        assert_eq!(replay.price(AT + 1), 1);
+        assert_usage(&replay, OPENCODE_COUNTS);
+        assert_charge(&replay, Some(13_000), 2);
+        assert_eq!(
+            replay.column("SELECT producer_ref FROM usage_event"),
+            [text(&row, "step_ref")]
+        );
+        snapshots.push(immutable_snapshot(&replay));
+        replay.drain(host.as_ref(), AT + 2);
+        assert_eq!(replay.price(AT + 2), 0);
+        assert_eq!(immutable_snapshot(&replay), *snapshots.last().unwrap());
+    }
+    assert_eq!(snapshots[0], snapshots[1]);
+}
+
+#[test]
+fn thalamus_stopped_payer_after_timeout_is_mirrored_and_counted_not_repriced() {
+    let replay = Replay::new();
+    let mut row = sample("opencode2.json")["payer_row"].clone();
+    row["charge_basis"] = json!("metered_api");
+    replay.declare_payer("opencode", text(&row, "session"));
+    let host = replay.host(&row, json!({"input":1}), Some("error"));
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert!(replay
+        .column("SELECT producer_ref FROM usage_event")
+        .is_empty());
+    let at = AT + PAYER_WAIT_MS;
+    replay.drain(host.as_ref(), at);
+    assert_usage(&replay, &["input/token=1"]);
+    replay.price(at);
+    assert_charge(&replay, None, 1);
+    let initial = immutable_snapshot(&replay);
+
+    replay.payer(&row);
+    replay.drain(&replay.payer, at + 1);
+    replay.drain(host.as_ref(), at + 1);
+    assert_eq!(replay.price(at + 1), 0);
+    assert_eq!(immutable_snapshot(&replay), initial);
+    assert_usage(&replay, &["input/token=1"]);
+    assert_eq!(
+        replay.column("SELECT usage_json FROM thalamus_payer_record"),
+        [text(&row, "usage_json")]
+    );
+    assert_eq!(
+        replay.column("SELECT identity FROM thalamus_payer_coverage WHERE kind='late'"),
+        [text(&row, "attempt_id")]
+    );
+}
+
+#[test]
+fn thalamus_stopped_bad_estimates_are_set_aside_without_blocking_a_valid_row() {
+    let replay = Replay::new();
+    let row = sample("opencode2.json")["payer_row"].clone();
+    replay.declare_payer("opencode", text(&row, "session"));
+    for (attempt, name) in [
+        ("unknown-counter", "future_tokens"),
+        ("absent-counter", "reasoning_tokens"),
+    ] {
+        let mut bad = row.clone();
+        bad["attempt_id"] = json!(attempt);
+        bad["auth_selection"] = json!("must-not-conflict-with-valid-payer");
+        bad["usage_json"] =
+            json!(json!({"usage":{"input_tokens":1},"estimated":[name]}).to_string());
+        replay.payer(&bad);
+    }
+    replay.payer(&row);
+    let host = replay.host(&row, json!({"input":0}), Some("error"));
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert_usage(&replay, OPENCODE_COUNTS);
+    assert_eq!(
+        replay.column("SELECT reason FROM set_aside_record ORDER BY reason"),
+        [
+            "estimated reasoning_tokens has no counter",
+            "unknown estimated counter future_tokens"
+        ]
+    );
+    assert_eq!(
+        replay.column("SELECT through_seq || '' FROM thalamus_payer_cursor"),
+        ["3"]
+    );
+}
+
+#[test]
+fn thalamus_stopped_pi_restart_replay_accepts_matching_evidence_not_a_conflicting_copy() {
+    let replay = Replay::new();
+    let row = sample("pi.json")["payer_row"].clone();
+    replay.declare_payer("pi", text(&row, "session"));
+    replay.payer(&row);
+    let host = replay.host(&row, json!({"input":11,"output":0}), Some("aborted"));
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert_usage(&replay, PI_COUNTS);
+    let at = AT + 1;
+    replay.drain(&PiThalamusSource::from_data_home(replay.home.clone()), at);
+    assert!(replay
+        .column("SELECT reason FROM set_aside_record")
+        .is_empty());
+
+    let mut other = row.clone();
+    other["session"] = json!("00000000-0000-4000-8000-000000000004");
+    let copy = replay.host(&other, json!({"input":19,"output":0}), Some("aborted"));
+    let problem = copy
+        .drain_for_health(&replay.state, at + 1, &STOP)
+        .unwrap()
+        .unwrap();
+    assert!(
+        problem.contains("Pi token measurements disagree with a recorded call"),
+        "{problem}"
+    );
+    assert_eq!(
+        replay.column("SELECT reason FROM set_aside_record"),
+        ["Pi token measurements disagree with recorded call pi:response:msg_probe"]
+    );
+    assert_eq!(
+        replay.column("SELECT producer_ref FROM usage_event"),
+        [text(&row, "step_ref")]
+    );
+    assert_usage(&replay, PI_COUNTS);
+}
+
+#[test]
+fn thalamus_stopped_unreleased_hold_waits_for_price_or_idle() {
+    for settle in [true, false] {
+        let replay = Replay::new();
+        let mut row = sample("opencode2.json")["payer_row"].clone();
+        row["charge_basis"] = json!("metered_api");
+        row["admission_id"] = json!(ADMISSION);
+        replay.declare_payer("opencode", text(&row, "session"));
+        replay.payer(&row);
+        let host = replay.host(&row, json!({"input":0,"output":0}), Some("error"));
+        place_hold(&replay.state);
+        replay.drain(&replay.payer, AT);
+        replay.drain(host.as_ref(), AT);
+        assert_usage(&replay, OPENCODE_COUNTS);
+        assert_eq!(
+            replay.column("SELECT request_id FROM budget_event_link"),
+            [ADMISSION]
+        );
+        assert_status(&replay.state, AT, 0, HOLD_NANOS);
+        if settle {
+            assert_eq!(replay.price(AT), 1);
+            replay.state.reconcile_budget_in_utc_for_test(AT);
+            assert_charge(&replay, Some(13_000), 2);
+            assert_status(&replay.state, AT, 13_000, 0);
+        } else {
+            let idle = AT + 30 * 60 * 1_000;
+            assert_status(&replay.state, idle - 1, 0, HOLD_NANOS);
+            assert_status(&replay.state, idle, 0, 0);
+        }
+    }
+}

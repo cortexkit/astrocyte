@@ -76,7 +76,7 @@ fn declare(path: &Path, root: Value) {
     fs::write(path, json!({"version":1,"roots":[root]}).to_string()).unwrap();
 }
 
-fn write_opencode(home: &Path, capture: &Value, session: &str) {
+pub(super) fn write_opencode(home: &Path, capture: &Value, session: &str) {
     let roots = home.join("cortexkit/thalamus-harness/opencode-sessions");
     let folder = roots.join(session);
     fs::create_dir_all(&folder).unwrap();
@@ -115,7 +115,7 @@ fn write_opencode(home: &Path, capture: &Value, session: &str) {
     );
 }
 
-fn write_pi(home: &Path, capture: &Value, session: &str) {
+pub(super) fn write_pi(home: &Path, capture: &Value, session: &str) {
     let harness = home.join("cortexkit/thalamus-harness");
     let folder = harness.join("pi-sessions").join(session);
     fs::create_dir_all(&folder).unwrap();

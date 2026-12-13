@@ -1,0 +1,67 @@
+{
+  "payer_row": {
+    "account_ref": null,
+    "admission_id": null,
+    "attempt_id": "pi-cut",
+    "auth_selection": "example",
+    "charge_basis": null,
+    "harness": "pi",
+    "model": "probe",
+    "outcome": "cut",
+    "provider": "probe",
+    "provider_request_id": null,
+    "provider_response_id": "msg_probe",
+    "recorded_at_ms": 1091,
+    "request_kind": "main",
+    "run_id": "run_31bb2d7a88094615a922dfae",
+    "seq": 1,
+    "session": "00000000-0000-4000-8000-000000000003",
+    "step_ref": "pi:response:msg_probe",
+    "turn_id": "0fa1129a86c9cdb10babeb7dc7dc6f09",
+    "usage_json": "{\"estimated\":[\"output_tokens\"],\"reasoning_included_in_output\":true,\"usage\":{\"input_tokens\":11,\"output_tokens\":3}}"
+  },
+  "run_usage": {
+    "by_model": [
+      {
+        "estimated": ["output_tokens"],
+        "input_tokens": 11,
+        "model": "probe",
+        "output_tokens": 3,
+        "provider": "probe",
+        "steps": 0,
+        "stopped_steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "estimated": ["output_tokens"],
+    "input_tokens": 11,
+    "output_tokens": 3,
+    "steps": 0,
+    "stopped_steps": 1,
+    "unreported_steps": 0
+  },
+  "step_finished": {
+    "attempt": 1,
+    "estimated": ["output_tokens"],
+    "finish_reason": "other",
+    "finished_at_ms": 1075,
+    "harness": "pi",
+    "harness_step_ref": "pi:response:msg_probe",
+    "input_tokens": 11,
+    "log_incarnation": "lin_000000000000000000000004",
+    "model": "probe",
+    "output_tokens": 3,
+    "provider": "probe",
+    "run_id": "run_31bb2d7a88094615a922dfae",
+    "runner": "thalamus-harness",
+    "seq": 6,
+    "session": "00000000-0000-4000-8000-000000000003",
+    "session_ref": "0149193a4eb36e71d9b20774f62382e9",
+    "started_at_ms": 1000,
+    "step_id": "00000004",
+    "system_digest": "89f4e770a67b8e95ddadb72146e3b4b9b48bc0e5de9944ee034bc5912fc57637",
+    "terminal_status": "cancelled",
+    "tools_digest": "ac72b5aad69cbf1a55c97141401bdf5d9efd886c75e80690b84968b7fea6add7",
+    "view_version": 0
+  }
+}

@@ -1450,6 +1450,7 @@ fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
             finish: message.finish,
             context_limit: None,
             message_id: Some(message.id),
+            ..Default::default()
         },
     })
 }

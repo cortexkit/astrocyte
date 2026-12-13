@@ -45,7 +45,7 @@ fn samples() -> Value {
     serde_json::from_str(PAYER_RECORDS).unwrap()
 }
 
-fn upgrade(store: &Connection, version: &str) {
+pub(super) fn upgrade(store: &Connection, version: &str) {
     store
         .execute_batch("ALTER TABLE payer_record ADD COLUMN admission_id TEXT")
         .unwrap();
@@ -57,7 +57,7 @@ fn upgrade(store: &Connection, version: &str) {
         .unwrap();
 }
 
-fn insert_schema_two_row(store: &Connection, row: &Value) {
+pub(super) fn insert_schema_two_row(store: &Connection, row: &Value) {
     insert_recorded_row(store, row);
     assert_eq!(
         store
@@ -172,7 +172,7 @@ fn transcript(home: &Path) -> (Connection, OpenCodeSource) {
     (db, OpenCodeSource::declared(path, cursor))
 }
 
-fn place_hold(state: &SharedState) {
+pub(super) fn place_hold(state: &SharedState) {
     let mut config = state.desired_config();
     config.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":1}})).unwrap();
     state.publish_desired(config, 1);
@@ -191,7 +191,7 @@ fn place_hold(state: &SharedState) {
     assert_status(state, AT, 0, ESTIMATE);
 }
 
-fn assert_status(state: &SharedState, at: i64, priced: i64, held: i64) {
+pub(super) fn assert_status(state: &SharedState, at: i64, priced: i64, held: i64) {
     let reply = dispatch_with_clock(state, OP_LIMITS_STATUS, json!({}), || at).unwrap();
     let day = &reply["overall"]["day"];
     assert_eq!(day["priced_nanos"], priced);

@@ -169,7 +169,7 @@ and reading continues.
   `auth_selection` and `account_ref`. A subscription call is then covered by
   its account's ledger plan, and a metered call is priced at list rates. The
   transcript stays the source of the token counts, with the cache-write
-  lifetime refinement allowed by the amendment below.
+  lifetime refinement and stopped-step exception below.
 - **Waiting.** The payer row and the transcript row are written separately. A
   completed transcript call in a session listed in `payer_session` waits up to
   10 minutes, the readers' existing quiet window, for its payer row. Without
@@ -206,8 +206,8 @@ later is newer than it. A `payer_session` row is deleted with the session's last
 ## Amendment 2026-11-15: cache-write lifetimes on main rows
 
 This additive amendment keeps schema version 1 and the existing row-less usage
-envelope unchanged. A `main` row's `usage_json` is either SQL NULL, as before, or
-exactly this JSON object:
+envelope unchanged. Apart from the stopped-step envelope below, a `main` row's
+`usage_json` is either SQL NULL, as before, or exactly this JSON object:
 
 ```json
 {"cache_write_5m_tokens": 4, "cache_write_1h_tokens": 7}
@@ -234,7 +234,7 @@ measurements and count the call once as `cache_split_mismatch`, exposed as
 `cache_split_mismatches` in THALAMUS payer coverage. They are not errors or
 set-aside records. With no split, the call is recorded exactly as before.
 
-Any other non-NULL `usage_json` on a `main` row is still a contract violation:
+Except for the stopped-step envelope below, any other non-NULL `usage_json` on a `main` row is a contract violation:
 astrocyte sets the row aside as evidence and excludes it from matching, exactly
 as before. This includes missing parts, extra members and malformed values;
 these rows count as set aside, not also as cache-split mismatches. The transcript
@@ -245,3 +245,6 @@ usage envelope.
 Only first recording may apply a split. Already recorded calls are immutable,
 including calls recorded before a split was available; a payer row arriving
 after its call was recorded is counted as late and ignored as before.
+
+For a stopped step whose provider began its reply, a matched `main` row with the single-model `usage_json` envelope and a nonempty `estimated` list replaces the transcript counts, recording only present counters and their estimate marks; an estimate name that is unknown or has no counter sets the row aside.
+A stopped payer row arriving after the wait has expired and the transcript call has been recorded cannot change that call, so its cost is understated and `late_payer_rows` shows the late arrival.

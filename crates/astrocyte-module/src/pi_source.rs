@@ -923,6 +923,7 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
             finish: stop_reason,
             context_limit: None,
             message_id,
+            ..Default::default()
         },
     })
 }
@@ -1188,6 +1189,7 @@ pub(crate) fn record_calls(
             if let Some(event_key) = stored {
                 if copy_tokens_match(tx, event_key, &call.transcript_measurements)
                     .map_err(|error| error.to_string())?
+                    || copy_stopped_usage_matches(tx, event_key, call)?
                 {
                     copied += 1;
                 } else {
@@ -1350,6 +1352,60 @@ fn copy_tokens_match(
         && measurements
             .iter()
             .all(|m| stored.get(&m.role) == Some(&m.quantity_units)))
+}
+
+fn copy_stopped_usage_matches(
+    tx: &rusqlite::Transaction<'_>,
+    event_key: i64,
+    call: &super::thalamus_payer_join::DeclaredPiCall,
+) -> Result<bool, String> {
+    use super::thalamus_payer_source::{payer_match, PayerMatch};
+
+    let Some(session) = &call.native_session else {
+        return Ok(false);
+    };
+    let PayerMatch::Found {
+        stopped_usage: Some(mut usage),
+        ..
+    } = payer_match(tx, "pi", session, &call.request.producer_ref)?
+    else {
+        return Ok(false);
+    };
+    // The host and payer may disagree after a reply stops. Only accept that
+    // difference on replay if this session's payer facts are already recorded.
+    let matches = || -> rusqlite::Result<bool> {
+        let mut stmt = tx.prepare_cached(
+            "SELECT m.role,m.unit,m.kind,m.source,m.quantity_units,m.quantity_exponent,
+                    x.event_key IS NOT NULL
+             FROM measurement m LEFT JOIN measurement_estimate x USING(event_key,role,unit)
+             WHERE m.event_key=?1 ORDER BY m.role,m.unit",
+        )?;
+        let mut rows = stmt.query([event_key])?;
+        usage
+            .measurements
+            .sort_unstable_by(|a, b| (&a.role, &a.unit).cmp(&(&b.role, &b.unit)));
+        for m in usage.measurements {
+            let estimated = usage
+                .estimated_measurements
+                .binary_search(&(m.role.clone(), m.unit.clone()))
+                .is_ok();
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            if row.get::<_, String>(0)? != m.role
+                || row.get::<_, String>(1)? != m.unit
+                || row.get::<_, String>(2)? != m.kind
+                || row.get::<_, String>(3)? != m.source
+                || row.get::<_, Option<i64>>(4)? != m.quantity_units
+                || row.get::<_, Option<i32>>(5)? != m.quantity_exponent
+                || row.get::<_, bool>(6)? != estimated
+            {
+                return Ok(false);
+            }
+        }
+        Ok(rows.next()?.is_none())
+    };
+    matches().map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

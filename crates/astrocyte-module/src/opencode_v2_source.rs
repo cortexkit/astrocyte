@@ -1067,13 +1067,9 @@ fn commit(
                 stopped = true;
                 return Err("OpenCode 2 ingest stopped".into());
             }
-            let result = astrocyte_core::ingest::record_event_in_tx(
-                tx,
-                request,
-                now,
-                astrocyte_core::ingest::DeliveryPath::Read,
-            )
-            .map_err(|e| format!("record OpenCode 2: {e:?}"))?;
+            let result = state
+                .record_read_event_in_tx(tx, request, now)
+                .map_err(|e| format!("record OpenCode 2: {e:?}"))?;
             if result.disposition == RecordDisposition::Recorded {
                 outcome.recorded += 1;
             }
@@ -1178,6 +1174,7 @@ fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
             finish: message.finish,
             context_limit: None,
             message_id: Some(message.id),
+            ..Default::default()
         },
     })
 }

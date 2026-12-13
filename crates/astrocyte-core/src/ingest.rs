@@ -190,15 +190,17 @@ pub struct EventRecordRequest {
     pub step_detail: StepDetail,
 }
 
-/// Content-free details a harness reader saw for one model step. Finish and
-/// context limit live in `step_detail`; the host's message id lives separately
-/// in `step_message`, so its presence cannot change cache diagnostics.
+/// Companion facts a harness reader saw for one model step. Finish and context
+/// limit live in `step_detail`, the host's message ID in `step_message`, and the
+/// estimate marks beside the corresponding measurements.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepDetail {
     pub finish: Option<String>,
     pub context_limit: Option<i64>,
     /// The host's own message id, not the ledger's step identity.
     pub message_id: Option<String>,
+    /// Marks supplied alongside a reader's first recording, never backfilled on replay.
+    pub estimated_measurements: Vec<(String, String)>,
 }
 
 impl StepDetail {
@@ -685,6 +687,11 @@ fn record_event_with_facts_in_tx(
     // one transaction, this ordering lets a failed event write prove that the
     // transition evidence rolls back with the settling act.
     insert_measurements(tx, &local_event_id, &request.measurements)?;
+    write_measurement_estimates(
+        tx,
+        &local_event_id,
+        &request.step_detail.estimated_measurements,
+    )?;
     record_step_detail(tx, &local_event_id, &request.step_detail)?;
     // Only new calls get a host message id: re-reading an old call must not
     // backfill the retained feed or change insert-once metadata.
@@ -707,6 +714,24 @@ fn record_event_with_facts_in_tx(
         quarantine_evidence_written: effects.evidence,
         waiting_for_target,
     })
+}
+
+pub(crate) fn write_measurement_estimates<'a>(
+    conn: &Connection,
+    event_id: &str,
+    estimates: impl IntoIterator<Item = &'a (String, String)>,
+) -> rusqlite::Result<()> {
+    let mut estimates = estimates.into_iter().peekable();
+    if estimates.peek().is_some() {
+        let mut insert = conn.prepare_cached(
+            "INSERT INTO measurement_estimate(event_key,role,unit)
+             VALUES((SELECT event_key FROM usage_event WHERE event_id=?1),?2,?3)",
+        )?;
+        for (role, unit) in estimates {
+            insert.execute(params![event_id, role, unit])?;
+        }
+    }
+    Ok(())
 }
 
 pub fn settle_event_in_tx(
@@ -2462,6 +2487,7 @@ mod tests {
             finish: finish.map(str::to_string),
             context_limit: limit,
             message_id: None,
+            ..Default::default()
         };
         request
     }

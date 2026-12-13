@@ -1,0 +1,68 @@
+{
+  "payer_row": {
+    "account_ref": null,
+    "admission_id": null,
+    "attempt_id": "oc-cut",
+    "auth_selection": "example",
+    "charge_basis": null,
+    "harness": "opencode",
+    "model": "probe",
+    "outcome": "cut",
+    "provider": "probe",
+    "provider_request_id": null,
+    "provider_response_id": null,
+    "recorded_at_ms": 1150,
+    "request_kind": "main",
+    "run_id": "run_ee15f5a0830a7a998f2054a5",
+    "seq": 1,
+    "session": "ses_00000000000000000000000000000001",
+    "step_ref": "msg_example_after_reply",
+    "turn_id": "df57502d2c7b25f8d1ff0cbef5e03f3d",
+    "usage_json": "{\"estimated\":[\"input_tokens\",\"output_tokens\"],\"reasoning_included_in_output\":true,\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}"
+  },
+  "run_usage": {
+    "by_model": [
+      {
+        "estimated": ["input_tokens", "output_tokens"],
+        "input_tokens": 7,
+        "model": "probe",
+        "output_tokens": 3,
+        "provider": "probe",
+        "steps": 0,
+        "stopped_steps": 1,
+        "unreported_steps": 0,
+        "variant": "default"
+      }
+    ],
+    "estimated": ["input_tokens", "output_tokens"],
+    "input_tokens": 7,
+    "output_tokens": 3,
+    "steps": 0,
+    "stopped_steps": 1,
+    "unreported_steps": 0
+  },
+  "step_finished": {
+    "attempt": 1,
+    "estimated": ["input_tokens", "output_tokens"],
+    "finish_reason": "error",
+    "finished_at_ms": 1131,
+    "harness": "opencode2",
+    "harness_step_ref": "msg_example_after_reply",
+    "input_tokens": 7,
+    "log_incarnation": "lin_000000000000000000000002",
+    "model": "probe",
+    "output_tokens": 3,
+    "provider": "probe",
+    "run_id": "run_ee15f5a0830a7a998f2054a5",
+    "runner": "thalamus-harness",
+    "seq": 4,
+    "session": "ses_stopafter",
+    "session_ref": "10334363640b2b2f7b56f1890f6d999d",
+    "started_at_ms": 1000,
+    "step_id": "msg_example_after_reply",
+    "system_digest": "b068c7092f6bd61d54b6f8e9ea37634aa70e23ce98a11765f60e7bd6997890ea",
+    "terminal_status": "cancelled",
+    "tools_digest": "c895e642e0afcca53eb5c720f332dd9b898ad5350f39283387b1d3d74ae47ba3",
+    "view_version": 0
+  }
+}

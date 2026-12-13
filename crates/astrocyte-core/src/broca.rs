@@ -315,19 +315,6 @@ fn restates_estimates(
     Ok(stored.next()?.is_none())
 }
 
-fn write_estimates(conn: &Connection, event_id: &str, call: &AttemptCall) -> rusqlite::Result<()> {
-    if !call.estimated_measurements.is_empty() {
-        let mut insert = conn.prepare_cached(
-            "INSERT INTO measurement_estimate(event_key,role,unit)
-             VALUES((SELECT event_key FROM usage_event WHERE event_id=?1),?2,?3)",
-        )?;
-        for (role, unit) in &call.estimated_measurements {
-            insert.execute(params![event_id, role, unit])?;
-        }
-    }
-    Ok(())
-}
-
 /// Read-only check for a retained delivery of an attempt with recorded shares.
 pub fn restates_recorded_attempt(
     tx: &Transaction<'_>,
@@ -422,7 +409,7 @@ pub fn record_attempt_with_in_tx<'a>(
             )
             .into());
         }
-        write_estimates(tx, &outcome.event_id, call)?;
+        ingest::write_measurement_estimates(tx, &outcome.event_id, &call.estimated_measurements)?;
         record_evidence(&call.event, &outcome)?;
         insert.execute(params![
             outcome.event_id,

@@ -1,0 +1,76 @@
+{
+  "report_first": {
+    "payer_row": {
+      "attempt_id": "attempt",
+      "auth_selection": "example",
+      "harness": "claude-code",
+      "model": "unknown",
+      "outcome": "cut",
+      "provider": "anthropic",
+      "provider_request_id": "req_1",
+      "provider_response_id": "msg_1",
+      "request_kind": "main",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "step_ref": "req_1",
+      "usage_json": "{\"cache_write_1h_tokens\":7,\"cache_write_5m_tokens\":0,\"estimated\":[\"output_tokens\"],\"reasoning_included_in_output\":true,\"usage\":{\"cache_write_tokens\":7,\"input_tokens\":13,\"output_tokens\":2}}"
+    },
+    "session_usage": {
+      "by_model": [
+        {"cache_write_1h_tokens": 7, "cache_write_5m_tokens": 0, "cache_write_tokens": 7, "estimated": ["output_tokens"], "input_tokens": 13, "model": "unknown", "output_tokens": 2, "provider": "anthropic", "steps": 0, "stopped_steps": 1, "unreported_steps": 0}
+      ],
+      "cache_write_1h_tokens": 7,
+      "cache_write_5m_tokens": 0,
+      "cache_write_tokens": 7,
+      "estimated": ["output_tokens"],
+      "input_tokens": 13,
+      "output_tokens": 2,
+      "steps": 0,
+      "stopped_steps": 1,
+      "unreported_steps": 0
+    }
+  },
+  "entry_first": {
+    "payer_row": {
+      "attempt_id": "attempt",
+      "auth_selection": "example",
+      "harness": "claude-code",
+      "model": "unknown",
+      "outcome": "cut",
+      "provider": "anthropic",
+      "provider_response_id": "msg_1",
+      "request_kind": "main",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "step_ref": "msg_1",
+      "usage_json": "{\"cache_write_1h_tokens\":7,\"cache_write_5m_tokens\":0,\"estimated\":[\"output_tokens\"],\"reasoning_included_in_output\":true,\"usage\":{\"cache_write_tokens\":7,\"input_tokens\":13,\"output_tokens\":2}}"
+    },
+    "session_usage": {
+      "by_model": [
+        {"cache_write_1h_tokens": 7, "cache_write_5m_tokens": 0, "cache_write_tokens": 7, "estimated": ["output_tokens"], "input_tokens": 13, "model": "unknown", "output_tokens": 2, "provider": "anthropic", "steps": 0, "stopped_steps": 1, "unreported_steps": 0}
+      ],
+      "cache_write_1h_tokens": 7,
+      "cache_write_5m_tokens": 0,
+      "cache_write_tokens": 7,
+      "estimated": ["output_tokens"],
+      "input_tokens": 13,
+      "output_tokens": 2,
+      "steps": 0,
+      "stopped_steps": 1,
+      "unreported_steps": 0
+    }
+  },
+  "unmatched": {
+    "payer_row": {
+      "attempt_id": "attempt",
+      "auth_selection": "example",
+      "harness": "claude-code",
+      "model": "unknown",
+      "outcome": "cut",
+      "provider": "anthropic",
+      "provider_request_id": "req_1",
+      "provider_response_id": "msg_1",
+      "request_kind": "failed_before_row",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "usage_json": "{\"cache_write_1h_tokens\":7,\"cache_write_5m_tokens\":0,\"usage\":{\"cache_write_tokens\":7,\"input_tokens\":13}}"
+    }
+  }
+}

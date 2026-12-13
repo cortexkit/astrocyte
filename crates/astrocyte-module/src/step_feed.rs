@@ -595,6 +595,7 @@ pub fn record_steps_for_test(
                 finish: None,
                 context_limit: None,
                 message_id: step.message_id.map(Into::into),
+                ..Default::default()
             },
         }
     };

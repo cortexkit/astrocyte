@@ -18,18 +18,65 @@ pub struct AttemptUsage {
     pub models: Vec<AttemptModelUsage>,
 }
 
+/// A stopped request's measurements and the keys of its estimated readings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedAttemptUsage {
+    pub measurements: Vec<MeasurementInput>,
+    pub estimated_measurements: Vec<(String, String)>,
+}
+
+/// Decode the stopped, single-model form of the attempt envelope.
+pub fn decode_stopped_attempt_usage(envelope: &Value) -> Result<StoppedAttemptUsage, String> {
+    let envelope = object(envelope, "stopped attempt usage")?;
+    if envelope.contains_key("usage_by_model") {
+        return Err("stopped attempt must carry single-model usage".into());
+    }
+    let estimated = envelope
+        .get("estimated")
+        .and_then(Value::as_array)
+        .filter(|estimated| !estimated.is_empty())
+        .ok_or_else(|| "estimated must be a nonempty array".to_string())?;
+    let reasoning_included = reasoning_included(envelope)?;
+    let AttemptModelUsage { measurements, .. } = decode_model(envelope, "", reasoning_included)?;
+    let usage = object(&envelope["usage"], "usage")?;
+    let mut keys = std::collections::BTreeSet::new();
+    for counter in estimated {
+        let Some(counter) = counter.as_str() else {
+            return Err("estimated counter must be a string".into());
+        };
+        let (role, unit, counts) = match counter {
+            "input_tokens" => ("input", None, usage),
+            "cached_input_tokens" => ("cache_read", None, usage),
+            "cache_write_tokens" => ("cache_write", None, usage),
+            "cache_write_5m_tokens" => ("cache_write", Some("token_cache_5m"), envelope),
+            "cache_write_1h_tokens" => ("cache_write", Some("token_cache_1h"), envelope),
+            "output_tokens" => ("output", None, usage),
+            "reasoning_tokens" => ("reasoning", None, usage),
+            _ => return Err(format!("unknown estimated counter {counter}")),
+        };
+        if !counts.contains_key(counter) {
+            return Err(format!("estimated {counter} has no counter"));
+        }
+        for m in &measurements {
+            if (m.role == role && unit.is_none_or(|unit| m.unit == unit || m.unit == "token"))
+                || (role == "reasoning" && reasoning_included == Some(true) && m.role == "output")
+            {
+                // Disjoint output depends on included reasoning as well as output.
+                keys.insert((m.role.clone(), m.unit.clone()));
+            }
+        }
+    }
+    Ok(StoppedAttemptUsage {
+        measurements,
+        estimated_measurements: keys.into_iter().collect(),
+    })
+}
+
 /// Decode the shared attempt envelope without inventing absent measurements.
 pub fn decode_attempt_usage(json: &str, model: &str) -> Result<AttemptUsage, String> {
     let envelope: Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
     let envelope = object(&envelope, "attempt usage")?;
-    let reasoning_included = envelope
-        .get("reasoning_included_in_output")
-        .map(|value| {
-            value
-                .as_bool()
-                .ok_or_else(|| "reasoning_included_in_output must be a boolean".to_string())
-        })
-        .transpose()?;
+    let reasoning_included = reasoning_included(envelope)?;
     match (envelope.get("usage"), envelope.get("usage_by_model")) {
         (Some(_), None) => Ok(AttemptUsage {
             by_model: false,
@@ -64,6 +111,17 @@ pub fn decode_attempt_usage(json: &str, model: &str) -> Result<AttemptUsage, Str
         }
         _ => Err("attempt must contain exactly one of usage and usage_by_model".to_string()),
     }
+}
+
+fn reasoning_included(envelope: &Map<String, Value>) -> Result<Option<bool>, String> {
+    envelope
+        .get("reasoning_included_in_output")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| "reasoning_included_in_output must be a boolean".to_string())
+        })
+        .transpose()
 }
 
 fn object<'a>(value: &'a Value, location: &str) -> Result<&'a Map<String, Value>, String> {

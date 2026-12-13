@@ -62,6 +62,7 @@ pub(crate) struct Resolution {
 
 pub(crate) struct DeclaredPiCall {
     pub(crate) location: PiTranscriptLocation,
+    pub(crate) native_session: Option<String>,
     pub(crate) transcript_measurements: Vec<astrocyte_core::ingest::MeasurementInput>,
     pub(crate) request: EventRecordRequest,
 }
@@ -71,6 +72,7 @@ impl Resolution {
         if let Some(location) = &call.pi_location {
             self.declared_pi.push(DeclaredPiCall {
                 location: location.clone(),
+                native_session: call.native_session().map(str::to_owned),
                 transcript_measurements: call.request.measurements.clone(),
                 request,
             });
@@ -362,6 +364,7 @@ impl WaitQueue {
                     account,
                     admission_id,
                     cache_split,
+                    stopped_usage,
                     provider_model,
                 } => {
                     ready.charge_basis = basis;
@@ -376,7 +379,10 @@ impl WaitQueue {
                     }) {
                         ready.model = Some(model);
                     }
-                    if !apply_cache_split(&mut ready, cache_split)? {
+                    if let Some(usage) = stopped_usage {
+                        ready.measurements = usage.measurements;
+                        ready.step_detail.estimated_measurements = usage.estimated_measurements;
+                    } else if !apply_cache_split(&mut ready, cache_split)? {
                         count_coverage(tx, "cache_split_mismatch", &id)?;
                     }
                 }

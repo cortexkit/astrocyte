@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::SystemTime;
 
 use astrocyte_core::{
-    attempt_usage::decode_attempt_usage,
+    attempt_usage::{decode_attempt_usage, decode_stopped_attempt_usage, StoppedAttemptUsage},
     fact::{event_id, ChargeBasis},
     ingest::EventRecordRequest,
 };
@@ -414,7 +414,7 @@ fn record_row(
         return Ok(Some("unknown payer harness".into()));
     }
     if record.request_kind == "main" {
-        if let Err(reason) = main_cache_split(record.usage_json.as_deref()) {
+        if let Err(reason) = main_usage(record.usage_json.as_deref()) {
             return Ok(Some(reason));
         }
         if let Some(step) = &record.step_ref {
@@ -535,6 +535,7 @@ pub(crate) enum PayerMatch {
         account: Option<String>,
         admission_id: Option<String>,
         cache_split: CacheSplitMatch,
+        stopped_usage: Option<StoppedAttemptUsage>,
         provider_model: Option<(String, String)>,
     },
 }
@@ -553,15 +554,30 @@ pub(crate) enum CacheSplitMatch {
     Disagreement,
 }
 
-fn main_cache_split(json: Option<&str>) -> Result<Option<CacheWriteSplit>, String> {
-    json.map(|json| {
-        // Serde also accepts a struct as an array, but main usage must be an object.
-        if !json.trim_start().starts_with('{') {
-            return Err("main row must not carry usage_json".to_string());
-        }
-        serde_json::from_str(json).map_err(|_| "main row must not carry usage_json".to_string())
-    })
-    .transpose()
+enum MainUsage {
+    None,
+    CacheSplit(CacheWriteSplit),
+    Stopped(StoppedAttemptUsage),
+}
+
+fn main_usage(json: Option<&str>) -> Result<MainUsage, String> {
+    let Some(json) = json else {
+        return Ok(MainUsage::None);
+    };
+    // Serde also accepts a struct as an array, but main usage must be an object.
+    let invalid = || "main row must not carry usage_json".to_string();
+    if !json.trim_start().starts_with('{') {
+        return Err(invalid());
+    }
+    if let Ok(split) = serde_json::from_str(json) {
+        return Ok(MainUsage::CacheSplit(split));
+    }
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|_| invalid())?;
+    if value.get("estimated").is_some() {
+        decode_stopped_attempt_usage(&value).map(MainUsage::Stopped)
+    } else {
+        Err(invalid())
+    }
 }
 
 struct MirroredPayer {
@@ -572,7 +588,7 @@ struct MirroredPayer {
     admission_id: Option<String>,
     provider: String,
     model: String,
-    cache_split: Option<CacheWriteSplit>,
+    usage: MainUsage,
 }
 
 fn payer_rows(
@@ -589,7 +605,7 @@ fn payer_rows(
     while let Some(row) = query.next().map_err(sql)? {
         let usage: Option<String> = row.get(4).map_err(sql)?;
         // Invalid main usage remains mirrored as evidence, never as payer facts.
-        let Ok(cache_split) = main_cache_split(usage.as_deref()) else {
+        let Ok(usage) = main_usage(usage.as_deref()) else {
             continue;
         };
         rows.push(MirroredPayer {
@@ -600,7 +616,7 @@ fn payer_rows(
             provider: row.get(5).map_err(sql)?,
             model: row.get(6).map_err(sql)?,
             admission_id: row.get(7).map_err(sql)?,
-            cache_split,
+            usage,
         });
     }
     Ok(rows)
@@ -621,9 +637,20 @@ pub(crate) fn payer_match(
     }) {
         return Ok(PayerMatch::Conflict);
     }
+    let mut stopped = rows.iter().filter_map(|row| match &row.usage {
+        MainUsage::Stopped(usage) => Some(usage),
+        _ => None,
+    });
+    let stopped_usage = stopped.next();
+    if stopped.any(|usage| Some(usage) != stopped_usage) {
+        return Ok(PayerMatch::Conflict);
+    }
     // A request with no reported parts cannot contradict a sibling's split,
     // but differing reported parts cannot safely identify one physical request.
-    let mut splits = rows.iter().filter_map(|row| row.cache_split);
+    let mut splits = rows.iter().filter_map(|row| match row.usage {
+        MainUsage::CacheSplit(split) => Some(split),
+        _ => None,
+    });
     let cache_split = match splits.next() {
         None => CacheSplitMatch::Missing,
         Some(split) if splits.all(|other| other == split) => CacheSplitMatch::Agreed(split),
@@ -648,6 +675,7 @@ pub(crate) fn payer_match(
         account: first.account.clone(),
         admission_id,
         cache_split,
+        stopped_usage: stopped_usage.cloned(),
         provider_model,
     })
 }
@@ -701,6 +729,10 @@ mod schema_tests;
 #[cfg(test)]
 #[path = "tests/payer_refusal_fallback_218.rs"]
 mod payer_refusal_fallback_218;
+
+#[cfg(test)]
+#[path = "tests/thalamus_stopped_steps.rs"]
+mod stopped_steps;
 
 #[cfg(test)]
 mod tests {
