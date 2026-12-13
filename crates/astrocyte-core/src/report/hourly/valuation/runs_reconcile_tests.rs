@@ -138,6 +138,107 @@ fn project(conn: &mut Connection) {
     tx.commit().unwrap();
 }
 
+#[test]
+#[ignore = "generates a store to measure Runs projection bytes with dbstat"]
+fn runs_v2_generated_store_sizes() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_234_567);
+    plan(&conn, PlanLedger::Account, "provider", "pool", 0, None);
+    for batch in 0..16 {
+        let mut facts = Vec::new();
+        for i in batch * 128..(batch + 1) * 128 {
+            let run = format!("run-{:032x}", u64::try_from(i).unwrap() * 1_844_674_407_371);
+            let job = format!("job-{:032x}", u64::try_from(i).unwrap() * 732_783_497_123);
+            let project = if i % 4 == 0 { "project-a" } else { "project-b" };
+            facts.extend([run_fact(&run, project, &job), job_fact(&job, project)]);
+            let at = i64::from(i % 360) * HOUR_MS + 10_000;
+            lifecycle(&mut conn, &run, at, at + 500);
+            for j in 0..8 {
+                let offset = if i % 5 == 0 && j == 7 { HOUR_MS } else { j };
+                Usage {
+                    name: &format!("event-{i}-{j}"),
+                    at: at + offset,
+                    producer: "broca",
+                    runner: Some("broca"),
+                    run: Some(&run),
+                    flow: None,
+                    units: 10_000 + i64::from(i) + j,
+                    cost: Some(19_000 + j),
+                    plan: i % 20 == 0,
+                }
+                .record(&mut conn);
+            }
+        }
+        publish_facts(&mut conn, Publisher::Prefrontal, facts);
+        while execution::has_pending(&conn).unwrap() {
+            let tx = conn.transaction().unwrap();
+            assert_ne!(execution::drain_batch(&tx).unwrap(), 0);
+            tx.commit().unwrap();
+        }
+    }
+    summaries(&mut conn);
+    drain_atoms(&conn);
+    drain(&mut conn);
+    super::super::copy_bench::runs_size_report(&conn);
+}
+
+#[test]
+fn runs_v2_sparse_figures_reconcile_across_hour_and_day_cells() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_234_567);
+    lifecycle(&mut conn, "run", 1, 2);
+    for (name, at, units, currency, nanos) in [
+        ("half-eur", 10, 5, "EUR", 19),
+        ("zero-usd", 11, 0, "USD", 17),
+        ("half-usd", HOUR_MS + 10, 5, "USD", 23),
+    ] {
+        let mut request: EventRecordRequest = serde_json::from_value(json!({
+            "producer":"broca", "producer_ref":name,
+            "provider":"provider", "model":"A", "occurred_at_ms":at, "run_ref":"run",
+            "charge_basis":"metered_api", "measurements":[{"role":"input", "unit":"token",
+                "kind":"billed", "source":"fixture", "quantity_units":units, "quantity_exponent":-1}]
+        })).unwrap();
+        request.runner = Some("broca".into());
+        let event = ingest::record_event(&mut conn, &request, at)
+            .unwrap()
+            .event_id;
+        conn.execute(
+            "UPDATE usage_event SET pricing_generation=1,currency=?2 WHERE event_id=?1",
+            params![event, currency],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms) SELECT event_key,'input','token',1,'priced',charge_basis,0,?2,?3,1,9,'none','fixture',1,'{}','pricing_pass',1 FROM usage_event WHERE event_id=?1", params![event,currency,nanos]).unwrap();
+    }
+    project(&mut conn);
+    let filter = json!({"runner":[{"runner":"broca"}]});
+    let uncached = runs(&conn, 0, DAY_MS, &filter, false);
+    let cost = json!([{"currency":"EUR","nanos":19},{"currency":"USD","nanos":40}]);
+    assert_eq!(uncached["totals"]["cost"], cost);
+    assert_eq!(uncached["rows"][0]["range"]["tokens"]["input"], 1);
+
+    summaries(&mut conn);
+    drain_atoms(&conn);
+    let (positions, amounts): (i64, i64) = conn.query_row(
+        "SELECT (SELECT count(*) FROM runs_extra_quantity), (SELECT count(*) FROM runs_extra_money)",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(
+        (positions, amounts),
+        (2, 1),
+        "atom rows keep the fractions and EUR out of line"
+    );
+    drain(&mut conn);
+    let cached = runs(&conn, 0, DAY_MS, &filter, false);
+    assert_eq!(cached["rows"], uncached["rows"]);
+    assert_eq!(cached["totals"], uncached["totals"]);
+    let hourly = runs(&conn, 0, HOUR_MS, &filter, false);
+    assert_eq!(
+        hourly["totals"]["cost"],
+        json!([{"currency":"EUR","nanos":19},{"currency":"USD","nanos":17}])
+    );
+    assert!(hourly["rows"][0]["range"]["tokens"].get("input").is_none());
+}
+
 fn drain_atoms(conn: &Connection) {
     let mut atoms = AtomMaintenance::default();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -486,10 +587,10 @@ fn runs_v2_reconcile_generated_stores() {
                 )
             });
             assert!(
-                plan.iter().any(|line| line
-                    .contains("USING COVERING INDEX valuation_run_day_totals")
-                    && line.contains("day>? AND day<?")),
-                "expected a covered day-range seek: {plan:?}"
+                plan.iter()
+                    .any(|line| line.contains("SEARCH c USING PRIMARY KEY")
+                        && line.contains("day>? AND day<?")),
+                "expected a primary-key day-range seek: {plan:?}"
             );
             assert!(
                 !plan
@@ -860,8 +961,9 @@ fn runs_v2_daily_rollup_moves_charge_after_regrouping() {
     drain(&mut conn);
     let count = |conn: &Connection, kind: &str, id: &str| {
         conn.query_row(
-            "SELECT count(*) FROM valuation_run_day
-        WHERE (owner_kind,owner_id,day)=(?1,?2,0)",
+            "SELECT count(*) FROM execution_local_id k
+             CROSS JOIN valuation_run_day c ON c.owner_id=k.local_id
+             WHERE (k.kind,k.name)=(?1,?2) AND c.day=0",
             params![kind, id],
             |row| row.get::<_, i64>(0),
         )

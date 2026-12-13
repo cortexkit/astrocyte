@@ -1,6 +1,6 @@
 //! Recorded execution figures. Cells belong to runner atoms, not their current owners.
 use super::*;
-use crate::execution::Identity;
+use crate::execution::{local_id, Identity};
 use rusqlite::types::Value;
 
 const MODEL: [Grouping; 2] = [Grouping::Provider, Grouping::Model];
@@ -9,36 +9,14 @@ pub(super) type Cells = BTreeMap<(String, Model), Figures>;
 
 /// Recorded figures before valuation and fee allocation. A missing currency
 /// entry means there is no recorded contribution in that currency.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Figures {
     pub calls: u64,
     pub cost: BTreeMap<String, i128>,
     pub covered_by_plan_calls: u64,
     pub unpriced_measurements: u64,
     pub pending_measurements: u64,
-    #[serde(with = "token_payload")]
-    quantities: Quantities,
-}
-
-mod token_payload {
-    use super::*;
-    use serde::{Deserializer, Serializer};
-
-    type Stored = (String, String, Option<(i128, i32)>, u64);
-
-    pub(super) fn serialize<S: Serializer>(value: &Quantities, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(value.observations())
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Quantities, D::Error> {
-        let mut result = Quantities::default();
-        for (role, unit, quantity, unknown) in Vec::<Stored>::deserialize(d)? {
-            result
-                .observe(&role, &unit, quantity, unknown)
-                .map_err(|error| serde::de::Error::custom(format!("{error:?}")))?;
-        }
-        Ok(result)
-    }
+    pub(super) quantities: Quantities,
 }
 
 impl Figures {
@@ -166,30 +144,29 @@ fn observe(conn: &Connection, filter: &str, cells: &mut Cells) -> Result<(), Rep
     Ok(())
 }
 
-fn parse<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    column: usize,
-) -> Result<T, ReportError> {
-    serde_json::from_str(&row.get::<_, String>(column)?)
-        .map_err(|_| ReportError::Integrity("invalid atom summary payload"))
-}
-
-fn replace(conn: &Connection, hour: Hour, cells: &Cells) -> Result<(), ReportError> {
-    conn.execute(
+fn replace(tx: &Transaction<'_>, hour: Hour, cells: &Cells) -> Result<(), ReportError> {
+    tx.execute(
         "DELETE FROM summary_atom_cell WHERE kind=?1 AND hour_number=?2",
         params![hour.kind, hour.number],
     )?;
-    let mut stmt =
-        conn.prepare_cached("INSERT INTO summary_atom_cell VALUES(?1,?2,?3,?4,?5,?6)")?;
+    let mut stmt = runs_storage::insert(tx, "summary_atom_cell", 5, false)?;
+    let mut dictionary = HashMap::new();
     for ((atom, (provider, model)), figures) in cells {
-        stmt.execute(params![
-            hour.kind,
-            hour.number,
-            atom,
-            encode(provider)?,
-            encode(model)?,
-            encode(figures)?
-        ])?;
+        let (runner, name) = atom
+            .split_once(':')
+            .ok_or(ReportError::Integrity("invalid summary atom"))?;
+        runs_storage::write_recorded(
+            tx,
+            &mut stmt,
+            vec![
+                hour.kind.into(),
+                hour.number.into(),
+                local_id(tx, runner, name)?.into(),
+                value_id(tx, &mut dictionary, provider)?.into(),
+                value_id(tx, &mut dictionary, model)?.into(),
+            ],
+            figures,
+        )?;
     }
     Ok(())
 }
@@ -325,20 +302,27 @@ fn add_cached(
     range: Option<(i64, i64)>,
     figures: &mut RecordedFigures,
 ) -> Result<(), ReportError> {
+    let (runner, name) = atom
+        .split_once(':')
+        .ok_or(ReportError::Integrity("invalid summary atom"))?;
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT c.kind,c.hour_number,c.provider,c.model,c.payload
-         FROM summary_atom_cell c INDEXED BY summary_atom_cell_atom
-          CROSS JOIN summary_atom_hour h USING(kind,hour_number)
-          WHERE c.atom=?1 AND {CURRENT}"
+        "SELECT c.kind,c.hour_number,p.value,m.value,{}
+         FROM execution_local_id k
+           CROSS JOIN summary_atom_cell c INDEXED BY summary_atom_cell_atom ON c.atom_id=k.local_id
+           CROSS JOIN summary_atom_hour h USING(kind,hour_number)
+           CROSS JOIN summary_value p ON p.value_id=c.provider
+           CROSS JOIN summary_value m ON m.value_id=c.model
+          WHERE (k.kind,k.name)=(?1,?2) AND {CURRENT}",
+        runs_storage::RECORDED
     ))?;
-    let mut rows = stmt.query([atom])?;
+    let mut rows = stmt.query(params![runner, name])?;
     while let Some(row) = rows.next()? {
         let hour = Hour {
             kind: row.get(0)?,
             number: row.get(1)?,
         };
-        let model = (parse(row, 2)?, parse(row, 3)?);
-        let cell: Figures = parse(row, 4)?;
+        let model = (row.get(2)?, row.get(3)?);
+        let cell = runs_storage::read_recorded(conn, row, 4)?;
         if let Some(target) = figures
             .range
             .as_mut()

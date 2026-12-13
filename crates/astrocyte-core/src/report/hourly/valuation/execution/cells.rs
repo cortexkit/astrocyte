@@ -1,6 +1,7 @@
 //! Runs reads value calls with the same reducer as Explore, but retain the
 //! atom or the ungrouped call's attribution instead of Explore's dimensions.
 use super::*;
+use crate::{execution::local_id, report::hourly::runs_storage};
 
 const UNMANAGED: &[&str] = &[
     "claude-code",
@@ -31,16 +32,15 @@ impl Ungrouped {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default)]
 pub(crate) struct Cell {
     pub recorded: atoms::Figures,
-    #[serde(with = "crate::report::hourly::exact")]
     pub numerator: i128,
     pub unvalued: Unvalued,
     pub base_tokens: i64,
     pub valued_calls: u64,
     pub pending: bool,
-    pub weights: Vec<(PlanMember, String)>,
+    pub weights: Vec<(PlanMember, i128)>,
 }
 
 type Owner = (String, String);
@@ -149,39 +149,35 @@ impl Builder {
             "DELETE FROM valuation_run_cell WHERE kind=?1 AND hour_number=?2",
             params![hour.kind, hour.number],
         )?;
-        let mut insert = tx.prepare_cached("INSERT INTO valuation_run_cell VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)")?;
+        let mut insert = runs_storage::insert(tx, "valuation_run_cell", 6, true)?;
+        let mut bucket = tx.prepare_cached(
+            "SELECT local_id FROM execution_local_id WHERE (kind,name)=(?1,?2) AND local_id<0",
+        )?;
+        let mut dictionary = HashMap::new();
         for (((kind, id), (provider, model), tuple), (mut cell, weights)) in self.cells {
-            cell.weights = weights
-                .into_iter()
-                .map(|(key, value)| (key, value.to_string()))
-                .collect();
-            let usd = cell
-                .recorded
-                .cost
-                .get("USD")
-                .and_then(|amount| i64::try_from(*amount).ok());
-            let other_money = cell.recorded.cost.len() != usize::from(usd.is_some());
-            let weights = (!cell.weights.is_empty())
-                .then(|| encode(&cell.weights))
-                .transpose()?;
-            insert.execute(params![
-                hour.kind,
-                hour.number,
-                kind,
-                id,
-                encode(&provider)?,
-                encode(&model)?,
-                encode(&tuple)?,
-                encode(&cell)?,
-                sql_integer(cell.recorded.calls)?,
-                sql_integer(cell.recorded.unpriced_measurements)?,
-                sql_integer(cell.recorded.pending_measurements)?,
-                sql_integer(cell.recorded.covered_by_plan_calls)?,
-                sql_integer(cell.valued_calls)?,
-                usd.filter(|_| !other_money),
-                other_money,
-                weights,
-            ])?;
+            cell.weights = weights.into_iter().collect();
+            let (owner, attribution) = if let Some(tuple) = tuple {
+                (
+                    bucket.query_row(params![kind, id], |row| row.get::<_, i64>(0))?,
+                    value_id(tx, &mut dictionary, &Some(encode(&tuple)?))?,
+                )
+            } else {
+                (local_id(tx, &kind, &id)?, 0)
+            };
+            runs_storage::write_cell(
+                tx,
+                &mut insert,
+                vec![
+                    hour.kind.into(),
+                    hour.number.into(),
+                    owner.into(),
+                    value_id(tx, &mut dictionary, &provider)?.into(),
+                    value_id(tx, &mut dictionary, &model)?.into(),
+                    attribution.into(),
+                ],
+                &cell,
+                u32::from(cell.pending),
+            )?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO valuation_run_hour VALUES(?1,?2,?3,?4,?5,?6)",

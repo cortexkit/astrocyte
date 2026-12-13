@@ -1,4 +1,4 @@
-use super::{evidence::opt, members, sql, Atom, GoverningInput, Local, Revision};
+use super::{evidence::opt, local_id, members, sql, Atom, GoverningInput, Local, Revision};
 use crate::attribution::{Attribution, JobAttribution, Resolver};
 use rusqlite::{params, Connection};
 use std::collections::BTreeSet;
@@ -283,12 +283,34 @@ fn write_indexes(
 }
 
 fn write_dependencies(conn: &Connection, key: &Local, resolver: Resolver) -> Result<(), String> {
-    let next = resolver
-        .into_execution_inputs()
-        .into_iter()
-        .map(|input| (input.source, input.name))
-        .collect();
-    write_pairs(conn, key, "execution_dependency", "source,name", next)?;
+    let id = sql(local_id(conn, key.kind, &key.id))?;
+    let mut register = sql(
+        conn.prepare_cached("INSERT OR IGNORE INTO execution_input_id(source,name) VALUES(?1,?2)")
+    )?;
+    let mut lookup = sql(
+        conn.prepare_cached("SELECT input_id FROM execution_input_id WHERE (source,name)=(?1,?2)")
+    )?;
+    let mut next = BTreeSet::new();
+    for input in resolver.into_execution_inputs() {
+        let pair = params![input.source, input.name];
+        sql(register.execute(pair))?;
+        next.insert(sql(lookup.query_row(pair, |row| row.get::<_, i64>(0)))?);
+    }
+    let mut current = sql(
+        conn.prepare_cached("SELECT input_id FROM execution_dependency WHERE execution_id=?1")
+    )?;
+    let current =
+        sql(sql(current.query_map([id], |row| row.get(0)))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>())?;
+    let mut delete = sql(conn
+        .prepare_cached("DELETE FROM execution_dependency WHERE (execution_id,input_id)=(?1,?2)"))?;
+    let mut insert = sql(conn.prepare_cached("INSERT INTO execution_dependency VALUES(?1,?2)"))?;
+    for input in current.difference(&next) {
+        sql(delete.execute(params![id, input]))?;
+    }
+    for input in next.difference(&current) {
+        sql(insert.execute(params![id, input]))?;
+    }
     Ok(())
 }
 

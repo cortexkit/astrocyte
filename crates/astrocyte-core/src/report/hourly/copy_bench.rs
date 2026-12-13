@@ -186,6 +186,74 @@ fn runs_v2_prepare_bench_copy() {
         started.elapsed().saturating_sub(daily_time)
     );
     println!("daily Runs rollups: {daily_time:?} ({daily} chunks)");
+    runs_size_report(&conn);
+}
+
+pub(super) fn runs_size_report(conn: &Connection) {
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.name, s.tbl_name, sum(d.pgsize),
+            CASE WHEN s.type='index' THEN sum(d.ncell) END FROM sqlite_schema s
+         JOIN dbstat d ON d.name=s.name
+         WHERE s.tbl_name GLOB 'execution*' OR s.tbl_name GLOB 'valuation_run*'
+            OR s.tbl_name GLOB 'summary_atom*' OR s.tbl_name GLOB 'runs_*'
+            OR s.name='valuation_fee_weights'
+            OR s.tbl_name IN ('run_event','job_fact','job_fact_replay',
+                'thalamus_payer_run_link','thalamus_payer_call_identity')
+         GROUP BY s.name, s.tbl_name ORDER BY s.tbl_name, s.name",
+        )
+        .unwrap();
+    let objects = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })
+        .unwrap();
+    let mut table_counts = BTreeMap::new();
+    let mut total = 0;
+    for object in objects {
+        let (name, table, bytes, entries) = object.unwrap();
+        let rows = entries.unwrap_or_else(|| {
+            *table_counts
+                .entry(table.clone())
+                .or_insert_with(|| i64::try_from(count(conn, &table)).unwrap())
+        });
+        let per_row = bytes.checked_div(rows).unwrap_or(0);
+        println!(
+            "Runs storage: {name}: {}.{:03} MB ({bytes} bytes, {rows} rows, {per_row} bytes/row)",
+            bytes / 1_000_000,
+            bytes % 1_000_000 / 1000
+        );
+        total += bytes;
+    }
+    println!("Runs storage total: {total} bytes");
+    let freelist: i64 = conn
+        .pragma_query_value(None, "freelist_count", |row| row.get(0))
+        .unwrap();
+    let page_size: i64 = conn
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .unwrap();
+    println!(
+        "Store freelist: {} bytes ({freelist} × {page_size})",
+        freelist * page_size
+    );
+    if table_counts.contains_key("runs_extra") {
+        let parents = [
+            "summary_atom_cell",
+            "valuation_run_cell",
+            "valuation_run_day",
+            "valuation_run_hour_global",
+        ]
+        .into_iter()
+        .map(|name| table_counts[name])
+        .sum::<i64>();
+        println!("Runs sparse detail: {} groups / {parents} parent rows ({} money, {} quantity, {} fee-weight rows)",
+            table_counts["runs_extra"], table_counts["runs_extra_money"], table_counts["runs_extra_quantity"], table_counts["runs_extra_weight"]);
+    }
 }
 
 /// Opt-in report/read measurements. Rebuild mode mutates only the explicitly

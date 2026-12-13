@@ -1,5 +1,6 @@
 //! Rebuildable hour partitions; source facts remain authoritative.
 pub(crate) mod atoms;
+pub(crate) mod runs_storage;
 pub use atoms::AtomMaintenance;
 mod attribution;
 #[cfg(test)]

@@ -4,11 +4,10 @@ use crate::{
     money::round_nano_num,
     report::{
         hourly::{
-            atoms,
+            atoms, runs_storage,
             valuation::{
                 execution::{
                     cells::{Cell, Ungrouped},
-                    days::Daily,
                     Call, Valuer,
                 },
                 fees::{Allocation, DayMember, Deduced, Fraction, Weights, DAY_MS},
@@ -185,11 +184,17 @@ impl Amount {
         self.cached_weights(hour, current, &cell.weights)
     }
 
-    fn cached_day(&mut self, day: i64, daily: &Daily) -> Result<(), ReportError> {
+    fn cached_day(
+        &mut self,
+        day: i64,
+        mut cell: Cell,
+        pending_hours: u32,
+    ) -> Result<(), ReportError> {
         let first = day.checked_mul(24).ok_or(ReportError::Arithmetic)?;
-        self.cached(first, true, &daily.figures)?;
+        cell.pending = false;
+        self.cached(first, true, &cell)?;
         for offset in 0..24 {
-            if daily.pending_hours & (1 << offset) != 0 {
+            if pending_hours & (1 << offset) != 0 {
                 self.pending.insert(Some(first + offset));
             }
         }
@@ -200,20 +205,14 @@ impl Amount {
         &mut self,
         hour: i64,
         current: bool,
-        weights: &[(crate::report::hourly::valuation::PlanMember, String)],
+        weights: &[(crate::report::hourly::valuation::PlanMember, i128)],
     ) -> Result<(), ReportError> {
         let day_start_ms = hour
             .div_euclid(24)
             .checked_mul(DAY_MS)
             .ok_or(ReportError::Arithmetic)?;
         for (member, weight) in weights {
-            let weight = if current {
-                weight
-                    .parse()
-                    .map_err(|_| ReportError::Integrity("invalid Runs weight"))?
-            } else {
-                0
-            };
+            let weight = if current { *weight } else { 0 };
             self.weights.checked_add(
                 DayMember {
                     day_start_ms,
@@ -466,13 +465,15 @@ impl Range {
         let eligible: BTreeSet<i64> = stmt
             .query_map([json_text(&hours)?], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut stmt = conn.prepare_cached("SELECT hour_number,owner_kind,owner_id,payload FROM valuation_run_hour_global
-            WHERE hour_number IN (SELECT value FROM json_each(?1)) AND (?2 OR owner_kind<>'sum-unmanaged')")?;
+        let mut stmt = conn.prepare_cached(&format!("SELECT c.hour_number,k.kind,k.name,{},{}
+            FROM valuation_run_hour_global c CROSS JOIN execution_local_id k ON k.local_id=c.owner_id
+            WHERE c.hour_number IN (SELECT value FROM json_each(?1)) AND (?2 OR k.kind<>'sum-unmanaged')",
+            runs_storage::RECORDED, runs_storage::VALUED))?;
         let mut rows = stmt.query(params![json_text(&eligible)?, request.include_unmanaged])?;
         while let Some(row) = rows.next()? {
             let hour = row.get(0)?;
             let kind: String = row.get(1)?;
-            let cell = decode(&row.get::<_, String>(3)?)?;
+            let (cell, _) = runs_storage::read_cell(conn, row, 3)?;
             let amount = if kind == "sum-execution" {
                 &mut self.executions
             } else {
@@ -499,16 +500,14 @@ impl Range {
         let (cte, from, prefix) = if request.filters.is_empty() {
             (
                 String::new(),
-                "FROM valuation_run_day c INDEXED BY valuation_run_day_totals
-                WHERE (c.owner_kind,c.owner_id,c.attribution)=('sum-execution','','null')",
+                "FROM valuation_run_day c WHERE (c.owner_id,c.attribution)=(0,0)",
                 &[][..],
             )
         } else {
             (
                 format!("WITH matched AS ({}) ", query.matched()),
-                "FROM matched m
-                CROSS JOIN valuation_run_day c INDEXED BY valuation_run_day_totals
-                ON (c.owner_kind,c.owner_id,c.attribution)=(m.kind,m.id,'null') WHERE true",
+                "FROM matched m CROSS JOIN execution_local_id k ON (k.kind,k.name)=(m.kind,m.id)
+                  CROSS JOIN valuation_run_day c ON (c.owner_id,c.attribution)=(k.local_id,0) WHERE true",
                 query.params.as_slice(),
             )
         };
@@ -533,12 +532,15 @@ impl Range {
         if !request.filters.executions_only() {
             let filtered = !request.filters.is_empty();
             let table_filter = if filtered {
-                "owner_kind IN ('earlier','unmanaged') AND (?2 OR owner_kind='earlier')"
+                "k.kind IN ('earlier','unmanaged') AND (?2 OR k.kind='earlier')"
             } else {
-                "owner_kind IN ('sum-earlier','sum-unmanaged') AND (?2 OR owner_kind='sum-earlier')"
+                "k.kind IN ('sum-earlier','sum-unmanaged') AND (?2 OR k.kind='sum-earlier')"
             };
-            let mut stmt = conn.prepare_cached(&format!("SELECT day,owner_kind,owner_id,attribution,payload
-                FROM valuation_run_day WHERE day IN (SELECT value FROM json_each(?1)) AND {table_filter}"))?;
+            let mut stmt = conn.prepare_cached(&format!("SELECT c.day,k.kind,k.name,t.value,{},{}
+                FROM valuation_run_day c CROSS JOIN execution_local_id k ON k.local_id=c.owner_id
+                CROSS JOIN summary_value t ON t.value_id=c.attribution
+                WHERE c.day IN (SELECT value FROM json_each(?1)) AND c.owner_id<0 AND {table_filter}",
+                runs_storage::RECORDED, runs_storage::VALUED))?;
             let mut rows = stmt.query(params![serialized, request.include_unmanaged])?;
             while let Some(row) = rows.next()? {
                 if filtered
@@ -550,7 +552,8 @@ impl Range {
                 }
                 let kind: String = row.get(1)?;
                 let amount = self.other_group(kind.trim_start_matches("sum-"), row.get(2)?)?;
-                amount.cached_day(row.get(0)?, &decode(&row.get::<_, String>(4)?)?)?;
+                let (cell, pending) = runs_storage::read_cell(conn, row, 4)?;
+                amount.cached_day(row.get(0)?, cell, pending)?;
             }
         }
         Ok(())
@@ -668,21 +671,22 @@ impl Range {
             String::new()
         };
         let table = if !filtered && pending {
-            "FROM valuation_run_cell c INDEXED BY valuation_run_cell_totals
-             CROSS JOIN execution_atom a ON (a.runner,a.atom)=(c.owner_kind,c.owner_id)"
+            "FROM valuation_run_cell c CROSS JOIN execution_atom a ON a.atom_id=c.owner_id"
         } else {
             // Filtered totals check membership below. Once every dated run
             // atom has been assigned to an execution, unfiltered totals need
             // no owner lookup.
-            "FROM valuation_run_cell c INDEXED BY valuation_run_cell_totals"
+            "FROM valuation_run_cell c"
         };
-        let mut from = format!("{table} WHERE c.kind=0 AND c.hour_number BETWEEN ? AND ?
-             AND +c.hour_number IN (SELECT value FROM json_each(?)) AND c.owner_kind IN ('broca','thalamus')");
+        let mut from = format!(
+            "{table} WHERE c.kind=0 AND c.hour_number BETWEEN ? AND ?
+             AND +c.hour_number IN (SELECT value FROM json_each(?)) AND c.owner_id>0"
+        );
         if filtered {
-            // Build the matching atom set once. Unary + keeps the covered
+            // Build the matching atom set once. Unary + keeps the
             // hour scan from turning into one seek per atom per hour.
-            from.push_str(" AND (+c.owner_kind,+c.owner_id) IN (
-                SELECT a.runner,a.atom FROM matched m CROSS JOIN execution_atom a INDEXED BY execution_atom_owner
+            from.push_str(" AND +c.owner_id IN (
+                SELECT a.atom_id FROM matched m CROSS JOIN execution_atom a INDEXED BY execution_atom_owner
                   ON (a.kind,a.id)=(m.kind,m.id))");
         }
         let first = *hours
@@ -731,10 +735,13 @@ impl Range {
         // An hour contributes at most MAX_PUBLICATION_ROWS cells. Even for a
         // day, SQLite can sum the two 32-bit limbs without overflowing i64.
         let period = if daily { "c.day" } else { "c.hour_number" };
-        let sql = format!("{cte}SELECT {period},sum(c.calls),sum(c.unpriced),
+        let sql = format!(
+            "{cte}SELECT {period},sum(c.calls),sum(c.unpriced),
              sum(c.pending),sum(c.covered),sum(c.valued),count(c.usd_nanos),
-             sum(c.usd_nanos >> 32),sum(c.usd_nanos & 4294967295),sum(c.other_money),group_concat(c.weights,char(10))
-             {from} GROUP BY {period}");
+             sum(c.usd_nanos >> 32),sum(c.usd_nanos & 4294967295),max(c.other_money),
+             group_concat(c.extra) FILTER (WHERE c.has_weight)
+             {from} GROUP BY {period}"
+        );
         #[cfg(test)]
         if daily {
             super::profile::explain(conn, &sql, &params)?;
@@ -793,32 +800,34 @@ impl Range {
             }
             other_money |= row.get::<_, i64>(9)? > 0;
             super::measure(weight_stage, || {
-                if let Some(weights) = row.get::<_, Option<String>>(10)? {
-                    for weights in weights.lines() {
-                        let weights: Vec<_> = decode(weights)?;
-                        self.executions.cached_weights(hour, current, &weights)?;
+                if let Some(ids) = row.get::<_, Option<String>>(10)? {
+                    let mut stmt = conn.prepare_cached("SELECT w.plan,w.account,w.credential,w.provider,w.identity,w.effective,w.hi,w.lo
+                        FROM json_each(?1) i CROSS JOIN runs_extra_weight w ON w.extra=i.value")?;
+                    let mut weights = stmt.query([format!("[{ids}]")])?;
+                    while let Some(row) = weights.next()? {
+                        self.executions.cached_weights(
+                            hour,
+                            current,
+                            &[runs_storage::read_weight(row, 0)?],
+                        )?;
                     }
                 }
                 Ok::<_, ReportError>(())
             })?;
         }
         if other_money {
-            let mut stmt =
-                conn.prepare_cached(&format!("{cte}SELECT c.payload {from} AND c.other_money"))?;
+            let mut stmt = conn.prepare_cached(&format!(
+                "{cte}SELECT x.currency,x.hi,x.lo
+                FROM (SELECT c.extra {from} AND c.other_money) m
+                CROSS JOIN runs_extra_money x ON x.extra=m.extra"
+            ))?;
             let mut rows = stmt.query(bindings())?;
             while let Some(row) = rows.next()? {
-                let payload: String = row.get(0)?;
-                let cell = if daily {
-                    decode::<Daily>(&payload)?.figures
-                } else {
-                    decode::<Cell>(&payload)?
-                };
-                for (currency, amount) in cell.recorded.cost {
-                    add(
-                        self.executions.recorded.cost.entry(currency).or_default(),
-                        amount,
-                    )?;
-                }
+                let (currency, amount) = runs_storage::read_money(row, 0)?;
+                add(
+                    self.executions.recorded.cost.entry(currency).or_default(),
+                    amount,
+                )?;
             }
         }
         Ok(())
@@ -831,9 +840,15 @@ impl Range {
         request: &RangeRequest<'_>,
         hours: &BTreeSet<i64>,
     ) -> Result<(), ReportError> {
-        let mut stmt = conn.prepare_cached("SELECT hour_number,owner_kind,owner_id,attribution,payload
-                FROM valuation_run_cell WHERE kind=0 AND hour_number IN (SELECT value FROM json_each(?1))
-                AND owner_kind IN ('earlier','unmanaged') AND (?2 OR owner_kind='earlier')")?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT c.hour_number,k.kind,k.name,t.value,{},{}
+                FROM valuation_run_cell c CROSS JOIN execution_local_id k ON k.local_id=c.owner_id
+                CROSS JOIN summary_value t ON t.value_id=c.attribution
+                WHERE c.kind=0 AND c.hour_number IN (SELECT value FROM json_each(?1))
+                AND c.owner_id<0 AND (?2 OR k.kind='earlier')",
+            runs_storage::RECORDED,
+            runs_storage::VALUED
+        ))?;
         let mut rows = stmt.query(params![json_text(hours)?, request.include_unmanaged])?;
         while let Some(row) = super::measure("range_cache_ungrouped_sql", || rows.next())? {
             if !request.filters.is_empty() {
@@ -845,7 +860,7 @@ impl Range {
             let kind: String = row.get(1)?;
             let amount = self.other_group(&kind, row.get(2)?)?;
             let hour = row.get(0)?;
-            let cell = decode(&row.get::<_, String>(4)?)?;
+            let (cell, _) = runs_storage::read_cell(conn, row, 4)?;
             amount.cached(hour, valuer.values_current(hour), &cell)?;
         }
         Ok(())
@@ -953,18 +968,18 @@ pub(super) fn row(
             }));
         }
         let (kind, id) = id.storage_parts();
-        let mut stmt = conn.prepare_cached("SELECT c.hour_number,c.provider,c.model,c.payload
+        let mut stmt = conn.prepare_cached(&format!("SELECT c.hour_number,p.value,m.value,{},{}
             FROM execution_atom a CROSS JOIN valuation_run_cell c INDEXED BY valuation_run_cell_owner
-              ON (c.owner_kind,c.owner_id)=(a.runner,a.atom)
-            WHERE (a.kind,a.id)=(?1,?2) AND c.kind=0 AND c.hour_number IN (SELECT value FROM json_each(?3))")?;
+              ON c.owner_id=a.atom_id
+            CROSS JOIN summary_value p ON p.value_id=c.provider
+            CROSS JOIN summary_value m ON m.value_id=c.model
+            WHERE (a.kind,a.id)=(?1,?2) AND c.owner_id>0 AND c.kind=0 AND c.hour_number IN (SELECT value FROM json_each(?3))",
+            runs_storage::RECORDED, runs_storage::VALUED))?;
         let mut rows = stmt.query(params![kind, id, json_text(&whole_ready)?])?;
         while let Some(row) = rows.next()? {
             let hour = row.get(0)?;
-            let model = (
-                decode(&row.get::<_, String>(1)?)?,
-                decode(&row.get::<_, String>(2)?)?,
-            );
-            let cell = decode(&row.get::<_, String>(3)?)?;
+            let model = (row.get(1)?, row.get(2)?);
+            let (cell, _) = runs_storage::read_cell(conn, row, 3)?;
             if range_ready.contains(&hour) {
                 ranged.cached(hour, valuer.values_current(hour), model.clone(), &cell)?;
             }

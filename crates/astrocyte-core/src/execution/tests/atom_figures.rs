@@ -110,7 +110,8 @@ fn atom_figures_sum_members_and_split_boundary_hours_without_cutting_at_the_end(
     assert_eq!(
         text(
             &conn,
-            "SELECT DISTINCT atom FROM summary_atom_cell ORDER BY atom"
+            "SELECT DISTINCT k.kind||':'||k.name AS atom FROM summary_atom_cell c
+             JOIN execution_local_id k ON k.local_id=c.atom_id ORDER BY atom"
         ),
         ["broca:a", "broca:b"]
     );
@@ -282,7 +283,7 @@ fn atom_figures_payer_fill_moves_each_call_once_and_fences_in_flight_builds() {
     let range = (-HOUR, 2 * HOUR);
     assert_eq!(earlier(), ["head", "worker"]);
     assert_eq!(read(&conn, "thalamus", "turn", range).whole.total.calls, 0);
-    assert!(text(&conn, "SELECT atom FROM summary_atom_cell").is_empty());
+    assert!(text(&conn, "SELECT atom_id FROM summary_atom_cell").is_empty());
 
     // A ledger write has already queued this negative hour. Merely queuing it
     // again when the link lands would let the old in-flight build clear it.
@@ -366,7 +367,11 @@ fn atom_figures_payer_fill_moves_each_call_once_and_fences_in_flight_builds() {
         assert_eq!(v1(), sessions);
     }
     assert_eq!(
-        text(&conn, "SELECT atom FROM summary_atom_cell"),
+        text(
+            &conn,
+            "SELECT k.kind||':'||k.name FROM summary_atom_cell c
+              JOIN execution_local_id k ON k.local_id=c.atom_id"
+        ),
         ["thalamus:worker-turn"]
     );
 }

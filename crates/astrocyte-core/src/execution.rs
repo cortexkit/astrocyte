@@ -225,7 +225,10 @@ impl Changes {
         for input in self.inputs {
             affected.extend(locals(
                 tx,
-                "SELECT kind,id FROM execution_dependency WHERE source=?1 AND name=?2",
+                "SELECT k.kind,k.name FROM execution_input_id i
+                 CROSS JOIN execution_dependency d USING(input_id)
+                 CROSS JOIN execution_local_id k ON k.local_id=d.execution_id
+                 WHERE (i.source,i.name)=(?1,?2)",
                 params![input.source, input.name],
             )?);
         }
@@ -287,6 +290,21 @@ fn members(conn: &Connection, key: &Local) -> Result<BTreeSet<Local>, String> {
     )
 }
 
+pub(crate) fn local_id(conn: &Connection, kind: &str, name: &str) -> rusqlite::Result<i64> {
+    let mut select =
+        conn.prepare_cached("SELECT local_id FROM execution_local_id WHERE (kind,name)=(?1,?2)")?;
+    if let Some(id) = select
+        .query_row(params![kind, name], |row| row.get(0))
+        .optional()?
+    {
+        return Ok(id);
+    }
+    conn.prepare_cached(
+        "INSERT INTO execution_local_id(kind,name) VALUES(?1,?2) RETURNING local_id",
+    )?
+    .query_row(params![kind, name], |row| row.get(0))
+}
+
 fn refresh(
     tx: &Transaction<'_>,
     atoms: BTreeSet<Local>,
@@ -322,11 +340,13 @@ fn refresh_group(
             let facts = evidence.attribution(tx, &mut Resolver::default(), evidence.first)?;
             let owner = facts.job().map_or_else(|| atom.clone(), Local::job);
             keys.insert(owner.clone());
+            let atom_id = sql(local_id(tx, atom.kind, &atom.id))?;
+            sql(local_id(tx, owner.kind, &owner.id))?;
             let changed = sql(tx.execute(
-                "INSERT INTO execution_atom VALUES (?1,?2,?3,?4,?5,?6,?7)
+                "INSERT INTO execution_atom VALUES (?8,?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(runner,atom) DO UPDATE SET kind=?3,id=?4,session_ref=?5,session=?6,run_id=?7
                  WHERE (kind,id,session_ref,session,run_id) IS NOT (?3,?4,?5,?6,?7)",
-                params![atom.kind,atom.id,owner.kind,owner.id,evidence.session_ref.or(facts.payer_ref),evidence.session,evidence.run_id],
+                params![atom.kind,atom.id,owner.kind,owner.id,evidence.session_ref.or(facts.payer_ref),evidence.session,evidence.run_id,atom_id],
             ))? != 0;
             if changed && !rebuilding {
                 revision.changed(tx)?;

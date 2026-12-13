@@ -94,13 +94,15 @@ copies that timeout without running the table-creating probes.
 | `attribution_parent_session_ref` | Each row indexes the computed `session_ref` of a fact's session parent, so linking a parent alias invalidates cached child attribution. Migration 66 backfills the references in Rust and marks child attribution hours affected by existing computed aliases for rebuild, in the same transaction that creates the table. | insert only, beside its fact |
 | `session_alias` | Each row preserves a runner/harness-qualified pair of a ledger's recorded session and another published name for it. | insert only |
 | `run_event` | Each row preserves a fetched runner lifecycle event and its runner, handle, session, time and terminal evidence. | insert only, once per event key |
+| `execution_local_id` | Each row interns a local execution or runner atom name as a positive integer. Reserved nonpositive IDs identify ungrouped call categories and population totals. | insert only; atom identity does not depend on execution membership |
 | `execution_key` | Each row preserves a local execution's fixed sort time, its current or retired state, and any replacement and state revision. | preserve the sort pair; update state on regrouping |
 | `execution_revision` | The singleton records the revision served by Runs v2. | advances on projection and derived status changes |
 | `execution` | Each row holds an execution's time bounds, last activity, liveness input and resolved attribution. | rebuildable projection |
 | `execution_atom` | Each row ties a runner's stable run or turn handle to its current execution and records transcript identifiers. | rebuildable projection |
 | `execution_runner` | Each row indexes a runner and ledger harness represented in an execution. | rebuildable projection |
 | `execution_task` | Each row indexes a workload and task represented in an execution's membership. | rebuildable projection |
-| `execution_dependency` | Each row indexes input evidence that can affect an execution's attribution. | rebuildable projection |
+| `execution_input_id` | Each row interns an attribution input's source and name, even if it has no published fact yet. | insert only |
+| `execution_dependency` | Each row pairs an execution and input by their integer IDs. The reverse index finds executions affected when an input changes. | rebuildable projection |
 | `execution_dirty_atom` | Each row queues a run or turn for projection maintenance. | queue |
 | `execution_dirty_job` | Each row queues a job for projection maintenance. | queue |
 | `summary_value` | Each row assigns an exact stored string an integer identifier, with identifier zero reserved for null. | Builders insert new values. |
@@ -113,7 +115,7 @@ copies that timeout without running the table-creating probes.
 | `summary_run_cell` | Each row stores step counts, token totals and presence, and current-charge cost maps for one run key, provider and model, and hour. | The existing hourly rebuild and audit replace these rows. |
 | `summary_atom_hour` | Each row tracks the current and built revisions of an atom hour. | Ledger writes and payer links advance the revision; the atom pass records the revision it built. |
 | `summary_atom_dirty_hour` | Each row queues an atom hour independently of spend summaries. | Successful atom publication removes these keys. |
-| `summary_atom_cell` | Each row holds recorded figures by runner-qualified atom, model and hour for Runs v2. | The atom pass replaces these rows. |
+| `summary_atom_cell` | Each row holds integer recorded counters, currency and token sums by atom ID, model and hour for Runs v2. Provider and model keys use the value dictionary. | The atom pass replaces these rows. |
 | `summary_audit_state` | The row records the independent audit's cursor, next start time and progress statistics. | The audit updates this row. |
 | `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. | Refresher publication replaces changed timelines. |
 | `rate_model` | Each row records a fetched catalog version and current alias target or a plan provider's public API-card target (its API twin); an index finds referring models. | The refresher discovers new models incrementally and re-reads them on catalog advances. |
@@ -125,12 +127,16 @@ copies that timeout without running the table-creating probes.
 | `attribution_hour` | Each row tracks an independent attribution revision and completion marks for that revision and the existing summary/valuation hour revisions. | Builders publish completion marks; attribution changes can invalidate only these projections. |
 | `attribution_cell` | Each row aggregates an hour, currency, attribution tuple, provider and model, retaining counters, exact quantities with presence counts, recorded currency sums and the exact metered subtotal before charge bases are combined. | The summary pass replaces these rows from its existing ledger read. |
 | `attribution_valuation_cell` | Each row adds the plan member and immutable plan record to an attribution key and retains the recorded payload, exact list numerator and unvalued reasons. | The valuation pass replaces these rows from its existing ledger read. |
-| `valuation_run_cell` | Each row holds Runs figures and valuation inputs by hour, model, attribution and run atom or ungrouped call category. | The valuation pass replaces these rows. |
+| `valuation_run_cell` | Each row holds typed Runs counters, token sums and exact valuation inputs by hour and integer keys for the atom or ungrouped category, provider, model and attribution. Totals scan the counters in this table rather than a copy in a covering index. | The valuation pass replaces these rows. |
 | `valuation_run_hour` | Each row records which atom, valuation and attribution revisions the Runs cells reflect. | Runs valuation publishes these marks independently of report valuation. |
 | `valuation_run_dirty_hour` | Each row queues a Runs valuation hour without changing ordinary report cells. | Changes to the inputs queue hours; successful Runs valuation removes these keys. |
-| `valuation_run_day` | Each row reduces clean hourly figures for a UTC day by execution or ungrouped category, or holds a population total. | The Runs day pass replaces these rows. |
+| `valuation_run_day` | Each row reduces clean hourly figures in integer columns for a UTC day and owner ID, including execution, ungrouped category and population totals. A bit mask records which hours are pending valuation. | The Runs day pass replaces these rows. |
 | `valuation_run_day_dirty` | Each row queues a UTC day and owner for rebuilding, with a revision fence. | queue |
 | `valuation_run_hour_global` | Each row reduces a clean hour's figures for an unfiltered population. | The valuation pass replaces these rows. |
+| `runs_extra` | Each row identifies the sparse detail associated with a Runs cell or rollup. Cells with only ordinary integer figures do not need a detail row. | Deleting the parent cell removes its detail group. |
+| `runs_extra_money` | Each row holds an exact amount for a currency other than USD, or a USD sum too wide for one integer. | Deleted with the detail group. |
+| `runs_extra_quantity` | Each row holds a token observation that needs an exponent, a wider sum, an uncommon role or unit, or an unknown count. | Deleted with the detail group. |
+| `runs_extra_weight` | Each row holds an exact fee allocation numerator and its plan member so a filtered Runs read can allocate the selected share of a pool-day. | Deleted with the detail group. |
 | `runs_figure_state` | The singleton tracks changes to ledger summaries, attribution, rates and plans that invalidate cached Runs totals. | Triggers advance its watermark. |
 
 Migration 78 marks built valuation hours for rebuild if they contain a
