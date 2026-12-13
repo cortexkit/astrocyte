@@ -10,8 +10,12 @@ use cortexkit_bus_nats::NatsConnection;
 use cortexkit_bus_trait::ContentDigest;
 use futures_util::StreamExt;
 use serde::Deserialize;
+use serde_json::json;
+use subc_client_rs::{CallError, OutcomeUnknownCause, RouteHandle, SubcConsumer};
+use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::time::{self, Instant};
 
+use crate::peer_exchange::{self, PeerAccess};
 use crate::state::{now_ms, SharedState};
 
 const RUNS_DURABLE: &str = "m_astrocyte_runs";
@@ -23,14 +27,14 @@ const LAST_DELIVERY: i64 = 5;
 
 pub(crate) struct Control {
     caught_up: Mutex<Option<(Instant, async_nats::Client)>>,
-    paused_notice: Once,
+    intake_notice: Once,
 }
 
 impl Default for Control {
     fn default() -> Self {
         Self {
             caught_up: Mutex::new(None),
-            paused_notice: Once::new(),
+            intake_notice: Once::new(),
         }
     }
 }
@@ -65,26 +69,119 @@ trait BodyFetcher {
     /// False when the fetch contract is not available, not when one request fails.
     fn available(&self) -> bool;
 
-    /// Fetch by key on the owning session and return the decoded `jcs` bytes.
+    /// Fetch by key and return the original canonical JSON bytes.
     async fn fetch(&self, session_ref: &str, event_key: &str) -> Result<Vec<u8>, &'static str>;
 }
 
-struct BrocaFetcher;
+struct BrocaFetcher {
+    access: Option<PeerAccess>,
+    route: tokio::sync::Mutex<Option<Route>>,
+}
+
+impl BrocaFetcher {
+    fn new(access: Option<PeerAccess>) -> Self {
+        Self {
+            access,
+            route: tokio::sync::Mutex::new(None),
+        }
+    }
+}
 
 impl BodyFetcher for BrocaFetcher {
     fn available(&self) -> bool {
-        false
+        true
     }
 
-    async fn fetch(&self, _: &str, _: &str) -> Result<Vec<u8>, &'static str> {
-        // The owning-session operation does not admit Astrocyte. Enable pulling
-        // only after the runner serves an authorized fetch for this consumer.
-        Err("run_event_fetch_not_available")
+    async fn fetch(&self, _session_ref: &str, event_key: &str) -> Result<Vec<u8>, &'static str> {
+        let mut cached = self.route.lock().await;
+        // Take ownership so cancellation at the fetch deadline also discards the route.
+        let route = match cached.take() {
+            Some(route) => route,
+            None => Route::open(self.access.as_ref().ok_or("run_event_fetch_unavailable")?).await?,
+        };
+        let request = json!({"method":"run.event.get","params":{"event_key":event_key}});
+        let reply = route
+            .consumer
+            .request(
+                &route.handle,
+                request.to_string().into_bytes(),
+                peer_exchange::options(FETCH_DEADLINE),
+            )
+            .await;
+        match reply {
+            Ok(bytes) => {
+                *cached = Some(route);
+                decode_reply(&bytes, event_key)
+            }
+            Err(CallError::Module(_)) => {
+                *cached = Some(route);
+                Err("run_event_unreadable_reply")
+            }
+            Err(error) => Err(fetch_error(&error)),
+        }
+    }
+}
+
+struct Route {
+    consumer: SubcConsumer,
+    handle: RouteHandle,
+}
+
+impl Route {
+    async fn open(access: &PeerAccess) -> Result<Self, &'static str> {
+        let consumer = access
+            .connect(FETCH_DEADLINE)
+            .await
+            .map_err(|_| "run_event_fetch_unavailable")?;
+        // Model Runner allocates a bookkeeping row per bind identity. Keep the
+        // pair fixed across reopens, outside the harness used for its real chats.
+        // Admission uses the daemon-stamped principal, not this bind identity.
+        let handle = consumer
+            .open_route(
+                RouteTarget::ManagementSurface {
+                    module_id: "broca".into(),
+                },
+                BindIdentity::new("astrocyte", "runs-reader"),
+                peer_exchange::options(FETCH_DEADLINE),
+            )
+            .await
+            .map_err(|error| fetch_error(&error))?;
+        Ok(Self { consumer, handle })
+    }
+}
+
+fn fetch_error(error: &CallError) -> &'static str {
+    if error.outcome_cause() == Some(OutcomeUnknownCause::Deadline) {
+        "run_event_fetch_timeout"
+    } else {
+        "run_event_fetch_unavailable"
+    }
+}
+
+#[derive(Deserialize)]
+struct FetchReply {
+    result: FetchResult,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum FetchResult {
+    Found { event_key: String, jcs: String },
+    Absent,
+}
+
+fn decode_reply(bytes: &[u8], requested_key: &str) -> Result<Vec<u8>, &'static str> {
+    let reply: FetchReply =
+        serde_json::from_slice(bytes).map_err(|_| "run_event_unreadable_reply")?;
+    match reply.result {
+        FetchResult::Found { event_key, jcs } if event_key == requested_key => Ok(jcs.into_bytes()),
+        FetchResult::Found { .. } => Err("run_event_key_mismatch"),
+        FetchResult::Absent => Err("run_event_absent"),
     }
 }
 
 pub(crate) async fn follow(state: &SharedState, bus: &NatsConnection, names: &AccountNames) {
-    follow_with(state, bus, names, &BrocaFetcher).await;
+    follow_with(state, bus, names, &BrocaFetcher::new(state.peer_access())).await;
 }
 
 async fn follow_with(
@@ -96,13 +193,12 @@ async fn follow_with(
     let control = state.run_events();
     let _reset = ClearOnDrop(control);
     if !broca.available() {
-        control.paused_notice.call_once(|| {
-            tracing::info!(target: "run_events", "run intake paused: no authorized runner body fetch is available");
-        });
-        // Thalamus turn intake is not implemented. With neither runner
-        // available, leave the shared durable untouched.
         return std::future::pending().await;
     }
+    // Model Runner lifecycle events are fetched here; Thalamus turns are not ingested.
+    control.intake_notice.call_once(|| {
+        tracing::info!(target: "run_events", "run intake enabled for Model Runner lifecycle events");
+    });
     let Ok(subjects) = Subjects::new(names) else {
         return std::future::pending().await;
     };

@@ -6,6 +6,8 @@ use cortexkit_bus_naming::event_consumer_specs;
 use cortexkit_bus_nats::ConnectConfig;
 use std::collections::BTreeMap;
 
+mod fetch;
+
 #[derive(Deserialize)]
 struct Sample {
     events: Vec<SampleEvent>,
@@ -425,11 +427,6 @@ async fn run_events_exact_durables_isolate_quota_and_runs() {
         .await
         .unwrap();
 
-    // Both fetchers are unavailable in production. No message is pulled or
-    // acknowledged, even when there is a backlog and a known runs durable.
-    let mut paused = std::pin::pin!(follow(&state, &bus.connection, &bus.names));
-    assert!(futures_util::poll!(&mut paused).is_pending());
-    assert!(state.run_events().paused_notice.is_completed());
     let info = runs.get_info().await.unwrap();
     assert_eq!(info.num_pending, 2);
     assert_eq!(info.num_ack_pending, 0);
@@ -466,10 +463,8 @@ async fn run_events_idle_follower_refreshes_currency_and_clears_it_on_stop() {
     let Some(bus) = Bus::new().await else { return };
     let state = test_state();
     bus.create_stream(&[RUNS_DURABLE]).await;
-    let fetcher = RecordingFetcher::new(&[]);
     {
-        let mut follower =
-            std::pin::pin!(follow_with(&state, &bus.connection, &bus.names, &fetcher));
+        let mut follower = std::pin::pin!(follow(&state, &bus.connection, &bus.names));
         let mut last_pull = None;
         for _ in 0..2 {
             let next_pull = time::timeout(Duration::from_secs(5), async {
@@ -497,7 +492,6 @@ async fn run_events_idle_follower_refreshes_currency_and_clears_it_on_stop() {
         }
     }
     assert!(!state.broca_run_events_current());
-    assert!(fetcher.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
