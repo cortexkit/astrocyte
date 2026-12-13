@@ -14,5 +14,6 @@ and no final newline.
 | `detail-model-runner.json` | A standalone Model Runner run with `run_id`, `session_ref`, `session` and cost in EUR and USD |
 | `detail-thalamus.json` | A Thalamus turn with exact payer `host_session` and `host_harness` alongside its bound `session_ref` |
 | `detail-thalamus-no-payer.json` | The turn before the payer link is available, with neither host locator member |
+| `list-diagnostics.json` | An attributed run with a missing output rate and an untested context tier; totals with one earlier call per reason |
 
 `SHA256SUMS` covers the JSON bodies, this README and [SOURCE.md](SOURCE.md).

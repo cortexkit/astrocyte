@@ -24,6 +24,13 @@ turn before any payer link; the other reads it after two payer calls are
 linked. Both host fields come from the earlier call's payer row. Its native
 harness string differs from the Tracker's runner harness name.
 
+`list-diagnostics.json` uses the same range as the money examples in a separate
+store. The Model Runner call lacks attempt evidence, so it uses the base input
+rate without testing the catalog's context tier. The catalog has no output
+rate. A context summary and a Thalamus call without a payer link supply the
+`not_a_run` and `recorded_before_run_data` groups, respectively. Attribution
+facts supply the run's project, workspace, Alfonso, workload and task.
+
 ## Reproduce the bytes
 
 ```sh

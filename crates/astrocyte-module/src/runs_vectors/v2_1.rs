@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{ops, state::SharedState};
 use astrocyte_core::{
+    attribution::{self, Page, Publisher},
     execution,
     ingest::{self, DeliveryPath, EventRecordRequest},
     rate_era::{fetched, publish},
@@ -364,6 +365,122 @@ fn money_vectors(vectors: &mut Vectors) {
     save(vectors, "detail-model-runner.json", &model);
 }
 
+fn diagnostics_vector(vectors: &mut Vectors) {
+    let state = fixture();
+    let run = "sample-diagnostics-run";
+    let session = "sample-diagnostics-session";
+    let project = "sample-project";
+    let workspace = "sample-workspace";
+    let head = "sample-alfonso";
+    commit_facts(
+        &state,
+        vec![json!({
+            "fact_id":"sample-diagnostics-attribution",
+            "subject":{"kind":"session","runner":"broca","harness":"broca","session":session},
+            "effective_from_ms":1,"recorded_at_ms":1,"project_id":project,"alfonso":head,
+            "workload":"mason","task":"prefrontal.mason",
+        })],
+    );
+    lifecycle(&state, run, session, 100, None);
+
+    // A Model Runner call without an attempt uses the base tier. The catalog
+    // can value its input but has no output rate.
+    let rate = |units: i64| {
+        json!([{"from_ms":0,"until_ms":null,"state":"value","value":{
+            "state":"priced","units":units,"exponent":9,"currency":"USD",
+            "unit_provenance":{"kind":"stated"},
+        }}])
+    };
+    let history = serde_json::from_value(json!({
+        "source":"synthetic","provider_id":"sample-provider","model_id":"sample-model",
+        "fact_prefix":"rate.","eras":[],"served_by_key":{
+            "rate.input":rate(1_000_000_000),"rate.input.above_context.100":rate(3_000_000_000),
+        },
+    }))
+    .unwrap();
+    let request: EventRecordRequest = serde_json::from_value(json!({
+        "producer":"broca","producer_ref":"sample-base-tier-call","run_ref":run,
+        "provider":"sample-provider","model":"sample-model","occurred_at_ms":105,
+        "charge_basis":"metered_api","measurements":[
+            {"role":"input","unit":"token","kind":"billed","source":"sample","quantity_units":101,"quantity_exponent":0},
+            {"role":"output","unit":"token","kind":"billed","source":"sample","quantity_units":7,"quantity_exponent":0},
+        ],
+    })).unwrap();
+    state
+        .ordered_write(|tx| {
+            let placement = Page {
+                facts: vec![
+                    json!({"fact_id":"sample-project-placement","project_id":project,
+                "workspace_id":workspace,"effective_from_ms":1,"recorded_at_ms":1}),
+                ],
+                through: json!(0),
+                next: None,
+            };
+            attribution::commit_page(tx, Publisher::Entorhinal, None, &placement, NOW)?;
+            publish(
+                tx,
+                &fetched(history, "sample-provider", "sample-model", None).unwrap(),
+                NOW,
+            )
+            .unwrap();
+            ingest::record_event_in_tx(tx, &request, NOW, DeliveryPath::Read).unwrap();
+            execution::drain_batch(tx)?;
+            Ok(((), true))
+        })
+        .unwrap();
+    call(
+        &state,
+        "magic-context",
+        "sample-context-summary",
+        110,
+        None,
+        false,
+    );
+    call(&state, "pi", "sample-unlinked-pi-call", 115, None, false);
+    publish_figures(&state);
+
+    let reply = read_at(
+        &state,
+        ops::OP_RUNS_LIST,
+        json!({"v":2,"from_ms":0,"to_ms":RANGE_END}),
+        RANGE_END,
+    );
+    let [row] = rows(&reply) else {
+        panic!("expected one diagnostics run: {reply}")
+    };
+    assert_eq!(row["key"], broca_key(run));
+    for (field, expected) in [
+        ("project_id", project),
+        ("workspace", workspace),
+        ("alfonso", head),
+        ("workload", "mason"),
+        ("task", "prefrontal.mason"),
+    ] {
+        assert_eq!(row[field], expected, "{field}");
+    }
+    let list_value = &row["range"]["list_value"];
+    assert_eq!(
+        list_value["unvalued"],
+        json!({"by_reason":{"no_rate":1},"measurements":1,"tokens":7})
+    );
+    assert_eq!(list_value["base_rate_tier_untested_tokens"], 108);
+    let earlier = reply["result"]["totals"]["earlier_calls"]
+        .as_array()
+        .unwrap();
+    let reasons: Vec<_> = earlier
+        .iter()
+        .map(|group| (&group["reason"], &group["calls"]))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            (&json!("not_a_run"), &json!(1)),
+            (&json!("recorded_before_run_data"), &json!(1))
+        ]
+    );
+    save(vectors, "list-diagnostics.json", &reply);
+}
+
 #[test]
 fn runs_v2_vectors_v2_1_match_real_dispatch_and_sha256sums() {
     let mut vectors = Vectors::new("usage-runs-v2.1");
@@ -375,5 +492,6 @@ fn runs_v2_vectors_v2_1_match_real_dispatch_and_sha256sums() {
         "detail-thalamus-no-payer.json",
         &without_payer,
     );
+    diagnostics_vector(&mut vectors);
     vectors.finish();
 }
