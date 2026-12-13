@@ -778,23 +778,45 @@ ALTER TABLE vault_plan_history ADD COLUMN person_id TEXT;
 -- Vault's person:organization re-stamp. Check the prefix literally (not as a
 -- wildcard pattern), and require the old account to precede the new one.
 -- Live matching uses only Vault-stated person_id and never reads the ID form.
+-- The old account's hand plans must cover the Vault interval from its start
+-- to now without a gap; a tier change recorded by hand is two adjoining
+-- intervals, so coverage may span several of them.
 UPDATE credential_subscription AS v
 SET effective_to_ms=v.effective_from_ms+1
 WHERE v.operator='vault' AND v.effective_to_ms IS NULL
   AND EXISTS (
     SELECT 1 FROM vault_plan_history h
-    JOIN account_subscription p ON p.provider=v.provider AND p.account_ref=h.account_id
     WHERE h.credential_id=v.credential_ref AND h.account_id<>''
       AND length(v.account_alias_at_open)>length(h.account_id)+1
       AND substr(v.account_alias_at_open,1,length(h.account_id)+1)=h.account_id||':'
-      AND p.operator IS NULL AND p.effective_from_ms<=v.effective_from_ms
-      AND p.effective_from_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER)
-      AND (p.effective_to_ms IS NULL
-           OR p.effective_to_ms>max(v.effective_from_ms,CAST(unixepoch('subsec')*1000 AS INTEGER)))
       AND EXISTS (
         SELECT 1 FROM vault_plan_history n
         WHERE n.credential_id=v.credential_ref AND n.account_id=v.account_alias_at_open
           AND n.history_id>h.history_id
+      )
+      AND EXISTS (
+        SELECT 1 FROM account_subscription p
+        WHERE p.provider=v.provider AND p.account_ref=h.account_id AND p.operator IS NULL
+          AND p.effective_from_ms<=v.effective_from_ms
+          AND (p.effective_to_ms IS NULL OR p.effective_to_ms>v.effective_from_ms)
+      )
+      AND EXISTS (
+        SELECT 1 FROM account_subscription q
+        WHERE q.provider=v.provider AND q.account_ref=h.account_id AND q.operator IS NULL
+          AND q.effective_from_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER)
+          AND (q.effective_to_ms IS NULL
+               OR q.effective_to_ms>CAST(unixepoch('subsec')*1000 AS INTEGER))
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM account_subscription g
+        WHERE g.provider=v.provider AND g.account_ref=h.account_id AND g.operator IS NULL
+          AND g.effective_to_ms>v.effective_from_ms
+          AND g.effective_to_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER)
+          AND NOT EXISTS (
+            SELECT 1 FROM account_subscription c
+            WHERE c.provider=v.provider AND c.account_ref=h.account_id AND c.operator IS NULL
+              AND c.effective_from_ms=g.effective_to_ms
+          )
       )
   );
 CREATE TEMP TABLE vault_subscription_repair_count AS SELECT changes() AS closed;

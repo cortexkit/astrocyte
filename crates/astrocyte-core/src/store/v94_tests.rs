@@ -18,19 +18,29 @@ fn schema_v94_repairs_only_wholly_shadowed_vault_restamps() {
             ('wrong-order','anthropic','reverse:org','vault',10,10),
             ('wrong-order','anthropic','reverse','vault',50,50),
             ('future','anthropic','future','vault',10,10),
-            ('future','anthropic','future:org','vault',50,50);
+            ('future','anthropic','future:org','vault',50,50),
+            ('chained','anthropic','chain','vault',10,10),
+            ('chained','anthropic','chain:org','vault',50,50),
+            ('gap','anthropic','gap','vault',10,10),
+            ('gap','anthropic','gap:org','vault',50,50);
          INSERT INTO account_subscription VALUES
             ('literal_%','anthropic','manual',20000,'USD',2,'month',10,NULL,NULL),
             ('later','anthropic','manual',20000,'USD',2,'month',11,NULL,NULL),
             ('reverse','anthropic','manual',20000,'USD',2,'month',10,NULL,NULL),
-            ('future','anthropic','manual',20000,'USD',2,'month',32503680000000,NULL,NULL);
+            ('future','anthropic','manual',20000,'USD',2,'month',32503680000000,NULL,NULL),
+            ('chain','anthropic','smaller',10000,'USD',2,'month',10,30,NULL),
+            ('chain','anthropic','manual',20000,'USD',2,'month',30,NULL,NULL),
+            ('gap','anthropic','smaller',10000,'USD',2,'month',10,20,NULL),
+            ('gap','anthropic','manual',20000,'USD',2,'month',30,NULL,NULL);
          INSERT INTO credential_subscription VALUES
             ('repair','anthropic','anthropic/max_20x',20000,'USD',2,'month',10,NULL,'vault','literal_%:org'),
             ('no-hand','anthropic','anthropic/max_20x',20000,'USD',2,'month',10,NULL,'vault','absent:org'),
             ('starts-late','anthropic','anthropic/max_20x',20000,'USD',2,'month',10,NULL,'vault','later:org'),
             ('repointed','anthropic','anthropic/max_20x',20000,'USD',2,'month',10,NULL,'vault','literal_Z:org'),
             ('wrong-order','anthropic','anthropic/max_20x',20000,'USD',2,'month',10,NULL,'vault','reverse:org'),
-            ('future','anthropic','anthropic/max_20x',20000,'USD',2,'month',32503680000000,NULL,'vault','future:org');",
+            ('future','anthropic','anthropic/max_20x',20000,'USD',2,'month',32503680000000,NULL,'vault','future:org'),
+            ('chained','anthropic','anthropic/max_20x',20000,'USD',2,'month',10,NULL,'vault','chain:org'),
+            ('gap','anthropic','anthropic/max_20x',20000,'USD',2,'month',10,NULL,'vault','gap:org');",
     )).unwrap();
     let hand = store
         .with_conn(|conn| Ok(table_rows(conn, "account_subscription")))
@@ -44,7 +54,9 @@ fn schema_v94_repairs_only_wholly_shadowed_vault_restamps() {
             "SELECT credential_ref,effective_to_ms FROM credential_subscription ORDER BY credential_ref",
         )?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         assert_eq!(rows, [
+            ("chained".into(), Some(11)),
             ("future".into(), None),
+            ("gap".into(), None),
             ("no-hand".into(), None),
             ("repair".into(), Some(11)),
             ("repointed".into(), None),
