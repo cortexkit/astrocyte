@@ -84,8 +84,9 @@ pub(super) fn valuation_tick(
     }
     let started = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) && started.elapsed() < budget {
+        let now = current_time_ms();
         let result = state.with_read_op(|conn| {
-            interrupt_on_stop(conn, stop, || Ok(valuations.read_chunk(conn)))
+            interrupt_on_stop(conn, stop, || Ok(valuations.read_chunk(conn, now)))
                 .map_err(|error| ("internal".into(), error.to_string()))?
                 .map_err(|error| ("internal".into(), format!("valuation read: {error:?}")))
         });

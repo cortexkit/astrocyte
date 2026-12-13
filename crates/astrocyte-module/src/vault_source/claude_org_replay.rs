@@ -288,7 +288,7 @@ fn refresh_report_valuation(state: &SharedState) {
                     .unchecked_transaction()
                     .map_err(|error| error.to_string())?;
                 valuations
-                    .read_chunk(&tx)
+                    .read_chunk(&tx, i64::MAX)
                     .map_err(|error| format!("{error:?}"))
             })
             .unwrap();

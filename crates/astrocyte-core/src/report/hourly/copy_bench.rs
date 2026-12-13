@@ -143,7 +143,7 @@ fn runs_v2_prepare_bench_copy() {
         );
         let chunk = Instant::now();
         let tx = conn.unchecked_transaction().unwrap();
-        let ready = maintenance.read_chunk(&tx).unwrap();
+        let ready = maintenance.read_chunk(&tx, i64::MAX).unwrap();
         tx.commit().unwrap();
         if ready {
             let daily_chunk = maintenance.has_ready_run_days();

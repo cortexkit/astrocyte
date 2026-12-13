@@ -577,9 +577,9 @@ impl ValuationMaintenance {
         self.runs.has_ready_days()
     }
 
-    pub fn read_chunk(&mut self, conn: &Connection) -> Result<bool, ReportError> {
+    pub fn read_chunk(&mut self, conn: &Connection, now_ms: i64) -> Result<bool, ReportError> {
         if self.runs.has_pending() {
-            return self.runs.read_chunk(conn);
+            return self.runs.read_chunk(conn, now_ms);
         }
         if self.pending.is_none() {
             let read = |after: Option<Hour>| -> rusqlite::Result<Option<Hour>> {
@@ -591,7 +591,7 @@ impl ValuationMaintenance {
             };
             let hour = read(self.after)?.or(read(None)?);
             let Some(hour) = hour else {
-                return self.runs.read_chunk(conn);
+                return self.runs.read_chunk(conn, now_ms);
             };
             self.after = Some(hour);
             self.pending = Some(Pending {

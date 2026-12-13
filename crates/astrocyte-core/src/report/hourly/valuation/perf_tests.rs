@@ -66,7 +66,7 @@ fn fixture(per_hour: i64, unrelated: i64) -> Connection {
 fn build(conn: &Connection, expected: i64) -> (u64, usize) {
     let mut maintenance = ValuationMaintenance::default();
     let (_, statements, steps) = captured(conn, || {
-        assert!(maintenance.read_chunk(conn).unwrap());
+        assert!(maintenance.read_chunk(conn, i64::MAX).unwrap());
         assert_eq!(maintenance.pending.as_ref().unwrap().hour.number, 0);
         let tx = conn.unchecked_transaction().unwrap();
         assert!(maintenance.publish(&tx).unwrap());
@@ -305,7 +305,7 @@ fn valuation_perf_actual_chunk_queries_pin_bounded_event_searches() {
     let conn = fixture(100, 0);
     let (_, statements, _) = captured(&conn, || {
         let mut maintenance = ValuationMaintenance::default();
-        assert!(maintenance.read_chunk(&conn).unwrap());
+        assert!(maintenance.read_chunk(&conn, i64::MAX).unwrap());
     });
     let event_reads: Vec<_> = statements
         .iter()

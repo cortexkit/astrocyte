@@ -6,6 +6,8 @@ use crate::report::hourly::runs_storage;
 
 const BATCH: i64 = 512;
 const UPSERT: &str = "ON CONFLICT(day,owner_id,attribution) DO UPDATE SET revision=revision+1";
+const HOURS_DRAINED: &str = "NOT EXISTS (SELECT 1 FROM valuation_run_dirty_hour h
+    WHERE h.kind=0 AND h.hour_number BETWEEN d.day*24 AND d.day*24+23)";
 
 pub(in crate::report::hourly::valuation) fn queue_hour(
     tx: &Transaction<'_>,
@@ -107,17 +109,21 @@ pub(in crate::report::hourly::valuation) struct Pending(Vec<(Key, Built)>);
 impl Pending {
     pub(in crate::report::hourly::valuation) fn read(
         conn: &Connection,
+        open_day: i64,
     ) -> Result<Option<Self>, ReportError> {
         #[cfg(test)]
         if !schema_present(conn)? {
             return Ok(None);
         }
-        let mut stmt = conn.prepare_cached(
+        // A closed day still waits if an hour cannot yet build, for example
+        // while its atom partition is being rebuilt.
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT d.day,d.owner_id,k.kind,k.name,d.attribution,d.revision
             FROM valuation_run_day_dirty d CROSS JOIN execution_local_id k ON k.local_id=d.owner_id
-            ORDER BY d.day,d.owner_id,d.attribution LIMIT ?1",
-        )?;
-        let keys = stmt.query_map([BATCH], |row| {
+            WHERE d.day<?1 AND {HOURS_DRAINED}
+            ORDER BY d.day,d.owner_id,d.attribution LIMIT ?2"
+        ))?;
+        let keys = stmt.query_map(params![open_day, BATCH], |row| {
             Ok(Key {
                 day: row.get(0)?,
                 owner: row.get(1)?,
@@ -141,10 +147,11 @@ impl Pending {
         tx: &Transaction<'_>,
     ) -> Result<bool, ReportError> {
         let mut changed = false;
-        let mut dequeue = tx.prepare_cached(
-            "DELETE FROM valuation_run_day_dirty
-            WHERE (day,owner_id,attribution,revision)=(?1,?2,?3,?4)",
-        )?;
+        // A late call can requeue an hour after the read snapshot closes.
+        let mut dequeue = tx.prepare_cached(&format!(
+            "DELETE FROM valuation_run_day_dirty AS d
+            WHERE (day,owner_id,attribution,revision)=(?1,?2,?3,?4) AND {HOURS_DRAINED}"
+        ))?;
         let mut write = runs_storage::insert(tx, "valuation_run_day", 3, true)?;
         let mut clear = tx.prepare_cached(
             "DELETE FROM valuation_run_day WHERE (owner_id,attribution,day)=(?1,?2,?3)",

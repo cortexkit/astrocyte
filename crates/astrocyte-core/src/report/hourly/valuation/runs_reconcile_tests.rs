@@ -1061,3 +1061,248 @@ fn runs_v2_daily_rollup_moves_charge_after_regrouping() {
     assert_eq!(count(&conn, "worker", "job"), 1);
     assert_eq!(runs(&conn, 0, DAY_MS, &plan, false), moved_before_rebuild);
 }
+
+#[test]
+fn runs_v2_open_period_does_not_build_until_its_boundary() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_000_000_000);
+    let record = |conn: &mut Connection, name, at| {
+        Usage {
+            name,
+            at,
+            producer: "broca",
+            runner: Some("broca"),
+            run: Some("run"),
+            flow: None,
+            units: 4,
+            cost: Some(17),
+            plan: false,
+        }
+        .record(conn);
+        project(conn);
+    };
+    let counts = |conn: &Connection| {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM valuation_run_dirty_hour),
+            (SELECT count(*) FROM valuation_run_day_dirty),
+            (SELECT coalesce(sum(calls),0) FROM valuation_run_cell),
+            (SELECT coalesce(sum(calls),0) FROM valuation_run_day WHERE owner_id=0)",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let mut maintenance = ValuationMaintenance::default();
+    let mut turn = |conn: &Connection, now: i64| {
+        let tx = conn.unchecked_transaction().unwrap();
+        let ready = maintenance.read_chunk(&tx, now).unwrap();
+        let days = maintenance.has_ready_run_days();
+        tx.commit().unwrap();
+        if ready {
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(maintenance.publish(&tx).unwrap());
+            tx.commit().unwrap();
+        }
+        assert!(!maintenance.has_pending(), "this fixture fits in one chunk");
+        (ready, days)
+    };
+    record(&mut conn, "already-closed-hour", HOUR_MS + 1);
+    drain_atoms(&conn);
+    prepare(&mut conn);
+    assert_eq!(turn(&conn, 2 * HOUR_MS), (true, false));
+    let (_, day_keys, _, _) = counts(&conn);
+    assert!(day_keys > 0);
+
+    for (n, name) in ["first", "second", "third"].into_iter().enumerate() {
+        let now = 2 * HOUR_MS + 1 + i64::try_from(n).unwrap();
+        record(&mut conn, name, now);
+        drain_atoms(&conn);
+        assert_eq!(
+            turn(&conn, now),
+            (false, false),
+            "open hour must not reduce calls"
+        );
+        assert_eq!(counts(&conn), (1, day_keys, 1, 0));
+    }
+    assert_eq!(turn(&conn, 3 * HOUR_MS - 1), (false, false));
+    assert_eq!(turn(&conn, 3 * HOUR_MS), (true, false));
+    assert_eq!(counts(&conn), (0, day_keys, 4, 0));
+    record(&mut conn, "last-call", DAY_MS - 1);
+    assert_eq!(turn(&conn, DAY_MS - 1), (false, false));
+    assert_eq!(
+        turn(&conn, DAY_MS),
+        (false, false),
+        "the day waits for the last hour's atoms"
+    );
+    assert_eq!(counts(&conn), (1, day_keys, 4, 0));
+    drain_atoms(&conn);
+    assert_eq!(turn(&conn, DAY_MS), (true, false));
+    assert_eq!(counts(&conn), (0, day_keys, 5, 0));
+
+    let mut stale_day = ValuationMaintenance::default();
+    let tx = conn.unchecked_transaction().unwrap();
+    assert!(stale_day.read_chunk(&tx, DAY_MS).unwrap());
+    assert!(stale_day.has_ready_run_days());
+    tx.commit().unwrap();
+    // Requeue the hour between the read snapshot and the daily publish.
+    conn.execute("INSERT INTO valuation_run_dirty_hour VALUES(0,23)", [])
+        .unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    assert!(!stale_day.publish(&tx).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(counts(&conn), (1, day_keys, 5, 0));
+    assert_eq!(turn(&conn, DAY_MS), (true, false));
+    assert_eq!(turn(&conn, DAY_MS), (true, true));
+    assert_eq!(counts(&conn), (0, 0, 5, 5));
+    assert_eq!(turn(&conn, DAY_MS), (false, false));
+}
+
+#[test]
+fn runs_v2_open_period_replies_equal_built_replies() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_000_000_000);
+    publish_facts(
+        &mut conn,
+        Publisher::Prefrontal,
+        vec![run_fact("run", "A", "job"), job_fact("job", "A")],
+    );
+    for (name, at, producer, runner, run) in [
+        ("closed", 5, "broca", Some("broca"), Some("run")),
+        ("open", HOUR_MS + 5, "broca", Some("broca"), Some("run")),
+        ("ungrouped", HOUR_MS + 10, "opencode", None, None),
+    ] {
+        Usage {
+            name,
+            at,
+            producer,
+            runner,
+            run,
+            flow: None,
+            units: 4,
+            cost: Some(17),
+            plan: false,
+        }
+        .record(&mut conn);
+    }
+    project(&mut conn);
+    summaries(&mut conn);
+    drain_atoms(&conn);
+    drain(&mut conn);
+
+    let now = HOUR_MS + 1000;
+    let computer = Some("fixture");
+    let status = StatusSnapshot::new(now, true, true);
+    let responses = |conn: &Connection| {
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut responses = Vec::new();
+        for end in [DAY_MS, 2 * HOUR_MS, now] {
+            for filter in [json!({}), json!({"project_id":["A"]})] {
+                let request = serde_json::from_value(json!({
+                    "v":2,"from_ms":0,"to_ms":end,"include_unmanaged":true,"where":filter,
+                }))
+                .unwrap();
+                let cache = read::TotalsCache::default();
+                let list = read::list_cached(&tx, &request, computer, status, now, &cache).unwrap();
+                assert_eq!(list.rows.len(), 1);
+                let key = list.rows[0].key.clone();
+                let rows = read::RowsRequest {
+                    v: 2,
+                    keys: vec![key.clone()],
+                    from_ms: 0,
+                    to_ms: end,
+                    include_unmanaged: true,
+                    filters: serde_json::from_value(filter).unwrap(),
+                };
+                let rows = read::rows(&tx, &rows, computer, status, now, &cache).unwrap();
+                let detail = read::DetailRequest {
+                    v: 2,
+                    key,
+                    from_ms: Some(0),
+                    to_ms: Some(end),
+                    limit: None,
+                    after: None,
+                };
+                let detail = read::detail(&tx, &detail, computer, status, now).unwrap();
+                assert_eq!(detail.items.len(), 2);
+                responses.extend([
+                    serde_json::to_vec(&list).unwrap(),
+                    serde_json::to_vec(&rows).unwrap(),
+                    serde_json::to_vec(&detail).unwrap(),
+                ]);
+            }
+            for grouping in [vec!["producer", "model"], vec!["project_id"]] {
+                let request = serde_json::from_value(json!({
+                    "grouping":grouping,"grain":"day","timezone":"UTC","from_ms":0,"to_ms":end,
+                }))
+                .unwrap();
+                let spend = spend_report(&tx, &request, now).unwrap();
+                assert!(!spend.rows.is_empty());
+                responses.push(serde_json::to_vec(&spend).unwrap());
+            }
+        }
+        responses
+    };
+    let built = responses(&conn);
+    let assert_equal = |conn| {
+        let current = responses(conn);
+        assert_eq!(current.len(), built.len());
+        for (index, (current, built)) in current.iter().zip(&built).enumerate() {
+            assert!(
+                current == built,
+                "response {index} changed with a dirty Runs period"
+            );
+        }
+    };
+    assert!(
+        conn.execute(
+            "INSERT INTO valuation_run_day_dirty(day,owner_id,attribution)
+         SELECT day,owner_id,attribution FROM valuation_run_day WHERE day=0",
+            [],
+        )
+        .unwrap()
+            > 0
+    );
+    assert_equal(&conn);
+    assert_eq!(
+        conn.execute("INSERT INTO valuation_run_dirty_hour VALUES(0,1)", [])
+            .unwrap(),
+        1
+    );
+    assert_equal(&conn);
+    conn.execute("DELETE FROM valuation_run_day_dirty", [])
+        .unwrap();
+    assert_equal(&conn);
+}
+
+#[test]
+fn runs_v2_overflow_delete_uses_indexed_foreign_key_checks() {
+    let conn = conn();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let plan: Vec<String> = conn
+        .prepare("EXPLAIN QUERY PLAN DELETE FROM runs_extra WHERE id=?1")
+        .unwrap()
+        .query_map([1], |row| row.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for table in [
+        "summary_atom_cell",
+        "valuation_run_cell",
+        "valuation_run_day",
+        "valuation_run_hour_global",
+    ] {
+        assert!(
+            plan.iter()
+                .any(|entry| entry.starts_with(&format!("SEARCH {table} USING "))
+                    && entry.ends_with("(extra=?)")),
+            "deleting a single overflow row must not scan {table}: {plan:?}"
+        );
+    }
+}

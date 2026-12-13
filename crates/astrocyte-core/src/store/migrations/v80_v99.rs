@@ -810,3 +810,12 @@ INSERT OR IGNORE INTO execution_dirty_atom (runner,atom)
     CROSS JOIN execution_atom a ON a.atom_id=k.local_id
     WHERE k.kind='thalamus';
 "#;
+
+pub(in crate::store) const V96: &str = r#"
+-- Deleting an overflow row checks all four referring tables even when the
+-- caller has already removed its own reference. Index only non-null references.
+CREATE INDEX summary_atom_cell_extra ON summary_atom_cell(extra) WHERE extra IS NOT NULL;
+CREATE INDEX valuation_run_cell_extra ON valuation_run_cell(extra) WHERE extra IS NOT NULL;
+CREATE INDEX valuation_run_day_extra ON valuation_run_day(extra) WHERE extra IS NOT NULL;
+CREATE INDEX valuation_run_hour_global_extra ON valuation_run_hour_global(extra) WHERE extra IS NOT NULL;
+"#;

@@ -85,7 +85,7 @@ fn drain(conn: &mut Connection) -> Vec<i64> {
             "valuation did not drain"
         );
         let tx = conn.unchecked_transaction().unwrap();
-        let ready = maintenance.read_chunk(&tx).unwrap();
+        let ready = maintenance.read_chunk(&tx, i64::MAX).unwrap();
         tx.commit().unwrap();
         if ready {
             let hour = maintenance
@@ -904,7 +904,7 @@ fn attribution_changes_do_not_block_in_flight_main_publication() {
     tx.commit().unwrap();
     assert!(summary_current(&conn, Hour { kind: 0, number: 0 }).unwrap());
     let mut valued = ValuationMaintenance::default();
-    assert!(valued.read_chunk(&conn).unwrap());
+    assert!(valued.read_chunk(&conn, i64::MAX).unwrap());
     attribution::bump(&conn, Hour { kind: 0, number: 0 });
     let tx = conn.transaction().unwrap();
     assert!(valued.publish(&tx).unwrap());
@@ -1018,7 +1018,7 @@ fn attribution_own_revision_fences_summary_and_valuation_publication() {
     tx.commit().unwrap();
     assert!(attribution::next_summary(&conn, None).unwrap().is_some());
     let mut valued = ValuationMaintenance::default();
-    assert!(valued.read_chunk(&conn).unwrap());
+    assert!(valued.read_chunk(&conn, i64::MAX).unwrap());
     attribution::bump(&conn, Hour { kind: 0, number: 0 });
     let tx = conn.transaction().unwrap();
     assert!(!valued.publish(&tx).unwrap());
@@ -1044,7 +1044,7 @@ fn valuation_summary_dirty_propagates_and_fences_publication() {
     assert_eq!(state(&conn, 0), "dirty");
     summaries(&mut conn);
     let mut maintenance = ValuationMaintenance::default();
-    assert!(maintenance.read_chunk(&conn).unwrap());
+    assert!(maintenance.read_chunk(&conn, i64::MAX).unwrap());
     event(
         &mut conn,
         "during-build",
@@ -1689,7 +1689,7 @@ fn valuation_waits_for_summary_then_uses_second_rate_change_and_fences_rate_publ
     rate(&conn, "B", 5);
     prepare(&mut conn);
     let mut maintenance = ValuationMaintenance::default();
-    assert!(!maintenance.read_chunk(&conn).unwrap());
+    assert!(!maintenance.read_chunk(&conn, i64::MAX).unwrap());
     assert!(
         !maintenance.has_pending(),
         "valuation cannot get ahead of a dirty summary"
@@ -1709,7 +1709,7 @@ fn valuation_waits_for_summary_then_uses_second_rate_change_and_fences_rate_publ
     event(&mut conn, "another-A", 3, "A", None, None, "metered_api", 2);
     summaries(&mut conn);
     prepare(&mut conn);
-    assert!(maintenance.read_chunk(&conn).unwrap());
+    assert!(maintenance.read_chunk(&conn, i64::MAX).unwrap());
     rate(&conn, "A", 13);
     let tx = conn.transaction().unwrap();
     assert!(!maintenance.publish(&tx).unwrap());

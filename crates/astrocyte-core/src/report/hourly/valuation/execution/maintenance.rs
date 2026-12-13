@@ -67,6 +67,7 @@ impl Maintenance {
     pub(in crate::report::hourly::valuation) fn read_chunk(
         &mut self,
         conn: &Connection,
+        now_ms: i64,
     ) -> Result<bool, ReportError> {
         if self.days.is_some() {
             return Ok(true);
@@ -82,17 +83,21 @@ impl Maintenance {
             )? {
                 return Ok(false);
             }
+            // Undated calls have no closing boundary. Dated hours become
+            // eligible at the start of the following UTC hour.
+            let open_hour = now_ms.div_euclid(HOUR_MS);
             let next = |after: Option<Hour>| {
                 let sql = format!(
                     "SELECT q.kind,q.hour_number FROM valuation_run_dirty_hour q
                      LEFT JOIN summary_atom_hour h USING(kind,hour_number)
-                     WHERE (?1 IS NULL OR (q.kind,q.hour_number)>(?1,?2)) AND {}
+                     WHERE (?1 IS NULL OR (q.kind,q.hour_number)>(?1,?2))
+                       AND (q.kind<>0 OR q.hour_number<?3) AND {}
                      ORDER BY q.kind,q.hour_number LIMIT 1",
                     atoms::CURRENT
                 );
                 conn.prepare_cached(&sql)?
                     .query_row(
-                        params![after.map(|h| h.kind), after.map(|h| h.number)],
+                        params![after.map(|h| h.kind), after.map(|h| h.number), open_hour],
                         |row| {
                             Ok(Hour {
                                 kind: row.get(0)?,
@@ -107,7 +112,7 @@ impl Maintenance {
                 picked => picked,
             };
             let Some(hour) = picked else {
-                self.days = days::Pending::read(conn)?;
+                self.days = days::Pending::read(conn, now_ms.div_euclid(DAY_MS))?;
                 return Ok(self.days.is_some());
             };
             self.after = Some(hour);

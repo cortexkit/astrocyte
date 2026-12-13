@@ -104,7 +104,7 @@ fn build_hours(conn: &rusqlite::Connection) {
             "valuation did not drain"
         );
         let tx = conn.unchecked_transaction().unwrap();
-        let ready = valuation.read_chunk(&tx).unwrap();
+        let ready = valuation.read_chunk(&tx, i64::MAX).unwrap();
         tx.commit().unwrap();
         if ready {
             let tx = conn.unchecked_transaction().unwrap();
@@ -131,7 +131,7 @@ fn attribution_fixture() -> SharedState {
         loop {
             assert!(std::time::Instant::now()<deadline,"attribution projections did not drain");
             if summaries.read_chunk(conn,10_000).unwrap() {let tx=conn.unchecked_transaction().unwrap();summaries.publish(&tx,10_000).unwrap();tx.commit().unwrap();}
-            let tx=conn.unchecked_transaction().unwrap();let ready=valuation.read_chunk(&tx).unwrap();tx.commit().unwrap();
+            let tx=conn.unchecked_transaction().unwrap();let ready=valuation.read_chunk(&tx,i64::MAX).unwrap();tx.commit().unwrap();
             if ready {let tx=conn.unchecked_transaction().unwrap();valuation.publish(&tx).unwrap();tx.commit().unwrap();} else if !valuation.has_pending() {break;}
         }
         Ok(())

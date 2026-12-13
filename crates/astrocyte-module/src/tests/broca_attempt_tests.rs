@@ -225,7 +225,7 @@ fn chatgpt_list_value(state: &SharedState, rates: &RateCatalog, at: i64) -> Valu
             ValuationMaintenance::prepare(&tx).unwrap();
             tx.commit().unwrap();
             let mut valuation = ValuationMaintenance::default();
-            assert!(valuation.read_chunk(conn).unwrap());
+            assert!(valuation.read_chunk(conn, i64::MAX).unwrap());
             let tx = conn.unchecked_transaction().unwrap();
             assert!(valuation.publish(&tx).unwrap());
             tx.commit().unwrap();
