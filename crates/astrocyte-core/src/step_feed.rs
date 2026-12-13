@@ -72,12 +72,34 @@ pub struct RunnerStep {
     pub step: cache::StepRow,
     pub cache_write_5m: Option<u64>,
     pub cache_write_1h: Option<u64>,
+    /// The usage-feed counter names marked estimated by the runner.
+    pub estimated: Vec<String>,
     /// Reported only by the runner. Stored in feed row JSON, which the feed keeps
     /// for a day, not in the 30-day `step_evidence` table.
     pub cache_chain: Option<CacheChain>,
     /// The id the runner serves for the assistant message the step's reply
     /// was placed in, as the event sent it; `None` when the event has none.
     pub message_id: Option<String>,
+}
+
+impl RunnerStep {
+    fn estimates(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.estimated.iter().filter_map(|name| {
+            let count = match name.as_str() {
+                "input" => self.step.input,
+                "cache_read" => self.step.cache_read,
+                "cache_write" => self.step.cache_write,
+                "cache_write_5m" => self.cache_write_5m,
+                "cache_write_1h" => self.cache_write_1h,
+                "output" => cache::served_output(self.step.output, self.step.reasoning),
+                "reasoning" => self.step.reasoning,
+                _ => None,
+            };
+            // Normalization can discard a counter, for example when incomplete
+            // refusal counters make the answering attempt's usage unknown.
+            Some((name.as_str(), count?))
+        })
+    }
 }
 
 /// Whether the step extended the provider's server-side conversation chain.
@@ -249,6 +271,64 @@ fn newest_row(
     .optional()
 }
 
+fn stored_estimates(row: &Value) -> impl Iterator<Item = (&str, u64)> {
+    row["estimated"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| {
+            let name = name.as_str()?;
+            Some((name, row[name].as_u64()?))
+        })
+}
+
+/// Keep a runner estimate on the feed only when it describes the served value.
+fn carry_estimates<'a>(row: &mut Value, estimates: impl Iterator<Item = (&'a str, u64)>) -> bool {
+    let mut added = false;
+    for (name, count) in estimates {
+        if let Some(recorded) = row.get(name) {
+            if recorded.as_u64() != Some(count) {
+                continue;
+            }
+        } else {
+            // Reasoning is a breakdown of output, so never add a count that
+            // would make the two measurements contradict one another.
+            if (name == "reasoning" && row["output"].as_u64().is_some_and(|n| n < count))
+                || (name == "output" && row["reasoning"].as_u64().is_some_and(|n| n > count))
+            {
+                continue;
+            }
+            row[name] = Value::from(count);
+        }
+        let marks = row
+            .as_object_mut()
+            .expect("a feed row is an object")
+            .entry("estimated")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .expect("estimate marks are an array");
+        let mark = Value::from(name);
+        if !marks.contains(&mark) {
+            marks.push(mark);
+            added = true;
+        }
+    }
+    if added {
+        // The feed's prompt total includes any input-side estimates it serves.
+        row["prompt"] = Value::from(served_counts(row).prompt());
+    }
+    added
+}
+
+fn served_counts(row: &Value) -> cache::StepCounts {
+    let count = |name: &str| row.get(name).and_then(Value::as_u64);
+    cache::StepCounts {
+        input: count("input"),
+        cache_read: count("cache_read"),
+        cache_write: count("cache_write"),
+    }
+}
+
 const RUNNER_PREVIOUS_SQL: &str = "SELECT e.latest_feed_cursor,f.row_json FROM step_evidence e
     JOIN step_feed f ON f.feed_cursor=e.latest_feed_cursor
     WHERE e.harness=?1 AND e.session=?2 AND e.step_ref<>?3 AND e.feed_source='runner'
@@ -276,18 +356,13 @@ fn unrecorded_body(body: &str) -> rusqlite::Result<cache::UnrecordedStep> {
     let row: Value = serde_json::from_str(body).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })?;
-    let count = |name: &str| row.get(name).and_then(Value::as_u64);
     Ok(cache::UnrecordedStep {
         occurred_at_ms: row
             .get("occurred_at_ms")
             .and_then(Value::as_i64)
             .unwrap_or(0),
-        counts: cache::StepCounts {
-            input: count("input"),
-            cache_read: count("cache_read"),
-            cache_write: count("cache_write"),
-        },
-        request_body_len: count("request_body_len"),
+        counts: served_counts(&row),
+        request_body_len: row["request_body_len"].as_u64(),
     })
 }
 
@@ -328,7 +403,7 @@ fn runner_only_steps(
 
 /// Add a step a runner announced to the feed as a `runner` row, unless the
 /// same runner row is already served or a durable `file` row takes precedence.
-/// A durable row can still gain evidence or a missing cache-chain report.
+/// A durable row can still gain evidence, a missing cache-chain report or estimates.
 /// Runner row values are computed as for a recorded step of its session
 /// (see `cache_diagnostics::unrecorded_step`). Must run on the writer's
 /// connection inside a transaction or savepoint of its own; it also deletes
@@ -358,13 +433,18 @@ pub fn append_runner_step(
         .filter(|(source, _)| source == FeedSource::File.wire_name())
     {
         // The durable read can beat the bus event. Its counts remain authoritative,
-        // but the event can add the facts that explain a prompt rewrite (stored in
-        // `step_evidence`) and a cache-chain report.
+        // but the event can add facts about prompt changes, a cache-chain report or estimates.
         let mut enriched = None;
-        if let Some(chain) = &step.cache_chain {
+        if step.cache_chain.is_some() || !step.estimated.is_empty() {
             let mut row: Value = serde_json::from_str(&body).map_err(to_sql)?;
-            if row.get("cache_chain").is_none() {
-                row["cache_chain"] = serde_json::to_value(chain).map_err(to_sql)?;
+            let mut changed = carry_estimates(&mut row, step.estimates());
+            if let Some(chain) = &step.cache_chain {
+                if row.get("cache_chain").is_none() {
+                    row["cache_chain"] = serde_json::to_value(chain).map_err(to_sql)?;
+                    changed = true;
+                }
+            }
+            if changed {
                 enriched = Some(row);
             }
         }
@@ -372,7 +452,7 @@ pub fn append_runner_step(
             let body = enriched.map_or(body, |row| row.to_string());
             append_body(conn, now_ms, &body, true, old_position)?;
         } else if let Some(row) = enriched {
-            // A chain-only update leaves the stored `step_evidence` facts as they are.
+            // Feed-only updates leave the stored `step_evidence` facts as they are.
             insert_body(conn, now_ms, harness, step_ref, &row, &row.to_string())?;
         } else {
             return Ok(RunnerAppend::Superseded);
@@ -389,7 +469,9 @@ pub fn append_runner_step(
             .any(|row| row.counts.cache_read.is_some_and(|read| read > 0))
         && (!cache::CACHE_HARNESSES.contains(&harness)
             || !cache::session_reads_cache(conn, harness, session)?);
-    let served = cache::unrecorded_step(conn, harness, session, step.step.clone(), &unrecorded)?;
+    let mut served =
+        cache::unrecorded_step(conn, harness, session, step.step.clone(), &unrecorded)?;
+    served.estimated = step.estimates().map(|(name, _)| name.to_owned()).collect();
     let mut row = row_body(harness, session, FeedSource::Runner, &served, None).map_err(to_sql)?;
     row["run_id"] = Value::from(step.run_id.as_str());
     if let Some(message_id) = &step.message_id {
@@ -604,6 +686,11 @@ const NEWEST_CACHE_CHAIN_SQL: &str = "SELECT json_extract(row_json,'$.cache_chai
       AND json_extract(row_json,'$.cache_chain') IS NOT NULL
     ORDER BY feed_cursor DESC LIMIT 1";
 
+const NEWEST_ESTIMATES_SQL: &str = "SELECT
+    CASE WHEN json_type(row_json,'$.estimated')='array' THEN row_json END
+    FROM step_feed WHERE harness=?1 AND step_ref=?2
+    ORDER BY feed_cursor DESC LIMIT 1";
+
 /// Bring the feed up to date with what has been committed. Must run after
 /// the commit that recorded the steps, on the writer's connection, inside
 /// one transaction or savepoint of its own: it reads the cache cursor the
@@ -661,6 +748,14 @@ pub fn append_changes(
                 if let Some(chain) = chain {
                     row["cache_chain"] = serde_json::from_str(&chain).map_err(to_sql)?;
                 }
+            }
+            let previous: Option<Option<String>> = conn
+                .prepare_cached(NEWEST_ESTIMATES_SQL)?
+                .query_row(params![producer, step.step_ref], |row| row.get(0))
+                .optional()?;
+            if let Some(body) = previous.flatten() {
+                let previous = serde_json::from_str(&body).map_err(to_sql)?;
+                carry_estimates(&mut row, stored_estimates(&previous));
             }
             if append_body(conn, now_ms, &row.to_string(), false, None)? {
                 appended += 1;
@@ -997,6 +1092,7 @@ mod tests {
             },
             cache_write_5m: None,
             cache_write_1h: None,
+            estimated: Vec::new(),
             cache_chain: None,
             message_id: None,
         }

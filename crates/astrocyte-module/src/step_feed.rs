@@ -1216,7 +1216,7 @@ mod tests {
     }
 
     fn check_cache_chain_vectors(frames: [(&str, Vec<u8>); 2]) {
-        check_cache_chain_vector_set(
+        check_step_feed_vector_set(
             "usage-steps-cache-chain-v1",
             "ASTROCYTE_REGENERATE_CACHE_CHAIN",
             "# Usage step feed cache chain v1\n\n\
@@ -1301,7 +1301,7 @@ The ordinary test compares the samples, SHA256SUMS and this README byte for byte
             bytes.push(b'\n');
             bytes
         };
-        check_cache_chain_vector_set(
+        check_step_feed_vector_set(
             "usage-steps-cache-chain-v2",
             "ASTROCYTE_REGENERATE_CACHE_CHAIN_V2",
             "# Usage step feed cache chain v2\n\n\
@@ -1322,11 +1322,11 @@ The ordinary test compares the samples, SHA256SUMS and this README byte for byte
         );
     }
 
-    fn check_cache_chain_vector_set(
+    fn check_step_feed_vector_set<const N: usize>(
         set: &str,
         regenerate_env: &str,
         readme: &str,
-        frames: [(&str, Vec<u8>); 2],
+        frames: [(&str, Vec<u8>); N],
     ) {
         use sha2::{Digest, Sha256};
 
@@ -1358,6 +1358,209 @@ The ordinary test compares the samples, SHA256SUMS and this README byte for byte
             "README.md",
             format!("{readme}| File | SHA-256 |\n| --- | --- |\n{table}").into_bytes(),
         );
+    }
+
+    #[tokio::test]
+    async fn stopped_step_estimate_vectors_match_real_step_feed_handlers() {
+        use cortexkit_bus_naming::AccountNames;
+
+        const AT: i64 = 4_000_000_000_000;
+        const SESSION: &str = "synthetic-stopped-usage";
+        let state = test_state();
+        let params = json!({"harness": "pi", "session": SESSION});
+        let (stop, stopping) = watch::channel(false);
+        let (sent, mut notices) = mpsc::unbounded_channel();
+        let serving = tokio::spawn({
+            let state = state.clone();
+            let params = params.clone();
+            async move { subscribe(&state, params, &ByteSink(sent), stopping).await }
+        });
+        tokio::time::timeout(HANG_GUARD, async {
+            while state.step_feed().open_subscriptions() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("subscription did not open");
+
+        let names = AccountNames::derive("box_feed").unwrap();
+        for (index, (step_ref, sample)) in [
+            ("reported", "stopped_estimated"),
+            ("estimated", "stopped_estimated"),
+            ("crashed", "stopped_crash_input_estimated"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (subject, body) =
+                crate::runner_steps::test_event(&names, sample, "broca", |body| {
+                    let at = AT + i64::try_from(index).unwrap() * 100;
+                    body["harness_step_ref"] = json!(step_ref);
+                    body["step_id"] = json!(step_ref);
+                    body["attempt_id"] = json!(step_ref);
+                    body["seq"] = json!(index + 1);
+                    body["session"] = json!(SESSION);
+                    body["started_at_ms"] = json!(at);
+                    body["finished_at_ms"] = json!(at + 10);
+                    if step_ref == "reported" {
+                        body.as_object_mut().unwrap().remove("estimated");
+                        body["reasoning_tokens"] = json!(0);
+                    }
+                });
+            crate::runner_steps::admit(&state, &subject, &body);
+        }
+
+        let notice = tokio::time::timeout(HANG_GUARD, notices.recv())
+            .await
+            .expect("subscriber was not notified")
+            .unwrap();
+        stop.send(true).unwrap();
+        let outcome = tokio::time::timeout(HANG_GUARD, serving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, HandlerOutcome::Streamed));
+
+        let HandlerOutcome::Response(reply) = read_outcome(&state, params) else {
+            panic!("step feed read refused");
+        };
+        check_wire_reply(&reply);
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        let rows = reply["result"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row["source"], "runner");
+            cortexkit_usage_steps::StepRow::check_closed(row).unwrap();
+        }
+        assert_eq!(rows[0]["step_ref"], "reported");
+        assert_eq!(rows[0]["output"], 12);
+        assert_eq!(rows[0]["reasoning"], 0);
+        assert!(rows[0].get("estimated").is_none());
+        assert_eq!(rows[1]["step_ref"], "estimated");
+        assert_eq!(rows[1]["input"], 84);
+        assert_eq!(rows[1]["output"], 12);
+        assert_eq!(rows[1]["estimated"], json!(["output"]));
+        assert!(rows[1].get("reasoning").is_none());
+        assert_eq!(rows[2]["step_ref"], "crashed");
+        assert_eq!(rows[2]["input"], 64);
+        assert_eq!(rows[2]["estimated"], json!(["input"]));
+        assert!(rows[2].get("output").is_none());
+        assert!(rows[2].get("reasoning").is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&notice).unwrap(),
+            json!({"through": reply["result"]["through"]})
+        );
+
+        let mut read_bytes = serde_json::to_vec_pretty(&reply).unwrap();
+        read_bytes.push(b'\n');
+        let mut notice_bytes = notice;
+        notice_bytes.push(b'\n');
+        check_step_feed_vector_set(
+            "usage-steps-estimated-v1",
+            "ASTROCYTE_REGENERATE_STEP_ESTIMATES",
+            "# Usage step feed estimates v1\n\n\
+Synthetic samples from the `usage.steps.read` and `usage.steps.subscribe` handlers.\n\
+The read includes reported usage with measured zero reasoning, a stopped step\n\
+with estimated output and unknown hidden reasoning, and a crash with estimated\n\
+input but no output or reasoning counters. The notice carries only `through`,\n\
+the newest committed feed cursor.\n\n\
+Regenerate with `ASTROCYTE_REGENERATE_STEP_ESTIMATES=1 cargo test --workspace\n\
+--locked stopped_step_estimate_vectors_match_real_step_feed_handlers`. The ordinary\n\
+test checks the samples, SOURCE.md, SHA256SUMS and this README byte for byte. Once\n\
+shared, keep the bytes pinned and add a versioned folder for any changes.\n\n",
+            [
+                ("reply-feed-read.json", read_bytes),
+                ("notice-feed-subscribe.json", notice_bytes),
+                (
+                    "SOURCE.md",
+                    b"# Source\n\n\
+The runner inputs are the published `stopped_estimated` and\n\
+`stopped_crash_input_estimated` examples from `cortexkit-role-llm-runner` 0.10.25,\n\
+`test-vectors/llm-runner-v1/step-events.json` (commons release `52f93fbc`).\n\
+The test assigns synthetic feed identities, sequence numbers and timestamps.\n\
+The reported case uses the stopped sample's counts without `estimated` and\n\
+adds an explicit provider-reported zero for reasoning. The other cases retain\n\
+the published counters and estimate marks unchanged.\n\n\
+Astrocyte admits these inputs through the runner event reader and runs the\n\
+same handlers that serve feed reads and subscription notices. The snapshots\n\
+contain no captured account, session or provider data.\n"
+                        .to_vec(),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn stopped_step_estimates_follow_file_counts_in_both_arrival_orders() {
+        use crate::ops::{dispatch, OP_CACHE_STEPS, OP_STEPS_READ};
+        use cortexkit_bus_naming::AccountNames;
+
+        const AT: i64 = 4_000_000_000_000;
+        let names = AccountNames::derive("box_feed").unwrap();
+        for runner_first in [true, false] {
+            let state = test_state();
+            let cases = [
+                ("missing", None, 12, true),
+                ("matching", Some(12), 12, true),
+                ("different", Some(0), 0, false),
+            ];
+            let steps = cases.map(|(step_ref, output, _, _)| TestStep {
+                output,
+                occurred_at_ms: AT,
+                ..TestStep::now("stopped-usage", step_ref)
+            });
+            let record = || record_steps_for_test(&state, "pi", &steps, false).unwrap();
+            if !runner_first {
+                record();
+            }
+            for (index, step) in steps.iter().enumerate() {
+                let (subject, body) =
+                    crate::runner_steps::test_event(&names, "stopped_estimated", "broca", |body| {
+                        body["harness_step_ref"] = json!(step.step_ref);
+                        body["step_id"] = json!(step.step_ref);
+                        body["attempt_id"] = json!(step.step_ref);
+                        body["seq"] = json!(index + 1);
+                        body["session"] = json!(step.session);
+                        body["cache_write_tokens"] = json!(30);
+                        body["estimated"] = json!(["output_tokens", "cache_write_tokens"]);
+                        body["started_at_ms"] = json!(AT);
+                        body["finished_at_ms"] = json!(AT + 10);
+                    });
+                crate::runner_steps::admit(&state, &subject, &body);
+            }
+            if runner_first {
+                record();
+            }
+            let params = json!({"harness": "pi", "session": "stopped-usage"});
+            let feed = dispatch(&state, OP_STEPS_READ, params.clone()).unwrap();
+            let cache = dispatch(&state, OP_CACHE_STEPS, params).unwrap();
+            let feed = feed["rows"].as_array().unwrap();
+            let cache = cache["steps"].as_array().unwrap();
+            assert_eq!(feed.len(), cases.len());
+            assert_eq!(cache.len(), cases.len());
+            for (name, recorded, served, marked) in cases {
+                let context = format!("{name}, runner_first={runner_first}");
+                let row = feed.iter().find(|row| row["step_ref"] == name).unwrap();
+                assert_eq!(row["source"], "file", "{context}");
+                assert_eq!(row["output"], served, "{context}");
+                assert_eq!(row["cache_write"], 30, "{context}");
+                assert_eq!(row["prompt"], 140, "{context}");
+                assert_eq!(
+                    row["estimated"],
+                    if marked {
+                        json!(["output", "cache_write"])
+                    } else {
+                        json!(["cache_write"])
+                    },
+                    "{context}"
+                );
+                let durable = cache.iter().find(|row| row["step_ref"] == name).unwrap();
+                assert_eq!(durable.get("output").cloned(), recorded.map(Value::from));
+                assert_eq!(durable["prompt"], 110);
+                assert!(durable.get("cache_write").is_none());
+                assert!(durable.get("estimated").is_none());
+            }
+        }
     }
 
     #[tokio::test]

@@ -157,6 +157,9 @@ pub(crate) fn feed_step(event: StepFinished) -> Option<RunnerStep> {
         cache_write_1h: answering(event.cache_write_1h_tokens, |attempt| {
             attempt.cache_write_1h_tokens
         }),
+        estimated: cortexkit_usage_steps::live_row_estimated(
+            event.estimated.as_deref().unwrap_or_default(),
+        ),
         cache_chain: event.cache.and_then(|cache| {
             // The decoder keeps inconsistent cache facts so usage is not lost.
             // Check the chain in isolation to discard only an invalid reason.

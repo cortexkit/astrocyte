@@ -1019,11 +1019,16 @@ step with no durable record stays a live-only row with `source: "runner"`.
   are not in the feed.
 - Optional, omitted when unknown and never zero for unknown: `message_id`,
   `run_id` (runner steps), `provider`, `model`, `input`, `cache_read`, `cache_write`,
-  `cache_write_5m`, `cache_write_1h`, `output`, `reasoning`, `finish`,
+  `cache_write_5m`, `cache_write_1h`, `output`, `reasoning`, `estimated`, `finish`,
   `context_limit`, `request_body_len`, `retention`, `request_size`,
   `started_at_ms`, `finished_at_ms`, `account_ref`, `cache_ttl_ms`,
   `cache_implicit`, `cache_chain`, `warm_up`, `view_version`, `tools_digest`, `system_digest`,
   `signed_floor`, `cause`.
+- On a stopped step, `estimated` lists the counters the runner estimated; it is
+  omitted when none are estimated, and unknown counters (including hidden
+  reasoning the provider did not report) remain absent. A file row in the feed keeps
+  an estimate if its counter is missing or matches the estimate, but never
+  replaces a different recorded value or adds estimates to `usage.cache.steps`.
 - `started_at_ms` and `finished_at_ms` are the event's request start and
   completion timestamps, not a reinterpretation of `occurred_at_ms`.
   `account_ref` is the runner contract's domain-separated SHA-256 reference to
@@ -1055,7 +1060,7 @@ step with no durable record stays a live-only row with `source: "runner"`.
   feed and remains on the file row when a
   durable read replaces a runner row. It is never reconstructed from ledger
   rows, and repeated digests are interned rather than copied per feed emission.
-- `cause` is computed by `cortexkit-usage-steps` 0.2.8 for `warning`,
+- `cause` is computed by `cortexkit-usage-steps` for `warning`,
   `bust` and `full_bust`, in precedence order: `account_or_model_changed`,
   `cache_expired` (busts only), `tools_or_system_changed`, `view_changed`,
   `signed_floor_moved`, then `unexplained`. Missing facts skip comparisons.

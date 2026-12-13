@@ -893,6 +893,8 @@ pub struct CacheStep {
     pub output: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub estimated: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -978,6 +980,7 @@ fn served_step(row: StepRow, model: CacheModel, reads_cache: bool, lead: &mut Le
         cache_write: row.cache_write,
         output: served_output(row.output, row.reasoning),
         reasoning: row.reasoning,
+        estimated: Vec::new(),
         provider: row.provider,
         model: row.model,
         finish: row.finish,
