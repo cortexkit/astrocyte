@@ -265,9 +265,20 @@ fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError
     let store = open_sqlite(&descriptor)
         .map_err(|error| ModuleError::Message(format!("open store: {error:?}")))?;
     // The lease is acquired by open_sqlite before migration. No serving socket
-    // is opened until both the lease and migration have succeeded.
+    // is opened until both the lease and migration have succeeded, so a long
+    // migration delays registration; these lines let an operator tell that
+    // apart from a hang.
+    tracing::info!(target: "astrocyte", "migrating store if needed before serving");
+    let started = std::time::Instant::now();
     let outcome = astrocyte_core::store::migrate_store(&store)
         .map_err(|error| ModuleError::Message(format!("migrate: {error:?}")))?;
+    tracing::info!(
+        target: "astrocyte",
+        schema = outcome.recorded,
+        applied = outcome.applied,
+        seconds = started.elapsed().as_secs_f64(),
+        "store ready"
+    );
     refuse_store_ahead_of_binary(&outcome)?;
     SharedState::from_store(store)
         .map(Arc::new)
