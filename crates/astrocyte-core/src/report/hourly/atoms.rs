@@ -309,7 +309,7 @@ fn add_cached(
         "SELECT c.kind,c.hour_number,p.value,m.value,{}
          FROM execution_local_id k
            CROSS JOIN summary_atom_cell c INDEXED BY summary_atom_cell_atom ON c.atom_id=k.local_id
-           CROSS JOIN summary_atom_hour h USING(kind,hour_number)
+           CROSS JOIN summary_atom_hour h ON (h.kind,h.hour_number)=(c.kind,c.hour_number)
            CROSS JOIN summary_value p ON p.value_id=c.provider
            CROSS JOIN summary_value m ON m.value_id=c.model
           WHERE (k.kind,k.name)=(?1,?2) AND {CURRENT}",
