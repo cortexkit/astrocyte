@@ -674,7 +674,17 @@ pub const RATE_ROLES: [&str; 11] = [
 ];
 
 /// Non-token units have explicit denominators rather than an implied million.
-pub const RATE_UNITS: [&str; 5] = ["second", "character", "image", "request", "result"];
+pub const RATE_UNITS: [&str; 9] = [
+    "second",
+    "character",
+    "utf8_byte",
+    "utf16_unit",
+    "image",
+    "megapixel",
+    "video",
+    "request",
+    "result",
+];
 
 /// Mode names a request record uses for ordinary (non-premium) service. A
 /// request stated in one of these prices at the unconditional `rate.<role>`.
@@ -1341,7 +1351,11 @@ mod tests {
             "rate.cached_input_audio",
             "rate.input_audio.per_second",
             "rate.input.per_character",
+            "rate.input.per_utf8_byte",
+            "rate.input.per_utf16_unit",
             "rate.output.per_image.size.1024x1024.quality.high",
+            "rate.output_image.per_megapixel",
+            "rate.output_video.per_video.resolution.720p",
             "rate.request.per_request",
             "rate.output.per_result",
         ] {
@@ -1354,6 +1368,7 @@ mod tests {
         for key in [
             "rate.input.per_minute",
             "rate.input.per_token",
+            "rate.output_video.per_frame",
             "rate.request",
             "rate.request.per_second",
             "rate.input.per_request",

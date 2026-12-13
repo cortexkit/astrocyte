@@ -693,8 +693,8 @@ pub(crate) fn rates_from_snapshot(snapshot: &CatalogSnapshot) -> ModelResolution
                 reason: RATE_FACT_UNRECOGNIZED.into(),
             };
         };
-        // Subscription reference value counts only tokens. Duration, image
-        // and request prices must neither replace token rates nor fail a day.
+        // Subscription reference value counts only tokens. Unit prices
+        // must neither replace token rates nor fail a day.
         if parsed.unit.is_some() {
             continue;
         }

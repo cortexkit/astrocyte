@@ -697,7 +697,11 @@ A tier rule must name the same-tier input key, and lifetime-tagged writes still
 require a matching lifetime price.
 
 Unit rates use `rate.<role>.per_<unit>` followed by zero or more selector/value
-pairs. The closed unit list is `second`, `character`, `image`, `request`, and `result`
+pairs. The closed unit list is `second`, `character`, `utf8_byte` (text bytes,
+as in `rate.input.per_utf8_byte`), `utf16_unit` (UTF-16 code units, as in
+`rate.input.per_utf16_unit`), `image`, `megapixel` (output megapixels, as in
+`rate.output_image.per_megapixel`), `video` (a generated video, as in
+`rate.output_video.per_video`), `request`, and `result`
 (a search engine's results, as in `rate.output.per_result`).
 Request billing uses only `rate.request.per_request`. Selector names cannot repeat.
 A unit measurement matches both role and unit, and every stated selector must
@@ -713,7 +717,8 @@ Every priced unit rate needs a positive `per` denominator. The `increment` and
 established `none`, and a `quantum` or `minimum` quantity. A quantum rounds usage
 up to its next multiple; a minimum then raises the resulting quantity if needed.
 Unknown and none leave that quantity unchanged. Quantity rules use exact decimal
-arithmetic, including fractional seconds, before the amount is calculated as
+arithmetic, including fractional quantities such as seconds and megapixels,
+before the amount is calculated as
 quantity times rate divided by the denominator through the single money rounding
 site.
 

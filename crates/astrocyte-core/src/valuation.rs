@@ -106,8 +106,8 @@ impl Unvalued {
             .ok_or(MoneyError::OutOfRange)?;
         let count = self.by_reason.entry(reason).or_default();
         *count = count.checked_add(1).ok_or(MoneyError::OutOfRange)?;
-        // Only token* units contribute to unvalued.tokens. Seconds, characters,
-        // images and requests still count as measurements, never as tokens.
+        // Only token* units contribute to unvalued.tokens. Other units
+        // still count as measurements, never as tokens.
         if unit.starts_with("token") {
             self.tokens = self
                 .tokens

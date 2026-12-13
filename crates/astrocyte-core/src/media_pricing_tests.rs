@@ -502,3 +502,283 @@ fn media_conflicting_mode_aliases_preserve_facts_and_price_neither_rate() {
         }
     }
 }
+fn media_unit_record(
+    conn: &mut Connection,
+    id: &str,
+    role: &str,
+    unit: &str,
+    quantity: &str,
+    selectors: Value,
+) -> String {
+    let wire = json!({"record_id":id,"principal":"person-a","job_id":"job-1","provider":"provider","model":"model","charge_basis":"vendor","auth_method":"api_key","started_at_ms":700,"finished_at_ms":800,"status":"done","selectors":selectors,"measurements":[{"role":role,"unit":unit,"quantity":quantity,"measure":"billed","source":"vendor_reply"}]});
+    let record = serde_json::from_value(wire).unwrap();
+    let (request, facts) = crate::media::map_record(&record).unwrap().unwrap();
+    let tx = conn.transaction().unwrap();
+    let event_id = crate::ingest::record_media_event_in_tx(&tx, &request, &facts, 900)
+        .unwrap()
+        .event_id;
+    tx.commit().unwrap();
+    event_id
+}
+
+fn media_unpriced_head(conn: &Connection) -> (String, Value) {
+    let (reason, entry): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT unpriced_reason,catalog_entry FROM priced_charge",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    (
+        reason.unwrap(),
+        serde_json::from_str(&entry.unwrap()).unwrap(),
+    )
+}
+/// A Wan-like video record prices at its exact resolution key, and a record
+/// stating an unserved resolution stays unpriced instead of falling back to
+/// another resolution or the base rate.
+#[test]
+fn media_video_per_video_resolution_selects_exact_key_without_fallback() {
+    let mut rate_720p =
+        unit_billing_rate(Some(1), json!({"kind":"none"}), json!({"kind":"none"}));
+    rate_720p["units"] = json!(500_000_000);
+    let mut rate_1080p = rate_720p.clone();
+    rate_1080p["units"] = json!(1_000_000_000);
+    let both = client(FakeCatalog::new(BTreeMap::from([
+        (
+            "rate.output_video.per_video.resolution.720p".into(),
+            rate_720p.clone(),
+        ),
+        (
+            "rate.output_video.per_video.resolution.1080p".into(),
+            rate_1080p,
+        ),
+    ])));
+    let mut conn_720p = conn();
+    let id_720p = media_unit_record(
+        &mut conn_720p,
+        "wan-720p",
+        "output_video",
+        "video",
+        "1",
+        json!({"resolution":"720p"}),
+    );
+    reprice_event(&mut conn_720p, &id_720p, &both, 1_000, PricingOrigin::PricingPass).unwrap();
+    let (charge, entry) = unit_billing_stored(&conn_720p);
+    assert_eq!(charge, Some(500_000_000));
+    assert_eq!(
+        entry["fact_key"],
+        "rate.output_video.per_video.resolution.720p"
+    );
+
+    // The same 1080p record against a catalog serving only the 720p price and
+    // the base rate is unpriced: neither sibling nor base may stand in.
+    let mut base = rate_720p.clone();
+    base["units"] = json!(250_000_000);
+    let without_1080p = client(FakeCatalog::new(BTreeMap::from([
+        ("rate.output_video.per_video".into(), base),
+        (
+            "rate.output_video.per_video.resolution.720p".into(),
+            rate_720p,
+        ),
+    ])));
+    let mut conn_1080p = conn();
+    let id_1080p = media_unit_record(
+        &mut conn_1080p,
+        "wan-1080p",
+        "output_video",
+        "video",
+        "1",
+        json!({"resolution":"1080p"}),
+    );
+    reprice_event(
+        &mut conn_1080p,
+        &id_1080p,
+        &without_1080p,
+        1_000,
+        PricingOrigin::PricingPass,
+    )
+    .unwrap();
+    let (reason, entry) = media_unpriced_head(&conn_1080p);
+    assert_eq!(reason, "no_rate");
+    assert_eq!(
+        entry["fact_key"],
+        "rate.output_video.per_video.resolution.1080p"
+    );
+    assert_eq!(entry["state"], "absent");
+}
+/// Megapixels can be fractional. 2.36 megapixels at $0.05 each prices exactly
+/// through the decimal path and the single money rounding site.
+#[test]
+fn media_megapixel_fractional_quantity_prices_exactly() {
+    let mut per_megapixel =
+        unit_billing_rate(Some(1), json!({"kind":"none"}), json!({"kind":"none"}));
+    per_megapixel["units"] = json!(50_000_000);
+    let catalog = client(FakeCatalog::new(BTreeMap::from([(
+        "rate.output_image.per_megapixel".into(),
+        per_megapixel,
+    )])));
+    let mut conn = conn();
+    let id = media_unit_record(
+        &mut conn,
+        "mp",
+        "output_image",
+        "megapixel",
+        "2.36",
+        json!({}),
+    );
+    reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
+    let (charge, entry) = unit_billing_stored(&conn);
+    assert_eq!(charge, Some(118_000_000));
+    assert_eq!(entry["fact_key"], "rate.output_image.per_megapixel");
+    assert_eq!(entry["raw_quantity"], json!({"units":236,"exponent":-2}));
+    assert_eq!(
+        entry["priced_quantity"],
+        json!({"units":236,"exponent":-2})
+    );
+}
+
+/// An unknown unit is refused at the catalog boundary, never priced.
+#[test]
+fn unknown_per_frame_unit_is_still_refused() {
+    assert!(crate::catalog_client::parse_rate_key("rate.output_video.per_frame").is_err());
+    assert!(
+        crate::catalog_client::parse_rate_key("rate.output_video.per_frame.resolution.720p")
+            .is_err()
+    );
+    let facts = BTreeMap::from([("rate.output_video.per_frame".into(), rate(1_000))]);
+    let lookup = client(FakeCatalog::new(facts)).get("provider", "model", 700);
+    assert!(matches!(
+        lookup,
+        Err(crate::catalog_client::CatalogClientError::UnrecognizedRateFact { .. })
+    ));
+}
+/// A FLUX-like image record prices at its resolution-qualified per-image key.
+#[test]
+fn media_image_per_image_with_resolution_selector_prices() {
+    let mut variant =
+        unit_billing_rate(Some(1), json!({"kind":"none"}), json!({"kind":"none"}));
+    variant["units"] = json!(60_000_000);
+    let mut base = variant.clone();
+    base["units"] = json!(30_000_000);
+    let catalog = client(FakeCatalog::new(BTreeMap::from([
+        ("rate.output_image.per_image".into(), base),
+        (
+            "rate.output_image.per_image.resolution.1_5k".into(),
+            variant,
+        ),
+    ])));
+    let mut conn = conn();
+    let id = media_unit_record(
+        &mut conn,
+        "flux",
+        "output_image",
+        "image",
+        "2",
+        json!({"resolution":"1_5k"}),
+    );
+    reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
+    let (charge, entry) = unit_billing_stored(&conn);
+    assert_eq!(charge, Some(120_000_000));
+    assert_eq!(
+        entry["fact_key"],
+        "rate.output_image.per_image.resolution.1_5k"
+    );
+}
+
+/// A Kling-like video record prices its seconds at the audio-qualified key,
+/// proving an existing unit works with a new selector name.
+#[test]
+fn media_video_per_second_with_audio_selector_prices() {
+    let mut variant =
+        unit_billing_rate(Some(60), json!({"kind":"none"}), json!({"kind":"none"}));
+    variant["units"] = json!(9_000_000);
+    let mut base = variant.clone();
+    base["units"] = json!(4_500_000);
+    let catalog = client(FakeCatalog::new(BTreeMap::from([
+        ("rate.output_video.per_second".into(), base),
+        ("rate.output_video.per_second.audio.on".into(), variant),
+    ])));
+    let mut conn = conn();
+    let id = media_unit_record(
+        &mut conn,
+        "kling",
+        "output_video",
+        "second",
+        "60",
+        json!({"audio":"on"}),
+    );
+    reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
+    let (charge, entry) = unit_billing_stored(&conn);
+    assert_eq!(charge, Some(9_000_000));
+    assert_eq!(entry["fact_key"], "rate.output_video.per_second.audio.on");
+}
+/// Fish Audio-like text prices per UTF-8 byte: 500 bytes at $0.02 per 1,000.
+#[test]
+fn media_text_per_utf8_byte_prices() {
+    let mut per_byte =
+        unit_billing_rate(Some(1_000), json!({"kind":"none"}), json!({"kind":"none"}));
+    per_byte["units"] = json!(20_000_000);
+    let catalog = client(FakeCatalog::new(BTreeMap::from([(
+        "rate.input.per_utf8_byte".into(),
+        per_byte,
+    )])));
+    let mut conn = conn();
+    let id = media_unit_record(
+        &mut conn,
+        "fish",
+        "input",
+        "utf8_byte",
+        "500",
+        json!({}),
+    );
+    reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
+    let (charge, entry) = unit_billing_stored(&conn);
+    assert_eq!(charge, Some(10_000_000));
+    assert_eq!(entry["fact_key"], "rate.input.per_utf8_byte");
+}
+
+/// Inworld-like text prices per UTF-16 code unit: 250 units at $0.01 per 100.
+#[test]
+fn media_text_per_utf16_unit_prices() {
+    let mut per_unit =
+        unit_billing_rate(Some(100), json!({"kind":"none"}), json!({"kind":"none"}));
+    per_unit["units"] = json!(1_000_000);
+    let catalog = client(FakeCatalog::new(BTreeMap::from([(
+        "rate.input.per_utf16_unit".into(),
+        per_unit,
+    )])));
+    let mut conn = conn();
+    let id = media_unit_record(
+        &mut conn,
+        "inworld",
+        "input",
+        "utf16_unit",
+        "250",
+        json!({}),
+    );
+    reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
+    let (charge, entry) = unit_billing_stored(&conn);
+    assert_eq!(charge, Some(2_500_000));
+    assert_eq!(entry["fact_key"], "rate.input.per_utf16_unit");
+}
+
+/// One unit never prices at another's rate: a character count against only a
+/// UTF-8-byte price stays unpriced.
+#[test]
+fn character_record_never_prices_at_utf8_byte_rate() {
+    let mut per_byte =
+        unit_billing_rate(Some(1_000), json!({"kind":"none"}), json!({"kind":"none"}));
+    per_byte["units"] = json!(20_000_000);
+    let catalog = client(FakeCatalog::new(BTreeMap::from([(
+        "rate.input.per_utf8_byte".into(),
+        per_byte,
+    )])));
+    let mut conn = conn();
+    let id = media_unit_record(&mut conn, "chars", "input", "character", "10", json!({}));
+    reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
+    let (reason, entry) = media_unpriced_head(&conn);
+    assert_eq!(reason, "no_rate");
+    assert_eq!(entry["fact_key"], "rate.input.per_character");
+    assert_eq!(entry["state"], "absent");
+}
