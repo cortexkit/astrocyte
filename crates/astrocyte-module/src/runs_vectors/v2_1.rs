@@ -216,7 +216,7 @@ fn publish_figures(state: &SharedState) {
             let mut valuation = ValuationMaintenance::default();
             loop {
                 assert!(Instant::now() < deadline, "Runs valuation did not drain");
-                if valuation.read_chunk(conn).unwrap() {
+                if valuation.read_chunk(conn, i64::MAX).unwrap() {
                     let tx = conn.unchecked_transaction().unwrap();
                     assert!(valuation.publish(&tx).unwrap());
                     tx.commit().unwrap();
