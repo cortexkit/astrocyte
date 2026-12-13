@@ -150,7 +150,11 @@ fn runs_v2_generated_store_sizes() {
             let run = format!("run-{:032x}", u64::try_from(i).unwrap() * 1_844_674_407_371);
             let job = format!("job-{:032x}", u64::try_from(i).unwrap() * 732_783_497_123);
             let project = if i % 4 == 0 { "project-a" } else { "project-b" };
-            facts.extend([run_fact(&run, project, &job), job_fact(&job, project)]);
+            let mut job_fact = job_fact(&job, project);
+            if i % 2 == 0 {
+                job_fact["task"] = json!("prefrontal.mason");
+            }
+            facts.extend([run_fact(&run, project, &job), job_fact]);
             let at = i64::from(i % 360) * HOUR_MS + 10_000;
             lifecycle(&mut conn, &run, at, at + 500);
             for j in 0..8 {
@@ -164,7 +168,7 @@ fn runs_v2_generated_store_sizes() {
                     flow: None,
                     units: 10_000 + i64::from(i) + j,
                     cost: Some(19_000 + j),
-                    plan: i % 20 == 0,
+                    plan: i % 10 != 0,
                 }
                 .record(&mut conn);
             }
@@ -180,6 +184,112 @@ fn runs_v2_generated_store_sizes() {
     drain_atoms(&conn);
     drain(&mut conn);
     super::super::copy_bench::runs_size_report(&conn);
+    allocation_index_comparison(&conn);
+}
+
+fn allocation_index_comparison(conn: &Connection) {
+    use std::{hint::black_box, time::Instant};
+
+    const THROUGH: i64 = 16 * DAY_MS;
+    const ITERATIONS: usize = 41;
+    const COVERING: &str = "CREATE INDEX valuation_fee_weights ON
+        valuation_cell(kind,hour_number,plan,plan_account,plan_record,list_numerator)
+        WHERE plan_record IS NOT NULL";
+    let measure = |label, indexed| {
+        use crate::report::hourly::valuation::execution::{Valuer, DAY_WEIGHT_ROWS};
+
+        let query_plan: String = conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {DAY_WEIGHT_ROWS}"),
+                [0, 24],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert_eq!(
+            query_plan.contains("valuation_fee_weights"),
+            indexed,
+            "{query_plan}"
+        );
+        println!("Runs allocation, {label}: {query_plan}");
+        let allocate = || {
+            let mut valuer = Valuer::new(conn, THROUGH).unwrap();
+            valuer.allocation(0, THROUGH).unwrap()
+        };
+        let result = format!("{:?}", allocate());
+        let mut elapsed = Vec::new();
+        for _ in 0..ITERATIONS {
+            let started = Instant::now();
+            black_box(allocate());
+            elapsed.push(started.elapsed());
+        }
+        elapsed.sort_unstable();
+        println!(
+            "Runs allocation, {label}: median {:?} of {ITERATIONS} warm 16-day reads",
+            elapsed[ITERATIONS / 2]
+        );
+        result
+    };
+    conn.execute_batch(COVERING).unwrap();
+    let covering = measure("covering index", true);
+    conn.execute_batch("DROP INDEX valuation_fee_weights")
+        .unwrap();
+    let without = measure("no fee index", false);
+    assert_eq!(covering, without);
+}
+
+#[test]
+fn runs_v2_zero_fee_weight_keeps_pending_membership_without_a_weight_row() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_234_567);
+    plan(&conn, PlanLedger::Account, "provider", "pool", 0, None);
+    lifecycle(&mut conn, "run", NOW, NOW + 100);
+    for (name, units, cost, plan) in [
+        ("covered-zero", 0, None, true),
+        ("metered", 100, Some(17), false),
+    ] {
+        Usage {
+            name,
+            at: NOW + 10,
+            producer: "broca",
+            runner: Some("broca"),
+            run: Some("run"),
+            flow: None,
+            units,
+            cost,
+            plan,
+        }
+        .record(&mut conn);
+    }
+    project(&mut conn);
+    let filter = json!({"runner":[{"runner":"broca"}]});
+    let uncached = runs(&conn, NOW, NOW + DAY_MS, &filter, false);
+    assert_eq!(
+        uncached["rows"][0]["range"]["deduced"],
+        json!({"currency":"USD","nanos":17,"pending_days":1})
+    );
+    assert_eq!(
+        uncached["totals"]["deduced"],
+        uncached["rows"][0]["range"]["deduced"]
+    );
+
+    summaries(&mut conn);
+    drain_atoms(&conn);
+    drain(&mut conn);
+    let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM runs_extra_weight"), 0);
+    assert_eq!(count("SELECT count(*) FROM runs_extra"), 0);
+    for (table, expected) in [
+        ("valuation_run_cell", 1),
+        ("valuation_run_day", 2),
+        ("valuation_run_hour_global", 1),
+    ] {
+        assert_eq!(count(&format!("SELECT count(*) FROM {table} WHERE weight_member IS NOT NULL AND weight_hi=0 AND weight_lo=0")), expected, "{table}");
+    }
+    assert_eq!(uncached, runs(&conn, NOW, NOW + DAY_MS, &filter, false));
+    assert_eq!(
+        uncached["totals"]["deduced"],
+        runs(&conn, NOW, NOW + HOUR_MS, &filter, false)["totals"]["deduced"]
+    );
 }
 
 #[test]

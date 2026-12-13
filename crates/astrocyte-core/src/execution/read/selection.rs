@@ -3,12 +3,20 @@ use crate::execution::status::TERMINALS;
 use crate::store::read_sql_integer;
 use std::fmt::Write as _;
 
+const KEY_LOOKUP: &str = "execution_local_id k CROSS JOIN execution e ON e.execution_id=k.local_id";
+const LIST_LOOKUP: &str =
+    "execution e CROSS JOIN execution_local_id k ON k.local_id=e.execution_id";
+
 fn running_sql(run_cutoff: u8, job_cutoff: u8) -> String {
     let runs = GoverningInput::Runs;
     let jobs = GoverningInput::Prefrontal;
     format!(
-        "(CASE e.governing_input WHEN '{}' THEN e.start_source='{}' AND e.last_activity_ms>=?{run_cutoff}
-        WHEN '{}' THEN e.start_source='{}' AND e.last_activity_ms>=?{job_cutoff} ELSE 0 END) IS TRUE",
+        "(CASE e.governing_input
+        WHEN (SELECT value_id FROM summary_value WHERE value='{}')
+        THEN e.start_source=(SELECT value_id FROM summary_value WHERE value='{}') AND e.last_activity_ms>=?{run_cutoff}
+        WHEN (SELECT value_id FROM summary_value WHERE value='{}')
+        THEN e.start_source=(SELECT value_id FROM summary_value WHERE value='{}') AND e.last_activity_ms>=?{job_cutoff}
+        ELSE 0 END) IS TRUE",
         runs.as_str(),
         runs.required_start(),
         jobs.as_str(),
@@ -25,11 +33,16 @@ fn status_sql(running: &str) -> String {
     for (input, status, words) in TERMINALS {
         sql.push_str(" WHEN ");
         if let Some(input) = input {
-            write!(sql, "e.governing_input='{}' AND ", input.as_str()).unwrap();
+            write!(
+                sql,
+                "e.governing_input=(SELECT value_id FROM summary_value WHERE value='{}') AND ",
+                input.as_str()
+            )
+            .unwrap();
         }
         write!(
             sql,
-            "e.terminal IN ('{}') THEN '{}'",
+            "e.terminal IN (SELECT value_id FROM summary_value WHERE value IN ('{}')) THEN '{}'",
             words.join("','"),
             status.as_str()
         )
@@ -86,8 +99,9 @@ impl Query {
             filter.push_str(&format!(
                 " OR (NOT e.ended AND {running} AND e.last_call_ms>=?1 AND (
                 e.last_call_ms<?2 OR e.first_call_ms>=?1 OR EXISTS (
-                    SELECT 1 FROM execution_atom a CROSS JOIN execution_call_atom c
-                    WHERE (a.kind,a.id)=(e.kind,e.id) AND c.atom=a.runner||':'||a.atom
+                    SELECT 1 FROM execution_atom a CROSS JOIN execution_local_id k ON k.local_id=a.atom_id
+                    CROSS JOIN execution_call_atom c
+                    WHERE a.execution_id=e.execution_id AND c.atom=k.kind||':'||k.name
                     AND c.occurred_at_ms>=?1 AND c.occurred_at_ms<?2)))"
             ));
         }
@@ -107,7 +121,7 @@ impl Query {
         // The caller already has an in-range call or hour cell for the owner.
         // Only the execution's attribution, status and runner filters remain.
         format!(
-            "SELECT e.kind,e.id FROM execution e WHERE {}",
+            "SELECT e.execution_id FROM execution e WHERE {}",
             self.owner_filter
         )
     }
@@ -116,7 +130,7 @@ impl Query {
         // The extra bounds only prune owners for which a call in the clipped
         // hours is impossible. A late billed call extends both activity and
         // the first/last call coordinates, independently of the recorded end.
-        format!("SELECT e.kind,e.id FROM execution e INDEXED BY execution_range_activity
+        format!("SELECT e.execution_id FROM execution e INDEXED BY execution_range_activity
             WHERE {} AND e.last_activity_ms>=?
             AND min(e.sort_start_ms,coalesce(e.started_at_ms,e.sort_start_ms),coalesce(e.first_call_ms,e.sort_start_ms))<?",
             self.owner_filter)
@@ -148,17 +162,24 @@ impl Query {
         n: usize,
     ) -> Result<Vec<Candidate>, ReportError> {
         let mut params = self.params.clone();
-        let mut sql = format!("{} {}", candidate_sql(&self.status), self.filter);
+        let mut sql = format!(
+            "{} {}",
+            candidate_sql(&self.status, LIST_LOOKUP),
+            self.filter
+        );
         if let Some(after) = after {
             let (kind, id) = after.key.storage_parts();
-            sql.push_str(" AND (e.sort_start_ms,e.kind,e.id)<(?,?,?)");
+            // The timestamp bound can seek the execution index without joining the key.
+            sql.push_str(" AND e.sort_start_ms<=? AND (e.sort_start_ms,k.kind,k.name)<(?,?,?)");
             params.extend([
+                after.sort_start_ms.into(),
                 after.sort_start_ms.into(),
                 Value::Text(kind.into()),
                 Value::Text(id.into()),
             ]);
         }
-        sql.push_str(" ORDER BY e.sort_start_ms DESC,e.kind DESC,e.id DESC LIMIT ?");
+        // Local IDs reflect insertion order, not the public key's tie-break.
+        sql.push_str(" ORDER BY e.sort_start_ms DESC,k.kind DESC,k.name DESC LIMIT ?");
         params.push(
             i64::try_from(n + 1)
                 .map_err(|_| ReportError::Arithmetic)?
@@ -180,8 +201,8 @@ impl Query {
     ) -> Result<Option<Candidate>, ReportError> {
         let (kind, id) = id.storage_parts();
         let mut stmt = conn.prepare_cached(&format!(
-            "{} {} AND (e.kind,e.id)=(?,?)",
-            candidate_sql(&self.status),
+            "{} {} AND (k.kind,k.name)=(?,?)",
+            candidate_sql(&self.status, KEY_LOOKUP),
             self.filter
         ))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(
@@ -194,10 +215,22 @@ impl Query {
     }
 }
 
-fn candidate_sql(status: &str) -> String {
-    format!("SELECT e.kind,e.id,e.sort_start_ms,e.started_at_ms,e.start_source,e.ended_at_ms,
-        {status},e.terminal,e.error_class,e.title,e.alfonso,e.parent_alfonso,e.workload,e.task,e.project_id,e.workspace
-        FROM execution e")
+fn candidate_sql(status: &str, from: &str) -> String {
+    let columns = [
+        "start_source",
+        "terminal",
+        "alfonso",
+        "parent_alfonso",
+        "workload",
+        "task",
+        "project_id",
+        "workspace",
+    ]
+    .map(|column| format!("(SELECT value FROM summary_value WHERE value_id=e.{column})"));
+    let [start, terminal, alfonso, parent, workload, task, project, workspace] = columns;
+    format!("SELECT k.kind,k.name,e.sort_start_ms,e.started_at_ms,{start},e.ended_at_ms,
+        {status},{terminal},e.error_class,e.title,{alfonso},{parent},{workload},{task},{project},{workspace}
+        FROM {from}")
 }
 
 pub(super) fn lookup_whole(
@@ -208,8 +241,8 @@ pub(super) fn lookup_whole(
     let (kind, id) = id.storage_parts();
     let status = status_sql(&running_sql(3, 4));
     let mut stmt = conn.prepare_cached(&format!(
-        "{} WHERE (e.kind,e.id)=(?1,?2)",
-        candidate_sql(&status)
+        "{} WHERE (k.kind,k.name)=(?1,?2)",
+        candidate_sql(&status, KEY_LOOKUP)
     ))?;
     let mut rows = stmt.query(params![
         kind,
@@ -258,6 +291,11 @@ mod tests {
     #[test]
     fn runs_v2_sql_status_matches_scalar_derivation() {
         let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE summary_value(value_id INTEGER PRIMARY KEY, value TEXT UNIQUE)",
+        )
+        .unwrap();
+        let intern = |text| crate::report::hourly::intern_summary_value(&conn, text).unwrap();
         let status = status_sql(&running_sql(4, 5));
         let mut stmt = conn
             .prepare(&format!(
@@ -282,14 +320,14 @@ mod tests {
                                 let actual: String = stmt
                                     .query_row(
                                         params![
-                                            input.as_str(),
-                                            start_source,
+                                            intern(input.as_str()),
+                                            intern(start_source),
                                             ended,
                                             clock.first_running_activity_ms(GoverningInput::Runs),
                                             clock.first_running_activity_ms(
                                                 GoverningInput::Prefrontal
                                             ),
-                                            terminal,
+                                            terminal.map(intern),
                                             activity
                                         ],
                                         |row| row.get(0),

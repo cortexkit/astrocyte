@@ -530,7 +530,10 @@ fn thalamus_stopped_payer_call_keeps_estimates_and_links_to_execution() {
         [format!("{}:{turn}:{run}", text(&row, "step_ref"))]
     );
     assert_eq!(
-        replay.column("SELECT id FROM execution WHERE kind='thalamus'"),
+        replay.column(
+            "SELECT k.name FROM execution e JOIN execution_local_id k ON k.local_id=e.execution_id
+                       WHERE k.kind='thalamus'"
+        ),
         [turn]
     );
 }

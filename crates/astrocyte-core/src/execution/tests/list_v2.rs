@@ -35,6 +35,20 @@ fn ids(reply: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn runs_list_v2_cursor_breaks_timestamp_ties_by_wire_key_not_insertion_order() {
+    let conn = test_support::conn();
+    for id in ["a", "z", "m"] {
+        record(&conn, id, id, "session", Kind::Started, 50);
+    }
+    facts(&conn, vec![job_fact("own", "job", None)]);
+    let first = list(&conn, json!({}), Value::Null, 2);
+    assert_eq!(ids(&first), ["job", "z"]);
+    let next = list(&conn, json!({}), first["next"].clone(), 2);
+    assert_eq!(ids(&next), ["m", "a"]);
+    assert!(next.get("next").is_none());
+}
+
+#[test]
 fn runs_list_v2_walk_reports_both_late_members_in_both_input_orders() {
     for job_first in [true, false] {
         let conn = test_support::conn();
@@ -357,8 +371,8 @@ fn runs_list_v2_live_store_copy() {
         !has_pending(&conn).unwrap(),
         "finish projecting the disposable copy before measuring"
     );
-    let project: String = conn.query_row("SELECT project_id FROM execution WHERE project_id IS NOT NULL
-        AND sort_start_ms>=?1 AND sort_start_ms<?2 GROUP BY project_id ORDER BY count(*) DESC,project_id LIMIT 1",
+    let project: String = conn.query_row("SELECT d.value FROM execution e JOIN summary_value d ON d.value_id=e.project_id
+        WHERE e.sort_start_ms>=?1 AND e.sort_start_ms<?2 GROUP BY e.project_id ORDER BY count(*) DESC,d.value LIMIT 1",
         params![to - 30 * DAY, to], |r| r.get(0)).expect("the copy must have a recent attributed execution");
     let now = i64::try_from(
         SystemTime::now()

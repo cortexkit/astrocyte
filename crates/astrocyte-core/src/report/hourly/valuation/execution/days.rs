@@ -19,9 +19,8 @@ pub(in crate::report::hourly::valuation) fn queue_hour(
         return Ok(());
     }
     for select in [
-        "SELECT DISTINCT c.day,k.local_id,0 FROM valuation_run_cell_day c
+        "SELECT DISTINCT c.day,a.execution_id,0 FROM valuation_run_cell_day c
             CROSS JOIN execution_atom a ON a.atom_id=c.owner_id
-            CROSS JOIN execution_local_id k ON (k.kind,k.name)=(a.kind,a.id)
             WHERE c.hour_number=?1",
         "SELECT DISTINCT day,owner_id,attribution FROM valuation_run_cell_day
             WHERE hour_number=?1 AND owner_id<0",
@@ -215,12 +214,9 @@ fn read_key(conn: &Connection, key: &Key) -> Result<Built, ReportError> {
             )
         }
         _ => {
-            args.extend([
-                rusqlite::types::Value::Text(key.kind.clone()),
-                rusqlite::types::Value::Text(key.id.clone()),
-            ]);
+            args.push(key.owner.into());
             ("execution_atom ea INDEXED BY execution_atom_owner CROSS JOIN valuation_run_cell c INDEXED BY valuation_run_cell_owner
-              ON c.owner_id=ea.atom_id", " AND c.owner_id>0 AND (ea.kind,ea.id)=(?3,?4)")
+              ON c.owner_id=ea.atom_id", " AND c.owner_id>0 AND ea.execution_id=?3")
         }
     };
     let mut stmt = conn.prepare_cached(&format!(

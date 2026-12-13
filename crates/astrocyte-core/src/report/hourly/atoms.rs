@@ -3,6 +3,10 @@ use super::*;
 use crate::execution::{local_id, Identity};
 use rusqlite::types::Value;
 
+const MEMBER_ATOMS: &str = "SELECT k.kind,k.name FROM execution_local_id owner
+    CROSS JOIN execution_atom a ON a.execution_id=owner.local_id
+    CROSS JOIN execution_local_id k ON k.local_id=a.atom_id WHERE (owner.kind,owner.name)=(?1,?2)";
+
 const MODEL: [Grouping; 2] = [Grouping::Provider, Grouping::Model];
 type Model = (Option<String>, Option<String>);
 pub(super) type Cells = BTreeMap<(String, Model), Figures>;
@@ -383,8 +387,7 @@ pub(crate) fn call_times(
     identity: &Identity,
 ) -> Result<BTreeMap<i64, Option<i64>>, ReportError> {
     let (kind, id) = identity.storage_parts();
-    let mut stmt =
-        conn.prepare_cached("SELECT runner,atom FROM execution_atom WHERE kind=?1 AND id=?2")?;
+    let mut stmt = conn.prepare_cached(MEMBER_ATOMS)?;
     let mut members = stmt.query(params![kind, id])?;
     let mut result = BTreeMap::new();
     while let Some(member) = members.next()? {
@@ -426,8 +429,7 @@ pub fn figures(
         |row| row.get(0),
     )?;
     let (kind, id) = identity.storage_parts();
-    let mut stmt =
-        conn.prepare_cached("SELECT runner,atom FROM execution_atom WHERE kind=?1 AND id=?2")?;
+    let mut stmt = conn.prepare_cached(MEMBER_ATOMS)?;
     let mut members = stmt.query(params![kind, id])?;
     while let Some(member) = members.next()? {
         let runner = required_text_column(member, 0)?;

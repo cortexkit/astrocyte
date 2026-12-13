@@ -582,8 +582,11 @@ async fn execution_status_tick_tracks_run_stream_expiry_idle_recovery_and_activi
         let derived = state
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT start_source,ended,terminal,last_activity_ms FROM execution
-                     WHERE kind='broca'",
+                    "SELECT source.value,e.ended,terminal.value,e.last_activity_ms FROM execution e
+                     JOIN execution_local_id k ON k.local_id=e.execution_id
+                     JOIN summary_value source ON source.value_id=e.start_source
+                     LEFT JOIN summary_value terminal ON terminal.value_id=e.terminal
+                     WHERE k.kind='broca'",
                     [],
                     |row| {
                         let source: String = row.get(0)?;

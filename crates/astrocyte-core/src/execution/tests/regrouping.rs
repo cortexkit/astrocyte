@@ -13,7 +13,7 @@ fn page(conn: &Connection, after: Option<&SortPair>) -> Vec<SortPair> {
         None => ("", &[]),
     };
     conn.prepare(&format!(
-        "SELECT sort_start_ms,kind,id FROM execution {filter} {order}"
+        "{DECODED} SELECT sort_start_ms,kind,id FROM execution {filter} {order}"
     ))
     .unwrap()
     .query_map(params, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))

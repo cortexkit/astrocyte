@@ -146,7 +146,8 @@ impl StatusSnapshot {
 const CHANGED_STATUS: &str = "SELECT EXISTS (
     SELECT 1 FROM execution INDEXED BY execution_last_activity
     WHERE ended=0 AND last_activity_ms BETWEEN ?1 AND ?2
-      AND governing_input=?3 AND start_source=?4
+      AND governing_input=(SELECT value_id FROM summary_value WHERE value=?3)
+      AND start_source=(SELECT value_id FROM summary_value WHERE value=?4)
 )";
 
 /// Bump the persisted revision once if the clock or input currency changes

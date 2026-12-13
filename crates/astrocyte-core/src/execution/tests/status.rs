@@ -2,8 +2,10 @@ use super::*;
 
 fn status(conn: &Connection, snapshot: StatusSnapshot, input: GoverningInput, id: &str) -> Status {
     conn.query_row(
-        "SELECT start_source,ended,terminal,last_activity_ms FROM execution
-         WHERE governing_input=?1 AND id=?2",
+        &format!(
+            "{DECODED} SELECT start_source,ended,terminal,last_activity_ms FROM execution
+         WHERE governing_input=?1 AND id=?2"
+        ),
         params![input.as_str(), id],
         |r| {
             let source: String = r.get(0)?;
@@ -64,7 +66,7 @@ fn execution_status_maps_terminal_words_without_rewriting_them() {
         );
         assert_eq!(
             conn.query_row(
-                "SELECT terminal,error_class FROM execution WHERE kind='broca' AND id=?1",
+                &format!("{DECODED} SELECT terminal,error_class FROM execution WHERE kind='broca' AND id=?1"),
                 [&run],
                 |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
             )

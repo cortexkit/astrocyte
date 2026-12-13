@@ -413,18 +413,22 @@ fn value_id(
     let Some(present) = text else {
         return Ok(0);
     };
-    if let Some(id) = tx
-        .prepare_cached("SELECT value_id FROM summary_value WHERE value=?1")?
-        .query_row([present], |row| row.get::<_, i64>(0))
-        .optional()?
-    {
-        values.insert(text.clone(), id);
-        return Ok(id);
-    }
-    tx.execute("INSERT INTO summary_value(value) VALUES(?1)", [text])?;
-    let id = tx.last_insert_rowid();
+    let id = intern_summary_value(tx, present)?;
     values.insert(text.clone(), id);
     Ok(id)
+}
+
+/// Intern a non-null value in the shared summary dictionary.
+pub(crate) fn intern_summary_value(conn: &Connection, text: &str) -> rusqlite::Result<i64> {
+    if let Some(id) = conn
+        .prepare_cached("SELECT value_id FROM summary_value WHERE value=?1")?
+        .query_row([text], |row| row.get(0))
+        .optional()?
+    {
+        return Ok(id);
+    }
+    conn.prepare_cached("INSERT INTO summary_value(value) VALUES(?1) RETURNING value_id")?
+        .query_row([text], |row| row.get(0))
 }
 fn parse_exact(value: String) -> Result<i128, ReportError> {
     value

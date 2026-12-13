@@ -105,10 +105,15 @@ fn execution_backfill_ingest_drains_no_more_than_one_batch() {
     assert!((start + 1 - DRAIN_BATCH_LIMIT..=start).contains(&remaining));
     state
         .with_read_op(|conn| {
-            let live_call: i64 = conn.query_row(
-            "SELECT last_activity_ms FROM execution WHERE kind='broca' AND id='fixture-run'",
-            [], |r| r.get(0),
-        ).unwrap();
+            let live_call: i64 = conn
+                .query_row(
+                    "SELECT e.last_activity_ms FROM execution e
+             JOIN execution_local_id k ON k.local_id=e.execution_id
+             WHERE k.kind='broca' AND k.name='fixture-run'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
             assert_eq!(live_call, 12);
             assert_eq!(revision(conn).unwrap(), 1);
             Ok(())

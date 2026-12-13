@@ -234,7 +234,7 @@ impl Changes {
         }
         let mut atoms = BTreeSet::new();
         for key in affected {
-            atoms.extend(members(tx, &key)?);
+            atoms.extend(members(tx, sql(local_id(tx, key.kind, &key.id))?)?);
             self.jobs.insert(key);
         }
         refresh(tx, atoms, self.jobs, false)
@@ -274,7 +274,8 @@ pub fn rebuild(tx: &Transaction<'_>) -> Result<(), String> {
     )?;
     let keys = locals(
         tx,
-        "SELECT kind,id FROM execution_key UNION SELECT job_kind,job_id FROM job_fact",
+        "SELECT k.kind,k.name FROM execution_key e JOIN execution_local_id k ON k.local_id=e.execution_id
+         UNION SELECT job_kind,job_id FROM job_fact",
         [],
     )?;
     sql(tx.execute_batch("DELETE FROM execution_atom; DELETE FROM execution_dependency;"))?;
@@ -282,11 +283,12 @@ pub fn rebuild(tx: &Transaction<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn members(conn: &Connection, key: &Local) -> Result<BTreeSet<Local>, String> {
+fn members(conn: &Connection, execution_id: i64) -> Result<BTreeSet<Local>, String> {
     locals(
         conn,
-        "SELECT runner,atom FROM execution_atom WHERE kind=?1 AND id=?2",
-        params![key.kind, key.id],
+        "SELECT k.kind,k.name FROM execution_atom a CROSS JOIN execution_local_id k ON k.local_id=a.atom_id
+         WHERE a.execution_id=?1",
+        [execution_id],
     )
 }
 
@@ -325,10 +327,12 @@ fn refresh_group(
 ) -> Result<(), String> {
     let mut moved = BTreeMap::new();
     for atom in atoms {
+        let atom_id = sql(local_id(tx, atom.kind, &atom.id))?;
         let old_owner = sql(tx
             .query_row(
-                "SELECT kind,id FROM execution_atom WHERE runner=?1 AND atom=?2",
-                params![atom.kind, atom.id],
+                "SELECT k.kind,k.name FROM execution_atom a
+                 CROSS JOIN execution_local_id k ON k.local_id=a.execution_id WHERE a.atom_id=?1",
+                [atom_id],
                 Local::read,
             )
             .optional())?
@@ -340,24 +344,19 @@ fn refresh_group(
             let facts = evidence.attribution(tx, &mut Resolver::default(), evidence.first)?;
             let owner = facts.job().map_or_else(|| atom.clone(), Local::job);
             keys.insert(owner.clone());
-            let atom_id = sql(local_id(tx, atom.kind, &atom.id))?;
-            sql(local_id(tx, owner.kind, &owner.id))?;
+            let execution_id = sql(local_id(tx, owner.kind, &owner.id))?;
             let changed = sql(tx.execute(
-                "INSERT INTO execution_atom VALUES (?8,?1,?2,?3,?4,?5,?6,?7)
-                 ON CONFLICT(runner,atom) DO UPDATE SET kind=?3,id=?4,session_ref=?5,session=?6,run_id=?7
-                 WHERE (kind,id,session_ref,session,run_id) IS NOT (?3,?4,?5,?6,?7)",
-                params![atom.kind,atom.id,owner.kind,owner.id,evidence.session_ref.or(facts.payer_ref),evidence.session,evidence.run_id,atom_id],
+                "INSERT INTO execution_atom VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(atom_id) DO UPDATE SET execution_id=?2,session_ref=?3,session=?4,run_id=?5
+                 WHERE (execution_id,session_ref,session,run_id) IS NOT (?2,?3,?4,?5)",
+                params![atom_id,execution_id,evidence.session_ref.or(facts.payer_ref),evidence.session,evidence.run_id],
             ))? != 0;
             if changed && !rebuilding {
                 revision.changed(tx)?;
             }
             Some(owner)
         } else {
-            if sql(tx.execute(
-                "DELETE FROM execution_atom WHERE runner=?1 AND atom=?2",
-                params![atom.kind, atom.id],
-            ))? != 0
-            {
+            if sql(tx.execute("DELETE FROM execution_atom WHERE atom_id=?1", [atom_id]))? != 0 {
                 revision.changed(tx)?;
             }
             None

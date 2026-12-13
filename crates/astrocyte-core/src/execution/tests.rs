@@ -92,8 +92,36 @@ fn job_fact(id: &str, job: &str, supersedes: Option<&str>) -> Value {
     })
 }
 
+// Decode stored identifiers so assertions can compare wire-visible values.
+const DECODED: &str = "WITH execution AS (
+    SELECT k.kind,k.name AS id,e.sort_start_ms,e.started_at_ms,e.ended_at_ms,e.ended,e.last_activity_ms,
+           e.first_call_ms,e.last_call_ms,e.title,
+           (SELECT value FROM summary_value WHERE value_id=e.start_source) AS start_source,
+           (SELECT value FROM summary_value WHERE value_id=e.governing_input) AS governing_input,
+           (SELECT value FROM summary_value WHERE value_id=e.terminal) AS terminal,
+           e.error_class,
+           (SELECT value FROM summary_value WHERE value_id=e.alfonso) AS alfonso,
+           (SELECT value FROM summary_value WHERE value_id=e.parent_alfonso) AS parent_alfonso,
+           (SELECT value FROM summary_value WHERE value_id=e.workload) AS workload,
+           (SELECT value FROM summary_value WHERE value_id=e.task) AS task,
+           (SELECT value FROM summary_value WHERE value_id=e.project_id) AS project_id,
+           (SELECT value FROM summary_value WHERE value_id=e.workspace) AS workspace
+    FROM main.execution e JOIN execution_local_id k ON k.local_id=e.execution_id
+), execution_key AS (
+    SELECT k.kind,k.name AS id,e.sort_start_ms,e.state,e.revision,r.kind AS replaced_by_kind,r.name AS replaced_by_id
+    FROM main.execution_key e JOIN execution_local_id k ON k.local_id=e.execution_id
+    LEFT JOIN execution_local_id r ON r.local_id=e.replaced_by
+), execution_atom AS (
+    SELECT k.kind AS runner,k.name AS atom,o.name AS id,a.session,a.run_id,a.session_ref
+    FROM main.execution_atom a JOIN execution_local_id k ON k.local_id=a.atom_id
+    JOIN execution_local_id o ON o.local_id=a.execution_id
+), execution_task AS (
+    SELECT w.value AS workload,t.value AS task FROM main.execution_task e
+    JOIN summary_value w ON w.value_id=e.workload JOIN summary_value t ON t.value_id=e.task
+)";
+
 fn text(conn: &Connection, query: &str) -> Vec<String> {
-    conn.prepare(query)
+    conn.prepare(&format!("{DECODED} {query}"))
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()

@@ -317,16 +317,19 @@ impl Filters {
         ] {
             let Some(values) = values else { continue };
             if let [value] = values.as_slice() {
-                query.push_str(&format!(" AND e.{field} IS ?"));
-                bindings.push(
-                    value
-                        .as_ref()
-                        .map_or(Value::Null, |value| Value::Text(value.clone())),
-                );
+                if let Some(value) = value {
+                    query.push_str(&format!(
+                        " AND e.{field}=(SELECT value_id FROM summary_value WHERE value=?)"
+                    ));
+                    bindings.push(Value::Text(value.clone()));
+                } else {
+                    query.push_str(&format!(" AND e.{field} IS NULL"));
+                }
                 continue;
             }
             query.push_str(&format!(
-                " AND (e.{field} IN (SELECT value FROM json_each(?))"
+                " AND (e.{field} IN (SELECT d.value_id FROM json_each(?) j
+                    CROSS JOIN summary_value d ON d.value=j.value)"
             ));
             bindings.push(Value::Text(json_text(values)?));
             if values.contains(&None) {
@@ -335,17 +338,22 @@ impl Filters {
             query.push(')');
         }
         if let Some(work) = &self.work {
-            query.push_str(" AND EXISTS (SELECT 1 FROM json_each(?) w
-                WHERE (json_extract(w.value,'$.task') IS NULL AND e.workload=json_extract(w.value,'$.workload'))
-                OR (json_extract(w.value,'$.task') IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM execution_task t WHERE (t.kind,t.id)=(e.kind,e.id)
-                    AND t.workload=json_extract(w.value,'$.workload') AND t.task=json_extract(w.value,'$.task'))))");
+            query.push_str(
+                " AND EXISTS (SELECT 1 FROM json_each(?) w
+                CROSS JOIN summary_value d ON d.value=json_extract(w.value,'$.workload')
+                WHERE (json_extract(w.value,'$.task') IS NULL AND e.workload=d.value_id)
+                OR EXISTS (SELECT 1 FROM summary_value s CROSS JOIN execution_task t
+                    ON (t.execution_id,t.workload,t.task)=(e.execution_id,d.value_id,s.value_id)
+                    WHERE s.value=json_extract(w.value,'$.task')))",
+            );
             bindings.push(Value::Text(json_text(work)?));
         }
         if let Some(runners) = &self.runner {
-            query.push_str(" AND EXISTS (SELECT 1 FROM execution_runner r CROSS JOIN json_each(?) f
-                WHERE (r.kind,r.id)=(e.kind,e.id) AND r.runner=json_extract(f.value,'$.runner')
-                AND (json_extract(f.value,'$.harness') IS NULL OR (r.harness<>'' AND r.harness=json_extract(f.value,'$.harness'))))");
+            query.push_str(" AND EXISTS (SELECT 1 FROM json_each(?) f
+                CROSS JOIN summary_value d ON d.value=json_extract(f.value,'$.runner')
+                CROSS JOIN execution_runner r ON (r.execution_id,r.runner)=(e.execution_id,d.value_id)
+                WHERE json_extract(f.value,'$.harness') IS NULL OR r.harness=(
+                    SELECT value_id FROM summary_value WHERE value=json_extract(f.value,'$.harness') AND value<>''))");
             bindings.push(Value::Text(json_text(runners)?));
         }
         Ok(())
@@ -378,7 +386,13 @@ struct Count {
 }
 
 fn runners(conn: &Connection, (kind, id): (&str, &str)) -> Result<Vec<Runner>, ReportError> {
-    let mut stmt = conn.prepare_cached("SELECT runner,nullif(harness,'') FROM execution_runner WHERE kind=?1 AND id=?2 ORDER BY runner,harness")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT d.value,nullif(h.value,'')
+        FROM execution_local_id k CROSS JOIN execution_runner r ON r.execution_id=k.local_id
+        CROSS JOIN summary_value d ON d.value_id=r.runner
+        CROSS JOIN summary_value h ON h.value_id=r.harness
+        WHERE (k.kind,k.name)=(?1,?2) ORDER BY d.value,h.value",
+    )?;
     let mut rows = stmt.query(params![kind, id])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
@@ -392,7 +406,12 @@ fn runners(conn: &Connection, (kind, id): (&str, &str)) -> Result<Vec<Runner>, R
 
 fn transcript(conn: &Connection, identity: &Identity) -> Result<Transcript, ReportError> {
     let (kind, id) = identity.storage_parts();
-    let mut stmt = conn.prepare_cached("SELECT runner,atom,session_ref,session,run_id FROM execution_atom WHERE kind=?1 AND id=?2 ORDER BY runner,atom")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT k.kind,k.name,a.session_ref,a.session,a.run_id
+        FROM execution_local_id owner CROSS JOIN execution_atom a ON a.execution_id=owner.local_id
+        CROSS JOIN execution_local_id k ON k.local_id=a.atom_id
+        WHERE (owner.kind,owner.name)=(?1,?2) ORDER BY k.kind,k.name",
+    )?;
     let mut rows = stmt.query(params![kind, id])?;
     let mut runs = Vec::new();
     while let Some(row) = rows.next()? {

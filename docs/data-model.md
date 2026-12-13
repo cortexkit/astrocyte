@@ -94,13 +94,13 @@ copies that timeout without running the table-creating probes.
 | `attribution_parent_session_ref` | Each row indexes the computed `session_ref` of a fact's session parent, so linking a parent alias invalidates cached child attribution. Migration 66 backfills the references in Rust and marks child attribution hours affected by existing computed aliases for rebuild, in the same transaction that creates the table. | insert only, beside its fact |
 | `session_alias` | Each row preserves a runner/harness-qualified pair of a ledger's recorded session and another published name for it. | insert only |
 | `run_event` | Each row preserves a fetched runner lifecycle event and its runner, handle, session, time and terminal evidence. | insert only, once per event key |
-| `execution_local_id` | Each row interns a local execution or runner atom name as a positive integer. Reserved nonpositive IDs identify ungrouped call categories and population totals. | insert only; atom identity does not depend on execution membership |
-| `execution_key` | Each row preserves a local execution's fixed sort time, its current or retired state, and any replacement and state revision. | preserve the sort pair; update state on regrouping |
+| `execution_local_id` | Each row maps a local execution or runner atom's text kind and name to a positive integer. Reserved nonpositive IDs identify ungrouped call categories and population totals. | insert only; atom identity does not depend on execution membership |
+| `execution_key` | Each row preserves an execution's fixed sort time, its current or retired state, and any replacement and state revision. It uses local integer IDs for both the execution and its replacement. | preserve the sort pair; update state on regrouping |
 | `execution_revision` | The singleton records the revision served by Runs v2. | advances on projection and derived status changes |
-| `execution` | Each row holds an execution's time bounds, last activity, liveness input and resolved attribution. | rebuildable projection |
-| `execution_atom` | Each row ties a runner's stable run or turn handle to its current execution and records transcript identifiers. | rebuildable projection |
-| `execution_runner` | Each row indexes a runner and ledger harness represented in an execution. | rebuildable projection |
-| `execution_task` | Each row indexes a workload and task represented in an execution's membership. | rebuildable projection |
+| `execution` | Each row holds an execution's time bounds, last activity, liveness input and resolved attribution. Its indexes use the integer execution ID and dictionary IDs for repeated filter values. | rebuildable projection |
+| `execution_atom` | Each row ties an integer runner atom ID to its current integer execution ID and records transcript identifiers. | rebuildable projection |
+| `execution_runner` | Each row indexes an execution ID and the dictionary IDs for a runner and ledger harness represented in that execution. | rebuildable projection |
+| `execution_task` | Each row indexes an execution ID and the dictionary IDs for a workload and task represented in its membership. | rebuildable projection |
 | `execution_input_id` | Each row interns an attribution input's source and name, even if it has no published fact yet. | insert only |
 | `execution_dependency` | Each row pairs an execution and input by their integer IDs. The reverse index finds executions affected when an input changes. | rebuildable projection |
 | `execution_dirty_atom` | Each row queues a run or turn for projection maintenance. | queue |
@@ -136,7 +136,7 @@ copies that timeout without running the table-creating probes.
 | `runs_extra` | Each row identifies the sparse detail associated with a Runs cell or rollup. Cells with only ordinary integer figures do not need a detail row. | Deleting the parent cell removes its detail group. |
 | `runs_extra_money` | Each row holds an exact amount for a currency other than USD, or a USD sum too wide for one integer. | Deleted with the detail group. |
 | `runs_extra_quantity` | Each row holds a token observation that needs an exponent, a wider sum, an uncommon role or unit, or an unknown count. | Deleted with the detail group. |
-| `runs_extra_weight` | Each row holds an exact fee allocation numerator and its plan member so a filtered Runs read can allocate the selected share of a pool-day. | Deleted with the detail group. |
+| `runs_extra_weight` | Each row holds a nonzero exact fee allocation numerator and an interned plan member for a Runs cell or rollup with multiple members. | Deleted with the detail group. |
 | `runs_figure_state` | The singleton tracks changes to ledger summaries, attribution, rates and plans that invalidate cached Runs totals. | Triggers advance its watermark. |
 
 Migration 78 marks built valuation hours for rebuild if they contain a
@@ -799,7 +799,9 @@ execution are filtered with their own attribution, as in `spend.report`.
 
 The execution projection can be rebuilt, but `execution_key` is kept: its fixed
 sort pair and current retirement state depend on which evidence was available when
-the key was first listed. A cursor walk never repeats a key or skips one that
+the key was first listed. The projection uses integer local IDs, but cursors
+still break timestamp ties by the text kind and name in `execution_local_id`.
+A cursor walk never repeats a key or skips one that
 existed at the start and kept matching throughout. Newly listed rows above the
 cursor require a fresh first page. Status is derived at read time. A silent
 runner death can leave a row running for up to two hours after its last activity.
@@ -812,6 +814,16 @@ do not invalidate spend summaries. Runs reduces dirty, missing and partial hours
 from base calls, and clean whole days can use day totals. Recorded
 charges, list value and plan-fee allocation use the ledger and the same valuation
 rules as `spend.report`, not client pricing.
+
+A cell or rollup with a single fee plan member stores the dictionary ID and
+exact numerator inline. The dictionary entry retains the full plan member, so
+the account, credential and record interval still distinguish fee pools. When
+there are multiple members, only nonzero numerators take rows in the detail
+table. The other members share one dictionary entry for the set of members
+with zero numerators. A covered call with no list value can still make a fee
+day pending, so these members cannot be discarded.
+Whole-day denominators read the plan members in the valuation cells for the
+day's hour range; filtered Runs totals change only the selected numerator.
 
 Migration 43 adds indexes so that repeated reads follow the work they serve
 rather than all recorded history. The partial index `summary_hour_stale` on

@@ -1,12 +1,12 @@
 //! Typed storage shared by the Runs hour cells and their daily reductions.
 use super::{
     atoms::Figures,
-    valuation::{execution::cells::Cell, PlanMember, PlanRecordId},
+    intern_summary_value,
+    valuation::{execution::cells::Cell, PlanMember},
 };
 use crate::{
     report::ReportError,
     store::{read_sql_integer, sql_integer},
-    subscription::PlanLedger,
     valuation::{Unvalued, UnvaluedReason},
 };
 use rusqlite::{params, types::Value, Connection, Row, Statement};
@@ -15,7 +15,11 @@ pub(crate) const RECORDED: &str = "c.calls,c.unpriced,c.pending,c.covered,c.usd_
     c.token_input,c.token_output,c.token_reasoning,c.token_cache_read,c.token_cache_write,c.token_cache_5m,c.token_cache_1h,c.extra";
 pub(crate) const VALUED: &str =
     "c.valued,c.list_hi,c.list_lo,c.base_tokens,c.unvalued_measurements,c.unvalued_tokens,
-    c.no_rate,c.refused,c.non_usd,c.missing_model,c.valuation_error,c.pending_hours";
+    c.no_rate,c.refused,c.non_usd,c.missing_model,c.valuation_error,c.pending_hours,
+    c.zero_weight_members,c.weight_member,c.weight_hi,c.weight_lo";
+
+pub(crate) const WEIGHT_COLUMNS: &str = "v.value,w.hi,w.lo";
+pub(crate) const WEIGHT_VALUES: &str = "CROSS JOIN summary_value v ON v.value_id=w.member";
 
 const TOKENS: [(&str, &str); 7] = [
     ("input", "token"),
@@ -53,7 +57,7 @@ pub(super) fn insert<'a>(
     keys: usize,
     valued: bool,
 ) -> rusqlite::Result<rusqlite::CachedStatement<'a>> {
-    let count = keys + 14 + if valued { 13 } else { 0 };
+    let count = keys + 14 + if valued { 17 } else { 0 };
     let marks = vec!["?"; count].join(",");
     conn.prepare_cached(&format!("INSERT INTO {table} VALUES({marks})"))
 }
@@ -62,24 +66,30 @@ pub(crate) fn read_money(row: &Row<'_>, at: usize) -> rusqlite::Result<(String, 
     Ok((row.get(at)?, join(row.get(at + 1)?, row.get(at + 2)?)))
 }
 
-pub(crate) fn read_weight(row: &Row<'_>, at: usize) -> rusqlite::Result<(PlanMember, i128)> {
-    Ok((
-        PlanMember {
-            plan: row.get(at)?,
-            plan_account: row.get(at + 1)?,
-            record: Some(PlanRecordId {
-                ledger: if row.get(at + 2)? {
-                    PlanLedger::Credential
-                } else {
-                    PlanLedger::Account
-                },
-                provider: row.get(at + 3)?,
-                identity: row.get(at + 4)?,
-                effective_from_ms: row.get(at + 5)?,
-            }),
-        },
-        join(row.get(at + 6)?, row.get(at + 7)?),
-    ))
+pub(crate) fn read_weight(row: &Row<'_>) -> Result<(PlanMember, i128), ReportError> {
+    let member = decode_members(&row.get::<_, String>(0)?)?;
+    Ok((member, join(row.get(1)?, row.get(2)?)))
+}
+
+pub(crate) fn read_weight_member(conn: &Connection, id: i64) -> Result<PlanMember, ReportError> {
+    decode_members(&weight_value(conn, id)?)
+}
+
+pub(crate) fn read_zero_weights(
+    conn: &Connection,
+    id: i64,
+) -> Result<Vec<(PlanMember, i128)>, ReportError> {
+    let members: Vec<PlanMember> = decode_members(&weight_value(conn, id)?)?;
+    Ok(members.into_iter().map(|member| (member, 0)).collect())
+}
+
+fn weight_value(conn: &Connection, id: i64) -> rusqlite::Result<String> {
+    conn.prepare_cached("SELECT value FROM summary_value WHERE value_id=?1")?
+        .query_row([id], |row| row.get(0))
+}
+
+fn decode_members<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, ReportError> {
+    serde_json::from_str(json).map_err(|_| ReportError::Integrity("invalid Runs fee members"))
 }
 
 pub(super) fn read_recorded(
@@ -139,17 +149,28 @@ pub(crate) fn read_cell(
     row: &Row<'_>,
     at: usize,
 ) -> Result<(Cell, u32), ReportError> {
-    let mut weights = Vec::new();
+    let value = at + 14;
+    let mut weights = if let Some(id) = row.get::<_, Option<i64>>(value + 12)? {
+        read_zero_weights(conn, id)?
+    } else {
+        Vec::new()
+    };
+    if let Some(id) = row.get::<_, Option<i64>>(value + 13)? {
+        weights.push((
+            read_weight_member(conn, id)?,
+            join(row.get(value + 14)?, row.get(value + 15)?),
+        ));
+    }
     if let Some(id) = row.get::<_, Option<i64>>(at + 13)? {
-        let mut stmt = conn.prepare_cached(
-            "SELECT plan,account,credential,provider,identity,effective,hi,lo FROM runs_extra_weight WHERE extra=?1",
-        )?;
-        weights = stmt
-            .query_map([id], |row| read_weight(row, 0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {WEIGHT_COLUMNS} FROM runs_extra_weight w {WEIGHT_VALUES} WHERE w.extra=?1"
+        ))?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            weights.push(read_weight(row)?);
+        }
     }
     let recorded = read_recorded(conn, row, at)?;
-    let value = at + 14;
     let mut unvalued = Unvalued {
         measurements: read_sql_integer(row, value + 4)?,
         tokens: row.get(value + 5)?,
@@ -266,27 +287,34 @@ pub(super) fn write_cell(
     cell: &Cell,
     pending_hours: u32,
 ) -> Result<(), ReportError> {
+    if cell
+        .weights
+        .iter()
+        .any(|(member, _)| member.record.is_none())
+    {
+        return Err(ReportError::Integrity("Runs weight has no plan record"));
+    }
+    let (inline, overflow) = match cell.weights.as_slice() {
+        [(member, weight)] => {
+            let (hi, lo) = split(*weight);
+            (Some((intern_weight_value(conn, member)?, hi, lo)), &[][..])
+        }
+        weights => (None, weights),
+    };
     let mut extra = None;
-    for (member, weight) in &cell.weights {
-        let record = member
-            .record
-            .as_ref()
-            .ok_or(ReportError::Integrity("Runs weight has no plan record"))?;
+    let mut zero_members = Vec::new();
+    for (member, weight) in overflow {
+        if *weight == 0 {
+            zero_members.push(member);
+            continue;
+        }
         let id = extra_id(conn, &mut extra)?;
         let (hi, lo) = split(*weight);
-        conn.prepare_cached("INSERT INTO runs_extra_weight VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?
-            .execute(params![
-                id,
-                member.plan,
-                member.plan_account,
-                record.ledger == PlanLedger::Credential,
-                record.provider,
-                record.identity,
-                record.effective_from_ms,
-                hi,
-                lo
-            ])?;
+        let member = intern_weight_value(conn, member)?;
+        conn.prepare_cached("INSERT INTO runs_extra_weight VALUES(?1,?2,?3,?4)")?
+            .execute(params![id, member, hi, lo])?;
     }
+    let has_extra_weight = extra.is_some();
     let mut values = recorded_values(conn, &cell.recorded, &mut extra)?;
     let (hi, lo) = split(cell.numerator);
     values.extend([
@@ -310,7 +338,26 @@ pub(super) fn write_cell(
         );
     }
     values.push(i64::from(pending_hours).into());
-    values.push((!cell.weights.is_empty()).into());
+    values.push(has_extra_weight.into());
+    // A member with a zero numerator can still make the allocation pending.
+    // The usual single member fits inline; keep zero overflow members as a set.
+    let zero_members = (!zero_members.is_empty())
+        .then(|| intern_weight_value(conn, &zero_members))
+        .transpose()?;
+    values.push(zero_members.into());
+    let (member, hi, lo) = inline.map_or((None, None, None), |(member, hi, lo)| {
+        (Some(member), Some(hi), Some(lo))
+    });
+    values.extend([member.into(), hi.into(), lo.into()]);
     stmt.execute(rusqlite::params_from_iter(keys.into_iter().chain(values)))?;
     Ok(())
+}
+
+fn intern_weight_value(
+    conn: &Connection,
+    value: &impl serde::Serialize,
+) -> Result<i64, ReportError> {
+    let json = serde_json::to_string(value)
+        .map_err(|_| ReportError::Integrity("cannot encode Runs fee members"))?;
+    Ok(intern_summary_value(conn, &json)?)
 }

@@ -239,7 +239,9 @@ fn thalamus_payer_run_links_fill_already_mirrored_rows_and_dirty_only_linked_hou
     let calls = rows(&state, "SELECT * FROM usage_event ORDER BY event_key");
     assert!(rows(&state, ATTEMPT_LINKS).is_empty());
     assert_eq!(rows(&state, CURSOR), [vec![Integer(3), Null]]);
-    const EXECUTIONS: &str = "SELECT id,start_source FROM execution ORDER BY id";
+    const EXECUTIONS: &str = "SELECT k.name,s.value FROM execution e
+        JOIN execution_local_id k ON k.local_id=e.execution_id
+        JOIN summary_value s ON s.value_id=e.start_source ORDER BY k.name";
     const REVISION: &str = "SELECT revision FROM execution_revision";
     assert!(rows(&state, EXECUTIONS).is_empty());
     assert_eq!(rows(&state, REVISION), [vec![Integer(0)]]);

@@ -157,8 +157,12 @@ pub fn rows(
         left: Vec::new(),
         totals: figures.totals.clone(),
     };
-    let mut replacement = conn.prepare_cached("SELECT replaced_by_kind,replaced_by_id FROM execution_key
-         WHERE (kind,id)=(?1,?2) AND state='retired' AND replaced_by_kind IS NOT NULL AND replaced_by_id IS NOT NULL")?;
+    let mut replacement = conn.prepare_cached(
+        "SELECT r.kind,r.name FROM execution_local_id k
+         CROSS JOIN execution_key e ON e.execution_id=k.local_id
+         CROSS JOIN execution_local_id r ON r.local_id=e.replaced_by
+         WHERE (k.kind,k.name)=(?1,?2) AND e.state='retired'",
+    )?;
     for requested in &request.keys {
         if requested.computer == computer {
             if let Some(candidate) = query.lookup(conn, &requested.identity)? {

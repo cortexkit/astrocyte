@@ -336,11 +336,12 @@ fn owners(
     request: &RangeRequest<'_>,
 ) -> Result<BTreeMap<i64, Owner>, ReportError> {
     let mut stmt = conn.prepare_cached(&format!(
-        "WITH matched AS ({}) SELECT c.event_key,c.atom,m.id,e.runner,e.producer
+        "WITH matched AS ({}) SELECT c.event_key,c.atom,m.execution_id,e.runner,e.producer
         FROM execution_call_atom c CROSS JOIN usage_event e USING(event_key)
-        LEFT JOIN execution_atom a ON a.runner=substr(c.atom,1,instr(c.atom,':')-1)
-                                    AND a.atom=substr(c.atom,instr(c.atom,':')+1)
-        LEFT JOIN matched m ON (m.kind,m.id)=(a.kind,a.id)
+        LEFT JOIN execution_local_id k ON (k.kind,k.name)=(substr(c.atom,1,instr(c.atom,':')-1),
+                                                          substr(c.atom,instr(c.atom,':')+1))
+        LEFT JOIN execution_atom a ON a.atom_id=k.local_id
+        LEFT JOIN matched m ON m.execution_id=a.execution_id
         WHERE c.occurred_at_ms>=? AND c.occurred_at_ms<?",
         query.matched()
     ))?;
@@ -351,7 +352,7 @@ fn owners(
         let event_key = row.get(0)?;
         let atom: Option<String> = row.get(1)?;
         let owner = if atom.is_some() {
-            if row.get::<_, Option<String>>(2)?.is_none() {
+            if row.get::<_, Option<i64>>(2)?.is_none() {
                 continue;
             }
             Owner::Execution
@@ -401,6 +402,15 @@ struct AggregateQuery {
     from: String,
     params: Vec<Value>,
     daily: bool,
+}
+
+fn summed_inline_weight(row: &rusqlite::Row<'_>, at: usize) -> Result<i128, ReportError> {
+    let limb = |column| row.get::<_, i64>(column).map(i128::from);
+    let mut lower = limb(at + 1)? << 64;
+    add(&mut lower, limb(at + 2)? << 32)?;
+    add(&mut lower, limb(at + 3)?)?;
+    let upper = i32::try_from(limb(at)? + (lower >> 96)).map_err(|_| ReportError::Arithmetic)?;
+    Ok((i128::from(upper) << 96) | (lower & ((1_i128 << 96) - 1)))
 }
 
 impl Range {
@@ -506,8 +516,8 @@ impl Range {
         } else {
             (
                 format!("WITH matched AS ({}) ", query.matched()),
-                "FROM matched m CROSS JOIN execution_local_id k ON (k.kind,k.name)=(m.kind,m.id)
-                  CROSS JOIN valuation_run_day c ON (c.owner_id,c.attribution)=(k.local_id,0) WHERE true",
+                "FROM matched m CROSS JOIN valuation_run_day c
+                  ON (c.owner_id,c.attribution)=(m.execution_id,0) WHERE true",
                 query.params.as_slice(),
             )
         };
@@ -687,7 +697,7 @@ impl Range {
             // hour scan from turning into one seek per atom per hour.
             from.push_str(" AND +c.owner_id IN (
                 SELECT a.atom_id FROM matched m CROSS JOIN execution_atom a INDEXED BY execution_atom_owner
-                  ON (a.kind,a.id)=(m.kind,m.id))");
+                   ON a.execution_id=m.execution_id)");
         }
         let first = *hours
             .first()
@@ -733,14 +743,18 @@ impl Range {
         } = query;
         let bindings = || rusqlite::params_from_iter(&params);
         // An hour contributes at most MAX_PUBLICATION_ROWS cells. Even for a
-        // day, SQLite can sum the two 32-bit limbs without overflowing i64.
+        // day, SQLite can sum 32-bit limbs without overflowing i64. Group by
+        // the inline member so single-plan cells need no separate detail lookup.
         let period = if daily { "c.day" } else { "c.hour_number" };
         let sql = format!(
             "{cte}SELECT {period},sum(c.calls),sum(c.unpriced),
              sum(c.pending),sum(c.covered),sum(c.valued),count(c.usd_nanos),
              sum(c.usd_nanos >> 32),sum(c.usd_nanos & 4294967295),max(c.other_money),
-             group_concat(c.extra) FILTER (WHERE c.has_weight)
-             {from} GROUP BY {period}"
+              group_concat(c.extra) FILTER (WHERE c.has_extra_weight),
+              group_concat(DISTINCT c.zero_weight_members) FILTER (WHERE c.zero_weight_members IS NOT NULL),
+              c.weight_member,sum(c.weight_hi >> 32),sum(c.weight_hi & 4294967295),
+              sum((c.weight_lo >> 32) & 4294967295),sum(c.weight_lo & 4294967295)
+              {from} GROUP BY {period},c.weight_member"
         );
         #[cfg(test)]
         if daily {
@@ -800,15 +814,40 @@ impl Range {
             }
             other_money |= row.get::<_, i64>(9)? > 0;
             super::measure(weight_stage, || {
+                if let Some(id) = row.get::<_, Option<i64>>(12)? {
+                    let weight = if current {
+                        summed_inline_weight(row, 13)?
+                    } else {
+                        0
+                    };
+                    self.executions.cached_weights(
+                        hour,
+                        current,
+                        &[(runs_storage::read_weight_member(conn, id)?, weight)],
+                    )?;
+                }
                 if let Some(ids) = row.get::<_, Option<String>>(10)? {
-                    let mut stmt = conn.prepare_cached("SELECT w.plan,w.account,w.credential,w.provider,w.identity,w.effective,w.hi,w.lo
-                        FROM json_each(?1) i CROSS JOIN runs_extra_weight w ON w.extra=i.value")?;
+                    let mut stmt = conn.prepare_cached(&format!(
+                        "SELECT {}
+                        FROM json_each(?1) i CROSS JOIN runs_extra_weight w ON w.extra=i.value {}",
+                        runs_storage::WEIGHT_COLUMNS,
+                        runs_storage::WEIGHT_VALUES
+                    ))?;
                     let mut weights = stmt.query([format!("[{ids}]")])?;
                     while let Some(row) = weights.next()? {
                         self.executions.cached_weights(
                             hour,
                             current,
-                            &[runs_storage::read_weight(row, 0)?],
+                            &[runs_storage::read_weight(row)?],
+                        )?;
+                    }
+                }
+                if let Some(ids) = row.get::<_, Option<String>>(11)? {
+                    for id in decode::<Vec<i64>>(&format!("[{ids}]"))? {
+                        self.executions.cached_weights(
+                            hour,
+                            current,
+                            &runs_storage::read_zero_weights(conn, id)?,
                         )?;
                     }
                 }
@@ -969,11 +1008,12 @@ pub(super) fn row(
         }
         let (kind, id) = id.storage_parts();
         let mut stmt = conn.prepare_cached(&format!("SELECT c.hour_number,p.value,m.value,{},{}
-            FROM execution_atom a CROSS JOIN valuation_run_cell c INDEXED BY valuation_run_cell_owner
+            FROM execution_local_id k CROSS JOIN execution_atom a ON a.execution_id=k.local_id
+            CROSS JOIN valuation_run_cell c INDEXED BY valuation_run_cell_owner
               ON c.owner_id=a.atom_id
             CROSS JOIN summary_value p ON p.value_id=c.provider
             CROSS JOIN summary_value m ON m.value_id=c.model
-            WHERE (a.kind,a.id)=(?1,?2) AND c.owner_id>0 AND c.kind=0 AND c.hour_number IN (SELECT value FROM json_each(?3))",
+            WHERE (k.kind,k.name)=(?1,?2) AND c.owner_id>0 AND c.kind=0 AND c.hour_number IN (SELECT value FROM json_each(?3))",
             runs_storage::RECORDED, runs_storage::VALUED))?;
         let mut rows = stmt.query(params![kind, id, json_text(&whole_ready)?])?;
         while let Some(row) = rows.next()? {

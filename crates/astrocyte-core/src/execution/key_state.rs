@@ -11,8 +11,10 @@ pub struct RetiredKey {
 /// Pass the first execution page's revision to omit keys retired before the walk.
 pub fn retired_since(conn: &Connection, revision: i64) -> Result<Vec<RetiredKey>, String> {
     let mut statement = sql(conn.prepare_cached(
-        "SELECT kind,id,replaced_by_kind,replaced_by_id FROM execution_key
-         WHERE state='retired' AND revision>?1 ORDER BY revision,kind,id",
+        "SELECT k.kind,k.name,r.kind,r.name FROM execution_key e
+         CROSS JOIN execution_local_id k ON k.local_id=e.execution_id
+         LEFT JOIN execution_local_id r ON r.local_id=e.replaced_by
+         WHERE e.state='retired' AND e.revision>?1 ORDER BY e.revision,k.kind,k.name",
     ))?;
     let mut rows = sql(statement.query([revision]))?;
     let mut retired = Vec::new();
@@ -35,9 +37,11 @@ pub fn retired_since(conn: &Connection, revision: i64) -> Result<Vec<RetiredKey>
 /// that joined the job before ever being listed on their own have no key here.
 pub fn replaces(conn: &Connection, job: &JobKey) -> Result<Vec<Identity>, String> {
     let mut statement = sql(conn.prepare_cached(
-        "SELECT kind,id FROM execution_key
-         WHERE replaced_by_kind=?1 AND replaced_by_id=?2 AND state='retired'
-         ORDER BY kind,id",
+        "SELECT k.kind,k.name FROM execution_local_id owner
+         CROSS JOIN execution_key e ON e.replaced_by=owner.local_id
+         CROSS JOIN execution_local_id k ON k.local_id=e.execution_id
+         WHERE (owner.kind,owner.name)=(?1,?2) AND e.state='retired'
+         ORDER BY k.kind,k.name",
     ))?;
     let rows = sql(statement.query_map(params![job.job_kind.as_str(), job.id], Local::read))?;
     rows.map(|row| {

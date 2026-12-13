@@ -251,8 +251,24 @@ pub(super) fn runs_size_report(conn: &Connection) {
         .into_iter()
         .map(|name| table_counts[name])
         .sum::<i64>();
-        println!("Runs sparse detail: {} groups / {parents} parent rows ({} money, {} quantity, {} fee-weight rows)",
+        println!("Runs sparse detail: {} groups / {parents} parent rows ({} money, {} quantity, {} nonzero overflow fee weights)",
             table_counts["runs_extra"], table_counts["runs_extra_money"], table_counts["runs_extra_quantity"], table_counts["runs_extra_weight"]);
+        for table in [
+            "valuation_run_cell",
+            "valuation_run_day",
+            "valuation_run_hour_global",
+        ] {
+            let (inline, zero, zero_sets): (i64, i64, i64) = conn
+                .query_row(
+                    &format!(
+                "SELECT count(weight_member), count(*) FILTER (WHERE weight_hi=0 AND weight_lo=0),
+                 count(zero_weight_members) FROM {table}"),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            println!("Runs fee storage: {table}: {inline} inline ({zero} zero), {zero_sets} overflow zero-member sets");
+        }
     }
 }
 

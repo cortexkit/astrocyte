@@ -1,17 +1,20 @@
 use super::{evidence::opt, local_id, members, sql, Atom, GoverningInput, Local, Revision};
-use crate::attribution::{Attribution, JobAttribution, Resolver};
+use crate::{
+    attribution::{Attribution, JobAttribution, Resolver},
+    report::hourly::intern_summary_value,
+};
 use rusqlite::{params, Connection};
 use std::collections::BTreeSet;
 
 const WRITE_ROW: &str = "INSERT INTO execution VALUES (
-    ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20
-) ON CONFLICT(kind,id) DO UPDATE SET
-    started_at_ms=?4,start_source=?5,ended_at_ms=?6,terminal=?7,error_class=?8,
-    last_activity_ms=?9,ended=?10,governing_input=?11,first_call_ms=?12,last_call_ms=?13,
-    title=?14,alfonso=?15,parent_alfonso=?16,workload=?17,task=?18,project_id=?19,workspace=?20
+    ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19
+) ON CONFLICT(execution_id) DO UPDATE SET
+    started_at_ms=?3,start_source=?4,ended_at_ms=?5,terminal=?6,error_class=?7,
+    last_activity_ms=?8,ended=?9,governing_input=?10,first_call_ms=?11,last_call_ms=?12,
+    title=?13,alfonso=?14,parent_alfonso=?15,workload=?16,task=?17,project_id=?18,workspace=?19
 WHERE (started_at_ms,start_source,ended_at_ms,terminal,error_class,last_activity_ms,ended,
     governing_input,first_call_ms,last_call_ms,title,alfonso,parent_alfonso,workload,task,project_id,workspace)
-    IS NOT (?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)";
+    IS NOT (?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)";
 
 type Pairs = BTreeSet<(String, String)>;
 
@@ -22,8 +25,9 @@ pub(super) fn refresh(
     revision: &mut Revision,
 ) -> Result<(), String> {
     let job = key.as_job();
+    let id = sql(local_id(conn, key.kind, &key.id))?;
     let mut atoms = Vec::new();
-    for member in members(conn, key)? {
+    for member in members(conn, id)? {
         if let Some(atom) = Atom::read(conn, &member)? {
             atoms.push(atom);
         }
@@ -34,8 +38,8 @@ pub(super) fn refresh(
     let mut resolver = Resolver::for_execution();
     let registered = opt(
         conn,
-        "SELECT sort_start_ms FROM execution_key WHERE kind=?1 AND id=?2",
-        params![key.kind, key.id],
+        "SELECT sort_start_ms FROM execution_key WHERE execution_id=?1",
+        [id],
         |r| r.get::<_, i64>(0),
     )?;
     let first = atoms.first().map(|atom| atom.first);
@@ -51,38 +55,34 @@ pub(super) fn refresh(
         .min();
     let Some(time) = time else {
         if registered.is_some() {
-            set_key(conn, key, "retired", replacement, revision)?;
+            set_key(conn, id, "retired", replacement, revision)?;
         }
-        if sql(conn.execute(
-            "DELETE FROM execution WHERE kind=?1 AND id=?2",
-            params![key.kind, key.id],
-        ))? != 0
-        {
+        if sql(conn.execute("DELETE FROM execution WHERE execution_id=?1", [id]))? != 0 {
             revision.changed(conn)?;
         }
-        write_indexes(conn, key, Pairs::new(), Pairs::new(), revision)?;
-        return write_dependencies(conn, key, resolver);
+        write_indexes(conn, id, Pairs::new(), Pairs::new(), revision)?;
+        return write_dependencies(conn, id, resolver);
     };
 
     let sort_start_ms =
         if let Some(registered) = registered {
-            set_key(conn, key, "current", None, revision)?;
+            set_key(conn, id, "current", None, revision)?;
             registered
         } else {
             let replaced =
                 if job.is_some() {
                     opt(conn,
                 "SELECT min(k.sort_start_ms) FROM execution_atom a CROSS JOIN execution_key k
-                 ON k.kind=a.runner AND k.id=a.atom WHERE a.kind=?1 AND a.id=?2",
-                params![key.kind,key.id], |r| r.get::<_, Option<i64>>(0))?.flatten()
+                 ON k.execution_id=a.atom_id WHERE a.execution_id=?1",
+                 [id], |r| r.get::<_, Option<i64>>(0))?.flatten()
                 } else {
                     None
                 };
             let start = replaced.unwrap_or(time);
             let new_revision = revision.changed(conn)?;
             sql(conn.execute(
-                "INSERT INTO execution_key VALUES(?1,?2,?3,'current',NULL,NULL,?4)",
-                params![key.kind, key.id, start, new_revision],
+                "INSERT INTO execution_key VALUES(?1,?2,'current',NULL,?3)",
+                params![id, start, new_revision],
             ))?;
             start
         };
@@ -124,36 +124,37 @@ pub(super) fn refresh(
     add_task(&mut tasks, &attribution);
     write_row(
         conn,
-        key,
-        sort_start_ms,
+        (id, sort_start_ms),
         &atoms,
         job_fact.as_ref(),
-        attribution,
+        &attribution,
+        job.is_some(),
         revision,
     )?;
-    write_indexes(conn, key, runners, tasks, revision)?;
-    write_dependencies(conn, key, resolver)
+    write_indexes(conn, id, runners, tasks, revision)?;
+    write_dependencies(conn, id, resolver)
 }
 
 fn set_key(
     conn: &Connection,
-    key: &Local,
+    id: i64,
     state: &str,
     replacement: Option<&Local>,
     revision: &mut Revision,
 ) -> Result<(), String> {
-    let kind = replacement.map(|key| key.kind);
-    let id = replacement.map(|key| key.id.as_str());
+    let replacement = replacement
+        .map(|key| local_id(conn, key.kind, &key.id))
+        .transpose();
     let changed = sql(conn.execute(
-        "UPDATE execution_key SET state=?3,replaced_by_kind=?4,replaced_by_id=?5
-        WHERE kind=?1 AND id=?2 AND (state,replaced_by_kind,replaced_by_id) IS NOT (?3,?4,?5)",
-        params![key.kind, key.id, state, kind, id],
+        "UPDATE execution_key SET state=?2,replaced_by=?3
+        WHERE execution_id=?1 AND (state,replaced_by) IS NOT (?2,?3)",
+        params![id, state, sql(replacement)?],
     ))? != 0;
     if changed {
         let revision = revision.changed(conn)?;
         sql(conn.execute(
-            "UPDATE execution_key SET revision=?3 WHERE kind=?1 AND id=?2",
-            params![key.kind, key.id, revision],
+            "UPDATE execution_key SET revision=?2 WHERE execution_id=?1",
+            params![id, revision],
         ))?;
     }
     Ok(())
@@ -176,11 +177,11 @@ fn add_task(tasks: &mut Pairs, attribution: &Attribution) {
 
 fn write_row(
     conn: &Connection,
-    key: &Local,
-    sort_start_ms: i64,
+    (id, sort_start_ms): (i64, i64),
     atoms: &[Atom],
     job: Option<&JobAttribution>,
-    attribution: Attribution,
+    attribution: &Attribution,
+    is_job: bool,
     revision: &mut Revision,
 ) -> Result<(), String> {
     let first_call = atoms.iter().filter_map(|atom| atom.first_call).min();
@@ -195,7 +196,6 @@ fn write_row(
     } else {
         (None, "unknown")
     };
-    let is_job = key.as_job().is_some();
     let (end, terminal, error_class, ended) = if let Some(job) = job {
         let ended = job.ended_at_ms.is_some()
             || matches!(
@@ -236,27 +236,28 @@ fn write_row(
         GoverningInput::Runs
     };
     let title = job.and_then(|job| job.title.as_deref());
+    let intern = |text: &str| sql(intern_summary_value(conn, text));
+    let optional = |text: Option<&str>| text.map(intern).transpose();
     let changed = sql(sql(conn.prepare_cached(WRITE_ROW))?.execute(params![
-        key.kind,
-        key.id,
+        id,
         sort_start_ms,
         start,
-        source,
+        intern(source)?,
         end,
-        terminal,
+        optional(terminal)?,
         error_class,
         last_activity,
         ended,
-        input.as_str(),
+        intern(input.as_str())?,
         first_call,
         last_call,
         title,
-        attribution.alfonso,
-        attribution.parent_alfonso,
-        attribution.workload,
-        attribution.task,
-        attribution.project_id,
-        attribution.workspace,
+        optional(attribution.alfonso.as_deref())?,
+        optional(attribution.parent_alfonso.as_deref())?,
+        optional(attribution.workload.as_deref())?,
+        optional(attribution.task.as_deref())?,
+        optional(attribution.project_id.as_deref())?,
+        optional(attribution.workspace.as_deref())?,
     ]))? != 0;
     if changed {
         revision.changed(conn)?;
@@ -266,7 +267,7 @@ fn write_row(
 
 fn write_indexes(
     conn: &Connection,
-    key: &Local,
+    id: i64,
     runners: Pairs,
     tasks: Pairs,
     revision: &mut Revision,
@@ -275,15 +276,14 @@ fn write_indexes(
         ("execution_runner", "runner,harness", runners),
         ("execution_task", "workload,task", tasks),
     ] {
-        if write_pairs(conn, key, table, columns, next)? {
+        if write_pairs(conn, id, table, columns, next)? {
             revision.changed(conn)?;
         }
     }
     Ok(())
 }
 
-fn write_dependencies(conn: &Connection, key: &Local, resolver: Resolver) -> Result<(), String> {
-    let id = sql(local_id(conn, key.kind, &key.id))?;
+fn write_dependencies(conn: &Connection, id: i64, resolver: Resolver) -> Result<(), String> {
     let mut register = sql(
         conn.prepare_cached("INSERT OR IGNORE INTO execution_input_id(source,name) VALUES(?1,?2)")
     )?;
@@ -316,29 +316,35 @@ fn write_dependencies(conn: &Connection, key: &Local, resolver: Resolver) -> Res
 
 fn write_pairs(
     conn: &Connection,
-    key: &Local,
+    id: i64,
     table: &str,
     columns: &str,
     next: Pairs,
 ) -> Result<bool, String> {
+    let next = next
+        .into_iter()
+        .map(|(a, b)| {
+            Ok((
+                intern_summary_value(conn, &a)?,
+                intern_summary_value(conn, &b)?,
+            ))
+        })
+        .collect::<rusqlite::Result<BTreeSet<_>>>();
+    let next = sql(next)?;
     let mut statement = sql(conn.prepare_cached(&format!(
-        "SELECT {columns} FROM {table} WHERE kind=?1 AND id=?2"
+        "SELECT {columns} FROM {table} WHERE execution_id=?1"
     )))?;
-    let current = sql(sql(
-        statement.query_map(params![key.kind, key.id], |r| Ok((r.get(0)?, r.get(1)?)))
-    )?
-    .collect::<rusqlite::Result<Pairs>>())?;
+    let current = sql(
+        sql(statement.query_map([id], |r| Ok((r.get(0)?, r.get(1)?))))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>(),
+    )?;
     if current == next {
         return Ok(false);
     }
-    sql(conn.execute(
-        &format!("DELETE FROM {table} WHERE kind=?1 AND id=?2"),
-        params![key.kind, key.id],
-    ))?;
-    let mut statement =
-        sql(conn.prepare_cached(&format!("INSERT INTO {table} VALUES(?1,?2,?3,?4)")))?;
+    sql(conn.execute(&format!("DELETE FROM {table} WHERE execution_id=?1"), [id]))?;
+    let mut statement = sql(conn.prepare_cached(&format!("INSERT INTO {table} VALUES(?1,?2,?3)")))?;
     for (first, second) in next {
-        sql(statement.execute(params![key.kind, key.id, first, second]))?;
+        sql(statement.execute(params![id, first, second]))?;
     }
     Ok(true)
 }

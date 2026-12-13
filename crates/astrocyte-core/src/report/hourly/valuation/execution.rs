@@ -29,7 +29,11 @@ const RUN_REVISIONS_CURRENT: &str = "r.revision=v.revision
     AND r.attribution_revision=coalesce(a.revision,0) AND r.atom_revision=coalesce(h.revision,0)
     AND (v.kind<>0 OR NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=v.hour_number))
     AND NOT EXISTS(SELECT 1 FROM valuation_run_dirty_hour q
-                   WHERE (q.kind,q.hour_number)=(v.kind,v.hour_number))";
+                    WHERE (q.kind,q.hour_number)=(v.kind,v.hour_number))";
+pub(super) const DAY_WEIGHT_ROWS: &str =
+    "SELECT hour_number,plan,plan_account,plan_record,list_numerator
+    FROM valuation_cell
+    WHERE kind=0 AND hour_number>=?1 AND hour_number<?2 AND plan_record IS NOT NULL";
 
 pub(crate) struct Valuer<'a> {
     conn: &'a Connection,
@@ -244,11 +248,7 @@ impl<'a> Valuer<'a> {
         let end = end.div_euclid(HOUR_MS);
         // Read a contiguous covered range once. Calls outside a declared plan
         // cannot contribute to its denominator.
-        let mut valued = self.conn.prepare_cached(
-            "SELECT hour_number,plan,plan_account,plan_record,list_numerator
-             FROM valuation_cell INDEXED BY valuation_fee_weights
-             WHERE kind=0 AND hour_number>=?1 AND hour_number<?2 AND plan_record IS NOT NULL",
-        )?;
+        let mut valued = self.conn.prepare_cached(DAY_WEIGHT_ROWS)?;
         let mut rows = valued.query(params![first, end])?;
         let mut records = BTreeMap::<String, PlanRecordId>::new();
         while let Some(row) = rows.next()? {

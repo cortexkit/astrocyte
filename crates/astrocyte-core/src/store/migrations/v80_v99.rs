@@ -264,79 +264,71 @@ INSERT INTO execution_local_id
 -- The database belongs to one daemon. The wire key adds its attested computer
 -- ID to this local identity; it is not guessed or taken from an input fact.
 CREATE TABLE execution_key (
-    kind TEXT NOT NULL CHECK(kind IN ('broca','thalamus','worker','seat','sidekick')),
-    id TEXT NOT NULL,
+    execution_id INTEGER PRIMARY KEY REFERENCES execution_local_id(local_id),
     sort_start_ms INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('current','retired')),
-    replaced_by_kind TEXT,
-    replaced_by_id TEXT,
+    replaced_by INTEGER REFERENCES execution_local_id(local_id),
     revision INTEGER NOT NULL,
-    PRIMARY KEY(kind,id),
-    CHECK((replaced_by_kind IS NULL) = (replaced_by_id IS NULL)),
-    CHECK(state='retired' OR replaced_by_kind IS NULL)
-) STRICT, WITHOUT ROWID;
+    CHECK(state='retired' OR replaced_by IS NULL)
+) STRICT;
 CREATE INDEX execution_key_retired ON execution_key(revision) WHERE state='retired';
-CREATE INDEX execution_key_replacement ON execution_key(replaced_by_kind,replaced_by_id)
-    WHERE replaced_by_kind IS NOT NULL;
+CREATE INDEX execution_key_replacement ON execution_key(replaced_by) WHERE replaced_by IS NOT NULL;
 
 CREATE TABLE execution_revision (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
 INSERT INTO execution_revision VALUES (1,0);
 
 CREATE TABLE execution (
-    kind TEXT NOT NULL,
-    id TEXT NOT NULL,
+    execution_id INTEGER PRIMARY KEY REFERENCES execution_key(execution_id),
     sort_start_ms INTEGER NOT NULL,
     started_at_ms INTEGER,
-    start_source TEXT NOT NULL CHECK(start_source IN ('runner','job','first_call','unknown')),
+    start_source INTEGER NOT NULL REFERENCES summary_value(value_id),
     ended_at_ms INTEGER,
-    terminal TEXT,
+    terminal INTEGER REFERENCES summary_value(value_id),
     error_class TEXT,
     last_activity_ms INTEGER NOT NULL,
     ended INTEGER NOT NULL CHECK(ended IN (0,1)),
-    governing_input TEXT NOT NULL CHECK(governing_input IN ('runs','prefrontal')),
+    governing_input INTEGER NOT NULL REFERENCES summary_value(value_id),
     first_call_ms INTEGER,
     last_call_ms INTEGER,
     title TEXT,
-    alfonso TEXT,
-    parent_alfonso TEXT,
-    workload TEXT,
-    task TEXT,
-    project_id TEXT,
-    workspace TEXT,
-    PRIMARY KEY(kind,id),
-    FOREIGN KEY(kind,id) REFERENCES execution_key(kind,id)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX execution_start ON execution(sort_start_ms DESC,kind DESC,id DESC);
+    alfonso INTEGER REFERENCES summary_value(value_id),
+    parent_alfonso INTEGER REFERENCES summary_value(value_id),
+    workload INTEGER REFERENCES summary_value(value_id),
+    task INTEGER REFERENCES summary_value(value_id),
+    project_id INTEGER REFERENCES summary_value(value_id),
+    workspace INTEGER REFERENCES summary_value(value_id)
+) STRICT;
+CREATE INDEX execution_start ON execution(sort_start_ms DESC);
 CREATE INDEX execution_last_activity ON execution(last_activity_ms) WHERE ended=0;
 CREATE INDEX execution_status ON execution(ended,terminal,governing_input,start_source,last_activity_ms);
-CREATE INDEX execution_alfonso ON execution(alfonso,sort_start_ms DESC,kind DESC,id DESC);
-CREATE INDEX execution_workspace ON execution(workspace,sort_start_ms DESC,kind DESC,id DESC);
-CREATE INDEX execution_project ON execution(project_id,sort_start_ms DESC,kind DESC,id DESC);
-CREATE INDEX execution_workload ON execution(workload,sort_start_ms DESC,kind DESC,id DESC);
+CREATE INDEX execution_alfonso ON execution(alfonso,sort_start_ms DESC);
+CREATE INDEX execution_workspace ON execution(workspace,sort_start_ms DESC);
+CREATE INDEX execution_project ON execution(project_id,sort_start_ms DESC);
+CREATE INDEX execution_workload ON execution(workload,sort_start_ms DESC);
 
 -- Each atom belongs to exactly one execution. The atom survives regrouping,
 -- which lets figures join on the same runner handle before and after a split.
 CREATE TABLE execution_atom (
     atom_id INTEGER PRIMARY KEY REFERENCES execution_local_id(local_id),
-    runner TEXT NOT NULL CHECK(runner IN ('broca','thalamus')),
-    atom TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    id TEXT NOT NULL,
+    execution_id INTEGER NOT NULL REFERENCES execution_local_id(local_id),
     session_ref TEXT,
     session TEXT,
-    run_id TEXT,
-    UNIQUE(runner,atom)
+    run_id TEXT
 ) STRICT;
-CREATE INDEX execution_atom_owner ON execution_atom(kind,id);
+CREATE INDEX execution_atom_owner ON execution_atom(execution_id);
 
 CREATE TABLE execution_runner (
-    kind TEXT NOT NULL, id TEXT NOT NULL, runner TEXT NOT NULL, harness TEXT NOT NULL,
-    PRIMARY KEY(kind,id,runner,harness)
+    execution_id INTEGER NOT NULL REFERENCES execution_local_id(local_id),
+    runner INTEGER NOT NULL REFERENCES summary_value(value_id),
+    harness INTEGER NOT NULL REFERENCES summary_value(value_id),
+    PRIMARY KEY(execution_id,runner,harness)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX execution_runner_filter ON execution_runner(runner,harness);
 CREATE TABLE execution_task (
-    kind TEXT NOT NULL, id TEXT NOT NULL, workload TEXT NOT NULL, task TEXT NOT NULL,
-    PRIMARY KEY(kind,id,workload,task)
+    execution_id INTEGER NOT NULL REFERENCES execution_local_id(local_id),
+    workload INTEGER NOT NULL REFERENCES summary_value(value_id),
+    task INTEGER NOT NULL REFERENCES summary_value(value_id),
+    PRIMARY KEY(execution_id,workload,task)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX execution_task_filter ON execution_task(workload,task);
 
@@ -442,10 +434,10 @@ CREATE TABLE runs_extra_quantity (
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE runs_extra_weight (
     extra INTEGER NOT NULL REFERENCES runs_extra(id) ON DELETE CASCADE,
-    plan TEXT NOT NULL, account TEXT, credential INTEGER NOT NULL, provider TEXT NOT NULL,
-    identity TEXT NOT NULL, effective INTEGER NOT NULL, hi INTEGER NOT NULL, lo INTEGER NOT NULL
-) STRICT;
-CREATE INDEX runs_extra_weight_group ON runs_extra_weight(extra);
+    member INTEGER NOT NULL REFERENCES summary_value(value_id),
+    hi INTEGER NOT NULL, lo INTEGER NOT NULL CHECK(hi<>0 OR lo<>0),
+    PRIMARY KEY(extra,member)
+) STRICT, WITHOUT ROWID;
 
 -- The runner-qualified atom is independent of which execution owns it.
 -- Keep the figure columns in the order used by report::hourly::runs_storage.
@@ -521,7 +513,8 @@ CREATE TABLE valuation_run_cell (
     base_tokens INTEGER NOT NULL, unvalued_measurements INTEGER NOT NULL, unvalued_tokens INTEGER NOT NULL,
     no_rate INTEGER NOT NULL, refused INTEGER NOT NULL, non_usd INTEGER NOT NULL,
     missing_model INTEGER NOT NULL, valuation_error INTEGER NOT NULL, pending_hours INTEGER NOT NULL,
-    has_weight INTEGER NOT NULL,
+    has_extra_weight INTEGER NOT NULL, zero_weight_members INTEGER REFERENCES summary_value(value_id),
+    weight_member INTEGER REFERENCES summary_value(value_id), weight_hi INTEGER, weight_lo INTEGER,
     PRIMARY KEY(kind,hour_number,owner_id,provider,model,attribution),
     FOREIGN KEY(kind,hour_number) REFERENCES valuation_hour(kind,hour_number)
 ) STRICT, WITHOUT ROWID;
@@ -529,9 +522,6 @@ CREATE INDEX valuation_run_cell_owner ON valuation_run_cell(owner_id,kind,hour_n
 CREATE INDEX valuation_run_cell_ungrouped ON valuation_run_cell(kind,hour_number,owner_id) WHERE owner_id<0;
 CREATE TRIGGER valuation_run_cell_extra_delete AFTER DELETE ON valuation_run_cell
     WHEN OLD.extra IS NOT NULL BEGIN DELETE FROM runs_extra WHERE id=OLD.extra; END;
-CREATE INDEX valuation_fee_weights ON valuation_cell(kind,hour_number,plan,plan_account,plan_record,list_numerator)
-    WHERE plan_record IS NOT NULL;
-
 CREATE TABLE valuation_run_hour (
     kind INTEGER NOT NULL,
     hour_number INTEGER NOT NULL,
@@ -543,7 +533,7 @@ CREATE TABLE valuation_run_hour (
     FOREIGN KEY(kind,hour_number) REFERENCES valuation_hour(kind,hour_number)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX execution_range_activity ON execution(last_activity_ms,kind,id,sort_start_ms,started_at_ms,
+CREATE INDEX execution_range_activity ON execution(last_activity_ms,sort_start_ms,started_at_ms,
     first_call_ms,last_call_ms,ended,ended_at_ms,terminal,governing_input,start_source,
     alfonso,project_id,workspace,workload);
 
@@ -601,7 +591,8 @@ CREATE TABLE valuation_run_day (
     base_tokens INTEGER NOT NULL, unvalued_measurements INTEGER NOT NULL, unvalued_tokens INTEGER NOT NULL,
     no_rate INTEGER NOT NULL, refused INTEGER NOT NULL, non_usd INTEGER NOT NULL,
     missing_model INTEGER NOT NULL, valuation_error INTEGER NOT NULL, pending_hours INTEGER NOT NULL,
-    has_weight INTEGER NOT NULL,
+    has_extra_weight INTEGER NOT NULL, zero_weight_members INTEGER REFERENCES summary_value(value_id),
+    weight_member INTEGER REFERENCES summary_value(value_id), weight_hi INTEGER, weight_lo INTEGER,
     PRIMARY KEY(owner_id,attribution,day)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX valuation_run_day_range ON valuation_run_day(day,owner_id) WHERE owner_id<0;
@@ -619,7 +610,8 @@ CREATE TABLE valuation_run_hour_global (
     base_tokens INTEGER NOT NULL, unvalued_measurements INTEGER NOT NULL, unvalued_tokens INTEGER NOT NULL,
     no_rate INTEGER NOT NULL, refused INTEGER NOT NULL, non_usd INTEGER NOT NULL,
     missing_model INTEGER NOT NULL, valuation_error INTEGER NOT NULL, pending_hours INTEGER NOT NULL,
-    has_weight INTEGER NOT NULL,
+    has_extra_weight INTEGER NOT NULL, zero_weight_members INTEGER REFERENCES summary_value(value_id),
+    weight_member INTEGER REFERENCES summary_value(value_id), weight_hi INTEGER, weight_lo INTEGER,
     PRIMARY KEY(hour_number,owner_id)
 ) STRICT, WITHOUT ROWID;
 CREATE TRIGGER valuation_run_hour_global_extra_delete AFTER DELETE ON valuation_run_hour_global
@@ -638,9 +630,8 @@ CREATE VIEW valuation_run_cell_day AS SELECT *, hour_number/24-(hour_number%24<0
     FROM valuation_run_cell WHERE kind=0;
 
 INSERT OR IGNORE INTO valuation_run_day_dirty(day,owner_id,attribution)
-    SELECT c.day,k.local_id,0 FROM valuation_run_cell_day c
-    CROSS JOIN execution_atom a ON a.atom_id=c.owner_id
-    CROSS JOIN execution_local_id k ON (k.kind,k.name)=(a.kind,a.id);
+    SELECT c.day,a.execution_id,0 FROM valuation_run_cell_day c
+    CROSS JOIN execution_atom a ON a.atom_id=c.owner_id;
 INSERT OR IGNORE INTO valuation_run_day_dirty(day,owner_id,attribution)
     SELECT day,owner_id,attribution FROM valuation_run_cell_day WHERE owner_id<0;
 INSERT OR IGNORE INTO valuation_run_day_dirty(day,owner_id,attribution)
@@ -655,25 +646,25 @@ INSERT OR IGNORE INTO valuation_run_day_dirty(day,owner_id,attribution)
 -- the whole-population day totals do not depend on execution membership.
 CREATE TRIGGER valuation_run_day_atom_insert AFTER INSERT ON execution_atom BEGIN
     INSERT INTO valuation_run_day_dirty(day,owner_id,attribution)
-    SELECT DISTINCT day,k.local_id,0 FROM valuation_run_cell_day c
-    CROSS JOIN execution_local_id k ON (k.kind,k.name)=(NEW.kind,NEW.id) WHERE c.owner_id=NEW.atom_id AND c.owner_id>0
+    SELECT DISTINCT day,NEW.execution_id,0 FROM valuation_run_cell_day c
+    WHERE c.owner_id=NEW.atom_id AND c.owner_id>0
     ON CONFLICT(day,owner_id,attribution) DO UPDATE SET revision=revision+1;
 END;
 CREATE TRIGGER valuation_run_day_atom_delete AFTER DELETE ON execution_atom BEGIN
     INSERT INTO valuation_run_day_dirty(day,owner_id,attribution)
-    SELECT DISTINCT day,k.local_id,0 FROM valuation_run_cell_day c
-    CROSS JOIN execution_local_id k ON (k.kind,k.name)=(OLD.kind,OLD.id) WHERE c.owner_id=OLD.atom_id AND c.owner_id>0
+    SELECT DISTINCT day,OLD.execution_id,0 FROM valuation_run_cell_day c
+    WHERE c.owner_id=OLD.atom_id AND c.owner_id>0
     ON CONFLICT(day,owner_id,attribution) DO UPDATE SET revision=revision+1;
 END;
-CREATE TRIGGER valuation_run_day_atom_update AFTER UPDATE OF kind,id ON execution_atom
-WHEN (OLD.kind,OLD.id) IS NOT (NEW.kind,NEW.id) BEGIN
+CREATE TRIGGER valuation_run_day_atom_update AFTER UPDATE OF execution_id ON execution_atom
+WHEN OLD.execution_id IS NOT NEW.execution_id BEGIN
     INSERT INTO valuation_run_day_dirty(day,owner_id,attribution)
-    SELECT DISTINCT day,k.local_id,0 FROM valuation_run_cell_day c
-    CROSS JOIN execution_local_id k ON (k.kind,k.name)=(OLD.kind,OLD.id) WHERE c.owner_id=OLD.atom_id AND c.owner_id>0
+    SELECT DISTINCT day,OLD.execution_id,0 FROM valuation_run_cell_day c
+    WHERE c.owner_id=OLD.atom_id AND c.owner_id>0
     ON CONFLICT(day,owner_id,attribution) DO UPDATE SET revision=revision+1;
     INSERT INTO valuation_run_day_dirty(day,owner_id,attribution)
-    SELECT DISTINCT day,k.local_id,0 FROM valuation_run_cell_day c
-    CROSS JOIN execution_local_id k ON (k.kind,k.name)=(NEW.kind,NEW.id) WHERE c.owner_id=NEW.atom_id AND c.owner_id>0
+    SELECT DISTINCT day,NEW.execution_id,0 FROM valuation_run_cell_day c
+    WHERE c.owner_id=NEW.atom_id AND c.owner_id>0
     ON CONFLICT(day,owner_id,attribution) DO UPDATE SET revision=revision+1;
 END;
 
