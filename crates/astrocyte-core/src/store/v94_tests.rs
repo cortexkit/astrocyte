@@ -35,9 +35,10 @@ fn schema_v94_repairs_only_wholly_shadowed_vault_restamps() {
     let hand = store
         .with_conn(|conn| Ok(table_rows(conn, "account_subscription")))
         .unwrap();
-    let outcome = migrate_store(&store).unwrap();
+    let through_v94 = &MIGRATIONS[..=before.len()];
+    let outcome = store.migrate("astrocyte", through_v94).unwrap();
     assert_eq!((outcome.recorded, outcome.applied), (94, 1));
-    assert_eq!(migrate_store(&store).unwrap().applied, 0);
+    assert_eq!(store.migrate("astrocyte", through_v94).unwrap().applied, 0);
     store.with_conn(|conn| {
         let rows: Vec<(String, Option<i64>)> = conn.prepare(
             "SELECT credential_ref,effective_to_ms FROM credential_subscription ORDER BY credential_ref",
