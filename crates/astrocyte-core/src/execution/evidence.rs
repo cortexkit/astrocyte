@@ -44,7 +44,7 @@ pub(super) struct Atom {
     pub session_ref: Option<String>,
     pub session: Option<String>,
     pub run_id: Option<String>,
-    payer_harness: Option<String>,
+    pub payer_harness: Option<String>,
     pub harnesses: BTreeSet<String>,
 }
 

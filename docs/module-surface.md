@@ -1375,6 +1375,11 @@ after its last activity. Thalamus turns derived from payer links have
 An event set aside by the lifecycle reader is lost to the projection and is
 visible only as a set-aside record.
 
+The Thalamus `transcript` locator includes `host_session` and `host_harness`
+only when both are available from the same payer row. `host_harness` is the
+payer's exact harness string, not the Tracker's runner harness name. A job's
+`transcript.runs` uses the same locator for each Thalamus member.
+
 List returns `{v, revision, rows, retired, next?, totals}`. A cursor binds the
 range and filters, including `include_unmanaged`. The fixed sort pair keeps a
 late start from moving a row. Paging never repeats a key or skips one that
@@ -1398,8 +1403,11 @@ each model without filtering items. Without a range those figures are omitted;
 1–200. Continue with the same key and range on detail or the same range and
 filters on list; a mismatched cursor is `invalid_request`.
 
-See the [v2 read vectors](../crates/astrocyte-module/test-vectors/usage-runs-v2/README.md)
-for exact replies, both filter examples and the matching row counts.
+See [usage-runs-v2.1](../crates/astrocyte-module/test-vectors/usage-runs-v2.1/README.md)
+for exact replies with recorded costs, allocated fees and transcript locators,
+and [usage-runs-v2](../crates/astrocyte-module/test-vectors/usage-runs-v2/README.md)
+for filter examples and matching row counts. The directory names identify
+sample sets; requests for both sets use `v: 2`.
 
 #### `usage.runs.subscribe`
 

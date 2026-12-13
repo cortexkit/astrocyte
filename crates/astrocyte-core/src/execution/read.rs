@@ -181,6 +181,8 @@ enum RunTranscript {
         #[serde(skip_serializing_if = "Option::is_none")]
         host_session: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        host_harness: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         run_id: Option<String>,
     },
 }
@@ -407,7 +409,7 @@ fn runners(conn: &Connection, (kind, id): (&str, &str)) -> Result<Vec<Runner>, R
 fn transcript(conn: &Connection, identity: &Identity) -> Result<Transcript, ReportError> {
     let (kind, id) = identity.storage_parts();
     let mut stmt = conn.prepare_cached(
-        "SELECT k.kind,k.name,a.session_ref,a.session,a.run_id
+        "SELECT k.kind,k.name,a.session_ref,a.session,a.run_id,a.payer_harness
         FROM execution_local_id owner CROSS JOIN execution_atom a ON a.execution_id=owner.local_id
         CROSS JOIN execution_local_id k ON k.local_id=a.atom_id
         WHERE (owner.kind,owner.name)=(?1,?2) ORDER BY k.kind,k.name",
@@ -423,11 +425,16 @@ fn transcript(conn: &Connection, identity: &Identity) -> Result<Transcript, Repo
                 session_ref,
                 session,
             },
-            RunnerKind::Thalamus => RunTranscript::Thalamus {
-                session_ref,
-                host_session: session,
-                run_id: row.get(4)?,
-            },
+            RunnerKind::Thalamus => {
+                // Emit the host pair together; an older atom may have only the session.
+                let (host_session, host_harness) = session.zip(row.get(5)?).unzip();
+                RunTranscript::Thalamus {
+                    session_ref,
+                    host_session,
+                    host_harness,
+                    run_id: row.get(4)?,
+                }
+            }
         });
     }
     Ok(if runs.is_empty() {

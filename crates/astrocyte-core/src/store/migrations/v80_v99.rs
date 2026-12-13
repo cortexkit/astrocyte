@@ -799,3 +799,7 @@ WHERE v.operator='vault' AND v.effective_to_ms IS NULL
   );
 CREATE TEMP TABLE vault_subscription_repair_count AS SELECT changes() AS closed;
 "#;
+
+pub(in crate::store) const V95: &str = r#"
+ALTER TABLE execution_atom ADD COLUMN payer_harness TEXT;
+"#;

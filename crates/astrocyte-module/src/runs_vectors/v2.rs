@@ -12,16 +12,20 @@ use rusqlite::params;
 use serde_json::{json, Value};
 
 const COMPUTER: &str = "00000000000000000000000000000001";
-const NOW: i64 = 200;
+pub(super) const NOW: i64 = 200;
 
-fn fixture() -> SharedState {
+pub(super) fn fixture() -> SharedState {
     let state = test_state();
     state.identify_budget_computer(Some(COMPUTER.parse().unwrap()));
     state
 }
 
-fn read(state: &SharedState, method: &str, params: Value) -> Value {
-    match ops::dispatch_with_clock(state, method, params, || NOW) {
+pub(super) fn read(state: &SharedState, method: &str, params: Value) -> Value {
+    read_at(state, method, params, NOW)
+}
+
+pub(super) fn read_at(state: &SharedState, method: &str, params: Value, now: i64) -> Value {
+    match ops::dispatch_with_clock(state, method, params, || now) {
         Ok(result) => json!({"result":result}),
         Err((code, message)) => json!({"error":{"code":code,"message":message}}),
     }
@@ -47,25 +51,38 @@ fn refresh(state: &SharedState, filter: Value, before: &Value) -> Value {
     )
 }
 
-fn rows(reply: &Value) -> &[Value] {
+pub(super) fn rows(reply: &Value) -> &[Value] {
     reply["result"]["rows"]
         .as_array()
         .unwrap_or_else(|| panic!("expected rows: {reply}"))
 }
 
-fn save(vectors: &mut Vectors, name: &str, reply: &Value) {
+pub(super) fn save(vectors: &mut Vectors, name: &str, reply: &Value) {
     vectors.record(name, &serde_json::to_vec(reply).unwrap());
 }
 
-fn key(kind: &str, id: Value) -> Value {
+fn save_published_thalamus_list(vectors: &mut Vectors, name: &str, mut reply: Value) {
+    // Keep host_session but omit host_harness to match the published v2 bytes.
+    for row in reply["result"]["rows"].as_array_mut().unwrap() {
+        if row["transcript"]["runner"] == "thalamus" {
+            row["transcript"]
+                .as_object_mut()
+                .unwrap()
+                .remove("host_harness");
+        }
+    }
+    save(vectors, name, &reply);
+}
+
+pub(super) fn key(kind: &str, id: Value) -> Value {
     json!({"computer":COMPUTER,"kind":kind,"id":id})
 }
 
-fn broca_key(run: &str) -> Value {
+pub(super) fn broca_key(run: &str) -> Value {
     key("run", json!({"runner":"broca","run_id":run}))
 }
 
-fn commit_facts(state: &SharedState, facts: Vec<Value>) {
+pub(super) fn commit_facts(state: &SharedState, facts: Vec<Value>) {
     let page = Page {
         facts,
         through: json!(0),
@@ -86,7 +103,13 @@ fn frozen_facts(source: &str) -> Vec<Value> {
         .facts
 }
 
-fn lifecycle(state: &SharedState, run: &str, session: &str, at: i64, terminal: Option<&str>) {
+pub(super) fn lifecycle(
+    state: &SharedState,
+    run: &str,
+    session: &str,
+    at: i64,
+    terminal: Option<&str>,
+) {
     let event_key = format!("{run}:{}", if terminal.is_some() { "end" } else { "start" });
     let event = RunEvent {
         event_key: &event_key,
@@ -115,7 +138,7 @@ fn lifecycle(state: &SharedState, run: &str, session: &str, at: i64, terminal: O
         .unwrap();
 }
 
-fn call(
+pub(super) fn call(
     state: &SharedState,
     producer: &str,
     name: &str,
@@ -229,8 +252,8 @@ fn work_and_runner(vectors: &mut Vectors) {
     assert_eq!(totals["covered_by_plan_calls"], 1);
     assert!(exclusive["result"]["totals"].get("unmanaged").is_none());
     assert_eq!(rows(&inclusive), rows(&exclusive));
-    save(vectors, "list-with-unmanaged.json", &inclusive);
-    save(vectors, "list-without-unmanaged.json", &exclusive);
+    save_published_thalamus_list(vectors, "list-with-unmanaged.json", inclusive);
+    save_published_thalamus_list(vectors, "list-without-unmanaged.json", exclusive);
 
     let work = json!({"work":[{"workload":"mason"},{"workload":"sidekick","task":"prefrontal.sidekick.gather"}]});
     let work_list = list(&state, work.clone(), 50, Value::Null, false);
@@ -254,7 +277,7 @@ fn work_and_runner(vectors: &mut Vectors) {
     assert_eq!(rows(&runner_list)[0]["key"], mason);
     assert_eq!(rows(&runner_list)[1]["key"], pi);
     assert_eq!(rows(&runner_list)[1]["start_source"], "first_call");
-    save(vectors, "list-runner-filter.json", &runner_list);
+    save_published_thalamus_list(vectors, "list-runner-filter.json", runner_list);
 
     let mut running_work = work;
     running_work["status"] = json!(["running"]);

@@ -346,10 +346,11 @@ fn refresh_group(
             keys.insert(owner.clone());
             let execution_id = sql(local_id(tx, owner.kind, &owner.id))?;
             let changed = sql(tx.execute(
-                "INSERT INTO execution_atom VALUES (?1,?2,?3,?4,?5)
-                 ON CONFLICT(atom_id) DO UPDATE SET execution_id=?2,session_ref=?3,session=?4,run_id=?5
-                 WHERE (execution_id,session_ref,session,run_id) IS NOT (?2,?3,?4,?5)",
-                params![atom_id,execution_id,evidence.session_ref.or(facts.payer_ref),evidence.session,evidence.run_id],
+                "INSERT INTO execution_atom (atom_id,execution_id,session_ref,session,run_id,payer_harness)
+                 VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(atom_id) DO UPDATE SET execution_id=?2,session_ref=?3,session=?4,run_id=?5,payer_harness=?6
+                 WHERE (execution_id,session_ref,session,run_id,payer_harness) IS NOT (?2,?3,?4,?5,?6)",
+                params![atom_id,execution_id,evidence.session_ref.or(facts.payer_ref),evidence.session,evidence.run_id,evidence.payer_harness],
             ))? != 0;
             if changed && !rebuilding {
                 revision.changed(tx)?;
