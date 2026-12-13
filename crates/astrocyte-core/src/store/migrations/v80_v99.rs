@@ -802,4 +802,11 @@ CREATE TEMP TABLE vault_subscription_repair_count AS SELECT changes() AS closed;
 
 pub(in crate::store) const V95: &str = r#"
 ALTER TABLE execution_atom ADD COLUMN payer_harness TEXT;
+
+-- Rebuild the existing Thalamus atoms through the normal projection drain.
+-- Look up Thalamus keys first so the migration does not scan Model Runner atoms.
+INSERT OR IGNORE INTO execution_dirty_atom (runner,atom)
+    SELECT k.kind,k.name FROM execution_local_id k
+    CROSS JOIN execution_atom a ON a.atom_id=k.local_id
+    WHERE k.kind='thalamus';
 "#;
