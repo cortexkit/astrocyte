@@ -207,15 +207,6 @@ CREATE TRIGGER thalamus_payer_call_identity_before_link BEFORE INSERT ON thalamu
     WHEN EXISTS (SELECT 1 FROM thalamus_payer_run_link WHERE attempt_id=NEW.attempt_id)
     BEGIN SELECT RAISE(ABORT,'thalamus_payer_call_identity is append-only'); END;
 
-CREATE TRIGGER thalamus_payer_run_link_dirty_hour AFTER INSERT ON thalamus_payer_run_link BEGIN
-    UPDATE attribution_hour SET revision=revision+1 WHERE (kind,hour_number) IN (
-        SELECT e.occurred_at_ms IS NULL,
-               coalesce(e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0),0)
-        FROM thalamus_payer_call_identity AS i JOIN usage_event AS e ON e.event_id=i.event_id
-        WHERE i.attempt_id=NEW.attempt_id AND e.runner='thalamus'
-    );
-END;
-
 -- Multiple payer claims for the same call must agree on its turn; matching
 -- claims still count as only one call. A conflicting run id leaves the
 -- transcript handle unknown without losing the agreed turn identity.
@@ -383,6 +374,40 @@ INSERT OR IGNORE INTO execution_dirty_job SELECT job_kind,job_id FROM job_fact;
 "#;
 
 pub(in crate::store) const V90: &str = r#"
+CREATE TABLE summary_atom_hour (
+    kind INTEGER NOT NULL,
+    hour_number INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    built_revision INTEGER,
+    PRIMARY KEY(kind,hour_number)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE summary_atom_dirty_hour (
+    kind INTEGER NOT NULL,
+    hour_number INTEGER NOT NULL,
+    PRIMARY KEY(kind,hour_number),
+    FOREIGN KEY(kind,hour_number) REFERENCES summary_atom_hour(kind,hour_number)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX summary_atom_hour_stale ON summary_atom_hour(kind,hour_number)
+    WHERE built_revision IS NOT revision;
+CREATE TRIGGER summary_atom_hour_insert AFTER INSERT ON summary_atom_hour BEGIN
+    INSERT INTO summary_atom_dirty_hour VALUES(NEW.kind,NEW.hour_number) ON CONFLICT DO NOTHING;
+END;
+CREATE TRIGGER summary_atom_hour_update AFTER UPDATE OF revision ON summary_atom_hour BEGIN
+    INSERT INTO summary_atom_dirty_hour VALUES(NEW.kind,NEW.hour_number) ON CONFLICT DO NOTHING;
+END;
+
+-- Ledger changes already advance the ordinary revision for event inserts,
+-- repricing, adjustments and chargeability transitions. Follow those writes
+-- in the same transaction, not ordinary summary publication.
+CREATE TRIGGER summary_atom_ledger_insert AFTER INSERT ON summary_hour BEGIN
+    INSERT INTO summary_atom_hour(kind,hour_number) VALUES(NEW.kind,NEW.hour_number)
+    ON CONFLICT(kind,hour_number) DO UPDATE SET revision=revision+1;
+END;
+CREATE TRIGGER summary_atom_ledger_update AFTER UPDATE OF revision ON summary_hour BEGIN
+    INSERT INTO summary_atom_hour(kind,hour_number) VALUES(NEW.kind,NEW.hour_number)
+    ON CONFLICT(kind,hour_number) DO UPDATE SET revision=revision+1;
+END;
+
 -- The runner prefix separates equal handles from different runners. Atom
 -- ownership is intentionally absent: regrouping a job does not change a cell.
 CREATE TABLE summary_atom_cell (
@@ -393,7 +418,7 @@ CREATE TABLE summary_atom_cell (
     model TEXT NOT NULL,
     payload TEXT NOT NULL CHECK(json_valid(payload)),
     PRIMARY KEY(kind,hour_number,atom,provider,model),
-    FOREIGN KEY(kind,hour_number) REFERENCES summary_hour(kind,hour_number)
+    FOREIGN KEY(kind,hour_number) REFERENCES summary_atom_hour(kind,hour_number)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX summary_atom_cell_atom ON summary_atom_cell(atom,kind,hour_number);
 
@@ -414,23 +439,22 @@ FROM usage_event e;
 
 -- A link can add an atom or invalidate a prior claim. Bump the revision as
 -- well as queuing the hour so a build already in flight cannot publish it.
-CREATE TRIGGER summary_payer_run_link_insert AFTER INSERT ON thalamus_payer_run_link BEGIN
-    UPDATE summary_hour SET revision=revision+1 WHERE (kind,hour_number) IN (
-        SELECT e.occurred_at_ms IS NULL,
+CREATE TRIGGER summary_atom_payer_link_insert AFTER INSERT ON thalamus_payer_run_link BEGIN
+    INSERT INTO summary_atom_hour(kind,hour_number)
+        SELECT DISTINCT e.occurred_at_ms IS NULL,
                coalesce(e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0),0)
         FROM thalamus_payer_call_identity i
         CROSS JOIN usage_event e ON e.event_id=i.event_id AND e.runner='thalamus'
         WHERE i.attempt_id=NEW.attempt_id
-    );
-    INSERT OR IGNORE INTO summary_dirty_hour
-        SELECT e.occurred_at_ms IS NULL,
-               coalesce(e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0),0)
-        FROM thalamus_payer_call_identity i
-        CROSS JOIN usage_event e ON e.event_id=i.event_id AND e.runner='thalamus'
-        WHERE i.attempt_id=NEW.attempt_id;
+        ON CONFLICT(kind,hour_number) DO UPDATE SET revision=revision+1;
 END;
 
-INSERT OR IGNORE INTO summary_dirty_hour SELECT kind,hour_number FROM summary_hour;
+INSERT INTO summary_atom_hour(kind,hour_number)
+SELECT occurred_at_ms IS NULL,coalesce(occurred_at_ms/3600000-(occurred_at_ms%3600000<0),0)
+FROM usage_event WHERE run_ref<>'' AND (runner='broca' OR (runner IS NULL AND producer='broca'))
+UNION
+SELECT e.occurred_at_ms IS NULL,coalesce(e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0),0)
+FROM thalamus_payer_call_run a CROSS JOIN usage_event e ON e.event_key=a.event_key;
 "#;
 
 pub(in crate::store) const V91: &str = r#"
@@ -470,6 +494,8 @@ CREATE TABLE valuation_run_hour (
     hour_number INTEGER NOT NULL,
     revision INTEGER NOT NULL,
     attribution_revision INTEGER NOT NULL,
+    atom_revision INTEGER NOT NULL,
+    valued INTEGER NOT NULL,
     PRIMARY KEY(kind,hour_number),
     FOREIGN KEY(kind,hour_number) REFERENCES valuation_hour(kind,hour_number)
 ) STRICT, WITHOUT ROWID;
@@ -478,9 +504,45 @@ CREATE INDEX execution_range_activity ON execution(last_activity_ms,kind,id,sort
     first_call_ms,last_call_ms,ended,ended_at_ms,terminal,governing_input,start_source,
     alfonso,project_id,workspace,workload);
 
--- Revisit existing hours through the attribution valuation queue without
--- invalidating Explore's ordinary valuation cells or plan denominators.
-UPDATE attribution_hour SET valuation_revision=NULL;
+-- Ungrouped calls also contribute to Runs figures, so seed this queue from
+-- all calls, including hours that do not need a recorded atom partition.
+CREATE TABLE valuation_run_dirty_hour (
+    kind INTEGER NOT NULL,
+    hour_number INTEGER NOT NULL,
+    PRIMARY KEY(kind,hour_number)
+) STRICT, WITHOUT ROWID;
+INSERT INTO valuation_run_dirty_hour
+    SELECT DISTINCT occurred_at_ms IS NULL,
+        coalesce(occurred_at_ms/3600000-(occurred_at_ms%3600000<0),0)
+    FROM usage_event;
+CREATE TRIGGER valuation_runs_valuation_insert AFTER INSERT ON valuation_hour BEGIN
+    INSERT INTO valuation_run_dirty_hour VALUES(NEW.kind,NEW.hour_number) ON CONFLICT DO NOTHING;
+END;
+CREATE TRIGGER valuation_runs_valuation_update AFTER UPDATE OF revision ON valuation_hour BEGIN
+    INSERT INTO valuation_run_dirty_hour VALUES(NEW.kind,NEW.hour_number) ON CONFLICT DO NOTHING;
+END;
+CREATE TRIGGER valuation_runs_attribution_update AFTER UPDATE OF revision ON attribution_hour BEGIN
+    INSERT INTO valuation_run_dirty_hour VALUES(NEW.kind,NEW.hour_number) ON CONFLICT DO NOTHING;
+END;
+CREATE TRIGGER valuation_runs_atom_insert AFTER INSERT ON summary_atom_hour BEGIN
+    INSERT INTO valuation_run_dirty_hour VALUES(NEW.kind,NEW.hour_number) ON CONFLICT DO NOTHING;
+END;
+CREATE TRIGGER valuation_runs_atom_update AFTER UPDATE OF revision ON summary_atom_hour BEGIN
+    INSERT INTO valuation_run_dirty_hour VALUES(NEW.kind,NEW.hour_number) ON CONFLICT DO NOTHING;
+END;
+-- Rate invalidations normally find hours by model in summary_cell. A Runs
+-- hour built ahead of its summary may contain models not indexed there yet.
+CREATE TRIGGER valuation_runs_rates_ahead AFTER UPDATE OF generation ON rate_cache_state BEGIN
+    INSERT INTO valuation_run_dirty_hour
+        SELECT d.kind,d.hour_number FROM summary_dirty_hour d
+        CROSS JOIN valuation_run_hour r USING(kind,hour_number)
+        WHERE d.kind=0
+        UNION
+        SELECT s.kind,s.hour_number FROM summary_hour s
+        CROSS JOIN valuation_run_hour r USING(kind,hour_number)
+        WHERE s.kind=0 AND (s.built_revision IS NOT s.revision OR s.format_version IS NOT 6)
+    ON CONFLICT DO NOTHING;
+END;
 "#;
 
 pub(in crate::store) const V92: &str = r#"
@@ -552,6 +614,15 @@ CREATE TRIGGER runs_figure_summary_new AFTER INSERT ON summary_hour BEGIN
     UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
 END;
 CREATE TRIGGER runs_figure_summary_changed AFTER UPDATE OF revision,built_revision ON summary_hour BEGIN
+    UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
+END;
+CREATE TRIGGER runs_figure_atom_new AFTER INSERT ON summary_atom_hour BEGIN
+    UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
+END;
+CREATE TRIGGER runs_figure_atom_changed AFTER UPDATE OF revision ON summary_atom_hour BEGIN
+    UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
+END;
+CREATE TRIGGER runs_figure_runs_valued AFTER INSERT ON valuation_run_hour BEGIN
     UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
 END;
 CREATE TRIGGER runs_figure_valuation_changed AFTER UPDATE OF revision,state ON valuation_hour BEGIN

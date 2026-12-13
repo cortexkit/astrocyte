@@ -1249,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn atom_figures_migration_queues_all_hours_and_leaves_run_cells_intact() {
+    fn atom_figures_migration_queues_only_atom_bearing_hours_and_leaves_run_cells_intact() {
         let (_directory, store) = migration_store();
         let (before, _) = migration_parts(90);
         assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 89);
@@ -1259,8 +1259,19 @@ mod tests {
             })
         };
         let before_cell = store.with_conn(|conn| {
-            conn.execute("INSERT INTO summary_hour(kind,hour_number,revision,built_revision,format_version,events_total)
-                VALUES(0,-1,1,1,?1,1),(0,0,1,1,?1,0),(1,0,1,1,?1,0)", [crate::runs::FORMAT])?;
+            conn.execute_batch("INSERT INTO usage_event(event_id,producer,producer_ref,runner,run_ref,occurred_at_ms,recorded_at_ms,charge_basis)
+                VALUES('model','broca','model',NULL,'run',-1,1,'unknown'),
+                      ('linked','pi','linked','thalamus','raw',3600000,1,'unknown'),
+                      ('unlinked','pi','unlinked','thalamus','raw',0,1,'unknown'),
+                      ('undated','pi','undated',NULL,NULL,NULL,1,'unknown');
+                INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,request_kind,recorded_at_ms,provider,model,auth_selection)
+                    VALUES('attempt',1,'fixture','pi','native','main',10,'provider','model','selected');
+                BEGIN;
+                INSERT INTO thalamus_payer_call_identity VALUES('attempt','linked');
+                INSERT INTO thalamus_payer_run_link VALUES('attempt','turn','raw');
+                COMMIT;
+                DELETE FROM summary_dirty_hour;")?;
+            conn.execute("UPDATE summary_hour SET built_revision=revision,format_version=?1", [crate::runs::FORMAT])?;
             conn.execute("INSERT INTO summary_run_cell(kind,hour_number,run_key,provider,model,first_ms,last_ms,steps,priced,covered,unpriced,pending,reasons)
                 VALUES(0,-1,'run','null','null',-1,-1,1,'{}',0,0,0,'{}')", [])?;
             run_cell(conn)
@@ -1273,13 +1284,13 @@ mod tests {
             .with_conn(|conn| {
                 assert_eq!(run_cell(conn)?, before_cell);
                 let mut queue = conn.prepare(
-                    "SELECT kind,hour_number FROM summary_dirty_hour ORDER BY kind,hour_number",
+                    "SELECT kind,hour_number FROM summary_atom_dirty_hour ORDER BY kind,hour_number",
                 )?;
                 let rows = queue
                     .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
                 assert_eq!(
                     rows.collect::<rusqlite::Result<Vec<_>>>()?,
-                    [(0, -1), (0, 0), (1, 0)]
+                    [(0, -1), (0, 1)]
                 );
                 Ok(())
             })

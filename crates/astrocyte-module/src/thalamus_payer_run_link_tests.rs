@@ -218,9 +218,19 @@ fn thalamus_payer_run_links_fill_already_mirrored_rows_and_dirty_only_linked_hou
     source.drain_for_health(&state, AT, &STOP).unwrap();
     transcript_call(&state, head, "bound-head-conversation", -1);
     transcript_call(&state, worker, "ses_sample_worker", 3_600_001);
+    let mut atoms = astrocyte_core::report::AtomMaintenance::default();
+    crate::refresher::summaries::atom_tick(
+        &state,
+        &mut atoms,
+        &STOP,
+        std::time::Duration::from_secs(1),
+    );
 
     const MIRROR: &str = "SELECT * FROM thalamus_payer_record ORDER BY seq";
-    const HOURS: &str = "SELECT hour_number,revision FROM attribution_hour ORDER BY hour_number";
+    const HOURS: &str = "SELECT hour_number,revision FROM summary_atom_hour ORDER BY hour_number";
+    const DIRTY: &str = "SELECT hour_number FROM summary_atom_dirty_hour ORDER BY hour_number";
+    const ATTRIBUTION: &str =
+        "SELECT hour_number,revision FROM attribution_hour ORDER BY hour_number";
     const CURSOR: &str = "SELECT through_seq,link_through_seq FROM thalamus_payer_cursor";
     let mirror = rows(&state, MIRROR);
     assert_eq!(mirror.len(), 3);
@@ -235,6 +245,8 @@ fn thalamus_payer_run_links_fill_already_mirrored_rows_and_dirty_only_linked_hou
     assert_eq!(rows(&state, REVISION), [vec![Integer(0)]]);
     let before = rows(&state, HOURS);
     assert_eq!(before.len(), 3);
+    assert!(rows(&state, DIRTY).is_empty());
+    let attribution = rows(&state, ATTRIBUTION);
 
     add_link_columns(&store);
     for row in [head, retry, worker] {
@@ -277,11 +289,14 @@ fn thalamus_payer_run_links_fill_already_mirrored_rows_and_dirty_only_linked_hou
         );
     }
     assert_eq!(after.len(), before.len());
+    assert_eq!(rows(&state, DIRTY), [vec![Integer(-1)], vec![Integer(1)]]);
+    assert_eq!(rows(&state, ATTRIBUTION), attribution);
 
     // A restart and another full drain must not redirty an already linked hour.
     let restarted = ThalamusPayerSource::from_data_home(home.path().to_owned());
     restarted.drain_for_health(&state, AT + 2, &STOP).unwrap();
     assert_eq!(rows(&state, HOURS), after);
+    assert_eq!(rows(&state, DIRTY), [vec![Integer(-1)], vec![Integer(1)]]);
     assert_eq!(rows(&state, CALL_LINKS), linked);
     assert_eq!(rows(&state, MIRROR), mirror);
     assert_eq!(rows(&state, REVISION), [vec![Integer(1)]]);

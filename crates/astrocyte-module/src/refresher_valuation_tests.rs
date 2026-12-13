@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn atom_tick_publishes_without_a_clean_spend_summary() {
+    let state = crate::state::test_state();
+    crate::ops::dispatch(&state,"spend.event.ingest",serde_json::json!({
+        "producer":"broca","producer_ref":"atom-budget","run_ref":"run","charge_basis":"metered_api","occurred_at_ms":1,
+        "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":12,"quantity_exponent":0}]
+    })).unwrap();
+    let counts = || {
+        state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT count(*) FROM summary_atom_cell WHERE atom='broca:run'),
+                (SELECT count(*) FROM summary_atom_dirty_hour),
+                (SELECT count(*) FROM summary_dirty_hour)",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    };
+    let stop = AtomicBool::new(false);
+    let mut atoms = astrocyte_core::report::AtomMaintenance::default();
+    atom_tick(&state, &mut atoms, &stop, Duration::ZERO);
+    assert_eq!(counts(), (0, 1, 1));
+    atom_tick(&state, &mut atoms, &stop, Duration::from_secs(1));
+    assert_eq!(counts(), (1, 0, 1));
+}
+
+#[test]
 fn valuation_tick_has_its_own_budget_after_summary_maintenance() {
     let state = crate::state::test_state();
     crate::ops::dispatch(&state,"spend.event.ingest",serde_json::json!({

@@ -2,6 +2,46 @@
 
 use super::*;
 
+pub(super) fn atom_tick(
+    state: &SharedState,
+    atoms: &mut astrocyte_core::report::AtomMaintenance,
+    stop: &AtomicBool,
+    budget: Duration,
+) {
+    let started = std::time::Instant::now();
+    while !stop.load(Ordering::Relaxed) && started.elapsed() < budget {
+        let result = state.with_read_op(|conn| {
+            interrupt_on_stop(conn, stop, || Ok(atoms.read_chunk(conn)))
+                .map_err(|error| ("internal".into(), error.to_string()))?
+                .map_err(|error| ("internal".into(), format!("atom read: {error:?}")))
+        });
+        let ready = match result {
+            Ok(ready) => ready,
+            Err((_, error)) => {
+                if !stop.load(Ordering::Relaxed) {
+                    tracing::warn!(%error, "atom chunk failed");
+                }
+                return;
+            }
+        };
+        if ready && !stop.load(Ordering::Relaxed) {
+            if let Err(error) = state.ordered_write(|tx| {
+                interrupt_on_stop(tx, stop, || Ok(atoms.publish(tx)))
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| format!("atom publish: {error:?}"))?;
+                Ok(((), false))
+            }) {
+                if !stop.load(Ordering::Relaxed) {
+                    tracing::warn!(%error, "atom publication failed");
+                }
+                return;
+            }
+        } else if !atoms.has_pending() {
+            return;
+        }
+    }
+}
+
 /// Valuation owns a separate budget, so a stale list value never delays the
 /// summary maintenance that serves existing recorded-spend reports.
 pub(super) fn valuation_tick(

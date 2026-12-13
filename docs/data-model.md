@@ -68,7 +68,7 @@ copies that timeout without running the table-creating probes.
 | `thalamus_payer_cursor` | The row records the payer store incarnation, committed sequence and the separate progress of the run-link backfill. | upsert with each mirror page |
 | `thalamus_payer_session` | Each row preserves the declared owner of a THALAMUS session. | insert once per harness and session |
 | `thalamus_payer_record` | Each row preserves one payer attempt, including its original usage JSON, after THALAMUS deletes its copy. | insert only |
-| `thalamus_payer_run_link` | Each row links a mirrored payer attempt to its turn and, when reported, its run handle. | insert only; invalidates the linked call's hour |
+| `thalamus_payer_run_link` | Each row links a mirrored payer attempt to its turn and, when reported, its run handle. | insert only; invalidates the linked call's Runs atom hour |
 | `thalamus_payer_call_identity` | Each row records a ledger event identity claimed by a payer attempt, even before that event arrives. | insert only, before the attempt's link is recorded |
 | `thalamus_payer_first_seen` | Each row preserves when a transcript call first waited for its payer when its reported time was absent or in the future. | insert once per event |
 | `thalamus_payer_coverage` | Each row identifies one payer coverage exception, so replay cannot count it twice. | insert once per kind and identity |
@@ -111,7 +111,9 @@ copies that timeout without running the table-creating probes.
 | `summary_money` | Each row holds current-head or adjustment contributions in their actual currency, together with a presence count. | Rebuilds replace these rows. |
 | `summary_cost_frequency` | Each row counts an exact current-head value in the dated, complete, currency-known work-class sample. | Rebuilds replace these rows. |
 | `summary_run_cell` | Each row stores step counts, token totals and presence, and current-charge cost maps for one run key, provider and model, and hour. | The existing hourly rebuild and audit replace these rows. |
-| `summary_atom_cell` | Each row holds recorded figures by runner-qualified atom, model and hour for Runs v2. | The hourly rebuild replaces these rows. |
+| `summary_atom_hour` | Each row tracks the current and built revisions of an atom hour. | Ledger writes and payer links advance the revision; the atom pass records the revision it built. |
+| `summary_atom_dirty_hour` | Each row queues an atom hour independently of spend summaries. | Successful atom publication removes these keys. |
+| `summary_atom_cell` | Each row holds recorded figures by runner-qualified atom, model and hour for Runs v2. | The atom pass replaces these rows. |
 | `summary_audit_state` | The row records the independent audit's cursor, next start time and progress statistics. | The audit updates this row. |
 | `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. | Refresher publication replaces changed timelines. |
 | `rate_model` | Each row records a fetched catalog version and current alias target or a plan provider's public API-card target (its API twin); an index finds referring models. | The refresher discovers new models incrementally and re-reads them on catalog advances. |
@@ -124,7 +126,8 @@ copies that timeout without running the table-creating probes.
 | `attribution_cell` | Each row aggregates an hour, currency, attribution tuple, provider and model, retaining counters, exact quantities with presence counts, recorded currency sums and the exact metered subtotal before charge bases are combined. | The summary pass replaces these rows from its existing ledger read. |
 | `attribution_valuation_cell` | Each row adds the plan member and immutable plan record to an attribution key and retains the recorded payload, exact list numerator and unvalued reasons. | The valuation pass replaces these rows from its existing ledger read. |
 | `valuation_run_cell` | Each row holds Runs figures and valuation inputs by hour, model, attribution and run atom or ungrouped call category. | The valuation pass replaces these rows. |
-| `valuation_run_hour` | Each row records which hour and attribution revisions the Runs valuation cells reflect. | The valuation pass publishes these marks. |
+| `valuation_run_hour` | Each row records which atom, valuation and attribution revisions the Runs cells reflect. | Runs valuation publishes these marks independently of report valuation. |
+| `valuation_run_dirty_hour` | Each row queues a Runs valuation hour without changing ordinary report cells. | Changes to the inputs queue hours; successful Runs valuation removes these keys. |
 | `valuation_run_day` | Each row reduces clean hourly figures for a UTC day by execution or ungrouped category, or holds a population total. | The Runs day pass replaces these rows. |
 | `valuation_run_day_dirty` | Each row queues a UTC day and owner for rebuilding, with a revision fence. | queue |
 | `valuation_run_hour_global` | Each row reduces a clean hour's figures for an unfiltered population. | The valuation pass replaces these rows. |
@@ -798,8 +801,9 @@ If the Runs stream (for a lone run) or the Prefrontal job fact reader (for a job
 is no longer current, the row becomes unknown sooner.
 
 Runs v2 combines hourly cells for the execution's atoms, so regrouping does not
-rewrite ledger calls or their hourly figures. Dirty, missing and partial hours
-are reduced from base calls, and clean whole days can use day totals. Recorded
+rewrite ledger calls or their hourly figures. Atom and Runs valuation backfills
+do not invalidate spend summaries. Runs reduces dirty, missing and partial hours
+from base calls, and clean whole days can use day totals. Recorded
 charges, list value and plan-fee allocation use the ledger and the same valuation
 rules as `spend.report`, not client pricing.
 

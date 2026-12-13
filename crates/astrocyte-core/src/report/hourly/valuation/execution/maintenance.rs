@@ -1,0 +1,183 @@
+use super::{cells::Builder, days, *};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revisions {
+    value: i64,
+    attribution: i64,
+    atom: i64,
+}
+
+fn revisions(conn: &Connection, hour: Hour) -> Result<Option<Revisions>, ReportError> {
+    let sql = format!(
+        "SELECT v.revision,coalesce(a.revision,0),coalesce(h.revision,0)
+         FROM valuation_run_dirty_hour d JOIN valuation_hour v USING(kind,hour_number)
+         LEFT JOIN attribution_hour a USING(kind,hour_number)
+         LEFT JOIN summary_atom_hour h USING(kind,hour_number)
+         WHERE (d.kind,d.hour_number)=(?1,?2) AND {}",
+        atoms::CURRENT
+    );
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row(params![hour.kind, hour.number], |row| {
+            Ok(Revisions {
+                value: row.get(0)?,
+                attribution: row.get(1)?,
+                atom: row.get(2)?,
+            })
+        })
+        .optional()?)
+}
+
+struct Build {
+    hour: Hour,
+    revisions: Revisions,
+    generations: Generations,
+    after: Option<i64>,
+    cells: Builder,
+    fetched: bool,
+    ready: bool,
+}
+
+impl Build {
+    fn current(&self, conn: &Connection) -> Result<bool, ReportError> {
+        Ok(revisions(conn, self.hour)? == Some(self.revisions)
+            && generations(conn)? == self.generations
+            && cache_generation(conn)? == self.generations.rate)
+    }
+}
+
+/// Builds Runs figures from the ledger even when ordinary report cells are stale.
+#[derive(Default)]
+pub(in crate::report::hourly::valuation) struct Maintenance {
+    pending: Option<Build>,
+    after: Option<Hour>,
+    days: Option<days::Pending>,
+}
+
+impl Maintenance {
+    pub(in crate::report::hourly::valuation) fn has_pending(&self) -> bool {
+        self.pending.is_some() || self.days.is_some()
+    }
+
+    #[cfg(test)]
+    pub(in crate::report::hourly::valuation) fn has_ready_days(&self) -> bool {
+        self.days.is_some()
+    }
+
+    pub(in crate::report::hourly::valuation) fn read_chunk(
+        &mut self,
+        conn: &Connection,
+    ) -> Result<bool, ReportError> {
+        if self.days.is_some() {
+            return Ok(true);
+        }
+        let mut build = if let Some(build) = self.pending.take() {
+            build
+        } else {
+            #[cfg(test)]
+            if !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='valuation_run_dirty_hour')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Ok(false);
+            }
+            let next = |after: Option<Hour>| {
+                let sql = format!(
+                    "SELECT q.kind,q.hour_number FROM valuation_run_dirty_hour q
+                     LEFT JOIN summary_atom_hour h USING(kind,hour_number)
+                     WHERE (?1 IS NULL OR (q.kind,q.hour_number)>(?1,?2)) AND {}
+                     ORDER BY q.kind,q.hour_number LIMIT 1",
+                    atoms::CURRENT
+                );
+                conn.prepare_cached(&sql)?
+                    .query_row(
+                        params![after.map(|h| h.kind), after.map(|h| h.number)],
+                        |row| {
+                            Ok(Hour {
+                                kind: row.get(0)?,
+                                number: row.get(1)?,
+                            })
+                        },
+                    )
+                    .optional()
+            };
+            let picked = match next(self.after)? {
+                None if self.after.is_some() => next(None)?,
+                picked => picked,
+            };
+            let Some(hour) = picked else {
+                self.days = days::Pending::read(conn)?;
+                return Ok(self.days.is_some());
+            };
+            self.after = Some(hour);
+            let Some(revisions) = revisions(conn, hour)? else {
+                return Ok(false);
+            };
+            Build {
+                hour,
+                revisions,
+                generations: generations(conn)?,
+                after: None,
+                cells: Builder::new(),
+                fetched: true,
+                ready: false,
+            }
+        };
+        if !build.current(conn)? {
+            return Ok(false);
+        }
+        let last = conn.query_row(&page_end_sql(build.hour, build.after), [], |row| row.get(0))?;
+        let count = if let Some(last) = last {
+            let (count, fetched) = reduce_both(
+                conn,
+                &chunk_filter(build.hour, build.after, last),
+                &PlanBook::load(conn)?,
+                &mut Cells::new(),
+                None,
+                None,
+                Some(&mut build.cells),
+            )?;
+            build.fetched &= fetched;
+            count
+        } else {
+            0
+        };
+        if build.cells.len() > MAX_PUBLICATION_ROWS {
+            return Ok(false);
+        }
+        build.after = last;
+        build.ready = count < CHUNK;
+        let ready = build.ready;
+        self.pending = Some(build);
+        Ok(ready)
+    }
+
+    pub(in crate::report::hourly::valuation) fn publish(
+        &mut self,
+        tx: &Transaction<'_>,
+    ) -> Result<bool, ReportError> {
+        if let Some(days) = self.days.take() {
+            return days.publish(tx);
+        }
+        let Some(build) = self.pending.take() else {
+            return Ok(false);
+        };
+        if !build.ready || !build.current(tx)? {
+            return Ok(false);
+        }
+        build.cells.publish(
+            tx,
+            build.hour,
+            build.revisions.value,
+            build.revisions.attribution,
+            build.revisions.atom,
+            build.fetched,
+        )?;
+        tx.execute(
+            "DELETE FROM valuation_run_dirty_hour WHERE (kind,hour_number)=(?1,?2)",
+            params![build.hour.kind, build.hour.number],
+        )?;
+        Ok(true)
+    }
+}

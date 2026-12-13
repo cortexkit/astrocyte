@@ -143,6 +143,7 @@ fn reduce_both(
     mut visit: Option<&mut VisitCall<'_>>,
     mut runs: Option<&mut execution::cells::Builder>,
 ) -> Result<(usize, bool), ReportError> {
+    let explore = visit.is_none() && runs.is_none();
     let (mut projection, mut maps) = projection.map_or((None, None), |(projection, maps)| {
         (Some(projection), Some(maps))
     });
@@ -258,7 +259,7 @@ fn reduce_both(
             payer.as_deref(),
             event.occurred_at_ms,
         );
-        if visit.is_none() {
+        if explore {
             let data = members.entry((member.clone(), tuple.clone())).or_default();
             data.observe_event(&ledger, event)?;
             if let Some(projected) = projection.as_deref_mut().filter(|_| disagrees) {
@@ -349,6 +350,9 @@ fn reduce_both(
             visit(&ledger, event, member, Some(value))?;
             continue;
         }
+        if !explore {
+            continue;
+        }
         let apply = |cell: &mut ValuedCell| -> Result<(), ReportError> {
             cell.recorded.base_rate_tier_untested_tokens = checked_add(
                 cell.recorded.base_rate_tier_untested_tokens,
@@ -368,7 +372,7 @@ fn reduce_both(
             )?;
         }
     }
-    if visit.is_some() {
+    if !explore {
         return Ok((ledger.events.len(), fetched));
     }
     let mut stmt = conn.prepare(&format!("SELECT event_key,currency,amount_nanos FROM adjustment WHERE event_key IN (SELECT event_key FROM usage_event WHERE {filter})"))?;
@@ -527,7 +531,6 @@ struct Pending {
     generations: Generations,
     after: Option<i64>,
     cells: Cells,
-    runs: Option<execution::cells::Builder>,
     fetched: bool,
     ready: bool,
 }
@@ -537,7 +540,7 @@ struct Pending {
 pub struct ValuationMaintenance {
     pending: Option<Pending>,
     after: Option<Hour>,
-    days: Option<execution::days::Pending>,
+    runs: execution::maintenance::Maintenance,
 }
 
 impl ValuationMaintenance {
@@ -574,17 +577,17 @@ impl ValuationMaintenance {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.pending.is_some() || self.days.is_some()
+        self.pending.is_some() || self.runs.has_pending()
     }
 
     #[cfg(test)]
     pub(crate) fn has_ready_run_days(&self) -> bool {
-        self.days.is_some()
+        self.runs.has_ready_days()
     }
 
     pub fn read_chunk(&mut self, conn: &Connection) -> Result<bool, ReportError> {
-        if self.days.is_some() {
-            return Ok(true);
+        if self.runs.has_pending() {
+            return self.runs.read_chunk(conn);
         }
         if self.pending.is_none() {
             let read = |after: Option<Hour>| -> rusqlite::Result<Option<Hour>> {
@@ -596,18 +599,9 @@ impl ValuationMaintenance {
             };
             let hour = read(self.after)?.or(read(None)?);
             let Some(hour) = hour else {
-                self.days = execution::days::Pending::read(conn)?;
-                return Ok(self.days.is_some());
+                return self.runs.read_chunk(conn);
             };
             self.after = Some(hour);
-            #[cfg(not(test))]
-            let runs_schema = true;
-            #[cfg(test)]
-            let runs_schema = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='valuation_run_cell')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )?;
             self.pending = Some(Pending {
                 hour,
                 revision: valuation_revision(conn, hour)?,
@@ -623,7 +617,6 @@ impl ValuationMaintenance {
                 generations: generations(conn)?,
                 after: None,
                 cells: Cells::new(),
-                runs: runs_schema.then(execution::cells::Builder::new),
                 fetched: true,
                 ready: false,
             });
@@ -654,7 +647,7 @@ impl ValuationMaintenance {
                 &mut pending.cells,
                 Some((&mut pending.attribution, &mut pending.attribution_resolver)),
                 None,
-                pending.runs.as_mut(),
+                None,
             )?;
             pending.fetched &= fetched;
             count
@@ -670,12 +663,6 @@ impl ValuationMaintenance {
             .values()
             .map(|cell| 1 + cell.recorded.quantities.len() + cell.recorded.money.len())
             .sum::<usize>();
-        if pending.runs.as_ref().is_some_and(|runs| {
-            runs.len() + main_rows + pending.attribution.len() > MAX_PUBLICATION_ROWS
-        }) {
-            // A large Runs partition must not stall Explore's publication.
-            pending.runs = None;
-        }
         pending.attribution_deferred |=
             pending.main && main_rows + pending.attribution.len() > MAX_PUBLICATION_ROWS;
         if (if pending.main {
@@ -692,8 +679,8 @@ impl ValuationMaintenance {
     }
 
     pub fn publish(&mut self, tx: &Transaction<'_>) -> Result<bool, ReportError> {
-        if let Some(days) = self.days.take() {
-            return days.publish(tx);
+        if self.runs.has_pending() {
+            return self.runs.publish(tx);
         }
         let Some(pending) = self.pending.take() else {
             return Ok(false);
@@ -745,11 +732,6 @@ impl ValuationMaintenance {
                 pending.attribution,
                 pending.fetched,
             )?;
-        }
-        if !attribution_changed {
-            if let Some(runs) = pending.runs {
-                runs.publish(tx, h, pending.revision, pending.attribution_revision)?;
-            }
         }
         Ok(true)
     }

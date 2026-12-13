@@ -815,6 +815,7 @@ fn run_loop_full_with_clock(
     let mut quota_retention = astrocyte_core::quota_retention::QuotaRetention::default();
     let mut pricing = PricingWalk::new(PricingBudget::PER_TICK);
     let mut summaries = astrocyte_core::report::SummaryMaintenance::default();
+    let mut atoms = astrocyte_core::report::AtomMaintenance::default();
     let mut valuations = astrocyte_core::report::valuation::ValuationMaintenance::default();
     let mut vault = crate::vault_source::Stage::new(Arc::clone(&stop));
     let mut next_fast = elapsed().saturating_add(FAST_LANE_INTERVAL);
@@ -835,6 +836,7 @@ fn run_loop_full_with_clock(
         let mut executions_behind =
             !stop.load(Ordering::Relaxed) && crate::run_status::backfill_tick(&state);
         let mut summaries_behind = summary_tick(&state, &mut summaries, &stop);
+        atom_tick(&state, &mut atoms, &stop, Duration::from_millis(1_500));
         valuation_tick(&state, &mut valuations, &stop, Duration::from_millis(1_500));
         if !stop.load(Ordering::Relaxed) {
             multiplier.tick_days(&state, pending_catalog.is_some(), current_time_ms(), &stop);
@@ -879,6 +881,7 @@ fn run_loop_full_with_clock(
             if multiplier.rates_behind() && !stop.load(Ordering::Relaxed) {
                 multiplier.fill_rates(&state);
             }
+            atom_tick(&state, &mut atoms, &stop, Duration::from_millis(1_500));
             valuation_tick(&state, &mut valuations, &stop, Duration::from_millis(1_500));
             pause(Duration::from_millis(250).min(full_due.saturating_sub(elapsed())));
         }

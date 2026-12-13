@@ -255,16 +255,19 @@ fn read_key(conn: &Connection, key: &Key) -> Result<Built, ReportError> {
                 rusqlite::types::Value::Text(key.kind.clone()),
                 rusqlite::types::Value::Text(key.id.clone()),
             ]);
-            ("execution_atom a INDEXED BY execution_atom_owner CROSS JOIN valuation_run_cell c INDEXED BY valuation_run_cell_owner
-              ON (c.owner_kind,c.owner_id)=(a.runner,a.atom)", " AND (a.kind,a.id)=(?3,?4)".into())
+            ("execution_atom ea INDEXED BY execution_atom_owner CROSS JOIN valuation_run_cell c INDEXED BY valuation_run_cell_owner
+              ON (c.owner_kind,c.owner_id)=(ea.runner,ea.atom)", " AND (ea.kind,ea.id)=(?3,?4)".into())
         }
     };
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT c.hour_number,c.payload,
-        v.state='built' AND v.config_generation=g.config_generation
-        AND NOT EXISTS(SELECT 1 FROM rate_dirty_hour r WHERE r.hour_number=c.hour_number)
-        FROM {source} JOIN valuation_hour v ON (v.kind,v.hour_number)=(c.kind,c.hour_number)
-        CROSS JOIN valuation_state g WHERE c.kind=0 AND c.hour_number BETWEEN ?1 AND ?2{filter}"
+        "SELECT c.hour_number,c.payload,r.valued
+         FROM {source} JOIN valuation_hour v ON (v.kind,v.hour_number)=(c.kind,c.hour_number)
+         JOIN valuation_run_hour r ON (r.kind,r.hour_number)=(v.kind,v.hour_number)
+         LEFT JOIN summary_atom_hour h ON (h.kind,h.hour_number)=(v.kind,v.hour_number)
+         LEFT JOIN attribution_hour a ON (a.kind,a.hour_number)=(v.kind,v.hour_number)
+         WHERE c.kind=0 AND c.hour_number BETWEEN ?1 AND ?2{filter}
+         AND {RUN_REVISIONS_CURRENT} AND {}",
+        atoms::CURRENT
     ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
     let mut aggregate = Aggregate::default();

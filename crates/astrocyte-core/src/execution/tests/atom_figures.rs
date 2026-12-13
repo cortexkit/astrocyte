@@ -1,5 +1,5 @@
 use super::*;
-use crate::report::SummaryMaintenance;
+use crate::report::{AtomMaintenance, SummaryMaintenance};
 use crate::runs::{self, ListRequest};
 
 const HOUR: i64 = 3_600_000;
@@ -10,7 +10,15 @@ fn rebuild_hours(conn: &Connection) {
         if maintenance.read_chunk(conn, 100).unwrap() {
             write(conn, |tx| maintenance.publish(tx, 100).unwrap());
         } else if !maintenance.has_pending() {
-            return;
+            let mut atoms = AtomMaintenance::default();
+            for _ in 0..60 {
+                if atoms.read_chunk(conn).unwrap() {
+                    assert!(write(conn, |tx| atoms.publish(tx).unwrap()));
+                } else if !atoms.has_pending() {
+                    return;
+                }
+            }
+            panic!("atom rebuild did not finish");
         }
     }
     panic!("hour rebuild did not finish");
@@ -156,6 +164,20 @@ fn atom_figures_keep_recorded_adjustments_and_plan_coverage_separate() {
     conn.execute("INSERT INTO adjustment(adjustment_id,event_key,currency,amount_nanos,reason,occurred_at_ms,recorded_at_ms,origin)
         SELECT 'refund',event_key,'USD',-30,'refund',?1,?1,'correction_ingest' FROM usage_event WHERE producer_ref='api'", [2 * HOUR]).unwrap();
     let dirty = read(&conn, "broca", "run", range);
+    assert_eq!(
+        text(
+            &conn,
+            "SELECT CAST(hour_number AS TEXT) FROM summary_dirty_hour"
+        ),
+        ["0"]
+    );
+    assert_eq!(
+        text(
+            &conn,
+            "SELECT CAST(hour_number AS TEXT) FROM summary_atom_dirty_hour"
+        ),
+        ["0"]
+    );
     assert_eq!(dirty.whole.total.cost, BTreeMap::from([("USD".into(), 70)]));
     assert_eq!(dirty.whole.total.covered_by_plan_calls, 1);
     assert_eq!(dirty.whole.total.unpriced_measurements, 1);
@@ -164,6 +186,39 @@ fn atom_figures_keep_recorded_adjustments_and_plan_coverage_separate() {
     assert_eq!(dirty.range.as_ref().unwrap(), &dirty.whole);
     rebuild_hours(&conn);
     assert_eq!(read(&conn, "broca", "run", range), dirty);
+}
+
+#[test]
+fn atom_figures_new_call_invalidates_an_already_built_hour() {
+    let conn = test_support::conn();
+    let record = |name| call(&conn, "broca", "broca", name, json!({"run_ref":"run"}), 1);
+    record("first");
+    rebuild_hours(&conn);
+    let range = (0, HOUR);
+    assert_eq!(read(&conn, "broca", "run", range).whole.total.calls, 1);
+
+    record("second");
+    let live = read(&conn, "broca", "run", range);
+    assert_eq!(
+        live.whole.total.calls, 2,
+        "the stale atom cell must not hide a new call"
+    );
+    assert_eq!(
+        text(
+            &conn,
+            "SELECT CAST(hour_number AS TEXT) FROM summary_dirty_hour"
+        ),
+        ["0"]
+    );
+    assert_eq!(
+        text(
+            &conn,
+            "SELECT CAST(hour_number AS TEXT) FROM summary_atom_dirty_hour"
+        ),
+        ["0"]
+    );
+    rebuild_hours(&conn);
+    assert_eq!(read(&conn, "broca", "run", range), live);
 }
 
 fn mirror(conn: &Connection, attempt: &str) {
@@ -232,8 +287,23 @@ fn atom_figures_payer_fill_moves_each_call_once_and_fences_in_flight_builds() {
     // A ledger write has already queued this negative hour. Merely queuing it
     // again when the link lands would let the old in-flight build clear it.
     call(&conn, "broca", "broca", "unrelated", json!({}), -2);
-    let mut build = SummaryMaintenance::default();
-    assert!(build.read_chunk(&conn, 100).unwrap());
+    let mut build = AtomMaintenance::default();
+    assert!(!build.read_chunk(&conn).unwrap());
+    assert!(build.read_chunk(&conn).unwrap());
+    let summary_hours = || {
+        text(
+            &conn,
+            "SELECT printf('%d:%d:%d',hour_number,revision,built_revision)
+        FROM summary_hour ORDER BY hour_number",
+        )
+    };
+    let summary_queue = || {
+        text(
+            &conn,
+            "SELECT CAST(hour_number AS TEXT) FROM summary_dirty_hour ORDER BY hour_number",
+        )
+    };
+    let summary_before = (summary_hours(), summary_queue());
     let v1 = || {
         serde_json::to_value(
             runs::list(
@@ -254,11 +324,13 @@ fn atom_figures_payer_fill_moves_each_call_once_and_fences_in_flight_builds() {
     fill_link(&conn, "mirror-head", "turn", "head");
     fill_link(&conn, "mirror-agreement", "turn", "head");
     fill_link(&conn, "mirror-worker", "worker-turn", "worker");
-    assert!(!write(&conn, |tx| build.publish(tx, 100).unwrap()).published);
+    assert!(!write(&conn, |tx| build.publish(tx).unwrap()));
+    assert_eq!((summary_hours(), summary_queue()), summary_before);
+    assert_eq!(summary_queue(), ["-1"]);
     assert_eq!(
         text(
             &conn,
-            "SELECT CAST(hour_number AS TEXT) FROM summary_dirty_hour ORDER BY hour_number"
+            "SELECT CAST(hour_number AS TEXT) FROM summary_atom_dirty_hour ORDER BY hour_number"
         ),
         ["-1", "1"]
     );

@@ -7,6 +7,7 @@ use crate::report::hourly::atoms;
 
 pub(crate) mod cells;
 pub(crate) mod days;
+pub(super) mod maintenance;
 
 pub(crate) struct Call {
     pub key: i64,
@@ -24,10 +25,17 @@ struct HourState {
     value_current: bool,
 }
 
+const RUN_REVISIONS_CURRENT: &str = "r.revision=v.revision
+    AND r.attribution_revision=coalesce(a.revision,0) AND r.atom_revision=coalesce(h.revision,0)
+    AND (v.kind<>0 OR NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=v.hour_number))
+    AND NOT EXISTS(SELECT 1 FROM valuation_run_dirty_hour q
+                   WHERE (q.kind,q.hour_number)=(v.kind,v.hour_number))";
+
 pub(crate) struct Valuer<'a> {
     conn: &'a Connection,
     book: PlanBook,
-    states: BTreeMap<i64, HourState>,
+    explore_hours: BTreeMap<i64, HourState>,
+    run_hours: BTreeMap<i64, Option<bool>>,
     weights: BTreeMap<i64, DayWeights>,
     resolver: crate::attribution::Resolver,
     cache_current: bool,
@@ -39,7 +47,8 @@ impl<'a> Valuer<'a> {
         Ok(Self {
             conn,
             book: PlanBook::load(conn)?,
-            states: BTreeMap::new(),
+            explore_hours: BTreeMap::new(),
+            run_hours: BTreeMap::new(),
             weights: BTreeMap::new(),
             resolver: crate::attribution::Resolver::for_runs_calls(),
             cache_current: surface::valuation_cache_current(conn)?,
@@ -47,7 +56,9 @@ impl<'a> Valuer<'a> {
         })
     }
 
-    pub(crate) fn load_hours(&mut self, from: i64, to: i64) -> Result<(), ReportError> {
+    // The exact fallback and plan-fee denominators retain Explore's treatment
+    // of pending rate history. These marks do not gate cached Runs cells.
+    fn load_explore_hours(&mut self, from: i64, to: i64) -> Result<(), ReportError> {
         let query = format!(
             "{} AND s.hour_number BETWEEN ?1 AND ?2",
             surface::HOUR_STATES
@@ -59,7 +70,7 @@ impl<'a> Valuer<'a> {
         ])?;
         while let Some(row) = rows.next()? {
             let summary_clean = eligible(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
-            self.states.insert(
+            self.explore_hours.insert(
                 row.get(0)?,
                 HourState {
                     summary_clean,
@@ -75,28 +86,40 @@ impl<'a> Valuer<'a> {
     /// Full cached hours are usable only against the same ledger, valuation,
     /// and attribution revisions that the builder read.
     pub(crate) fn ready_hours(&mut self, from: i64, to: i64) -> Result<BTreeSet<i64>, ReportError> {
-        self.load_hours(from, to)?;
-        let mut stmt = self.conn.prepare_cached(&format!("SELECT r.hour_number FROM valuation_run_hour r
-            JOIN valuation_hour v USING(kind,hour_number)
-            JOIN summary_hour h USING(kind,hour_number)
+        self.load_explore_hours(from, to)?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT v.hour_number,
+            CASE WHEN {RUN_REVISIONS_CURRENT} AND {} THEN r.valued END
+            FROM valuation_hour v
+            LEFT JOIN valuation_run_hour r USING(kind,hour_number)
+            LEFT JOIN summary_atom_hour h USING(kind,hour_number)
             LEFT JOIN attribution_hour a USING(kind,hour_number)
-            WHERE r.kind=0 AND r.hour_number BETWEEN ?1 AND ?2
-            AND r.revision=v.revision AND r.attribution_revision=coalesce(a.revision,0)
-            AND h.built_revision=h.revision AND h.format_version={FORMAT}
-            AND NOT EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE (d.kind,d.hour_number)=(r.kind,r.hour_number))"))?;
+            WHERE v.kind=0 AND v.hour_number BETWEEN ?1 AND ?2",
+            atoms::CURRENT
+        ))?;
         let first_full = from.div_euclid(HOUR_MS) + i64::from(from.rem_euclid(HOUR_MS) != 0);
-        let hours = stmt
-            .query_map(params![first_full, to.div_euclid(HOUR_MS) - 1], |row| {
-                row.get(0)
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let last_full = to.div_euclid(HOUR_MS) - 1;
+        let mut rows = stmt.query(params![first_full, last_full])?;
+        let mut hours = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            let hour = row.get(0)?;
+            let valued: Option<bool> = row.get(1)?;
+            self.run_hours.insert(hour, valued);
+            if valued.is_some() {
+                hours.insert(hour);
+            }
+        }
         Ok(hours)
     }
 
     pub(crate) fn values_current(&self, hour: i64) -> bool {
-        self.states
-            .get(&hour)
-            .is_some_and(|state| state.value_current)
+        self.cache_current
+            && self
+                .run_hours
+                .get(&hour)
+                .copied()
+                .flatten()
+                .unwrap_or(false)
     }
 
     pub(crate) fn ready_days(
@@ -119,7 +142,7 @@ impl<'a> Valuer<'a> {
             let begin = day.checked_mul(24).ok_or(ReportError::Arithmetic)?;
             let last = begin.checked_add(23).ok_or(ReportError::Arithmetic)?;
             let eligible = self
-                .states
+                .run_hours
                 .range(begin..=last)
                 .all(|(hour, _)| hours.contains(hour));
             if eligible
@@ -146,7 +169,7 @@ impl<'a> Valuer<'a> {
                          mut value: Option<ListValue>| {
             if event
                 .occurred_at_ms
-                .and_then(|at| self.states.get(&at.div_euclid(HOUR_MS)))
+                .and_then(|at| self.explore_hours.get(&at.div_euclid(HOUR_MS)))
                 .is_some_and(|s| s.summary_clean && !s.value_current)
             {
                 value = None;
@@ -215,7 +238,7 @@ impl<'a> Valuer<'a> {
         if end > self.now_ms {
             return Ok(result);
         }
-        self.load_hours(day, end)?;
+        self.load_explore_hours(day, end)?;
         let mut dictionary = Values::new(self.conn);
         let first = day.div_euclid(HOUR_MS);
         let end = end.div_euclid(HOUR_MS);
@@ -229,7 +252,11 @@ impl<'a> Valuer<'a> {
         let mut rows = valued.query(params![first, end])?;
         let mut records = BTreeMap::<String, PlanRecordId>::new();
         while let Some(row) = rows.next()? {
-            if !self.values_current(row.get(0)?) {
+            if !self
+                .explore_hours
+                .get(&row.get(0)?)
+                .is_some_and(|state| state.value_current)
+            {
                 continue;
             }
             let raw: String = row.get(3)?;
@@ -253,7 +280,7 @@ impl<'a> Valuer<'a> {
                 parse_exact(row.get(4)?)?,
             )?;
         }
-        for (&number, state) in self.states.range(first..end) {
+        for (&number, state) in self.explore_hours.range(first..end) {
             let hour = Hour { kind: 0, number };
             if state.value_current {
                 continue;

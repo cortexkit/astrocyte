@@ -138,6 +138,27 @@ fn project(conn: &mut Connection) {
     tx.commit().unwrap();
 }
 
+fn drain_atoms(conn: &Connection) {
+    let mut atoms = AtomMaintenance::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "atom queue did not drain"
+        );
+        let tx = conn.unchecked_transaction().unwrap();
+        let ready = atoms.read_chunk(&tx).unwrap();
+        tx.commit().unwrap();
+        if ready {
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(atoms.publish(&tx).unwrap());
+            tx.commit().unwrap();
+        } else if !atoms.has_pending() {
+            return;
+        }
+    }
+}
+
 fn runs(conn: &Connection, from: i64, to: i64, filters: &Value, include: bool) -> Value {
     let request = serde_json::from_value(json!({"v":2,"from_ms":from,"to_ms":to,"limit":200,
         "where":filters,"include_unmanaged":include}))
@@ -436,6 +457,7 @@ fn runs_v2_reconcile_generated_stores() {
         let all_hours = Window::utc_hours(0, 3 * DAY_MS);
         reconcile(&conn, all_hours, json!({}), json!({}));
         summaries(&mut conn);
+        drain_atoms(&conn);
         drain(&mut conn);
 
         let cached: i64 = conn
@@ -597,6 +619,7 @@ fn runs_v2_reconcile_divergent_job_and_call_attribution() {
     }
     project(&mut conn);
     summaries(&mut conn);
+    drain_atoms(&conn);
     drain(&mut conn);
 
     let project_a = json!({"project_id":["A"]});
@@ -696,6 +719,7 @@ fn runs_v2_reconcile_hidden_unmanaged_totals_and_exact_classification() {
     }
     project(&mut conn);
     summaries(&mut conn);
+    drain_atoms(&conn);
     drain(&mut conn);
 
     let shown = runs(&conn, 0, HOUR_MS, &json!({}), true);
@@ -757,6 +781,57 @@ fn runs_v2_reconcile_hidden_unmanaged_totals_and_exact_classification() {
 }
 
 #[test]
+fn runs_v2_valuation_and_days_are_current_before_spend_summaries() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_000_000_000);
+    Usage {
+        name: "run",
+        at: 5,
+        producer: "broca",
+        runner: Some("broca"),
+        run: Some("run"),
+        flow: None,
+        units: 4,
+        cost: Some(17),
+        plan: false,
+    }
+    .record(&mut conn);
+    project(&mut conn);
+    drain(&mut conn);
+    let readiness = |conn: &Connection| {
+        let mut valuer =
+            crate::report::hourly::valuation::execution::Valuer::new(conn, NOW).unwrap();
+        let hours = valuer.ready_hours(0, DAY_MS).unwrap();
+        let days = valuer.ready_days(0, DAY_MS, &hours).unwrap();
+        (hours, days)
+    };
+    assert_eq!(readiness(&conn), (BTreeSet::new(), BTreeSet::new()));
+    let exact = runs(&conn, 0, DAY_MS, &json!({}), false);
+
+    drain_atoms(&conn);
+    drain(&mut conn);
+    assert_eq!(readiness(&conn), (BTreeSet::from([0]), BTreeSet::from([0])));
+    assert_eq!(runs(&conn, 0, DAY_MS, &json!({}), false), exact);
+    assert!(conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM summary_dirty_hour)",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+
+    rate(&conn, "A", 2_000_000_000);
+    assert_eq!(readiness(&conn), (BTreeSet::new(), BTreeSet::new()));
+    let revalued = runs(&conn, 0, DAY_MS, &json!({}), false);
+    let list_value = |reply: &Value| nanos(&reply["rows"][0]["range"]["list_value"]);
+    assert_eq!(list_value(&revalued), 2 * list_value(&exact));
+    assert!(list_value(&revalued) > 0);
+    drain(&mut conn);
+    assert_eq!(readiness(&conn), (BTreeSet::from([0]), BTreeSet::from([0])));
+    assert_eq!(runs(&conn, 0, DAY_MS, &json!({}), false), revalued);
+}
+
+#[test]
 fn runs_v2_daily_rollup_moves_charge_after_regrouping() {
     let mut conn = conn();
     rate(&conn, "A", 1_000_000_000);
@@ -781,6 +856,7 @@ fn runs_v2_daily_rollup_moves_charge_after_regrouping() {
     .record(&mut conn);
     project(&mut conn);
     summaries(&mut conn);
+    drain_atoms(&conn);
     drain(&mut conn);
     let count = |conn: &Connection, kind: &str, id: &str| {
         conn.query_row(

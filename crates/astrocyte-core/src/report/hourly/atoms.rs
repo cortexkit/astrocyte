@@ -141,11 +141,7 @@ fn selected_ledger(conn: &Connection, keys: impl Serialize) -> Result<Ledger, Re
     )
 }
 
-pub(super) fn observe(
-    conn: &Connection,
-    filter: &str,
-    cells: &mut Cells,
-) -> Result<(), ReportError> {
+fn observe(conn: &Connection, filter: &str, cells: &mut Cells) -> Result<(), ReportError> {
     let mut statement = conn.prepare(&format!("SELECT event_key,atom FROM execution_call_atom
         WHERE event_key IN (SELECT event_key FROM usage_event INDEXED BY usage_event_summary_time WHERE {filter})"))?;
     let mut atoms = BTreeMap::new();
@@ -178,23 +174,7 @@ fn parse<T: serde::de::DeserializeOwned>(
         .map_err(|_| ReportError::Integrity("invalid atom summary payload"))
 }
 
-pub(super) fn stored(conn: &Connection, hour: Hour) -> Result<Cells, ReportError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT atom,provider,model,payload FROM summary_atom_cell
-        WHERE kind=?1 AND hour_number=?2",
-    )?;
-    let mut rows = stmt.query(params![hour.kind, hour.number])?;
-    let mut cells = Cells::new();
-    while let Some(row) = rows.next()? {
-        cells.insert(
-            (row.get(0)?, (parse(row, 1)?, parse(row, 2)?)),
-            parse(row, 3)?,
-        );
-    }
-    Ok(cells)
-}
-
-pub(super) fn replace(conn: &Connection, hour: Hour, cells: &Cells) -> Result<(), ReportError> {
+fn replace(conn: &Connection, hour: Hour, cells: &Cells) -> Result<(), ReportError> {
     conn.execute(
         "DELETE FROM summary_atom_cell WHERE kind=?1 AND hour_number=?2",
         params![hour.kind, hour.number],
@@ -212,6 +192,103 @@ pub(super) fn replace(conn: &Connection, hour: Hour, cells: &Cells) -> Result<()
         ])?;
     }
     Ok(())
+}
+
+struct Build {
+    hour: Hour,
+    revision: i64,
+    after: Option<i64>,
+    cells: Cells,
+}
+
+/// Reduces one ledger page per snapshot and publishes at most one hour per writer transaction.
+#[derive(Default)]
+pub struct AtomMaintenance {
+    pending: Option<Build>,
+    after: Option<Hour>,
+}
+
+impl AtomMaintenance {
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn read_chunk(&mut self, conn: &Connection) -> Result<bool, ReportError> {
+        let mut build = if let Some(build) = self.pending.take() {
+            build
+        } else {
+            let next = |after: Option<Hour>| {
+                conn.query_row(
+                    "SELECT d.kind,d.hour_number,h.revision FROM summary_atom_dirty_hour d
+                     CROSS JOIN summary_atom_hour h USING(kind,hour_number)
+                     WHERE ?1 IS NULL OR (d.kind,d.hour_number)>(?1,?2)
+                     ORDER BY d.kind,d.hour_number LIMIT 1",
+                    params![after.map(|h| h.kind), after.map(|h| h.number)],
+                    |row| {
+                        Ok((
+                            Hour {
+                                kind: row.get(0)?,
+                                number: row.get(1)?,
+                            },
+                            row.get(2)?,
+                        ))
+                    },
+                )
+                .optional()
+            };
+            let picked = match next(self.after)? {
+                None if self.after.is_some() => next(None)?,
+                picked => picked,
+            };
+            let Some((hour, revision)) = picked else {
+                return Ok(false);
+            };
+            self.after = Some(hour);
+            Build {
+                hour,
+                revision,
+                after: None,
+                cells: Cells::new(),
+            }
+        };
+        let last = conn.query_row(&page_end_sql(build.hour, build.after), [], |row| row.get(0))?;
+        if let Some(last) = last {
+            observe(
+                conn,
+                &chunk_filter(build.hour, build.after, last),
+                &mut build.cells,
+            )?;
+            if build.cells.len() > MAX_PUBLICATION_ROWS {
+                // Readers reduce oversized hours from ledger calls. The cursor
+                // lets maintenance try later hours before returning to this one.
+                return Ok(false);
+            }
+        }
+        build.after = last;
+        self.pending = Some(build);
+        Ok(last.is_none())
+    }
+
+    pub fn publish(&mut self, tx: &Transaction<'_>) -> Result<bool, ReportError> {
+        let Some(build) = self.pending.take().filter(|build| build.after.is_none()) else {
+            return Ok(false);
+        };
+        let key = params![build.hour.kind, build.hour.number, build.revision];
+        if tx.execute(
+            "UPDATE summary_atom_hour SET built_revision=revision
+             WHERE (kind,hour_number,revision)=(?1,?2,?3) AND built_revision IS NOT revision",
+            key,
+        )? == 0
+        {
+            return Ok(false);
+        }
+        replace(tx, build.hour, &build.cells)?;
+        tx.execute(
+            "DELETE FROM summary_atom_dirty_hour WHERE (kind,hour_number)=(?1,?2)",
+            params![build.hour.kind, build.hour.number],
+        )?;
+        Ok(true)
+    }
 }
 
 fn bounds(number: i64) -> (i128, i128) {
@@ -238,13 +315,9 @@ fn partial_hours((from, to): (i64, i64)) -> Result<Vec<(i64, i64)>, ReportError>
     Ok(partials)
 }
 
-fn current() -> String {
-    format!(
-        "h.built_revision=h.revision AND h.format_version={FORMAT}
-          AND NOT EXISTS (SELECT 1 FROM summary_dirty_hour d
-                          WHERE (d.kind,d.hour_number)=(h.kind,h.hour_number))"
-    )
-}
+pub(super) const CURRENT: &str = "h.built_revision IS h.revision
+    AND NOT EXISTS (SELECT 1 FROM summary_atom_dirty_hour d
+                    WHERE (d.kind,d.hour_number)=(h.kind,h.hour_number))";
 
 fn add_cached(
     conn: &Connection,
@@ -255,9 +328,8 @@ fn add_cached(
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT c.kind,c.hour_number,c.provider,c.model,c.payload
          FROM summary_atom_cell c INDEXED BY summary_atom_cell_atom
-         CROSS JOIN summary_hour h USING(kind,hour_number)
-         WHERE c.atom=?1 AND {}",
-        current()
+          CROSS JOIN summary_atom_hour h USING(kind,hour_number)
+          WHERE c.atom=?1 AND {CURRENT}"
     ))?;
     let mut rows = stmt.query([atom])?;
     while let Some(row) = rows.next()? {
@@ -291,10 +363,9 @@ fn live_keys(
 ) -> Result<BTreeSet<i64>, ReportError> {
     let candidates = atom_candidates(runner);
     let current_hour = format!(
-        "EXISTS (SELECT 1 FROM summary_hour h
+        "EXISTS (SELECT 1 FROM summary_atom_hour h
         WHERE (h.kind,h.hour_number)=(e.occurred_at_ms IS NULL,
-              coalesce(e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0),0)) AND {})",
-        current()
+              coalesce(e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0),0)) AND {CURRENT})"
     );
     let mut values = vec![Value::Text(handle.into()), Value::Text(atom.into())];
     let filter = match clean_partial {
@@ -365,11 +436,8 @@ pub fn figures(
         ..Default::default()
     };
     let has_unclean: bool = conn.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM summary_dirty_hour)
-        OR EXISTS(SELECT 1 FROM summary_hour INDEXED BY summary_hour_stale
-                  WHERE built_revision IS NOT revision OR format_version IS NOT {FORMAT})"
-        ),
+        "SELECT EXISTS(SELECT 1 FROM summary_atom_dirty_hour)
+         OR EXISTS(SELECT 1 FROM summary_atom_hour WHERE built_revision IS NOT revision)",
         [],
         |row| row.get(0),
     )?;

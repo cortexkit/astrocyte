@@ -141,6 +141,8 @@ impl Builder {
         hour: Hour,
         revision: i64,
         attribution_revision: i64,
+        atom_revision: i64,
+        valued: bool,
     ) -> Result<(), ReportError> {
         super::days::queue_hour(tx, hour)?;
         tx.execute(
@@ -182,8 +184,15 @@ impl Builder {
             ])?;
         }
         tx.execute(
-            "INSERT OR REPLACE INTO valuation_run_hour VALUES(?1,?2,?3,?4)",
-            params![hour.kind, hour.number, revision, attribution_revision],
+            "INSERT OR REPLACE INTO valuation_run_hour VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                hour.kind,
+                hour.number,
+                revision,
+                attribution_revision,
+                atom_revision,
+                valued
+            ],
         )?;
         super::days::queue_hour(tx, hour)?;
         Ok(())

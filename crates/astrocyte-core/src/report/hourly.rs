@@ -1,5 +1,6 @@
 //! Rebuildable hour partitions; source facts remain authoritative.
 pub(crate) mod atoms;
+pub use atoms::AtomMaintenance;
 mod attribution;
 #[cfg(test)]
 mod copy_bench;
@@ -665,8 +666,6 @@ struct Build {
     attribution_deferred: bool,
     after: Option<i64>,
     data: Data,
-    atom_schema: bool,
-    atoms: atoms::Cells,
     audit: bool,
     ready: bool,
     deferred: bool,
@@ -884,16 +883,6 @@ impl SummaryMaintenance {
                     self.dirty_after = None;
                 }
             }
-            #[cfg(not(test))]
-            let atom_schema = true;
-            // Migration tests build old hours before applying migrations that
-            // did not yet have atom cells. Production opens a migrated store.
-            #[cfg(test)]
-            let atom_schema = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='summary_atom_cell' AND type='table')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )?;
             self.pending = Some(Build {
                 hour,
                 revision: revision(conn, hour)?,
@@ -904,8 +893,6 @@ impl SummaryMaintenance {
                 attribution_deferred: false,
                 after: None,
                 data: Data::default(),
-                atom_schema,
-                atoms: atoms::Cells::default(),
                 audit,
                 ready: false,
                 deferred: false,
@@ -939,9 +926,6 @@ impl SummaryMaintenance {
         let count = match last {
             Some(last) => {
                 let filter = chunk_filter(build.hour, build.after, last);
-                if build.atom_schema && (build.main || build.audit) {
-                    atoms::observe(conn, &filter, &mut build.atoms)?;
-                }
                 if build.audit {
                     build.data.observe(conn, &filter)?
                 } else {
@@ -964,8 +948,7 @@ impl SummaryMaintenance {
             + build.data.quantities.len()
             + build.data.money.len()
             + build.data.frequencies.len()
-            + build.data.runs.len()
-            + build.atoms.len();
+            + build.data.runs.len();
         // A new projection must not make an ordinary hour unpublishable. If
         // their combined writes exceed the budget, publish main cells now and
         // let the attribution-only backlog spend a separate bounded commit.
@@ -1049,9 +1032,7 @@ impl SummaryMaintenance {
             // A malformed derived payload is a rebuild request, never a zero total.
             let cache_matches = metadata
                 == Some((Some(build.revision), Some(FORMAT), build.data.events))
-                && stored(tx, build.hour).is_ok_and(|cached| cached == build.data)
-                && (!build.atom_schema
-                    || atoms::stored(tx, build.hour).is_ok_and(|cached| cached == build.atoms));
+                && stored(tx, build.hour).is_ok_and(|cached| cached == build.data);
             // Known revision or format staleness is ordinary rebuild work,
             // not evidence that a clean summary differs from base facts.
             let known_stale = metadata.is_some_and(|(revision, format, _)| {
@@ -1079,9 +1060,6 @@ impl SummaryMaintenance {
         } else {
             if build.main {
                 replace(tx, build.hour, build.revision, &build.data)?;
-                if build.atom_schema {
-                    atoms::replace(tx, build.hour, &build.atoms)?;
-                }
             }
             if !build.attribution_deferred && !attribution_changed {
                 build.attribution.replace(

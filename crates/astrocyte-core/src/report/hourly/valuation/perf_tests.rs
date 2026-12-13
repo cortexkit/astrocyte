@@ -225,7 +225,7 @@ unsafe extern "C" fn trace(
     0
 }
 
-fn captured<T>(conn: &Connection, read: impl FnOnce() -> T) -> (T, Vec<String>, u64) {
+pub(super) fn captured<T>(conn: &Connection, read: impl FnOnce() -> T) -> (T, Vec<String>, u64) {
     let mut statements = Box::new(Vec::<String>::new());
     let counter = VmCounter::start(conn);
     unsafe {

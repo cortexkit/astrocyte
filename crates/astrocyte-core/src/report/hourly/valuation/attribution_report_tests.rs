@@ -81,6 +81,95 @@ fn request(extra: serde_json::Value) -> ReportRequest {
     serde_json::from_value(value).unwrap()
 }
 
+#[test]
+fn runs_v2_backfill_keeps_spend_report_on_clean_summaries() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::store::initialize_connection(&conn).unwrap();
+    let (before, _) = crate::store::migration_parts(90);
+    for migration in before {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    rate(&conn, "a", 100);
+    call(
+        &mut conn,
+        "ungrouped",
+        HOUR_MS,
+        "session-a",
+        "a",
+        "metered_api",
+        10,
+    );
+    facts(&mut conn);
+    broca_call(&mut conn, "atom", 1, "run");
+    summaries(&mut conn);
+    drain(&mut conn);
+
+    let unfiltered = request(json!({"grouping":["producer","model"]}));
+    let filtered = request(json!({"grouping":["model"],"where":{"project_id":["project-a"]}}));
+    let read = |request| {
+        let (report, sql, _) = super::perf_tests::captured(&conn, || {
+            spend_report(&conn, request, 2 * DAY_MS).unwrap()
+        });
+        assert!(!report.rows.is_empty());
+        (serde_json::to_vec(&report).unwrap(), sql)
+    };
+    let ordinary_before = read(&unfiltered);
+    let filtered_before = read(&filtered);
+    let runs_v1 = || {
+        super::perf_tests::captured(&conn, || {
+            let reply = crate::runs::list(
+                &conn,
+                &crate::runs::ListRequest {
+                    from_ms: 0,
+                    to_ms: DAY_MS,
+                    harness: None,
+                    limit: None,
+                    after: None,
+                },
+            )
+            .unwrap();
+            assert!(!reply.rows.is_empty());
+            serde_json::to_vec(&reply).unwrap()
+        })
+    };
+    let (runs_before, runs_sql_before, _) = runs_v1();
+    assert!(runs_sql_before
+        .iter()
+        .any(|sql| sql.contains("summary_run_cell")));
+    assert!(ordinary_before
+        .1
+        .iter()
+        .any(|sql| sql.contains("FROM valuation_cell WHERE")));
+    assert!(filtered_before
+        .1
+        .iter()
+        .any(|sql| sql.contains("FROM attribution_valuation_cell WHERE")));
+
+    for migration in &crate::store::MIGRATIONS[before.len()..] {
+        conn.execute_batch(migration.statements).unwrap();
+    }
+    let queued = |table| {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(queued("summary_atom_dirty_hour"), 1);
+    assert_eq!(queued("valuation_run_dirty_hour"), 2);
+    assert_eq!(
+        read(&unfiltered),
+        ordinary_before,
+        "the migration changed the unfiltered report or its query path"
+    );
+    assert_eq!(
+        read(&filtered),
+        filtered_before,
+        "the migration changed the filtered report or its query path"
+    );
+    let (runs_after, runs_sql_after, _) = runs_v1();
+    assert_eq!((runs_after, runs_sql_after), (runs_before, runs_sql_before));
+}
+
 fn broca_call(conn: &mut Connection, id: &str, at: i64, run: &str) {
     let mut call: ingest::EventRecordRequest = serde_json::from_value(json!({
         "producer":"broca", "producer_ref":id, "run_ref":run,
