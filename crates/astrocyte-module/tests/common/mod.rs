@@ -16,7 +16,17 @@ use std::path::{Path, PathBuf};
 /// platforms use their system temp directory. The build's SHA-256 names the
 /// directory, reused while the build is unchanged, and a new build is published
 /// by rename, never written over an existing file.
+///
+/// Each test process publishes once. Tests run on parallel threads; when two
+/// of them found no copy, the second rename could replace the file while the
+/// other was starting it. On Windows the first run after a new build then saw
+/// a child exit with an error and print nothing.
 pub fn ckdev_binary() -> PathBuf {
+    static BINARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BINARY.get_or_init(publish_ckdev_binary).clone()
+}
+
+fn publish_ckdev_binary() -> PathBuf {
     use sha2::{Digest, Sha256};
     let source = Path::new(env!("CARGO_BIN_EXE_ck-astrocyte"));
     let digest = Sha256::digest(std::fs::read(source).unwrap());
