@@ -612,6 +612,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 84,
         statements: migrations::v80_v99::V84,
     },
+    Migration {
+        version: 85,
+        statements: migrations::v80_v99::V85,
+    },
 ];
 
 #[cfg(test)]
@@ -685,6 +689,7 @@ mod tests {
     include!("store/v68_tests.rs");
     include!("store/v69_tests.rs");
     include!("store/v70_tests.rs");
+    include!("store/v85_tests.rs");
 
     #[test]
     fn vm_counter_measures_transaction_before_connection_closes() {
@@ -2412,6 +2417,10 @@ mod tests {
     #[test]
     fn schema_v23_explain_serves_generations_not_local_keys() {
         let conn = integer_store();
+        // The current explain reader runs after migrations. Add its estimate
+        // table without changing the v23 charge-chain fixture.
+        conn.execute_batch(migration_parts(85).1.statements)
+            .unwrap();
         seed_integer_chains(&conn);
         conn.execute_batch("UPDATE usage_event SET pricing_generation=2 WHERE event_key=10")
             .unwrap();

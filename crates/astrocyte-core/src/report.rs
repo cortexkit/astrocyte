@@ -2575,6 +2575,8 @@ pub struct ExplainedCharge {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExplainedMeasurement {
     pub measurement: Measurement,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
     pub charges: Vec<ExplainedCharge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derived_charge: Option<DerivedCharge>,
@@ -2668,13 +2670,15 @@ fn load_explained_measurements(
     basis: ChargeBasis,
 ) -> Result<Vec<ExplainedMeasurement>, ReportError> {
     let mut measurement_statement = conn.prepare(
-        "SELECT event.event_id,m.role,m.unit,m.kind,m.source,m.quantity_units,m.quantity_exponent,m.event_key
+        "SELECT event.event_id,m.role,m.unit,m.kind,m.source,m.quantity_units,m.quantity_exponent,m.event_key,
+                estimate.event_key IS NOT NULL
          FROM usage_event event JOIN measurement m USING(event_key)
+         LEFT JOIN measurement_estimate estimate USING(event_key,role,unit)
          WHERE event.event_id=?1 ORDER BY m.role,m.unit",
     )?;
     let measurements = measurement_statement
         .query_map([event_id], |row| {
-            Ok((read_measurement(row)?, row.get::<_, i64>(7)?))
+            Ok((read_measurement(row)?, row.get::<_, i64>(7)?, row.get(8)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut output = Vec::with_capacity(measurements.len());
@@ -2690,7 +2694,7 @@ fn load_explained_measurements(
              WHERE charge.event_key=?1 AND charge.role=?2 AND charge.unit=?3
              ORDER BY charge.pricing_generation",
     )?;
-    for (measurement, event_key) in measurements {
+    for (measurement, event_key, estimated) in measurements {
         let charges = charge_statement
             .query_map(
                 params![event_key, measurement.role, measurement.unit],
@@ -2730,6 +2734,7 @@ fn load_explained_measurements(
                 charges.iter().any(|charge| charge.current),
             ),
             measurement,
+            estimated,
             charges,
         });
     }

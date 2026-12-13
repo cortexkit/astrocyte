@@ -281,6 +281,56 @@ mod tests {
     const RUNNERS: [&str; 3] = ["broca", "thalamus-harness", "thalamus"];
 
     #[test]
+    fn broca_stopped_step_samples_keep_estimates_in_the_feed() {
+        let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-vectors/broca-stopped-step-usage-v1");
+        let subject = names().live_subject("broca", STEP_EVENT, 1).unwrap();
+        for (name, marked) in [
+            ("cancel-arguments.step.finished.v1.json", true),
+            ("cancel-text.step.finished.v1.json", true),
+            ("interrupt.step.finished.v1.json", false),
+            ("completed-bytes.reader.canonical.json", false),
+        ] {
+            let raw = std::fs::read(vectors.join(name)).unwrap();
+            let mut body: Value = serde_json::from_slice(&raw).unwrap();
+            if let Some(step) = body.get("step.finished.v1") {
+                body = serde_json::from_str(step.as_str().unwrap()).unwrap();
+            }
+            // Replay within the feed window without changing the reported duration.
+            let duration =
+                body["finished_at_ms"].as_i64().unwrap() - body["started_at_ms"].as_i64().unwrap();
+            let now = now_ms();
+            body["started_at_ms"] = json!(now - duration);
+            body["finished_at_ms"] = json!(now);
+            let state = test_state();
+            admit(&state, &subject, &serde_json::to_vec(&body).unwrap());
+            let served = rows(
+                &state,
+                json!({"harness":"broca", "session":"synthetic-session"}),
+            );
+            assert_eq!(served.len(), 1, "{name}");
+            let row = &served[0];
+            assert_eq!(row["step_ref"], body["attempt_id"], "{name}");
+            for (counter, role) in [
+                ("input_tokens", "input"),
+                ("cached_input_tokens", "cache_read"),
+                ("output_tokens", "output"),
+                ("reasoning_tokens", "reasoning"),
+            ] {
+                assert_eq!(row.get(role), body.get(counter), "{name}: {role}");
+            }
+            if marked {
+                let estimates = row["estimated"].as_array().unwrap();
+                assert_eq!(estimates.len(), 2, "{name}");
+                assert!(estimates.contains(&json!("input")), "{name}");
+                assert!(estimates.contains(&json!("output")), "{name}");
+            } else {
+                assert!(row.get("estimated").is_none(), "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn refusal_fallback_row_uses_answering_attempt_counters() {
         let (subject, body) = event("refusal_fallback", "broca", |body| {
             // Keep only the attempt with complete counters in this case.

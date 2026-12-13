@@ -114,3 +114,27 @@ CREATE INDEX usage_event_statement_match ON usage_event (provider, account_ref, 
 pub(in crate::store) const V84: &str = r#"
 ALTER TABLE thalamus_payer_record ADD COLUMN admission_id TEXT;
 "#;
+
+pub(in crate::store) const V85: &str = r#"
+CREATE TABLE measurement_estimate (
+    event_key INTEGER NOT NULL,
+    role      TEXT NOT NULL,
+    unit      TEXT NOT NULL,
+    PRIMARY KEY (event_key, role, unit),
+    FOREIGN KEY (event_key, role, unit) REFERENCES measurement(event_key, role, unit)
+        ON DELETE RESTRICT
+) WITHOUT ROWID;
+
+CREATE TRIGGER measurement_estimate_no_update BEFORE UPDATE ON measurement_estimate
+BEGIN SELECT RAISE(ABORT, 'measurement_estimate_no_update'); END;
+
+CREATE TRIGGER measurement_estimate_no_delete BEFORE DELETE ON measurement_estimate
+BEGIN SELECT RAISE(ABORT, 'measurement_estimate_no_delete'); END;
+
+-- INSERT OR REPLACE would delete and reinsert without firing the delete
+-- trigger when recursive triggers are off, so refuse a second insert outright.
+CREATE TRIGGER measurement_estimate_insert_once BEFORE INSERT ON measurement_estimate
+WHEN EXISTS (SELECT 1 FROM measurement_estimate
+             WHERE event_key = NEW.event_key AND role = NEW.role AND unit = NEW.unit)
+BEGIN SELECT RAISE(ABORT, 'measurement_estimate_insert_once'); END;
+"#;

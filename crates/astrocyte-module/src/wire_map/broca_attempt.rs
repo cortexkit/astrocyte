@@ -21,6 +21,8 @@ pub(crate) struct WireModelAttempt {
     provider: String,
     model: String,
     usage_by_model: Option<Vec<WireAttemptShare>>,
+    #[serde(default)]
+    estimated: Vec<UsageCounter>,
     reasoning_included_in_output: bool,
     requested_service_tier: String,
     served_speed: Option<String>,
@@ -56,11 +58,75 @@ struct WireAttemptShare {
     segment_fact_id: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+enum UsageCounter {
+    #[serde(rename = "input_tokens")]
+    Input,
+    #[serde(rename = "cached_input_tokens")]
+    CachedInput,
+    #[serde(rename = "cache_write_tokens")]
+    CacheWrite,
+    #[serde(rename = "cache_write_5m_tokens")]
+    CacheWrite5m,
+    #[serde(rename = "cache_write_1h_tokens")]
+    CacheWrite1h,
+    #[serde(rename = "output_tokens")]
+    Output,
+    #[serde(rename = "reasoning_tokens")]
+    Reasoning,
+}
+
+impl UsageCounter {
+    fn is_present(self, usage: &WireUsage) -> bool {
+        match self {
+            Self::Input => usage.input_tokens,
+            Self::CachedInput => usage.cached_input_tokens,
+            Self::CacheWrite => usage.cache_write_tokens,
+            Self::CacheWrite5m => usage.cache_write_5m_tokens,
+            Self::CacheWrite1h => usage.cache_write_1h_tokens,
+            Self::Output => usage.output_tokens,
+            Self::Reasoning => usage.reasoning_tokens,
+        }
+        .is_some()
+    }
+
+    fn marks(self, measurement: &MeasurementInput, reasoning_included_in_output: bool) -> bool {
+        match self {
+            Self::Input => measurement.role == "input",
+            Self::CachedInput => measurement.role == "cache_read",
+            Self::CacheWrite => measurement.role == "cache_write",
+            Self::CacheWrite5m => {
+                measurement.role == "cache_write"
+                    && matches!(measurement.unit.as_str(), "token_cache_5m" | "token")
+            }
+            Self::CacheWrite1h => {
+                measurement.role == "cache_write"
+                    && matches!(measurement.unit.as_str(), "token_cache_1h" | "token")
+            }
+            Self::Output => measurement.role == "output",
+            Self::Reasoning => {
+                measurement.role == "reasoning"
+                    || (reasoning_included_in_output && measurement.role == "output")
+            }
+        }
+    }
+}
+
 fn stored_integer(value: u64, name: &str) -> Result<i64, String> {
     i64::try_from(value).map_err(|_| format!("{name} exceeds stored integer range"))
 }
 
 pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
+    // The list covers the whole attempt, but only shares with the counter
+    // can carry its mark. Reject the fact if the producer marked no reading.
+    let shares = wire.usage_by_model.as_deref().unwrap_or_default();
+    for counter in &wire.estimated {
+        if !shares.iter().any(|share| counter.is_present(&share.usage)) {
+            return Err(format!(
+                "estimated {counter:?} has no counter in usage_by_model"
+            ));
+        }
+    }
     let occurred_at = match wire.sent_at_ms {
         Some(sent_at) => stored_integer(sent_at, "sent_at_ms")?,
         None => stored_integer(wire.recorded_at_ms, "recorded_at_ms")?,
@@ -74,6 +140,18 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
         } else {
             Vec::new()
         };
+        let estimated_measurements = measurements
+            .iter()
+            .filter(|measurement| {
+                share.is_some_and(|share| {
+                    wire.estimated.iter().any(|counter| {
+                        counter.is_present(&share.usage)
+                            && counter.marks(measurement, wire.reasoning_included_in_output)
+                    })
+                })
+            })
+            .map(|measurement| (measurement.role.clone(), measurement.unit.clone()))
+            .collect();
         let served_service_tier = share.and_then(|share| share.served_service_tier.clone());
         let mode = wire.served_speed.clone().or_else(|| {
             let tier = served_service_tier
@@ -82,6 +160,7 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
             stated_mode_condition(Some(tier)).map(str::to_owned)
         });
         Ok(AttemptCall {
+            estimated_measurements,
             event: EventRecordRequest {
                 producer: BROCA_PRODUCER.into(),
                 producer_lineage: None,

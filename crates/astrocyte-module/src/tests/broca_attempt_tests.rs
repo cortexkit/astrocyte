@@ -4,6 +4,8 @@ use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse, StatusRequest, St
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod stopped_step;
+
 const RETRIED: &str = "retried-refused-and-unanswered.jsonl";
 const HANDOFF: &str = "handed-on-inside-one-request.jsonl";
 const LEGACY: &str = "no-attempt-before-the-usage-so-unmarked.jsonl";

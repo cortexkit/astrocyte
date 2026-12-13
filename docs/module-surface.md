@@ -656,8 +656,9 @@ Reads never write. A refusal on a read is one of the codes below.
   was selected for pricing: `served` if the attempt stated a served speed or
   tier, or `requested` if neither was reported and the requested tier was used.
   Each measurement supplies `role` and `unit`; its charges are
-  identified by `pricing_generation` within that measurement. There is no
-  `charge_id` field. `supersedes` is the predecessor's pricing generation (null
+  identified by `pricing_generation` within that measurement. A measurement
+  based on an estimated count carries `estimated: true` beside `measurement` and `charges`.
+  There is no `charge_id` field. `supersedes` is the predecessor's pricing generation (null
   for an original), not an integer storage key. Event IDs are unchanged and no
   local keys are served. Refusals: `malformed` (empty `event_id`), `not_found`.
 - `spend.reconcile`: `statement`, `lines`, `summary`. Refusals: `malformed`,

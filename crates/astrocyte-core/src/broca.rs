@@ -1,5 +1,7 @@
 //! BROCA's per-request calls and the segment evidence they replace for billing.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +76,8 @@ impl AttemptDetail {
 #[derive(Debug, Clone)]
 pub struct AttemptCall {
     pub event: EventRecordRequest,
+    /// The (role, unit) keys of measurements that use estimated counts.
+    pub estimated_measurements: BTreeSet<(String, String)>,
     pub served_service_tier: Option<String>,
     pub mode: Option<String>,
     pub segment_fact_id: Option<String>,
@@ -188,13 +192,17 @@ fn rejected_attempt_payload(attempt: &Attempt, eligible: &[(usize, &AttemptCall)
     payload["shares"] = serde_json::json!(eligible
         .iter()
         .map(|&(index, call)| {
-            serde_json::json!({
+            let mut share = serde_json::json!({
                 "share_index": index,
                 "event": ingest::incoming_payload_value(&call.event, None),
                 "served_service_tier": call.served_service_tier,
                 "mode": call.mode,
                 "segment_fact_id": call.segment_fact_id,
-            })
+            });
+            if !call.estimated_measurements.is_empty() {
+                share["estimated_measurements"] = serde_json::json!(call.estimated_measurements);
+            }
+            share
         })
         .collect::<Vec<_>>());
     payload.to_string()
@@ -265,7 +273,8 @@ fn compare_recorded_attempt(
                     && row.get::<_, Option<String>>(13)? == call.served_service_tier
                     && (recorded_mode.as_deref() == current_mode || old_standard_valuation)
                     && row.get::<_, Option<String>>(15)? == call.segment_fact_id
-                    && ingest::strictly_restates_event(tx, &call.event)?,
+                    && ingest::strictly_restates_event(tx, &call.event)?
+                    && restates_estimates(tx, row.get(0)?, call)?,
             )
         };
         let mut same = true;
@@ -284,6 +293,39 @@ fn compare_recorded_attempt(
         return Ok(Some((event_key, same)));
     }
     Ok(None)
+}
+
+fn restates_estimates(
+    conn: &Connection,
+    event_key: i64,
+    call: &AttemptCall,
+) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare_cached(
+        "SELECT role,unit FROM measurement_estimate WHERE event_key=?1 ORDER BY role,unit",
+    )?;
+    let mut stored = statement.query([event_key])?;
+    for (role, unit) in &call.estimated_measurements {
+        let Some(row) = stored.next()? else {
+            return Ok(false);
+        };
+        if row.get::<_, String>(0)? != *role || row.get::<_, String>(1)? != *unit {
+            return Ok(false);
+        }
+    }
+    Ok(stored.next()?.is_none())
+}
+
+fn write_estimates(conn: &Connection, event_id: &str, call: &AttemptCall) -> rusqlite::Result<()> {
+    if !call.estimated_measurements.is_empty() {
+        let mut insert = conn.prepare_cached(
+            "INSERT INTO measurement_estimate(event_key,role,unit)
+             VALUES((SELECT event_key FROM usage_event WHERE event_id=?1),?2,?3)",
+        )?;
+        for (role, unit) in &call.estimated_measurements {
+            insert.execute(params![event_id, role, unit])?;
+        }
+    }
+    Ok(())
 }
 
 /// Read-only check for a retained delivery of an attempt with recorded shares.
@@ -380,6 +422,7 @@ pub fn record_attempt_with_in_tx<'a>(
             )
             .into());
         }
+        write_estimates(tx, &outcome.event_id, call)?;
         record_evidence(&call.event, &outcome)?;
         insert.execute(params![
             outcome.event_id,
@@ -443,6 +486,7 @@ mod tests {
             },
             calls: vec![AttemptCall {
                 event,
+                estimated_measurements: BTreeSet::new(),
                 served_service_tier: None,
                 mode: None,
                 segment_fact_id: segment.map(str::to_owned),

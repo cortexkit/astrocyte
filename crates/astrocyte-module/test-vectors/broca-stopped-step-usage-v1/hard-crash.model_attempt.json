@@ -1,0 +1,37 @@
+{
+  "kind": "model_attempt",
+  "fact_id": "cd56e6dddd4bffcfeba689410ecc5b9f9c7e58d7d0d88930dd1bb62aa9445d58",
+  "run_id": "r1",
+  "session": {
+    "project_root": "/synthetic/stopped",
+    "harness": "synthetic-harness",
+    "session": "synthetic-session"
+  },
+  "step_id": 1,
+  "attempt": 0,
+  "attempt_id": "82069c23750f10ed431495d739488b0e",
+  "outcome": "unknown",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-6",
+  "usage_by_model": [
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "usage": {
+        "input_tokens": 102
+      },
+      "segment_fact_id": "7edc71064b7c03a73ba2ddd0b75dc1efc448f148e896be9cfb62f270ce50eabb"
+    }
+  ],
+  "estimated": [
+    "input_tokens"
+  ],
+  "reasoning_included_in_output": true,
+  "requested_service_tier": "standard",
+  "content_received": false,
+  "response_bytes": 0,
+  "charge_basis": "metered_api",
+  "charge_basis_mapping_version": 4,
+  "charge_basis_overrides": "none",
+  "recorded_at_ms": 1797144268106
+}

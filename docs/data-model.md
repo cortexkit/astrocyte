@@ -2,7 +2,7 @@
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
 The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`,
-currently version 84. A schema change appends a migration; an applied
+currently version 85. A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
 
@@ -22,6 +22,7 @@ copies that timeout without running the table-creating probes.
 | `budget_card` | Each row records a limit challenge, its bound grant terms and the card's delivery and answer state. | derived; updated and pruned |
 | `spend_limit_event` | Each row records the first refusal or pending decision for a scope, period and limit value, with a durable cursor. | derived; prunable |
 | `measurement` | Each row records one immutable event quantity for a role and unit. | insert only |
+| `measurement_estimate` | Each row marks a BROCA call measurement as based on an estimated counter, keyed by `event_key`, `role` and `unit`. The mark is recorded with the measurement and compared on redelivery; pricing still uses the recorded quantity. | insert only |
 | `broca_segment_evidence` | Each row preserves the fact id, run id and ingest time of a BROCA segment whose usage is billed through attempts instead. It has no ledger call. | insert only, once per fact |
 | `broca_segment_measurement` | Each row preserves a marked segment's quantity in the same roles and units as ledger measurements. | insert only, once per segment, role and unit |
 | `broca_attempt_detail` | Each row keeps a BROCA call's attempt identifiers, original share index, outcome and HTTP status, response counts, tier, speed, pricing mode and segment link. Usage lives in the call's ledger measurements. | insert only, once per call |
