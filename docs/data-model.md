@@ -98,6 +98,7 @@ copies that timeout without running the table-creating probes.
 | `execution_key` | Each row preserves an execution's fixed sort time, its current or retired state, and any replacement and state revision. It uses local integer IDs for both the execution and its replacement. | preserve the sort pair; update state on regrouping |
 | `execution_revision` | The singleton records the revision served by Runs v2. | advances on projection and derived status changes |
 | `execution` | Each row holds an execution's time bounds, last activity, liveness input and resolved attribution. Its indexes use the integer execution ID and dictionary IDs for repeated filter values. | rebuildable projection |
+| `execution_start` | Each row stores a live projection row's fixed timestamp and text key, plus its integer execution ID. An unfiltered list walks the primary key backwards to produce descending list order without sorting the matching population. | Inserted or deleted with the projection row. |
 | `execution_atom` | Each row ties an integer runner atom ID to its current integer execution ID and records transcript identifiers. | rebuildable projection |
 | `execution_runner` | Each row indexes an execution ID and the dictionary IDs for a runner and ledger harness represented in that execution. | rebuildable projection |
 | `execution_task` | Each row indexes an execution ID and the dictionary IDs for a workload and task represented in its membership. | rebuildable projection |
@@ -822,8 +823,11 @@ there are multiple members, only nonzero numerators take rows in the detail
 table. The other members share one dictionary entry for the set of members
 with zero numerators. A covered call with no list value can still make a fee
 day pending, so these members cannot be discarded.
-Whole-day denominators read the plan members in the valuation cells for the
-day's hour range; filtered Runs totals change only the selected numerator.
+Whole-day denominators read the nonzero plan weights in the valuation cells
+for the day's hour range. A partial covering index stores the dated hour,
+plan record and exact numerator. The plan record already identifies its
+provider and account or credential, so the index need not store them separately.
+Filtered Runs totals change only the selected numerator.
 
 Migration 43 adds indexes so that repeated reads follow the work they serve
 rather than all recorded history. The partial index `summary_hour_stale` on

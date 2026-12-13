@@ -3,9 +3,14 @@ use crate::execution::status::TERMINALS;
 use crate::store::read_sql_integer;
 use std::fmt::Write as _;
 
+#[cfg(test)]
+mod bench;
+
 const KEY_LOOKUP: &str = "execution_local_id k CROSS JOIN execution e ON e.execution_id=k.local_id";
 const LIST_LOOKUP: &str =
     "execution e CROSS JOIN execution_local_id k ON k.local_id=e.execution_id";
+const START_LOOKUP: &str =
+    "execution_start k CROSS JOIN execution e ON e.execution_id=k.execution_id";
 
 fn running_sql(run_cutoff: u8, job_cutoff: u8) -> String {
     let runs = GoverningInput::Runs;
@@ -61,6 +66,7 @@ pub(super) struct Query {
     filter: String,
     owner_filter: String,
     status: String,
+    unfiltered: bool,
     pub(super) params: Vec<Value>,
 }
 
@@ -113,6 +119,7 @@ impl Query {
             filter,
             owner_filter,
             status,
+            unfiltered: request.filters.is_empty(),
             params,
         })
     }
@@ -161,30 +168,7 @@ impl Query {
         after: Option<&Cursor>,
         n: usize,
     ) -> Result<Vec<Candidate>, ReportError> {
-        let mut params = self.params.clone();
-        let mut sql = format!(
-            "{} {}",
-            candidate_sql(&self.status, LIST_LOOKUP),
-            self.filter
-        );
-        if let Some(after) = after {
-            let (kind, id) = after.key.storage_parts();
-            // The timestamp bound can seek the execution index without joining the key.
-            sql.push_str(" AND e.sort_start_ms<=? AND (e.sort_start_ms,k.kind,k.name)<(?,?,?)");
-            params.extend([
-                after.sort_start_ms.into(),
-                after.sort_start_ms.into(),
-                Value::Text(kind.into()),
-                Value::Text(id.into()),
-            ]);
-        }
-        // Local IDs reflect insertion order, not the public key's tie-break.
-        sql.push_str(" ORDER BY e.sort_start_ms DESC,k.kind DESC,k.name DESC LIMIT ?");
-        params.push(
-            i64::try_from(n + 1)
-                .map_err(|_| ReportError::Arithmetic)?
-                .into(),
-        );
+        let (sql, params) = self.page_sql(after, n)?;
         let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
         let mut candidates = Vec::new();
@@ -192,6 +176,42 @@ impl Query {
             candidates.push(candidate(row)?);
         }
         Ok(candidates)
+    }
+
+    fn page_sql(
+        &self,
+        after: Option<&Cursor>,
+        n: usize,
+    ) -> Result<(String, Vec<Value>), ReportError> {
+        let mut params = self.params.clone();
+        let (from, sort) = if self.unfiltered {
+            (START_LOOKUP, "k.sort_start_ms")
+        } else {
+            (LIST_LOOKUP, "e.sort_start_ms")
+        };
+        let mut sql = format!("{} {}", candidate_sql(&self.status, from), self.filter);
+        if let Some(after) = after {
+            let (kind, id) = after.key.storage_parts();
+            if !self.unfiltered {
+                // Only the timestamp bound can seek an index before joining the key.
+                sql.push_str(" AND e.sort_start_ms<=?");
+                params.push(after.sort_start_ms.into());
+            }
+            write!(sql, " AND ({sort},k.kind,k.name)<(?,?,?)").unwrap();
+            params.extend([
+                after.sort_start_ms.into(),
+                Value::Text(kind.into()),
+                Value::Text(id.into()),
+            ]);
+        }
+        // Local IDs reflect insertion order, not the public key's tie-break.
+        write!(sql, " ORDER BY {sort} DESC,k.kind DESC,k.name DESC LIMIT ?").unwrap();
+        params.push(
+            i64::try_from(n + 1)
+                .map_err(|_| ReportError::Arithmetic)?
+                .into(),
+        );
+        Ok((sql, params))
     }
 
     pub(super) fn lookup(

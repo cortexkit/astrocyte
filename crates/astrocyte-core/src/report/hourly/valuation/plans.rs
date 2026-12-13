@@ -12,10 +12,16 @@ pub(crate) struct PlanRecord {
 
 impl PlanRecord {
     pub(super) fn member(&self) -> PlanMember {
+        self.id.clone().into_member()
+    }
+}
+
+impl PlanRecordId {
+    pub(super) fn into_member(self) -> PlanMember {
         PlanMember {
-            plan: self.id.provider.clone(),
-            plan_account: Some(self.id.identity.clone()),
-            record: Some(self.id.clone()),
+            plan: self.provider.clone(),
+            plan_account: Some(self.identity.clone()),
+            record: Some(self),
         }
     }
 }

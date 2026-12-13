@@ -184,57 +184,6 @@ fn runs_v2_generated_store_sizes() {
     drain_atoms(&conn);
     drain(&mut conn);
     super::super::copy_bench::runs_size_report(&conn);
-    allocation_index_comparison(&conn);
-}
-
-fn allocation_index_comparison(conn: &Connection) {
-    use std::{hint::black_box, time::Instant};
-
-    const THROUGH: i64 = 16 * DAY_MS;
-    const ITERATIONS: usize = 41;
-    const COVERING: &str = "CREATE INDEX valuation_fee_weights ON
-        valuation_cell(kind,hour_number,plan,plan_account,plan_record,list_numerator)
-        WHERE plan_record IS NOT NULL";
-    let measure = |label, indexed| {
-        use crate::report::hourly::valuation::execution::{Valuer, DAY_WEIGHT_ROWS};
-
-        let query_plan: String = conn
-            .query_row(
-                &format!("EXPLAIN QUERY PLAN {DAY_WEIGHT_ROWS}"),
-                [0, 24],
-                |row| row.get(3),
-            )
-            .unwrap();
-        assert_eq!(
-            query_plan.contains("valuation_fee_weights"),
-            indexed,
-            "{query_plan}"
-        );
-        println!("Runs allocation, {label}: {query_plan}");
-        let allocate = || {
-            let mut valuer = Valuer::new(conn, THROUGH).unwrap();
-            valuer.allocation(0, THROUGH).unwrap()
-        };
-        let result = format!("{:?}", allocate());
-        let mut elapsed = Vec::new();
-        for _ in 0..ITERATIONS {
-            let started = Instant::now();
-            black_box(allocate());
-            elapsed.push(started.elapsed());
-        }
-        elapsed.sort_unstable();
-        println!(
-            "Runs allocation, {label}: median {:?} of {ITERATIONS} warm 16-day reads",
-            elapsed[ITERATIONS / 2]
-        );
-        result
-    };
-    conn.execute_batch(COVERING).unwrap();
-    let covering = measure("covering index", true);
-    conn.execute_batch("DROP INDEX valuation_fee_weights")
-        .unwrap();
-    let without = measure("no fee index", false);
-    assert_eq!(covering, without);
 }
 
 #[test]

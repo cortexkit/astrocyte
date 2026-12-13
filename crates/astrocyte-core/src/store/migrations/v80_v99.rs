@@ -298,7 +298,24 @@ CREATE TABLE execution (
     project_id INTEGER REFERENCES summary_value(value_id),
     workspace INTEGER REFERENCES summary_value(value_id)
 ) STRICT;
-CREATE INDEX execution_start ON execution(sort_start_ms DESC);
+-- Keep the wire tie-break with the fixed timestamp so list pages can stop
+-- at their limit without sorting all the matching executions. New timestamps
+-- usually append to the index; the list walks that order backwards.
+CREATE TABLE execution_start (
+    sort_start_ms INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+    execution_id INTEGER NOT NULL REFERENCES execution_local_id(local_id),
+    PRIMARY KEY(sort_start_ms,kind,name)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER execution_start_insert AFTER INSERT ON execution BEGIN
+    INSERT INTO execution_start
+        SELECT NEW.sort_start_ms,kind,name,NEW.execution_id FROM execution_local_id
+        WHERE local_id=NEW.execution_id;
+END;
+CREATE TRIGGER execution_start_delete AFTER DELETE ON execution BEGIN
+    DELETE FROM execution_start WHERE (sort_start_ms,kind,name)=(
+        SELECT OLD.sort_start_ms,kind,name FROM execution_local_id WHERE local_id=OLD.execution_id
+    );
+END;
 CREATE INDEX execution_last_activity ON execution(last_activity_ms) WHERE ended=0;
 CREATE INDEX execution_status ON execution(ended,terminal,governing_input,start_source,last_activity_ms);
 CREATE INDEX execution_alfonso ON execution(alfonso,sort_start_ms DESC);
@@ -522,6 +539,11 @@ CREATE INDEX valuation_run_cell_owner ON valuation_run_cell(owner_id,kind,hour_n
 CREATE INDEX valuation_run_cell_ungrouped ON valuation_run_cell(kind,hour_number,owner_id) WHERE owner_id<0;
 CREATE TRIGGER valuation_run_cell_extra_delete AFTER DELETE ON valuation_run_cell
     WHEN OLD.extra IS NOT NULL BEGIN DELETE FROM runs_extra WHERE id=OLD.extra; END;
+-- Allocation seeks the same dated hours as the primary key without reading
+-- the recorded and unvalued payloads. A zero numerator adds no weight.
+CREATE INDEX valuation_fee_weights ON valuation_cell(kind,hour_number,plan_record,list_numerator)
+    WHERE kind=0 AND plan_record IS NOT NULL AND list_numerator<>'0';
+
 CREATE TABLE valuation_run_hour (
     kind INTEGER NOT NULL,
     hour_number INTEGER NOT NULL,

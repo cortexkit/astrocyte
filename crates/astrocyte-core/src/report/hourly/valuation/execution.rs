@@ -30,10 +30,12 @@ const RUN_REVISIONS_CURRENT: &str = "r.revision=v.revision
     AND (v.kind<>0 OR NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=v.hour_number))
     AND NOT EXISTS(SELECT 1 FROM valuation_run_dirty_hour q
                     WHERE (q.kind,q.hour_number)=(v.kind,v.hour_number))";
-pub(super) const DAY_WEIGHT_ROWS: &str =
-    "SELECT hour_number,plan,plan_account,plan_record,list_numerator
+
+// For a declared plan, the record already identifies its provider and payer.
+pub(crate) const DAY_WEIGHT_ROWS: &str = "SELECT hour_number,plan_record,list_numerator
     FROM valuation_cell
-    WHERE kind=0 AND hour_number>=?1 AND hour_number<?2 AND plan_record IS NOT NULL";
+    WHERE kind=0 AND hour_number>=?1 AND hour_number<?2
+      AND plan_record IS NOT NULL AND list_numerator<>'0'";
 
 pub(crate) struct Valuer<'a> {
     conn: &'a Connection,
@@ -259,7 +261,7 @@ impl<'a> Valuer<'a> {
             {
                 continue;
             }
-            let raw: String = row.get(3)?;
+            let raw: String = row.get(1)?;
             let record = if let Some(record) = records.get(&raw) {
                 record.clone()
             } else {
@@ -271,13 +273,9 @@ impl<'a> Valuer<'a> {
             result.weights.checked_add(
                 DayMember {
                     day_start_ms: day,
-                    member: PlanMember {
-                        plan: row.get(1)?,
-                        plan_account: row.get(2)?,
-                        record: Some(record),
-                    },
+                    member: record.into_member(),
                 },
-                parse_exact(row.get(4)?)?,
+                parse_exact(row.get(2)?)?,
             )?;
         }
         for (&number, state) in self.explore_hours.range(first..end) {
