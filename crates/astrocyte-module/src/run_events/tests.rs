@@ -7,6 +7,7 @@ use cortexkit_bus_nats::ConnectConfig;
 use std::collections::BTreeMap;
 
 mod fetch;
+mod turn_fetch;
 
 #[derive(Deserialize)]
 struct Sample {
@@ -185,6 +186,7 @@ impl Bus {
             consumer,
             &self.subjects,
             fetcher,
+            &ThalamusFetcher::new(None),
         )
         .await
         .unwrap()
@@ -373,6 +375,7 @@ async fn run_events_commit_failure_leaves_the_message_unacknowledged() {
         &runs,
         &bus.subjects,
         &fetcher,
+        &ThalamusFetcher::new(None),
     )
     .await;
     assert_eq!(result, Err("runs store transaction failed"));
@@ -416,19 +419,8 @@ async fn run_events_exact_durables_isolate_quota_and_runs() {
     let fetcher = RecordingFetcher::new(&samples);
     publish_quota().await;
     bus.publish(&samples[0].claim_check).await;
-    let thalamus = bus
-        .names
-        .event_subject("thalamus-harness", "turn_started", 1)
-        .unwrap();
-    bus.js
-        .publish(thalamus, Default::default())
-        .await
-        .unwrap()
-        .await
-        .unwrap();
-
     let info = runs.get_info().await.unwrap();
-    assert_eq!(info.num_pending, 2);
+    assert_eq!(info.num_pending, 1);
     assert_eq!(info.num_ack_pending, 0);
     assert!(recorded(&state).is_empty());
     assert!(evidence(&state).is_empty());
@@ -438,9 +430,7 @@ async fn run_events_exact_durables_isolate_quota_and_runs() {
     assert_eq!(batch.len(), 1);
     assert_eq!(batch[0].subject.as_str(), quota_subject);
     batch[0].double_ack().await.unwrap();
-    for _ in 0..2 {
-        assert_eq!(bus.tick(&state, &runs, &fetcher).await, Duration::ZERO);
-    }
+    assert_eq!(bus.tick(&state, &runs, &fetcher).await, Duration::ZERO);
     assert_eq!(bus.tick(&state, &runs, &fetcher).await, IDLE_POLL);
     assert!(evidence(&state).is_empty());
     assert_eq!(fetcher.calls.lock().unwrap().len(), 1);

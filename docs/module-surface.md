@@ -1371,8 +1371,8 @@ recorded before runner labels existed.
 
 Start evidence, current input and activity in the last two hours are required
 for `running`. A silent runner death can leave a row running for up to two hours
-after its last activity. Thalamus turns derived from payer links have
-`start_source: "first_call"` and `status: "unknown"`; turn events are not read.
+after its last activity. A standalone Thalamus turn with linked payer calls but
+no start event has `start_source: "first_call"` and cannot be `running`.
 An event set aside by the lifecycle reader is lost to the projection and is
 visible only as a set-aside record.
 

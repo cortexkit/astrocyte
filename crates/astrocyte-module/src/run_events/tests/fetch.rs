@@ -91,10 +91,15 @@ fn invalid_broca_module_fetch_replies_are_unreadable() {
     }
 }
 
-async fn respond(stream: &mut TcpStream, request: &Frame, bytes: Vec<u8>) {
+pub(super) async fn respond(
+    stream: &mut TcpStream,
+    request: &Frame,
+    kind: FrameType,
+    bytes: Vec<u8>,
+) {
     let response = Frame::build_with_version(
         request.header.ver,
-        FrameType::Response,
+        kind,
         Flags::new(false, Priority::Passive, false),
         request.header.channel,
         request.header.epoch,
@@ -106,10 +111,11 @@ async fn respond(stream: &mut TcpStream, request: &Frame, bytes: Vec<u8>) {
     stream.flush().await.unwrap();
 }
 
-async fn open_broca_fixture_route(
+pub(super) async fn open_fixture_route(
     listener: &TcpListener,
     connection: &ConnectionInfo,
     channel: u16,
+    module: &str,
 ) -> TcpStream {
     let mut stream = loop {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -133,7 +139,7 @@ async fn open_broca_fixture_route(
     assert_eq!(body["op"], "route.open");
     assert_eq!(
         body["target"],
-        json!({"kind":"management_surface","module_id":"broca"})
+        json!({"kind":"management_surface","module_id":module})
     );
     assert_eq!(
         body["identity"],
@@ -142,6 +148,7 @@ async fn open_broca_fixture_route(
     respond(
         &mut stream,
         &open,
+        FrameType::Response,
         json!({"op":"route.open","route_channel":channel,"route_epoch":1})
             .to_string()
             .into_bytes(),
@@ -168,22 +175,22 @@ async fn broca_fetcher_first_fetch_binds_once_then_reuses_and_reopens_the_route(
     let fetcher = BrocaFetcher::new(Some(PeerAccess::Fixture(path.clone())));
     let (release, mut released) = tokio::sync::oneshot::channel();
     let daemon = async {
-        let mut stream = open_broca_fixture_route(&listener, &connection, 7).await;
+        let mut stream = open_fixture_route(&listener, &connection, 7, "broca").await;
         for (key, reply) in [
             (STARTED_KEY, STARTED),
             ("absent", UNLISTED_KIND),
             ("other", ENDED),
         ] {
             let request = read_fetch_request(&mut stream, 7, key).await;
-            respond(&mut stream, &request, reply.to_vec()).await;
+            respond(&mut stream, &request, FrameType::Response, reply.to_vec()).await;
         }
         // Cut the connection during a request so a later fetch must open a new route.
         read_fetch_request(&mut stream, 7, ENDED_KEY).await;
         drop(stream);
 
-        let mut reopened = open_broca_fixture_route(&listener, &connection, 8).await;
+        let mut reopened = open_fixture_route(&listener, &connection, 8, "broca").await;
         let request = read_fetch_request(&mut reopened, 8, ENDED_KEY).await;
-        respond(&mut reopened, &request, ENDED.to_vec()).await;
+        respond(&mut reopened, &request, FrameType::Response, ENDED.to_vec()).await;
         let _ = (&mut released).await;
     };
     let client = async {

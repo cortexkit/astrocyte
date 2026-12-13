@@ -805,12 +805,12 @@ of [module surface](module-surface.md#44-runs-cost-reads-usage-runs-v1).
 
 ### Execution projection for Runs v2
 
-Model Runner start and end bodies are committed to `run_event` before their
-durable messages are acknowledged. An identical replay is a no-op. A conflicting
-body is set aside; a body that cannot be fetched or verified is retried and set
-aside on its fifth delivery. A set-aside event is lost to the projection and is
-visible only in `set_aside_record`. Thalamus turn events are not read: payer links
-identify turns, and the first linked call supplies their start.
+Model Runner run and Thalamus turn start and end bodies are committed to `run_event`
+before their durable messages are acknowledged. An identical replay is a no-op.
+A conflicting body is set aside; a body that cannot be fetched or verified is
+retried and set aside on its fifth delivery. A set-aside event is lost to the
+projection and is visible only in `set_aside_record`. Without a Thalamus turn
+start event, the first linked payer call supplies the turn's start.
 
 A run or session fact can link an atom to a job. Each execution has one
 attribution, chosen field by field from the job fact, then member run facts, then

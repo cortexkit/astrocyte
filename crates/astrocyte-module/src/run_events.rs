@@ -1,4 +1,4 @@
-//! Durable intake of Model Runner lifecycle claim checks.
+//! Durable intake of Model Runner lifecycle and Thalamus turn claim checks.
 
 use std::sync::{Mutex, Once};
 use std::time::Duration;
@@ -12,11 +12,14 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use subc_client_rs::{CallError, OutcomeUnknownCause, RouteHandle, SubcConsumer};
-use subc_protocol::{BindIdentity, RouteTarget};
+use subc_protocol::{BindIdentity, ErrorBody, RouteTarget};
 use tokio::time::{self, Instant};
 
 use crate::peer_exchange::{self, PeerAccess};
 use crate::state::{now_ms, SharedState};
+
+mod thalamus;
+use thalamus::ThalamusFetcher;
 
 const RUNS_DURABLE: &str = "m_astrocyte_runs";
 const IDLE_POLL: Duration = Duration::from_secs(30);
@@ -73,17 +76,11 @@ trait BodyFetcher {
     async fn fetch(&self, session_ref: &str, event_key: &str) -> Result<Vec<u8>, &'static str>;
 }
 
-struct BrocaFetcher {
-    access: Option<PeerAccess>,
-    route: tokio::sync::Mutex<Option<Route>>,
-}
+struct BrocaFetcher(CachedRoute);
 
 impl BrocaFetcher {
     fn new(access: Option<PeerAccess>) -> Self {
-        Self {
-            access,
-            route: tokio::sync::Mutex::new(None),
-        }
+        Self(CachedRoute::new(access, "broca"))
     }
 }
 
@@ -93,13 +90,55 @@ impl BodyFetcher for BrocaFetcher {
     }
 
     async fn fetch(&self, _session_ref: &str, event_key: &str) -> Result<Vec<u8>, &'static str> {
+        let params = json!({"event_key":event_key});
+        match self.0.request("run.event.get", params).await {
+            Ok(bytes) => decode_reply(&bytes, event_key),
+            Err(RouteError::Module(_)) => Err("run_event_unreadable_reply"),
+            Err(RouteError::Unavailable(reason)) => Err(reason),
+        }
+    }
+}
+
+struct CachedRoute {
+    access: Option<PeerAccess>,
+    module: &'static str,
+    route: tokio::sync::Mutex<Option<Route>>,
+}
+
+enum RouteError {
+    Module(ErrorBody),
+    Unavailable(&'static str),
+}
+
+impl CachedRoute {
+    fn new(access: Option<PeerAccess>, module: &'static str) -> Self {
+        Self {
+            access,
+            module,
+            route: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<Vec<u8>, RouteError> {
         let mut cached = self.route.lock().await;
         // Take ownership so cancellation at the fetch deadline also discards the route.
         let route = match cached.take() {
             Some(route) => route,
-            None => Route::open(self.access.as_ref().ok_or("run_event_fetch_unavailable")?).await?,
+            None => {
+                let access = self
+                    .access
+                    .as_ref()
+                    .ok_or(RouteError::Unavailable("run_event_fetch_unavailable"))?;
+                Route::open(access, self.module)
+                    .await
+                    .map_err(RouteError::Unavailable)?
+            }
         };
-        let request = json!({"method":"run.event.get","params":{"event_key":event_key}});
+        let request = json!({"method":method,"params":params});
         let reply = route
             .consumer
             .request(
@@ -111,13 +150,13 @@ impl BodyFetcher for BrocaFetcher {
         match reply {
             Ok(bytes) => {
                 *cached = Some(route);
-                decode_reply(&bytes, event_key)
+                Ok(bytes)
             }
-            Err(CallError::Module(_)) => {
+            Err(CallError::Module(error)) => {
                 *cached = Some(route);
-                Err("run_event_unreadable_reply")
+                Err(RouteError::Module(error))
             }
-            Err(error) => Err(fetch_error(&error)),
+            Err(error) => Err(RouteError::Unavailable(fetch_error(&error))),
         }
     }
 }
@@ -128,7 +167,7 @@ struct Route {
 }
 
 impl Route {
-    async fn open(access: &PeerAccess) -> Result<Self, &'static str> {
+    async fn open(access: &PeerAccess, module: &str) -> Result<Self, &'static str> {
         let consumer = access
             .connect(FETCH_DEADLINE)
             .await
@@ -139,7 +178,7 @@ impl Route {
         let handle = consumer
             .open_route(
                 RouteTarget::ManagementSurface {
-                    module_id: "broca".into(),
+                    module_id: module.into(),
                 },
                 BindIdentity::new("astrocyte", "runs-reader"),
                 peer_exchange::options(FETCH_DEADLINE),
@@ -181,23 +220,16 @@ fn decode_reply(bytes: &[u8], requested_key: &str) -> Result<Vec<u8>, &'static s
 }
 
 pub(crate) async fn follow(state: &SharedState, bus: &NatsConnection, names: &AccountNames) {
-    follow_with(state, bus, names, &BrocaFetcher::new(state.peer_access())).await;
-}
-
-async fn follow_with(
-    state: &SharedState,
-    bus: &NatsConnection,
-    names: &AccountNames,
-    broca: &impl BodyFetcher,
-) {
+    let access = state.peer_access();
+    let broca = BrocaFetcher::new(access.clone());
+    let thalamus = ThalamusFetcher::new(access);
     let control = state.run_events();
     let _reset = ClearOnDrop(control);
     if !broca.available() {
         return std::future::pending().await;
     }
-    // Model Runner lifecycle events are fetched here; Thalamus turns are not ingested.
     control.intake_notice.call_once(|| {
-        tracing::info!(target: "run_events", "run intake enabled for Model Runner lifecycle events");
+        tracing::info!(target: "run_events", "run intake enabled for Model Runner lifecycle and Thalamus turn events");
     });
     let Ok(subjects) = Subjects::new(names) else {
         return std::future::pending().await;
@@ -207,7 +239,15 @@ async fn follow_with(
         let result = match bind(bus, &names.streams().event).await {
             Ok(consumer) => {
                 retry = Duration::from_millis(250);
-                run_session(state, &bus.client(), &consumer, &subjects, broca).await
+                run_session(
+                    state,
+                    &bus.client(),
+                    &consumer,
+                    &subjects,
+                    &broca,
+                    &thalamus,
+                )
+                .await
             }
             Err(reason) => Err(reason),
         };
@@ -238,6 +278,13 @@ async fn bind(bus: &NatsConnection, stream: &str) -> Result<PullConsumer, &'stat
 struct Subjects {
     started: String,
     ended: String,
+    turn_started: String,
+    turn_ended: String,
+}
+
+enum Subject {
+    Broca(Kind),
+    Thalamus(Kind),
 }
 
 impl Subjects {
@@ -245,14 +292,28 @@ impl Subjects {
         Ok(Self {
             started: names.event_subject("broca", "run.started", 1)?,
             ended: names.event_subject("broca", "run.ended", 1)?,
+            turn_started: names.event_subject(
+                thalamus::MODULE,
+                thalamus::event_name(Kind::Started),
+                1,
+            )?,
+            turn_ended: names.event_subject(
+                thalamus::MODULE,
+                thalamus::event_name(Kind::Ended),
+                1,
+            )?,
         })
     }
 
-    fn kind(&self, subject: &str) -> Option<Kind> {
+    fn kind(&self, subject: &str) -> Option<Subject> {
         if subject == self.started {
-            Some(Kind::Started)
+            Some(Subject::Broca(Kind::Started))
         } else if subject == self.ended {
-            Some(Kind::Ended)
+            Some(Subject::Broca(Kind::Ended))
+        } else if subject == self.turn_started {
+            Some(Subject::Thalamus(Kind::Started))
+        } else if subject == self.turn_ended {
+            Some(Subject::Thalamus(Kind::Ended))
         } else {
             None
         }
@@ -265,10 +326,11 @@ async fn run_session(
     consumer: &PullConsumer,
     subjects: &Subjects,
     broca: &impl BodyFetcher,
+    thalamus: &ThalamusFetcher,
 ) -> Result<(), &'static str> {
     loop {
         let start = Instant::now();
-        let next = pull_once(state, client, consumer, subjects, broca).await?;
+        let next = pull_once(state, client, consumer, subjects, broca, thalamus).await?;
         time::sleep_until(start + next).await;
     }
 }
@@ -279,6 +341,7 @@ async fn pull_once(
     consumer: &PullConsumer,
     subjects: &Subjects,
     broca: &impl BodyFetcher,
+    thalamus: &ThalamusFetcher,
 ) -> Result<Duration, &'static str> {
     let message = time::timeout(BROKER_DEADLINE, async {
         // Pull a single message so that its claim-check fetch never keeps a
@@ -302,11 +365,10 @@ async fn pull_once(
     let control = state.run_events();
     if let Some(message) = message {
         control.stale();
-        if let Some(kind) = subjects.kind(message.subject.as_str()) {
-            process(state, &message, kind, broca).await?;
+        if let Some(subject) = subjects.kind(message.subject.as_str()) {
+            process(state, &message, subject, broca, thalamus).await?;
         } else {
-            // The same durable also carries Thalamus turn events. Only Broca's
-            // wire format is handled here; leave no local record of a turn.
+            // Only the four recognized runner lifecycle subjects belong in run_event.
             acknowledge(&message).await?;
         }
         return Ok(Duration::ZERO);
@@ -337,43 +399,26 @@ async fn acknowledge(message: &jetstream::Message) -> Result<(), &'static str> {
 async fn process(
     state: &SharedState,
     message: &jetstream::Message,
-    kind: Kind,
+    subject: Subject,
     broca: &impl BodyFetcher,
+    thalamus: &ThalamusFetcher,
 ) -> Result<(), &'static str> {
     let delivery = message
         .info()
         .map_err(|_| "invalid runs delivery metadata")?;
     let locator = format!("{}:{}", delivery.stream, delivery.stream_sequence);
-    let result = async {
-        let claim = Claim::decode(message, kind)?;
-        let bytes = time::timeout(FETCH_DEADLINE, broca.fetch(claim.session_ref, claim.key))
-            .await
-            .map_err(|_| "run_event_fetch_timeout")??;
-        if ContentDigest::of_bytes(&bytes) != claim.digest {
-            return Err("run_event_digest_mismatch");
+    let result = time::timeout(FETCH_DEADLINE, async {
+        match subject {
+            Subject::Broca(kind) => fetch_broca(message, kind, broca).await,
+            Subject::Thalamus(kind) => thalamus.fetch(message, kind).await.map(Fetched::Thalamus),
         }
-        let body = claim.decode_body(&bytes)?;
-        Ok((claim, body, bytes))
-    }
-    .await;
+    })
+    .await
+    .unwrap_or(Err("run_event_fetch_timeout"));
 
     match result {
-        Ok((claim, body, bytes)) => {
-            let event = RunEvent {
-                event_key: claim.key,
-                runner: Runner::Broca {
-                    run_id: claim.run_id,
-                    session: claim.session,
-                },
-                kind,
-                session_ref: claim.session_ref,
-                epoch: Some(claim.epoch),
-                seq: Some(claim.seq),
-                at_ms: body.at_ms,
-                terminal: body.terminal.as_deref(),
-                error_class: body.error_class.as_deref(),
-                body: &bytes,
-            };
+        Ok(fetched) => {
+            let event = fetched.event();
             write(state, |tx| {
                 record_run_event(tx, &event, &locator, now_ms()).map(|_| ())
             })?;
@@ -394,6 +439,63 @@ async fn process(
         }
     }
     acknowledge(message).await
+}
+
+enum Fetched<'a> {
+    Broca {
+        claim: Claim<'a>,
+        body: Body,
+        bytes: Vec<u8>,
+        kind: Kind,
+    },
+    Thalamus(thalamus::Turn<'a>),
+}
+
+impl Fetched<'_> {
+    fn event(&self) -> RunEvent<'_> {
+        match self {
+            Self::Broca {
+                claim,
+                body,
+                bytes,
+                kind,
+            } => RunEvent {
+                event_key: claim.key,
+                runner: Runner::Broca {
+                    run_id: claim.run_id,
+                    session: claim.session,
+                },
+                kind: *kind,
+                session_ref: claim.session_ref,
+                epoch: Some(claim.epoch),
+                seq: Some(claim.seq),
+                at_ms: body.at_ms,
+                terminal: body.terminal.as_deref(),
+                error_class: body.error_class.as_deref(),
+                body: bytes,
+            },
+            Self::Thalamus(turn) => turn.event(),
+        }
+    }
+}
+
+async fn fetch_broca<'a>(
+    message: &'a jetstream::Message,
+    kind: Kind,
+    broca: &impl BodyFetcher,
+) -> Result<Fetched<'a>, &'static str> {
+    let claim = Claim::decode(message, kind)?;
+    let bytes = broca.fetch(claim.session_ref, claim.key).await?;
+    if ContentDigest::of_bytes(&bytes) != claim.digest {
+        return Err("run_event_digest_mismatch");
+    }
+    let body = claim.decode_body(&bytes)?;
+    Ok(Fetched::Broca {
+        claim,
+        body,
+        bytes,
+        kind,
+    })
 }
 
 fn write(
@@ -419,16 +521,18 @@ struct Claim<'a> {
     seq: u64,
 }
 
+fn header<'a>(headers: &'a async_nats::HeaderMap, name: &'static str) -> Option<&'a str> {
+    headers
+        .get_last(name)
+        .map(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+}
+
 impl<'a> Claim<'a> {
     fn decode(message: &'a jetstream::Message, kind: Kind) -> Result<Self, &'static str> {
         const INVALID: &str = "run_event_invalid_claim";
         let headers = message.headers.as_ref().ok_or(INVALID)?;
-        let get = |name: &'static str| {
-            headers
-                .get_last(name)
-                .map(|value| value.as_str())
-                .filter(|value| !value.is_empty())
-        };
+        let get = |name| header(headers, name);
         let expected = match kind {
             Kind::Started => "run.started",
             Kind::Ended => "run.ended",
