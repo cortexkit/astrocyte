@@ -89,7 +89,7 @@ fn runs_v2_backfill_keeps_spend_report_on_clean_summaries() {
     for migration in before {
         conn.execute_batch(migration.statements).unwrap();
     }
-    crate::test_support::add_vault_label_for_historical_report(&conn);
+    crate::test_support::add_vault_columns_for_historical_report(&conn);
     rate(&conn, "a", 100);
     call(
         &mut conn,
@@ -717,6 +717,7 @@ fn unknown_basis_derived_and_stored_heads_have_identical_reader_replies() {
                 credential_id: "fixture:account".into(),
                 provider: Some("provider".into()),
                 account_id: Some("account".into()),
+                person_id: None,
                 plan_tier: Some("plan".into()),
                 plan_key: Some("provider/plan".into()),
                 source: "detected".into(),

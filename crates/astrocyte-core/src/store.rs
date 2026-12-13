@@ -179,8 +179,9 @@ pub fn migrate_store(store: &SqliteStore) -> Result<MigrationOutcome, StoreError
             applied += 1;
         }
     }
-    let mut outcome = store.migrate("astrocyte", MIGRATIONS)?;
-    if outcome.applied > 0 && outcome.recorded == 93 {
+    let before_repair = MIGRATIONS.partition_point(|migration| migration.version < 94);
+    let reanchored = store.migrate("astrocyte", &MIGRATIONS[..before_repair])?;
+    if reanchored.applied > 0 && reanchored.recorded == 93 {
         let moved: i64 = store.with_conn(|conn| {
             conn.query_row(
                 "SELECT count(*) FROM credential_subscription WHERE account_alias_at_open IS NOT NULL",
@@ -190,7 +191,20 @@ pub fn migrate_store(store: &SqliteStore) -> Result<MigrationOutcome, StoreError
         })?;
         tracing::info!(target: "astrocyte", moved, "re-anchored vault subscription intervals on credentials");
     }
-    outcome.applied += applied;
+    let mut outcome = store.migrate("astrocyte", MIGRATIONS)?;
+    if outcome.applied > 0 && outcome.recorded == 94 {
+        let closed: i64 = store.with_conn(|conn| {
+            let closed = conn.query_row(
+                "SELECT closed FROM temp.vault_subscription_repair_count",
+                [],
+                |row| row.get(0),
+            )?;
+            conn.execute_batch("DROP TABLE temp.vault_subscription_repair_count")?;
+            Ok(closed)
+        })?;
+        tracing::info!(target: "astrocyte", closed, "closed duplicate vault subscription intervals shadowed by hand plans");
+    }
+    outcome.applied += applied + reanchored.applied;
     Ok(outcome)
 }
 
@@ -658,6 +672,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 93,
         statements: migrations::v80_v99::V93,
     },
+    Migration {
+        version: 94,
+        statements: migrations::v80_v99::V94,
+    },
 ];
 
 #[cfg(test)]
@@ -733,6 +751,7 @@ mod tests {
     include!("store/v70_tests.rs");
     include!("store/v85_tests.rs");
     include!("store/v93_tests.rs");
+    include!("store/v94_tests.rs");
 
     #[test]
     fn vm_counter_measures_transaction_before_connection_closes() {

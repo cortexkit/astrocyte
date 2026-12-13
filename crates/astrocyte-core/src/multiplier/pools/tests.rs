@@ -59,6 +59,7 @@ fn vault_plan(conn: &Connection, (ledger, id): (PlanLedger, &str), plan: Option<
             credential_id: credential,
             provider: Some("anthropic".into()),
             account_id: account,
+            person_id: None,
             plan_tier: plan.map(|key| key.split_once('/').unwrap().1.into()),
             plan_key: plan.map(str::to_owned),
             source: "operator".into(),

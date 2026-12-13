@@ -1,5 +1,5 @@
 use super::*;
-use crate::subscription::PlanLedger;
+use crate::subscription::{match_plan, vault_fee_is_shadowed, MatchPlan, PlanLedger, PlanMatch};
 
 pub(crate) struct PlanRecord {
     pub id: PlanRecordId,
@@ -8,11 +8,15 @@ pub(crate) struct PlanRecord {
     pub exponent: u32,
     pub currency: String,
     pub period: String,
-    is_vault: bool,
+    operator: Option<String>,
     opening_account: Option<String>,
 }
 
 impl PlanRecord {
+    fn is_vault(&self) -> bool {
+        self.operator.as_deref() == Some(crate::vault_plan::VAULT_OPERATOR)
+    }
+
     pub(super) fn member(&self) -> PlanMember {
         // Keep the account label and cache key of an existing plan when its
         // ledger key moves from an account to a credential.
@@ -25,6 +29,20 @@ impl PlanRecord {
     }
 }
 
+impl MatchPlan for PlanRecord {
+    fn operator(&self) -> Option<&str> {
+        self.operator.as_deref()
+    }
+
+    fn start(&self) -> i64 {
+        self.id.effective_from_ms
+    }
+
+    fn end(&self) -> Option<i64> {
+        self.until_ms
+    }
+}
+
 impl PlanRecordId {
     pub(super) fn into_member(self) -> PlanMember {
         PlanMember {
@@ -33,15 +51,6 @@ impl PlanRecordId {
             record: Some(self),
         }
     }
-}
-
-fn unique_member<'a>(mut records: impl Iterator<Item = &'a PlanRecord>) -> Option<PlanMember> {
-    let first = records.next()?;
-    Some(if records.next().is_some() {
-        PlanMember::non_pool("pool_conflict")
-    } else {
-        first.member()
-    })
 }
 
 /// One snapshot of the small subscription ledgers, shared by a build chunk or
@@ -85,8 +94,7 @@ impl PlanBook {
                     exponent: row.get(5)?,
                     currency: row.get(6)?,
                     period: row.get(7)?,
-                    is_vault: row.get::<_, Option<String>>(8)?.as_deref()
-                        == Some(crate::vault_plan::VAULT_OPERATOR),
+                    operator: row.get(8)?,
                     opening_account: row.get(9)?,
                 });
             }
@@ -101,28 +109,48 @@ impl PlanBook {
         payer: Option<&str>,
         at: i64,
     ) -> PlanMember {
-        if let Some(account) = account.filter(|account| !account.is_empty()) {
-            if let Some(found) =
-                unique_member(self.active(PlanLedger::Account, provider, account, at))
-            {
-                return found;
-            }
+        match match_plan(
+            account,
+            payer,
+            |ledger, key, filter| {
+                let mut records = self
+                    .active(ledger, provider, key, at)
+                    .filter(|record| filter.accepts(record));
+                let first = records.next();
+                // The ledger guard normally prevents overlaps. If it was
+                // bypassed, valuation must not assign either record's fee.
+                if records.next().is_some() {
+                    Err(())
+                } else {
+                    Ok(first)
+                }
+            },
+            |payer, account| Ok(self.aliases.hand_accounts(payer, account)),
+            |account| Ok(self.aliases.credentials(provider, account)),
+        ) {
+            Ok(PlanMatch::Found(_, record)) => record.member(),
+            Err(()) | Ok(PlanMatch::AmbiguousVault) => PlanMember::non_pool("pool_conflict"),
+            Ok(PlanMatch::Missing) => PlanMember::non_pool("none"),
         }
-        if let Some(payer) = payer.filter(|payer| !payer.is_empty()) {
-            if let Some(found) = unique_member(
-                self.active(PlanLedger::Credential, provider, payer, at)
-                    .filter(|record| account.is_none() || record.is_vault),
-            ) {
-                return found;
-            }
+    }
+
+    pub(super) fn fee_is_shadowed(&self, record: &PlanRecord) -> bool {
+        if record.id.ledger != PlanLedger::Credential || !record.is_vault() {
+            return false;
         }
-        let aliases = account
-            .filter(|account| !account.is_empty())
-            .into_iter()
-            .flat_map(|account| self.aliases.credentials(provider, account))
-            .flat_map(|credential| self.active(PlanLedger::Credential, provider, credential, at))
-            .filter(|record| record.is_vault);
-        unique_member(aliases).unwrap_or_else(|| PlanMember::non_pool("none"))
+        let account = record.opening_account.as_deref();
+        let aliases = account.map_or(&[] as &[String], |account| {
+            self.aliases.hand_accounts(&record.id.identity, account)
+        });
+        vault_fee_is_shadowed(record, account, aliases, |account| {
+            self.active(
+                PlanLedger::Account,
+                &record.id.provider,
+                account,
+                record.start(),
+            )
+            .next()
+        })
     }
 
     pub(super) fn active(
@@ -157,10 +185,38 @@ impl PlanBook {
         self.records.iter().filter(move |record| {
             record.id.ledger == PlanLedger::Credential
                 && !exact_account
-                && (accountless || record.is_vault)
+                && (accountless || record.is_vault())
                 && record.id.provider == provider
                 && record.id.effective_from_ms <= last
                 && record.until_ms.is_none_or(|until| until > from)
         })
+    }
+
+    pub(super) fn possible_hand_plans<'a>(
+        &'a self,
+        provider: &'a str,
+        from: i64,
+        last: i64,
+        account: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a PlanRecord> + 'a {
+        let account = account.filter(|id| {
+            !self
+                .active(PlanLedger::Account, provider, id, from)
+                .any(|record| record.until_ms.is_none_or(|until| last < until))
+        });
+        account
+            .into_iter()
+            .flat_map(|account| self.aliases.possible_hand_accounts(account))
+            .flat_map(move |alias| {
+                self.by_identity
+                    .get(&(PlanLedger::Account, provider.into(), alias.into()))
+            })
+            .flatten()
+            .map(|index| &self.records[*index])
+            .filter(move |record| {
+                record.operator.is_none()
+                    && record.start() <= last
+                    && record.until_ms.is_none_or(|until| until > from)
+            })
     }
 }

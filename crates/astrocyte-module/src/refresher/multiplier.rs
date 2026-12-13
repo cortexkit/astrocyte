@@ -1313,6 +1313,7 @@ mod multiplier_stage_tests {
                         credential_id: id.into(),
                         provider: Some("openai".into()),
                         account_id: account.map(str::to_owned),
+                        person_id: None,
                         plan_tier: Some(tier.into()),
                         plan_key: Some(format!("openai/{tier}")),
                         source: "detected".into(),
@@ -1357,6 +1358,7 @@ mod multiplier_stage_tests {
             .ordered_write(|tx| {
                 astrocyte_core::vault_plan::append_in_tx(tx,&astrocyte_core::vault_plan::VaultPlan {
                     credential_id:"fixture:acct".into(),provider:Some("openai".into()),account_id:Some("acct".into()),
+                    person_id: None,
                     plan_tier:Some("pro_20x".into()),plan_key:Some("openai/pro_20x".into()),source:"config".into(),
                     effective_from_ms:0,observed_at_ms:0,
                 }).map_err(|error|error.to_string())?;

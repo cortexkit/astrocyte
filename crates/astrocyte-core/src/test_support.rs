@@ -28,10 +28,13 @@ pub(crate) fn add_scope_schema_for_historical_summary(conn: &Connection) {
 }
 
 /// Let today's fee and subscription readers open a historical test fixture
-/// without running the unrelated Vault plan transfer.
-pub(crate) fn add_vault_label_for_historical_report(conn: &Connection) {
-    conn.execute_batch("ALTER TABLE credential_subscription ADD COLUMN account_alias_at_open TEXT")
-        .unwrap();
+/// without running unrelated Vault ledger migrations.
+pub(crate) fn add_vault_columns_for_historical_report(conn: &Connection) {
+    conn.execute_batch(
+        "ALTER TABLE credential_subscription ADD COLUMN account_alias_at_open TEXT;
+         ALTER TABLE vault_plan_history ADD COLUMN person_id TEXT;",
+    )
+    .unwrap();
 }
 
 pub(crate) fn measurement(role: &str, units: Option<i64>) -> MeasurementInput {

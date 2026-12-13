@@ -115,8 +115,8 @@ pub struct AccountMismatch {
 /// which identifies a hand-recorded plan.
 ///
 /// Vault plans are reconciled on the credential ledger. Account observations
-/// identify aliases, not successor plan intervals. An exact hand plan still
-/// prevents the Vault from opening a plan for that account.
+/// identify aliases, not successor plan intervals. An in-force hand plan on
+/// the current account or a Vault-stated alias blocks reconciliation.
 ///
 /// `vault_tiers` maps each credential in the vault's latest listing to the plan
 /// key the vault states for it now. Config seeds are skipped, except a seed of
@@ -257,6 +257,18 @@ fn close_obsolete_credential_keys(
     for row in rows {
         let (provider, boundary) = row.map_err(|error| error.to_string())?;
         if let Some(effective_to) = boundary {
+            if subscription::hand_plan_for_credential(
+                conn,
+                &provider,
+                &plan.credential_id,
+                plan.account_id.as_deref(),
+                now,
+            )
+            .map_err(|error| error.message())?
+            .is_some()
+            {
+                continue;
+            }
             changes.push(LedgerChange::Close(
                 PlanLedger::Credential,
                 CloseSubscriptionRequest {
@@ -286,20 +298,19 @@ fn reconcile_key(
     changes: &mut Vec<LedgerChange>,
 ) -> Result<(), String> {
     let ledger = PlanLedger::Credential;
-    if let Some(account) = &plan.account_id {
-        let hand = subscription::subscription_in_force(conn, provider, account, now)
-            .map_err(|error| error.message())?;
-        if let Some(hand) = hand {
-            if plan.plan_key.as_ref() != Some(&hand.plan_name) {
-                diagnostics.hand_vault_differences.push(HandDifference {
-                    provider: provider.into(),
-                    account_id: account.clone(),
-                    ledger_plan: hand.plan_name,
-                    vault_plan: plan.plan_key.clone(),
-                });
-            }
-            return Ok(());
+    if let Some(hand) =
+        subscription::hand_plan_for_credential(conn, provider, key, plan.account_id.as_deref(), now)
+            .map_err(|error| error.message())?
+    {
+        if plan.plan_key.as_ref() != Some(&hand.plan_name) {
+            diagnostics.hand_vault_differences.push(HandDifference {
+                provider: provider.into(),
+                account_id: hand.account_ref,
+                ledger_plan: hand.plan_name,
+                vault_plan: plan.plan_key.clone(),
+            });
         }
+        return Ok(());
     }
     let open = conn
         .query_row(
@@ -618,6 +629,8 @@ pub struct VaultPlan {
     pub credential_id: String,
     pub provider: Option<String>,
     pub account_id: Option<String>,
+    #[serde(skip)]
+    pub person_id: Option<String>,
     pub plan_tier: Option<String>,
     pub plan_key: Option<String>,
     pub source: String,
@@ -645,9 +658,9 @@ pub fn append_in_tx(tx: &Transaction<'_>, plan: &VaultPlan) -> rusqlite::Result<
     }
     let distinct_alias = aliases::is_new_alias(tx, plan)?;
     tx.execute(
-        "INSERT INTO vault_plan_history(credential_id,provider,account_id,plan_tier,plan_key,source,effective_from_ms,observed_at_ms)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![plan.credential_id,plan.provider,plan.account_id,plan.plan_tier,plan.plan_key,plan.source,plan.effective_from_ms,plan.observed_at_ms],
+        "INSERT INTO vault_plan_history(credential_id,provider,account_id,plan_tier,plan_key,source,effective_from_ms,observed_at_ms,person_id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![plan.credential_id,plan.provider,plan.account_id,plan.plan_tier,plan.plan_key,plan.source,plan.effective_from_ms,plan.observed_at_ms,plan.person_id],
     )?;
     if distinct_alias {
         aliases::invalidate_coverage_in_tx(tx, plan)?;
@@ -668,6 +681,7 @@ pub fn differs_from_latest(conn: &Connection, plan: &VaultPlan) -> rusqlite::Res
         !previous.same_facts(plan)
             || previous.effective_from_ms != plan.effective_from_ms
             || (previous.source != plan.source && previous.source != "config")
+            || (plan.person_id.is_some() && previous.person_id != plan.person_id)
     }))
 }
 
@@ -683,6 +697,7 @@ pub fn latest(conn: &Connection, credential_id: &str) -> rusqlite::Result<Option
             source: row.get(5)?,
             effective_from_ms: row.get(6)?,
             observed_at_ms: row.get(7)?,
+            person_id: row.get(8)?,
         })
     })
     .optional()
@@ -717,7 +732,7 @@ pub(crate) fn boundaries_between(
 /// Newest row of one credential by history ID, read through
 /// `vault_plan_credential_latest` so an unchanged listing costs one seek.
 const LATEST_PLAN_SQL: &str =
-    "SELECT credential_id,provider,account_id,plan_tier,plan_key,source,effective_from_ms,observed_at_ms
+    "SELECT credential_id,provider,account_id,plan_tier,plan_key,source,effective_from_ms,observed_at_ms,person_id
        FROM vault_plan_history WHERE credential_id=?1 ORDER BY history_id DESC LIMIT 1";
 
 /// Newest recorded row for each credential that starts before the instant.
@@ -740,6 +755,7 @@ pub fn at(conn: &Connection, end_ms: i64) -> rusqlite::Result<Vec<VaultPlan>> {
                 source: row.get(5)?,
                 effective_from_ms: row.get(6)?,
                 observed_at_ms: row.get(7)?,
+                person_id: row.get(8)?,
             })
         })?
         .collect()
@@ -749,7 +765,7 @@ fn at_sql() -> String {
     format!(
         "{CREDENTIALS_CTE}
          SELECT h.credential_id,h.provider,h.account_id,h.plan_tier,h.plan_key,h.source,
-                h.effective_from_ms,h.observed_at_ms
+                 h.effective_from_ms,h.observed_at_ms,h.person_id
            FROM credential CROSS JOIN vault_plan_history h
           WHERE h.history_id=(SELECT l.history_id FROM vault_plan_history l INDEXED BY vault_plan_credential_latest
                                WHERE l.credential_id=credential.id AND l.effective_from_ms<?1
@@ -844,7 +860,7 @@ mod tests {
     /// whenever both rows start before the query's exclusive end.
     fn successor_rule_at(conn: &Connection, end_ms: i64) -> Vec<VaultPlan> {
         conn.prepare(
-            "SELECT credential_id,provider,account_id,plan_tier,plan_key,source,effective_from_ms,observed_at_ms
+            "SELECT credential_id,provider,account_id,plan_tier,plan_key,source,effective_from_ms,observed_at_ms,person_id
              FROM vault_plan_history h WHERE effective_from_ms<?1 AND NOT EXISTS (
                SELECT 1 FROM vault_plan_history n WHERE n.credential_id=h.credential_id
                 AND n.effective_from_ms<?1 AND n.history_id>h.history_id)
@@ -861,6 +877,7 @@ mod tests {
                 source: row.get(5)?,
                 effective_from_ms: row.get(6)?,
                 observed_at_ms: row.get(7)?,
+                person_id: row.get(8)?,
             })
         })
         .unwrap()
@@ -1021,6 +1038,7 @@ mod tests {
                 credential_id: "busy".into(),
                 provider: Some("anthropic".into()),
                 account_id: Some("acct".into()),
+                person_id: None,
                 plan_tier: Some("tier".into()),
                 plan_key: Some("anthropic/team".into()),
                 source: "detected".into(),
@@ -1053,6 +1071,7 @@ mod tests {
             credential_id: "cred".into(),
             provider: None,
             account_id: Some("account-a".into()),
+            person_id: None,
             plan_tier: Some("ultra".into()),
             plan_key: None,
             source: "operator".into(),
@@ -1093,6 +1112,7 @@ mod tests {
                 credential_id: "cred".into(),
                 provider: Some("openai".into()),
                 account_id: None,
+                person_id: None,
                 plan_tier: Some("plus".into()),
                 plan_key: Some("openai/plus".into()),
                 source: "detected".into(),
@@ -1154,6 +1174,7 @@ mod tests {
             credential_id: "cred".into(),
             provider: Some("anthropic".into()),
             account_id: Some("account".into()),
+            person_id: None,
             plan_tier: Some("max_20x".into()),
             plan_key: Some("anthropic/max_20x".into()),
             source: "detected".into(),

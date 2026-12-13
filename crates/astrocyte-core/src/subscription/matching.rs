@@ -1,0 +1,256 @@
+use std::{cell::Cell, cmp::Reverse};
+
+use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Params, StatementStatus};
+
+use super::{in_force_sql, read_subscription, AccountSubscription, PlanLedger, SubscriptionError};
+
+pub(crate) trait MatchPlan {
+    fn operator(&self) -> Option<&str>;
+    fn start(&self) -> i64;
+    fn end(&self) -> Option<i64>;
+}
+
+impl<P: MatchPlan> MatchPlan for &P {
+    fn operator(&self) -> Option<&str> {
+        P::operator(*self)
+    }
+
+    fn start(&self) -> i64 {
+        P::start(*self)
+    }
+
+    fn end(&self) -> Option<i64> {
+        P::end(*self)
+    }
+}
+
+impl MatchPlan for AccountSubscription {
+    fn operator(&self) -> Option<&str> {
+        self.operator.as_deref()
+    }
+
+    fn start(&self) -> i64 {
+        self.effective_from
+    }
+
+    fn end(&self) -> Option<i64> {
+        self.effective_to
+    }
+}
+
+pub(crate) enum PlanMatch<P> {
+    Found(PlanLedger, P),
+    AmbiguousVault,
+    Missing,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PlanFilter {
+    Any,
+    Hand,
+    Vault,
+}
+
+impl PlanFilter {
+    pub(crate) fn accepts(self, plan: &impl MatchPlan) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Hand => plan.operator().is_none(),
+            Self::Vault => plan.operator() == Some(crate::vault_plan::VAULT_OPERATOR),
+        }
+    }
+}
+
+/// A wholly shadowed Vault interval does not have a second fee. Check the
+/// opening account and its stated aliases; partial overlaps carry normal fees.
+pub(crate) fn vault_fee_is_shadowed<P: MatchPlan>(
+    plan: &impl MatchPlan,
+    account: Option<&str>,
+    aliases: &[String],
+    mut hand_at_start: impl FnMut(&str) -> Option<P>,
+) -> bool {
+    plan.operator() == Some(crate::vault_plan::VAULT_OPERATOR)
+        && account
+            .into_iter()
+            .chain(aliases.iter().map(String::as_str))
+            .any(|account| {
+                hand_at_start(account).is_some_and(|hand| {
+                    hand.operator().is_none()
+                        && hand
+                            .end()
+                            .is_none_or(|end| plan.end().is_some_and(|to| to <= end))
+                })
+            })
+}
+
+/// A credential can have multiple hand plans on different aliases. Prefer the
+/// latest start, then the smallest account ID so all readers pick the same plan.
+pub(crate) fn latest_hand_plan<'a, P: MatchPlan, E>(
+    accounts: impl IntoIterator<Item = &'a str>,
+    mut active: impl FnMut(&str) -> Result<Option<P>, E>,
+) -> Result<Option<P>, E> {
+    let mut best: Option<_> = None;
+    for account in accounts {
+        if let Some(plan) = active(account)?.filter(|plan| plan.operator().is_none()) {
+            let priority = (plan.start(), Reverse(account));
+            if best.as_ref().is_none_or(|(key, _)| priority > *key) {
+                best = Some((priority, plan));
+            }
+        }
+    }
+    Ok(best.map(|(_, plan)| plan))
+}
+
+/// Resolve call coverage in ledger order. Borrow a hand plan only through the
+/// call's actual payer, not through another credential that happens to know
+/// the same account. Vault's fallback still requires an unambiguous owner.
+pub(crate) fn match_plan<P, E, K, H, V>(
+    account: Option<&str>,
+    payer: Option<&str>,
+    mut active: impl FnMut(PlanLedger, &str, PlanFilter) -> Result<Option<P>, E>,
+    hand_aliases: impl FnOnce(&str, &str) -> Result<H, E>,
+    vault_owners: impl FnOnce(&str) -> Result<V, E>,
+) -> Result<PlanMatch<P>, E>
+where
+    P: MatchPlan,
+    K: AsRef<str>,
+    H: AsRef<[String]>,
+    V: IntoIterator<Item = K>,
+{
+    let known_account = account.filter(|account| !account.is_empty());
+    let payer = payer.filter(|payer| !payer.is_empty());
+    if let Some(account) = known_account {
+        if let Some(plan) = active(PlanLedger::Account, account, PlanFilter::Any)? {
+            return Ok(PlanMatch::Found(PlanLedger::Account, plan));
+        }
+        if let Some(payer) = payer {
+            let aliases = hand_aliases(payer, account)?;
+            if let Some(plan) =
+                latest_hand_plan(aliases.as_ref().iter().map(String::as_str), |alias| {
+                    active(PlanLedger::Account, alias, PlanFilter::Hand)
+                })?
+            {
+                return Ok(PlanMatch::Found(PlanLedger::Account, plan));
+            }
+        }
+    }
+    if let Some(payer) = payer {
+        let filter = if account.is_none() {
+            PlanFilter::Any
+        } else {
+            PlanFilter::Vault
+        };
+        if let Some(plan) = active(PlanLedger::Credential, payer, filter)? {
+            return Ok(PlanMatch::Found(PlanLedger::Credential, plan));
+        }
+    }
+    let mut found = None;
+    if let Some(account) = known_account {
+        for owner in vault_owners(account)? {
+            if let Some(plan) = active(PlanLedger::Credential, owner.as_ref(), PlanFilter::Vault)? {
+                if found.replace(plan).is_some() {
+                    return Ok(PlanMatch::AmbiguousVault);
+                }
+            }
+        }
+    }
+    Ok(found.map_or(PlanMatch::Missing, |plan| {
+        PlanMatch::Found(PlanLedger::Credential, plan)
+    }))
+}
+
+pub(super) struct SqlPlanLookup<'a> {
+    conn: &'a Connection,
+    steps: Cell<i64>,
+}
+
+impl<'a> SqlPlanLookup<'a> {
+    pub(super) fn new(conn: &'a Connection) -> Self {
+        Self {
+            conn,
+            steps: Cell::new(0),
+        }
+    }
+
+    pub(super) fn steps(&self) -> i64 {
+        self.steps.get()
+    }
+
+    fn query<T>(
+        &self,
+        sql: &str,
+        run: impl FnOnce(&mut CachedStatement<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        stmt.reset_status(StatementStatus::VmStep);
+        let result = run(&mut stmt);
+        self.steps.set(
+            self.steps
+                .get()
+                .saturating_add(i64::from(stmt.get_status(StatementStatus::VmStep))),
+        );
+        result
+    }
+
+    fn identities(&self, sql: &str, params: impl Params) -> rusqlite::Result<Vec<String>> {
+        self.query(sql, |stmt| {
+            stmt.query_map(params, |row| row.get(0))?.collect()
+        })
+    }
+
+    pub(super) fn covering_plan(
+        &self,
+        provider: &str,
+        account: Option<&str>,
+        payer: Option<&str>,
+        at: i64,
+    ) -> Result<Option<(PlanLedger, AccountSubscription)>, SubscriptionError> {
+        let found = match_plan(
+            account,
+            payer,
+            |ledger, key, filter| {
+                self.query(&in_force_sql(ledger), |stmt| {
+                    stmt.query_row(params![provider, key, at], read_subscription)
+                        .optional()
+                        .map(|plan| plan.filter(|plan| filter.accepts(plan)))
+                })
+            },
+            |payer, account| self.identities(HAND_ALIASES, [payer, account]),
+            |account| {
+                self.identities(
+                    "SELECT DISTINCT credential_id FROM vault_plan_history
+                 WHERE (provider=?1 OR provider IS NULL) AND account_id=?2 AND source<>'config'",
+                    params![provider, account],
+                )
+            },
+        )?;
+        Ok(match found {
+            PlanMatch::Found(ledger, plan) => Some((ledger, plan)),
+            PlanMatch::AmbiguousVault | PlanMatch::Missing => None,
+        })
+    }
+}
+
+const HAND_ALIASES: &str = "SELECT person_id FROM vault_plan_history
+    WHERE credential_id=?1 AND account_id=?2 AND person_id IS NOT NULL AND person_id<>'' AND person_id<>?2
+    UNION
+    SELECT account_id FROM vault_plan_history
+    WHERE credential_id=?1 AND person_id=?2 AND account_id IS NOT NULL AND account_id<>'' AND account_id<>?2";
+
+pub(crate) fn hand_plan_for_credential(
+    conn: &Connection,
+    provider: &str,
+    credential: &str,
+    account: Option<&str>,
+    at: i64,
+) -> Result<Option<AccountSubscription>, SubscriptionError> {
+    let active = |account: &str| super::subscription_in_force(conn, provider, account, at);
+    let Some(account) = account.filter(|account| !account.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(plan) = active(account)?.filter(|plan| plan.operator.is_none()) {
+        return Ok(Some(plan));
+    }
+    let aliases = SqlPlanLookup::new(conn).identities(HAND_ALIASES, [credential, account])?;
+    latest_hand_plan(aliases.iter().map(String::as_str), active)
+}

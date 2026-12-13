@@ -44,6 +44,7 @@ fn seed_antigravity_accounts(state: &SharedState) {
                 credential_id: credential.into(),
                 provider: Some("google".into()),
                 account_id: Some(account.into()),
+                person_id: None,
                 plan_tier: Some("ultra_5x".into()),
                 plan_key: Some("google/ultra_5x".into()),
                 source: "operator".into(),

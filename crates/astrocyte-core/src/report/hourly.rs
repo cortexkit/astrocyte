@@ -1776,7 +1776,7 @@ fn plan_key(
     found: &SubscriptionMatch<'_>,
     time: i64,
 ) -> Result<SubscriptionBucketKey, ReportError> {
-    subscription_bucket(found.plan, found.label, &found.plan.provider, time)
+    subscription_bucket(found, time)
 }
 /// The subscription report reads clean cells unless a matching plan or billing
 /// period boundary falls inside their hour. Such seam hours need event times

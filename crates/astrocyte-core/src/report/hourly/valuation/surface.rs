@@ -279,6 +279,7 @@ pub(super) fn summary_members(
         // an exact hand plan already covers the whole cell.
         members.extend(
             book.possible_credentials(provider, from, to, account)
+                .chain(book.possible_hand_plans(provider, from, to, account))
                 .map(plans::PlanRecord::member),
         );
     }

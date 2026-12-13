@@ -109,6 +109,11 @@ fn decode_listing(value: Value, now: i64) -> Snapshot {
                 credential_id: record.id,
                 provider,
                 account_id: record.account_id,
+                person_id: row
+                    .and_then(|row| row.get("person_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
                 plan_tier: record.plan_tier,
                 plan_key,
                 source: record.plan_tier_source.unwrap_or_else(|| "vault".into()),

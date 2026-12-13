@@ -2843,6 +2843,7 @@ mod tests {
         state.ordered_write(|tx| {
             astrocyte_core::vault_plan::append_in_tx(tx,&astrocyte_core::vault_plan::VaultPlan {
                 credential_id:"vault:acct".into(),provider:Some("anthropic".into()),account_id:Some("acct".into()),
+                person_id: None,
                 plan_tier:Some("max_20x".into()),plan_key:Some("anthropic/max_20x".into()),source:"detected".into(),
                 effective_from_ms:0,observed_at_ms:0,
             }).map_err(|error|error.to_string())?;

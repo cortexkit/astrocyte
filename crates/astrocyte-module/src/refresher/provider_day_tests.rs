@@ -308,6 +308,7 @@ fn provider_day_vault_correction_writes_the_new_plan_and_retires_the_old_without
                     credential_id: "fixture:acct".into(),
                     provider: Some("openai".into()),
                     account_id: Some("acct".into()),
+                    person_id: None,
                     plan_tier: Some("pro_100".into()),
                     plan_key: Some("openai/pro_100".into()),
                     source: "operator".into(),

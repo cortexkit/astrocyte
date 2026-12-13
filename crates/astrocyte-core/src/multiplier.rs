@@ -3298,6 +3298,7 @@ mod tests {
                 credential_id: "fixture-acct".into(),
                 provider: Some(provider.into()),
                 account_id: Some("acct".into()),
+                person_id: None,
                 plan_tier: Some(tier.into()),
                 plan_key: Some(plan.into()),
                 source: "detected".into(),

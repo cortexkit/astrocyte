@@ -172,6 +172,7 @@ fn report_surface_two_measured_pools_share_one_fee_and_ignore_manual_traffic() {
             credential_id: "oauth:member".into(),
             provider: Some("provider".into()),
             account_id: Some("member".into()),
+            person_id: None,
             plan_tier: Some("plan".into()),
             plan_key: Some("provider/plan".into()),
             source: "operator".into(),

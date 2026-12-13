@@ -26,6 +26,7 @@ fn pinned_claude_org_identity_decodes() {
     assert_eq!(list.plans.len(), 1);
     assert_eq!(list.plans[0].credential_id, LOGIN);
     assert_eq!(list.plans[0].account_id.as_deref(), Some(NEW));
+    assert_eq!(list.plans[0].person_id.as_deref(), Some(OLD));
     assert_eq!(list.plans[0].plan_tier, None);
 
     // The tracker only lists credentials. This checks the shared client's
@@ -432,28 +433,184 @@ fn claude_org_replay_charges_one_multiplier_fee_and_one_report_fee() {
     }
 }
 
-#[test]
-fn claude_org_replay_hand_plan_does_not_follow_aliases() {
-    let state = test_state();
-    let mut stage = stage();
-    ops::dispatch(&state, ops::OP_SUBSCRIPTION_SET, json!({
+fn set_old_hand_plan(state: &SharedState) {
+    ops::dispatch(state, ops::OP_SUBSCRIPTION_SET, json!({
         "provider":"anthropic","account_ref":OLD,"plan_name":"manual","recurring_cost_minor":20000,
         "currency":"USD","amount_exponent":2,"period":"month","effective_from":START
     })).unwrap();
+}
+
+fn assert_hand_report(state: &SharedState) {
+    let assert_subscription = || {
+        let report = ops::dispatch(state, ops::OP_SUBSCRIPTION_REPORT, json!({})).unwrap();
+        let rows = report["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["account_ref"], OLD);
+        assert_eq!(rows[0]["plan_cost_nanos"], 200_000_000_000_i64);
+        assert_eq!(rows[0]["covered_events"], 2);
+        assert_eq!(rows[0]["covered_measurements"], 2);
+        assert_eq!(report["credential_rows"], json!([]));
+        assert_eq!(report["coverage"]["events_unpriced"], 0);
+    };
+    assert_subscription();
+    publish_list_rate(
+        state,
+        json!({
+            "state":"priced","units":1000000000,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}
+        }),
+    );
+    refresh_report_valuation(state);
+    assert_subscription();
+    let report = spend(state, "plan_account");
+    assert_eq!(report["totals"][0]["deduced"]["nanos"], 6_666_666_667_i64);
+    assert_eq!(report["totals"][0]["deduced_unspread_nanos"], 0);
+    assert_eq!(report["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(report["rows"][0]["plan_account"], OLD);
+    assert_eq!(report["rows"][0]["events_total"], 2);
+}
+
+#[test]
+fn claude_org_replay_hand_plan_covers_both_accounts_and_charges_one_fee() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::state::leased_test_state(&directory);
+    let stop = AtomicBool::new(false);
+    let mut stage = stage();
+    set_old_hand_plan(&state);
+    let before = record_call(&state, "before", START, OLD, None);
     stage.apply(
         &state,
-        vec![claude_plan(OLD, START), claude_plan(NEW, SWITCH)],
-        None,
-        SWITCH,
+        vec![claude_plan(OLD, START)],
+        Some(&ClaudePrice),
+        START,
     );
-    let exact = record_call(&state, "exact-account", SWITCH, OLD, Some(LOGIN));
-    let alias = record_call(&state, "alias-only", SWITCH, NEW, Some(LOGIN));
-    refresher::run_pricing_pass(&state, SWITCH + 1, &AtomicBool::new(false)).unwrap();
-    assert_eq!(head(&state, &exact), ("covered".into(), None));
+    let after = record_new_call_from_payer(&state, &stop);
+    refresher::run_pricing_pass(&state, SWITCH + 1, &stop).unwrap();
     assert_eq!(
-        head(&state, &alias),
+        head(&state, &after),
         ("unpriced".into(), Some("no_subscription_in_force".into()))
     );
+    stage.apply(
+        &state,
+        vec![claude_plan(NEW, SWITCH)],
+        Some(&ClaudePrice),
+        SWITCH,
+    );
+    refresher::run_pricing_pass(&state, SWITCH + 1, &stop).unwrap();
+    for event in [before, after] {
+        assert_eq!(head(&state, &event), ("covered".into(), None), "{event}");
+    }
+    state
+        .with_conn(|conn| {
+            let count = conn
+                .query_row("SELECT count(*) FROM credential_subscription", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(|error| error.to_string())?;
+            assert_eq!(count, 0);
+            Ok(())
+        })
+        .unwrap();
+    let differences = &stage.diagnostics.hand_vault_differences;
+    assert_eq!(differences.len(), 1);
+    assert_eq!(differences[0].account_id, OLD);
+    assert_eq!(differences[0].ledger_plan, "manual");
+    assert_eq!(
+        differences[0].vault_plan.as_deref(),
+        Some("anthropic/max_20x")
+    );
+    assert_hand_report(&state);
+}
+
+#[test]
+fn claude_org_replay_repair_backfills_after_person_id_arrives_and_has_no_second_fee() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::state::leased_test_state(&directory);
+    let stop = AtomicBool::new(false);
+    let mut stage = stage();
+    set_old_hand_plan(&state);
+    let before = record_call(&state, "before", START, OLD, None);
+    stage.apply(
+        &state,
+        vec![claude_plan(OLD, START)],
+        Some(&ClaudePrice),
+        START,
+    );
+    let mut legacy_listing = claude_plan(NEW, SWITCH).unwrap();
+    legacy_listing.plans[0].person_id = None;
+    stage.apply(&state, vec![Ok(legacy_listing)], None, SWITCH);
+    let after = record_new_call_from_payer(&state, &stop);
+    refresher::run_pricing_pass(&state, SWITCH + 1, &stop).unwrap();
+    assert_eq!(
+        head(&state, &after),
+        ("unpriced".into(), Some("no_subscription_in_force".into()))
+    );
+    state.ordered_write(|tx| {
+        tx.execute(
+            "INSERT INTO credential_subscription VALUES (?1,'anthropic','anthropic/max_20x',20000,'USD',2,'month',?2,NULL,'vault',?3)",
+            rusqlite::params![LOGIN, START, NEW],
+        ).map_err(|error| error.to_string())?;
+        tx.execute_batch("ALTER TABLE vault_plan_history DROP COLUMN person_id")
+            .map_err(|error| error.to_string())?;
+        let repair = astrocyte_core::store::MIGRATIONS.iter().find(|m| m.version == 94).unwrap();
+        tx.execute_batch(repair.statements).map_err(|error| error.to_string())?;
+        let until: i64 = tx.query_row("SELECT effective_to_ms FROM credential_subscription", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(until, START + 1);
+        Ok(((), true))
+    }).unwrap();
+    refresher::run_pricing_pass(&state, SWITCH + 1, &stop).unwrap();
+    assert_eq!(
+        head(&state, &after),
+        ("unpriced".into(), Some("no_subscription_in_force".into()))
+    );
+    stage.apply(
+        &state,
+        vec![claude_plan(NEW, SWITCH + 2)],
+        Some(&ClaudePrice),
+        SWITCH + 2,
+    );
+    refresher::run_pricing_pass(&state, SWITCH + 2, &stop).unwrap();
+    for event in [before, after] {
+        assert_eq!(head(&state, &event), ("covered".into(), None), "{event}");
+    }
+    assert_hand_report(&state);
+}
+
+#[test]
+fn claude_org_replay_repointed_credential_does_not_borrow_the_old_hand_plan() {
+    const OTHER: &str = "new-person:organization";
+    let state = test_state();
+    let mut stage = stage();
+    set_old_hand_plan(&state);
+    stage.apply(
+        &state,
+        vec![claude_plan(OLD, START)],
+        Some(&ClaudePrice),
+        START,
+    );
+    let exact = record_call(&state, "exact-account", START, OLD, None);
+    let other = record_call(&state, "other-account", SWITCH, OTHER, Some(LOGIN));
+    let mut listing: Value = serde_json::from_str(LIST).unwrap();
+    let row = &mut listing["result"]["credentials"][0];
+    row["account_id"] = json!(OTHER);
+    row["person_id"] = json!("new-person");
+    row["provider_ids"] = json!(["anthropic"]);
+    row["plan_tier"] = json!("max_20x");
+    stage.apply(
+        &state,
+        vec![decode_listing(listing, SWITCH)],
+        Some(&ClaudePrice),
+        SWITCH,
+    );
+    refresher::run_pricing_pass(&state, SWITCH + 1, &AtomicBool::new(false)).unwrap();
+    assert_eq!(head(&state, &exact), ("covered".into(), None));
+    assert_eq!(head(&state, &other), ("covered".into(), None));
+    let report = ops::dispatch(&state, ops::OP_SUBSCRIPTION_REPORT, json!({})).unwrap();
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .any(|row| row["account_ref"] == OTHER && row["covered_events"] == 1));
 }
 
 #[test]

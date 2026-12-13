@@ -17,6 +17,7 @@ fn v92_vault_account_plan(conn: &Connection) -> rusqlite::Result<()> {
 #[test]
 fn schema_v93_preserves_vault_plan_intervals_and_is_idempotent() {
     let (_directory, store) = migration_store();
+    let (through_93, _) = migration_parts(94);
     let (before, _) = migration_parts(93);
     assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 92);
     store
@@ -68,8 +69,8 @@ fn schema_v93_preserves_vault_plan_intervals_and_is_idempotent() {
         let account = std::mem::replace(&mut row[0], rusqlite::types::Value::Text("login".into()));
         row.push(account);
     }
-    assert_eq!(store.migrate("astrocyte", MIGRATIONS).unwrap().applied, 1);
-    assert_eq!(store.migrate("astrocyte", MIGRATIONS).unwrap().applied, 0);
+    assert_eq!(store.migrate("astrocyte", through_93).unwrap().applied, 1);
+    assert_eq!(store.migrate("astrocyte", through_93).unwrap().applied, 0);
     assert_eq!(rows("account_subscription", ""), hand);
     assert_eq!(rows("credential_subscription", ""), expected);
     assert_eq!(rows("usage_event", ""), usage);

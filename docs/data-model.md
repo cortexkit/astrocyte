@@ -56,7 +56,7 @@ copies that timeout without running the table-creating probes.
 | `pricing_selection_state` | The row tracks subscription-plan generations, the last generation whose history has been repriced, and the last completed pricing queue check. | one row |
 | `account_subscription` | Each row declares a hand-entered plan for an exact provider account. | insert; close once |
 | `credential_subscription` | Each row declares an effective-dated Vault plan for a credential. An opening account label, when present, is separate from the key. | insert; close once |
-| `vault_plan_history` | Each row preserves a vault record's changed plan key, raw provider and tier, optional account, source, effective time and observation time. | insert only, including unknown-plan changes |
+| `vault_plan_history` | Each row preserves a changed Vault plan observation and, when stated, the account and person IDs that link two aliases for the credential. | insert only; unknown plans are preserved too |
 | `vault_plan_seed` | The singleton marks completion of the committed config's one-time plan-history import. | insert once |
 | `statement` | Each row records a vendor statement identity. | insert only |
 | `statement_line` | Each row preserves immutable statement line content and its current match projection. | insert; match projection |
@@ -527,7 +527,21 @@ when they are the only measurements on an event, or in runs' unpriced counts.
 | Basis | Meaning | Pricing |
 |---|---|---|
 | `metered_api` | Billed per token at list price | Catalog rate; `priced` or `unpriced` |
-| `subscription_included` | Covered by a subscription plan | `covered` at zero when a plan is in force at the event's instant; else `unpriced` with `no_subscription_in_force`. An event with an account matches account plans by that account. An event whose `account_ref` is NULL matches credential plans on its provider by its paying credential, `resolved_credential` when recorded and otherwise `auth_selection`, compared exactly; an event with neither is never covered. |
+| `subscription_included` | Covered by a subscription plan | `covered` at zero when a plan is in force at the event's instant; else `unpriced` with `no_subscription_in_force`. |
+
+Coverage, call valuation and subscription reporting all use `match_plan` to
+choose which plan covers a call. A hand plan in force on the event's account wins.
+If there is no exact account
+plan, a hand plan on another account wins over a Vault plan when a history row
+for the event's paying credential names one ID as its `account_id` and the other
+as its `person_id`. Successive accounts on a credential do not establish this
+link on their own. Of multiple matching alias hand plans, the latest start wins,
+then the smallest account ID. The paying credential is `resolved_credential`
+when recorded and `auth_selection` otherwise.
+An event without an account can match a credential plan but cannot inherit a
+hand plan through an alias; an event with neither identifier is never covered.
+Without a matching account or alias hand plan, Vault matching still prefers the
+paying credential to a single unambiguous credential plan for the account.
 | `unknown` | The producer cannot say who paid | `unpriced` with `charge_basis_unknown` |
 
 Transcripts alone leave the basis `unknown`, because they do not say how the
@@ -870,6 +884,20 @@ credential in Vault history by provider, account and plan key. Missing or
 ambiguous ownership, or an overlap in the destination ledger, refuses the
 migration before any changes commit. Hand plans, usage, measurements and
 charges are unchanged. The store logs the number of moved intervals.
+
+Vault plan reconciliation leaves a credential's plan unchanged while a hand
+plan is in force on the current account or a Vault-stated alias. A Vault fee is
+not counted when a hand plan covers the whole interval for the opening account
+or a stated alias. A partial overlap does not reduce the Vault fee.
+
+Migration 94 adds the optional `person_id` and repairs open Vault plans created
+by the earlier account ID re-stamp. For this repair only, the migration checks
+for the old account followed by a colon and a suffix, since the stored history
+predates `person_id`. It closes the Vault plan one millisecond after its start
+only when an in-force hand plan on the old account started no later. The close
+trigger marks valuation hours dirty, startup logs the number closed, and hand
+plans are unchanged. The next Vault listing supplies the account link and
+reopens coverage backfill. From then on the shadowed repair interval has no fee.
 
 Migration 50 advances the shared spend/Run summary format to 6 and adds
 `runner` and the derived host `harness` to the spend summary cell key. Host

@@ -7,6 +7,12 @@ use crate::catalog_client::CatalogClient;
 use crate::fact::ChargeBasis;
 use crate::pricing::{self, PricingError, RepriceOutcome, RepricePlan, ResolvedReprice};
 
+mod matching;
+use matching::SqlPlanLookup;
+pub(crate) use matching::{
+    hand_plan_for_credential, match_plan, vault_fee_is_shadowed, MatchPlan, PlanMatch,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionPeriod {
@@ -634,6 +640,7 @@ pub fn coverage_backfill_page(
 ) -> Result<CoverageBackfillPage, SubscriptionError> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let CoverageCursor(after_event, after_charge) = after.unwrap_or(CoverageCursor(0, 0));
+    let lookup = SqlPlanLookup::new(conn);
     let mut statement = conn.prepare_cached(
         "WITH candidates AS MATERIALIZED (
              SELECT event_key,charge_key FROM priced_charge INDEXED BY priced_charge_subscription_backfill
@@ -641,30 +648,10 @@ pub fn coverage_backfill_page(
                AND (event_key,charge_key)>(?1,?2)
              ORDER BY event_key,charge_key LIMIT ?3
          )
-         SELECT c.event_key,c.charge_key,CASE WHEN NOT EXISTS (
-             SELECT 1 FROM priced_charge AS child WHERE child.supersedes=c.charge_key
-          ) AND (EXISTS (
-             SELECT 1 FROM account_subscription AS p
-             WHERE p.provider=e.provider AND p.account_ref=e.account_ref
-               AND p.effective_from_ms=(SELECT MAX(a.effective_from_ms) FROM account_subscription a
-                   WHERE a.provider=e.provider AND a.account_ref=e.account_ref AND a.effective_from_ms<=e.occurred_at_ms)
-               AND (p.effective_to_ms IS NULL OR p.effective_to_ms>e.occurred_at_ms)
-          ) OR EXISTS (
-             SELECT 1 FROM credential_subscription AS p
-             WHERE p.provider=e.provider AND p.credential_ref=COALESCE(e.resolved_credential,e.auth_selection)
-               AND p.effective_from_ms=(SELECT MAX(a.effective_from_ms) FROM credential_subscription a
-                   WHERE a.provider=e.provider AND a.credential_ref=COALESCE(e.resolved_credential,e.auth_selection)
-                     AND a.effective_from_ms<=e.occurred_at_ms)
-                AND (p.effective_to_ms IS NULL OR p.effective_to_ms>e.occurred_at_ms)
-                AND (e.account_ref IS NULL OR p.operator='vault')
-          ) OR (SELECT COUNT(*)=1 FROM (
-              SELECT DISTINCT p.credential_ref FROM vault_plan_history h
-              CROSS JOIN credential_subscription p ON p.provider=e.provider AND p.credential_ref=h.credential_id
-              WHERE (h.provider=e.provider OR h.provider IS NULL) AND h.account_id=e.account_ref AND h.source<>'config'
-                AND p.operator='vault' AND p.effective_from_ms<=e.occurred_at_ms
-                AND (p.effective_to_ms IS NULL OR p.effective_to_ms>e.occurred_at_ms)
-              LIMIT 2
-          ))) THEN e.event_id END
+          SELECT c.event_key,c.charge_key,CASE WHEN NOT EXISTS (
+              SELECT 1 FROM priced_charge AS child WHERE child.supersedes=c.charge_key
+           ) THEN e.event_id END, e.provider, e.account_ref,
+           COALESCE(e.resolved_credential,e.auth_selection), e.occurred_at_ms
          FROM candidates AS c CROSS JOIN usage_event AS e ON e.event_key=c.event_key
          ORDER BY c.event_key,c.charge_key",
     )?;
@@ -683,15 +670,28 @@ pub fn coverage_backfill_page(
             let cursor = CoverageCursor(row.get(0)?, row.get(1)?);
             page.through = Some(cursor);
             examined += 1;
-            if let Some(event) = row.get::<_, Option<String>>(2)? {
-                if seen.insert(event.clone()) {
+            if let (Some(event), Some(provider), Some(at)) = (
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<i64>>(6)?,
+            ) {
+                if !seen.insert(event.clone()) {
+                    continue;
+                }
+                let account: Option<String> = row.get(4)?;
+                let payer: Option<String> = row.get(5)?;
+                if lookup
+                    .covering_plan(&provider, account.as_deref(), payer.as_deref(), at)?
+                    .is_some()
+                {
                     page.events.push((cursor, event));
                 }
             }
         }
     }
     page.reached_end = examined < limit;
-    page.vm_steps = i64::from(statement.get_status(rusqlite::StatementStatus::VmStep));
+    page.vm_steps = i64::from(statement.get_status(rusqlite::StatementStatus::VmStep))
+        .saturating_add(lookup.steps());
     Ok(page)
 }
 
@@ -787,9 +787,7 @@ pub fn plan_lookup_key<'a>(
     }
 }
 
-/// Resolve one active plan. A hand-entered plan matches only the exact account.
-/// Vault plans match the paying credential first, or one unambiguous account
-/// alias from Vault history, regardless of when the Vault observed that alias.
+/// Find the plan covering this call using the shared `match_plan` rules.
 pub(crate) fn covering_plan(
     conn: &Connection,
     provider: &str,
@@ -797,38 +795,7 @@ pub(crate) fn covering_plan(
     payer: Option<&str>,
     at: i64,
 ) -> Result<Option<(PlanLedger, AccountSubscription)>, SubscriptionError> {
-    if let Some(account) = account.filter(|account| !account.is_empty()) {
-        if let Some(plan) = plan_in_force(conn, PlanLedger::Account, provider, account, at)? {
-            return Ok(Some((PlanLedger::Account, plan)));
-        }
-    }
-    if let Some(payer) = payer.filter(|payer| !payer.is_empty()) {
-        if let Some(plan) = plan_in_force(conn, PlanLedger::Credential, provider, payer, at)? {
-            if account.is_none()
-                || plan.operator.as_deref() == Some(crate::vault_plan::VAULT_OPERATOR)
-            {
-                return Ok(Some((PlanLedger::Credential, plan)));
-            }
-        }
-    }
-    let Some(account) = account.filter(|account| !account.is_empty()) else {
-        return Ok(None);
-    };
-    let mut statement = conn.prepare_cached(
-        "SELECT p.credential_ref,p.provider,p.plan_name,p.recurring_cost_minor,p.currency,
-                p.amount_exponent,p.period,p.effective_from_ms,p.effective_to_ms,p.operator
-         FROM (SELECT DISTINCT credential_id FROM vault_plan_history
-               WHERE (provider=?1 OR provider IS NULL) AND account_id=?2 AND source<>'config') h
-         CROSS JOIN credential_subscription p ON p.provider=?1 AND p.credential_ref=h.credential_id
-         WHERE p.operator='vault' AND p.effective_from_ms<=?3
-           AND (p.effective_to_ms IS NULL OR p.effective_to_ms>?3) LIMIT 2",
-    )?;
-    let mut plans = statement.query_map(params![provider, account, at], read_subscription)?;
-    let first = plans.next().transpose()?;
-    if plans.next().transpose()?.is_some() {
-        return Ok(None);
-    }
-    Ok(first.map(|plan| (PlanLedger::Credential, plan)))
+    SqlPlanLookup::new(conn).covering_plan(provider, account, payer, at)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2464,6 +2431,73 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM priced_charge", [], |row| row.get(0))
             .unwrap();
         assert_eq!(heads, 0);
+    }
+
+    #[test]
+    fn alias_hand_plan_matches_the_payer_and_agrees_with_coverage_backfill() {
+        let mut conn = conn();
+        conn.execute_batch(
+            "INSERT INTO account_subscription VALUES
+            ('old','provider-a','early',20000,'USD',2,'month',5,NULL,NULL),
+            ('alpha','provider-a','winner',20000,'USD',2,'month',10,NULL,NULL),
+            ('beta','provider-a','tie',20000,'USD',2,'month',10,NULL,NULL);",
+        )
+        .unwrap();
+        for (event, account, auth, resolved) in [
+            ("alias-only", "new", "other", Some("login")),
+            ("different-login", "different-new", "other", None),
+            ("wrong-payer", "new", "login", Some("other")),
+        ] {
+            record_credential_event(&conn, event, 150, Some(account), Some(auth), resolved);
+            assert_eq!(
+                reprice_outcome(&mut conn, event),
+                ("unpriced".into(), Some("no_subscription_in_force".into()))
+            );
+        }
+        conn.execute_batch(
+            "INSERT INTO vault_plan_history (
+            credential_id,provider,account_id,person_id,source,effective_from_ms,observed_at_ms
+          ) VALUES
+            ('login','provider-a','new','old','vault',50,50),
+            ('login','provider-a','new','beta','vault',60,60),
+            ('login','provider-a','alpha','new','vault',70,70),
+            ('other','provider-a','different-new','different-old','vault',50,50);",
+        )
+        .unwrap();
+        let hand = covering_plan(&conn, "provider-a", Some("new"), Some("login"), 150)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (hand.0, hand.1.account_ref.as_str()),
+            (PlanLedger::Account, "alpha")
+        );
+        assert!(covering_plan(
+            &conn,
+            "provider-a",
+            Some("different-new"),
+            Some("other"),
+            150
+        )
+        .unwrap()
+        .is_none());
+        assert!(
+            covering_plan(&conn, "provider-a", Some("new"), Some("other"), 150)
+                .unwrap()
+                .is_none()
+        );
+        let page = coverage_backfill_page(&conn, None, 100).unwrap();
+        assert_eq!(
+            page.events
+                .into_iter()
+                .map(|(_, event)| event)
+                .collect::<Vec<_>>(),
+            ["alias-only"]
+        );
+        set_credential_plan(&mut conn, "login", 100);
+        assert_eq!(
+            covering_plan(&conn, "provider-a", Some("new"), Some("login"), 150).unwrap(),
+            Some(hand)
+        );
     }
 
     #[test]

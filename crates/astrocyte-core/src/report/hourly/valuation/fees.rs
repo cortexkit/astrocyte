@@ -198,6 +198,9 @@ impl FeeDays {
             non_usd: BTreeSet::new(),
         };
         for record in &book.records {
+            if book.fee_is_shadowed(record) {
+                continue;
+            }
             let (from, to, minor, exponent, currency, period) = (
                 record.id.effective_from_ms,
                 record.until_ms,
