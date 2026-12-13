@@ -414,8 +414,7 @@ impl Sum {
                 sum.money(currency, total.total_nanos);
             }
             sum.list += total.valuation.row.list_value.nanos;
-            sum.deduced += total.valuation.row.deduced.map_or(0, |value| value.nanos)
-                + total.valuation.deduced_unspread_nanos.unwrap_or_default();
+            sum.deduced += total.valuation.row.deduced.map_or(0, |value| value.nanos);
             sum.parts += 1;
         }
         sum
@@ -432,8 +431,6 @@ impl Sum {
         {
             sum.figures(figures);
         }
-        sum.deduced += nanos(&totals["unspread_fees"]);
-        sum.parts += usize::from(!totals["unspread_fees"].is_null());
         assert_eq!(
             sum.calls,
             totals["deduced_coverage"]["calls"].as_u64().unwrap()
@@ -510,7 +507,24 @@ fn reconcile(conn: &Connection, window: Window, runs_where: Value, explore_where
     let Window { from, to, .. } = window;
     let context = format!("[{from},{to}) where {runs_where}");
     let shown = runs(conn, from, to, &runs_where, true);
-    let mut expected = Sum::from_explore(window.explore(conn, &explore_where));
+    let explore = window.explore(conn, &explore_where);
+    let usd = explore
+        .totals
+        .iter()
+        .find(|total| total.currency.as_deref() == Some("USD"));
+    assert_eq!(
+        nanos(&shown["totals"]["deduced"]),
+        usd.and_then(|total| total.valuation.row.deduced.as_ref())
+            .map_or(0, |value| value.nanos),
+        "deduced total: {context}"
+    );
+    assert_eq!(
+        nanos(&shown["totals"]["unspread_fees"]),
+        usd.and_then(|total| total.valuation.deduced_unspread_nanos)
+            .unwrap_or_default(),
+        "unspread fees: {context}"
+    );
+    let mut expected = Sum::from_explore(explore);
     Sum::from_runs(&shown).reconciles(&expected, &context);
     let mut unmanaged = Sum::default();
     for figures in array(&shown["totals"]["unmanaged"]) {

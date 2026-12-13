@@ -483,7 +483,15 @@ fn diagnostics_vector(vectors: &mut Vectors) {
 
 #[test]
 fn runs_v2_vectors_v2_1_match_real_dispatch_and_sha256sums() {
-    let mut vectors = Vectors::new("usage-runs-v2.1");
+    record_cases(Vectors::new("usage-runs-v2.1"));
+}
+
+#[test]
+fn runs_v2_vectors_v2_2_match_real_dispatch_and_sha256sums() {
+    record_cases(Vectors::new("usage-runs-v2.2"));
+}
+
+fn record_cases(mut vectors: Vectors) {
     money_vectors(&mut vectors);
     let (without_payer, paired) = thalamus_details();
     save(&mut vectors, "detail-thalamus.json", &paired);

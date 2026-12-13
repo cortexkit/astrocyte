@@ -1363,7 +1363,9 @@ calls falls inside. Filters select whole executions, not a subset of their
 members or calls. `range` counts only calls in the range; `whole` counts all
 calls. `no_calls: true` and `covered_by_plan_calls` distinguish no calls and
 covered calls from a recorded zero. Totals include `earlier_calls` by reason
-and, only with `include_unmanaged: true`, `unmanaged` by harness. Unmanaged
+and, only with `include_unmanaged: true`, `unmanaged` by harness. `totals.deduced`
+excludes plan fees not allocated to any call; those fees are reported separately
+in `totals.unspread_fees`. Unmanaged
 calls are never turned into execution rows. A call is unmanaged if it lacks a
 runner label and its producer is `claude-code`, `codex`, `opencode`, `opencode-v2`,
 `pi`, `gemini`, `goose`, `omp` or `kimi`. This can include older Thalamus calls
@@ -1404,7 +1406,7 @@ each model without filtering items. Without a range those figures are omitted;
 1–200. Continue with the same key and range on detail or the same range and
 filters on list; a mismatched cursor is `invalid_request`.
 
-See [usage-runs-v2.1](../crates/astrocyte-module/test-vectors/usage-runs-v2.1/README.md)
+See [usage-runs-v2.2](../crates/astrocyte-module/test-vectors/usage-runs-v2.2/README.md)
 for exact replies with recorded costs, allocated fees and transcript locators,
 and [usage-runs-v2](../crates/astrocyte-module/test-vectors/usage-runs-v2/README.md)
 for filter examples and matching row counts. The directory names identify

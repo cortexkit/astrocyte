@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
@@ -33,6 +33,22 @@ impl Vectors {
     }
 
     pub(crate) fn record(&mut self, file: &str, bytes: &[u8]) {
+        let published;
+        let bytes = if self.name == "usage-runs-v2.1"
+            && matches!(file, "list-money.json" | "rows-money.json")
+        {
+            // Keep the published bytes and checksum. Only v2.2 pins the corrected
+            // totals.deduced value, which no longer includes unspread fees.
+            const FIELD: &str = "/result/totals/deduced";
+            published = std::fs::read(self.dir.join(file)).unwrap();
+            let old: Value = serde_json::from_slice(&published).unwrap();
+            let mut current: Value = serde_json::from_slice(bytes).unwrap();
+            *current.pointer_mut(FIELD).unwrap() = old.pointer(FIELD).unwrap().clone();
+            assert_eq!(serde_json::to_vec(&current).unwrap(), published, "{file}");
+            published.as_slice()
+        } else {
+            bytes
+        };
         self.check(file, bytes);
         self.hash(file, bytes);
     }

@@ -948,7 +948,7 @@ impl Range {
         } else {
             Fraction::default()
         };
-        let (deduced, _) = total.deduced(&total.recorded, allocation, &unspread)?;
+        let (deduced, _) = total.deduced(&total.recorded, allocation, &Fraction::default())?;
         let unspread = unspread.round()?;
         Ok(Totals {
             executions: count.executions,
