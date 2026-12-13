@@ -11,7 +11,8 @@ fn atom_tick_publishes_without_a_clean_spend_summary() {
         state
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT (SELECT count(*) FROM summary_atom_cell WHERE atom='broca:run'),
+                    "SELECT (SELECT count(*) FROM summary_atom_cell c
+                    JOIN execution_local_id k ON k.local_id=c.atom_id WHERE (k.kind,k.name)=('broca','run')),
                 (SELECT count(*) FROM summary_atom_dirty_hour),
                 (SELECT count(*) FROM summary_dirty_hour)",
                     [],
