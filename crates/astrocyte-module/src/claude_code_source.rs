@@ -16,7 +16,7 @@ use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::EventRecordRequest;
 use astrocyte_readers::provider_identity::inferred_provider_from_model;
 use astrocyte_readers::sessions::claudecode::{
-    parse_claude_file_with_stop, ClaudeCodeCall, ClaudeFileOptions, ClaudeParseCounts,
+    parse_claude_file_with_restart, ClaudeCodeCall, ClaudeFileOptions, ClaudeParseCounts,
     ClaudePrefixCheck, ClaudeResumePoint, ReadTransaction, CLAUDE_CODE_QUIET_WINDOW_MS,
 };
 use rusqlite::params;
@@ -242,6 +242,7 @@ impl ClaudeCodeSource {
             stop,
             mode,
             ClaudeFileOptions::default(),
+            None,
         )?;
         let ClaudeCodeRead {
             mut outcome,
@@ -313,6 +314,7 @@ pub(crate) fn read_projects(
     stop: &AtomicBool,
     mode: DrainMode,
     options: ClaudeFileOptions,
+    before_restart: Option<&mut dyn FnMut() -> std::io::Result<u64>>,
 ) -> Result<ClaudeCodeRead, SourceDrainError> {
     let mut transactions = Vec::new();
     let result = read_projects_staged(
@@ -324,6 +326,7 @@ pub(crate) fn read_projects(
         stop,
         mode,
         options,
+        before_restart,
         &mut transactions,
     );
     match result {
@@ -350,6 +353,7 @@ fn read_projects_staged(
     stop: &AtomicBool,
     mode: DrainMode,
     options: ClaudeFileOptions,
+    mut before_restart: Option<&mut dyn FnMut() -> std::io::Result<u64>>,
     transactions: &mut Vec<ReadTransaction>,
 ) -> Result<ClaudeCodeRead, SourceDrainError> {
     let files = if mode.is_full() {
@@ -389,6 +393,7 @@ fn read_projects_staged(
     let mut requests = Vec::new();
     let mut completed_at_ms = HashMap::new();
     let mut set_aside = Vec::new();
+    let mut cutoff = options.imported_through_bytes;
     for (path, depth) in files {
         if stop.load(Ordering::Relaxed) {
             return Err(SourceDrainError::Stopped);
@@ -424,14 +429,28 @@ fn read_projects_staged(
             }
         }
         let previous_offset = point.as_ref().map(|point| point.offset());
-        let (parse, transaction) = parse_claude_file_with_stop(
+        let file_options = ClaudeFileOptions {
+            imported_through_bytes: cutoff,
+            ..options
+        };
+        let mut observed_len = stat.len;
+        let mut refresh = before_restart.as_mut().map(|refresh| {
+            |len| {
+                cutoff = refresh()?;
+                // The scheduling stat may describe the old journal.
+                observed_len = len;
+                Ok(cutoff)
+            }
+        });
+        let (parse, transaction) = parse_claude_file_with_restart(
             &path,
             point.map(|point| (*point).clone()),
             check,
             recorded_at_ms,
             quiet_window_ms,
-            options,
+            file_options,
             stop,
+            refresh.as_mut().map(|refresh| refresh as &mut _),
         );
         transactions.push(transaction);
         if let Some(reason) = parse.io_error {
@@ -443,7 +462,7 @@ fn read_projects_staged(
             );
         }
         let offset = parse.resume.as_ref().map(ClaudeResumePoint::offset);
-        if options.final_tail && offset.is_none_or(|offset| offset < stat.len) {
+        if options.final_tail && offset.is_none_or(|offset| offset < observed_len) {
             return Err(format!(
                 "Claude Code done file {} was not read through its observed length",
                 path.display()
@@ -463,7 +482,7 @@ fn read_projects_staged(
                 stat.clone(),
                 recorded_at_ms,
                 parse.resumed && offset == previous_offset,
-                offset == Some(stat.len) && parse.pending_calls == 0,
+                offset == Some(observed_len) && parse.pending_calls == 0,
             ),
         );
         set_aside.extend(parse.set_aside.into_iter().map(|(line, reason)| {

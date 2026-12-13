@@ -987,6 +987,32 @@ pub fn parse_claude_file_with_stop(
     options: ClaudeFileOptions,
     stop: &std::sync::atomic::AtomicBool,
 ) -> (ClaudeResumableParse, ReadTransaction) {
+    parse_claude_file_with_restart(
+        path,
+        previous,
+        check,
+        now_ms,
+        quiet_window_ms,
+        options,
+        stop,
+        None,
+    )
+}
+
+/// On a replacement or truncation, resolve the cutoff against the declaration
+/// before parsing any records. The callback gets the opened file's length;
+/// an error aborts the read.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_claude_file_with_restart(
+    path: &Path,
+    previous: Option<ClaudeResumePoint>,
+    check: ClaudePrefixCheck,
+    now_ms: i64,
+    quiet_window_ms: i64,
+    options: ClaudeFileOptions,
+    stop: &std::sync::atomic::AtomicBool,
+    before_restart: Option<&mut dyn FnMut(u64) -> std::io::Result<u64>>,
+) -> (ClaudeResumableParse, ReadTransaction) {
     let mut transaction = ReadTransaction::default();
     if let Some(point) = &previous {
         begin_history(&point.0.state, &mut transaction);
@@ -1000,6 +1026,13 @@ pub fn parse_claude_file_with_stop(
     let mut set_aside = Vec::new();
     let mut buffer = Vec::with_capacity(4096);
     let mut rejected_tail = None;
+    let cutoff = std::cell::Cell::new(options.imported_through_bytes);
+    let mut refresh = before_restart.map(|refresh| {
+        |len| {
+            cutoff.set(refresh(len)?);
+            Ok(())
+        }
+    });
     let read = super::jsonl_resume::read_appended_lines(
         path,
         previous.map(|point| point.0),
@@ -1007,12 +1040,13 @@ pub fn parse_claude_file_with_stop(
             check,
             final_tail: options.final_tail,
             stop,
+            before_restart: refresh.as_mut().map(|refresh| refresh as &mut _),
         },
         // A first read, or a full re-read, counts as growth.
         || fresh,
         |state, start, payload, tail| {
             counts.lines += 1;
-            let copied = start < options.imported_through_bytes;
+            let copied = start < cutoff.get();
             let Some(payload) = payload else {
                 state.parse.lines += 1;
                 if copied {

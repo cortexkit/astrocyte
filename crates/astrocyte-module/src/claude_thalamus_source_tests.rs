@@ -638,6 +638,7 @@ fn claude_payer_mirrored_facts_are_stated_and_other_call_facts_stay_unchanged() 
         &AtomicBool::new(false),
         harness_drain::DrainMode::Full,
         ClaudeFileOptions::default(),
+        None,
     )
     .unwrap();
     claude_code_source::record_requests_in_lane(
@@ -851,31 +852,14 @@ fn claude_payer_wait_holds_deletion_ack_but_keeps_health_current() {
 }
 #[test]
 fn moved_session_root_claude_bills_only_at_and_after_the_sample_cutoff() {
+    for remove in [false, true] {
+        claude_sample_cutoff_refusal(remove);
+    }
+}
+
+fn claude_sample_cutoff_refusal(remove: bool) {
     use declared_roots::moved_session_vectors as vectors;
     use std::io::Write;
-    use std::sync::atomic::AtomicUsize;
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Level, Metadata, Subscriber};
-
-    struct Warnings(Arc<AtomicUsize>);
-    impl Subscriber for Warnings {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            *metadata.level() == Level::WARN
-                && (metadata.target() == "drain" || metadata.target().ends_with("::harness_drain"))
-        }
-        fn event(&self, event: &Event<'_>) {
-            if self.enabled(event.metadata()) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        fn new_span(&self, _: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-        fn record(&self, _: &Id, _: &Record<'_>) {}
-        fn record_follows_from(&self, _: &Id, _: &Id) {}
-        fn enter(&self, _: &Id) {}
-        fn exit(&self, _: &Id) {}
-    }
 
     let f = Fixture::new();
     let mut root = vectors::root(vectors::CLAUDE);
@@ -933,10 +917,16 @@ fn moved_session_root_claude_bills_only_at_and_after_the_sample_cutoff() {
         json!([{"session":session,"at_ms":200}])
     );
 
-    root["imported_through_bytes"] = json!(0);
+    if remove {
+        root.as_object_mut()
+            .unwrap()
+            .remove("imported_through_bytes");
+    } else {
+        root["imported_through_bytes"] = json!(0);
+    }
     f.declare(vec![root]);
-    let warnings = Arc::new(AtomicUsize::new(0));
-    let _subscriber = tracing::subscriber::set_default(Warnings(warnings.clone()));
+    let logs = vectors::CutoffLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
     for now in [201, 202, 203] {
         f.tick(now);
         assert!(f
@@ -950,7 +940,157 @@ fn moved_session_root_claude_bills_only_at_and_after_the_sample_cutoff() {
     let evidence = vectors::cutoff_refusals(&f.state, SOURCE_KEY);
     assert_eq!(evidence.len(), 1);
     assert!(evidence[0].contains("imported_through_bytes changed"));
-    assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    assert_eq!(logs.count(tracing::Level::WARN), 1);
+}
+
+fn cutoff_turn(id: &str) -> String {
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let record = json!({"type":"assistant","sessionId":SESSION,"requestId":id,
+        "cwd":"/work","timestamp":timestamp,
+        "message":{"id":format!("msg_{id}"),"model":"claude-opus-5",
+                   "stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":5}}});
+    format!("{record}\n")
+}
+
+fn cutoff_path(f: &Fixture) -> PathBuf {
+    let projects = f.config(SESSION).join("projects/work");
+    fs::create_dir_all(&projects).unwrap();
+    projects.join(format!("{SESSION}.jsonl"))
+}
+
+fn assert_cutoff_calls(f: &Fixture, expected: &[&str]) {
+    use declared_roots::moved_session_vectors as vectors;
+    let events = f.events();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.0.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let rows = vectors::feed(&f.state);
+    let mut ids: Vec<_> = rows
+        .iter()
+        .map(|row| row["step_ref"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, expected);
+}
+
+#[test]
+fn moved_session_root_claude_accepts_cutoff_growth_before_replacement() {
+    for held in [None, Some(0)] {
+        claude_cutoff_replacement(held, false, false);
+    }
+}
+
+#[test]
+fn moved_session_root_claude_refreshes_cutoff_on_replacement_during_pass() {
+    for truncate in [false, true] {
+        claude_cutoff_replacement(Some(0), true, truncate);
+    }
+}
+
+fn claude_cutoff_replacement(held: Option<u64>, during_pass: bool, truncate: bool) {
+    use declared_roots::moved_session_vectors as vectors;
+
+    let f = Fixture::new();
+    let mut root = f.root(SESSION, truncate);
+    if let Some(held) = held {
+        root["imported_through_bytes"] = json!(held);
+    }
+    let path = cutoff_path(&f);
+    let mut old = cutoff_turn("old-live");
+    if truncate {
+        // A long non-usage record makes the rewritten journal shorter than the resume point.
+        old.push_str(&format!(
+            "{}\n",
+            json!({"type":"progress","padding":" ".repeat(8192)})
+        ));
+    }
+    fs::write(&path, old).unwrap();
+    f.declare(vec![root.clone()]);
+    f.tick(100);
+    assert_cutoff_calls(&f, &["old-live"]);
+
+    let copied = cutoff_turn("copied-only");
+    root["imported_through_bytes"] = json!(copied.len());
+    let replacement = copied + &cutoff_turn("new-live");
+    let logs = vectors::CutoffLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    if during_pass {
+        let roots = f.roots.clone();
+        crate::refresher::jsonl_schedule::after_next_stat(move || {
+            fs::write(roots, json!({"version":1,"roots":[root]}).to_string()).unwrap();
+            if truncate {
+                fs::write(&path, &replacement).unwrap();
+            } else {
+                vectors::replace_journal(&path, &replacement);
+            }
+        });
+    } else {
+        f.declare(vec![root]);
+        f.tick(200);
+        assert_cutoff_calls(&f, &["old-live"]);
+        vectors::replace_journal(&path, &replacement);
+    }
+    for at in [300, 400] {
+        f.tick(at);
+        assert_eq!(f.state.producer_degraded_reason(SOURCE_KEY), None);
+        assert_cutoff_calls(&f, &["new-live", "old-live"]);
+    }
+    assert!(vectors::cutoff_refusals(&f.state, SOURCE_KEY).is_empty());
+    assert_eq!(logs.count(tracing::Level::INFO), 1);
+    assert_eq!(logs.count(tracing::Level::WARN), 0);
+}
+
+#[test]
+fn moved_session_root_claude_defers_unconfirmed_cutoff_then_warns_once() {
+    use declared_roots::moved_session_vectors as vectors;
+
+    let f = Fixture::new();
+    let mut root = f.root(SESSION, true);
+    let path = cutoff_path(&f);
+    fs::write(&path, cutoff_turn("old-live")).unwrap();
+    root["imported_through_bytes"] = json!(0);
+    f.declare(vec![root.clone()]);
+    f.tick(100);
+
+    let copied = cutoff_turn("copied-only");
+    vectors::replace_journal(&path, &(copied.clone() + &cutoff_turn("new-live")));
+    let logs = vectors::CutoffLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    for (at, degraded, warnings) in [
+        (1_000, false, 0),
+        (300_999, false, 0),
+        (301_000, true, 1),
+        (302_000, true, 1),
+    ] {
+        f.declare(vec![root.clone()]);
+        let roots = f.roots.clone();
+        crate::refresher::jsonl_schedule::after_next_stat(move || {
+            fs::write(roots, r#"{"version":1,"roots":[]}"#).unwrap();
+        });
+        f.tick(at);
+        let health = f.state.producer_degraded_reason(SOURCE_KEY);
+        assert_eq!(health.is_some(), degraded, "{health:?}");
+        if let Some(reason) = health {
+            assert!(
+                reason.contains(f.config(SESSION).to_str().unwrap()),
+                "{reason}"
+            );
+        }
+        assert_cutoff_calls(&f, &["old-live"]);
+        assert_eq!(f.acks()["read_through"], json!([]));
+        assert_eq!(logs.count(tracing::Level::WARN), warnings);
+    }
+    root["imported_through_bytes"] = json!(copied.len());
+    f.declare(vec![root]);
+    f.tick(303_000);
+    assert_eq!(f.state.producer_degraded_reason(SOURCE_KEY), None);
+    assert_cutoff_calls(&f, &["new-live", "old-live"]);
+    assert_eq!(f.acks()["read_through"][0]["session"], SESSION);
+    assert!(vectors::cutoff_refusals(&f.state, SOURCE_KEY).is_empty());
 }
 
 #[test]

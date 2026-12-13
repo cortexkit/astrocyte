@@ -71,3 +71,50 @@ pub(crate) fn cutoff_refusals(state: &SharedState, source: &str) -> Vec<String> 
         })
         .unwrap()
 }
+
+#[derive(Clone, Default)]
+pub(crate) struct CutoffLogs(std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+
+impl CutoffLogs {
+    pub(crate) fn count(&self, level: tracing::Level) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&seen| seen == level)
+            .count()
+    }
+}
+
+impl tracing::Subscriber for CutoffLogs {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        let target = metadata.target();
+        (target.ends_with("::declared_roots") && *metadata.level() == tracing::Level::INFO)
+            || (*metadata.level() == tracing::Level::WARN
+                && (target == "drain"
+                    || target.ends_with("::harness_drain")
+                    || target.ends_with("::declared_roots")))
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if self.enabled(event.metadata()) {
+            self.0.lock().unwrap().push(*event.metadata().level());
+        }
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+pub(crate) fn replace_journal(path: &std::path::Path, contents: &str) {
+    let staging = path.with_extension("replacement");
+    // Both files exist before the rename, so the replacement cannot reuse the
+    // old file identity on a filesystem that recycles deleted identities.
+    std::fs::write(&staging, contents).unwrap();
+    std::fs::rename(staging, path).unwrap();
+}

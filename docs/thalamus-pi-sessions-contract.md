@@ -55,8 +55,10 @@ THALAMUS atomically replaces
 - `imported_through_bytes` is optional and must be a non-negative integer when
   present: lines starting before it are copied history (including the rewritten
   working-directory header), which counts as read but produces neither calls
-  nor steps. Astrocyte sets a folder aside if the value changes after the folder
-  was read in the current process; the next process uses the declared value.
+  nor steps. Astrocyte accepts a newly declared or larger cutoff but sets the
+  folder aside if a cutoff held in the current process shrinks or is removed.
+  It rechecks the declaration before reading a replaced journal and defers the
+  folder if it cannot confirm the cutoff.
 
 Known fields and their types must decode; unknown top-level and entry fields
 are ignored. An absent roots file means no source row and no health change.

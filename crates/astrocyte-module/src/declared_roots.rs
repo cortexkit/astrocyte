@@ -3,6 +3,7 @@
 //! THALAMUS's harness session contracts share file decoding and path resolution,
 //! but allow different folder shapes. File acknowledgements share an atomic writer.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -139,24 +140,96 @@ pub(crate) fn imported_through_bytes<'de, D: serde::Deserializer<'de>>(
     u64::deserialize(deserializer).map(Some)
 }
 
-pub(crate) fn changed_cutoff(
+/// A held cutoff may grow, but it must never move backward and expose copied history.
+pub(crate) fn accept_cutoff(
     path: &Path,
-    previous: Option<&Option<u64>>,
+    held: Option<&mut Option<u64>>,
     declared: Option<u64>,
-) -> Option<super::SetAsideRecord> {
-    let &previous = previous?;
-    (previous != declared).then(|| {
-        let show = |cutoff: Option<u64>| cutoff.map_or_else(|| "absent".into(), |n| n.to_string());
-        super::SetAsideRecord {
+) -> Result<Option<u64>, super::SetAsideRecord> {
+    let Some(held) = held else {
+        return Ok(declared);
+    };
+    let show = |cutoff: Option<u64>| cutoff.map_or_else(|| "absent".into(), |n| n.to_string());
+    match declared.cmp(held) {
+        std::cmp::Ordering::Less => Err(super::SetAsideRecord {
             locator: format!("{path:?}:imported_through_bytes"),
             reason: format!(
                 "refuse folder {}: imported_through_bytes changed from {} to {}",
                 path.display(),
-                show(previous),
+                show(*held),
                 show(declared)
             ),
+        }),
+        order => {
+            if order.is_gt() {
+                tracing::info!(folder = %path.display(), old = %show(*held), new = %show(declared),
+                    "imported_through_bytes grew");
+                *held = declared;
+            }
+            Ok(declared)
         }
-    })
+    }
+}
+
+/// Match the already validated entry, refusing any newly introduced session
+/// or folder alias. The caller checks that the owner still matches.
+pub(crate) fn current_entry<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    canonical: &Path,
+    session: &str,
+    identity: impl Fn(&T) -> (&Path, &str),
+) -> Option<T> {
+    let RootsFile::Declared(roots) = read(path, label) else {
+        return None;
+    };
+    let mut matched = None;
+    for root in roots {
+        let (path, id) = identity(&root);
+        let same_folder = fs::canonicalize(path).is_ok_and(|path| path == canonical);
+        if same_folder || id == session {
+            if !same_folder || id != session || matched.is_some() {
+                return None;
+            }
+            matched = Some(root);
+        }
+    }
+    matched
+}
+
+pub(crate) enum CutoffRefreshIssue {
+    Refused(super::SetAsideRecord),
+    Unconfirmed,
+}
+
+#[derive(Default)]
+pub(crate) struct CutoffDeferrals(HashMap<PathBuf, (i64, bool)>);
+
+impl CutoffDeferrals {
+    pub(crate) fn report(
+        &mut self,
+        source: &str,
+        at: i64,
+        deferred: &[PathBuf],
+        reported: &mut Vec<String>,
+    ) {
+        const GRACE_MS: i64 = 5 * 60 * 1000;
+        self.0.retain(|folder, _| deferred.contains(folder));
+        for folder in deferred {
+            let (since, warned) = self.0.entry(folder.clone()).or_insert((at, false));
+            if at.saturating_sub(*since) >= GRACE_MS {
+                let reason = format!(
+                    "cannot confirm imported_through_bytes for replaced journal in {}",
+                    folder.display()
+                );
+                if !*warned {
+                    tracing::warn!(source, %reason, "replaced journal deferred");
+                    *warned = true;
+                }
+                reported.push(reason);
+            }
+        }
+    }
 }
 
 pub(crate) fn drain_health(

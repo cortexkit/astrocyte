@@ -11,7 +11,8 @@ use serde::Deserialize;
 
 use super::claude_code_source::{self, ClaudeCodeCache, ClaudeCodeDrainOutcome};
 use super::declared_roots::{
-    self, write_ack_and_publish as write_ack, Ack, Contained, ReadThrough, RootsFile,
+    self, write_ack_and_publish as write_ack, Ack, Contained, CutoffDeferrals, CutoffRefreshIssue,
+    ReadThrough, RootsFile,
 };
 use super::harness_drain::{self, DrainHealth, HarnessSource};
 use super::thalamus_payer_join::{WaitQueue, WaitingCall};
@@ -60,6 +61,7 @@ struct Cache {
     resumes: HashMap<PathBuf, ClaudeCodeCache>,
     // Like the resume points, these boundaries are known only in this process.
     cutoffs: HashMap<PathBuf, Option<u64>>,
+    cutoff_deferrals: CutoffDeferrals,
     // Resumed reads emit a refused call only once; an empty later read must
     // not authorize deletion of a transcript containing that call.
     blocked: HashSet<String>,
@@ -113,6 +115,7 @@ impl ClaudeThalamusSource {
         let registry_valid =
             match declared_roots::read::<Root>(&paths.roots, "Claude Code session roots") {
                 RootsFile::Absent => {
+                    cache.payer_wait.discard_deferred_sessions();
                     if !cache.payer_wait.is_empty() {
                         claude_code_source::record_requests_in_lane(
                             state,
@@ -228,7 +231,9 @@ impl ClaudeThalamusSource {
         let mut new_cutoffs = Vec::new();
         let mut cutoff_problems = Vec::new();
         let mut cutoff_sessions = HashSet::new();
-        for (root, canonical) in roots.iter().zip(resolved) {
+        let mut deferred_folders = Vec::new();
+        let mut deferred_sessions = HashSet::new();
+        for (index, (root, canonical)) in roots.iter().zip(resolved).enumerate() {
             if ids[root.session.as_str()] > 1 {
                 problems.push(format!(
                     "refuse duplicate Claude Code session {}",
@@ -247,16 +252,19 @@ impl ClaudeThalamusSource {
             if stop.load(Ordering::Relaxed) {
                 return Err(SourceDrainError::Stopped);
             }
-            if let Some(record) = declared_roots::changed_cutoff(
+            let mut cutoff = match declared_roots::accept_cutoff(
                 &canonical,
-                cache.cutoffs.get(&canonical),
+                cache.cutoffs.get_mut(&canonical),
                 root.imported_through_bytes,
             ) {
-                cutoff_problems.push(record.reason.clone());
-                cutoff_sessions.insert(root.session.as_str());
-                set_aside.push(record);
-                continue;
-            }
+                Ok(cutoff) => cutoff,
+                Err(record) => {
+                    cutoff_problems.push(record.reason.clone());
+                    cutoff_sessions.insert(root.session.as_str());
+                    set_aside.push(record);
+                    continue;
+                }
+            };
             accepted.insert(root.session.clone());
             let projects = match declared_roots::contain_directory(
                 &canonical,
@@ -271,6 +279,46 @@ impl ClaudeThalamusSource {
                 }
             };
             let previous = cache.resumes.get(&canonical).cloned().unwrap_or_default();
+            let mut refresh_issue = None;
+            let options = ClaudeFileOptions {
+                final_tail: root.state == SessionState::Done,
+                imported_through_bytes: cutoff.unwrap_or_default(),
+            };
+            let mut refresh = || {
+                let current = declared_roots::current_entry::<Root>(
+                    &paths.roots,
+                    "Claude Code session roots",
+                    &canonical,
+                    &root.session,
+                    |entry| (&entry.path, &entry.session),
+                )
+                .filter(|entry| {
+                    entry.owner_principal == root.owner_principal
+                        && entry.owner_session == root.owner_session
+                        && entry.session_ref == root.session_ref
+                });
+                let refreshed = current.map_or(Err(CutoffRefreshIssue::Unconfirmed), |entry| {
+                    declared_roots::accept_cutoff(
+                        &canonical,
+                        cache.cutoffs.get_mut(&canonical),
+                        entry.imported_through_bytes,
+                    )
+                    .map_err(CutoffRefreshIssue::Refused)
+                });
+                match refreshed {
+                    Ok(current) => {
+                        cutoff = current;
+                        cache.roots[index].imported_through_bytes = current;
+                        Ok(current.unwrap_or_default())
+                    }
+                    Err(issue) => {
+                        refresh_issue = Some(issue);
+                        Err(std::io::Error::other(
+                            "replaced journal cutoff not accepted",
+                        ))
+                    }
+                }
+            };
             let read = match projects {
                 Some(projects) => claude_code_source::read_projects(
                     &projects,
@@ -280,22 +328,39 @@ impl ClaudeThalamusSource {
                     Some(&root.owner_principal),
                     stop,
                     harness_drain::DrainMode::Full,
-                    ClaudeFileOptions {
-                        final_tail: root.state == SessionState::Done,
-                        imported_through_bytes: root.imported_through_bytes.unwrap_or_default(),
-                    },
-                )?,
-                None => claude_code_source::ClaudeCodeRead {
+                    options,
+                    Some(&mut refresh),
+                ),
+                None => Ok(claude_code_source::ClaudeCodeRead {
                     outcome: ClaudeCodeDrainOutcome::default(),
                     requests: vec![],
                     completed_at_ms: HashMap::new(),
                     set_aside: vec![],
                     cache: ClaudeCodeCache::default(),
                     transactions: Vec::new(),
-                },
+                }),
             };
+            if let Some(issue) = refresh_issue {
+                accepted.remove(&root.session);
+                match issue {
+                    CutoffRefreshIssue::Refused(record) => {
+                        cutoff_problems.push(record.reason.clone());
+                        cutoff_sessions.insert(root.session.as_str());
+                        set_aside.push(record);
+                    }
+                    CutoffRefreshIssue::Unconfirmed => {
+                        // Keep the previous resume points so the next pass
+                        // still detects the replacement.
+                        resumes.insert(canonical.clone(), previous);
+                        deferred_folders.push(canonical);
+                        deferred_sessions.insert(root.session.clone());
+                    }
+                }
+                continue;
+            }
+            let read = read?;
             if !cache.cutoffs.contains_key(&canonical) {
-                new_cutoffs.push((canonical.clone(), root.imported_through_bytes));
+                new_cutoffs.push((canonical.clone(), cutoff));
             }
             transactions.extend(read.transactions);
             if read.outcome.counts.calls_refused > 0 || !read.set_aside.is_empty() {
@@ -343,7 +408,10 @@ impl ClaudeThalamusSource {
         if registry_valid {
             let aliases = roots
                 .iter()
-                .filter(|root| !cutoff_sessions.contains(root.session.as_str()))
+                .filter(|root| {
+                    !cutoff_sessions.contains(root.session.as_str())
+                        && !deferred_sessions.contains(&root.session)
+                })
                 .filter_map(|root| {
                     root.owner_session.as_ref().map(|owner| {
                         astrocyte_core::attribution::SessionAliases {
@@ -359,9 +427,13 @@ impl ClaudeThalamusSource {
         }
         // A refused folder loses both its offsets and its unrecorded waits. If
         // the original declaration returns, the next scan discovers them again.
-        let mut staged_queue = (!cutoff_sessions.is_empty()).then(|| cache.payer_wait.clone());
+        let mut staged_queue = (!cutoff_sessions.is_empty()
+            || !deferred_sessions.is_empty()
+            || cache.payer_wait.has_deferred_sessions())
+        .then(|| cache.payer_wait.clone());
         let queue = if let Some(queue) = &mut staged_queue {
             queue.remove_native_sessions(&cutoff_sessions);
+            queue.defer_sessions(deferred_sessions.clone());
             queue
         } else {
             &mut cache.payer_wait
@@ -398,6 +470,9 @@ impl ClaudeThalamusSource {
         }
         cache.resumes = resumes;
         cache.cutoffs.extend(new_cutoffs);
+        cache
+            .cutoff_deferrals
+            .report(SOURCE_KEY, at, &deferred_folders, &mut cutoff_problems);
         for (session, refs) in refs_by_session {
             if outcome.quarantined_refs.iter().any(|r| refs.contains(r)) {
                 blocked.insert(session);
@@ -416,7 +491,11 @@ impl ClaudeThalamusSource {
         // a call still waiting for completion or its payer row must lose any
         // entry it already has, so its folder isn't deleted before recording.
         let waiting = cache.payer_wait.pending_sessions();
-        if registry_valid || !waiting.is_empty() || !parser_pending.is_empty() {
+        if registry_valid
+            || !waiting.is_empty()
+            || !parser_pending.is_empty()
+            || !deferred_sessions.is_empty()
+        {
             let mut entries: BTreeMap<_, _> = cache
                 .ack
                 .as_ref()
@@ -428,6 +507,7 @@ impl ClaudeThalamusSource {
                         || (accepted.contains(&r.session) && !cache.blocked.contains(&r.session)))
                         && !waiting.contains(&r.session)
                         && !parser_pending.contains(&r.session)
+                        && !deferred_sessions.contains(&r.session)
                 })
                 .map(|r| (r.session.clone(), r.at_ms))
                 .collect();

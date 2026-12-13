@@ -1232,6 +1232,17 @@ pub fn parse_pi_file_resumable(
     previous: Option<&PiResumePoint>,
     check: PiPrefixCheck,
 ) -> PiResumableParse {
+    parse_pi_file_resumable_with_restart(path, previous, check, || true)
+}
+
+/// Let the caller recheck its declaration before parsing a replacement or
+/// truncation. Returning false leaves the opened file unread.
+pub fn parse_pi_file_resumable_with_restart(
+    path: &Path,
+    previous: Option<&PiResumePoint>,
+    check: PiPrefixCheck,
+    before_restart: impl FnOnce() -> bool,
+) -> PiResumableParse {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
     let Ok(mut file) = crate::read_io::open(path) else {
@@ -1252,6 +1263,9 @@ pub fn parse_pi_file_resumable(
                 .and_then(|metadata| inode_of(&file, metadata)),
             previous.inode,
         );
+        if (!long_enough || !same_inode) && !before_restart() {
+            return PiResumableParse::default();
+        }
         let prefix_matches = long_enough
             && same_inode
             && match check {

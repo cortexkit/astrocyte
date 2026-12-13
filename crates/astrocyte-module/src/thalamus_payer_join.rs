@@ -46,6 +46,7 @@ impl WaitingCall {
 pub(crate) struct WaitQueue {
     waiting: BTreeMap<(String, Option<PiTranscriptLocation>), WaitingCall>,
     overflow_reported: bool,
+    deferred_sessions: HashSet<String>,
 }
 
 /// The proposed queue and events belong to one ledger transaction. Record all
@@ -131,6 +132,33 @@ pub(crate) fn test_state_without_payer_source() -> crate::state::SharedState {
 }
 
 impl WaitQueue {
+    /// Keep the waits unreleased until a full drain can confirm the cutoff for
+    /// the replaced journal.
+    pub(crate) fn defer_sessions(&mut self, sessions: HashSet<String>) {
+        self.deferred_sessions = sessions;
+    }
+
+    pub(crate) fn has_deferred_sessions(&self) -> bool {
+        !self.deferred_sessions.is_empty()
+    }
+
+    pub(crate) fn discard_deferred_sessions(&mut self) {
+        let sessions = std::mem::take(&mut self.deferred_sessions);
+        if !sessions.is_empty() {
+            self.waiting
+                .retain(|_, call| !Self::deferred(&sessions, call));
+        }
+    }
+
+    fn deferred(sessions: &HashSet<String>, call: &WaitingCall) -> bool {
+        let session = if call.pi_location.is_some() {
+            call.request.session.as_deref()
+        } else {
+            call.native_session()
+        };
+        session.is_some_and(|session| sessions.contains(session))
+    }
+
     /// A refused declaration must not release calls queued under its owner.
     /// Full transcript scans can rediscover them once the declaration is valid.
     pub(crate) fn retain_recorded_sessions(&mut self, owners: &HashSet<String>) {
@@ -230,16 +258,28 @@ impl WaitQueue {
             next: Self {
                 waiting: BTreeMap::new(),
                 overflow_reported: self.overflow_reported,
+                deferred_sessions: self.deferred_sessions.clone(),
             },
             already_recorded: 0,
             overflow_started: false,
         };
+        if !self.deferred_sessions.is_empty() {
+            result.next.waiting.extend(
+                self.waiting
+                    .iter()
+                    .filter(|(_, call)| Self::deferred(&self.deferred_sessions, call))
+                    .map(|(key, call)| (key.clone(), call.clone())),
+            );
+        }
         for (was_waiting, call) in self
             .waiting
             .values()
             .map(|call| (true, call))
             .chain(calls.iter().map(|call| (false, call)))
         {
+            if Self::deferred(&self.deferred_sessions, call) {
+                continue;
+            }
             let request = &call.request;
             let id = event_id(
                 &request.producer,

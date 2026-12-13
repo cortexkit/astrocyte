@@ -153,6 +153,11 @@ thread_local! {
     static AFTER_STAT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+pub(crate) fn after_next_stat(hook: impl FnOnce() + 'static) {
+    AFTER_STAT.with(|slot| assert!(slot.borrow_mut().replace(Box::new(hook)).is_none()));
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct WindowSchedule {
     stat: FileStat,

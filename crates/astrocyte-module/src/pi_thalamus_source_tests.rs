@@ -99,6 +99,12 @@ mod recorded_vector;
 
 #[test]
 fn moved_session_root_pi_bills_only_at_and_after_the_sample_cutoff() {
+    for remove in [false, true] {
+        pi_sample_cutoff_refusal(remove);
+    }
+}
+
+fn pi_sample_cutoff_refusal(remove: bool) {
     use declared_roots::moved_session_vectors as vectors;
     use std::io::Write;
 
@@ -157,10 +163,16 @@ fn moved_session_root_pi_bills_only_at_and_after_the_sample_cutoff() {
         json!([{"session":root["owner_session"],"at_ms":200}])
     );
 
-    root.as_object_mut()
-        .unwrap()
-        .remove("imported_through_bytes");
+    if remove {
+        root.as_object_mut()
+            .unwrap()
+            .remove("imported_through_bytes");
+    } else {
+        root["imported_through_bytes"] = json!(0);
+    }
     f.declare(vec![root]);
+    let logs = vectors::CutoffLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
     for now in [201, 202] {
         assert!(f
             .tick(now)
@@ -172,6 +184,140 @@ fn moved_session_root_pi_bills_only_at_and_after_the_sample_cutoff() {
     let evidence = vectors::cutoff_refusals(&f.state, SOURCE_KEY);
     assert_eq!(evidence.len(), 1);
     assert!(evidence[0].contains("imported_through_bytes changed"));
+    assert_eq!(logs.count(tracing::Level::WARN), 1);
+}
+
+fn cutoff_turn(id: &str, input: u64) -> String {
+    let mut line: Value = serde_json::from_str(TRANSCRIPT.lines().nth(1).unwrap()).unwrap();
+    line["id"] = json!(id);
+    line["timestamp"] = json!(chrono::Utc::now().to_rfc3339());
+    line["message"]["responseId"] = json!(id);
+    line["message"]["usage"]["input"] = json!(input);
+    format!("{line}\n")
+}
+
+fn cutoff_journal(turns: &str) -> String {
+    format!("{}\n{turns}", TRANSCRIPT.lines().next().unwrap())
+}
+
+fn assert_cutoff_inputs(f: &Fixture, inputs: &[u64]) {
+    use declared_roots::moved_session_vectors as vectors;
+    assert_eq!(f.count("usage_event"), i64::try_from(inputs.len()).unwrap());
+    let mut seen: Vec<_> = vectors::feed(&f.state)
+        .iter()
+        .map(|row| row["input"].as_u64().unwrap())
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(seen, inputs);
+}
+
+#[test]
+fn moved_session_root_pi_accepts_cutoff_growth_before_replacement() {
+    for held in [None, Some(0)] {
+        pi_cutoff_replacement(held, false, false);
+    }
+}
+
+#[test]
+fn moved_session_root_pi_refreshes_cutoff_on_replacement_during_pass() {
+    for truncate in [false, true] {
+        pi_cutoff_replacement(Some(0), true, truncate);
+    }
+}
+
+fn pi_cutoff_replacement(held: Option<u64>, during_pass: bool, truncate: bool) {
+    use declared_roots::moved_session_vectors as vectors;
+
+    let f = Fixture::new();
+    let mut root = f.root();
+    root["state"] = json!("active");
+    if let Some(held) = held {
+        root["imported_through_bytes"] = json!(held);
+    }
+    let path = f.folder.join("session.jsonl");
+    let mut old = cutoff_journal(&cutoff_turn("old-live", 7));
+    if truncate {
+        old.push_str(&" ".repeat(8192));
+        old.push('\n');
+    }
+    fs::write(&path, old).unwrap();
+    f.declare(vec![root.clone()]);
+    assert_eq!(f.tick(100), None);
+    assert_cutoff_inputs(&f, &[7]);
+
+    let copied = cutoff_journal(&cutoff_turn("copied-only", 11));
+    root["imported_through_bytes"] = json!(copied.len());
+    let replacement = copied + &cutoff_turn("new-live", 23);
+    let logs = vectors::CutoffLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    if during_pass {
+        let roots = f.roots.clone();
+        crate::refresher::jsonl_schedule::after_next_stat(move || {
+            fs::write(roots, json!({"version":1,"roots":[root]}).to_string()).unwrap();
+            if truncate {
+                // Rewrite the same inode to a size below its saved resume offset.
+                fs::write(&path, &replacement).unwrap();
+            } else {
+                vectors::replace_journal(&path, &replacement);
+            }
+        });
+    } else {
+        f.declare(vec![root]);
+        assert_eq!(f.tick(200), None);
+        assert_cutoff_inputs(&f, &[7]);
+        vectors::replace_journal(&path, &replacement);
+    }
+    for at in [300, 400] {
+        assert_eq!(f.tick(at), None);
+        assert_cutoff_inputs(&f, &[7, 23]);
+    }
+    assert!(vectors::cutoff_refusals(&f.state, SOURCE_KEY).is_empty());
+    assert_eq!(logs.count(tracing::Level::INFO), 1);
+    assert_eq!(logs.count(tracing::Level::WARN), 0);
+}
+
+#[test]
+fn moved_session_root_pi_defers_unconfirmed_cutoff_then_warns_once() {
+    use declared_roots::moved_session_vectors as vectors;
+
+    let f = Fixture::new();
+    let mut root = f.root();
+    let path = f.folder.join("session.jsonl");
+    fs::write(&path, cutoff_journal(&cutoff_turn("old-live", 7))).unwrap();
+    root["imported_through_bytes"] = json!(0);
+    f.declare(vec![root.clone()]);
+    assert_eq!(f.tick(100), None);
+
+    let copied = cutoff_journal(&cutoff_turn("copied-only", 11));
+    vectors::replace_journal(&path, &(copied.clone() + &cutoff_turn("new-live", 23)));
+    let logs = vectors::CutoffLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    for (at, degraded, warnings) in [
+        (1_000, false, 0),
+        (300_999, false, 0),
+        (301_000, true, 1),
+        (302_000, true, 1),
+    ] {
+        f.declare(vec![root.clone()]);
+        let roots = f.roots.clone();
+        crate::refresher::jsonl_schedule::after_next_stat(move || {
+            fs::write(roots, r#"{"version":1,"roots":[]}"#).unwrap();
+        });
+        let health = f.tick(at);
+        assert_eq!(health.is_some(), degraded, "{health:?}");
+        if let Some(reason) = health {
+            assert!(reason.contains(f.folder.to_str().unwrap()), "{reason}");
+        }
+        assert_cutoff_inputs(&f, &[7]);
+        assert_eq!(f.acks()["read_through"], json!([]));
+        assert_eq!(logs.count(tracing::Level::WARN), warnings);
+    }
+    root["imported_through_bytes"] = json!(copied.len());
+    f.declare(vec![root]);
+    assert_eq!(f.tick(303_000), None);
+    assert_cutoff_inputs(&f, &[7, 23]);
+    assert_eq!(f.acks()["read_through"].as_array().unwrap().len(), 1);
+    assert!(vectors::cutoff_refusals(&f.state, SOURCE_KEY).is_empty());
 }
 
 #[test]

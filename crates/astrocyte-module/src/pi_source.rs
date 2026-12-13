@@ -14,9 +14,12 @@ use std::sync::Mutex;
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, StepDetail};
 #[cfg(test)]
-use astrocyte_readers::sessions::pi::{parse_pi_file, PI_PREFIX_WINDOW_BYTES};
 use astrocyte_readers::sessions::pi::{
-    parse_pi_file_resumable, PiPrefixCheck, PiResumableParse, PiResumePoint, PiUsageRecord,
+    parse_pi_file, parse_pi_file_resumable, PI_PREFIX_WINDOW_BYTES,
+};
+use astrocyte_readers::sessions::pi::{
+    parse_pi_file_resumable_with_restart, PiPrefixCheck, PiResumableParse, PiResumePoint,
+    PiUsageRecord,
 };
 use astrocyte_readers::sessions::UnifiedMessage;
 use chrono::DateTime;
@@ -177,6 +180,7 @@ impl PiFileState {
         at: i64,
         mode: DrainMode,
         resumable: bool,
+        before_restart: impl FnOnce() -> bool,
     ) -> Result<PiFileRead, String> {
         let stat = FileStat::read_in_lane(path, mode)
             .map_err(|e| format!("open Pi session file {}: {e}", path.display()))?;
@@ -210,7 +214,7 @@ impl PiFileState {
                 has_unread_tail: false,
             });
         }
-        let parsed = parse_pi_file_resumable(path, previous, check);
+        let parsed = parse_pi_file_resumable_with_restart(path, previous, check, before_restart);
         let offset = parsed.resume.as_ref().map(PiResumePoint::offset);
         let start = previous
             .filter(|_| parsed.resumed)
@@ -455,7 +459,7 @@ impl PiSource {
                 prefix_verified_ms: cached_verified.get(&path).copied(),
                 window: cached_windows.get(&path).cloned(),
             };
-            let read = previous.read(&path, recorded_at_ms, mode, resumable)?;
+            let read = previous.read(&path, recorded_at_ms, mode, resumable, || true)?;
             let Some(parse) = read.parsed else {
                 if let Some(point) = read.state.resume {
                     resume_points.insert(path.clone(), point);

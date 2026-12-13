@@ -9,7 +9,8 @@ use std::sync::Mutex;
 use serde::Deserialize;
 
 use super::declared_roots::{
-    self, write_ack_and_publish as write_ack, Ack, Contained, ReadThrough, RootsFile,
+    self, write_ack_and_publish as write_ack, Ack, Contained, CutoffDeferrals, CutoffRefreshIssue,
+    ReadThrough, RootsFile,
 };
 use super::harness_drain::{self, DrainHealth, HarnessSource};
 use super::pi_source::{self, PiDrainOutcome, PiFileState};
@@ -48,6 +49,7 @@ struct Cache {
     files: HashMap<PathBuf, CachedFile>,
     // Like the resume points, these boundaries are known only in this process.
     cutoffs: HashMap<PathBuf, Option<u64>>,
+    cutoff_deferrals: CutoffDeferrals,
     #[cfg(test)]
     last_read: (u64, u64),
 }
@@ -103,6 +105,7 @@ impl PiThalamusSource {
         let mut problems = Vec::new();
         let valid = match declared_roots::read::<Root>(&paths.roots, "Pi session roots") {
             RootsFile::Absent => {
+                cache.payer_wait.discard_deferred_sessions();
                 if !cache.payer_wait.is_empty() {
                     cache.payer_wait = pi_source::record_calls(
                         state,
@@ -218,7 +221,9 @@ impl PiThalamusSource {
         let mut new_cutoffs = Vec::new();
         let mut cutoff_problems = Vec::new();
         let mut reread_files = HashSet::new();
-        for (root, canonical) in roots.iter().zip(resolved) {
+        let mut deferred_folders = Vec::new();
+        let mut deferred_sessions = HashSet::new();
+        'folder: for (index, (root, canonical)) in roots.iter().zip(resolved).enumerate() {
             let refuse = if root.owner_session.is_empty() {
                 Some("empty owner_session")
             } else if owners[root.owner_session.as_str()] > 1 {
@@ -260,19 +265,23 @@ impl PiThalamusSource {
                 ));
                 continue;
             }
-            if let Some(record) = declared_roots::changed_cutoff(
+            let mut cutoff = match declared_roots::accept_cutoff(
                 &canonical,
-                cache.cutoffs.get(&canonical),
+                cache.cutoffs.get_mut(&canonical),
                 root.imported_through_bytes,
             ) {
-                cutoff_problems.push(record.reason.clone());
-                set_aside.push(record);
-                continue;
-            }
-            let cutoff = root.imported_through_bytes.unwrap_or_default();
+                Ok(cutoff) => cutoff,
+                Err(record) => {
+                    cutoff_problems.push(record.reason.clone());
+                    set_aside.push(record);
+                    continue;
+                }
+            };
             let mut folder_calls = Vec::new();
             let mut folder_problems = Vec::new();
             let mut folder_files = HashMap::new();
+            let mut folder_set_aside = Vec::new();
+            let mut folder_rereads = HashSet::new();
             let mut header_mismatch = false;
             let files = harness_drain::jsonl_files(&canonical)
                 .map_err(|e| format!("read Pi folder {}: {e}", root.path.display()))?;
@@ -288,9 +297,65 @@ impl PiThalamusSource {
                     .filter(|file| file.owner_session == root.owner_session)
                     .cloned()
                     .unwrap_or_default();
-                let read = previous
-                    .state
-                    .read(&path, at, harness_drain::DrainMode::Full, true)?;
+                let mut refresh_issue = None;
+                let read =
+                    previous
+                        .state
+                        .read(&path, at, harness_drain::DrainMode::Full, true, || {
+                            let current = declared_roots::current_entry::<Root>(
+                                &paths.roots,
+                                "Pi session roots",
+                                &canonical,
+                                &root.owner_session,
+                                |entry| (&entry.path, &entry.owner_session),
+                            )
+                            .filter(|entry| {
+                                entry.owner_principal == root.owner_principal
+                                    && entry.session == root.session
+                            });
+                            let Some(current) = current else {
+                                refresh_issue = Some(CutoffRefreshIssue::Unconfirmed);
+                                return false;
+                            };
+                            match declared_roots::accept_cutoff(
+                                &canonical,
+                                cache.cutoffs.get_mut(&canonical),
+                                current.imported_through_bytes,
+                            ) {
+                                Ok(current) => {
+                                    cutoff = current;
+                                    cache.roots[index].imported_through_bytes = current;
+                                    true
+                                }
+                                Err(record) => {
+                                    refresh_issue = Some(CutoffRefreshIssue::Refused(record));
+                                    false
+                                }
+                            }
+                        })?;
+                if let Some(issue) = refresh_issue {
+                    match issue {
+                        CutoffRefreshIssue::Refused(record) => {
+                            cutoff_problems.push(record.reason.clone());
+                            set_aside.push(record);
+                        }
+                        CutoffRefreshIssue::Unconfirmed => {
+                            // Keep the old resume points so the next pass still
+                            // detects the replacement and rechecks the cutoff.
+                            next_files.extend(
+                                cache
+                                    .files
+                                    .iter()
+                                    .filter(|(path, _)| path.starts_with(&canonical))
+                                    .map(|(path, file)| (path.clone(), file.clone())),
+                            );
+                            deferred_folders.push(canonical);
+                            deferred_sessions.insert(root.owner_session.clone());
+                        }
+                    }
+                    continue 'folder;
+                }
+                let cutoff = cutoff.unwrap_or_default();
                 if let Some(parsed) = &read.parsed {
                     outcome.read_bytes += parsed.read_bytes;
                     outcome.hashed_bytes += parsed.hashed_bytes;
@@ -309,7 +374,7 @@ impl PiThalamusSource {
                 let mut unread_tail = read.has_unread_tail;
                 if let Some(parsed) = read.parsed {
                     if !parsed.resumed {
-                        reread_files.insert(path.clone());
+                        folder_rereads.insert(path.clone());
                     }
                     blocked = (previous.blocked && parsed.resumed) || parsed.resume.is_none();
                     if let Some(resume) = &parsed.resume {
@@ -322,7 +387,7 @@ impl PiThalamusSource {
                             continue;
                         }
                         blocked = true;
-                        set_aside.push(super::SetAsideRecord {
+                        folder_set_aside.push(super::SetAsideRecord {
                             locator: format!("{path:?}:byte:{offset}"),
                             reason,
                         });
@@ -393,16 +458,18 @@ impl PiThalamusSource {
                     folder_problems.join("; ")
                 ));
             }
+            set_aside.extend(folder_set_aside);
             if header_mismatch {
                 continue;
             }
             if !cache.cutoffs.contains_key(&canonical) {
-                new_cutoffs.push((canonical, root.imported_through_bytes));
+                new_cutoffs.push((canonical, cutoff));
             }
             // Good records commit even if another line was refused, as in
             // Pi's normal reader. Otherwise advancing their offsets would
             // lose those calls when the refused file is repaired or removed.
             next_files.extend(folder_files);
+            reread_files.extend(folder_rereads);
             accepted.insert(root.owner_session.clone());
             if folder_problems.is_empty()
                 && root.state == SessionState::Done
@@ -413,10 +480,12 @@ impl PiThalamusSource {
             calls.extend(folder_calls);
         }
         let mut queue = cache.payer_wait.clone();
+        accepted.extend(deferred_sessions.iter().cloned());
         queue.retain_recorded_sessions(&accepted);
         queue.retain_pi_locations(|path| {
             next_files.contains_key(path) && !reread_files.contains(path)
         });
+        queue.defer_sessions(deferred_sessions.clone());
         let next = pi_source::record_calls(
             state,
             SOURCE_KEY,
@@ -431,6 +500,9 @@ impl PiThalamusSource {
         cache.payer_wait = next;
         cache.files = next_files;
         cache.cutoffs.extend(new_cutoffs);
+        cache
+            .cutoff_deferrals
+            .report(SOURCE_KEY, at, &deferred_folders, &mut cutoff_problems);
         for path in &outcome.conflicting_copies {
             if let Some(owner) = cache.block_copy(path) {
                 ready.remove(owner);
@@ -451,26 +523,35 @@ impl PiThalamusSource {
         }
         let waiting = cache.payer_wait.pending_recorded_sessions();
         ready.retain(|owner| !waiting.contains(owner));
-        if valid {
+        if valid || !deferred_sessions.is_empty() {
             let previous = &cache.ack.as_ref().expect("ack loaded").read_through;
-            let entries: BTreeMap<_, _> = ready
-                .into_iter()
-                .map(|session| {
-                    let at_ms = previous
-                        .iter()
-                        .find(|r| r.session == session)
-                        .map_or(at, |r| {
-                            r.at_ms.max(
-                                roots
-                                    .iter()
-                                    .find(|root| root.owner_session == session)
-                                    .and_then(|r| r.done_at_ms)
-                                    .unwrap_or(at),
-                            )
-                        });
-                    (session, at_ms)
-                })
-                .collect();
+            let entries: BTreeMap<_, _> = if valid {
+                ready
+                    .into_iter()
+                    .map(|session| {
+                        let at_ms =
+                            previous
+                                .iter()
+                                .find(|r| r.session == session)
+                                .map_or(at, |r| {
+                                    r.at_ms.max(
+                                        roots
+                                            .iter()
+                                            .find(|root| root.owner_session == session)
+                                            .and_then(|r| r.done_at_ms)
+                                            .unwrap_or(at),
+                                    )
+                                });
+                        (session, at_ms)
+                    })
+                    .collect()
+            } else {
+                previous
+                    .iter()
+                    .filter(|entry| !deferred_sessions.contains(&entry.session))
+                    .map(|entry| (entry.session.clone(), entry.at_ms))
+                    .collect()
+            };
             let ack = Ack {
                 version: 1,
                 read_through: entries

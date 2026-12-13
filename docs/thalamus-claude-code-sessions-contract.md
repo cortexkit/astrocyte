@@ -62,9 +62,10 @@ THALAMUS atomically replaces
   to decide whether the session can be acknowledged.
 - `imported_through_bytes` is optional and must be a non-negative integer when
   present: lines starting before it are copied history, which counts as read but
-  produces neither calls nor steps. Astrocyte sets a folder aside if the value
-  changes after the folder was read in the current process; the next process
-  uses the declared value.
+  produces neither calls nor steps. Astrocyte accepts a newly declared or larger
+  cutoff but sets the folder aside if a cutoff held in the current process
+  shrinks or is removed. It rechecks the declaration before reading a replaced
+  journal and defers the folder if it cannot confirm the cutoff.
 
 Known required fields and their types must decode, and unknown fields at the
 top level or in an entry are ignored. `done_at_ms` is not interpreted by the

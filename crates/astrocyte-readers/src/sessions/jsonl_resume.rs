@@ -111,6 +111,7 @@ pub(crate) struct ReadOptions<'a> {
     /// A closed writer can leave a complete final record without a newline.
     pub final_tail: bool,
     pub stop: &'a AtomicBool,
+    pub before_restart: Option<&'a mut dyn FnMut(u64) -> io::Result<()>>,
 }
 
 impl<'a> ReadOptions<'a> {
@@ -119,6 +120,7 @@ impl<'a> ReadOptions<'a> {
             check,
             final_tail: false,
             stop,
+            before_restart: None,
         }
     }
 }
@@ -145,6 +147,12 @@ pub(crate) fn read_appended_lines<S>(
         let metadata = crate::read_io::file_metadata(&file)?;
         let long_enough = metadata.len() >= cursor.offset;
         let same_inode = same_identity(inode_of(&file, &metadata), cursor.inode);
+        if let Some(refresh) = options
+            .before_restart
+            .filter(|_| !long_enough || !same_inode)
+        {
+            refresh(metadata.len())?;
+        }
         let prefix_matches = long_enough
             && same_inode
             && match options.check {

@@ -303,9 +303,10 @@ Each source resolves its store path by these rules, implemented in
   disagreement is set aside by file and record and holds the folder's acknowledgement.
 - For a Pi or Claude Code folder received in a move, `imported_through_bytes`
   marks the first billable byte offset: lines starting before it count as read
-  for acknowledgement but do not produce calls or steps. If that cutoff changes
-  after a folder has been read in the current process, the reader sets the
-  folder aside instead of adopting the change.
+  for acknowledgement but do not produce calls or steps. The reader accepts a
+  newly declared or larger cutoff, but sets the folder aside if a held cutoff
+  shrinks or is removed. Before reading a replaced journal, the reader rechecks
+  the declaration and defers the folder if it cannot confirm the cutoff.
 - broca's store is read only at the default data-home path. A
   `BROCA_STATE_ROOT` elsewhere puts it where astrocyte does not look, and it
   reads as absent.
