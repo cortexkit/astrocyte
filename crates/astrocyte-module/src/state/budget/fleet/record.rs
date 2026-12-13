@@ -17,6 +17,12 @@ const SIZE_LIMIT: usize = 64 * 1024;
 pub(super) struct Record {
     v: u8,
     pub(super) computer: MachineId,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) name: Option<String>,
     pub(super) written_at_ms: i64,
     time_zone: String,
     pub(super) day_start_ms: i64,
@@ -37,7 +43,7 @@ pub(super) struct PeriodSpend {
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     decoder: D,
 ) -> Result<Option<T>, D::Error> {
-    // Omission means there was no spend. Explicit null is not a period or ID.
+    // Optional members may be omitted, but explicit null is not a value.
     T::deserialize(decoder).map(Some)
 }
 
@@ -134,12 +140,13 @@ pub(super) enum EncodeError {
 impl Record {
     pub(super) fn build(
         computer: MachineId,
+        name: Option<String>,
         written_at_ms: i64,
         zone: BudgetTimezone,
         settings: &SpendLimits,
         totals: &BudgetTotals,
         spend: &LocalSpend<'_>,
-    ) -> Result<Vec<u8>, EncodeError> {
+    ) -> Result<Self, EncodeError> {
         let mut scopes = BTreeSet::from([Scope::Overall]);
         super::configured_scopes(settings, &mut scopes);
         if !settings.alfonso_default.is_empty() {
@@ -164,6 +171,7 @@ impl Record {
         let record = Self {
             v: VERSION,
             computer,
+            name,
             written_at_ms,
             time_zone: zone.zone().name().into(),
             day_start_ms: totals.periods.day.start_ms,
@@ -174,8 +182,23 @@ impl Record {
         record
             .validate_metadata()
             .map_err(|error| EncodeError::Invalid(error.into()))?;
+        Ok(record)
+    }
+
+    pub(super) fn same_content(&self, other: &Self) -> bool {
+        self.v == other.v
+            && self.computer == other.computer
+            && self.name == other.name
+            && self.time_zone == other.time_zone
+            && self.day_start_ms == other.day_start_ms
+            && self.month_start_ms == other.month_start_ms
+            && self.limits_fingerprint == other.limits_fingerprint
+            && self.scopes == other.scopes
+    }
+
+    pub(super) fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let bytes =
-            serde_json::to_vec(&record).map_err(|error| EncodeError::Invalid(error.to_string()))?;
+            serde_json::to_vec(self).map_err(|error| EncodeError::Invalid(error.to_string()))?;
         if bytes.len() >= SIZE_LIMIT {
             return Err(EncodeError::Oversize);
         }
@@ -194,6 +217,9 @@ impl Record {
     fn validate_metadata(&self) -> Result<(), &'static str> {
         if self.v != VERSION {
             return Err("unsupported fleet totals version");
+        }
+        if self.name.as_deref() == Some("") {
+            return Err("empty fleet totals computer name");
         }
         if self.written_at_ms < 0
             || self.month_start_ms > self.day_start_ms

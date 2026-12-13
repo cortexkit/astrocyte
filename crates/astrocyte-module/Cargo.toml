@@ -53,6 +53,7 @@ cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 cortexkit-provider-usage = { workspace = true }
 cortexkit-bus-naming = { workspace = true }
+cortexkit-bus-client = { workspace = true }
 cortexkit-bus-nats = { workspace = true }
 cortexkit-bus-trait = { workspace = true }
 async-nats = { workspace = true }

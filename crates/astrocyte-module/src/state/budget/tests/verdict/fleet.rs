@@ -120,7 +120,7 @@ fn budget_fleet_verdict_counts_stale_totals_whenever_local_mode_permits_checking
             json!({"when_unreachable":mode,"overall":{"day_usd":10}}),
         );
         let later = NOW + SIX_MINUTES;
-        state.note_fleet_totals_published(later - 1, later - 1);
+        state.note_fleet_totals_published(later - 1, later - 1, None);
         state.note_fleet_totals_read(later);
         assert!(receive(
             &state,
@@ -155,7 +155,7 @@ fn budget_fleet_excludes_old_periods_independently_and_ignores_own_id() {
     assert!(receive(&state, &record(OTHER, last_month, scopes), NOW).unwrap());
     let status = status(&state, NOW);
     assert_eq!(status["computers"].as_array().unwrap().len(), 3);
-    assert_eq!(status["computers"][1]["in_period"], false);
+    assert!(status["overall"]["day"]["by_computer"].get(PEER).is_none());
     assert_eq!(status["overall"]["day"]["priced_nanos"], 0);
     assert_eq!(status["overall"]["month"]["priced_nanos"], 10 * DOLLAR);
     assert!(status["overall"]["month"]["by_computer"]
@@ -184,17 +184,18 @@ fn budget_fleet_stop_needs_both_recent_operations_and_never_cards_unsynced() {
         let reply = verdict(&state, scoped_request(id, 1), at);
         assert_eq!(reply["decision"], "refuse");
         assert_eq!(reply["limit"]["scope"], "sign_in");
+        assert_eq!(reply["limit"]["reason"], "totals_unsynced");
         assert_eq!(reply["limit"]["spent_nanos"], DOLLAR);
         assert_no_acknowledgement(&state, id);
     };
     refuse("no-sync", NOW);
     state.note_fleet_totals_read(NOW);
     refuse("only-read", NOW);
-    state.note_fleet_totals_published(NOW + 1, NOW + 2);
+    state.note_fleet_totals_published(NOW + 1, NOW + 2, None);
     refuse("expired-read", NOW + 60_001);
     state.note_fleet_totals_read(NOW + 60_001);
     refuse("expired-write", NOW + 60_003);
-    state.note_fleet_totals_published(NOW + 60_003, NOW + 60_004);
+    state.note_fleet_totals_published(NOW + 60_003, NOW + 60_004, None);
     let synced = status(&state, NOW + 60_004);
     assert_eq!(synced["synced_at_ms"], NOW + 60_001);
     assert_eq!(synced["computers"][0]["written_at_ms"], NOW + 60_003);
@@ -208,7 +209,7 @@ fn budget_fleet_without_machine_id_keeps_local_totals_and_is_never_synced() {
     limits(&state, json!({"overall":{"day_usd":10}}));
     let scopes = vec![json!({"scope":"overall", "day":amounts(9, 0, 0)})];
     assert!(!receive(&state, &record(PEER, NOW, scopes), NOW).unwrap());
-    assert!(state.fleet_totals_record(NOW).unwrap().is_none());
+    assert!(state.fleet_totals_record(NOW, None).unwrap().is_none());
     let local = status(&state, NOW);
     assert_eq!(local["overall"]["day"]["priced_nanos"], PRICE);
     assert_eq!(local["overall"]["day"]["by_computer"], json!({}));
@@ -220,7 +221,7 @@ fn budget_fleet_without_machine_id_keeps_local_totals_and_is_never_synced() {
         json!({"overall":{"day_usd":10}, "when_unreachable":"stop"}),
     );
     state.note_fleet_totals_read(NOW);
-    state.note_fleet_totals_published(NOW, NOW);
+    state.note_fleet_totals_published(NOW, NOW, None);
     assert!(status(&state, NOW)["synced_at_ms"].is_null());
     assert_eq!(
         verdict(&state, request("missing-id", 1), NOW)["decision"],
@@ -272,7 +273,7 @@ fn budget_fleet_record_keeps_configured_scopes_and_nonzero_default_alfonsos() {
         "sign_in":{"configured":{"month_usd":40}}}),
     );
     hold(&verdict(&state, scoped_request("example-work", 2), NOW));
-    let bytes = state.fleet_totals_record(NOW).unwrap().unwrap();
+    let bytes = state.fleet_totals_record(NOW, None).unwrap().unwrap();
     let record: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         record["scopes"],
@@ -304,6 +305,8 @@ fn budget_fleet_decoder_rejects_bad_records_without_changing_totals() {
         ("v", json!(2)),
         ("v", json!("1")),
         ("unknown", json!(false)),
+        ("name", Value::Null),
+        ("name", json!("")),
         ("limits_fingerprint", json!("not-a-digest")),
         ("written_at_ms", json!(false)),
         ("time_zone", json!("Not/An_IANA_Zone")),
@@ -365,16 +368,16 @@ fn budget_fleet_oversize_local_record_requires_a_fresh_publication() {
         .collect::<serde_json::Map<_, _>>()
         .into();
     limits(&state, large);
-    state.note_fleet_totals_published(NOW, NOW);
+    state.note_fleet_totals_published(NOW, NOW, None);
     state.note_fleet_totals_read(NOW);
-    assert!(state.fleet_totals_record(NOW).unwrap().is_none());
+    assert!(state.fleet_totals_record(NOW, None).unwrap().is_none());
     limits(&state, base);
-    assert!(state.fleet_totals_record(NOW).unwrap().is_some());
+    assert!(state.fleet_totals_record(NOW, None).unwrap().is_some());
     assert_eq!(
         verdict(&state, request("oversize-record", 1), NOW)["decision"],
         "refuse"
     );
     assert_no_acknowledgement(&state, "oversize-record");
-    state.note_fleet_totals_published(NOW, NOW);
+    state.note_fleet_totals_published(NOW, NOW, None);
     hold(&verdict(&state, request("record-published", 1), NOW));
 }

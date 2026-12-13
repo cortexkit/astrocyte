@@ -1489,6 +1489,7 @@ fn declared_consumers() -> Vec<ConsumerRole> {
         "fusiform",
         "insula",
         "ckbus",
+        "callosum",
         "claustrum",
         "colliculus",
         "prefrontal",
@@ -1554,6 +1555,24 @@ fn self_signal_declarations() -> Vec<SelfSignalDeclaration> {
         cadence: None,
         domain: Some("ckbus".to_string()),
         note: Some("ckbus.credential, ckbus.credential_renew and ckbus.nonce_sign authenticate the bus reader for runner step events and quota notices; failures retry with bounded backoff.".to_string()),
+    });
+    declarations.push(SelfSignalDeclaration {
+        name: "astrocyte-ckbus-hub-credentials".to_string(),
+        kind: SelfSignalKind::Poller,
+        effect: SelfSignalEffect::Mutate,
+        anchored_to: SignalAnchor::Event { event: "fleet_totals_hub_session".to_string() },
+        cadence: None,
+        domain: Some("ckbus".to_string()),
+        note: Some("ckbus.hub_credential, ckbus.hub_credential_renew and ckbus.nonce_sign authenticate a separate hub connection for fleet spend totals.".to_string()),
+    });
+    declarations.push(SelfSignalDeclaration {
+        name: "astrocyte-callosum-spend-totals-name".to_string(),
+        kind: SelfSignalKind::Poller,
+        effect: SelfSignalEffect::Observe,
+        anchored_to: SignalAnchor::FixedInterval,
+        cadence: Some(SignalCadence::Literal { interval_ms: 1_000 }),
+        domain: Some("callosum".to_string()),
+        note: Some("callosum.identity_read supplies the optional computer name when preparing a fleet totals publication; failures do not block publishing.".to_string()),
     });
     {
         // Rate lookups are reads (Observe) driven by events, not by a clock,
@@ -2696,6 +2715,8 @@ mod tests {
                 "astrocyte-insula-usage-poll",
                 "astrocyte-insula-quota-body",
                 "astrocyte-ckbus-credentials",
+                "astrocyte-ckbus-hub-credentials",
+                "astrocyte-callosum-spend-totals-name",
                 "astrocyte-fusiform-catalog-lookup",
                 "astrocyte-fusiform-history-status",
                 "astrocyte-fusiform-history-probe",
@@ -2706,7 +2727,14 @@ mod tests {
         );
         assert_eq!(
             consumed_modules(&manifest),
-            expected_modules(&["fusiform", "insula", "ckbus", "claustrum", "colliculus"])
+            expected_modules(&[
+                "fusiform",
+                "insula",
+                "ckbus",
+                "callosum",
+                "claustrum",
+                "colliculus"
+            ])
         );
         let wire = serde_json::to_value(&manifest).unwrap();
         let signals = wire["self_signals"].as_array().unwrap();

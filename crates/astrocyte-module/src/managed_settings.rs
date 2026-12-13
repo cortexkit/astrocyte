@@ -92,7 +92,9 @@ fn document() -> Value {
                         "enum": ["keep_going", "stop"],
                         "default": "keep_going",
                         "x-ck-apply": "live",
-                        "x-ck-layers": ["user"]
+                        "x-ck-layers": ["user"],
+                        "x-ck-bound": "raise_only",
+                        "x-ck-ordering": ["keep_going", "stop"]
                     },
                     "at_limit": {
                         "type": "string",
@@ -283,6 +285,7 @@ fn source(sources: &BTreeMap<String, Layer>, path: &str) -> Layer {
 
 #[cfg(test)]
 mod tests {
+    mod vectors;
     use super::*;
 
     #[test]

@@ -23,7 +23,10 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     assert!(state.flush_budget_mirror().unwrap());
 
     let local = status_bytes(&state, NOW);
-    let record_bytes = state.fleet_totals_record(NOW).unwrap().unwrap();
+    let record_bytes = state
+        .fleet_totals_record(NOW, Some("Studio Desk".into()))
+        .unwrap()
+        .unwrap();
     let spend = amounts(2, 1, 1);
     let mut peer = record(
         PEER,
@@ -31,7 +34,18 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
         vec![json!({"scope":"overall", "day":spend, "month":spend})],
     );
     peer["limits_fingerprint"] = json!(settings_fingerprint(&state));
+    peer["name"] = json!("Workshop Desk");
     assert!(receive(&state, &peer, NOW + 1).unwrap());
+    let mut no_spend = record(OTHER, NOW, vec![json!({"scope":"overall"})]);
+    no_spend["limits_fingerprint"] = peer["limits_fingerprint"].clone();
+    assert!(receive(&state, &no_spend, NOW + 1).unwrap());
+    let status_with_peers = status(&state, NOW + 1);
+    assert_eq!(
+        status_with_peers["overall"]["day"]["by_computer"][OTHER],
+        amounts(0, 0, 0)
+    );
+    assert_eq!(status_with_peers["computers"][1]["name"], "Workshop Desk");
+    assert!(status_with_peers["computers"][2].get("name").is_none());
     let in_period = status_bytes(&state, NOW + 1);
 
     peer["written_at_ms"] = json!(NOW + 2);
@@ -45,6 +59,7 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     );
     let stopped = verdict(&state, request("example-unsynced", 1), NOW + 3);
     assert_eq!(stopped["decision"], "refuse");
+    assert_eq!(stopped["limit"]["reason"], "totals_unsynced");
     assert_eq!(stopped["limit"]["spent_nanos"], 11 * DOLLAR);
     assert_no_acknowledgement(&state, "example-unsynced");
 
@@ -64,7 +79,10 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     assert_eq!(rolled["overall"]["day"]["priced_nanos"], 0);
     assert_eq!(rolled["overall"]["month"]["priced_nanos"], 7 * DOLLAR);
     assert_eq!(rolled["computers"][1]["stale"], true);
-    assert_eq!(rolled["computers"][1]["in_period"], false);
+    assert!(rolled["overall"]["day"]["by_computer"].get(PEER).is_none());
+    assert!(rolled["overall"]["month"]["by_computer"]
+        .get(PEER)
+        .is_some());
 
     vec![
         ("status-local.reply.json", local),
@@ -79,7 +97,11 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
 
 #[test]
 fn budget_fleet_vectors_match_real_dispatch_and_sha256sums() {
-    let dir = sample_dir("budget-fleet-v1");
+    assert_checksums(
+        "budget-fleet-v1",
+        "691de26534dbb389fd09f56f2e9fd32d1d44996e4b349d9579648205fa1f40d5",
+    );
+    let dir = sample_dir("budget-fleet-v1.1");
     let export = std::env::var_os("ASTROCYTE_WRITE_FLEET_VECTORS").map(PathBuf::from);
     if let Some(output) = &export {
         std::fs::create_dir_all(output).unwrap();

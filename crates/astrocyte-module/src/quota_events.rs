@@ -535,6 +535,7 @@ impl Reader {
                     tokio::select! {
                         () = stopped(&thread_stop) => {},
                         () = reader_loop(&state, insula.as_ref()) => {},
+                        _ = state.sync_fleet_totals() => unreachable!("fleet totals task never returns"),
                     }
                 });
             });

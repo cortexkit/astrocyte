@@ -1240,6 +1240,18 @@ impl PublicProjection {
             (Some(other), Some(budget)) => Some(format!("{other}; {budget}")),
             (other, budget) => other.or(budget),
         };
+        let degraded_reason = if self
+            .0
+            .fleet_sync_degraded(&desired.config.spend_limits, now_ms)
+        {
+            const UNSYNCED: &str = "spend_totals_unsynced";
+            Some(
+                degraded_reason
+                    .map_or_else(|| UNSYNCED.into(), |reason| format!("{reason}; {UNSYNCED}")),
+            )
+        } else {
+            degraded_reason
+        };
         Health {
             status: if degraded_reason.is_some() {
                 SpendHealth::Degraded

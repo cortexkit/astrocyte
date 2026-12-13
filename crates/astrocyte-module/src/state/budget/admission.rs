@@ -364,8 +364,9 @@ fn granted(hold: &Hold) -> Verdict {
 }
 
 fn refuse_totals_unsynced(limit: SpendLimit) -> Verdict {
-    // Set the totals_unsynced reason here once budget/v1 can encode it.
-    Verdict::Refuse { limit }
+    Verdict::Refuse {
+        limit: limit.with_reason(cortexkit_role_budget::RefuseReason::TotalsUnsynced),
+    }
 }
 
 pub(super) fn wire_amount(amount: i128) -> Option<u64> {

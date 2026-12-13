@@ -97,8 +97,13 @@ the last known totals for the matching day or month, even if those totals are
 stale. `stop` refuses new paid requests under a limit without asking for
 approval unless this computer has published its totals and read the fleet
 totals within the last 60 seconds. Requests with no applicable limit or a zero
-estimate are unchanged. Until the fleet transport is available, `stop` always
-treats this computer as unsynced.
+estimate are unchanged. Without a hub credential or a provisioned totals bucket,
+local totals are still served. An unsynced connection degrades health only in
+`stop` mode. Changing to `stop` makes the setting stricter; the settings
+declaration orders `keep_going` before `stop` and marks it `raise_only`.
+
+The full declared settings schema is pinned in
+`crates/astrocyte-module/test-vectors/settings-declaration-v1/`.
 
 ## Served quota coverage and pricing
 

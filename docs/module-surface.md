@@ -1469,10 +1469,12 @@ without recording a card or event.
 Under `keep_going`, stale records still count when their period starts match.
 Under `stop`, a limited request with a positive estimate also refuses when this
 computer has not both published its totals and read the fleet totals within the
-last 60 seconds. This refusal reports the most specific applicable limit and
-its fleet counted amount without filing a card or recording a crossing event.
+last 60 seconds. This refusal reports the most specific applicable limit, its
+fleet counted amount and `limit.reason: "totals_unsynced"`, without filing a
+card or recording a crossing event. An omitted reason means `limit_reached`.
 The age of another computer's record does not decide whether this computer is
-synced. Until the fleet transport is available, `stop` remains unsynced.
+synced. Without the hub, local totals remain available; only `stop` degrades
+health for an unsynced fleet connection.
 
 A zero estimate always allows and never creates a card or crossing event,
 even over a limit or before the first reconciliation. It replays an existing
@@ -1508,17 +1510,18 @@ these three operations.
   `synced_at_ms` is the last full sync time (the older of the last successful
   publish and read), or null when either has never succeeded. `computers` has
   entries with `computer`, `this`, `written_at_ms`, `stale`, `limits_match`, and
-  `in_period`. The local entry's `written_at_ms` is null until it publishes.
-  An entry is stale after five minutes. `limits_match` compares the settings
-  fingerprints; `in_period` means both day and month starts match. An old day
-  stops contributing even when the month still matches and contributes.
+  an optional `name` from Connected Devices. The local entry's `written_at_ms`
+  is null until it publishes. An entry is stale after five minutes.
+  `limits_match` compares the settings fingerprints.
   `overall` is a row; `alfonso`, `project` and `sign_in` map ids to rows. They
   cover configured limits and current-month spend, with sign-ins keyed by
   vault credential id. Each row has `day` and `month`, each with
   `priced_nanos`, `held_nanos`, `estimated_nanos`, `resets_at_ms`, `reached`
   and `limit_nanos` if set. Each period's amounts are fleet totals. Its
-  `by_computer` object maps contributing computer IDs to their priced, held
-  and estimated amounts, including this computer. If the daemon does not
+  `by_computer` object maps every computer counted for that period to its
+  priced, held and estimated amounts, including zeros and this computer. A
+  computer missing from a period did not count for that period: its day may
+  be absent while its month still matches and contributes. If the daemon does not
   supply the local machine ID, Astrocyte uses only local totals and leaves
   `computers` and `by_computer` empty. Alfonso periods also have `source` (`override`,
   `default` or `none`), and `alfonso_default` gives `day_nanos` and/or
@@ -1545,7 +1548,7 @@ these three operations.
 
 Synthetic frame bodies for these operations and the pushed report are in
 `crates/astrocyte-module/test-vectors/budget-owner-v1/`. Current fleet status
-and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1/`.
+and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1.1/`.
 
 ## 5. Calls astrocyte makes
 
@@ -1555,6 +1558,8 @@ and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v
 | insula (quota) | Attested `management_surface`, module `insula` | `usage.get` with empty params; `events_get` with `event_key` and `event_name: "quota_sampled"` | Invalid or missing event bodies owe a snapshot. A failed snapshot records the attempt and keeps the last windows. Capacity is advisory and never blocks spend. |
 | colliculus (media usage) | `management_surface`, module `colliculus` | `usage.read` pages and `usage.ack` after each committed page | Keep the committed cursor and retry. An absent module does not degrade health; transient route refusals (the module warming or reloading) defer the drain. `feed_not_admitted` means colliculus is not configured to let astrocyte read its usage feed; that won't fix itself, so it degrades health immediately. |
 | ckbus | Attested `management_surface`, module `ckbus` | `ckbus.credential`, `ckbus.credential_renew`, `ckbus.nonce_sign` | Retain per-tick insula polling and retry with exponential backoff (250 ms to 30 s). Never fail the module or change broker topology. |
+| ckbus (hub) | Attested `management_surface`, module `ckbus` | `ckbus.hub_credential`, `ckbus.hub_credential_renew`, `ckbus.nonce_sign` | Keep serving local spend and retain last known fleet records. |
+| Connected Devices | Local `management_surface`, module `callosum` | `callosum.identity_read` | Publish spend totals without a computer name. |
 | claustrum (credential vault) | Attested `management_surface`, module `claustrum` | `credential.list_scoped` and held `auth.watch_scoped`, with empty params | Startup never waits for the peer. Missing vault or grant changes no history or ledger plans, is logged on transition and is shown in `spend.subscription.report`. `unknown_method` on watch enables full-tick-only list polling. |
 | prefrontal, basal, magic-context | Attested `management_surface` of each publisher | `attribution.read` with optional opaque `after` and page `limit` | Keep the committed cursor and health unchanged on failure; retry at the next scheduled refresh, but back off per absent publisher from one minute up to ten minutes unless a bus wake arrives first. |
 | entorhinal | Attested `management_surface`, module `entorhinal` | `placement.read` with optional opaque `after` and page `limit` | The same optional-reader behavior as attribution publishers. |

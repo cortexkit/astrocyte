@@ -212,7 +212,7 @@ impl Published {
             at_limit: settings.at_limit,
             when_unreachable: settings.when_unreachable,
             synced_at_ms: self.fleet.synced_at_ms(),
-            computers: self.fleet.computers(periods, settings, now).collect(),
+            computers: self.fleet.computers(settings, now).collect(),
             overall: row(&Scope::Overall, Some(&settings.overall), None),
             alfonso_default,
             alfonso: BTreeMap::new(),

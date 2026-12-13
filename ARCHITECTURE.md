@@ -100,13 +100,18 @@ every two seconds (`FAST_LANE_INTERVAL`), a fast lane: BROCA and the harness
 readers except Goose tail only what changed. Fast cycles commit nothing when
 idle and never count as a drain. A summary backlog keeps rebuilding between ticks.
 
-The bus reader thread holds one ckbus credential, opened with the launch secret
+The bus reader thread holds a local ckbus credential, opened with the launch secret
 already given to the daemon. It reads insula's per-account quota notices from
 astrocyte's durable, fetches each body through `events_get`, checks its digest
 and acknowledges only after commit. A gap, new epoch, bad digest or missing body
 asks for a full `usage.get`, which also runs at least every ten minutes, and on
 every tick while events are not flowing. The same reader follows runners' live
 `step.finished.v1` events into the step feed, never into the ledger.
+On the same thread, a separate attested hub connection publishes local spend
+totals under the machine ID in the hub's spend totals bucket. It publishes at
+most once a second and refreshes unchanged totals within a minute. A KV watch
+feeds other computers' records into memory, with 30-second direct reads as a
+backstop. Spend verdicts never contact the hub.
 
 ## Pricing
 
@@ -202,13 +207,7 @@ Writes: `spend.event.ingest`, `spend.correction.ingest`,
 corrections: `spend.event.reprice`, `spend.basis.correct` and
 `spend.multiplier.recompute`.
 
-Astrocyte calls fusiform (`catalog.status`, `catalog.get`, `plan.prices`), insula
-(`usage.get`, `events_get`), colliculus (`usage.read`, `usage.ack`) and the ckbus
-credential operations. Claustrum supplies plan tiers through attested list-only
-reads and a held watch, never secret reads. Full ticks apply changes without
-restarting, protect hand-set plans and report missing prices or vault failures.
-The [module surface](docs/module-surface.md) is the
-contract.
+The [module surface](docs/module-surface.md) lists the peer calls.
 
 ## Health
 

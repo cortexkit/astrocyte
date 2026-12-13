@@ -10,6 +10,7 @@ use super::{admission::wire_amount, BudgetPeriods, SharedState};
 use crate::config::SpendLimits;
 
 mod record;
+mod sync;
 use record::{EncodeError, Record};
 
 const STALE_AFTER_MS: i64 = 5 * 60_000;
@@ -33,16 +34,18 @@ struct Received {
 struct Publication {
     written_at_ms: i64,
     published_at_ms: i64,
+    name: Option<String>,
 }
 
 #[derive(PartialEq, Eq, Serialize)]
 pub(super) struct ComputerStatus {
     computer: MachineId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     this: bool,
     written_at_ms: Option<i64>,
     stale: bool,
     limits_match: bool,
-    in_period: bool,
 }
 
 impl FleetTotals {
@@ -108,7 +111,6 @@ impl FleetTotals {
 
     pub(super) fn computers(
         &self,
-        periods: BudgetPeriods,
         settings: &SpendLimits,
         now: i64,
     ) -> impl Iterator<Item = ComputerStatus> + '_ {
@@ -120,23 +122,25 @@ impl FleetTotals {
                 let written_at_ms = self.published.as_ref().map(|record| record.written_at_ms);
                 ComputerStatus {
                     computer: computer.clone(),
+                    name: self
+                        .published
+                        .as_ref()
+                        .and_then(|record| record.name.clone()),
                     this: true,
                     written_at_ms,
                     stale: written_at_ms.is_some_and(stale),
                     limits_match: true,
-                    in_period: true,
                 }
             })
             .chain(self.remotes.values().map(move |received| {
                 let record = &received.record;
                 ComputerStatus {
                     computer: record.computer.clone(),
+                    name: record.name.clone(),
                     this: false,
                     written_at_ms: Some(record.written_at_ms),
                     stale: stale(record.written_at_ms),
                     limits_match: record.limits_fingerprint == fingerprint,
-                    in_period: record.day_start_ms == periods.day.start_ms
-                        && record.month_start_ms == periods.month.start_ms,
                 }
             }))
     }
@@ -160,13 +164,17 @@ impl FleetTotals {
     ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
         self.remotes.iter().filter_map(move |(computer, received)| {
             let record = &received.record;
-            let scope = record.scopes.get(key)?;
+            let scope = record.scopes.get(key);
             let spend = match period {
-                Period::Day if record.day_start_ms == periods.day.start_ms => scope.day,
-                Period::Month if record.month_start_ms == periods.month.start_ms => scope.month,
-                _ => None,
-            }?;
-            Some((computer, spend))
+                Period::Day if record.day_start_ms == periods.day.start_ms => {
+                    scope.and_then(|scope| scope.day)
+                }
+                Period::Month if record.month_start_ms == periods.month.start_ms => {
+                    scope.and_then(|scope| scope.month)
+                }
+                _ => return None,
+            };
+            Some((computer, spend.unwrap_or_default()))
         })
     }
 
@@ -302,6 +310,41 @@ pub(super) fn configured_scopes(settings: &SpendLimits, scopes: &mut BTreeSet<Sc
 }
 
 impl SharedState {
+    fn fleet_computer(&self) -> Option<MachineId> {
+        self.0
+            .budget
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fleet
+            .own()
+            .cloned()
+    }
+
+    fn reset_fleet_hub(&self) {
+        let mut published = self
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        published.fleet.remotes.clear();
+        published.fleet.published = None;
+        published.fleet.read_at_ms = None;
+    }
+
+    pub(crate) fn fleet_sync_degraded(&self, settings: &SpendLimits, now: i64) -> bool {
+        settings.when_unreachable == crate::config::WhenUnreachable::Stop
+            && !self
+                .0
+                .budget
+                .published
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .fleet
+                .synced(now)
+    }
+
     /// Use the canonical machine ID from the supervisor, never a caller's route facts.
     pub fn identify_budget_computer(&self, computer: Option<MachineId>) {
         self.0
@@ -313,9 +356,25 @@ impl SharedState {
             .identify(computer);
     }
 
-    /// Build this computer's fleet record. No record is available until the
-    /// computer ID and a reconciliation for the current period are available.
-    pub fn fleet_totals_record(&self, now: i64) -> Result<Option<Vec<u8>>, String> {
+    #[cfg(test)]
+    pub(super) fn fleet_totals_record(
+        &self,
+        now: i64,
+        name: Option<String>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        match self.prepare_fleet_totals(now, name)? {
+            Some(record) => self.encode_fleet_totals(&record),
+            None => Ok(None),
+        }
+    }
+
+    /// No record is available until the computer ID and a reconciliation for
+    /// the current period are available.
+    fn prepare_fleet_totals(
+        &self,
+        now: i64,
+        name: Option<String>,
+    ) -> Result<Option<Record>, String> {
         let (settings, totals, reservations, zone, computer) = {
             let desired = self
                 .0
@@ -354,7 +413,16 @@ impl SharedState {
             reservations: &reservations,
             periods: totals.periods,
         };
-        match Record::build(computer.clone(), now, zone, &settings, &totals, &local) {
+        Record::build(computer, name, now, zone, &settings, &totals, &local)
+            .map(Some)
+            .map_err(|error| match error {
+                EncodeError::Invalid(reason) => reason,
+                EncodeError::Oversize => unreachable!("size is checked when encoding"),
+            })
+    }
+
+    fn encode_fleet_totals(&self, record: &Record) -> Result<Option<Vec<u8>>, String> {
+        match record.encode() {
             Ok(bytes) => Ok(Some(bytes)),
             Err(EncodeError::Oversize) => {
                 let mut published = self
@@ -363,7 +431,7 @@ impl SharedState {
                     .published
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if published.fleet.own() == Some(&computer) && !published.fleet.oversize {
+                if published.fleet.own() == Some(&record.computer) && !published.fleet.oversize {
                     published.fleet.oversize = true;
                     tracing::warn!("Spend totals exceed the 64 KiB fleet record limit; this computer is unsynced");
                 }
@@ -400,7 +468,12 @@ impl SharedState {
     }
 
     /// Acknowledge a successful write of this computer's record to the bucket.
-    pub fn note_fleet_totals_published(&self, written_at_ms: i64, published_at_ms: i64) {
+    pub(super) fn note_fleet_totals_published(
+        &self,
+        written_at_ms: i64,
+        published_at_ms: i64,
+        name: Option<String>,
+    ) {
         let mut published = self
             .0
             .budget
@@ -412,13 +485,16 @@ impl SharedState {
             fleet.published = Some(Publication {
                 written_at_ms,
                 published_at_ms,
+                name,
             });
             fleet.oversize = false;
         }
+        drop(published);
+        self.sample_budget_watch(published_at_ms);
     }
 
     /// Acknowledge a successful read of the bucket, including an empty bucket.
-    pub fn note_fleet_totals_read(&self, read_at_ms: i64) {
+    pub(super) fn note_fleet_totals_read(&self, read_at_ms: i64) {
         let mut published = self
             .0
             .budget
@@ -428,5 +504,7 @@ impl SharedState {
         if published.fleet.own.is_some() {
             published.fleet.read_at_ms = Some(read_at_ms);
         }
+        drop(published);
+        self.sample_budget_watch(read_at_ms);
     }
 }

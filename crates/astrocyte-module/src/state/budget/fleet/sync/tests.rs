@@ -1,0 +1,406 @@
+use super::*;
+use crate::ops::{dispatch_with_clock, OP_LIMITS_STATUS, OP_VERDICT};
+use crate::quota_events::tests::NatsServer;
+use crate::state::test_state;
+use cortexkit_bus_naming::federation::{
+    hub_module_grant, module_deliver_prefix, spend_totals_bucket, BoxId, HubKind, HUB_API_PREFIX,
+};
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+
+const FIRST: &str = "00000000000000000000000000000001";
+const SECOND: &str = "00000000000000000000000000000002";
+const NOW: i64 = 1_767_355_200_000;
+const DOLLAR: u64 = 1_000_000_000;
+
+fn state(id: &str) -> SharedState {
+    let state = test_state();
+    state.identify_budget_computer(Some(MachineId::parse(id).unwrap()));
+    set_mode(&state, "keep_going");
+    state.reconcile_budget_in_utc_for_test(NOW);
+    state
+}
+
+fn set_mode(state: &SharedState, mode: &str) {
+    state.0.desired.write().unwrap().config.spend_limits =
+        serde_json::from_value(json!({"overall":{"day_usd":10},"when_unreachable":mode})).unwrap();
+}
+
+fn verdict(state: &SharedState, request: &str, dollars: u64, now: i64) -> Value {
+    dispatch_with_clock(
+        state,
+        OP_VERDICT,
+        json!({
+            "request_id":request, "kind":"model", "est_cost_nanos":dollars * DOLLAR
+        }),
+        || now,
+    )
+    .unwrap()
+}
+
+fn status(state: &SharedState, now: i64) -> Value {
+    dispatch_with_clock(state, OP_LIMITS_STATUS, json!({}), || now).unwrap()
+}
+
+async fn nats(server: &NatsServer, user: &str) -> jetstream::Context {
+    let inbox = BoxId::parse(user).map_or_else(
+        |_| "_INBOX".to_owned(),
+        |box_id| module_deliver_prefix(&box_id, "astrocyte").unwrap(),
+    );
+    let nats = timeout(Duration::from_secs(5), async {
+        loop {
+            let connection = async_nats::ConnectOptions::new()
+                .user_and_password(user.to_owned(), "fixture".into())
+                .custom_inbox_prefix(&inbox)
+                .connect(&server.url)
+                .await;
+            if let Ok(client) = connection {
+                break client;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("test NATS connection");
+    jetstream::with_domain(nats, "hub")
+}
+
+fn server_config() -> String {
+    let user = |id: &str| {
+        let grant = hub_module_grant(&BoxId::parse(id).unwrap(), "astrocyte").unwrap();
+        // This broker has a single account. It rewrites hub API subjects
+        // before checking permissions, so grant the mapped destinations here.
+        let kv_prefix = format!("{HUB_API_PREFIX}.$KV.");
+        let publish: Vec<_> = grant
+            .publish
+            .into_iter()
+            .map(|subject| {
+                if let Some(key) = subject.strip_prefix(&kv_prefix) {
+                    format!("$KV.{key}")
+                } else {
+                    subject.replacen(HUB_API_PREFIX, "$JS.API", 1)
+                }
+            })
+            .collect();
+        format!(
+            "{{user: {id:?}, password: fixture, permissions: {{publish: {}, subscribe: {}}}}}",
+            json!(publish),
+            json!(grant.subscribe)
+        )
+    };
+    format!("jetstream {{ domain: hub }}\nmappings {{ \"{HUB_API_PREFIX}.$KV.{SPEND_TOTALS_BUCKET}.>\": \"$KV.{SPEND_TOTALS_BUCKET}.>\" }}\nauthorization {{ users: [{{user: admin, password: fixture}}, {}, {}] }}",
+        user(FIRST), user(SECOND))
+}
+
+async fn receive_watch(state: &SharedState, reader: &mut Reader, watch: &mut kv::Watch, now: i64) {
+    for _ in 0..2 {
+        let entry = timeout(IO_TIMEOUT, watch.next())
+            .await
+            .expect("watch delivery")
+            .unwrap()
+            .unwrap();
+        reader.delivery(
+            state,
+            BucketItem::Put {
+                key: entry.key,
+                revision: entry.revision,
+                value: entry.value,
+            },
+            now,
+        );
+    }
+}
+
+#[tokio::test]
+async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spacing() {
+    let Some(server) = NatsServer::start_with_config(&server_config()) else {
+        return;
+    };
+    let admin = nats(&server, "admin").await;
+    let spec = spend_totals_bucket(HubKind::SelfHosted).backing_stream;
+    admin
+        .create_stream(jetstream::stream::Config {
+            name: spec.stream.name,
+            subjects: spec.stream.subjects,
+            max_messages_per_subject: 1,
+            max_bytes: i64::try_from(spec.stream.max_bytes).unwrap(),
+            max_message_size: spec.stream.max_message_size.unwrap(),
+            allow_direct: spec.allow_direct,
+            deny_delete: spec.deny_delete,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let all = admin.get_key_value(SPEND_TOTALS_BUCKET).await.unwrap();
+    let first = nats(&server, FIRST).await;
+    let second = nats(&server, SECOND).await;
+    let bucket_a = first.get_key_value(SPEND_TOTALS_BUCKET).await.unwrap();
+    let bucket_b = second.get_key_value(SPEND_TOTALS_BUCKET).await.unwrap();
+    let mut watch_a = bucket_a.watch_all().await.unwrap();
+    let mut watch_b = bucket_b.watch_all().await.unwrap();
+
+    let a = state(FIRST);
+    let b = state(SECOND);
+    for state in [&a, &b] {
+        assert!(verdict(state, "seed", 4, NOW)["hold_id"].is_string());
+        set_mode(state, "stop");
+        assert_eq!(
+            verdict(state, "before-sync", 1, NOW)["limit"]["reason"],
+            "totals_unsynced"
+        );
+    }
+    let mut writer_a = Publisher::default();
+    let mut writer_b = Publisher::default();
+    let mut reader_a = Reader::new(MachineId::parse(FIRST).unwrap());
+    let mut reader_b = Reader::new(MachineId::parse(SECOND).unwrap());
+    let base = Instant::now();
+    writer_a
+        .publish(&a, &bucket_a, Some("First".into()), || NOW, || base)
+        .await
+        .unwrap();
+    writer_b
+        .publish(&b, &bucket_b, None, || NOW, || base)
+        .await
+        .unwrap();
+    assert_eq!(
+        verdict(&a, "published-only", 1, NOW)["limit"]["reason"],
+        "totals_unsynced"
+    );
+    receive_watch(&a, &mut reader_a, &mut watch_a, NOW).await;
+    receive_watch(&b, &mut reader_b, &mut watch_b, NOW).await;
+
+    for state in [&a, &b] {
+        let reply = verdict(state, "crossing", 3, NOW);
+        assert_eq!(reply["decision"], "refuse");
+        assert_eq!(
+            reply["limit"]["spent_nanos"],
+            8 * DOLLAR,
+            "count the peer but not the own key"
+        );
+        assert!(reply["limit"].get("reason").is_none());
+        assert!(verdict(state, "fits", 1, NOW)["hold_id"].is_string());
+        assert_eq!(status(state, NOW)["synced_at_ms"], NOW);
+    }
+    let computers = status(&b, NOW)["computers"].clone();
+    assert_eq!(computers[1]["name"], "First");
+    assert!(computers[0].get("name").is_none());
+
+    let first_revision = all.entry(FIRST).await.unwrap().unwrap().revision;
+    let changed_revision = all.entry(SECOND).await.unwrap().unwrap().revision + 1;
+    for (ms, revision) in [
+        (500, first_revision),
+        (999, first_revision),
+        (1_000, changed_revision),
+        (1_999, changed_revision),
+    ] {
+        writer_a
+            .publish(
+                &a,
+                &bucket_a,
+                Some(format!("First at {ms}")),
+                || NOW + ms,
+                || base + Duration::from_millis(u64::try_from(ms).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            all.entry(FIRST).await.unwrap().unwrap().revision,
+            revision,
+            "sample at {ms} ms"
+        );
+    }
+    let unchanged = all.entry(FIRST).await.unwrap().unwrap().revision;
+    writer_a
+        .publish(
+            &a,
+            &bucket_a,
+            Some("First at 1000".into()),
+            || NOW + 2_000,
+            || base + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all.entry(FIRST).await.unwrap().unwrap().revision, unchanged);
+    writer_a
+        .publish(
+            &a,
+            &bucket_a,
+            Some("First at 1000".into()),
+            || NOW + 56_000,
+            || base + Duration::from_secs(56),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        all.entry(FIRST).await.unwrap().unwrap().revision,
+        unchanged + 1
+    );
+
+    // Drop the second publisher and both watches. The first computer uses direct
+    // reads instead, retaining the second record and its original write time.
+    drop((writer_b, watch_a, watch_b, bucket_b));
+    let stale_at = NOW + 5 * 60_000 + 1;
+    writer_a
+        .publish(
+            &a,
+            &bucket_a,
+            Some("First at 1000".into()),
+            || stale_at,
+            || base + Duration::from_secs(301),
+        )
+        .await
+        .unwrap();
+    reader_a.backstop(&a, &first, || stale_at).await;
+    let stale = status(&a, stale_at);
+    assert_eq!(stale["synced_at_ms"], stale_at);
+    assert_eq!(stale["computers"][1]["stale"], true);
+    assert_eq!(stale["computers"][1]["written_at_ms"], NOW);
+    assert_eq!(
+        stale["overall"]["day"]["by_computer"][SECOND]["held_nanos"],
+        4 * DOLLAR
+    );
+
+    for bytes in [b"bad".as_slice(), b"worse", b"bad"] {
+        all.put(SECOND, bytes.to_vec().into()).await.unwrap();
+        reader_a.direct_pass(&a, &first, || stale_at).await.unwrap();
+    }
+    assert_eq!(reader_a.warned.len(), 2);
+    assert_eq!(
+        status(&a, stale_at)["overall"]["day"]["by_computer"][SECOND]["held_nanos"],
+        4 * DOLLAR
+    );
+}
+
+#[test]
+fn budget_fleet_no_hub_serves_local_spend_and_only_stop_degrades_health() {
+    let state = state(FIRST);
+    // Isolate the fleet health rule from the unreconciled ingestion sources.
+    state
+        .with_conn(|conn| {
+            conn.execute("DELETE FROM source_runtime", [])
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    state.refresh_projection().unwrap();
+    let health = || state.public_projection().health(NOW);
+    assert!(verdict(&state, "local", 4, NOW)["hold_id"].is_string());
+    assert_eq!(
+        status(&state, NOW)["overall"]["day"]["by_computer"][FIRST]["held_nanos"],
+        4 * DOLLAR
+    );
+    assert_eq!(health().status.as_str(), "ok");
+    assert!(health().degraded_reason.is_none());
+
+    set_mode(&state, "stop");
+    assert_eq!(health().status.as_str(), "degraded");
+    assert_eq!(
+        health().degraded_reason.as_deref(),
+        Some("spend_totals_unsynced")
+    );
+    assert_eq!(
+        verdict(&state, "no-hub", 1, NOW)["limit"]["reason"],
+        "totals_unsynced"
+    );
+    assert_eq!(
+        status(&state, NOW)["overall"]["day"]["held_nanos"],
+        4 * DOLLAR
+    );
+}
+
+#[tokio::test]
+async fn budget_fleet_reads_callosum_name_and_omits_it_when_unavailable() {
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
+    use subc_transport::{auth::authenticate_server, write_frame};
+    use tokio::io::AsyncWriteExt;
+
+    const CORPUS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/identity-read-v1/"
+    );
+    let sums = std::fs::read(std::path::Path::new(CORPUS).join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&sums)),
+        "50ee9e957861feb66c7c16d2ffd3e9da08e63261a923cfde0fc6b86384724b41"
+    );
+    for line in std::str::from_utf8(&sums).unwrap().lines() {
+        let (digest, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(std::path::Path::new(CORPUS).join(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest, "{name}");
+    }
+    let cases: Value = serde_json::from_slice(
+        &std::fs::read(std::path::Path::new(CORPUS).join("cases.json")).unwrap(),
+    )
+    .unwrap();
+    let mut cases = cases["cases"].as_array().unwrap().clone().into_iter();
+    let (listener, path, connection) = crate::test_support::fake_daemon("fleet-identity", 43, 44);
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let fake = tokio::spawn(async move {
+        let mut refusals = 0;
+        let (mut stream, _) = timeout(IO_TIMEOUT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        authenticate_server(
+            &mut stream,
+            &connection.key,
+            &connection.daemon_id,
+            &connection.daemon_ver,
+            IO_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        loop {
+            let request = tokio::select! {
+                _ = &mut stopped => break,
+                request = crate::test_support::read_peer_request(&mut stream) => request.unwrap(),
+            };
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let (kind, reply) = if body["op"] == "route.open" {
+                (
+                    FrameType::Response,
+                    json!({"op":"route.open","route_channel":7,"route_epoch":1}),
+                )
+            } else if let Some(case) = cases.next() {
+                assert_eq!(body, case["request"]);
+                (FrameType::Response, json!({"result":case["reply"]}))
+            } else {
+                assert_eq!(body, json!({"method":"callosum.identity_read","params":{}}));
+                refusals += 1;
+                (
+                    FrameType::Error,
+                    json!({"code":"target_unavailable","message":"Connected Devices unavailable"}),
+                )
+            };
+            let frame = Frame::build(
+                kind,
+                Flags::new(false, Priority::Passive, false),
+                request.header.channel,
+                request.header.epoch,
+                request.header.corr,
+                serde_json::to_vec(&reply).unwrap(),
+            )
+            .unwrap();
+            write_frame(&mut stream, &frame).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+        assert!(cases.next().is_none());
+        assert_eq!(refusals, 1);
+    });
+    let access = PeerAccess::Fixture(path.clone());
+    let mut consumer = None;
+    let state = state(FIRST);
+    for expected in [Some("Studio Desk"), None, Some("Workshop Desk"), None] {
+        let name = account_name(&access, &mut consumer).await;
+        let bytes = state.fleet_totals_record(NOW, name).unwrap().unwrap();
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            record.get("name"),
+            expected.map(|name| json!(name)).as_ref()
+        );
+    }
+    stop.send(()).unwrap();
+    timeout(IO_TIMEOUT, fake).await.unwrap().unwrap();
+    std::fs::remove_file(path).unwrap();
+}

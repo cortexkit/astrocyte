@@ -1,0 +1,42 @@
+{
+  "cases": [
+    {
+      "name": "with_account_name",
+      "reply": {
+        "account_name": "Studio Desk",
+        "ed25519_pubkey_hex": "0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0",
+        "fingerprint_hex": "8faeadd8c23bc1ef227b41daafb525ba",
+        "x25519_pubkey_hex": "5fef13fc76023a9ee6ded987b6aa93958cdc2097ef9fc845d5319c9ca100d35e"
+      },
+      "request": {
+        "method": "callosum.identity_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "without_account_name",
+      "reply": {
+        "ed25519_pubkey_hex": "0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0",
+        "fingerprint_hex": "8faeadd8c23bc1ef227b41daafb525ba",
+        "x25519_pubkey_hex": "5fef13fc76023a9ee6ded987b6aa93958cdc2097ef9fc845d5319c9ca100d35e"
+      },
+      "request": {
+        "method": "callosum.identity_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "after_rename",
+      "reply": {
+        "account_name": "Workshop Desk",
+        "ed25519_pubkey_hex": "0d7550754e0800a5d237eef5826035766b9b3e5a15868a940ab289958788e3b0",
+        "fingerprint_hex": "8faeadd8c23bc1ef227b41daafb525ba",
+        "x25519_pubkey_hex": "5fef13fc76023a9ee6ded987b6aa93958cdc2097ef9fc845d5319c9ca100d35e"
+      },
+      "request": {
+        "method": "callosum.identity_read",
+        "params": {}
+      }
+    }
+  ]
+}

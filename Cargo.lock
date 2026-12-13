@@ -71,6 +71,7 @@ dependencies = [
  "async-nats",
  "base64",
  "chrono",
+ "cortexkit-bus-client",
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
  "cortexkit-bus-trait",
@@ -286,10 +287,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
-name = "cortexkit-bus-naming"
-version = "0.5.12"
+name = "cortexkit-bus-client"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35ae32f0ae5cc48f967fea3a0cc71c027c660a551c68d343631c8c71a348c5cb"
+checksum = "de77a544e3a2f6e20b545a7ec8c02402723d8c4c4404330637a5191a1ddf61bf"
+dependencies = [
+ "async-nats",
+ "async-trait",
+ "base64",
+ "bytes",
+ "cortexkit-bus-naming",
+ "cortexkit-bus-nats",
+ "cortexkit-bus-trait",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "subc-client-rs",
+ "subc-protocol 0.40.0",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cortexkit-bus-naming"
+version = "0.5.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7cd91481b174448a08f874896ccb17be10c10615ba13428ae871f82023160bc"
 
 [[package]]
 name = "cortexkit-bus-nats"
@@ -381,9 +405,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-budget"
-version = "0.1.1"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b057c3d3ba1ad04101896b5796ae59fc69709add0db1886c9b890b5a9d2131e"
+checksum = "fbd0828cd1099c3d12fc1e95f5c9a24d3162c1bc0d60e90923695923b2bd727e"
 dependencies = [
  "serde",
  "serde_json",

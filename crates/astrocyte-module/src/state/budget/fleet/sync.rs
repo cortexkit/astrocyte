@@ -1,0 +1,337 @@
+use std::collections::BTreeSet;
+use std::future::pending;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_nats::jetstream::{self, kv, stream::DirectGetErrorKind};
+use cortexkit_bus_client::{BucketItem, BusClientOptions, Error as BusError, HubClient};
+use cortexkit_bus_naming::federation::{SPEND_TOTALS_BUCKET, SPEND_TOTALS_STREAM};
+use futures_util::TryStreamExt;
+use sha2::{Digest, Sha256};
+use subc_client_rs::SubcConsumer;
+use subc_protocol::{MachineId, RouteTarget};
+use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
+
+use super::{Record, SharedState};
+use crate::peer_exchange::{self, PeerAccess};
+use crate::state::now_ms;
+
+#[cfg(test)]
+mod tests;
+
+const PUT_SPACING: Duration = Duration::from_secs(1);
+// Leave time for the identity read, server acknowledgement and watch delivery
+// before the 60-second sync window closes on an otherwise idle computer.
+const HEARTBEAT: Duration = Duration::from_secs(55);
+const READ_BACKSTOP: Duration = Duration::from_secs(30);
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const NAME_TIMEOUT: Duration = Duration::from_millis(250);
+
+impl SharedState {
+    pub(crate) async fn sync_fleet_totals(&self) -> ! {
+        // The bus thread starts before the daemon accepts registration. Wait
+        // for its canonical machine ID and the SDK's attested consumer route.
+        let (own, access, opts) = loop {
+            if let (Some(own), Some(bus), Some(access)) = (
+                self.fleet_computer(),
+                self.quota_bus().access(),
+                self.peer_access(),
+            ) {
+                let Ok(mut opts) = BusClientOptions::new(bus.module_id) else {
+                    pending::<()>().await;
+                    unreachable!("pending fleet credential setup never completes");
+                };
+                opts.request_timeout = IO_TIMEOUT;
+                opts.startup_grace = IO_TIMEOUT;
+                break (own, access, opts);
+            }
+            sleep(Duration::from_millis(100)).await;
+        };
+        let mut writer = Publisher::default();
+        let mut reader = Reader::new(own.clone());
+        let mut last_hub = None;
+        let mut report_unavailable = true;
+        loop {
+            if let Ok(hub) = connect(&access, &own, &opts).await {
+                report_unavailable = true;
+                let mut changes = hub.connection_changes();
+                loop {
+                    if let Some(hub_id) = hub.hub().map(|reference| reference.id().to_owned()) {
+                        if last_hub
+                            .as_ref()
+                            .is_some_and(|previous| previous != &hub_id)
+                        {
+                            self.reset_fleet_hub();
+                            reader = Reader::new(own.clone());
+                        }
+                        last_hub = Some(hub_id);
+                    }
+                    // A replacement may need a fresh seed even if nothing changed locally.
+                    writer.last_record = None;
+                    let sync = async {
+                        if let Ok(js) = hub.jetstream() {
+                            tokio::join!(
+                                writer.run(self, &js, &access),
+                                reader.run(self, &hub, &js),
+                            );
+                        } else {
+                            pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        change = changes.changed() => if change.is_err() { break; },
+                        () = sync => unreachable!("fleet sync loops run until disconnected"),
+                    }
+                }
+            }
+            if report_unavailable {
+                tracing::info!("Spend totals hub unavailable; retaining last known fleet totals");
+                report_unavailable = false;
+            }
+            sleep(READ_BACKSTOP).await;
+        }
+    }
+}
+
+async fn connect(
+    access: &PeerAccess,
+    own: &MachineId,
+    opts: &BusClientOptions,
+) -> Result<HubClient, ()> {
+    let daemon = Arc::new(access.connect(IO_TIMEOUT).await.map_err(|_| ())?);
+    let hub = HubClient::connect(daemon, opts.clone())
+        .await
+        .map_err(|_| ())?;
+    if hub
+        .box_id()
+        .as_ref()
+        .is_none_or(|id| id.as_str() != own.as_str())
+    {
+        return Err(());
+    }
+    Ok(hub)
+}
+
+async fn account_name(access: &PeerAccess, consumer: &mut Option<SubcConsumer>) -> Option<String> {
+    let reply = peer_exchange::read_peer(
+        access,
+        consumer,
+        RouteTarget::ManagementSurface {
+            module_id: "callosum".into(),
+        },
+        "fleet-spend-totals",
+        br#"{"method":"callosum.identity_read","params":{}}"#.to_vec(),
+        Instant::now() + NAME_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let reply: serde_json::Value = serde_json::from_slice(&reply).ok()?;
+    reply
+        .get("result")?
+        .get("account_name")?
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+#[derive(Default)]
+struct Publisher {
+    last_attempt: Option<Instant>,
+    last_record: Option<(Instant, Record)>,
+}
+
+impl Publisher {
+    async fn run(&mut self, state: &SharedState, js: &jetstream::Context, access: &PeerAccess) {
+        let mut consumer = None;
+        let mut report_bucket_unavailable = true;
+        loop {
+            if let Ok(Ok(bucket)) = timeout(IO_TIMEOUT, js.get_key_value(SPEND_TOTALS_BUCKET)).await
+            {
+                report_bucket_unavailable = true;
+                loop {
+                    let started = Instant::now();
+                    let name = account_name(access, &mut consumer).await;
+                    if self
+                        .publish(state, &bucket, name, now_ms, Instant::now)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let next = self.last_attempt.map_or(started, |last| started.max(last));
+                    sleep_until(next + PUT_SPACING).await;
+                }
+            }
+            if report_bucket_unavailable {
+                tracing::info!(
+                    "Spend totals bucket unavailable; retaining last known fleet totals"
+                );
+                report_bucket_unavailable = false;
+            }
+            sleep(READ_BACKSTOP).await;
+        }
+    }
+
+    async fn publish(
+        &mut self,
+        state: &SharedState,
+        bucket: &kv::Store,
+        name: Option<String>,
+        now: impl Fn() -> i64,
+        time: impl Fn() -> Instant,
+    ) -> Result<(), ()> {
+        let record = match state.prepare_fleet_totals(now(), name) {
+            Ok(Some(record)) => record,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                tracing::debug!(%error, "Could not prepare spend totals record");
+                return Ok(());
+            }
+        };
+        let at = time();
+        if self
+            .last_attempt
+            .is_some_and(|last| at.duration_since(last) < PUT_SPACING)
+            || self.last_record.as_ref().is_some_and(|(last, prior)| {
+                at.duration_since(*last) < HEARTBEAT && record.same_content(prior)
+            })
+        {
+            return Ok(());
+        }
+        let Ok(Some(bytes)) = state.encode_fleet_totals(&record) else {
+            return Ok(());
+        };
+        let at = time();
+        self.last_attempt = Some(at);
+        timeout(
+            IO_TIMEOUT,
+            bucket.put(record.computer.as_str(), bytes.into()),
+        )
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+        state.note_fleet_totals_published(record.written_at_ms, now(), record.name.clone());
+        self.last_record = Some((at, record));
+        Ok(())
+    }
+}
+
+struct Reader {
+    own: MachineId,
+    warned: BTreeSet<(String, [u8; 32])>,
+}
+
+impl Reader {
+    fn new(own: MachineId) -> Self {
+        Self {
+            own,
+            warned: BTreeSet::new(),
+        }
+    }
+
+    async fn run(&mut self, state: &SharedState, hub: &HubClient, js: &jetstream::Context) {
+        loop {
+            let retry_at = Instant::now() + READ_BACKSTOP;
+            if let Ok(Ok(mut watch)) =
+                timeout(IO_TIMEOUT, hub.watch_bucket(SPEND_TOTALS_BUCKET)).await
+            {
+                let mut check_at = Instant::now() + READ_BACKSTOP;
+                loop {
+                    let item = timeout_at(check_at, watch.next()).await;
+                    check_at = Instant::now() + READ_BACKSTOP;
+                    match item {
+                        Ok(Ok(item)) => self.delivery(state, item, now_ms()),
+                        Ok(Err(BusError::BucketReset { .. })) => continue,
+                        Ok(Err(_)) => break,
+                        // The watch can be silently recovering. Check the bucket
+                        // without waiting for either a peer write or a rebind.
+                        Err(_) => self.backstop(state, js, now_ms).await,
+                    }
+                }
+            }
+            self.backstop(state, js, now_ms).await;
+            sleep_until(retry_at).await;
+        }
+    }
+
+    fn delivery(&mut self, state: &SharedState, item: BucketItem, now: i64) {
+        if let BucketItem::Put { key, value, .. } = item {
+            self.accept(state, &key, &value, now);
+        }
+        // The caught-up marker also covers an empty bucket. Receiving our
+        // own write proves the watch is alive, but cannot add to our spend.
+        state.note_fleet_totals_read(now);
+    }
+
+    fn accept(&mut self, state: &SharedState, key: &str, bytes: &[u8], now: i64) {
+        if key == self.own.as_str() {
+            return;
+        }
+        let result = MachineId::parse(key)
+            .map_err(|_| "invalid fleet totals bucket key".to_owned())
+            .and_then(|id| state.receive_fleet_totals(&id, bytes, now));
+        if let Err(error) = result {
+            if self
+                .warned
+                .insert((key.to_owned(), Sha256::digest(bytes).into()))
+            {
+                tracing::warn!(%key, %error, "Ignored invalid fleet spend totals record");
+            }
+        }
+    }
+
+    async fn backstop(
+        &mut self,
+        state: &SharedState,
+        js: &jetstream::Context,
+        now: impl Fn() -> i64,
+    ) {
+        if matches!(
+            timeout(IO_TIMEOUT, self.direct_pass(state, js, &now)).await,
+            Ok(Ok(()))
+        ) {
+            state.note_fleet_totals_read(now());
+        }
+    }
+
+    async fn direct_pass(
+        &mut self,
+        state: &SharedState,
+        js: &jetstream::Context,
+        now: impl Fn() -> i64,
+    ) -> Result<(), ()> {
+        // List subjects through stream info, not a second consumer. Direct
+        // gets can still work when the server cannot open a KV watch.
+        let prefix = format!("$KV.{SPEND_TOTALS_BUCKET}.");
+        let stream = js.get_stream(SPEND_TOTALS_STREAM).await.map_err(|_| ())?;
+        let own_subject = format!("{prefix}{}", self.own.as_str());
+        let mut records = stream
+            .info_with_subjects(format!("{prefix}>"))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+            .try_filter(|(subject, _)| std::future::ready(subject != &own_subject))
+            .map_ok(|(subject, _)| async {
+                match stream.direct_get_last_for_subject(subject.clone()).await {
+                    Ok(message) if message.subject.as_str() == subject => {
+                        Ok(Some((subject, message.payload)))
+                    }
+                    Err(error) if error.kind() == DirectGetErrorKind::NotFound => Ok(None),
+                    _ => Err(()),
+                }
+            })
+            .try_buffer_unordered(16);
+        while let Some(record) = records.try_next().await? {
+            if let Some((subject, bytes)) = record {
+                self.accept(
+                    state,
+                    subject.strip_prefix(&prefix).ok_or(())?,
+                    &bytes,
+                    now(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
