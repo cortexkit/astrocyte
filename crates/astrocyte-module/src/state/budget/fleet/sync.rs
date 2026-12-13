@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::future::pending;
+use std::future::{pending, Future};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ const HEARTBEAT: Duration = Duration::from_secs(55);
 const READ_BACKSTOP: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const NAME_TIMEOUT: Duration = Duration::from_millis(250);
+const NAME_MAX_AGE: Duration = Duration::from_secs(55);
 
 impl SharedState {
     pub(crate) async fn sync_fleet_totals(&self) -> ! {
@@ -139,6 +140,7 @@ async fn account_name(access: &PeerAccess, consumer: &mut Option<SubcConsumer>) 
 struct Publisher {
     last_attempt: Option<Instant>,
     last_record: Option<(Instant, Record)>,
+    last_name_read: Option<(Instant, Option<String>)>,
 }
 
 impl Publisher {
@@ -151,9 +153,14 @@ impl Publisher {
                 report_bucket_unavailable = true;
                 loop {
                     let started = Instant::now();
-                    let name = account_name(access, &mut consumer).await;
                     if self
-                        .publish(state, &bucket, name, now_ms, Instant::now)
+                        .publish(
+                            state,
+                            &bucket,
+                            account_name(access, &mut consumer),
+                            now_ms,
+                            Instant::now,
+                        )
                         .await
                         .is_err()
                     {
@@ -177,11 +184,11 @@ impl Publisher {
         &mut self,
         state: &SharedState,
         bucket: &kv::Store,
-        name: Option<String>,
+        read_name: impl Future<Output = Option<String>>,
         now: impl Fn() -> i64,
         time: impl Fn() -> Instant,
     ) -> Result<(), ()> {
-        let record = match state.prepare_fleet_totals(now(), name) {
+        let mut record = match state.prepare_fleet_totals(now(), None) {
             Ok(Some(record)) => record,
             Ok(None) => return Ok(()),
             Err(error) => {
@@ -194,11 +201,25 @@ impl Publisher {
             .last_attempt
             .is_some_and(|last| at.duration_since(last) < PUT_SPACING)
             || self.last_record.as_ref().is_some_and(|(last, prior)| {
-                at.duration_since(*last) < HEARTBEAT && record.same_content(prior)
+                at.duration_since(*last) < HEARTBEAT && record.same_totals(prior)
             })
         {
             return Ok(());
         }
+        // Cache a missing name too, so changes in local spend do not trigger
+        // repeated reads when Connected Devices cannot supply a name.
+        if self
+            .last_name_read
+            .as_ref()
+            .is_none_or(|(last, _)| at.duration_since(*last) >= NAME_MAX_AGE)
+        {
+            let name = read_name.await;
+            self.last_name_read = Some((time(), name));
+        }
+        record.name = self
+            .last_name_read
+            .as_ref()
+            .and_then(|(_, name)| name.clone());
         let Ok(Some(bytes)) = state.encode_fleet_totals(&record) else {
             return Ok(());
         };

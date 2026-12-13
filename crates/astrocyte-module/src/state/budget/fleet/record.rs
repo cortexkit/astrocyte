@@ -185,10 +185,9 @@ impl Record {
         Ok(record)
     }
 
-    pub(super) fn same_content(&self, other: &Self) -> bool {
+    pub(super) fn same_totals(&self, other: &Self) -> bool {
         self.v == other.v
             && self.computer == other.computer
-            && self.name == other.name
             && self.time_zone == other.time_zone
             && self.day_start_ms == other.day_start_ms
             && self.month_start_ms == other.month_start_ms

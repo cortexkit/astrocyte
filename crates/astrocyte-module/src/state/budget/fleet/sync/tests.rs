@@ -111,12 +111,8 @@ async fn receive_watch(state: &SharedState, reader: &mut Reader, watch: &mut kv:
     }
 }
 
-#[tokio::test]
-async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spacing() {
-    let Some(server) = NatsServer::start_with_config(&server_config()) else {
-        return;
-    };
-    let admin = nats(&server, "admin").await;
+async fn provision_bucket(server: &NatsServer) -> kv::Store {
+    let admin = nats(server, "admin").await;
     let spec = spend_totals_bucket(HubKind::SelfHosted).backing_stream;
     admin
         .create_stream(jetstream::stream::Config {
@@ -131,7 +127,15 @@ async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spaci
         })
         .await
         .unwrap();
-    let all = admin.get_key_value(SPEND_TOTALS_BUCKET).await.unwrap();
+    admin.get_key_value(SPEND_TOTALS_BUCKET).await.unwrap()
+}
+
+#[tokio::test]
+async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spacing() {
+    let Some(server) = NatsServer::start_with_config(&server_config()) else {
+        return;
+    };
+    let all = provision_bucket(&server).await;
     let first = nats(&server, FIRST).await;
     let second = nats(&server, SECOND).await;
     let bucket_a = first.get_key_value(SPEND_TOTALS_BUCKET).await.unwrap();
@@ -155,11 +159,17 @@ async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spaci
     let mut reader_b = Reader::new(MachineId::parse(SECOND).unwrap());
     let base = Instant::now();
     writer_a
-        .publish(&a, &bucket_a, Some("First".into()), || NOW, || base)
+        .publish(
+            &a,
+            &bucket_a,
+            async { Some("First".into()) },
+            || NOW,
+            || base,
+        )
         .await
         .unwrap();
     writer_b
-        .publish(&b, &bucket_b, None, || NOW, || base)
+        .publish(&b, &bucket_b, async { None }, || NOW, || base)
         .await
         .unwrap();
     assert_eq!(
@@ -197,7 +207,7 @@ async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spaci
             .publish(
                 &a,
                 &bucket_a,
-                Some(format!("First at {ms}")),
+                async { Some("First".into()) },
                 || NOW + ms,
                 || base + Duration::from_millis(u64::try_from(ms).unwrap()),
             )
@@ -208,33 +218,27 @@ async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spaci
             revision,
             "sample at {ms} ms"
         );
+        if ms == 1_000 {
+            assert!(verdict(&a, "fits-again", 1, NOW + ms)["hold_id"].is_string());
+        }
     }
-    let unchanged = all.entry(FIRST).await.unwrap().unwrap().revision;
-    writer_a
-        .publish(
-            &a,
-            &bucket_a,
-            Some("First at 1000".into()),
-            || NOW + 2_000,
-            || base + Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-    assert_eq!(all.entry(FIRST).await.unwrap().unwrap().revision, unchanged);
-    writer_a
-        .publish(
-            &a,
-            &bucket_a,
-            Some("First at 1000".into()),
-            || NOW + 56_000,
-            || base + Duration::from_secs(56),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        all.entry(FIRST).await.unwrap().unwrap().revision,
-        unchanged + 1
-    );
+    for (seconds, revision) in [
+        (2, changed_revision + 1),
+        (3, changed_revision + 1),
+        (57, changed_revision + 2),
+    ] {
+        writer_a
+            .publish(
+                &a,
+                &bucket_a,
+                async { Some("First".into()) },
+                || NOW + i64::try_from(seconds).unwrap() * 1_000,
+                || base + Duration::from_secs(seconds),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.entry(FIRST).await.unwrap().unwrap().revision, revision);
+    }
 
     // Drop the second publisher and both watches. The first computer uses direct
     // reads instead, retaining the second record and its original write time.
@@ -244,7 +248,7 @@ async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spaci
         .publish(
             &a,
             &bucket_a,
-            Some("First at 1000".into()),
+            async { Some("First".into()) },
             || stale_at,
             || base + Duration::from_secs(301),
         )
@@ -306,6 +310,72 @@ fn budget_fleet_no_hub_serves_local_spend_and_only_stop_degrades_health() {
         status(&state, NOW)["overall"]["day"]["held_nanos"],
         4 * DOLLAR
     );
+}
+
+#[tokio::test]
+async fn budget_fleet_idle_publisher_reads_name_only_for_due_puts() {
+    let Some(server) = NatsServer::start_with_config(&server_config()) else {
+        return;
+    };
+    let bucket = provision_bucket(&server).await;
+    let state = state(FIRST);
+    let mut publisher = Publisher::default();
+    let base = Instant::now();
+    let reads = std::cell::Cell::new(0);
+    let mut written_at = NOW;
+    for (seconds, add_spend, expected_reads, put) in [
+        (0, false, 1, true),
+        (1, false, 1, false),
+        (2, false, 1, false),
+        (3, false, 1, false),
+        (4, false, 1, false),
+        (5, false, 1, false),
+        (6, true, 1, true),
+        (55, false, 1, false),
+        (56, true, 2, true),
+        (57, true, 2, true),
+        (112, false, 3, true),
+    ] {
+        let now = NOW + i64::try_from(seconds).unwrap() * 1_000;
+        if add_spend {
+            assert!(verdict(&state, &format!("spend-{seconds}"), 1, now)["hold_id"].is_string());
+        }
+        publisher
+            .publish(
+                &state,
+                &bucket,
+                async {
+                    reads.set(reads.get() + 1);
+                    match reads.get() {
+                        1 => Some("First".into()),
+                        2 => None,
+                        _ => Some("Renamed".into()),
+                    }
+                },
+                || now,
+                || base + Duration::from_secs(seconds),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reads.get(), expected_reads, "name reads at {seconds}s");
+        if put {
+            written_at = now;
+        }
+        let entry = bucket.entry(FIRST).await.unwrap().unwrap();
+        let record = Record::decode(&entry.value).unwrap();
+        assert_eq!(
+            record.written_at_ms, written_at,
+            "stored record at {seconds}s"
+        );
+        assert_eq!(
+            record.name.as_deref(),
+            match expected_reads {
+                1 => Some("First"),
+                2 => None,
+                _ => Some("Renamed"),
+            }
+        );
+    }
 }
 
 #[tokio::test]

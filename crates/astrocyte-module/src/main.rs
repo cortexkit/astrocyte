@@ -1569,10 +1569,10 @@ fn self_signal_declarations() -> Vec<SelfSignalDeclaration> {
         name: "astrocyte-callosum-spend-totals-name".to_string(),
         kind: SelfSignalKind::Poller,
         effect: SelfSignalEffect::Observe,
-        anchored_to: SignalAnchor::FixedInterval,
-        cadence: Some(SignalCadence::Literal { interval_ms: 1_000 }),
+        anchored_to: SignalAnchor::Event { event: "fleet_totals_publish".to_string() },
+        cadence: None,
         domain: Some("callosum".to_string()),
-        note: Some("callosum.identity_read supplies the optional computer name when preparing a fleet totals publication; failures do not block publishing.".to_string()),
+        note: Some("callosum.identity_read supplies the optional computer name before a fleet totals publication. The bus reader reuses the result for up to 55 seconds; failures do not block publishing.".to_string()),
     });
     {
         // Rate lookups are reads (Observe) driven by events, not by a clock,
@@ -2759,6 +2759,16 @@ mod tests {
         assert_eq!(status["anchored_to"], "fixed_interval");
         assert_eq!(status["domain"], "fusiform");
         assert!(status["note"].as_str().unwrap().contains("catalog.status"));
+        let name_read = signals
+            .iter()
+            .find(|signal| signal["name"] == "astrocyte-callosum-spend-totals-name")
+            .unwrap();
+        assert_eq!(name_read["domain"], "callosum");
+        assert_eq!(
+            name_read["anchored_to"],
+            json!({"event": {"event": "fleet_totals_publish"}})
+        );
+        assert!(name_read.get("cadence").is_none());
     }
 
     #[test]
