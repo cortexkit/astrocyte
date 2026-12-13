@@ -26,7 +26,9 @@ pub fn ckdev_binary() -> PathBuf {
     BINARY.get_or_init(publish_ckdev_binary).clone()
 }
 
-fn publish_ckdev_binary() -> PathBuf {
+/// Makes the copy without the per-process cache. Only the test of concurrent
+/// copying calls it directly.
+pub fn publish_ckdev_binary() -> PathBuf {
     use sha2::{Digest, Sha256};
     let source = Path::new(env!("CARGO_BIN_EXE_ck-astrocyte"));
     let digest = Sha256::digest(std::fs::read(source).unwrap());
