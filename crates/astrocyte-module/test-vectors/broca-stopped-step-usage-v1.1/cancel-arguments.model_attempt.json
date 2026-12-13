@@ -1,0 +1,44 @@
+{
+  "kind": "model_attempt",
+  "fact_id": "67200fc2ce54591b40f7ea3e5366930280370b5892c08e57016da4f842a714e6",
+  "run_id": "r1",
+  "session": {
+    "project_root": "/synthetic/stopped",
+    "harness": "synthetic-harness",
+    "session": "synthetic-session"
+  },
+  "step_id": 1,
+  "attempt": 0,
+  "attempt_id": "69bbb3e7a17d25fd75c3fe8337823422",
+  "outcome": "cancelled",
+  "http_status": 200,
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-6",
+  "usage_by_model": [
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "usage": {
+        "input_tokens": 102,
+        "output_tokens": 4
+      },
+      "segment_fact_id": "3b8ae5cddb9a737ba604301a3786dc3699b3e8b07e1cd46b8f6fecc651724ed4"
+    }
+  ],
+  "estimated": [
+    "output_tokens",
+    "input_tokens"
+  ],
+  "reasoning_included_in_output": true,
+  "requested_service_tier": "standard",
+  "content_received": true,
+  "response_bytes": 454,
+  "auth_selection": "oauth:anthropic:acct-1",
+  "resolved_credential_id": "vault-credential-1",
+  "account_ref": "acct-1",
+  "charge_basis": "subscription_included",
+  "charge_basis_mapping_version": 4,
+  "charge_basis_overrides": "none",
+  "sent_at_ms": 1797146353466,
+  "recorded_at_ms": 1797146353528
+}

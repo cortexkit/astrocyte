@@ -1,0 +1,31 @@
+{
+  "auth_selection": "oauth:anthropic:acct-1",
+  "run_id": "r1",
+  "state": "cancelled",
+  "usage": {
+    "by_model": [
+      {
+        "estimated": [
+          "output_tokens",
+          "input_tokens"
+        ],
+        "input_tokens": 102,
+        "model": "claude-sonnet-4-6",
+        "output_tokens": 2,
+        "provider": "anthropic",
+        "steps": 0,
+        "stopped_steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "estimated": [
+      "output_tokens",
+      "input_tokens"
+    ],
+    "input_tokens": 102,
+    "output_tokens": 2,
+    "steps": 0,
+    "stopped_steps": 1,
+    "unreported_steps": 0
+  }
+}

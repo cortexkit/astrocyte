@@ -1,0 +1,26 @@
+{
+  "kind": "StepEnd",
+  "run_id": "r1",
+  "step_id": 1,
+  "usage": {
+    "input_tokens": 102,
+    "output_tokens": 4
+  },
+  "finish_reason": null,
+  "retries_used": 0,
+  "service_tier_used": null,
+  "speed_used": null,
+  "call_count": 0,
+  "fallback": null,
+  "hooks": null,
+  "budget_finalize": null,
+  "total_usage": null,
+  "stop_met": null,
+  "limiting_stop_met": null,
+  "by_model": [],
+  "estimated": [
+    "output_tokens",
+    "input_tokens"
+  ],
+  "stopped": true
+}

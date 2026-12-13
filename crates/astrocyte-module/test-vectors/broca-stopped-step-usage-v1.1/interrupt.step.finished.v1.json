@@ -1,0 +1,23 @@
+{
+  "runner": "broca",
+  "session_ref": "15a63517c051fae4e2178c3e86b34dd6",
+  "log_incarnation": "9e4cb015cd4ed067ec192a742f8e35cc",
+  "seq": 7,
+  "run_id": "r1",
+  "step_id": "1",
+  "attempt": 1,
+  "terminal_status": "interrupted",
+  "attempt_id": "a98793d37faf066d23e7147324cc113a",
+  "harness": "synthetic-harness",
+  "session": "synthetic-session",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-6",
+  "warm_up": false,
+  "view_version": 0,
+  "tools_digest": "ccfe04d72e811b9df1491c5db237026401eed0f0df3cc8510fc7c8d2488ccebe",
+  "system_digest": "24750773cd82923add2464f94635ca483fc9879ce23bc3757a68c2f24d72eaf8",
+  "input_tokens": 31,
+  "cached_input_tokens": 9,
+  "started_at_ms": 1797146353466,
+  "finished_at_ms": 1797146353490
+}

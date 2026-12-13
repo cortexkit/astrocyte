@@ -1,0 +1,44 @@
+{
+  "auth_selection": "oauth:anthropic:acct-1",
+  "final_message": {
+    "mid": "gd07e150de935cf07.6",
+    "ordinal": 2,
+    "text": "hello world"
+  },
+  "finish": "stop",
+  "run_id": "r1",
+  "state": "completed",
+  "usage": {
+    "by_model": [
+      {
+        "estimated": [
+          "input_tokens"
+        ],
+        "input_tokens": 122,
+        "model": "claude-sonnet-4-6",
+        "output_tokens": 3,
+        "provider": "anthropic",
+        "steps": 1,
+        "stopped_steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "estimated": [
+      "input_tokens"
+    ],
+    "generation": [
+      {
+        "first_to_last_content_ms": 0,
+        "model": "claude-sonnet-4-6",
+        "model_calls": 1,
+        "output_tokens": 3,
+        "sent_to_last_content_ms": 1
+      }
+    ],
+    "input_tokens": 122,
+    "output_tokens": 3,
+    "steps": 1,
+    "stopped_steps": 1,
+    "unreported_steps": 0
+  }
+}

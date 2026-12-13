@@ -1,6 +1,6 @@
 use super::*;
 
-const VECTORS: &str = "test-vectors/broca-stopped-step-usage-v1";
+const VECTORS: &str = "test-vectors/broca-stopped-step-usage-v1.1";
 
 fn sample(name: &str) -> Vec<u8> {
     std::fs::read(
@@ -15,15 +15,10 @@ fn captured_attempt(name: &str) -> Value {
     serde_json::from_slice(&sample(name)).unwrap()
 }
 
-fn transport_attempt(mut fact: Value) -> Value {
-    // The pinned captures omit the required auth stamp. Only the test
-    // transport supplies it; the production decoder still requires it.
-    fact["auth_selection"] = json!("synthetic-transport-credential");
-    fact
-}
-
 fn append_attempt(path: &Path, sequence: i64, fact: Value) {
-    let fact = transport_attempt(fact);
+    // The v1.1 captures already carry the required `auth_selection`
+    // (`oauth:anthropic:acct-1`), so the test replays them verbatim; the
+    // production decoder still requires it.
     add_segment(
         path,
         sequence,
@@ -32,31 +27,38 @@ fn append_attempt(path: &Path, sequence: i64, fact: Value) {
     );
 }
 
-fn interrupt_attempt() -> Value {
-    // BROCA supplied the interrupt step but no matching fact. Use the same
-    // reported counts and identity in a synthetic attempt with no estimates.
-    let step = captured_attempt("interrupt.step.finished.v1.json");
-    let mut fact = captured_attempt("cancel-text.model_attempt.json");
-    fact.as_object_mut().unwrap().remove("estimated");
-    fact["fact_id"] = json!("synthetic-interrupt-attempt");
-    fact["attempt_id"] = step["attempt_id"].clone();
-    fact["outcome"] = json!("interrupted");
-    fact["content_received"] = json!(false);
-    fact["response_bytes"] = json!(0);
-    fact["recorded_at_ms"] = step["finished_at_ms"].clone();
-    fact["sent_at_ms"] = step["started_at_ms"].clone();
-    fact["usage_by_model"][0]["segment_fact_id"] = json!("synthetic-interrupt-segment");
-    fact["usage_by_model"][0]["usage"] = json!({
-        "input_tokens": step["input_tokens"],
-        "cached_input_tokens": step["cached_input_tokens"],
-    });
-    fact
+fn declare_subscription(state: &SharedState) {
+    // The v1.1 captures bill to a subscription. Price against an active plan
+    // for account `acct-1` without changing the producer bytes.
+    state
+        .ordered_write(|tx| {
+            astrocyte_core::subscription::set_subscription_in_tx(
+                tx,
+                &astrocyte_core::subscription::SetSubscriptionRequest {
+                    account_ref: "acct-1".into(),
+                    provider: "anthropic".into(),
+                    plan_name: "replay-plan".into(),
+                    recurring_cost_minor: 2_000,
+                    currency: "USD".into(),
+                    amount_exponent: 2,
+                    period: astrocyte_core::subscription::SubscriptionPeriod::Month,
+                    effective_from: 0,
+                },
+                None,
+            )
+            .map_err(|error| error.message())?;
+            Ok(((), true))
+        })
+        .unwrap();
 }
 
 #[test]
 fn broca_stopped_attempt_samples_keep_estimates_and_price_present_counters() {
     type Reading = (&'static str, i64, bool);
     type Sample = (&'static str, Value, &'static [Reading]);
+    let interrupt = captured_attempt("interrupt.model_attempt.json");
+    let step: Value = serde_json::from_slice(&sample("interrupt.step.finished.v1.json")).unwrap();
+    assert_eq!(interrupt["attempt_id"], step["attempt_id"]);
     let samples: [Sample; 5] = [
         (
             "cancel-arguments.model_attempt.json",
@@ -74,8 +76,8 @@ fn broca_stopped_attempt_samples_keep_estimates_and_price_present_counters() {
             &[("input", 102, true)],
         ),
         (
-            "synthetic interrupt attempt",
-            interrupt_attempt(),
+            "interrupt.model_attempt.json",
+            interrupt,
             &[("cache_read", 9, false), ("input", 31, false)],
         ),
         (
@@ -85,11 +87,13 @@ fn broca_stopped_attempt_samples_keep_estimates_and_price_present_counters() {
         ),
     ];
     for (name, fact, expected) in samples {
+        assert_eq!(fact["auth_selection"], "oauth:anthropic:acct-1", "{name}");
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("run-index.db");
         create_store(&path, "stopped-attempt", 1);
         append_attempt(&path, 1, fact);
         let state = test_state();
+        declare_subscription(&state);
         drain(&state, &path);
         assert!(set_aside_rows(&state).is_empty(), "{name}");
         assert_eq!(count(&state, "broca_attempt_detail"), 1, "{name}");
@@ -109,11 +113,8 @@ fn broca_stopped_attempt_samples_keep_estimates_and_price_present_counters() {
                 estimated.then_some(&Value::Bool(true)),
                 "{name}: {role}"
             );
-            assert_eq!(
-                row["charges"][0]["charge_nanos"],
-                quantity * 1_000,
-                "{name}: {role}"
-            );
+            assert_eq!(row["charges"][0]["outcome"], "covered", "{name}: {role}");
+            assert_eq!(row["charges"][0]["charge_nanos"], 0, "{name}: {role}");
         }
         assert_eq!(
             read_rows(
@@ -136,7 +137,7 @@ fn completed_attempt() -> Value {
     assert_eq!(reader, writer);
     assert_eq!(
         format!("{:x}", Sha256::digest(&writer)),
-        "ef279d66425468f21c0c2856618e05a9ae8845a30315b3c9b4f2e9fe69d6457c"
+        "d558fa860e43b2c57293a7a04131dd059ef5dcd990573182403e4255c1b9a464"
     );
     let canonical: Value = serde_json::from_slice(&writer).unwrap();
     serde_json::from_str(canonical["model_attempt"].as_str().unwrap()).unwrap()
@@ -179,7 +180,7 @@ fn broca_stopped_attempt_exact_redelivery_is_a_noop_but_changed_marks_quarantine
     export
         .execute(
             "UPDATE export_facts SET segment_json=?1",
-            [transport_attempt(fact).to_string()],
+            [fact.to_string()],
         )
         .unwrap();
     assert_eq!(replay().quarantined_redeliveries, 1);
