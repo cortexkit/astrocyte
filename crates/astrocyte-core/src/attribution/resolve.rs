@@ -10,15 +10,17 @@
 //! connected to it through session aliases, and under each fact's computed
 //! `session_ref`. `thalamus-harness` and `thalamus` name the same runner.
 use super::{
-    normalized_runner, sql, Attribution, Subject, VALID_CORRECTION, VALID_PLACEMENT_CORRECTION,
+    job, normalized_runner, sql, Attribution, JobKey, Subject, VALID_CORRECTION,
+    VALID_PLACEMENT_CORRECTION,
 };
 use crate::broca::ScopeStamp;
+use crate::execution::Input;
 use cortexkit_role_llm_runner::{session_ref, SessionIdentity};
 use rusqlite::{params, Connection, Row};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-const COLUMNS: &str = "f.fact_id,f.alfonso,f.parent_kind,f.parent_runner,f.parent_harness,f.parent_session,f.parent_run_id,f.parent_flow_id,f.workload,f.project_id,f.effective_from_ms,f.recorded_at_ms,f.supersedes";
+const COLUMNS: &str = "f.fact_id,f.alfonso,f.parent_kind,f.parent_runner,f.parent_harness,f.parent_session,f.parent_run_id,f.parent_flow_id,f.workload,f.project_id,f.effective_from_ms,f.recorded_at_ms,f.supersedes,f.task";
 
 pub(super) fn group_sql() -> String {
     format!("SELECT {COLUMNS} FROM attribution_fact f INDEXED BY attribution_fact_session WHERE f.subject_kind='session' AND f.subject_runner=?1 AND f.subject_session=?2 AND f.subject_harness=?3 AND {VALID_CORRECTION}")
@@ -56,6 +58,7 @@ struct Candidate {
     effective_from_ms: i64,
     recorded_at_ms: i64,
     supersedes: Option<String>,
+    task: Option<String>,
 }
 impl Candidate {
     fn order(&self) -> (i64, i64, &str) {
@@ -98,6 +101,7 @@ impl Candidate {
             effective_from_ms: row.get(10)?,
             recorded_at_ms: row.get(11)?,
             supersedes: text(12)?,
+            task: text(13)?,
         })
     }
 }
@@ -122,12 +126,36 @@ struct Placement {
 
 type Pair = (String, String);
 
+/// A Model Runner run, or a session identified by its session ref or stored name.
+pub enum MemberSubject<'a> {
+    Run(&'a str),
+    Session { runner: &'a str, name: &'a str },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MemberAttribution {
+    pub attribution: Attribution,
+    pub job: Option<JobKey>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct JobAttribution {
+    pub fact_id: String,
+    pub recorded_at_ms: i64,
+    pub last_activity_ms: i64,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+    pub status: Option<String>,
+    pub title: Option<String>,
+    pub attribution: Attribution,
+}
+
 /// Answers are kept for the life of one summary build, valuation build or
 /// report. Within that life the attribution revision check discards a build
 /// whose hour gained evidence, so memoized answers never outlive a change
 /// that matters to them.
 #[derive(Default)]
-pub(crate) struct Resolver {
+pub struct Resolver {
     winners: Vec<Candidate>,
     parents: HashMap<usize, Option<String>>,
     /// Session subject (runner as stored, harness, session) to its winner.
@@ -141,6 +169,8 @@ pub(crate) struct Resolver {
     runs: HashMap<String, Option<usize>>,
     flows: HashMap<String, Option<usize>>,
     placements: HashMap<String, Arc<[Placement]>>,
+    execution_inputs: Option<BTreeSet<Input>>,
+    include_call_task: bool,
 }
 
 impl Attribution {
@@ -165,6 +195,138 @@ impl Attribution {
 }
 
 impl Resolver {
+    pub(crate) fn for_execution() -> Self {
+        Self {
+            execution_inputs: Some(BTreeSet::new()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_runs_calls() -> Self {
+        Self {
+            include_call_task: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn into_execution_inputs(self) -> BTreeSet<Input> {
+        self.execution_inputs.unwrap_or_default()
+    }
+
+    fn execution_input(&mut self, source: &str, name: &str) {
+        if let Some(inputs) = &mut self.execution_inputs {
+            inputs.insert(Input::new(source, name));
+        }
+    }
+
+    /// Resolve just this member's fact. Execution membership and per-field
+    /// fallback use run and session evidence separately.
+    pub fn execution_member(
+        &mut self,
+        conn: &Connection,
+        subject: MemberSubject<'_>,
+        at: i64,
+    ) -> Result<Option<MemberAttribution>, String> {
+        let id = match subject {
+            MemberSubject::Run(run) => self.run(conn, run)?,
+            MemberSubject::Session { runner, name } => self.session(conn, runner, name)?,
+        };
+        let Some(id) = id else { return Ok(None) };
+        self.execution_fact(conn, id, at).map(Some)
+    }
+
+    fn execution_fact(
+        &mut self,
+        conn: &Connection,
+        id: usize,
+        at: i64,
+    ) -> Result<MemberAttribution, String> {
+        let job = job::member_link(conn, &self.winners[id].fact_id)?;
+        let mut attribution = self.publisher_attribution(conn, id, Some(at))?;
+        attribution.task = self.winners[id].task.clone();
+        Ok(MemberAttribution { attribution, job })
+    }
+
+    /// A payer row carries the harness's native session, which can differ
+    /// from the runner's bound reference. Try declared aliases before deriving
+    /// a reference from the native label and never match that label as a run.
+    pub(crate) fn execution_payer_session(
+        &mut self,
+        conn: &Connection,
+        harness: &str,
+        host: &str,
+        at: i64,
+    ) -> Result<(String, Option<MemberAttribution>), String> {
+        let runner = "thalamus";
+        let aliases = self.component(conn, runner, host)?;
+        let mut names = aliases
+            .iter()
+            .filter(|name| name.as_str() != host)
+            .peekable();
+        if let Some(inputs) = &mut self.execution_inputs {
+            inputs.extend(aliases.iter().map(|name| Input::session(runner, name)));
+        }
+        let declared = names.peek().map(|name| (*name).clone());
+        let mut best = None;
+        let mut best_name = None;
+        for name in names {
+            let found = self.name(conn, runner, name)?;
+            let newer = self.newer(best, found);
+            if newer != best {
+                best = newer;
+                best_name = Some(name.clone());
+            }
+        }
+        if let Some((id, name)) = best.zip(best_name) {
+            return Ok((name, Some(self.execution_fact(conn, id, at)?)));
+        }
+        let native = subject_ref("thalamus-harness", harness, host);
+        for name in [&native, &subject_ref(runner, harness, host)] {
+            if let Some(fact) =
+                self.execution_member(conn, MemberSubject::Session { runner, name }, at)?
+            {
+                return Ok((name.clone(), Some(fact)));
+            }
+        }
+        let single_declared = declared.filter(|_| aliases.len() == 2);
+        Ok((single_declared.unwrap_or(native), None))
+    }
+
+    pub fn execution_job(
+        &mut self,
+        conn: &Connection,
+        key: &JobKey,
+        at: i64,
+    ) -> Result<Option<JobAttribution>, String> {
+        let Some(fact) = job::head(conn, key)? else {
+            return Ok(None);
+        };
+        let parent_alfonso = match fact.parent.as_ref() {
+            Some(parent) => self
+                .subject(conn, parent)?
+                .and_then(|id| self.winners[id].alfonso.clone()),
+            None => None,
+        };
+        let workspace = self.workspace(conn, fact.project_id.as_deref(), Some(at))?;
+        Ok(Some(JobAttribution {
+            fact_id: fact.fact_id,
+            recorded_at_ms: fact.recorded_at_ms,
+            last_activity_ms: job::last_activity(conn, key)?,
+            started_at_ms: fact.started_at_ms,
+            ended_at_ms: fact.ended_at_ms,
+            status: fact.status,
+            title: fact.title,
+            attribution: Attribution {
+                alfonso: fact.alfonso,
+                parent_alfonso,
+                workload: Some(fact.workload),
+                task: fact.task,
+                project_id: fact.project_id,
+                workspace,
+            },
+        }))
+    }
+
     pub(crate) fn resolve(
         &mut self,
         conn: &Connection,
@@ -235,6 +397,7 @@ impl Resolver {
                 workload: Some(workload.into()),
                 project_id,
                 workspace,
+                task: None,
             },
             false,
         ))
@@ -250,6 +413,7 @@ impl Resolver {
         let fact = &self.winners[id];
         let project_id = fact.project_id.clone();
         let (alfonso, workload) = (fact.alfonso.clone(), fact.workload.clone());
+        let task = self.include_call_task.then(|| fact.task.clone()).flatten();
         let workspace = self.workspace(conn, project_id.as_deref(), at)?;
         Ok(Attribution {
             alfonso,
@@ -257,6 +421,8 @@ impl Resolver {
             workload: Some(workload),
             project_id,
             workspace,
+            // Explore keeps its existing grouping; only Runs filters ledger calls by task.
+            task,
         })
     }
 
@@ -268,6 +434,7 @@ impl Resolver {
     ) -> Result<Option<String>, String> {
         Ok(match (project_id, at) {
             (Some(project), Some(at)) => {
+                self.execution_input("project", project);
                 let placements = self.placements(conn, project)?;
                 let through =
                     placements.partition_point(|placement| placement.effective_from_ms <= at);
@@ -343,6 +510,9 @@ impl Resolver {
         }
         let mut best = None;
         for name in self.component(conn, runner, session)?.iter() {
+            if let Some(inputs) = &mut self.execution_inputs {
+                inputs.insert(Input::session(runner, name));
+            }
             let found = self.name(conn, runner, name)?;
             best = self.newer(best, found);
         }
@@ -455,13 +625,14 @@ impl Resolver {
     /// A run is found by its id alone. Should two run harnesses ever share an
     /// id, the greatest harness with a winner answers, as it always has.
     fn run(&mut self, conn: &Connection, run_id: &str) -> Result<Option<usize>, String> {
+        self.execution_input("run", run_id);
         if let Some(known) = self.runs.get(run_id) {
             return Ok(*known);
         }
         let mut statement = sql(conn.prepare_cached(&run_sql()))?;
         let mut harnesses: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
         let rows = sql(statement.query_map([run_id], |row| {
-            Ok((row.get::<_, String>(13)?, Candidate::read(row)?))
+            Ok((row.get::<_, String>(14)?, Candidate::read(row)?))
         }))?;
         for row in rows {
             let (harness, candidate) = sql(row)?;
@@ -474,6 +645,7 @@ impl Resolver {
     }
 
     fn flow(&mut self, conn: &Connection, flow_id: &str) -> Result<Option<usize>, String> {
+        self.execution_input("flow", flow_id);
         if let Some(known) = self.flows.get(flow_id) {
             return Ok(*known);
         }

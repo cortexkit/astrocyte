@@ -1,0 +1,184 @@
+{
+  "result": {
+    "facts": [
+      {
+        "alfonso": null,
+        "effective_from_ms": 100,
+        "fact_id": "attr:fixture:1",
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 100,
+        "seq": 1,
+        "started_at_ms": 100,
+        "subject": {
+          "id": "bg_worker_first",
+          "job_kind": "worker",
+          "kind": "job"
+        },
+        "supersedes": null,
+        "task": "prefrontal.mason",
+        "title": "Retry a fixture task",
+        "workload": "mason"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 101,
+        "fact_id": "attr:fixture:2",
+        "job": {
+          "id": "bg_worker_first",
+          "kind": "worker"
+        },
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 101,
+        "seq": 2,
+        "subject": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:bg_worker_first"
+        },
+        "supersedes": null,
+        "task": "prefrontal.mason",
+        "workload": "mason"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 103,
+        "fact_id": "attr:fixture:3",
+        "job": {
+          "id": "bg_worker_first",
+          "kind": "worker"
+        },
+        "parent": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:bg_worker_first"
+        },
+        "project_id": null,
+        "recorded_at_ms": 103,
+        "seq": 3,
+        "subject": {
+          "harness": "broca",
+          "kind": "run",
+          "run_id": "run_worker_first"
+        },
+        "supersedes": null,
+        "task": "prefrontal.mason",
+        "workload": "mason"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 110,
+        "ended_at_ms": 110,
+        "fact_id": "attr:fixture:4",
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 110,
+        "seq": 4,
+        "started_at_ms": 100,
+        "status": "failed",
+        "subject": {
+          "id": "bg_worker_first",
+          "job_kind": "worker",
+          "kind": "job"
+        },
+        "supersedes": "attr:fixture:1",
+        "task": "prefrontal.mason",
+        "title": "Retry a fixture task",
+        "workload": "mason"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 120,
+        "fact_id": "attr:fixture:5",
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 120,
+        "seq": 5,
+        "started_at_ms": 120,
+        "subject": {
+          "id": "bg_worker_retry",
+          "job_kind": "worker",
+          "kind": "job"
+        },
+        "supersedes": null,
+        "task": "prefrontal.mason",
+        "title": "Retry a fixture task",
+        "workload": "mason"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 121,
+        "fact_id": "attr:fixture:6",
+        "job": {
+          "id": "bg_worker_retry",
+          "kind": "worker"
+        },
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 121,
+        "seq": 6,
+        "subject": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:bg_worker_retry"
+        },
+        "supersedes": null,
+        "task": "prefrontal.mason",
+        "workload": "mason"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 123,
+        "fact_id": "attr:fixture:7",
+        "job": {
+          "id": "bg_worker_retry",
+          "kind": "worker"
+        },
+        "parent": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:bg_worker_retry"
+        },
+        "project_id": null,
+        "recorded_at_ms": 123,
+        "seq": 7,
+        "subject": {
+          "harness": "broca",
+          "kind": "run",
+          "run_id": "run_worker_retry"
+        },
+        "supersedes": null,
+        "task": "prefrontal.mason",
+        "workload": "mason"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 130,
+        "ended_at_ms": 130,
+        "fact_id": "attr:fixture:8",
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 130,
+        "seq": 8,
+        "started_at_ms": 120,
+        "status": "succeeded",
+        "subject": {
+          "id": "bg_worker_retry",
+          "job_kind": "worker",
+          "kind": "job"
+        },
+        "supersedes": "attr:fixture:5",
+        "task": "prefrontal.mason",
+        "title": "Retry a fixture task",
+        "workload": "mason"
+      }
+    ],
+    "next": "8",
+    "through": 8
+  }
+}

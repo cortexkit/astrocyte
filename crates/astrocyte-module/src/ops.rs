@@ -60,6 +60,7 @@ pub const OP_MULTIPLIER_RECOMPUTE: &str = "spend.multiplier.recompute";
 pub const OP_CACHE_SESSIONS: &str = "usage.cache.sessions";
 pub const OP_CACHE_STEPS: &str = "usage.cache.steps";
 pub const OP_RUNS_LIST: &str = "usage.runs.list";
+pub const OP_RUNS_ROWS: &str = "usage.runs.rows";
 pub const OP_RUNS_DETAIL: &str = "usage.runs.detail";
 pub const OP_RUNS_SUBSCRIBE: &str = "usage.runs.subscribe";
 /// Recorded insula quota readings per account and window, bucketed by UTC
@@ -124,7 +125,7 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 31] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 32] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
     OP_LIMITS_STATUS,
@@ -150,6 +151,7 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 31] = [
     OP_CACHE_SESSIONS,
     OP_CACHE_STEPS,
     OP_RUNS_LIST,
+    OP_RUNS_ROWS,
     OP_RUNS_DETAIL,
     OP_RUNS_SUBSCRIBE,
     OP_QUOTA_HISTORY,
@@ -161,7 +163,7 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 31] = [
 /// Reads admitted on a flow's route, shared by the manifest and serving checks.
 /// The live step feed and log watermark remain unavailable to flows, and the
 /// run reads still require a principal allowed by `step_feed::may_read_feed`.
-pub const FLOW_OPERATION_NAMES: [&str; 13] = [
+pub const FLOW_OPERATION_NAMES: [&str; 14] = [
     OP_LIMITS_STATUS,
     OP_REPORT,
     OP_SUBSCRIPTION_REPORT,
@@ -174,6 +176,7 @@ pub const FLOW_OPERATION_NAMES: [&str; 13] = [
     OP_CACHE_SESSIONS,
     OP_CACHE_STEPS,
     OP_RUNS_LIST,
+    OP_RUNS_ROWS,
     OP_RUNS_DETAIL,
 ];
 
@@ -425,18 +428,17 @@ fn operation_params_schema(name: &str) -> Value {
             &[],
             json!({"after": optional_string, "limit": optional_u32}),
         ),
-        OP_RUNS_LIST => closed_object(
-            &["from_ms", "to_ms"],
-            json!({"from_ms":i64_value,"to_ms":i64_value,"harness":optional_string,"limit":optional_u32,"after":optional_string}),
+        OP_RUNS_LIST => runs_list_params_schema(i64_value, optional_u32, string, optional_string),
+        OP_RUNS_ROWS => closed_object(
+            &["v", "keys", "from_ms", "to_ms"],
+            json!({"v":{"enum":[2]},"keys":{"type":"array","maxItems":200,"items":execution_key_schema()},
+                "from_ms":i64_value,"to_ms":i64_value,"where":runs_filters_schema(&string, &optional_string),
+                "include_unmanaged":{"type":"boolean"}}),
         ),
-        OP_RUNS_DETAIL => closed_object(
-            &["key"],
-            json!({"key":{"oneOf":[
-            closed_object(&["kind","harness","session"],json!({"kind":{"enum":["session"]},"harness":string,"session":string})),
-            closed_object(&["kind","harness","run_id"],json!({"kind":{"enum":["run"]},"harness":string,"run_id":string})),
-            closed_object(&["kind","harness","flow_id"],json!({"kind":{"enum":["flow"]},"harness":string,"flow_id":string}))
-        ]},"limit":optional_u32,"after":optional_string}),
-        ),
+        OP_RUNS_DETAIL => {
+            runs_detail_params_schema(i64_value, optional_u32, string, optional_string)
+        }
+        OP_RUNS_SUBSCRIBE => closed_object(&[], json!({"v":{"enum":[1,2]}})),
         OP_QUOTA_HISTORY => closed_object(
             &["from_ms", "to_ms", "grain"],
             json!({
@@ -446,9 +448,7 @@ fn operation_params_schema(name: &str) -> Value {
                 "quota_providers": {"type": ["array", "null"], "items": string},
             }),
         ),
-        OP_WATERMARK_GET | OP_RUNS_SUBSCRIBE | OP_LIMITS_STATUS | OP_LIMITS_SUBSCRIBE => {
-            closed_object(&[], json!({}))
-        }
+        OP_WATERMARK_GET | OP_LIMITS_STATUS | OP_LIMITS_SUBSCRIBE => closed_object(&[], json!({})),
         other => unreachable!("operation {other} is served without a params schema"),
     }
 }
@@ -462,6 +462,98 @@ fn closed_object(required: &[&str], properties: Value) -> Value {
         "required": required,
         "properties": properties,
     })
+}
+
+fn runs_filters_schema(string: &Value, optional_string: &Value) -> Value {
+    closed_object(
+        &[],
+        json!({
+            "workspace":{"type":"array","items":optional_string},
+            "project_id":{"type":"array","items":optional_string},
+            "alfonso":{"type":"array","items":optional_string},
+            "status":{"type":"array","items":{"enum":["running","unknown","succeeded","stopped","failed","completed_unclassified"]}},
+            "work":{"type":"array","items":closed_object(&["workload"],json!({"workload":string,"task":string}))},
+            "runner":{"type":"array","items":closed_object(&["runner"],json!({"runner":{"enum":["broca","thalamus"]},"harness":string}))}
+        }),
+    )
+}
+
+fn execution_key_schema() -> Value {
+    let text = json!({"type":"string","minLength":1});
+    let key = |kind, id| {
+        closed_object(
+            &["computer", "kind", "id"],
+            json!({"computer":text,"kind":{"enum":[kind]},"id":id}),
+        )
+    };
+    let run = |runner, field| {
+        closed_object(
+            &["runner", field],
+            json!({"runner":{"enum":[runner]},(field):text}),
+        )
+    };
+    json!({"oneOf":[
+        key("job", closed_object(&["job_kind","id"], json!({"job_kind":{"enum":["worker","seat","sidekick"]},"id":text}))),
+        key("run", json!({"oneOf":[run("broca", "run_id"), run("thalamus", "turn_id")]}))
+    ]})
+}
+
+fn runs_detail_params_schema(
+    i64_value: Value,
+    optional_u32: Value,
+    string: Value,
+    optional_string: Value,
+) -> Value {
+    let v1 = closed_object(
+        &["key"],
+        json!({"v":{"enum":[1]},"key":{"oneOf":[
+        closed_object(&["kind","harness","session"],json!({"kind":{"enum":["session"]},"harness":string,"session":string})),
+        closed_object(&["kind","harness","run_id"],json!({"kind":{"enum":["run"]},"harness":string,"run_id":string})),
+        closed_object(&["kind","harness","flow_id"],json!({"kind":{"enum":["flow"]},"harness":string,"flow_id":string}))
+    ]},"limit":optional_u32,"after":optional_string}),
+    );
+    let common = json!({"v":{"enum":[2]},"key":execution_key_schema(),
+        "limit":{"type":["integer","null"],"minimum":1,"maximum":200},"after":optional_string});
+    let mut ranged = common.clone();
+    ranged["from_ms"] = i64_value.clone();
+    ranged["to_ms"] = i64_value;
+    let mut schema = closed_object(
+        &["key"],
+        json!({"v":{"enum":[1,2]},"key":{"type":"object"},
+        "limit":optional_u32,"after":optional_string,"from_ms":ranged["from_ms"],"to_ms":ranged["to_ms"]}),
+    );
+    schema["oneOf"] = json!([
+        v1,
+        closed_object(&["v", "key"], common),
+        closed_object(&["v", "key", "from_ms", "to_ms"], ranged)
+    ]);
+    schema
+}
+
+fn runs_list_params_schema(
+    i64_value: Value,
+    optional_u32: Value,
+    string: Value,
+    optional_string: Value,
+) -> Value {
+    let properties = json!({"v":{"enum":[1,2]},"from_ms":i64_value,"to_ms":i64_value,
+    "harness":optional_string,"limit":optional_u32,"after":optional_string,
+    "include_unmanaged":{"type":"boolean"},"where":runs_filters_schema(&string, &optional_string)});
+    let variant = |version, required: &[&str], excluded: &[&str]| {
+        let mut properties = properties.as_object().unwrap().clone();
+        for field in excluded {
+            properties.remove(*field);
+        }
+        properties.insert("v".into(), json!({"enum":[version]}));
+        closed_object(required, Value::Object(properties))
+    };
+    let variants = json!([
+        variant(1, &["from_ms", "to_ms"], &["where", "include_unmanaged"]),
+        variant(2, &["v", "from_ms", "to_ms"], &["harness"])
+    ]);
+    let mut schema = closed_object(&["from_ms", "to_ms"], properties);
+    schema["oneOf"] = variants;
+    schema
 }
 
 fn correction_ingest_schema() -> Value {
@@ -491,7 +583,24 @@ fn map_runs_error(error: astrocyte_core::runs::Error) -> (String, String) {
         astrocyte_core::runs::Error::Store(error) => map_report_error(error),
     }
 }
-fn op_runs_list(state: &SharedState, params: Value) -> OpResult {
+fn runs_v2(params: &mut Value) -> Result<bool, (String, String)> {
+    match params.get("v").map(Value::as_u64) {
+        None => Ok(false),
+        Some(Some(1)) => {
+            params.as_object_mut().unwrap().remove("v");
+            Ok(false)
+        }
+        Some(Some(2)) => Ok(true),
+        _ => Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
+            "invalid_request",
+        ))),
+    }
+}
+
+fn op_runs_list(state: &SharedState, mut params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+    if runs_v2(&mut params)? {
+        return op_runs_list_v2(state, params, clock());
+    }
     let request = serde_json::from_value(params)
         .map_err(|e| ("malformed".into(), format!("runs list params: {e}")))?;
     read_value(state, |conn| {
@@ -500,7 +609,71 @@ fn op_runs_list(state: &SharedState, params: Value) -> OpResult {
             .map_err(map_runs_error)
     })
 }
-fn op_runs_detail(state: &SharedState, params: Value) -> OpResult {
+
+fn op_runs_list_v2(state: &SharedState, params: Value, now: i64) -> OpResult {
+    let request = serde_json::from_value(params).map_err(|e| {
+        (
+            "invalid_request".into(),
+            format!("runs list v2 params: {e}"),
+        )
+    })?;
+    let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
+    let computer = state.attested_computer();
+    read_value(state, |conn| {
+        astrocyte_core::execution::read::list_cached(
+            conn,
+            &request,
+            computer.as_deref(),
+            status,
+            now,
+            state.runs_totals(),
+        )
+        .map(|reply| json!(reply))
+        .map_err(map_runs_error)
+    })
+}
+fn op_runs_rows(state: &SharedState, params: Value, now: i64) -> OpResult {
+    let request = serde_json::from_value(params)
+        .map_err(|e| ("invalid_request".into(), format!("runs rows params: {e}")))?;
+    let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
+    let computer = state.attested_computer();
+    read_value(state, |conn| {
+        astrocyte_core::execution::read::rows(
+            conn,
+            &request,
+            computer.as_deref(),
+            status,
+            now,
+            state.runs_totals(),
+        )
+        .map(|reply| json!(reply))
+        .map_err(map_runs_error)
+    })
+}
+
+fn op_runs_detail(state: &SharedState, mut params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+    if runs_v2(&mut params)? {
+        let request = serde_json::from_value(params).map_err(|e| {
+            (
+                "invalid_request".into(),
+                format!("runs detail v2 params: {e}"),
+            )
+        })?;
+        let now = clock();
+        let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
+        let computer = state.attested_computer();
+        return read_value(state, |conn| {
+            astrocyte_core::execution::read::detail(
+                conn,
+                &request,
+                computer.as_deref(),
+                status,
+                now,
+            )
+            .map(|reply| json!(reply))
+            .map_err(map_runs_error)
+        });
+    }
     let request = serde_json::from_value(params)
         .map_err(|e| ("malformed".into(), format!("runs detail params: {e}")))?;
     read_value(state, |conn| {
@@ -545,8 +718,9 @@ pub(crate) fn dispatch_with_clock(
         OP_MULTIPLIER_RECOMPUTE => op_multiplier_recompute(state, params),
         OP_CACHE_SESSIONS => op_cache_sessions(state, params),
         OP_CACHE_STEPS => op_cache_steps(state, params),
-        OP_RUNS_LIST => op_runs_list(state, params),
-        OP_RUNS_DETAIL => op_runs_detail(state, params),
+        OP_RUNS_LIST => op_runs_list(state, params, clock),
+        OP_RUNS_ROWS => op_runs_rows(state, params, clock()),
+        OP_RUNS_DETAIL => op_runs_detail(state, params, clock),
         OP_QUOTA_HISTORY => crate::quota_history::read(state, params),
         OP_STEPS_SUBSCRIBE => op_steps_subscribe(params),
         OP_RUNS_SUBSCRIBE => op_runs_subscribe(params),
@@ -1112,12 +1286,7 @@ fn op_steps_subscribe(params: Value) -> OpResult {
 // The serving handler owns the held request; unary dispatch can only validate
 // parameters and explain that a stream is required, as for the step watch.
 fn op_runs_subscribe(params: Value) -> OpResult {
-    let _: crate::runs_feed::Request = serde_json::from_value(params).map_err(|error| {
-        (
-            "malformed".into(),
-            format!("runs subscribe params: {error}"),
-        )
-    })?;
+    crate::runs_feed::Request::parse(params)?;
     Err((
         "invalid_request".into(),
         format!("{OP_RUNS_SUBSCRIBE} is a subscription and is served only as a stream"),
@@ -1773,6 +1942,7 @@ mod tests {
             "usage.cache.sessions",
             "usage.cache.steps",
             "usage.runs.list",
+            "usage.runs.rows",
             "usage.runs.detail",
             "usage.runs.subscribe",
             "spend.quota.history",
@@ -1804,7 +1974,7 @@ mod tests {
     #[test]
     fn every_operation_name_reaches_its_own_handler() {
         // Each operation is paired with the marker its own handler writes.
-        const ROUTES: [(&str, &str); 29] = HANDLER_MARKERS;
+        const ROUTES: [(&str, &str); 30] = HANDLER_MARKERS;
 
         // The markers only discriminate while none of them is a prefix of
         // another: three of these begin with the word "subscription", and if
@@ -1875,7 +2045,7 @@ mod tests {
     /// request-decoding error. A refusal with code `malformed` and a message
     /// starting with that literal came from the decoder; any other answer
     /// means the decoder accepted the params.
-    const HANDLER_MARKERS: [(&str, &str); 29] = [
+    const HANDLER_MARKERS: [(&str, &str); 30] = [
         (OP_LIMITS_STATUS, "limits status params: "),
         (OP_LIMITS_EVENTS, "limits events params: "),
         (OP_LIMITS_SUBSCRIBE, "limits subscribe params: "),
@@ -1899,6 +2069,7 @@ mod tests {
         (OP_CACHE_SESSIONS, "cache sessions params: "),
         (OP_CACHE_STEPS, "cache steps params: "),
         (OP_RUNS_LIST, "runs list params: "),
+        (OP_RUNS_ROWS, "runs rows params: "),
         (OP_RUNS_DETAIL, "runs detail params: "),
         (OP_RUNS_SUBSCRIBE, "runs subscribe params: "),
         (OP_QUOTA_HISTORY, "quota history params: "),
@@ -1907,12 +2078,12 @@ mod tests {
         (OP_WATERMARK_GET, "watermark params: "),
     ];
 
-    /// The code a request-decoding refusal carries. `watermark.get` belongs
-    /// to the `log-read-watermark/v1` capability, whose contract names
-    /// `invalid_params`; every other operation here says `malformed`.
+    /// The code the default request decoder uses for a malformed payload.
     fn decode_refusal_code(name: &str) -> &'static str {
         if name == OP_WATERMARK_GET {
             "invalid_params"
+        } else if name == OP_RUNS_ROWS {
+            "invalid_request"
         } else {
             "malformed"
         }
@@ -2143,7 +2314,11 @@ mod tests {
                 ],
                 json!({"after": "c0"}),
             ),
-            sample(OP_RUNS_SUBSCRIBE, vec![json!({})], json!({"after":"old"})),
+            sample(
+                OP_RUNS_SUBSCRIBE,
+                vec![json!({}), json!({"v":2})],
+                json!({"after":"old"}),
+            ),
             sample(
                 OP_STEPS_READ,
                 vec![
@@ -2161,6 +2336,7 @@ mod tests {
                 vec![
                     json!({"from_ms":0,"to_ms":1}),
                     json!({"from_ms":0,"to_ms":1,"harness":null,"limit":50,"after":null}),
+                    json!({"v":2,"from_ms":0,"to_ms":1,"where":{"status":["stopped"]},"include_unmanaged":true}),
                 ],
                 json!({"from_ms":"bad","to_ms":1}),
             ),
@@ -2174,11 +2350,20 @@ mod tests {
                 json!({"from_ms":0,"to_ms":1,"grain":"week"}),
             ),
             sample(
+                OP_RUNS_ROWS,
+                vec![
+                    json!({"v":2,"keys":[],"from_ms":0,"to_ms":1}),
+                    json!({"v":2,"keys":[{"computer":"fixture","kind":"job","id":{"job_kind":"seat","id":"attempt"}},{"computer":"fixture","kind":"run","id":{"runner":"thalamus","turn_id":"turn"}}],"from_ms":0,"to_ms":1,"where":{"status":["running"]},"include_unmanaged":true}),
+                ],
+                json!({"v":2,"keys":[{"computer":"fixture","kind":"run","id":{"runner":"thalamus","run_id":"wrong"}}],"from_ms":0,"to_ms":1}),
+            ),
+            sample(
                 OP_RUNS_DETAIL,
                 vec![
                     json!({"key":{"kind":"session","harness":"opencode","session":"ses_synthetic"}}),
                     json!({"key":{"kind":"run","harness":"broca","run_id":"run-sid-Synthetic"},"limit":200,"after":null}),
                     json!({"key":{"kind":"flow","harness":"broca","flow_id":"flow-synthetic"}}),
+                    json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","run_id":"run"}},"from_ms":0,"to_ms":1}),
                 ],
                 json!({"key":{"kind":"run","harness":"broca","session":"wrong"}}),
             ),
@@ -2211,6 +2396,7 @@ mod tests {
                     "required",
                     "additionalProperties",
                     "items",
+                    "maxItems",
                     "description",
                     "oneOf",
                 ]
@@ -2253,6 +2439,14 @@ mod tests {
         if let Some(allowed) = schema.get("enum") {
             if !allowed.as_array().unwrap().contains(value) {
                 return Err(format!("{value} is not one of {allowed}"));
+            }
+        }
+        if let (Some(items), Some(limit)) = (
+            value.as_array(),
+            schema.get("maxItems").and_then(Value::as_u64),
+        ) {
+            if u64::try_from(items.len()).unwrap() > limit {
+                return Err(format!("array exceeds {limit} items"));
             }
         }
         let as_integer = |number: &Value| -> Option<i128> {

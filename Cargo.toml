@@ -41,7 +41,7 @@ tracing = "0.1"
 cortexkit-store = { version = "=0.5.1", features = ["sqlite"] }
 cortexkit-store-types = "=0.2.2"
 cortexkit-provider-usage = "=0.17.0"
-cortexkit-bus-naming = "=0.5.20"
+cortexkit-bus-naming = "=0.5.21"
 cortexkit-bus-client = "=0.5.6"
 cortexkit-bus-nats = "=0.5.10"
 cortexkit-bus-trait = "=0.3.1"

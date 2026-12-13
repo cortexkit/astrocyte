@@ -13,6 +13,152 @@ use std::{
 
 const NOW: i64 = 1_790_000_000_000;
 
+#[test]
+#[ignore = "migrates and rebuilds an authorized VACUUM INTO copy in ASTROCYTE_RUNS_LIST_BENCH_STORE"]
+fn runs_v2_prepare_bench_copy() {
+    use crate::execution::{drain_batch, has_pending};
+    use std::time::Duration;
+
+    let path = PathBuf::from(
+        std::env::var_os("ASTROCYTE_RUNS_LIST_BENCH_STORE")
+            .expect("supply a disposable VACUUM INTO copy, never the live store"),
+    );
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .expect("cannot protect the live store without an absolute home directory");
+    let live = home.join(".local/share/cortexkit");
+    let resolved = path.canonicalize().expect("benchmark copy must exist");
+    assert!(
+        !std::path::absolute(&path).unwrap().starts_with(&live)
+            && !resolved.starts_with(&live)
+            && !live
+                .canonicalize()
+                .is_ok_and(|root| resolved.starts_with(root)),
+        "refusing to prepare a store under ~/.local/share/cortexkit"
+    );
+    assert!(resolved.is_file(), "benchmark copy must be a regular file");
+
+    let store = writer(&resolved);
+    let started = Instant::now();
+    let outcome = store::migrate_store(&store).unwrap();
+    println!(
+        "migration: {:?} (schema {})",
+        started.elapsed(),
+        outcome.recorded
+    );
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(60 * 60);
+    let mut drained = 0;
+    while store.with_conn(has_pending).unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "execution drain exceeded one hour"
+        );
+        let count = store
+            .with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                let count = drain_batch(&tx).unwrap();
+                tx.commit()?;
+                Ok(count)
+            })
+            .unwrap();
+        assert_ne!(count, 0, "execution drain made no progress");
+        drained += count;
+    }
+    println!(
+        "execution drain: {:?} ({drained} entries)",
+        started.elapsed()
+    );
+
+    let conn = reader(&resolved);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(60 * 60);
+    let mut maintenance = SummaryMaintenance::default();
+    let mut published = 0;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "summary maintenance exceeded one hour"
+        );
+        let outcome = advance(&store, &conn, &mut maintenance);
+        assert!(!outcome.deferred, "summary hour exceeds publication budget");
+        published += u64::from(outcome.published);
+        if !maintenance.has_pending() && !maintenance.rebuild_backlog() && !outcome.audited {
+            break;
+        }
+    }
+    println!(
+        "summary and atom cells: {:?} ({published} hours)",
+        started.elapsed()
+    );
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(60 * 60);
+    store
+        .with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            valuation::ValuationMaintenance::prepare(&tx).unwrap();
+            tx.commit()
+        })
+        .unwrap();
+    let mut maintenance = valuation::ValuationMaintenance::default();
+    let mut published = 0;
+    let mut daily = 0;
+    let mut daily_time = Duration::ZERO;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "valuation maintenance exceeded one hour"
+        );
+        let chunk = Instant::now();
+        let tx = conn.unchecked_transaction().unwrap();
+        let ready = maintenance.read_chunk(&tx).unwrap();
+        tx.commit().unwrap();
+        if ready {
+            let daily_chunk = maintenance.has_ready_run_days();
+            store
+                .with_conn(|conn| {
+                    let tx = conn.unchecked_transaction()?;
+                    assert!(
+                        maintenance.publish(&tx).unwrap(),
+                        "valuation publication made no progress"
+                    );
+                    tx.commit()
+                })
+                .unwrap();
+            if daily_chunk {
+                daily += 1;
+                daily_time += chunk.elapsed();
+            } else {
+                published += 1;
+            }
+        } else if !maintenance.has_pending() {
+            break;
+        }
+    }
+    let dirty: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM valuation_hour WHERE state='dirty'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(dirty, 0, "valuation hours remain dirty after maintenance");
+    assert_eq!(
+        count(&conn, "valuation_run_day_dirty"),
+        0,
+        "daily Runs cells remain dirty after maintenance"
+    );
+    println!(
+        "valuation and Runs cells: {:?} ({published} hours)",
+        started.elapsed().saturating_sub(daily_time)
+    );
+    println!("daily Runs rollups: {daily_time:?} ({daily} chunks)");
+}
+
 /// Opt-in report/read measurements. Rebuild mode mutates only the explicitly
 /// supplied disposable copy; ordinary mode opens it read-only throughout.
 #[test]

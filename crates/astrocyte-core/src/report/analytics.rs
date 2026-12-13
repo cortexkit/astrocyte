@@ -266,6 +266,7 @@ pub struct UsageQuantities {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Quantities(BTreeMap<(String, String), (DecimalSum, u64)>);
+pub(super) type QuantityObservation<'a> = (&'a str, &'a str, Option<(i128, i32)>, u64);
 fn whole_tokens(sum: &DecimalSum) -> Result<Option<u64>, ReportError> {
     if !sum.initialized {
         return Ok(None);
@@ -286,6 +287,17 @@ fn whole_tokens(sum: &DecimalSum) -> Result<Option<u64>, ReportError> {
     ))
 }
 impl Quantities {
+    pub fn observations(&self) -> impl Iterator<Item = QuantityObservation<'_>> {
+        self.0.iter().map(|((role, unit), (sum, unknown))| {
+            (
+                role.as_str(),
+                unit.as_str(),
+                sum.initialized.then_some((sum.units, sum.exponent)),
+                *unknown,
+            )
+        })
+    }
+
     pub fn observe(
         &mut self,
         role: &str,
@@ -300,13 +312,8 @@ impl Quantities {
         add_count(&mut target.1, unknown)
     }
     pub fn merge(&mut self, other: &Self) -> Result<(), ReportError> {
-        for ((role, unit), (sum, unknown)) in &other.0 {
-            self.observe(
-                role,
-                unit,
-                sum.initialized.then_some((sum.units, sum.exponent)),
-                *unknown,
-            )?;
+        for (role, unit, quantity, unknown) in other.observations() {
+            self.observe(role, unit, quantity, unknown)?;
         }
         Ok(())
     }

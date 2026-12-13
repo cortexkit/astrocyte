@@ -138,3 +138,432 @@ WHEN EXISTS (SELECT 1 FROM measurement_estimate
              WHERE event_key = NEW.event_key AND role = NEW.role AND unit = NEW.unit)
 BEGIN SELECT RAISE(ABORT, 'measurement_estimate_insert_once'); END;
 "#;
+
+pub(in crate::store) const V86: &str = r#"
+CREATE TABLE run_event (
+    event_key TEXT NOT NULL PRIMARY KEY,
+    runner TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('started', 'ended')),
+    run_id TEXT,
+    turn_id TEXT,
+    session_ref TEXT NOT NULL,
+    session TEXT,
+    harness TEXT,
+    epoch TEXT,
+    seq INTEGER CHECK (seq >= 0),
+    at_ms INTEGER NOT NULL,
+    terminal TEXT,
+    error_class TEXT,
+    body BLOB NOT NULL CHECK (length(body) > 0),
+    CHECK (
+        (runner = 'broca' AND run_id IS NOT NULL AND turn_id IS NULL AND harness IS NULL)
+        OR (runner = 'thalamus' AND turn_id IS NOT NULL AND run_id IS NULL AND session IS NULL)
+    )
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER run_event_no_update BEFORE UPDATE ON run_event
+BEGIN SELECT RAISE(ABORT, 'run_event is append-only'); END;
+
+CREATE TRIGGER run_event_no_delete BEFORE DELETE ON run_event
+BEGIN SELECT RAISE(ABORT, 'run_event is append-only'); END;
+
+-- REPLACE can bypass delete triggers when recursive_triggers is off.
+CREATE TRIGGER run_event_insert_once BEFORE INSERT ON run_event
+WHEN EXISTS (SELECT 1 FROM run_event WHERE event_key = NEW.event_key)
+BEGIN SELECT RAISE(ABORT, 'run_event key already exists'); END;
+"#;
+
+pub(in crate::store) const V87: &str = r#"
+ALTER TABLE thalamus_payer_cursor ADD COLUMN link_through_seq INTEGER;
+
+CREATE TABLE thalamus_payer_run_link (
+    attempt_id TEXT PRIMARY KEY REFERENCES thalamus_payer_record(attempt_id),
+    turn_id TEXT NOT NULL CHECK(length(turn_id)>0),
+    run_id TEXT
+) WITHOUT ROWID;
+CREATE INDEX thalamus_payer_run_link_turn ON thalamus_payer_run_link(turn_id);
+CREATE TRIGGER thalamus_payer_run_link_no_update BEFORE UPDATE ON thalamus_payer_run_link
+    BEGIN SELECT RAISE(ABORT,'thalamus_payer_run_link is append-only'); END;
+CREATE TRIGGER thalamus_payer_run_link_no_delete BEFORE DELETE ON thalamus_payer_run_link
+    BEGIN SELECT RAISE(ABORT,'thalamus_payer_run_link is append-only'); END;
+CREATE TRIGGER thalamus_payer_run_link_insert_once BEFORE INSERT ON thalamus_payer_run_link
+    WHEN EXISTS (SELECT 1 FROM thalamus_payer_run_link WHERE attempt_id=NEW.attempt_id)
+    BEGIN SELECT RAISE(ABORT,'thalamus_payer_run_link is append-only'); END;
+
+-- A main payer row can arrive before its transcript call. Store the identity
+-- rather than an event_key so the same link is usable in either read order.
+CREATE TABLE thalamus_payer_call_identity (
+    attempt_id TEXT NOT NULL REFERENCES thalamus_payer_run_link(attempt_id)
+        DEFERRABLE INITIALLY DEFERRED,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY(attempt_id,event_id)
+) WITHOUT ROWID;
+CREATE INDEX thalamus_payer_call_identity_event ON thalamus_payer_call_identity(event_id);
+CREATE TRIGGER thalamus_payer_call_identity_no_update BEFORE UPDATE ON thalamus_payer_call_identity
+    BEGIN SELECT RAISE(ABORT,'thalamus_payer_call_identity is append-only'); END;
+CREATE TRIGGER thalamus_payer_call_identity_no_delete BEFORE DELETE ON thalamus_payer_call_identity
+    BEGIN SELECT RAISE(ABORT,'thalamus_payer_call_identity is append-only'); END;
+CREATE TRIGGER thalamus_payer_call_identity_before_link BEFORE INSERT ON thalamus_payer_call_identity
+    WHEN EXISTS (SELECT 1 FROM thalamus_payer_run_link WHERE attempt_id=NEW.attempt_id)
+    BEGIN SELECT RAISE(ABORT,'thalamus_payer_call_identity is append-only'); END;
+
+CREATE TRIGGER thalamus_payer_run_link_dirty_hour AFTER INSERT ON thalamus_payer_run_link BEGIN
+    UPDATE attribution_hour SET revision=revision+1 WHERE (kind,hour_number) IN (
+        SELECT e.occurred_at_ms IS NULL,
+               coalesce(e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0),0)
+        FROM thalamus_payer_call_identity AS i JOIN usage_event AS e ON e.event_id=i.event_id
+        WHERE i.attempt_id=NEW.attempt_id AND e.runner='thalamus'
+    );
+END;
+
+-- Multiple payer claims for the same call must agree on its turn; matching
+-- claims still count as only one call. A conflicting run id leaves the
+-- transcript handle unknown without losing the agreed turn identity.
+CREATE VIEW thalamus_payer_call_run AS
+SELECT e.event_key, 'thalamus' AS runner, min(l.turn_id) AS turn_id,
+       CASE WHEN min(l.run_id)=max(l.run_id) THEN min(l.run_id) END AS run_id
+FROM usage_event AS e
+JOIN thalamus_payer_call_identity AS i ON i.event_id=e.event_id
+JOIN thalamus_payer_run_link AS l ON l.attempt_id=i.attempt_id
+WHERE e.runner='thalamus'
+GROUP BY e.event_key HAVING min(l.turn_id)=max(l.turn_id);
+"#;
+
+pub(in crate::store) const V88: &str = r#"
+CREATE TABLE job_fact (
+    fact_id TEXT PRIMARY KEY,
+    job_kind TEXT NOT NULL CHECK(job_kind IN ('worker','seat','sidekick')),
+    job_id TEXT NOT NULL,
+    body TEXT NOT NULL CHECK(json_valid(body)),
+    effective_from_ms INTEGER NOT NULL,
+    recorded_at_ms INTEGER NOT NULL,
+    supersedes TEXT
+) WITHOUT ROWID;
+CREATE INDEX job_fact_subject ON job_fact(job_kind,job_id,recorded_at_ms,effective_from_ms,fact_id);
+CREATE INDEX job_fact_supersedes ON job_fact(supersedes) WHERE supersedes IS NOT NULL;
+CREATE TRIGGER job_fact_no_update BEFORE UPDATE ON job_fact
+BEGIN SELECT RAISE(ABORT, 'job_fact_no_update'); END;
+CREATE TRIGGER job_fact_no_delete BEFORE DELETE ON job_fact
+BEGIN SELECT RAISE(ABORT, 'job_fact_no_delete'); END;
+CREATE TRIGGER job_fact_insert_once BEFORE INSERT ON job_fact
+WHEN EXISTS (SELECT 1 FROM job_fact WHERE fact_id=NEW.fact_id)
+BEGIN SELECT RAISE(ABORT, 'job_fact_insert_once'); END;
+
+-- The first opt-in page and its resume cursor commit with this marker, so a
+-- restart during the replay carries on from the last committed page.
+CREATE TABLE job_fact_replay (id INTEGER PRIMARY KEY CHECK(id=1));
+"#;
+
+pub(in crate::store) const V89: &str = r#"
+-- The database belongs to one daemon. The wire key adds its attested computer
+-- ID to this local identity; it is not guessed or taken from an input fact.
+CREATE TABLE execution_key (
+    kind TEXT NOT NULL CHECK(kind IN ('broca','thalamus','worker','seat','sidekick')),
+    id TEXT NOT NULL,
+    sort_start_ms INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('current','retired')),
+    replaced_by_kind TEXT,
+    replaced_by_id TEXT,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY(kind,id),
+    CHECK((replaced_by_kind IS NULL) = (replaced_by_id IS NULL)),
+    CHECK(state='retired' OR replaced_by_kind IS NULL)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX execution_key_retired ON execution_key(revision) WHERE state='retired';
+CREATE INDEX execution_key_replacement ON execution_key(replaced_by_kind,replaced_by_id)
+    WHERE replaced_by_kind IS NOT NULL;
+
+CREATE TABLE execution_revision (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
+INSERT INTO execution_revision VALUES (1,0);
+
+CREATE TABLE execution (
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    sort_start_ms INTEGER NOT NULL,
+    started_at_ms INTEGER,
+    start_source TEXT NOT NULL CHECK(start_source IN ('runner','job','first_call','unknown')),
+    ended_at_ms INTEGER,
+    terminal TEXT,
+    error_class TEXT,
+    last_activity_ms INTEGER NOT NULL,
+    ended INTEGER NOT NULL CHECK(ended IN (0,1)),
+    governing_input TEXT NOT NULL CHECK(governing_input IN ('runs','prefrontal')),
+    first_call_ms INTEGER,
+    last_call_ms INTEGER,
+    title TEXT,
+    alfonso TEXT,
+    parent_alfonso TEXT,
+    workload TEXT,
+    task TEXT,
+    project_id TEXT,
+    workspace TEXT,
+    PRIMARY KEY(kind,id),
+    FOREIGN KEY(kind,id) REFERENCES execution_key(kind,id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX execution_start ON execution(sort_start_ms DESC,kind DESC,id DESC);
+CREATE INDEX execution_last_activity ON execution(last_activity_ms) WHERE ended=0;
+CREATE INDEX execution_status ON execution(ended,terminal,governing_input,start_source,last_activity_ms);
+CREATE INDEX execution_alfonso ON execution(alfonso,sort_start_ms DESC,kind DESC,id DESC);
+CREATE INDEX execution_workspace ON execution(workspace,sort_start_ms DESC,kind DESC,id DESC);
+CREATE INDEX execution_project ON execution(project_id,sort_start_ms DESC,kind DESC,id DESC);
+CREATE INDEX execution_workload ON execution(workload,sort_start_ms DESC,kind DESC,id DESC);
+
+-- Each atom belongs to exactly one execution. The atom survives regrouping,
+-- which lets figures join on the same runner handle before and after a split.
+CREATE TABLE execution_atom (
+    runner TEXT NOT NULL CHECK(runner IN ('broca','thalamus')),
+    atom TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    session_ref TEXT,
+    session TEXT,
+    run_id TEXT,
+    PRIMARY KEY(runner,atom)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX execution_atom_owner ON execution_atom(kind,id);
+
+CREATE TABLE execution_runner (
+    kind TEXT NOT NULL, id TEXT NOT NULL, runner TEXT NOT NULL, harness TEXT NOT NULL,
+    PRIMARY KEY(kind,id,runner,harness)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX execution_runner_filter ON execution_runner(runner,harness);
+CREATE TABLE execution_task (
+    kind TEXT NOT NULL, id TEXT NOT NULL, workload TEXT NOT NULL, task TEXT NOT NULL,
+    PRIMARY KEY(kind,id,workload,task)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX execution_task_filter ON execution_task(workload,task);
+
+-- Record inputs even when they resolve to no fact, so late facts, placements
+-- and aliases can find the affected keys without scanning all executions.
+CREATE TABLE execution_dependency (
+    kind TEXT NOT NULL, id TEXT NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL,
+    PRIMARY KEY(kind,id,source,name)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX execution_dependency_input ON execution_dependency(source,name);
+
+CREATE TABLE execution_dirty_atom (
+    runner TEXT NOT NULL, atom TEXT NOT NULL, PRIMARY KEY(runner,atom)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE execution_dirty_job (
+    kind TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(kind,id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX run_event_broca_atom ON run_event(run_id,kind,at_ms,event_key) WHERE runner='broca';
+CREATE INDEX run_event_thalamus_atom ON run_event(turn_id,kind,at_ms,event_key) WHERE runner='thalamus';
+
+CREATE TRIGGER execution_broca_call AFTER INSERT ON usage_event
+WHEN NEW.run_ref IS NOT NULL AND NEW.run_ref<>'' AND
+     (NEW.runner='broca' OR (NEW.runner IS NULL AND NEW.producer='broca'))
+BEGIN
+    INSERT OR IGNORE INTO execution_dirty_atom VALUES('broca',NEW.run_ref);
+END;
+CREATE TRIGGER execution_thalamus_call AFTER INSERT ON usage_event WHEN NEW.runner='thalamus'
+BEGIN
+    INSERT OR IGNORE INTO execution_dirty_atom
+        SELECT 'thalamus',l.turn_id FROM thalamus_payer_call_identity i
+        CROSS JOIN thalamus_payer_run_link l ON l.attempt_id=i.attempt_id WHERE i.event_id=NEW.event_id;
+END;
+-- A new conflicting payer claim can also remove the call from its old turn.
+CREATE TRIGGER execution_payer_link AFTER INSERT ON thalamus_payer_run_link BEGIN
+    INSERT OR IGNORE INTO execution_dirty_atom
+        SELECT 'thalamus',l.turn_id FROM thalamus_payer_call_identity i
+        CROSS JOIN usage_event e ON e.event_id=i.event_id AND e.runner='thalamus'
+        CROSS JOIN thalamus_payer_call_identity other ON other.event_id=i.event_id
+        CROSS JOIN thalamus_payer_run_link l ON l.attempt_id=other.attempt_id
+        WHERE i.attempt_id=NEW.attempt_id;
+END;
+
+-- Existing evidence enters the same queue as new ledger calls. The durable
+-- reader drains it after migration and after the payer mirror changes it.
+INSERT OR IGNORE INTO execution_dirty_atom SELECT 'broca',run_id FROM run_event WHERE runner='broca';
+INSERT OR IGNORE INTO execution_dirty_atom SELECT 'thalamus',turn_id FROM run_event WHERE runner='thalamus';
+INSERT OR IGNORE INTO execution_dirty_atom SELECT 'broca',run_ref FROM usage_event
+    WHERE run_ref IS NOT NULL AND run_ref<>'' AND (runner='broca' OR (runner IS NULL AND producer='broca'));
+INSERT OR IGNORE INTO execution_dirty_atom SELECT 'thalamus',turn_id FROM thalamus_payer_call_run;
+INSERT OR IGNORE INTO execution_dirty_job SELECT job_kind,job_id FROM job_fact;
+"#;
+
+pub(in crate::store) const V90: &str = r#"
+-- The runner prefix separates equal handles from different runners. Atom
+-- ownership is intentionally absent: regrouping a job does not change a cell.
+CREATE TABLE summary_atom_cell (
+    kind INTEGER NOT NULL,
+    hour_number INTEGER NOT NULL,
+    atom TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK(json_valid(payload)),
+    PRIMARY KEY(kind,hour_number,atom,provider,model),
+    FOREIGN KEY(kind,hour_number) REFERENCES summary_hour(kind,hour_number)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX summary_atom_cell_atom ON summary_atom_cell(atom,kind,hour_number);
+
+-- An unlinked Thalamus call has no atom, even if its transcript names a run.
+-- As in thalamus_payer_call_run, take the turn only if all claims agree.
+-- Seek the call's claims directly so a bounded read does not group all links.
+CREATE VIEW execution_call_atom AS
+SELECT e.event_key,e.occurred_at_ms,CASE
+    WHEN e.runner='thalamus' THEN 'thalamus:' || (
+        SELECT min(l.turn_id) FROM thalamus_payer_call_identity i
+        CROSS JOIN thalamus_payer_run_link l ON l.attempt_id=i.attempt_id
+        WHERE i.event_id=e.event_id HAVING min(l.turn_id)=max(l.turn_id)
+    )
+    WHEN (e.runner='broca' OR (e.runner IS NULL AND e.producer='broca'))
+         AND e.run_ref<>'' THEN 'broca:' || e.run_ref
+END AS atom
+FROM usage_event e;
+
+-- A link can add an atom or invalidate a prior claim. Bump the revision as
+-- well as queuing the hour so a build already in flight cannot publish it.
+CREATE TRIGGER summary_payer_run_link_insert AFTER INSERT ON thalamus_payer_run_link BEGIN
+    UPDATE summary_hour SET revision=revision+1 WHERE (kind,hour_number) IN (
+        SELECT e.occurred_at_ms IS NULL,
+               coalesce(e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0),0)
+        FROM thalamus_payer_call_identity i
+        CROSS JOIN usage_event e ON e.event_id=i.event_id AND e.runner='thalamus'
+        WHERE i.attempt_id=NEW.attempt_id
+    );
+    INSERT OR IGNORE INTO summary_dirty_hour
+        SELECT e.occurred_at_ms IS NULL,
+               coalesce(e.occurred_at_ms/3600000-(e.occurred_at_ms%3600000<0),0)
+        FROM thalamus_payer_call_identity i
+        CROSS JOIN usage_event e ON e.event_id=i.event_id AND e.runner='thalamus'
+        WHERE i.attempt_id=NEW.attempt_id;
+END;
+
+INSERT OR IGNORE INTO summary_dirty_hour SELECT kind,hour_number FROM summary_hour;
+"#;
+
+pub(in crate::store) const V91: &str = r#"
+-- Valuation follows the atom, not the execution that currently owns it.
+-- Calls without an atom keep their individual attribution for Runs filters.
+CREATE TABLE valuation_run_cell (
+    kind INTEGER NOT NULL,
+    hour_number INTEGER NOT NULL,
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    attribution TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK(json_valid(payload)),
+    calls INTEGER NOT NULL,
+    unpriced INTEGER NOT NULL,
+    pending INTEGER NOT NULL,
+    covered INTEGER NOT NULL,
+    valued INTEGER NOT NULL,
+    usd_nanos INTEGER,
+    other_money INTEGER NOT NULL,
+    weights TEXT,
+    PRIMARY KEY(kind,hour_number,owner_kind,owner_id,provider,model,attribution),
+    FOREIGN KEY(kind,hour_number) REFERENCES valuation_hour(kind,hour_number)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX valuation_run_cell_owner ON valuation_run_cell(owner_kind,owner_id,kind,hour_number);
+CREATE INDEX valuation_run_cell_totals ON valuation_run_cell(kind,hour_number,owner_kind,owner_id,
+    calls,unpriced,pending,covered,valued,usd_nanos,other_money,weights)
+    WHERE owner_kind IN ('broca','thalamus');
+CREATE INDEX valuation_run_cell_ungrouped ON valuation_run_cell(kind,hour_number,owner_kind)
+    WHERE owner_kind IN ('earlier','unmanaged');
+CREATE INDEX valuation_fee_weights ON valuation_cell(kind,hour_number,plan,plan_account,plan_record,list_numerator)
+    WHERE plan_record IS NOT NULL;
+
+CREATE TABLE valuation_run_hour (
+    kind INTEGER NOT NULL,
+    hour_number INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    attribution_revision INTEGER NOT NULL,
+    PRIMARY KEY(kind,hour_number),
+    FOREIGN KEY(kind,hour_number) REFERENCES valuation_hour(kind,hour_number)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX execution_range_activity ON execution(last_activity_ms,kind,id,sort_start_ms,started_at_ms,
+    first_call_ms,last_call_ms,ended,ended_at_ms,terminal,governing_input,start_source,
+    alfonso,project_id,workspace,workload);
+
+-- Revisit existing hours through the attribution valuation queue without
+-- invalidating Explore's ordinary valuation cells or plan denominators.
+UPDATE attribution_hour SET valuation_revision=NULL;
+"#;
+
+pub(in crate::store) const V92: &str = r#"
+CREATE TABLE valuation_run_day (
+    owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, attribution TEXT NOT NULL, day INTEGER NOT NULL,
+    payload TEXT NOT NULL CHECK(json_valid(payload)),
+    calls INTEGER NOT NULL, unpriced INTEGER NOT NULL, pending INTEGER NOT NULL,
+    covered INTEGER NOT NULL, valued INTEGER NOT NULL, usd_nanos INTEGER, other_money INTEGER NOT NULL,
+    weights TEXT,
+    PRIMARY KEY(owner_kind,owner_id,attribution,day)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX valuation_run_day_range ON valuation_run_day(day,owner_kind);
+CREATE INDEX valuation_run_day_totals ON valuation_run_day(owner_kind,owner_id,attribution,day,
+    calls,unpriced,pending,covered,valued,usd_nanos,other_money,weights);
+
+CREATE TABLE valuation_run_hour_global (
+    hour_number INTEGER NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK(json_valid(payload)),
+    PRIMARY KEY(hour_number,owner_kind,owner_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX valuation_run_cell_attribution ON valuation_run_cell(owner_kind,owner_id,attribution,kind,hour_number)
+    WHERE owner_kind IN ('earlier','unmanaged');
+
+CREATE TABLE valuation_run_day_dirty (
+    day INTEGER NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, attribution TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(day,owner_kind,owner_id,attribution)
+) STRICT, WITHOUT ROWID;
+
+-- Store the UTC day using floor division, including dates before the epoch.
+CREATE VIEW valuation_run_cell_day AS SELECT *, hour_number/24-(hour_number%24<0) AS day
+    FROM valuation_run_cell WHERE kind=0;
+
+INSERT OR IGNORE INTO valuation_run_day_dirty(day,owner_kind,owner_id,attribution)
+    SELECT c.day,a.kind,a.id,'null' FROM valuation_run_cell_day c
+    CROSS JOIN execution_atom a ON (a.runner,a.atom)=(c.owner_kind,c.owner_id);
+INSERT OR IGNORE INTO valuation_run_day_dirty(day,owner_kind,owner_id,attribution)
+    SELECT day,owner_kind,owner_id,attribution FROM valuation_run_cell_day WHERE owner_kind IN ('earlier','unmanaged');
+INSERT OR IGNORE INTO valuation_run_day_dirty(day,owner_kind,owner_id,attribution)
+    SELECT day,'sum-execution','','null' FROM valuation_run_cell_day WHERE owner_kind IN ('broca','thalamus');
+INSERT OR IGNORE INTO valuation_run_day_dirty(day,owner_kind,owner_id,attribution)
+    SELECT day,'sum-'||owner_kind,owner_id,'null' FROM valuation_run_cell_day WHERE owner_kind IN ('earlier','unmanaged');
+
+-- Regrouping changes only the old and new owners' daily rows. Atom cells and
+-- the whole-population day totals do not depend on execution membership.
+CREATE TRIGGER valuation_run_day_atom_insert AFTER INSERT ON execution_atom BEGIN
+    INSERT INTO valuation_run_day_dirty(day,owner_kind,owner_id,attribution)
+    SELECT DISTINCT day,NEW.kind,NEW.id,'null' FROM valuation_run_cell_day WHERE (owner_kind,owner_id)=(NEW.runner,NEW.atom)
+    ON CONFLICT(day,owner_kind,owner_id,attribution) DO UPDATE SET revision=revision+1;
+END;
+CREATE TRIGGER valuation_run_day_atom_delete AFTER DELETE ON execution_atom BEGIN
+    INSERT INTO valuation_run_day_dirty(day,owner_kind,owner_id,attribution)
+    SELECT DISTINCT day,OLD.kind,OLD.id,'null' FROM valuation_run_cell_day WHERE (owner_kind,owner_id)=(OLD.runner,OLD.atom)
+    ON CONFLICT(day,owner_kind,owner_id,attribution) DO UPDATE SET revision=revision+1;
+END;
+CREATE TRIGGER valuation_run_day_atom_update AFTER UPDATE OF kind,id ON execution_atom
+WHEN (OLD.kind,OLD.id) IS NOT (NEW.kind,NEW.id) BEGIN
+    INSERT INTO valuation_run_day_dirty(day,owner_kind,owner_id,attribution)
+    SELECT DISTINCT day,OLD.kind,OLD.id,'null' FROM valuation_run_cell_day WHERE (owner_kind,owner_id)=(OLD.runner,OLD.atom)
+    ON CONFLICT(day,owner_kind,owner_id,attribution) DO UPDATE SET revision=revision+1;
+    INSERT INTO valuation_run_day_dirty(day,owner_kind,owner_id,attribution)
+    SELECT DISTINCT day,NEW.kind,NEW.id,'null' FROM valuation_run_cell_day WHERE (owner_kind,owner_id)=(NEW.runner,NEW.atom)
+    ON CONFLICT(day,owner_kind,owner_id,attribution) DO UPDATE SET revision=revision+1;
+END;
+
+CREATE TABLE runs_figure_state(id INTEGER PRIMARY KEY CHECK(id=1), watermark INTEGER NOT NULL) STRICT;
+INSERT INTO runs_figure_state VALUES(1,0);
+CREATE TRIGGER runs_figure_summary_new AFTER INSERT ON summary_hour BEGIN
+    UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
+END;
+CREATE TRIGGER runs_figure_summary_changed AFTER UPDATE OF revision,built_revision ON summary_hour BEGIN
+    UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
+END;
+CREATE TRIGGER runs_figure_valuation_changed AFTER UPDATE OF revision,state ON valuation_hour BEGIN
+    UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
+END;
+CREATE TRIGGER runs_figure_attribution_changed AFTER UPDATE OF revision ON attribution_hour BEGIN
+    UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
+END;
+CREATE TRIGGER runs_figure_plan_changed AFTER UPDATE OF plan_generation,config_generation ON valuation_state BEGIN
+    UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
+END;
+CREATE TRIGGER runs_figure_rate_changed AFTER UPDATE OF generation ON rate_cache_state BEGIN
+    UPDATE runs_figure_state SET watermark=watermark+1 WHERE id=1;
+END;
+"#;

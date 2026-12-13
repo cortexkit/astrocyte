@@ -180,6 +180,8 @@ impl Live<'_> {
             self.plans,
             &mut ordinary,
             Some((&mut projection, &mut self.resolver)),
+            None,
+            None,
         )?;
         Ok((projection.into_iter().collect(), fetched))
     }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::state::test_state;
+use serde_json::json;
 use tokio::sync::{mpsc, Notify};
 
 struct Sink {
@@ -74,14 +75,64 @@ async fn runs_subscribe_commit_coalesces_and_idle_is_quiet() {
     drop(stop);
 }
 
+#[tokio::test(start_paused = true)]
+async fn runs_subscribe_v2_emits_execution_revision_after_lifecycle_commit() {
+    use astrocyte_core::run_event::{record_run_event, Kind, RunEvent, Runner};
+    let state = test_state();
+    let (sent, mut notices) = mpsc::unbounded_channel();
+    let sink = Arc::new(Sink {
+        sent,
+        ended: Notify::new(),
+    });
+    let (_stop, stopping) = watch::channel(false);
+    let mut serving = std::pin::pin!(subscribe(&state, json!({"v":2}), sink.as_ref(), stopping));
+    assert!(futures_util::poll!(&mut serving).is_pending());
+    let legacy = state.open_runs_watch(false).unwrap();
+    let revision = state
+        .ordered_write(|tx| {
+            let event = RunEvent {
+                event_key: "start",
+                runner: Runner::Broca {
+                    run_id: "fixture",
+                    session: None,
+                },
+                kind: Kind::Started,
+                session_ref: "session",
+                epoch: None,
+                seq: None,
+                at_ms: 100,
+                terminal: None,
+                error_class: None,
+                body: b"fixture",
+            };
+            record_run_event(tx, &event, "fixture", 100).map_err(|error| error.to_string())?;
+            let revision =
+                astrocyte_core::execution::revision(tx).map_err(|error| error.to_string())?;
+            Ok((revision, false))
+        })
+        .unwrap();
+    assert!(futures_util::poll!(&mut serving).is_pending());
+    let notice = notices
+        .try_recv()
+        .expect("lifecycle-only revision must notify v2");
+    assert_eq!(
+        notice,
+        json!({"cursor":format!("runs2:0000000000000000:0000000000000000:0000000000000000:{revision:016x}"),"revision":revision})
+    );
+    assert!(revision > 0);
+    assert!(!legacy.has_changed().unwrap());
+    sink.ended.notify_one();
+    assert!(matches!(serving.await, HandlerOutcome::Error{code,..} if code == "cancelled"));
+}
+
 #[test]
 fn runs_subscribe_watermark_uses_fixed_indexed_steps() {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE usage_event(event_key INTEGER PRIMARY KEY); CREATE TABLE priced_charge(charge_key INTEGER PRIMARY KEY); INSERT INTO usage_event VALUES(1); INSERT INTO priced_charge VALUES(1);").unwrap();
+    conn.execute_batch("CREATE TABLE usage_event(event_key INTEGER PRIMARY KEY); CREATE TABLE priced_charge(charge_key INTEGER PRIMARY KEY); CREATE TABLE execution_revision(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL); INSERT INTO usage_event VALUES(1); INSERT INTO priced_charge VALUES(1); INSERT INTO execution_revision VALUES(1,7);").unwrap();
     let steps = || {
         let mut statement = conn.prepare(WATERMARK).unwrap();
-        let keys: (i64, i64) = statement
-            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        let keys: (i64, i64, i64) = statement
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .unwrap();
         (
             keys,
@@ -91,7 +142,7 @@ fn runs_subscribe_watermark_uses_fixed_indexed_steps() {
     let small = steps();
     conn.execute_batch("WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<10000) INSERT INTO usage_event SELECT x FROM n; INSERT INTO priced_charge SELECT event_key FROM usage_event WHERE event_key>1;").unwrap();
     let large = steps();
-    assert_eq!(large.0, (10000, 10000));
+    assert_eq!(large.0, (10000, 10000, 7));
     assert_eq!(small.1, large.1, "watermark must not scan the ledger");
     assert!(large.1 < 50);
 }
@@ -99,7 +150,7 @@ fn runs_subscribe_watermark_uses_fixed_indexed_steps() {
 #[test]
 fn runs_subscribe_rollback_and_rebuild_markers() {
     let state = test_state();
-    let notices = state.open_runs_watch().unwrap();
+    let notices = state.open_runs_watch(false).unwrap();
     let initial = notices.borrow().clone();
     let failed = crate::step_feed::record_steps_for_test(
         &state,
@@ -117,7 +168,7 @@ fn runs_subscribe_rollback_and_rebuild_markers() {
 fn runs_subscribe_new_and_superseding_charge_heads_notify() {
     let state = test_state();
     record(&state, "priced");
-    let notices = state.open_runs_watch().unwrap();
+    let notices = state.open_runs_watch(false).unwrap();
     let initial = notices.borrow().clone();
     for generation in [1, 2] {
         state.ordered_write(|tx| {
@@ -126,8 +177,11 @@ fn runs_subscribe_new_and_superseding_charge_heads_notify() {
             Ok(((),true))
         }).unwrap();
         assert_ne!(*notices.borrow(), initial);
-        assert!(notices.borrow().ends_with(":0000000000000000"));
-        assert!(notices.borrow().contains(&format!(":{generation:016x}:")));
+        assert!(notices.borrow().cursor.ends_with(":0000000000000000"));
+        assert!(notices
+            .borrow()
+            .cursor
+            .contains(&format!(":{generation:016x}:")));
     }
     let (charges, heads): (i64,i64) = state.with_conn(|conn| conn.query_row("SELECT count(*),sum(NOT EXISTS(SELECT 1 FROM priced_charge newer WHERE newer.supersedes=c.charge_key)) FROM priced_charge c", [], |row| Ok((row.get(0)?,row.get(1)?))).map_err(|error| error.to_string())).unwrap();
     assert_eq!((charges, heads), (2, 1));
@@ -158,11 +212,16 @@ fn runs_subscribe_vectors() {
     assert_eq!(request["method"], crate::ops::OP_RUNS_SUBSCRIBE);
     serde_json::from_value::<Request>(request["params"].clone()).unwrap();
     let state = test_state();
-    let notices = state.open_runs_watch().unwrap();
+    let notices = state.open_runs_watch(false).unwrap();
     record(&state, "vector");
+    let notice = serde_json::to_string(&*notices.borrow()).unwrap();
     assert_eq!(
         load("notice.json"),
-        json!({"cursor":notices.borrow().clone()})
+        serde_json::from_str::<Value>(&notice).unwrap()
+    );
+    assert_eq!(
+        notice,
+        r#"{"cursor":"runs1:0000000000000001:0000000000000000:0000000000000000"}"#
     );
     let (code, message) =
         crate::step_feed::require_read_permission(crate::ops::OP_RUNS_SUBSCRIBE, false)

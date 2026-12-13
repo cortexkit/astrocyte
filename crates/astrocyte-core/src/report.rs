@@ -14,7 +14,7 @@ use chrono_tz::Tz;
 use rusqlite::{params, Connection, OptionalExtension};
 
 mod analytics;
-mod hourly;
+pub(crate) mod hourly;
 use analytics::{ParsedReport, Quantities};
 pub use analytics::{ReportTokens, UnitQuantity, UsageQuantities};
 pub use hourly::{valuation, SummaryMaintenance, SummaryOutcome};

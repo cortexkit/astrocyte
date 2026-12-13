@@ -191,14 +191,14 @@ fn bucket(
             .collect(),
     })
 }
-fn valuation_cache_current(conn: &Connection) -> Result<bool, ReportError> {
+pub(super) fn valuation_cache_current(conn: &Connection) -> Result<bool, ReportError> {
     Ok(conn.query_row(
         "SELECT config=?1 FROM valuation_state WHERE id=1",
         [VALUATION_FORMAT],
         |row| row.get(0),
     )?)
 }
-fn stored_cells(conn: &Connection, hour: Hour) -> Result<Cells, ReportError> {
+pub(super) fn stored_cells(conn: &Connection, hour: Hour) -> Result<Cells, ReportError> {
     let mut stmt = conn.prepare("SELECT summary_key,plan,plan_account,plan_record,recorded,list_numerator,unvalued FROM valuation_cell WHERE kind=?1 AND hour_number=?2")?;
     let mut rows = stmt.query(params![hour.kind, hour.number])?;
     let mut cells = Cells::new();
@@ -224,7 +224,7 @@ fn stored_cells(conn: &Connection, hour: Hour) -> Result<Cells, ReportError> {
     }
     Ok(cells)
 }
-fn pending_cells(data: Data) -> Cells {
+pub(super) fn pending_cells(data: Data) -> Cells {
     let mut cells = Cells::new();
     for (key, cell) in data.cells {
         cells
@@ -243,13 +243,17 @@ fn pending_cells(data: Data) -> Cells {
     }
     cells
 }
-fn live(conn: &Connection, filter: &str, book: &PlanBook) -> Result<(Cells, bool), ReportError> {
+pub(super) fn live(
+    conn: &Connection,
+    filter: &str,
+    book: &PlanBook,
+) -> Result<(Cells, bool), ReportError> {
     let mut cells = Cells::new();
     let (_, fetched) = reduce_with_book(conn, filter, book, &mut cells)?;
     Ok((cells, fetched))
 }
 
-fn summary_members(
+pub(super) fn summary_members(
     book: &PlanBook,
     key: &Key,
     hour: Hour,
@@ -280,7 +284,7 @@ fn summary_members(
     }
     Ok(members)
 }
-fn add_pending(day: &mut DayWeights, at: i64, member: &PlanMember) {
+pub(super) fn add_pending(day: &mut DayWeights, at: i64, member: &PlanMember) {
     if member.record.is_some() {
         day.not_current.insert(PoolDay {
             day_start_ms: day_start(at),
@@ -366,6 +370,8 @@ fn recorded_totals(rows: &[SpendRow]) -> Result<Vec<SpendTotal>, ReportError> {
         .collect()
 }
 
+pub(super) const HOUR_STATES: &str = "SELECT s.hour_number,s.revision,s.built_revision,s.format_version,EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=s.kind AND d.hour_number=s.hour_number),v.state='built' AND v.config_generation=g.config_generation AND NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=s.hour_number) FROM summary_hour s LEFT JOIN valuation_hour v USING(kind,hour_number) CROSS JOIN valuation_state g WHERE s.kind=0";
+
 pub(crate) fn report(
     conn: &Connection,
     request: &ReportRequest,
@@ -415,7 +421,6 @@ pub(crate) fn report(
     let mut buckets: BTreeMap<BucketKey, Accumulator> = BTreeMap::new();
     let mut totals: BTreeMap<Option<String>, Accumulator> = BTreeMap::new();
     let mut dictionary = Values::new(conn);
-    let select = "SELECT s.hour_number,s.revision,s.built_revision,s.format_version,EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=s.kind AND d.hour_number=s.hour_number),v.state='built' AND v.config_generation=g.config_generation AND NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=s.hour_number) FROM summary_hour s LEFT JOIN valuation_hour v USING(kind,hour_number) CROSS JOIN valuation_state g WHERE s.kind=0";
     // Keep the bounded predicate separate so SQLite can seek by hour as well as kind.
     let (predicate, bounds) = if parsed.range.is_some() {
         (
@@ -428,7 +433,8 @@ pub(crate) fn report(
     } else {
         ("", None)
     };
-    let mut stmt = conn.prepare_cached(&format!("{select}{predicate} ORDER BY s.hour_number"))?;
+    let mut stmt =
+        conn.prepare_cached(&format!("{HOUR_STATES}{predicate} ORDER BY s.hour_number"))?;
     let mut hours = stmt.query(rusqlite::params_from_iter(bounds.into_iter().flatten()))?;
     while let Some(row) = hours.next()? {
         let hour = Hour {

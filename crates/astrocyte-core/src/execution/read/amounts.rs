@@ -1,0 +1,1045 @@
+use super::{json_text, selection::Query, Count, Model, RangeRequest};
+use crate::{
+    execution::Identity,
+    money::round_nano_num,
+    report::{
+        hourly::{
+            atoms,
+            valuation::{
+                execution::{
+                    cells::{Cell, Ungrouped},
+                    days::Daily,
+                    Call, Valuer,
+                },
+                fees::{Allocation, DayMember, Deduced, Fraction, Weights, DAY_MS},
+                surface::ListValue,
+            },
+        },
+        ReportError, ReportTokens,
+    },
+    store::read_sql_integer,
+};
+use rusqlite::{params, types::Value, Connection};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+const HOUR_MS: i64 = 3_600_000;
+
+fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, ReportError> {
+    serde_json::from_str(value).map_err(|_| ReportError::Integrity("invalid Runs valuation cell"))
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Money {
+    currency: String,
+    nanos: i64,
+}
+
+fn usd(nanos: i64) -> Money {
+    Money {
+        currency: "USD".into(),
+        nanos,
+    }
+}
+
+fn money(cost: &BTreeMap<String, i128>) -> Result<Vec<Money>, ReportError> {
+    cost.iter()
+        .map(|(currency, nanos)| {
+            Ok(Money {
+                currency: currency.clone(),
+                nanos: i64::try_from(*nanos).map_err(|_| ReportError::Arithmetic)?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Serialize)]
+pub struct Figures {
+    calls: u64,
+    tokens: ReportTokens,
+    cost: Vec<Money>,
+    list_value: ListValue,
+    deduced: Option<Deduced>,
+    fee_share: Option<Money>,
+    covered_by_plan_calls: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Other {
+    calls: u64,
+    tokens: ReportTokens,
+    cost: Vec<Money>,
+    list_value: ListValue,
+    deduced: Option<Deduced>,
+}
+
+impl From<Figures> for Other {
+    fn from(value: Figures) -> Self {
+        Self {
+            calls: value.calls,
+            tokens: value.tokens,
+            cost: value.cost,
+            list_value: value.list_value,
+            deduced: value.deduced,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Earlier {
+    reason: &'static str,
+    #[serde(flatten)]
+    figures: Other,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Unmanaged {
+    harness: String,
+    #[serde(flatten)]
+    figures: Other,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct DeducedCoverage {
+    valued_calls: u64,
+    calls: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Totals {
+    pub executions: u64,
+    pub running: u64,
+    pub unknown: u64,
+    cost: Vec<Money>,
+    unpriced_measurements: u64,
+    pending_measurements: u64,
+    deduced: Option<Deduced>,
+    deduced_coverage: DeducedCoverage,
+    covered_by_plan_calls: u64,
+    earlier_calls: Vec<Earlier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unmanaged: Option<Vec<Unmanaged>>,
+    unspread_fees: Option<Money>,
+}
+
+#[derive(Default)]
+struct Amount {
+    recorded: atoms::Figures,
+    numerator: i128,
+    unvalued: crate::valuation::Unvalued,
+    base_tokens: i64,
+    pending: BTreeSet<Option<i64>>,
+    valued_calls: u64,
+    weights: Weights,
+}
+
+fn add<T>(left: &mut T, right: T) -> Result<(), ReportError>
+where
+    T: Copy + num_traits::CheckedAdd,
+{
+    *left = left.checked_add(&right).ok_or(ReportError::Arithmetic)?;
+    Ok(())
+}
+
+impl Amount {
+    fn call(&mut self, call: &Call) -> Result<(), ReportError> {
+        self.recorded.merge(&call.recorded)?;
+        if let Some(value) = &call.value {
+            add(&mut self.numerator, value.numerator)?;
+            add(&mut self.base_tokens, value.base_rate_tier_untested_tokens)?;
+            self.unvalued(&value.unvalued)?;
+            if value.unvalued.measurements == 0 {
+                add(&mut self.valued_calls, 1)?;
+            }
+        } else {
+            self.pending
+                .insert(call.at.map(|at| at.div_euclid(HOUR_MS)));
+        }
+        if let Some(at) = call.at.filter(|_| call.plan.record.is_some()) {
+            let day_start_ms = at
+                .div_euclid(DAY_MS)
+                .checked_mul(DAY_MS)
+                .ok_or(ReportError::Arithmetic)?;
+            self.weights.checked_add(
+                DayMember {
+                    day_start_ms,
+                    member: call.plan.clone(),
+                },
+                call.value.as_ref().map_or(0, |value| value.numerator),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn cached(&mut self, hour: i64, current: bool, cell: &Cell) -> Result<(), ReportError> {
+        self.recorded.merge(&cell.recorded)?;
+        if current {
+            add(&mut self.numerator, cell.numerator)?;
+            add(&mut self.base_tokens, cell.base_tokens)?;
+            self.unvalued(&cell.unvalued)?;
+            add(&mut self.valued_calls, cell.valued_calls)?;
+        }
+        if !current || cell.pending {
+            self.pending.insert(Some(hour));
+        }
+        self.cached_weights(hour, current, &cell.weights)
+    }
+
+    fn cached_day(&mut self, day: i64, daily: &Daily) -> Result<(), ReportError> {
+        let first = day.checked_mul(24).ok_or(ReportError::Arithmetic)?;
+        self.cached(first, true, &daily.figures)?;
+        for offset in 0..24 {
+            if daily.pending_hours & (1 << offset) != 0 {
+                self.pending.insert(Some(first + offset));
+            }
+        }
+        Ok(())
+    }
+
+    fn cached_weights(
+        &mut self,
+        hour: i64,
+        current: bool,
+        weights: &[(crate::report::hourly::valuation::PlanMember, String)],
+    ) -> Result<(), ReportError> {
+        let day_start_ms = hour
+            .div_euclid(24)
+            .checked_mul(DAY_MS)
+            .ok_or(ReportError::Arithmetic)?;
+        for (member, weight) in weights {
+            let weight = if current {
+                weight
+                    .parse()
+                    .map_err(|_| ReportError::Integrity("invalid Runs weight"))?
+            } else {
+                0
+            };
+            self.weights.checked_add(
+                DayMember {
+                    day_start_ms,
+                    member: member.clone(),
+                },
+                weight,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn unvalued(&mut self, value: &crate::valuation::Unvalued) -> Result<(), ReportError> {
+        add(&mut self.unvalued.measurements, value.measurements)?;
+        add(&mut self.unvalued.tokens, value.tokens)?;
+        for (&reason, &count) in &value.by_reason {
+            add(self.unvalued.by_reason.entry(reason).or_default(), count)?;
+        }
+        Ok(())
+    }
+
+    fn merge(&mut self, other: &Self) -> Result<(), ReportError> {
+        self.recorded.merge(&other.recorded)?;
+        add(&mut self.numerator, other.numerator)?;
+        add(&mut self.base_tokens, other.base_tokens)?;
+        self.unvalued(&other.unvalued)?;
+        self.pending.extend(&other.pending);
+        add(&mut self.valued_calls, other.valued_calls)?;
+        for (member, &weight) in &other.weights.0 {
+            self.weights.checked_add(member.clone(), weight)?;
+        }
+        Ok(())
+    }
+
+    fn render(
+        &self,
+        recorded: &atoms::Figures,
+        allocation: &Allocation,
+    ) -> Result<Figures, ReportError> {
+        let (deduced, fee_share) = self.deduced(recorded, allocation, &Fraction::default())?;
+        Ok(Figures {
+            calls: recorded.calls,
+            tokens: recorded.tokens()?,
+            cost: money(&recorded.cost)?,
+            list_value: ListValue {
+                currency: "USD",
+                nanos: round_nano_num(self.numerator).map_err(|_| ReportError::Arithmetic)?,
+                unvalued: self.unvalued.clone(),
+                not_yet_valued_hours: self.pending.len(),
+                base_rate_tier_untested_tokens: self.base_tokens,
+            },
+            deduced,
+            fee_share: (fee_share != 0).then(|| usd(fee_share)),
+            covered_by_plan_calls: recorded.covered_by_plan_calls,
+        })
+    }
+
+    fn deduced(
+        &self,
+        recorded: &atoms::Figures,
+        allocation: &Allocation,
+        unspread: &Fraction,
+    ) -> Result<(Option<Deduced>, i64), ReportError> {
+        let (mut share, pending) = allocation.row(&self.weights)?;
+        let fee_share = share.fee.round()?;
+        share.fee = share.fee.checked_add(unspread)?;
+        let usd_cost = recorded.cost.get("USD").copied();
+        let deduced = if usd_cost.is_some() || share.fee != Fraction::default() {
+            share.deduced(
+                "USD",
+                i64::try_from(usd_cost.unwrap_or_default()).map_err(|_| ReportError::Arithmetic)?,
+                pending.len(),
+            )?
+        } else {
+            None
+        };
+        Ok((deduced, fee_share))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Set {
+    total: Amount,
+    models: BTreeMap<(Option<String>, Option<String>), Amount>,
+}
+
+impl Set {
+    fn call(&mut self, call: &Call) -> Result<(), ReportError> {
+        self.total.call(call)?;
+        self.models
+            .entry(call.model.clone())
+            .or_default()
+            .call(call)
+    }
+
+    fn cached(
+        &mut self,
+        hour: i64,
+        current: bool,
+        model: (Option<String>, Option<String>),
+        cell: &Cell,
+    ) -> Result<(), ReportError> {
+        self.total.cached(hour, current, cell)?;
+        self.models
+            .entry(model)
+            .or_default()
+            .cached(hour, current, cell)
+    }
+}
+
+enum Owner {
+    Execution,
+    Earlier(&'static str),
+    Unmanaged(String),
+}
+
+fn owners(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    query: &Query,
+    request: &RangeRequest<'_>,
+) -> Result<BTreeMap<i64, Owner>, ReportError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "WITH matched AS ({}) SELECT c.event_key,c.atom,m.id,e.runner,e.producer
+        FROM execution_call_atom c CROSS JOIN usage_event e USING(event_key)
+        LEFT JOIN execution_atom a ON a.runner=substr(c.atom,1,instr(c.atom,':')-1)
+                                    AND a.atom=substr(c.atom,instr(c.atom,':')+1)
+        LEFT JOIN matched m ON (m.kind,m.id)=(a.kind,a.id)
+        WHERE c.occurred_at_ms>=? AND c.occurred_at_ms<?",
+        query.matched()
+    ))?;
+    let bindings = query.params.iter().cloned().chain([from.into(), to.into()]);
+    let mut rows = stmt.query(rusqlite::params_from_iter(bindings))?;
+    let mut result = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let event_key = row.get(0)?;
+        let atom: Option<String> = row.get(1)?;
+        let owner = if atom.is_some() {
+            if row.get::<_, Option<String>>(2)?.is_none() {
+                continue;
+            }
+            Owner::Execution
+        } else {
+            if request.filters.executions_only() {
+                continue;
+            }
+            let runner: Option<String> = row.get(3)?;
+            match Ungrouped::classify(runner.as_deref(), row.get(4)?) {
+                Ungrouped::Earlier(reason) => Owner::Earlier(reason),
+                Ungrouped::Unmanaged(harness) if request.include_unmanaged => {
+                    Owner::Unmanaged(harness)
+                }
+                Ungrouped::Unmanaged(_) => continue,
+            }
+        };
+        result.insert(event_key, owner);
+    }
+    Ok(result)
+}
+
+fn groups(keys: impl Iterator<Item = i64>) -> impl Iterator<Item = String> {
+    let mut keys = keys.peekable();
+    std::iter::from_fn(move || {
+        keys.peek()?;
+        // Integer event keys are from the ledger, not the request. Keeping each
+        // reduction bounded also bounds its measurements and timeline lookups.
+        let list = keys
+            .by_ref()
+            .take(5_000)
+            .map(|key| key.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        Some(format!("event_key IN ({list})"))
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Range {
+    executions: Amount,
+    earlier: BTreeMap<&'static str, Amount>,
+    unmanaged: BTreeMap<String, Amount>,
+}
+
+struct AggregateQuery {
+    cte: String,
+    from: String,
+    params: Vec<Value>,
+    daily: bool,
+}
+
+impl Range {
+    pub(super) fn read(
+        conn: &Connection,
+        valuer: &mut Valuer<'_>,
+        request: &RangeRequest<'_>,
+        query: &Query,
+    ) -> Result<Self, ReportError> {
+        let hours = valuer.ready_hours(request.from_ms, request.to_ms)?;
+        let mut result = Self::default();
+        let days = if crate::execution::has_pending(conn)? {
+            BTreeSet::new()
+        } else {
+            valuer.ready_days(request.from_ms, request.to_ms, &hours)?
+        };
+        let hourly = hours
+            .iter()
+            .copied()
+            .filter(|hour| !days.contains(&hour.div_euclid(24)))
+            .collect();
+        super::measure("range_days", || {
+            result.cached_days(conn, valuer, request, query, &days)
+        })?;
+        let hourly = if request.filters.is_empty() && !crate::execution::has_pending(conn)? {
+            super::measure("range_global_hours", || {
+                result.cached_global_hours(conn, valuer, request, hourly)
+            })?
+        } else {
+            hourly
+        };
+        super::measure("range_cache", || {
+            result.cached(conn, valuer, request, query, &hourly)
+        })?;
+        let mut at = request.from_ms;
+        for hour in hours.into_iter().map(Some).chain([None]) {
+            let end = hour.map_or(request.to_ms, |hour| hour * HOUR_MS);
+            while at < end {
+                let until = at.saturating_add(DAY_MS).min(end);
+                result.exact(conn, valuer, request, query, at, until)?;
+                at = until;
+            }
+            at = end.saturating_add(HOUR_MS);
+        }
+        Ok(result)
+    }
+
+    fn cached_global_hours(
+        &mut self,
+        conn: &Connection,
+        valuer: &Valuer<'_>,
+        request: &RangeRequest<'_>,
+        mut hours: BTreeSet<i64>,
+    ) -> Result<BTreeSet<i64>, ReportError> {
+        if hours.is_empty() {
+            return Ok(hours);
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT value FROM json_each(?1) h WHERE NOT EXISTS (
+            SELECT 1 FROM valuation_run_day_dirty d WHERE d.day=h.value/24-(h.value%24<0))",
+        )?;
+        let eligible: BTreeSet<i64> = stmt
+            .query_map([json_text(&hours)?], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut stmt = conn.prepare_cached("SELECT hour_number,owner_kind,owner_id,payload FROM valuation_run_hour_global
+            WHERE hour_number IN (SELECT value FROM json_each(?1)) AND (?2 OR owner_kind<>'sum-unmanaged')")?;
+        let mut rows = stmt.query(params![json_text(&eligible)?, request.include_unmanaged])?;
+        while let Some(row) = rows.next()? {
+            let hour = row.get(0)?;
+            let kind: String = row.get(1)?;
+            let cell = decode(&row.get::<_, String>(3)?)?;
+            let amount = if kind == "sum-execution" {
+                &mut self.executions
+            } else {
+                self.other_group(kind.trim_start_matches("sum-"), row.get(2)?)?
+            };
+            amount.cached(hour, valuer.values_current(hour), &cell)?;
+        }
+        hours.retain(|hour| !eligible.contains(hour));
+        Ok(hours)
+    }
+
+    fn cached_days(
+        &mut self,
+        conn: &Connection,
+        valuer: &Valuer<'_>,
+        request: &RangeRequest<'_>,
+        query: &Query,
+        days: &BTreeSet<i64>,
+    ) -> Result<(), ReportError> {
+        let (Some(first), Some(last)) = (days.first(), days.last()) else {
+            return Ok(());
+        };
+        let serialized = Value::Text(json_text(days)?);
+        let (cte, from, prefix) = if request.filters.is_empty() {
+            (
+                String::new(),
+                "FROM valuation_run_day c INDEXED BY valuation_run_day_totals
+                WHERE (c.owner_kind,c.owner_id,c.attribution)=('sum-execution','','null')",
+                &[][..],
+            )
+        } else {
+            (
+                format!("WITH matched AS ({}) ", query.matched()),
+                "FROM matched m
+                CROSS JOIN valuation_run_day c INDEXED BY valuation_run_day_totals
+                ON (c.owner_kind,c.owner_id,c.attribution)=(m.kind,m.id,'null') WHERE true",
+                query.params.as_slice(),
+            )
+        };
+        let from = format!(
+            "{from} AND c.day BETWEEN ? AND ? AND +c.day IN (SELECT value FROM json_each(?))"
+        );
+        let params = prefix
+            .iter()
+            .cloned()
+            .chain([(*first).into(), (*last).into(), serialized.clone()])
+            .collect();
+        self.aggregate_executions(
+            conn,
+            valuer,
+            AggregateQuery {
+                cte,
+                from,
+                params,
+                daily: true,
+            },
+        )?;
+        if !request.filters.executions_only() {
+            let filtered = !request.filters.is_empty();
+            let table_filter = if filtered {
+                "owner_kind IN ('earlier','unmanaged') AND (?2 OR owner_kind='earlier')"
+            } else {
+                "owner_kind IN ('sum-earlier','sum-unmanaged') AND (?2 OR owner_kind='sum-earlier')"
+            };
+            let mut stmt = conn.prepare_cached(&format!("SELECT day,owner_kind,owner_id,attribution,payload
+                FROM valuation_run_day WHERE day IN (SELECT value FROM json_each(?1)) AND {table_filter}"))?;
+            let mut rows = stmt.query(params![serialized, request.include_unmanaged])?;
+            while let Some(row) = rows.next()? {
+                if filtered
+                    && !request
+                        .filters
+                        .ungrouped(&decode(&row.get::<_, String>(3)?)?)
+                {
+                    continue;
+                }
+                let kind: String = row.get(1)?;
+                let amount = self.other_group(kind.trim_start_matches("sum-"), row.get(2)?)?;
+                amount.cached_day(row.get(0)?, &decode(&row.get::<_, String>(4)?)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn other_group(&mut self, kind: &str, id: String) -> Result<&mut Amount, ReportError> {
+        if kind == "unmanaged" {
+            Ok(self.unmanaged.entry(id).or_default())
+        } else {
+            let reason = match id.as_str() {
+                "not_a_run" => "not_a_run",
+                "recorded_before_run_data" => "recorded_before_run_data",
+                _ => return Err(ReportError::Integrity("invalid earlier-call reason")),
+            };
+            Ok(self.earlier.entry(reason).or_default())
+        }
+    }
+
+    fn exact(
+        &mut self,
+        conn: &Connection,
+        valuer: &mut Valuer<'_>,
+        request: &RangeRequest<'_>,
+        query: &Query,
+        from: i64,
+        to: i64,
+    ) -> Result<(), ReportError> {
+        let owners = super::measure("range_owners", || owners(conn, from, to, query, request))?;
+        let unattributed = |key| {
+            !request.filters.is_empty()
+                && matches!(
+                    owners.get(&key),
+                    Some(Owner::Earlier(_) | Owner::Unmanaged(_))
+                )
+        };
+        for filter in groups(owners.keys().copied()) {
+            super::measure("range_valuation", || {
+                valuer.calls(&filter, unattributed, |call| {
+                    match owners
+                        .get(&call.key)
+                        .ok_or(ReportError::Integrity("unselected runs call"))?
+                    {
+                        Owner::Execution => self.executions.call(&call),
+                        _ if call
+                            .attribution
+                            .as_ref()
+                            .is_some_and(|a| !request.filters.ungrouped(a)) =>
+                        {
+                            Ok(())
+                        }
+                        Owner::Earlier(reason) => {
+                            self.earlier.entry(*reason).or_default().call(&call)
+                        }
+                        Owner::Unmanaged(harness) => self
+                            .unmanaged
+                            .entry(harness.clone())
+                            .or_default()
+                            .call(&call),
+                    }
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    fn cached(
+        &mut self,
+        conn: &Connection,
+        valuer: &Valuer<'_>,
+        request: &RangeRequest<'_>,
+        query: &Query,
+        hours: &BTreeSet<i64>,
+    ) -> Result<(), ReportError> {
+        if hours.is_empty() {
+            return Ok(());
+        }
+        super::measure("range_cache_executions", || {
+            if request.filters.is_empty() {
+                return self.cached_executions(conn, valuer, request, query, hours);
+            }
+            let mut days = BTreeMap::<i64, BTreeSet<i64>>::new();
+            for hour in hours {
+                days.entry(hour.div_euclid(24)).or_default().insert(*hour);
+            }
+            for hours in days.values() {
+                self.cached_executions(conn, valuer, request, query, hours)?;
+            }
+            Ok(())
+        })?;
+        if !request.filters.executions_only() {
+            super::measure("range_cache_ungrouped", || {
+                self.cached_ungrouped(conn, valuer, request, hours)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn cached_executions(
+        &mut self,
+        conn: &Connection,
+        valuer: &Valuer<'_>,
+        request: &RangeRequest<'_>,
+        query: &Query,
+        hours: &BTreeSet<i64>,
+    ) -> Result<(), ReportError> {
+        let hour_binding = Value::Text(json_text(hours)?);
+        let filtered = !request.filters.is_empty();
+        let pending = crate::execution::has_pending(conn)?;
+        let narrow = filtered && !pending;
+        let cte = if narrow {
+            format!("WITH matched AS ({}) ", query.matched_activity())
+        } else if filtered {
+            format!("WITH matched AS ({}) ", query.matched())
+        } else {
+            String::new()
+        };
+        let table = if !filtered && pending {
+            "FROM valuation_run_cell c INDEXED BY valuation_run_cell_totals
+             CROSS JOIN execution_atom a ON (a.runner,a.atom)=(c.owner_kind,c.owner_id)"
+        } else {
+            // Filtered totals check membership below. Once every dated run
+            // atom has been assigned to an execution, unfiltered totals need
+            // no owner lookup.
+            "FROM valuation_run_cell c INDEXED BY valuation_run_cell_totals"
+        };
+        let mut from = format!("{table} WHERE c.kind=0 AND c.hour_number BETWEEN ? AND ?
+             AND +c.hour_number IN (SELECT value FROM json_each(?)) AND c.owner_kind IN ('broca','thalamus')");
+        if filtered {
+            // Build the matching atom set once. Unary + keeps the covered
+            // hour scan from turning into one seek per atom per hour.
+            from.push_str(" AND (+c.owner_kind,+c.owner_id) IN (
+                SELECT a.runner,a.atom FROM matched m CROSS JOIN execution_atom a INDEXED BY execution_atom_owner
+                  ON (a.kind,a.id)=(m.kind,m.id))");
+        }
+        let first = *hours
+            .first()
+            .ok_or(ReportError::Integrity("missing first cached hour"))?;
+        let last = *hours
+            .last()
+            .ok_or(ReportError::Integrity("missing last cached hour"))?;
+        let mut params = if filtered {
+            query.params.clone()
+        } else {
+            Vec::new()
+        };
+        if narrow {
+            params.extend([
+                first.saturating_mul(HOUR_MS).into(),
+                last.saturating_add(1).saturating_mul(HOUR_MS).into(),
+            ]);
+        }
+        params.extend([first.into(), last.into(), hour_binding]);
+        self.aggregate_executions(
+            conn,
+            valuer,
+            AggregateQuery {
+                cte,
+                from,
+                params,
+                daily: false,
+            },
+        )
+    }
+
+    fn aggregate_executions(
+        &mut self,
+        conn: &Connection,
+        valuer: &Valuer<'_>,
+        query: AggregateQuery,
+    ) -> Result<(), ReportError> {
+        let AggregateQuery {
+            cte,
+            from,
+            params,
+            daily,
+        } = query;
+        let bindings = || rusqlite::params_from_iter(&params);
+        // An hour contributes at most MAX_PUBLICATION_ROWS cells. Even for a
+        // day, SQLite can sum the two 32-bit limbs without overflowing i64.
+        let period = if daily { "c.day" } else { "c.hour_number" };
+        let sql = format!("{cte}SELECT {period},sum(c.calls),sum(c.unpriced),
+             sum(c.pending),sum(c.covered),sum(c.valued),count(c.usd_nanos),
+             sum(c.usd_nanos >> 32),sum(c.usd_nanos & 4294967295),sum(c.other_money),group_concat(c.weights,char(10))
+             {from} GROUP BY {period}");
+        #[cfg(test)]
+        if daily {
+            super::profile::explain(conn, &sql, &params)?;
+        }
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(bindings())?;
+        let mut other_money = false;
+        let query_stage = if daily {
+            "range_days_execution_sql"
+        } else {
+            "range_cache_execution_sql"
+        };
+        let weight_stage = if daily {
+            "range_days_execution_weights"
+        } else {
+            "range_cache_execution_weights"
+        };
+        while let Some(row) = super::measure(query_stage, || rows.next())? {
+            let period: i64 = row.get(0)?;
+            let hour = if daily {
+                period.checked_mul(24).ok_or(ReportError::Arithmetic)?
+            } else {
+                period
+            };
+            let current = daily || valuer.values_current(hour);
+            add(
+                &mut self.executions.recorded.calls,
+                read_sql_integer(row, 1)?,
+            )?;
+            add(
+                &mut self.executions.recorded.unpriced_measurements,
+                read_sql_integer(row, 2)?,
+            )?;
+            add(
+                &mut self.executions.recorded.pending_measurements,
+                read_sql_integer(row, 3)?,
+            )?;
+            add(
+                &mut self.executions.recorded.covered_by_plan_calls,
+                read_sql_integer(row, 4)?,
+            )?;
+            if current {
+                add(&mut self.executions.valued_calls, read_sql_integer(row, 5)?)?;
+            }
+            if row.get::<_, i64>(6)? > 0 {
+                let hi = i128::from(row.get::<_, i64>(7)?);
+                let lo = i128::from(row.get::<_, i64>(8)?);
+                add(
+                    self.executions
+                        .recorded
+                        .cost
+                        .entry("USD".into())
+                        .or_default(),
+                    (hi << 32) + lo,
+                )?;
+            }
+            other_money |= row.get::<_, i64>(9)? > 0;
+            super::measure(weight_stage, || {
+                if let Some(weights) = row.get::<_, Option<String>>(10)? {
+                    for weights in weights.lines() {
+                        let weights: Vec<_> = decode(weights)?;
+                        self.executions.cached_weights(hour, current, &weights)?;
+                    }
+                }
+                Ok::<_, ReportError>(())
+            })?;
+        }
+        if other_money {
+            let mut stmt =
+                conn.prepare_cached(&format!("{cte}SELECT c.payload {from} AND c.other_money"))?;
+            let mut rows = stmt.query(bindings())?;
+            while let Some(row) = rows.next()? {
+                let payload: String = row.get(0)?;
+                let cell = if daily {
+                    decode::<Daily>(&payload)?.figures
+                } else {
+                    decode::<Cell>(&payload)?
+                };
+                for (currency, amount) in cell.recorded.cost {
+                    add(
+                        self.executions.recorded.cost.entry(currency).or_default(),
+                        amount,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cached_ungrouped(
+        &mut self,
+        conn: &Connection,
+        valuer: &Valuer<'_>,
+        request: &RangeRequest<'_>,
+        hours: &BTreeSet<i64>,
+    ) -> Result<(), ReportError> {
+        let mut stmt = conn.prepare_cached("SELECT hour_number,owner_kind,owner_id,attribution,payload
+                FROM valuation_run_cell WHERE kind=0 AND hour_number IN (SELECT value FROM json_each(?1))
+                AND owner_kind IN ('earlier','unmanaged') AND (?2 OR owner_kind='earlier')")?;
+        let mut rows = stmt.query(params![json_text(hours)?, request.include_unmanaged])?;
+        while let Some(row) = super::measure("range_cache_ungrouped_sql", || rows.next())? {
+            if !request.filters.is_empty() {
+                let tuple: crate::attribution::Attribution = decode(&row.get::<_, String>(3)?)?;
+                if !request.filters.ungrouped(&tuple) {
+                    continue;
+                }
+            }
+            let kind: String = row.get(1)?;
+            let amount = self.other_group(&kind, row.get(2)?)?;
+            let hour = row.get(0)?;
+            let cell = decode(&row.get::<_, String>(4)?)?;
+            amount.cached(hour, valuer.values_current(hour), &cell)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn totals(
+        &self,
+        request: &RangeRequest<'_>,
+        count: Count,
+        allocation: &Allocation,
+    ) -> Result<Totals, ReportError> {
+        let mut total = Amount::default();
+        total.merge(&self.executions)?;
+        for amount in self.earlier.values().chain(self.unmanaged.values()) {
+            total.merge(amount)?;
+        }
+        let render = |amount: &Amount| {
+            Ok::<_, ReportError>(Other::from(amount.render(&amount.recorded, allocation)?))
+        };
+        let earlier_calls = self
+            .earlier
+            .iter()
+            .map(|(reason, amount)| {
+                Ok(Earlier {
+                    reason,
+                    figures: render(amount)?,
+                })
+            })
+            .collect::<Result<_, ReportError>>()?;
+        let unmanaged = request
+            .include_unmanaged
+            .then(|| {
+                self.unmanaged
+                    .iter()
+                    .map(|(harness, amount)| {
+                        Ok(Unmanaged {
+                            harness: harness.clone(),
+                            figures: render(amount)?,
+                        })
+                    })
+                    .collect::<Result<_, ReportError>>()
+            })
+            .transpose()?;
+        let unspread = if request.filters.is_empty() {
+            allocation.unspread_exact(|_| true)?
+        } else {
+            Fraction::default()
+        };
+        let (deduced, _) = total.deduced(&total.recorded, allocation, &unspread)?;
+        let unspread = unspread.round()?;
+        Ok(Totals {
+            executions: count.executions,
+            running: count.running,
+            unknown: count.unknown,
+            cost: money(&total.recorded.cost)?,
+            unpriced_measurements: total.recorded.unpriced_measurements,
+            pending_measurements: total.recorded.pending_measurements,
+            deduced,
+            deduced_coverage: DeducedCoverage {
+                valued_calls: total.valued_calls,
+                calls: total.recorded.calls,
+            },
+            covered_by_plan_calls: total.recorded.covered_by_plan_calls,
+            earlier_calls,
+            unmanaged,
+            unspread_fees: (unspread != 0).then(|| usd(unspread)),
+        })
+    }
+}
+
+pub(super) struct RowAmounts {
+    pub range: Option<Figures>,
+    pub whole: Figures,
+    pub models: Vec<Model>,
+    pub no_calls: Option<bool>,
+}
+
+pub(super) fn row(
+    conn: &Connection,
+    valuer: &mut Valuer<'_>,
+    id: &Identity,
+    range: Option<((i64, i64), &Allocation)>,
+) -> Result<RowAmounts, ReportError> {
+    let mut keys = atoms::call_times(conn, id)?;
+    let span = keys.values().flatten().copied().fold(None, |span, at| {
+        Some(span.map_or((at, at), |(first, last): (i64, i64)| {
+            (first.min(at), last.max(at))
+        }))
+    });
+    let mut ranged = Set::default();
+    let mut whole = Set::default();
+    let mut whole_ready = BTreeSet::new();
+    let mut range_ready = BTreeSet::new();
+    if let Some((first, last)) = span {
+        let from = first.div_euclid(HOUR_MS).saturating_mul(HOUR_MS);
+        let to = last
+            .div_euclid(HOUR_MS)
+            .saturating_add(1)
+            .saturating_mul(HOUR_MS);
+        whole_ready = valuer.ready_hours(from, to)?;
+        if let Some((bounds, _)) = range {
+            range_ready.extend(whole_ready.iter().copied().filter(|hour| {
+                hour.saturating_mul(HOUR_MS) >= bounds.0
+                    && hour.saturating_add(1).saturating_mul(HOUR_MS) <= bounds.1
+            }));
+        }
+        let (kind, id) = id.storage_parts();
+        let mut stmt = conn.prepare_cached("SELECT c.hour_number,c.provider,c.model,c.payload
+            FROM execution_atom a CROSS JOIN valuation_run_cell c INDEXED BY valuation_run_cell_owner
+              ON (c.owner_kind,c.owner_id)=(a.runner,a.atom)
+            WHERE (a.kind,a.id)=(?1,?2) AND c.kind=0 AND c.hour_number IN (SELECT value FROM json_each(?3))")?;
+        let mut rows = stmt.query(params![kind, id, json_text(&whole_ready)?])?;
+        while let Some(row) = rows.next()? {
+            let hour = row.get(0)?;
+            let model = (
+                decode(&row.get::<_, String>(1)?)?,
+                decode(&row.get::<_, String>(2)?)?,
+            );
+            let cell = decode(&row.get::<_, String>(3)?)?;
+            if range_ready.contains(&hour) {
+                ranged.cached(hour, valuer.values_current(hour), model.clone(), &cell)?;
+            }
+            whole.cached(hour, valuer.values_current(hour), model, &cell)?;
+        }
+    }
+    let exact_whole =
+        |at: Option<i64>| at.is_none_or(|at| !whole_ready.contains(&at.div_euclid(HOUR_MS)));
+    let exact_range = |at: Option<i64>| {
+        range.is_some_and(|(bounds, _)| {
+            at.is_some_and(|at| {
+                (bounds.0..bounds.1).contains(&at) && !range_ready.contains(&at.div_euclid(HOUR_MS))
+            })
+        })
+    };
+    keys.retain(|_, at| exact_whole(*at) || exact_range(*at));
+    for filter in groups(keys.keys().copied()) {
+        valuer.calls(
+            &filter,
+            |_| false,
+            |call| {
+                if exact_whole(call.at) {
+                    whole.call(&call)?;
+                }
+                if exact_range(call.at) {
+                    ranged.call(&call)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    let owned_allocation;
+    let whole_allocation = match range {
+        Some((bounds, allocation))
+            if span.is_none_or(|(first, last)| bounds.0 <= first && last < bounds.1) =>
+        {
+            allocation
+        }
+        _ => {
+            let (first, last) =
+                span.map_or((0, 0), |(first, last)| (first, last.saturating_add(1)));
+            owned_allocation = valuer.allocation(first, last)?;
+            &owned_allocation
+        }
+    };
+    let no_calls = (whole.total.recorded.calls == 0).then_some(true);
+    let empty = Amount::default();
+    let models = whole
+        .models
+        .iter()
+        .map(|(key, whole)| {
+            let (provider, model) = key.clone();
+            let range = range
+                .map(|(_, allocation)| {
+                    let amount = ranged.models.get(key).unwrap_or(&empty);
+                    amount.render(&amount.recorded, allocation)
+                })
+                .transpose()?;
+            let whole = whole.render(&whole.recorded, whole_allocation)?;
+            Ok(Model {
+                provider,
+                model,
+                range,
+                whole,
+            })
+        })
+        .collect::<Result<_, ReportError>>()?;
+    Ok(RowAmounts {
+        range: range
+            .map(|(_, allocation)| ranged.total.render(&ranged.total.recorded, allocation))
+            .transpose()?,
+        whole: whole
+            .total
+            .render(&whole.total.recorded, whole_allocation)?,
+        models,
+        no_calls,
+    })
+}

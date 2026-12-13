@@ -177,6 +177,7 @@ impl Maps {
             workload: Some(fact.workload.clone()),
             project_id: fact.project_id.clone(),
             workspace,
+            task: None,
         }
     }
 }

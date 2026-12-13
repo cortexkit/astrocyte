@@ -42,9 +42,10 @@ see [operations](operations.md).
   `spend.report`, `spend.subscription.report`, `spend.workclass.report`,
   `spend.ledger.coverage`, `spend.charge.explain`, `spend.reconcile`,
   `spend.multiplier.report`, `spend.multiplier.pace`, `usage.cache.sessions`,
-  `usage.cache.steps`, `usage.runs.list` and `usage.runs.detail`. The manifest
-  declares `flow-scopes/v1` and names these in `flow_operations`; the same list
-  controls dispatch. Run reads retain their principal checks on flow routes.
+  `usage.cache.steps`, `usage.runs.list`, `usage.runs.rows` and `usage.runs.detail`.
+  The manifest declares `flow-scopes/v1` and names these in `flow_operations`;
+  the same list controls dispatch. Run reads retain their principal checks on
+  flow routes.
 - Except for the two budget operations, every other operation on a flow route
   is refused `flow_scopes_unsupported` before dispatch, including every ledger
   write and the principal-checked reads
@@ -96,9 +97,10 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.multiplier.pace` | read | `quota_provider`, `from_ms`, `to_ms`, `plan?`, `pool?` |
 | `usage.cache.sessions` | read | `since_ms?`, `harness?`, `limit?` |
 | `usage.cache.steps` | read | `harness`, `session`, `limit?`, `after_cursor?` |
-| `usage.runs.list` | read | `from_ms`, `to_ms`, `harness?`, `limit?`, `after?` |
-| `usage.runs.detail` | read | `key`, `limit?`, `after?` |
-| `usage.runs.subscribe` | read, watch | none |
+| `usage.runs.list` | read | `v?`, `from_ms`, `to_ms`, `limit?`, `after?`; `harness?` in v1, `where?`, `include_unmanaged?` in v2 |
+| `usage.runs.rows` | read | `v: 2`, `keys`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?` |
+| `usage.runs.detail` | read | `v?`, `key`, `limit?`, `after?`; optional `from_ms` and `to_ms` together in v2 |
+| `usage.runs.subscribe` | read, watch | `v?` |
 | `spend.quota.history` | read | `from_ms`, `to_ms`, `grain`, `quota_providers?` |
 | `usage.steps.subscribe` | read, watch | `harness?`, `session?` |
 | `usage.steps.read` | read | `after?`, `limit?`, `harness?`, `session?` |
@@ -1335,9 +1337,73 @@ Synthetic vectors and SHA-256 checksums are published under
 `crates/astrocyte-module/test-vectors/usage-runs-v1/`. Tests regenerate frame bodies
 through the real dispatch and the serving path's shared permission refusal.
 
+#### Runs v2
+
+Select v2 with `v: 2`. Omitting `v` on list, detail or subscribe selects v1.
+V2 lists one row per execution: a job with its member runs, or one standalone
+run. Keys are `{computer, kind, id}`. A job ID is `{job_kind, id}` with kind
+`worker`, `seat` or `sidekick`; a run ID is `{runner:"broca", run_id}` or
+`{runner:"thalamus", turn_id}`. `kind` is `job` or `run` respectively.
+
+V2 list and rows take the same half-open range (at most 31 days), optional
+`include_unmanaged` (default false) and `where`. Filter fields are arrays:
+`alfonso`, `project_id` and `workspace` accept names or `null` for unassigned;
+`work` accepts `{workload, task?}`, and `runner` accepts `{runner, harness?}`.
+`status` accepts `running`, `unknown`, `succeeded`, `failed`, `stopped` and
+`completed_unclassified`. Entries in one array are ORed; different filters
+are ANDed. Each execution has one attribution, but a task filter can match a
+member. Earlier and unmanaged calls use each call's own attribution; status
+and runner filters exclude both groups.
+
+A row matches the range when its activity span overlaps the range or one of its
+calls falls inside. Filters select whole executions, not a subset of their
+members or calls. `range` counts only calls in the range; `whole` counts all
+calls. `no_calls: true` and `covered_by_plan_calls` distinguish no calls and
+covered calls from a recorded zero. Totals include `earlier_calls` by reason
+and, only with `include_unmanaged: true`, `unmanaged` by harness. Unmanaged
+calls are never turned into execution rows. A call is unmanaged if it lacks a
+runner label and its producer is `claude-code`, `codex`, `opencode`, `opencode-v2`,
+`pi`, `gemini`, `goose`, `omp` or `kimi`. This can include older Thalamus calls
+recorded before runner labels existed.
+
+Start evidence, current input and activity in the last two hours are required
+for `running`. A silent runner death can leave a row running for up to two hours
+after its last activity. Thalamus turns derived from payer links have
+`start_source: "first_call"` and `status: "unknown"`; turn events are not read.
+An event set aside by the lifecycle reader is lost to the projection and is
+visible only as a set-aside record.
+
+List returns `{v, revision, rows, retired, next?, totals}`. A cursor binds the
+range and filters, including `include_unmanaged`. The fixed sort pair keeps a
+late start from moving a row. Paging never repeats a key or skips one that
+existed when the walk began and kept matching through its end. Rows that stop
+matching are absent from later pages. Keys that retired since the walk began
+and are still retired appear as `{key, replaced_by}`. To discover newly added
+rows above the cursor, read the first page again.
+
+Rows refreshes at most 200 existing `keys` and returns
+`{v, revision, rows, retired, left, totals}`. Replaced keys appear in `retired`
+with their replacement even if it is filtered out. Unknown keys and keys no
+longer matching (for example a run that succeeded while filtered to `running`)
+appear in `left`. Totals always cover the entire filtered range, as on list.
+A malformed key, more than 200 keys, an unsupported version or an unknown
+status is `invalid_request`. A range over 31 days is `range_too_large`.
+
+Detail returns `{v, row, items, next?}` for the whole execution; items retain
+the v1 shape and order. The optional range adds `range` figures to the row and
+each model without filtering items. Without a range those figures are omitted;
+`whole` is always present. V2 detail and list default to 50 items and allow
+1–200. Continue with the same key and range on detail or the same range and
+filters on list; a mismatched cursor is `invalid_request`.
+
+See the [v2 read vectors](../crates/astrocyte-module/test-vectors/usage-runs-v2/README.md)
+for exact replies, both filter examples and the matching row counts.
+
 #### `usage.runs.subscribe`
 
-The request is `{}`. Each StreamData body is only `{"cursor":"<opaque>"}`.
+For `{}` or `{v: 1}`, each StreamData body is only `{"cursor":"<opaque>"}`.
+For `{v: 2}` the body is `{cursor, revision}` and lifecycle, attribution,
+membership and status-tick changes to the execution revision also send notices.
 The cursor advances within the process when a committed call, a new or superseding
 charge head (the current recorded price row for a measurement), or a rebuilt
 run-summary hour could change Runs reads. A replacement charge preserves the
@@ -1350,11 +1416,13 @@ ledger sends nothing. No call or price evidence is carried by a notice.
 Admission is exactly the Runs reads' admission: local apps and Callosum phone
 and desktop routes, not flows. The watch shares the step watch's 16 subscription slots and
 held-request pool. Opening refusals are `not_permitted`, `subscription_capacity`,
-`draining`, and `malformed` (unknown parameters). Cancellation ends with the same
+`draining`, `malformed` (unknown parameters), and `invalid_request` (unsupported
+version). Cancellation ends with the same
 `cancelled` error as the step watch; route closure and module shutdown end the
 stream. A slow subscriber receives the newest coalesced token rather than a
 queue of intermediate tokens. Synthetic request, notice and refusal vectors with
 checksums are in `crates/astrocyte-module/test-vectors/usage-runs-subscribe-v1/`.
+See also the [v2 watch vectors](../crates/astrocyte-module/test-vectors/usage-runs-subscribe-v2/README.md).
 
 ### 4.5 Quota history (`spend.quota.history`)
 

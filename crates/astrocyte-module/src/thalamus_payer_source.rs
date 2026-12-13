@@ -106,9 +106,13 @@ impl ThalamusPayerSource {
             }
             let cursor = state.with_conn(|conn| {
                 conn.query_row(
-                    "SELECT incarnation,through_seq FROM thalamus_payer_cursor WHERE singleton=1",
+                    "SELECT incarnation,through_seq,link_through_seq FROM thalamus_payer_cursor WHERE singleton=1",
                     [],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                    |row| Ok(Cursor {
+                        incarnation: row.get(0)?,
+                        through: row.get(1)?,
+                        link_through: row.get(2)?,
+                    }),
                 )
                 .optional()
                 .map_err(sql)
@@ -119,7 +123,7 @@ impl ThalamusPayerSource {
             if stop.load(Ordering::Relaxed) {
                 return Err(SourceDrainError::Stopped);
             }
-            let complete = page.through >= page.high_water;
+            let complete = !page.filling_links && page.through >= page.high_water;
             mode.write(state, |tx| {
                 harness_drain::ensure_runtime_row_in_tx(tx,SOURCE_KEY).map_err(sql)?;
                 for session in &page.sessions {
@@ -130,14 +134,16 @@ impl ThalamusPayerSource {
                     count_coverage(tx,"set_aside",&record.locator)?;
                 }
                 for record in &page.rows {
-                    if !mirror(tx, &page.incarnation, record)? { continue; }
-                    if let Some(reason) = record_row(state,tx,record,at)? {
-                        evidence.push(SetAsideRecord {locator:format!("{}:seq:{}:attempt:{}",self.path.display(),record.seq,record.attempt_id),reason});
-                        count_coverage(tx,"set_aside",&record.attempt_id)?;
+                    if !page.filling_links && mirror(tx, &page.incarnation, record)? {
+                        if let Some(reason) = record_row(state,tx,record,at)? {
+                            evidence.push(SetAsideRecord {locator:format!("{}:seq:{}:attempt:{}",self.path.display(),record.seq,record.attempt_id),reason});
+                            count_coverage(tx,"set_aside",&record.attempt_id)?;
+                        }
                     }
+                    record_run_link(tx, record)?;
                 }
                 harness_drain::record_set_aside_in_tx(tx,SOURCE_KEY,&evidence,at)?;
-                tx.execute("INSERT INTO thalamus_payer_cursor(singleton,incarnation,through_seq) VALUES (1,?1,?2) ON CONFLICT(singleton) DO UPDATE SET incarnation=excluded.incarnation,through_seq=excluded.through_seq",params![page.incarnation,page.through]).map_err(sql)?;
+                tx.execute("INSERT INTO thalamus_payer_cursor(singleton,incarnation,through_seq,link_through_seq) VALUES (1,?1,?2,?3) ON CONFLICT(singleton) DO UPDATE SET incarnation=excluded.incarnation,through_seq=excluded.through_seq,link_through_seq=excluded.link_through_seq",params![page.incarnation,page.through,page.link_through]).map_err(sql)?;
                 tx.execute("UPDATE source_runtime SET lineage=?2,consumed_ordinal=?3,high_water_ordinal=?4,last_success_ms=?5,pending_known=?6,pending_unknown=0 WHERE source_key=?1",params![SOURCE_KEY,page.incarnation,page.through,page.high_water,at,page.high_water.saturating_sub(page.through)]).map_err(sql)?;
                 if complete {
                     store_watermark_in_tx(tx,at)?;
@@ -229,12 +235,27 @@ struct Record {
     provider_response_id: Option<String>,
     usage_json: Option<String>,
     admission_id: Option<String>,
+    run_link: Option<RunLink>,
+}
+
+#[derive(Clone, Debug)]
+struct RunLink {
+    turn_id: String,
+    run_id: Option<String>,
+}
+
+struct Cursor {
+    incarnation: String,
+    through: i64,
+    link_through: Option<i64>,
 }
 
 struct Page {
     incarnation: String,
     through: i64,
     high_water: i64,
+    link_through: Option<i64>,
+    filling_links: bool,
     sessions: Vec<Session>,
     rows: Vec<Record>,
     evidence: Vec<SetAsideRecord>,
@@ -251,7 +272,7 @@ fn store_watermark_in_tx(tx: &Transaction<'_>, at: i64) -> Result<(), String> {
 
 fn read_page(
     path: &Path,
-    cursor: Option<&(String, i64)>,
+    cursor: Option<&Cursor>,
     sessions_loaded: Option<&SessionSnapshot>,
 ) -> Result<Page, String> {
     let conn =
@@ -279,15 +300,31 @@ fn read_page(
     if incarnation.is_empty() {
         return Err("payer incarnation is empty".into());
     }
-    let after = cursor
-        .filter(|(old, _)| old == &incarnation)
-        .map_or(0, |(_, seq)| *seq);
+    let cursor = cursor.filter(|old| old.incarnation == incarnation);
+    let after = cursor.map_or(0, |old| old.through);
+    let link_through = cursor.and_then(|old| old.link_through);
     let high_water = tx
         .query_row("SELECT COALESCE(MAX(seq),0) FROM payer_record", [], |row| {
             row.get::<_, i64>(0)
         })
         .map_err(sql)?
         .max(after);
+    // Schema 2 also exists without the turn columns. Only advance the fill
+    // cursor when both columns are available in this read snapshot.
+    let has_links: bool = tx
+        .query_row(
+            "SELECT COUNT(*)=2 FROM pragma_table_info('payer_record')
+             WHERE name IN ('turn_id','run_id')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    let filling_links = has_links && link_through.unwrap_or(0) < after;
+    let (page_after, page_end) = if filling_links {
+        (link_through.unwrap_or(0), after)
+    } else {
+        (after, high_water)
+    };
     // Session declarations are independent of the record page. Mirror their
     // snapshot once per drain, including declarations with no records yet.
     // A changed incarnation names a replaced or restored payer history, so
@@ -303,21 +340,32 @@ fn read_page(
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql)?
     };
+    let link_columns = if has_links {
+        "turn_id,run_id"
+    } else {
+        "NULL AS turn_id,NULL AS run_id"
+    };
     let mut statement = tx
         .prepare(&format!(
             "SELECT seq,attempt_id,harness,session,request_kind,step_ref,recorded_at_ms,
                 provider,model,charge_basis,auth_selection,account_ref,outcome,
-                provider_request_id,provider_response_id,usage_json,{admission_column}
-         FROM payer_record WHERE seq>?1 ORDER BY seq LIMIT ?2"
+                provider_request_id,provider_response_id,usage_json,{admission_column},{link_columns}
+         FROM payer_record WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT ?3"
         ))
         .map_err(sql)?;
-    let mut query = statement.query(params![after, PAGE_LIMIT]).map_err(sql)?;
-    let mut through = after;
+    let mut query = statement
+        .query(params![page_after, page_end, PAGE_LIMIT])
+        .map_err(sql)?;
+    let mut through = page_end;
+    let mut read = 0;
     let mut rows = Vec::new();
     let mut evidence = Vec::new();
     while let Some(row) = query.next().map_err(sql)? {
         let seq: i64 = row.get(0).map_err(sql)?;
-        through = seq;
+        read += 1;
+        if read == PAGE_LIMIT {
+            through = seq;
+        }
         let decoded = (|| {
             Ok::<_, rusqlite::Error>(Record {
                 seq,
@@ -337,10 +385,23 @@ fn read_page(
                 provider_response_id: row.get(14)?,
                 usage_json: row.get(15)?,
                 admission_id: row.get(16)?,
+                run_link: None,
             })
         })();
         match decoded {
-            Ok(record) => rows.push(record),
+            Ok(mut record) => {
+                match read_run_link(row) {
+                    Ok(link) => record.run_link = link,
+                    Err(error) => evidence.push(SetAsideRecord {
+                        locator: format!(
+                            "{}:incarnation:{incarnation}:seq:{seq}:run-link",
+                            path.display()
+                        ),
+                        reason: error.to_string(),
+                    }),
+                }
+                rows.push(record);
+            }
             Err(error) => evidence.push(SetAsideRecord {
                 locator: format!("{}:incarnation:{incarnation}:seq:{seq}", path.display()),
                 reason: error.to_string(),
@@ -368,12 +429,27 @@ fn read_page(
     }
     Ok(Page {
         incarnation,
-        through,
+        through: if filling_links { after } else { through },
         high_water,
+        link_through: if has_links {
+            Some(through)
+        } else {
+            link_through
+        },
+        filling_links,
         sessions,
         rows,
         evidence,
     })
+}
+
+fn read_run_link(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<RunLink>> {
+    let turn_id: Option<String> = row.get("turn_id")?;
+    let run_id: Option<String> = row.get("run_id")?;
+    Ok(turn_id.filter(|id| !id.is_empty()).map(|turn_id| RunLink {
+        turn_id,
+        run_id: run_id.filter(|id| !id.is_empty()),
+    }))
 }
 
 fn mirror(tx: &Transaction<'_>, incarnation: &str, record: &Record) -> Result<bool, String> {
@@ -389,6 +465,93 @@ fn mirror(tx: &Transaction<'_>, incarnation: &str, record: &Record) -> Result<bo
     }
     tx.execute("INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,request_kind,step_ref,recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref,outcome,provider_request_id,provider_response_id,usage_json,admission_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",params![record.attempt_id,record.seq,incarnation,record.harness,record.session,record.request_kind,record.step_ref,record.recorded_at,record.provider,record.model,record.charge_basis,record.auth_selection,record.account_ref,record.outcome,record.provider_request_id,record.provider_response_id,record.usage_json,record.admission_id]).map_err(sql)?;
     Ok(true)
+}
+
+fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> {
+    let Some(link) = &record.run_link else {
+        return Ok(());
+    };
+    // A replacement payer store can replay an attempt. Derive event identities
+    // from the immutable mirror, not from potentially different replay fields.
+    let payer = tx
+        .prepare_cached(
+            "SELECT harness,session,request_kind,step_ref,usage_json,model
+             FROM thalamus_payer_record AS p WHERE p.attempt_id=?1
+             AND NOT EXISTS (SELECT 1 FROM thalamus_payer_run_link WHERE attempt_id=p.attempt_id)",
+        )
+        .map_err(sql)?
+        .query_row([&record.attempt_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .optional()
+        .map_err(sql)?;
+    let Some((harness, session, kind, step, usage, model)) = payer else {
+        return Ok(());
+    };
+
+    let mut identities = tx
+        .prepare_cached("INSERT INTO thalamus_payer_call_identity VALUES (?1,?2)")
+        .map_err(sql)?;
+    let mut add_identity = |producer: &str, lineage: Option<&str>, reference: &str| {
+        let event = event_id(producer, lineage, reference)
+            .map_err(|error| format!("derive linked payer call identity: {error:?}"))?;
+        identities
+            .execute(params![record.attempt_id, event])
+            .map_err(sql)?;
+        Ok::<_, String>(())
+    };
+    if matches!(harness.as_str(), "claude-code" | "opencode" | "pi") {
+        if kind == "main" && main_usage(usage.as_deref()).is_ok() {
+            if let Some(step) = &step {
+                // Pi and Claude can store the owner's session on the event,
+                // so the stable producer step identifies the transcript call.
+                add_identity(&harness, None, step)?;
+            }
+        } else if rowless_kind(&kind) && step.is_none() && !record.attempt_id.is_empty() {
+            if let Some(decoded) = usage.and_then(|usage| decode_attempt_usage(&usage, &model).ok())
+            {
+                for index in 0..decoded.models.len() {
+                    let reference = rowless_ref(&record.attempt_id, decoded.by_model, index);
+                    add_identity("thalamus-harness", Some(&session), &reference)?;
+                }
+            }
+        }
+    }
+    tx.execute(
+        "INSERT INTO thalamus_payer_run_link(attempt_id,turn_id,run_id) VALUES (?1,?2,?3)",
+        params![record.attempt_id, link.turn_id, link.run_id],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+fn rowless_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "keep_warm"
+            | "prime"
+            | "resend_first_attempt"
+            | "failed_before_row"
+            | "title"
+            | "compaction_hook"
+            | "generate"
+            | "fork_answer"
+    )
+}
+
+fn rowless_ref(attempt: &str, by_model: bool, index: usize) -> String {
+    if by_model {
+        format!("{attempt}#{}", index + 1)
+    } else {
+        attempt.to_owned()
+    }
 }
 
 pub(crate) fn count_coverage(
@@ -443,17 +606,7 @@ fn record_row(
         }
         return Ok(None);
     }
-    if !matches!(
-        record.request_kind.as_str(),
-        "keep_warm"
-            | "prime"
-            | "resend_first_attempt"
-            | "failed_before_row"
-            | "title"
-            | "compaction_hook"
-            | "generate"
-            | "fork_answer"
-    ) {
+    if !rowless_kind(&record.request_kind) {
         return Ok(Some(format!(
             "unknown request_kind {}",
             harness_drain::bounded_producer_string(&record.request_kind)
@@ -487,11 +640,7 @@ fn record_row(
         let request = EventRecordRequest {
             producer: "thalamus-harness".into(),
             producer_lineage: Some(record.session.clone()),
-            producer_ref: if decoded.by_model {
-                format!("{}#{}", record.attempt_id, index + 1)
-            } else {
-                record.attempt_id.clone()
-            },
+            producer_ref: rowless_ref(&record.attempt_id, decoded.by_model, index),
             prior_event_ref: None,
             harness: Some(record.harness.clone()),
             project_root: None,
@@ -725,6 +874,10 @@ mod gateway_tests;
 #[cfg(test)]
 #[path = "thalamus_payer_schema_tests.rs"]
 mod schema_tests;
+
+#[cfg(test)]
+#[path = "thalamus_payer_run_link_tests.rs"]
+mod run_link_tests;
 
 #[cfg(test)]
 #[path = "tests/payer_refusal_fallback_218.rs"]

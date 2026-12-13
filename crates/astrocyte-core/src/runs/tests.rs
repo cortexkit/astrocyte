@@ -631,7 +631,12 @@ fn runs_query_plans_seek_base_ranges_and_batched_keys_without_statistics() {
             "usage_event_flow_time",
         ),
     ] {
-        let p = plan(&c, &base_sql(filter, index));
+        let p = plan(
+            &c,
+            &base_sql(&format!(
+                "SELECT * FROM usage_event INDEXED BY {index} WHERE {filter}"
+            )),
+        );
         assert!(p.contains(index), "{p}");
         assert!(p.contains("SEARCH usage_event"), "{p}");
         assert!(!p.contains("SCAN usage_event"), "{p}");

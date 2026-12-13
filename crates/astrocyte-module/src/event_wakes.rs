@@ -41,7 +41,7 @@ struct Lane {
 }
 
 #[derive(Default)]
-pub(crate) struct Control(Mutex<BTreeMap<Source, Lane>>);
+pub(crate) struct Control(Mutex<BTreeMap<Source, Lane>>, tokio::sync::Notify);
 
 pub(crate) struct Ticket<'a> {
     control: &'a Control,
@@ -152,25 +152,46 @@ impl Control {
             .or_default()
             .waiting
             .push(send);
+        if source == Source::Attribution(astrocyte_core::attribution::Publisher::Prefrontal.key()) {
+            self.1.notify_one();
+        }
         receive
+    }
+
+    pub(crate) async fn prefrontal_wake(&self) {
+        self.1.notified().await;
     }
 
     /// Detach the waiting batch before opening a route. A message arriving during
     /// that read must wait for another read, even if the first one commits.
     pub(crate) fn begin(&self, source: Source, full_tick: bool, now: i64) -> Option<Ticket<'_>> {
+        self.begin_when(source, now, |lane| {
+            full_tick
+                && lane.absent.may_try(now)
+                && (!lane.attached
+                    || lane.failed
+                    || lane
+                        .last_started
+                        .is_none_or(|last| now.saturating_sub(last) >= source.backstop()))
+        })
+    }
+
+    pub(crate) fn begin_periodic(&self, source: Source, due: bool, now: i64) -> Option<Ticket<'_>> {
+        self.begin_when(source, now, |_| due)
+    }
+
+    fn begin_when(
+        &self,
+        source: Source,
+        now: i64,
+        due: impl FnOnce(&Lane) -> bool,
+    ) -> Option<Ticket<'_>> {
         let mut lanes = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let lane = lanes.entry(source).or_default();
-        let due = full_tick
-            && lane.absent.may_try(now)
-            && (!lane.attached
-                || lane.failed
-                || lane
-                    .last_started
-                    .is_none_or(|last| now.saturating_sub(last) >= source.backstop()));
-        if lane.waiting.is_empty() && !lane.more && !due {
+        if lane.waiting.is_empty() && !lane.more && !due(lane) {
             return None;
         }
         lane.more = false;

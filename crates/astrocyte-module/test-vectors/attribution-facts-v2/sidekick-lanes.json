@@ -1,0 +1,163 @@
+{
+  "result": {
+    "facts": [
+      {
+        "alfonso": "fixture-agent",
+        "effective_from_ms": 100,
+        "fact_id": "attr:fixture:1",
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 100,
+        "seq": 1,
+        "started_at_ms": 100,
+        "subject": {
+          "id": "sk_attribution_sample",
+          "job_kind": "sidekick",
+          "kind": "job"
+        },
+        "supersedes": null,
+        "title": "Inspect fixture files",
+        "workload": "sidekick"
+      },
+      {
+        "alfonso": "fixture-agent",
+        "effective_from_ms": 100,
+        "fact_id": "attr:fixture:2",
+        "job": {
+          "id": "sk_attribution_sample",
+          "kind": "sidekick"
+        },
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 120,
+        "seq": 2,
+        "subject": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:sidekick-lead"
+        },
+        "supersedes": null,
+        "workload": "sidekick"
+      },
+      {
+        "alfonso": "fixture-agent",
+        "effective_from_ms": 100,
+        "fact_id": "attr:fixture:3",
+        "job": {
+          "id": "sk_attribution_sample",
+          "kind": "sidekick"
+        },
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 130,
+        "seq": 3,
+        "subject": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:sidekick-lane-one"
+        },
+        "supersedes": null,
+        "task": "prefrontal.sidekick.explore",
+        "workload": "sidekick"
+      },
+      {
+        "alfonso": "fixture-agent",
+        "effective_from_ms": 140,
+        "fact_id": "attr:fixture:4",
+        "job": {
+          "id": "sk_attribution_sample",
+          "kind": "sidekick"
+        },
+        "parent": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:sidekick-lane-one"
+        },
+        "project_id": null,
+        "recorded_at_ms": 140,
+        "seq": 4,
+        "subject": {
+          "harness": "broca",
+          "kind": "run",
+          "run_id": "run_lane_one"
+        },
+        "supersedes": null,
+        "task": "prefrontal.sidekick.explore",
+        "workload": "sidekick"
+      },
+      {
+        "alfonso": "fixture-agent",
+        "effective_from_ms": 100,
+        "fact_id": "attr:fixture:5",
+        "job": {
+          "id": "sk_attribution_sample",
+          "kind": "sidekick"
+        },
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 150,
+        "seq": 5,
+        "subject": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:sidekick-lane-two"
+        },
+        "supersedes": null,
+        "task": "prefrontal.sidekick.map",
+        "workload": "sidekick"
+      },
+      {
+        "alfonso": "fixture-agent",
+        "effective_from_ms": 160,
+        "fact_id": "attr:fixture:6",
+        "job": {
+          "id": "sk_attribution_sample",
+          "kind": "sidekick"
+        },
+        "parent": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:sidekick-lane-two"
+        },
+        "project_id": null,
+        "recorded_at_ms": 160,
+        "seq": 6,
+        "subject": {
+          "harness": "broca",
+          "kind": "run",
+          "run_id": "run_lane_two"
+        },
+        "supersedes": null,
+        "task": "prefrontal.sidekick.map",
+        "workload": "sidekick"
+      },
+      {
+        "alfonso": "fixture-agent",
+        "effective_from_ms": 190,
+        "ended_at_ms": 190,
+        "fact_id": "attr:fixture:7",
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 190,
+        "seq": 7,
+        "started_at_ms": 100,
+        "status": "succeeded",
+        "subject": {
+          "id": "sk_attribution_sample",
+          "job_kind": "sidekick",
+          "kind": "job"
+        },
+        "supersedes": "attr:fixture:1",
+        "title": "Inspect fixture files",
+        "workload": "sidekick"
+      }
+    ],
+    "next": "7",
+    "through": 7
+  }
+}

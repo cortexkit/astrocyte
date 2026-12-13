@@ -393,6 +393,53 @@ fn thalamus_stopped_opencode2_sample_uses_payer_counts() {
 }
 
 #[test]
+fn thalamus_stopped_payer_call_keeps_estimates_and_links_to_execution() {
+    let replay = Replay::new();
+    replay.state.acknowledge_module_hello();
+    let mut row = sample("opencode2.json")["payer_row"].clone();
+    row["charge_basis"] = json!("metered_api");
+    replay.declare_payer(text(&row, "harness"), text(&row, "session"));
+    replay
+        .db
+        .execute_batch(
+            "ALTER TABLE payer_record ADD COLUMN turn_id TEXT;
+             ALTER TABLE payer_record ADD COLUMN run_id TEXT;",
+        )
+        .unwrap();
+    replay.payer(&row);
+    let turn = "turn_stopped";
+    let run = "run_stopped";
+    assert_eq!(
+        replay
+            .db
+            .execute(
+                "UPDATE payer_record SET turn_id=?2,run_id=?3 WHERE attempt_id=?1",
+                (text(&row, "attempt_id"), turn, run),
+            )
+            .unwrap(),
+        1
+    );
+
+    let host = replay.host(&row, json!({"input":0,"output":0}), None);
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert_eq!(replay.price(AT), 1);
+    assert_usage(&replay, OPENCODE_COUNTS);
+    assert_charge(&replay, Some(13_000), OPENCODE_COUNTS.len());
+    assert_eq!(
+        replay.column(
+            "SELECT e.producer_ref || ':' || l.turn_id || ':' || l.run_id
+             FROM thalamus_payer_call_run l JOIN usage_event e USING(event_key)"
+        ),
+        [format!("{}:{turn}:{run}", text(&row, "step_ref"))]
+    );
+    assert_eq!(
+        replay.column("SELECT id FROM execution WHERE kind='thalamus'"),
+        [turn]
+    );
+}
+
+#[test]
 fn thalamus_stopped_pi_sample_uses_payer_counts() {
     assert_sample("pi.json", json!({"input":11,"output":0}), PI_COUNTS, 17_000);
 }

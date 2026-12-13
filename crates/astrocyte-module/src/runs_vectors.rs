@@ -9,6 +9,9 @@ use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod check;
+mod v2;
+
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/usage-runs-v1");
 const SESSION: &str = "ses_SyntheticRuns7pUwcjKtrYmEu0ILcUmY92";
 const RUN: &str = "run-sid-7pUwcjKtrYmEu0ILcUmY92";
@@ -50,6 +53,122 @@ fn served(state: &SharedState, method: &str, params: Value) -> Value {
         Ok(result) => json!({"result":result}),
         Err((code, message)) => json!({"error":{"code":code,"message":message}}),
     }
+}
+
+#[test]
+fn runs_list_v2_dispatch_checks_version_bounds_and_cursor_scope() {
+    let state = state();
+    const COMPUTER: &str = "00000000000000000000000000000001";
+    state.identify_budget_computer(Some(subc_protocol::MachineId::parse(COMPUTER).unwrap()));
+    state
+        .with_conn(|conn| {
+            let tx = conn.unchecked_transaction().unwrap();
+            astrocyte_core::execution::drain_batch(&tx).unwrap();
+            tx.commit().unwrap();
+            Ok::<_, String>(())
+        })
+        .unwrap();
+    let read = |params| served(&state, ops::OP_RUNS_LIST, params);
+    let v1 = read(json!({"from_ms":0,"to_ms":100}));
+    assert_eq!(v1, read(json!({"v":1,"from_ms":0,"to_ms":100})));
+    let v2 = read(json!({"v":2,"from_ms":0,"to_ms":100,"include_unmanaged":true}));
+    assert_eq!(v2["result"]["v"], 2);
+    assert_eq!(
+        v2["result"]["rows"][0]["key"],
+        json!({"computer":COMPUTER,"kind":"run","id":{"runner":"broca","run_id":RUN}})
+    );
+    assert_eq!(
+        v2["result"]["totals"]["earlier_calls"][0]["reason"],
+        "not_a_run"
+    );
+    assert_eq!(v2["result"]["totals"]["unmanaged"][0]["harness"], "goose");
+    assert_eq!(v2["result"]["totals"]["unmanaged"][1]["calls"], 4);
+    for (params, error) in [
+        (json!({"v":3,"from_ms":0,"to_ms":100}), "invalid_request"),
+        (json!({"v":"2","from_ms":0,"to_ms":100}), "invalid_request"),
+        (json!({"v":2,"from_ms":1,"to_ms":1}), "invalid_range"),
+        (
+            json!({"v":2,"from_ms":0,"to_ms":31_i64*86_400_000+1}),
+            "range_too_large",
+        ),
+        (
+            json!({"v":2,"from_ms":0,"to_ms":1,"limit":201}),
+            "invalid_request",
+        ),
+        (
+            json!({"v":2,"from_ms":0,"to_ms":100,"where":{"status":["new"]}}),
+            "invalid_request",
+        ),
+        (
+            json!({"v":2,"from_ms":0,"to_ms":100,"after":"not-a-cursor"}),
+            "invalid_request",
+        ),
+    ] {
+        assert_eq!(read(params)["error"]["code"], error);
+    }
+    let before = read(json!({"from_ms":0,"to_ms":100,"limit":1}));
+    assert_eq!(
+        read(json!({"v":2,"from_ms":0,"to_ms":100,"after":before["result"]["next"]}))["error"]
+            ["code"],
+        "invalid_request"
+    );
+}
+
+#[test]
+fn runs_rows_and_detail_v2_dispatch_validate_requests() {
+    let state = state();
+    const COMPUTER: &str = "00000000000000000000000000000001";
+    state.identify_budget_computer(Some(subc_protocol::MachineId::parse(COMPUTER).unwrap()));
+    state
+        .ordered_write(|tx| {
+            astrocyte_core::execution::drain_batch(tx)?;
+            Ok(((), false))
+        })
+        .unwrap();
+    let key = json!({"computer":COMPUTER,"kind":"run","id":{"runner":"broca","run_id":RUN}});
+    let read = |params| served(&state, ops::OP_RUNS_ROWS, params);
+    let good = json!({"v":2,"keys":[key],"from_ms":0,"to_ms":100});
+    assert_eq!(read(good.clone())["result"]["rows"][0]["key"], key);
+    assert_eq!(
+        read(json!({"v":2,"keys":vec![key.clone(); 200],"from_ms":0,"to_ms":100}))["result"]
+            ["rows"][0]["key"],
+        key
+    );
+    for (field, value) in [
+        ("v", json!(1)),
+        ("keys", json!(vec![key.clone(); 201])),
+        (
+            "keys",
+            json!([{"computer":COMPUTER,"kind":"run","id":{"runner":"broca","run_id":""}}]),
+        ),
+        (
+            "keys",
+            json!([{"computer":COMPUTER,"kind":"run","id":{"runner":"broca","run_id":RUN},"extra":true}]),
+        ),
+        (
+            "keys",
+            json!([{"computer":COMPUTER,"kind":"job","id":{"job_kind":"seat","id":"attempt","extra":true}}]),
+        ),
+        ("where", json!({"status":["new"]})),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        assert_eq!(read(bad)["error"]["code"], "invalid_request", "{field}");
+    }
+    let detail = |params| served(&state, ops::OP_RUNS_DETAIL, params);
+    let reply = detail(json!({"v":2,"key":key,"from_ms":10,"to_ms":100}));
+    assert_eq!(reply["result"]["v"], 2);
+    assert_eq!(reply["result"]["row"]["range"]["calls"], 0);
+    assert_eq!(reply["result"]["row"]["whole"]["calls"], 1);
+    assert_eq!(reply["result"]["items"][0]["occurred_at_ms"], 6);
+    assert_eq!(
+        detail(json!({"v":2,"key":key,"from_ms":10}))["error"]["code"],
+        "invalid_range"
+    );
+    assert_eq!(
+        detail(json!({"v":2,"key":key,"limit":201}))["error"]["code"],
+        "invalid_request"
+    );
 }
 fn permission(method: &str) -> Value {
     let allowed = step_feed::may_read_feed(

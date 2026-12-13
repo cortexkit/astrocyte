@@ -36,6 +36,53 @@ fn ready(conn: &mut Connection) {
 }
 
 #[test]
+fn runs_list_v2_fee_share_uses_the_unfiltered_day_denominator() {
+    use crate::execution::{self, read, StatusSnapshot};
+    let mut conn = conn();
+    rate(&conn, "A", 1_000_000_000);
+    plan(&conn, PlanLedger::Account, "provider", "pool", 0, None);
+    for (name, producer, run, at, units) in [
+        ("in-range", "broca", Some("run"), HOUR_MS / 2, 2),
+        ("out-of-range", "opencode", None, HOUR_MS * 2, 6),
+    ] {
+        let request = serde_json::from_value(
+            json!({"producer":producer,"producer_ref":name,"run_ref":run,
+            "provider":"provider","model":"A","account_ref":"pool","occurred_at_ms":at,
+            "charge_basis":"subscription_included","measurements":[{"role":"input","unit":"token",
+                "kind":"billed","source":"fixture","quantity_units":units,"quantity_exponent":0}]}),
+        )
+        .unwrap();
+        ingest::record_event(&mut conn, &request, at).unwrap();
+    }
+    let tx = conn.transaction().unwrap();
+    execution::drain_batch(&tx).unwrap();
+    tx.commit().unwrap();
+    ready(&mut conn);
+    let request = serde_json::from_value(json!({"v":2,"from_ms":0,"to_ms":HOUR_MS,
+        "where":{"runner":[{"runner":"broca"}]}}))
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    let reply = serde_json::to_value(
+        read::list(
+            &tx,
+            &request,
+            Some("computer"),
+            StatusSnapshot::default(),
+            DAY_MS,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let figures = &reply["rows"][0]["range"];
+    assert_eq!(figures["calls"], 1);
+    assert_eq!(figures["list_value"]["nanos"], 2_000);
+    assert_eq!(figures["fee_share"]["nanos"], 161_290_323);
+    assert_eq!(figures["deduced"]["nanos"], 161_290_323);
+    assert_eq!(reply["totals"]["deduced"]["nanos"], 161_290_323);
+    assert!(reply["totals"]["unspread_fees"].is_null());
+}
+
+#[test]
 fn report_surface_ledger_plan_labels_ignore_multiplier_scopes() {
     let mut conn = conn();
     rate(&conn, "A", 1_000_000_000);

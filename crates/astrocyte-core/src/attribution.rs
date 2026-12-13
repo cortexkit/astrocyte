@@ -14,6 +14,8 @@ pub struct Attribution {
     pub workload: Option<String>,
     pub project_id: Option<String>,
     pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +97,24 @@ type SubjectColumns<'a> = (
     Option<&'a str>,
 );
 impl Subject {
+    fn execution_inputs(&self) -> impl Iterator<Item = crate::execution::Input> {
+        use crate::execution::Input;
+        match self {
+            Self::Run { run_id, .. } => vec![Input::new("run", run_id)],
+            Self::Flow { flow_id } => vec![Input::new("flow", flow_id)],
+            Self::Session {
+                runner: Some(runner),
+                ..
+            } => self
+                .names()
+                .into_iter()
+                .map(|name| Input::session(normalized_runner(runner), &name))
+                .collect(),
+            Self::Session { runner: None, .. } => Vec::new(),
+        }
+        .into_iter()
+    }
+
     fn columns(&self) -> SubjectColumns<'_> {
         match self {
             Self::Session {
@@ -183,6 +203,7 @@ enum Action {
     Aside(&'static str),
     Fact(Box<Fact>),
     Placement(Box<Placement>),
+    Job(Box<job::Body>),
 }
 const VALID_PLACEMENT_CORRECTION:&str="NOT EXISTS(SELECT 1 FROM placement_fact p WHERE p.fact_id=f.supersedes AND (p.publisher<>f.publisher OR p.project_id<>f.project_id))";
 const VALID_CORRECTION:&str="NOT EXISTS(SELECT 1 FROM attribution_fact p WHERE p.fact_id=f.supersedes AND (p.publisher<>f.publisher OR p.subject_kind<>f.subject_kind OR p.subject_runner IS NOT f.subject_runner OR p.subject_harness IS NOT f.subject_harness OR p.subject_session IS NOT f.subject_session OR p.subject_run_id IS NOT f.subject_run_id OR p.subject_flow_id IS NOT f.subject_flow_id))";
@@ -194,12 +215,30 @@ fn correction_scope(conn: &Connection, publisher: Publisher, fact: &Fact) -> Res
     let invalid=sql(conn.query_row("SELECT EXISTS(SELECT 1 FROM attribution_fact WHERE fact_id=?1 AND (publisher<>?2 OR subject_kind<>?3 OR subject_runner IS NOT ?4 OR subject_harness IS NOT ?5 OR subject_session IS NOT ?6 OR subject_run_id IS NOT ?7 OR subject_flow_id IS NOT ?8))",params![previous,publisher.key(),kind,runner,harness,session,run,flow],|row|row.get::<_,bool>(0)))?;
     Ok(!invalid)
 }
-fn action(conn: &Connection, publisher: Publisher, body: &Value) -> Result<Action, String> {
-    let table = if publisher == Publisher::Entorhinal {
-        "placement_fact"
-    } else {
-        "attribution_fact"
+fn stored_fact(
+    conn: &Connection,
+    publisher: Publisher,
+    id: &str,
+) -> Result<Option<(String, String)>, String> {
+    let query = match publisher {
+        Publisher::Entorhinal => "SELECT publisher,body FROM placement_fact WHERE fact_id=?1",
+        _ => {
+            "SELECT publisher,body FROM attribution_fact WHERE fact_id=?1
+              UNION ALL SELECT ?2,body FROM job_fact WHERE fact_id=?1 LIMIT 1"
+        }
     };
+    let mut statement = sql(conn.prepare_cached(query))?;
+    let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+    if publisher == Publisher::Entorhinal {
+        sql(statement.query_row([id], row).optional())
+    } else {
+        sql(statement
+            .query_row([id, Publisher::Prefrontal.key()], row)
+            .optional())
+    }
+}
+
+fn action(conn: &Connection, publisher: Publisher, body: &Value) -> Result<Action, String> {
     let id = body
         .get("fact_id")
         .and_then(Value::as_str)
@@ -207,14 +246,7 @@ fn action(conn: &Connection, publisher: Publisher, body: &Value) -> Result<Actio
     let Some(id) = id else {
         return Ok(Action::Aside("malformed_fact"));
     };
-    let known = sql(conn
-        .query_row(
-            &format!("SELECT publisher,body FROM {table} WHERE fact_id=?1"),
-            [id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional())?;
-    if let Some((owner, stored)) = known {
+    if let Some((owner, stored)) = stored_fact(conn, publisher, id)? {
         return Ok(if owner != publisher.key() {
             Action::Aside("subject_has_other_publisher")
         } else if serde_json::from_str::<Value>(&stored).map_err(|e| e.to_string())? != *body {
@@ -251,6 +283,9 @@ fn action(conn: &Connection, publisher: Publisher, body: &Value) -> Result<Actio
             }
         }
         return Ok(Action::Placement(Box::new(fact)));
+    }
+    if publisher == Publisher::Prefrontal && body["subject"]["kind"] == "job" {
+        return job::action(conn, id, body);
     }
     let Ok(fact) = serde_json::from_value::<Fact>(body.clone()) else {
         return Ok(Action::Aside("malformed_fact"));
@@ -336,20 +371,8 @@ pub fn page_needs_commit(
         }
     }
     for body in &page.facts {
-        let id = body.get("fact_id").and_then(Value::as_str);
-        let table = if publisher == Publisher::Entorhinal {
-            "placement_fact"
-        } else {
-            "attribution_fact"
-        };
-        let known = if let Some(id) = id {
-            sql(conn
-                .query_row(
-                    &format!("SELECT publisher,body FROM {table} WHERE fact_id=?1"),
-                    [id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional())?
+        let known = if let Some(id) = body.get("fact_id").and_then(Value::as_str) {
+            stored_fact(conn, publisher, id)?
         } else {
             None
         };
@@ -388,11 +411,16 @@ pub fn commit_page(
     let mut placements = BTreeSet::new();
     let mut arrived = Vec::new();
     let mut placement_arrived = Vec::new();
+    let mut execution = crate::execution::Changes::default();
     for body in &page.facts {
         match action(tx, publisher, body)? {
             Action::Known => {}
             Action::Aside(reason) => {
                 changed |= aside(tx, publisher, body, reason, now)?;
+            }
+            Action::Job(fact) => {
+                job::insert(tx, &fact, body, now, &mut execution)?;
+                changed = true;
             }
             Action::Placement(fact) => {
                 placement_arrived.push(fact.fact_id.clone());
@@ -487,12 +515,16 @@ pub fn commit_page(
             placements.insert((fact.project_id, fact.effective_from_ms));
         }
     }
-    if changed {
+    if !subjects.is_empty() || !placements.is_empty() {
         let aliases = Aliases::load(tx)?;
         for subject in subjects {
+            execution.inputs.extend(subject.execution_inputs());
             dirty_with_children(tx, &aliases, &subject, None)?;
         }
         for (project, from) in placements {
+            execution
+                .inputs
+                .insert(crate::execution::Input::new("project", &project));
             let mut statement =
                 sql(tx.prepare("SELECT body FROM attribution_fact WHERE project_id=?1"))?;
             let bodies = sql(statement.query_map([project], |r| r.get::<_, String>(0)))?;
@@ -502,6 +534,7 @@ pub fn commit_page(
             }
         }
     }
+    changed |= execution.apply(tx)?;
     if changed || page.next.is_some() {
         let cursor = page
             .next
@@ -926,6 +959,7 @@ pub fn append_alias_batch(
 ) -> Result<bool, String> {
     let mut changed = false;
     let mut affected = BTreeSet::new();
+    let mut execution = crate::execution::Changes::default();
     for entry in entries {
         if entry.runner.is_empty() || entry.harness.is_empty() || entry.recorded.is_empty() {
             continue;
@@ -938,6 +972,12 @@ pub fn append_alias_batch(
             if inserted {
                 changed = true;
                 affected.insert((entry.runner.clone(), entry.recorded.clone()));
+                for name in [&entry.recorded, name] {
+                    execution.inputs.insert(crate::execution::Input::session(
+                        normalized_runner(&entry.runner),
+                        name,
+                    ));
+                }
             }
         }
     }
@@ -960,11 +1000,14 @@ pub fn append_alias_batch(
             dirty_context_with_children(tx, &aliases, &context, None)?;
         }
     }
+    execution.apply(tx)?;
     Ok(changed)
 }
 
+mod job;
 mod resolve;
-pub(crate) use resolve::Resolver;
+pub use job::{JobKey, JobKind};
+pub use resolve::{JobAttribution, MemberAttribution, MemberSubject, Resolver};
 
 #[cfg(test)]
 mod oracle;

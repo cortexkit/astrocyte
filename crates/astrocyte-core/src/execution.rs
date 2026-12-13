@@ -1,0 +1,370 @@
+//! Execution projection for the usage-runs read. The local key registry survives rebuilds;
+//! atom ownership, rows, and filter indexes can be recovered from evidence.
+
+use crate::attribution::{JobKey, JobKind, Resolver};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod evidence;
+mod key_state;
+mod queue;
+pub mod read;
+mod row;
+mod status;
+use evidence::Atom;
+
+pub use crate::report::hourly::atoms::{figures, FigureSet, Figures, RecordedFigures};
+pub use key_state::{replaces, retired_since, RetiredKey};
+pub use queue::{drain_batch, has_pending, queued_atoms, DRAIN_BATCH_LIMIT};
+pub use status::{tick_status, GoverningInput, Status, StatusSnapshot};
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "runner", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunId {
+    Broca { run_id: String },
+    Thalamus { turn_id: String },
+}
+
+/// A local execution identity. Serve it with the daemon's attested machine ID.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "id",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum Identity {
+    Job(JobKey),
+    Run(RunId),
+}
+
+impl Identity {
+    /// Decode the identity columns shared by the projection and key registry.
+    pub fn from_storage(kind: &str, id: String) -> Result<Self, String> {
+        let local = Local::new(kind, id)?;
+        Ok(match local.kind {
+            "broca" => Self::Run(RunId::Broca { run_id: local.id }),
+            "thalamus" => Self::Run(RunId::Thalamus { turn_id: local.id }),
+            _ => Self::Job(local.as_job().ok_or("invalid execution job kind")?),
+        })
+    }
+
+    /// The stable local tie-break in the projection's sort pair.
+    pub fn storage_parts(&self) -> (&str, &str) {
+        match self {
+            Self::Run(RunId::Broca { run_id }) => ("broca", run_id),
+            Self::Run(RunId::Thalamus { turn_id }) => ("thalamus", turn_id),
+            Self::Job(job) => (job.job_kind.as_str(), &job.id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Key {
+    pub computer: String,
+    #[serde(flatten)]
+    pub identity: Identity,
+}
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Keep the top-level key closed as well as each variant's nested ID.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        enum WireKey {
+            Job { computer: String, id: WireJob },
+            Run { computer: String, id: RunId },
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireJob {
+            job_kind: JobKind,
+            id: String,
+        }
+        let (computer, identity) = match WireKey::deserialize(d)? {
+            WireKey::Job { computer, id } => (
+                computer,
+                Identity::Job(JobKey {
+                    job_kind: id.job_kind,
+                    id: id.id,
+                }),
+            ),
+            WireKey::Run { computer, id } => (computer, Identity::Run(id)),
+        };
+        if computer.trim().is_empty() || identity.storage_parts().1.trim().is_empty() {
+            return Err(serde::de::Error::custom("empty execution key member"));
+        }
+        Ok(Self { computer, identity })
+    }
+}
+
+// Match the database's (kind,id) ordering, independent of Rust enum order.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Local {
+    kind: &'static str,
+    id: String,
+}
+
+impl Local {
+    fn new(kind: &str, id: String) -> Result<Self, String> {
+        Ok(Self {
+            kind: match kind {
+                "broca" => "broca",
+                "thalamus" => "thalamus",
+                "worker" => "worker",
+                "seat" => "seat",
+                "sidekick" => "sidekick",
+                _ => return Err(format!("invalid execution kind {kind}")),
+            },
+            id,
+        })
+    }
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<(String, String)> {
+        Ok((row.get(0)?, row.get(1)?))
+    }
+
+    fn job(job: &JobKey) -> Self {
+        Self {
+            kind: job.job_kind.as_str(),
+            id: job.id.clone(),
+        }
+    }
+
+    fn as_job(&self) -> Option<JobKey> {
+        let job_kind = match self.kind {
+            "worker" => JobKind::Worker,
+            "seat" => JobKind::Seat,
+            "sidekick" => JobKind::Sidekick,
+            _ => return None,
+        };
+        Some(JobKey {
+            job_kind,
+            id: self.id.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Input {
+    source: String,
+    name: String,
+}
+
+impl Input {
+    pub(crate) fn new(source: &str, name: &str) -> Self {
+        Self {
+            source: source.into(),
+            name: name.into(),
+        }
+    }
+
+    pub(crate) fn session(runner: &str, name: &str) -> Self {
+        Self::new(&format!("session:{runner}"), name)
+    }
+}
+
+fn sql<T>(result: rusqlite::Result<T>) -> Result<T, String> {
+    result.map_err(|error| error.to_string())
+}
+
+fn locals<P: rusqlite::Params>(
+    conn: &Connection,
+    query: &str,
+    params: P,
+) -> Result<BTreeSet<Local>, String> {
+    let mut statement = sql(conn.prepare_cached(query))?;
+    let rows = sql(statement.query_map(params, Local::read))?;
+    sql(rows.collect::<rusqlite::Result<Vec<_>>>())?
+        .into_iter()
+        .map(|(kind, id)| Local::new(&kind, id))
+        .collect()
+}
+
+/// The revision shared by list cursors, visible rows, and notices.
+pub fn revision(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT revision FROM execution_revision WHERE id=1",
+        [],
+        |r| r.get(0),
+    )
+}
+
+#[derive(Default)]
+struct Revision(Option<i64>);
+
+impl Revision {
+    fn changed(&mut self, conn: &Connection) -> Result<i64, String> {
+        if let Some(revision) = self.0 {
+            return Ok(revision);
+        }
+        let revision = sql(conn.query_row(
+            "UPDATE execution_revision SET revision=revision+1 WHERE id=1 RETURNING revision",
+            [],
+            |r| r.get(0),
+        ))?;
+        self.0 = Some(revision);
+        Ok(revision)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Changes {
+    jobs: BTreeSet<Local>,
+    pub(crate) inputs: BTreeSet<Input>,
+}
+
+impl Changes {
+    pub(crate) fn job(&mut self, key: &JobKey) {
+        self.jobs.insert(Local::job(key));
+    }
+
+    pub(crate) fn apply(mut self, tx: &Transaction<'_>) -> Result<bool, String> {
+        let mut affected = BTreeSet::new();
+        for input in self.inputs {
+            affected.extend(locals(
+                tx,
+                "SELECT kind,id FROM execution_dependency WHERE source=?1 AND name=?2",
+                params![input.source, input.name],
+            )?);
+        }
+        let mut atoms = BTreeSet::new();
+        for key in affected {
+            atoms.extend(members(tx, &key)?);
+            self.jobs.insert(key);
+        }
+        refresh(tx, atoms, self.jobs, false)
+    }
+}
+
+pub(crate) fn event(tx: &Transaction<'_>, runner: &str, id: &str) -> Result<(), String> {
+    refresh(
+        tx,
+        BTreeSet::from([Local::new(runner, id.to_owned())?]),
+        BTreeSet::new(),
+        false,
+    )?;
+    Ok(())
+}
+
+// Rebuild records first-list key state before reconstructing rows. Serving
+// uses the bounded drain instead, so it can commit and release the writer.
+fn drain(tx: &Transaction<'_>) -> Result<bool, String> {
+    let atoms = locals(tx, "SELECT runner,atom FROM execution_dirty_atom", [])?;
+    let jobs = locals(tx, "SELECT kind,id FROM execution_dirty_job", [])?;
+    refresh(tx, atoms, jobs, false)
+}
+
+/// Recompute the projection without deleting the local key registry or
+/// changing the fixed sort pairs. The caller owns the transaction.
+pub fn rebuild(tx: &Transaction<'_>) -> Result<(), String> {
+    drain(tx)?;
+    let atoms = locals(
+        tx,
+        "SELECT 'broca',run_id FROM run_event WHERE runner='broca'
+        UNION SELECT 'thalamus',turn_id FROM run_event WHERE runner='thalamus'
+        UNION SELECT 'broca',run_ref FROM usage_event WHERE run_ref IS NOT NULL AND run_ref<>''
+            AND (runner='broca' OR (runner IS NULL AND producer='broca'))
+        UNION SELECT 'thalamus',turn_id FROM thalamus_payer_call_run",
+        [],
+    )?;
+    let keys = locals(
+        tx,
+        "SELECT kind,id FROM execution_key UNION SELECT job_kind,job_id FROM job_fact",
+        [],
+    )?;
+    sql(tx.execute_batch("DELETE FROM execution_atom; DELETE FROM execution_dependency;"))?;
+    refresh(tx, atoms, keys, true)?;
+    Ok(())
+}
+
+fn members(conn: &Connection, key: &Local) -> Result<BTreeSet<Local>, String> {
+    locals(
+        conn,
+        "SELECT runner,atom FROM execution_atom WHERE kind=?1 AND id=?2",
+        params![key.kind, key.id],
+    )
+}
+
+fn refresh(
+    tx: &Transaction<'_>,
+    atoms: BTreeSet<Local>,
+    keys: BTreeSet<Local>,
+    rebuilding: bool,
+) -> Result<bool, String> {
+    let mut revision = Revision::default();
+    refresh_group(tx, atoms, keys, rebuilding, &mut revision)?;
+    Ok(revision.0.is_some())
+}
+
+fn refresh_group(
+    tx: &Transaction<'_>,
+    atoms: BTreeSet<Local>,
+    mut keys: BTreeSet<Local>,
+    rebuilding: bool,
+    revision: &mut Revision,
+) -> Result<(), String> {
+    let mut moved = BTreeMap::new();
+    for atom in atoms {
+        let old_owner = sql(tx
+            .query_row(
+                "SELECT kind,id FROM execution_atom WHERE runner=?1 AND atom=?2",
+                params![atom.kind, atom.id],
+                Local::read,
+            )
+            .optional())?
+        .map(|(kind, id)| Local::new(&kind, id))
+        .transpose()?;
+        keys.extend(old_owner.iter().cloned());
+        let evidence = Atom::read(tx, &atom)?;
+        let owner = if let Some(evidence) = evidence {
+            let facts = evidence.attribution(tx, &mut Resolver::default(), evidence.first)?;
+            let owner = facts.job().map_or_else(|| atom.clone(), Local::job);
+            keys.insert(owner.clone());
+            let changed = sql(tx.execute(
+                "INSERT INTO execution_atom VALUES (?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(runner,atom) DO UPDATE SET kind=?3,id=?4,session_ref=?5,session=?6,run_id=?7
+                 WHERE (kind,id,session_ref,session,run_id) IS NOT (?3,?4,?5,?6,?7)",
+                params![atom.kind,atom.id,owner.kind,owner.id,evidence.session_ref.or(facts.payer_ref),evidence.session,evidence.run_id],
+            ))? != 0;
+            if changed && !rebuilding {
+                revision.changed(tx)?;
+            }
+            Some(owner)
+        } else {
+            if sql(tx.execute(
+                "DELETE FROM execution_atom WHERE runner=?1 AND atom=?2",
+                params![atom.kind, atom.id],
+            ))? != 0
+            {
+                revision.changed(tx)?;
+            }
+            None
+        };
+        // Keep any key listed for this atom on its own, even while a job owns it.
+        keys.insert(atom.clone());
+        moved.insert(atom.clone(), owner);
+        sql(tx.execute(
+            "DELETE FROM execution_dirty_atom WHERE runner=?1 AND atom=?2",
+            params![atom.kind, atom.id],
+        ))?;
+    }
+    for key in keys {
+        let owner = moved
+            .get(&key)
+            .and_then(Option::as_ref)
+            .filter(|owner| *owner != &key);
+        row::refresh(tx, &key, owner, revision)?;
+        if key.as_job().is_some() {
+            sql(tx.execute(
+                "DELETE FROM execution_dirty_job WHERE kind=?1 AND id=?2",
+                params![key.kind, key.id],
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

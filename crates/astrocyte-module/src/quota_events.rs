@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use astrocyte_core::capacity::{apply_account_in_tx, CapacitySnapshot};
 use async_nats::jetstream::{self, consumer::PullConsumer};
-use cortexkit_bus_naming::{AccountNames, EVENT_CONSUMERS};
+use cortexkit_bus_naming::AccountNames;
 use cortexkit_bus_nats::NatsConnection;
 use cortexkit_provider_usage::ProviderUsage;
 use futures_util::StreamExt;
@@ -21,6 +21,7 @@ use crate::state::{now_ms, SharedState};
 
 const BACKSTOP_MS: i64 = 600_000;
 const PULL_FRESH_MS: i64 = 5_000;
+const QUOTA_DURABLE: &str = "m_astrocyte";
 type Account = (String, Option<String>);
 
 struct Pending {
@@ -503,7 +504,8 @@ impl Reader {
     /// Start the module's one bus reader. It holds the module's one ckbus
     /// credential and NATS connection, because a fresh credential revokes the
     /// module's previous one. It always follows runners' live step events,
-    /// and also pulls quota notices when the module has access to insula.
+    /// and also follows the runs durable and pulls quota notices when the
+    /// module has access to insula.
     pub fn start(
         state: Arc<SharedState>,
         insula_access: Option<crate::peer_exchange::PeerAccess>,
@@ -522,7 +524,6 @@ impl Reader {
                 let _stopped = Stopped(state.clone());
                 // QtaClient's polling runtime is never entered here; event requests run on this reader.
                 // Both runtimes are dropped on the OS thread, outside an async context.
-                // Without a usable insula client only runner step events are read.
                 let insula =
                     insula_access.and_then(|access| crate::qta_client::QtaClient::new(access).ok());
                 let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -535,6 +536,8 @@ impl Reader {
                     tokio::select! {
                         () = stopped(&thread_stop) => {},
                         () = reader_loop(&state, insula.as_ref()) => {},
+                        () = crate::refresher::attribution_source::follow_job_facts(&state, &thread_stop) => {},
+                        () = crate::run_status::follow(&state) => {},
                         _ = state.sync_fleet_totals() => unreachable!("fleet totals task never returns"),
                     }
                 });
@@ -644,15 +647,15 @@ async fn reader_loop(state: &SharedState, insula: Option<&crate::qta_client::Qta
                     None => std::future::pending().await,
                 }
             };
-            // Runner step events share the connection but never end the
-            // session: `follow` retries its own failures, so they cannot
-            // interrupt quota delivery.
+            // The followers share the connection but retry their own failures
+            // without interrupting quota delivery.
             tokio::time::timeout(remaining, async {
                 tokio::select! {
                     biased;
                     reason = session_end.reason() => Err(reason),
                     result = quota_session => result,
                     () = crate::runner_steps::follow(state, &connection, &names) => Ok(()),
+                    () = crate::run_events::follow(state, &connection, &names) => Ok(()),
                     () = crate::event_wakes::follow(state, &connection, &names) => Ok(()),
                     () = state.bus_publications().follow(&connection, &names) => Ok(()),
                 }
@@ -668,19 +671,18 @@ async fn reader_loop(state: &SharedState, insula: Option<&crate::qta_client::Qta
     }
 }
 
-async fn bind(connection: &NatsConnection, stream: &str) -> Result<PullConsumer, &'static str> {
-    let entry = EVENT_CONSUMERS
-        .iter()
-        .find(|entry| entry.module_id == "astrocyte")
-        .ok_or("astrocyte consumer not in naming table")?;
+pub(crate) async fn bind(
+    connection: &NatsConnection,
+    stream: &str,
+) -> Result<PullConsumer, &'static str> {
     // Bootstrap owns topology. Even a missing durable must only trigger polling failover.
     jetstream::new(connection.client())
-        .get_consumer_from_stream(entry.durable, stream)
+        .get_consumer_from_stream(QUOTA_DURABLE, stream)
         .await
         .map_err(|_| "quota durable unavailable")
 }
 
-async fn pull(consumer: &PullConsumer) -> Result<Vec<jetstream::Message>, &'static str> {
+pub(crate) async fn pull(consumer: &PullConsumer) -> Result<Vec<jetstream::Message>, &'static str> {
     let mut stream = consumer
         .fetch()
         .max_messages(32)

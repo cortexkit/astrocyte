@@ -712,13 +712,9 @@ fn quota_real_reader_credentials_attach_and_shutdown_mid_pull() {
             })
             .await
             .unwrap();
-        let entry = EVENT_CONSUMERS
-            .iter()
-            .find(|entry| entry.module_id == "astrocyte")
-            .unwrap();
         stream
             .create_consumer(jetstream::consumer::pull::Config {
-                durable_name: Some(entry.durable.to_owned()),
+                durable_name: Some(QUOTA_DURABLE.to_owned()),
                 ..Default::default()
             })
             .await
@@ -1083,9 +1079,8 @@ fn event_wakes_quota_real_durable_survives_refused_catalog_and_never_creates_top
         let empty = js.create_stream(jetstream::stream::Config {
             name: "quota_empty".into(), subjects: vec!["quota.empty.>".into()], ..Default::default()
         }).await.unwrap();
-        let entry = EVENT_CONSUMERS.iter().find(|entry| entry.module_id == "astrocyte").unwrap();
         let mut observer = stream.create_consumer(jetstream::consumer::pull::Config {
-            durable_name: Some(entry.durable.to_string()), filter_subject: subject.clone(),
+            durable_name: Some(QUOTA_DURABLE.into()), filter_subject: subject.clone(),
             ack_policy: jetstream::consumer::AckPolicy::Explicit, ack_wait: Duration::from_secs(30),
             ..Default::default()
         }).await.unwrap();

@@ -1,0 +1,82 @@
+{
+  "result": {
+    "facts": [
+      {
+        "alfonso": null,
+        "effective_from_ms": 101,
+        "fact_id": "attr:fixture:2",
+        "job": {
+          "id": "bg_mason_sample",
+          "kind": "worker"
+        },
+        "parent": null,
+        "project_id": null,
+        "recorded_at_ms": 101,
+        "seq": 2,
+        "subject": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:bg_mason_sample"
+        },
+        "supersedes": null,
+        "task": "prefrontal.mason",
+        "workload": "mason"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 103,
+        "fact_id": "attr:fixture:3",
+        "job": {
+          "id": "bg_mason_sample",
+          "kind": "worker"
+        },
+        "parent": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:bg_mason_sample"
+        },
+        "project_id": null,
+        "recorded_at_ms": 103,
+        "seq": 3,
+        "subject": {
+          "harness": "broca",
+          "kind": "run",
+          "run_id": "run_mason_initial"
+        },
+        "supersedes": null,
+        "task": "prefrontal.mason",
+        "workload": "mason"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 110,
+        "fact_id": "attr:fixture:4",
+        "job": {
+          "id": "bg_mason_sample",
+          "kind": "worker"
+        },
+        "parent": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:bg_mason_sample"
+        },
+        "project_id": null,
+        "recorded_at_ms": 110,
+        "seq": 4,
+        "subject": {
+          "harness": "broca",
+          "kind": "run",
+          "run_id": "run_mason_follow_up"
+        },
+        "supersedes": null,
+        "task": "prefrontal.mason",
+        "workload": "mason"
+      }
+    ],
+    "next": "5",
+    "through": 5
+  }
+}

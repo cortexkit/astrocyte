@@ -616,6 +616,34 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 85,
         statements: migrations::v80_v99::V85,
     },
+    Migration {
+        version: 86,
+        statements: migrations::v80_v99::V86,
+    },
+    Migration {
+        version: 87,
+        statements: migrations::v80_v99::V87,
+    },
+    Migration {
+        version: 88,
+        statements: migrations::v80_v99::V88,
+    },
+    Migration {
+        version: 89,
+        statements: migrations::v80_v99::V89,
+    },
+    Migration {
+        version: 90,
+        statements: migrations::v80_v99::V90,
+    },
+    Migration {
+        version: 91,
+        statements: migrations::v80_v99::V91,
+    },
+    Migration {
+        version: 92,
+        statements: migrations::v80_v99::V92,
+    },
 ];
 
 #[cfg(test)]
@@ -1218,6 +1246,77 @@ mod tests {
         let path = directory.path().join("store.sqlite");
         let store = open_sqlite(&storage_descriptor_at_store(&path.to_string_lossy())).unwrap();
         (directory, store)
+    }
+
+    #[test]
+    fn atom_figures_migration_queues_all_hours_and_leaves_run_cells_intact() {
+        let (_directory, store) = migration_store();
+        let (before, _) = migration_parts(90);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 89);
+        let run_cell = |conn: &Connection| {
+            conn.query_row("SELECT run_key,steps FROM summary_run_cell", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+        };
+        let before_cell = store.with_conn(|conn| {
+            conn.execute("INSERT INTO summary_hour(kind,hour_number,revision,built_revision,format_version,events_total)
+                VALUES(0,-1,1,1,?1,1),(0,0,1,1,?1,0),(1,0,1,1,?1,0)", [crate::runs::FORMAT])?;
+            conn.execute("INSERT INTO summary_run_cell(kind,hour_number,run_key,provider,model,first_ms,last_ms,steps,priced,covered,unpriced,pending,reasons)
+                VALUES(0,-1,'run','null','null',-1,-1,1,'{}',0,0,0,'{}')", [])?;
+            run_cell(conn)
+        }).unwrap();
+        let outcome = store
+            .migrate("astrocyte", &MIGRATIONS[..=before.len()])
+            .unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, 90));
+        store
+            .with_conn(|conn| {
+                assert_eq!(run_cell(conn)?, before_cell);
+                let mut queue = conn.prepare(
+                    "SELECT kind,hour_number FROM summary_dirty_hour ORDER BY kind,hour_number",
+                )?;
+                let rows = queue
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+                assert_eq!(
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?,
+                    [(0, -1), (0, 0), (1, 0)]
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn run_event_migration_appends_to_schema_85() {
+        let (_directory, store) = migration_store();
+        let (before, _) = migration_parts(86);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 85);
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO set_aside_record VALUES ('pi','file:line:2','no id',10,10)",
+                    [],
+                )
+            })
+            .unwrap();
+        let ledger_rows = |conn: &Connection| {
+            let mut rows = all_rows(conn);
+            rows.retain(|(table, _)| table != "cortexkit_schema_version" && table != "run_event");
+            rows
+        };
+        let before_rows = store.with_conn(|conn| Ok(ledger_rows(conn))).unwrap();
+
+        let through_v86 = &MIGRATIONS[..=before.len()];
+        let outcome = store.migrate("astrocyte", through_v86).unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, 86));
+        store
+            .with_conn(|conn| {
+                assert_eq!(ledger_rows(conn), before_rows);
+                assert!(table_rows(conn, "run_event").is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.migrate("astrocyte", through_v86).unwrap().applied, 0);
     }
 
     #[test]

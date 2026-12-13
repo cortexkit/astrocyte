@@ -75,10 +75,13 @@ struct Inner {
     source_discovery: Mutex<HashMap<String, bool>>,
     payer_waiting: Mutex<BTreeMap<String, usize>>,
     quota_bus: Arc<crate::quota_events::Control>,
+    run_events: crate::run_events::Control,
+    job_fact_currency: crate::refresher::attribution_source::JobFactCurrency,
     #[cfg(any(test, feature = "test-support"))]
     catalog_fixture: std::sync::Mutex<Option<std::path::PathBuf>>,
     event_wakes: crate::event_wakes::Control,
     runs_feed: crate::runs_feed::Hub,
+    runs_totals: astrocyte_core::execution::read::TotalsCache,
     vault_report: RwLock<serde_json::Value>,
     /// Recent harness steps kept for `usage.cache.steps`. Lock order: this
     /// mutex before either store connection, never the other way round.
@@ -150,12 +153,21 @@ fn run_ordered_transaction<T, E>(
     conn: &Connection,
     operation: impl FnOnce(&Transaction<'_>) -> Result<(T, bool), E>,
     skip_unchanged: bool,
+    registered: bool,
 ) -> Result<(T, bool, bool), StoreFailure<E>> {
     #[cfg(test)]
     TRANSACTION_ATTEMPTS.with(|count| count.set(count.get() + 1));
     let tx = conn.unchecked_transaction().map_err(sqlite_write_failure)?;
     let before = tx.total_changes();
     let output = operation(&tx).map_err(StoreFailure::Operation)?;
+    if tx.total_changes() != before
+        && crate::run_status::take_writer_marker(&tx).map_err(sqlite_write_failure)?
+        && registered
+    {
+        // Project after the operation has written its ledger calls and payer links.
+        astrocyte_core::execution::drain_batch(&tx)
+            .map_err(|error| StoreFailure::Store(format!("project executions: {error}")))?;
+    }
     if skip_unchanged && tx.total_changes() == before {
         tx.rollback().map_err(sqlite_write_failure)?;
         return Ok((output.0, false, false));
@@ -207,6 +219,8 @@ fn initialize_and_hydrate(conn: &Connection) -> Result<(AstrocyteConfig, u64), S
         }
     })?;
     budget::install_writer_marker(conn).map_err(|error| describe_sqlite_error(&error))?;
+    crate::run_status::install_writer_marker(conn)
+        .map_err(|error| describe_sqlite_error(&error))?;
     hydrate_config(conn)
 }
 
@@ -355,10 +369,13 @@ impl SharedState {
             source_discovery: Mutex::new(HashMap::new()),
             payer_waiting: Mutex::new(BTreeMap::new()),
             quota_bus: Arc::default(),
+            run_events: crate::run_events::Control::default(),
+            job_fact_currency: crate::refresher::attribution_source::JobFactCurrency::default(),
             #[cfg(any(test, feature = "test-support"))]
             catalog_fixture: std::sync::Mutex::default(),
             event_wakes: crate::event_wakes::Control::default(),
             runs_feed: crate::runs_feed::Hub::default(),
+            runs_totals: astrocyte_core::execution::read::TotalsCache::default(),
             vault_report: RwLock::new(
                 serde_json::json!({"vault_read_status":{"status":"not_read"}}),
             ),
@@ -550,6 +567,7 @@ impl SharedState {
             self.report_crash("store writer fence poisoned".into());
             StoreFailure::Store("store writer fence poisoned".into())
         })?;
+        let registered = self.quota_bus().hello_acked();
         let (value, changed, budget_dirty) = match &self.0.store {
             StateStore::Leased { store, .. } => {
                 // As in `with_conn`: the store wrapper's own error and the
@@ -558,7 +576,8 @@ impl SharedState {
                 let mut outcome = None;
                 store
                     .with_conn(|conn| {
-                        let committed = run_ordered_transaction(conn, operation, skip_unchanged);
+                        let committed =
+                            run_ordered_transaction(conn, operation, skip_unchanged, registered);
                         if committed.is_ok() {
                             self.0.runs_feed.committed(conn);
                         }
@@ -580,7 +599,8 @@ impl SharedState {
                 let guard = connection
                     .lock()
                     .map_err(|_| StoreFailure::Store("store mutex poisoned".into()))?;
-                let committed = run_ordered_transaction(&guard, operation, skip_unchanged)?;
+                let committed =
+                    run_ordered_transaction(&guard, operation, skip_unchanged, registered)?;
                 self.0.runs_feed.committed(&guard);
                 if committed.1 {
                     crate::bus_publications::publish_watermark_on_connection(self, &guard);
@@ -658,6 +678,26 @@ impl SharedState {
 
     pub(crate) fn quota_bus(&self) -> &crate::quota_events::Control {
         &self.0.quota_bus
+    }
+
+    pub(crate) fn run_events(&self) -> &crate::run_events::Control {
+        &self.0.run_events
+    }
+
+    /// Whether the Broca lifecycle durable was recently read to its caught-up edge.
+    pub fn broca_run_events_current(&self) -> bool {
+        self.run_events().is_current_at(tokio::time::Instant::now())
+    }
+
+    pub(crate) fn job_fact_currency(
+        &self,
+    ) -> &crate::refresher::attribution_source::JobFactCurrency {
+        &self.0.job_fact_currency
+    }
+
+    pub fn job_facts_current(&self) -> bool {
+        self.job_fact_currency()
+            .is_current_at(tokio::time::Instant::now())
     }
 
     pub(crate) fn peer_access(&self) -> Option<crate::peer_exchange::PeerAccess> {
@@ -1013,8 +1053,15 @@ impl SharedState {
         &self.0.event_wakes
     }
 
-    pub(crate) fn open_runs_watch(&self) -> Result<tokio::sync::watch::Receiver<String>, String> {
-        self.with_conn(|conn| self.0.runs_feed.open(conn))
+    pub(crate) fn open_runs_watch(
+        &self,
+        v2: bool,
+    ) -> Result<tokio::sync::watch::Receiver<crate::runs_feed::Notice>, String> {
+        self.with_conn(|conn| self.0.runs_feed.open(conn, v2))
+    }
+
+    pub(crate) fn runs_totals(&self) -> &astrocyte_core::execution::read::TotalsCache {
+        &self.0.runs_totals
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1348,6 +1395,7 @@ pub fn test_state() -> SharedState {
         conn.execute_batch(migration.statements).unwrap();
     }
     budget::install_writer_marker(&conn).unwrap();
+    crate::run_status::install_writer_marker(&conn).unwrap();
     let state = SharedState::from_parts(
         StateStore::Direct(Mutex::new(conn)),
         config::default_desired().config,

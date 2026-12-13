@@ -6,16 +6,46 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use std::time::Duration;
 use subc_client_rs::{
     CallError, CallOptions, NotSentCause, RetryBackoff, RouteHandle, SubcConsumer,
 };
 use subc_protocol::{error_codes, RouteTarget};
+use tokio::time::Instant;
 
 const LIMIT: usize = 128;
 const PAGES_PER_TURN: usize = 8;
 const BUDGET: Duration = Duration::from_secs(10);
+const JOB_FACT_POLL: Duration = Duration::from_secs(30);
+const JOB_FACT_FRESHNESS: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+pub(crate) struct JobFactCurrency(Mutex<Option<Instant>>);
+
+impl JobFactCurrency {
+    fn caught_up(&self, now: Instant) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn caught_up_for_test(&self) {
+        self.caught_up(Instant::now());
+    }
+
+    pub(crate) fn is_current_at(&self, now: Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|last| now.saturating_duration_since(last) < JOB_FACT_FRESHNESS)
+    }
+}
 fn options() -> CallOptions {
     CallOptions {
         timeout: BUDGET,
@@ -155,19 +185,37 @@ async fn drain_pages<T: ReadTransport>(
     stop: &AtomicBool,
     route: &mut T,
 ) -> Result<bool, String> {
-    let stored = state.with_conn(|conn| {
-        conn.query_row(
-            "SELECT cursor FROM attribution_cursor WHERE publisher=?1",
-            [publisher.key()],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map(Option::flatten)
-        .map_err(|e| e.to_string())
+    let job_facts = publisher == Publisher::Prefrontal;
+    let (stored, mut replay) = state.with_conn(|conn| {
+        let replay = job_facts
+            && !conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM job_fact_replay WHERE id=1)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|error| error.to_string())?;
+        if replay {
+            return Ok((None, true));
+        }
+        let stored = conn
+            .query_row(
+                "SELECT cursor FROM attribution_cursor WHERE publisher=?1",
+                [publisher.key()],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(|e| e.to_string())?;
+        Ok((stored, false))
     })?;
-    let mut cursor = stored
-        .map(|cursor| serde_json::from_str::<Value>(&cursor).map_err(|e| e.to_string()))
-        .transpose()?;
+    let mut cursor = if replay {
+        Some(json!("0"))
+    } else {
+        stored
+            .map(|cursor| serde_json::from_str::<Value>(&cursor).map_err(|e| e.to_string()))
+            .transpose()?
+    };
     let mut seen = Vec::new();
     if let Some(cursor) = &cursor {
         seen.push(cursor.clone());
@@ -177,6 +225,9 @@ async fn drain_pages<T: ReadTransport>(
             return Ok(false);
         }
         let mut params = json!({"limit":LIMIT});
+        if job_facts {
+            params["job_facts"] = json!(true);
+        }
         if let Some(cursor) = &cursor {
             params["after"] = cursor.clone();
         }
@@ -201,38 +252,53 @@ async fn drain_pages<T: ReadTransport>(
             .ok()
             .and_then(|reply| reply.get("result").cloned())
             .and_then(|result| serde_json::from_value::<Page>(result).ok());
-        let Some(page) = parsed.filter(|page| page.facts.len() <= LIMIT) else {
+        let Some(mut page) = parsed.filter(|page| page.facts.len() <= LIMIT) else {
             malformed_page(state, publisher, &bytes, "malformed_page", now)?;
             return Ok(false);
         };
         // A caught-up publisher may answer with no facts and echo the cursor
         // it was sent. That ends the feed; it isn't a loop.
-        if page.facts.is_empty() && page.next.is_some() && page.next == cursor {
+        let echoed = page.facts.is_empty() && page.next.is_some() && page.next == cursor;
+        if echoed && !replay {
             return Ok(true);
         }
-        if page.next.as_ref().is_some_and(|next| seen.contains(next)) {
+        if !echoed && page.next.as_ref().is_some_and(|next| seen.contains(next)) {
             malformed_page(state, publisher, &bytes, "cursor_not_advanced", now)?;
             return Ok(false);
         }
-        let needs_commit =
-            state.with_conn(|conn| attribution::page_needs_commit(conn, publisher, &page))?;
+        let caught_up = echoed || page.next.is_none();
+        // Even an empty first reply must replace the old cursor. Commit the
+        // rewind with the first page so a crash cannot skip part of the replay.
+        if replay && page.next.is_none() {
+            page.next.clone_from(&cursor);
+        }
+        let needs_commit = replay
+            || state.with_conn(|conn| attribution::page_needs_commit(conn, publisher, &page))?;
         if needs_commit {
             if stop.load(Ordering::Relaxed) {
                 return Ok(false);
             }
             state.ordered_write(|tx| {
-                let changed = attribution::commit_page(tx, publisher, cursor.as_ref(), &page, now)?;
+                let mut changed =
+                    attribution::commit_page(tx, publisher, cursor.as_ref(), &page, now)?;
+                if replay {
+                    changed |= tx
+                        .execute("INSERT INTO job_fact_replay(id) VALUES(1)", [])
+                        .map_err(|error| error.to_string())?
+                        != 0;
+                }
                 if stop.load(Ordering::Relaxed) {
                     return Err("attribution drain stopped".into());
                 }
                 Ok(((), changed))
             })?;
+            replay = false;
         }
-        let Some(next) = page.next else {
+        if caught_up {
             return Ok(true);
-        };
-        seen.push(next.clone());
-        cursor = Some(next);
+        }
+        seen.extend(page.next.iter().cloned());
+        cursor = page.next;
     }
     // Other publishers get a turn before we resume. Leave the notice pending
     // and keep the publisher due on the next full tick until its suffix is read.
@@ -242,6 +308,65 @@ async fn drain_pages<T: ReadTransport>(
 enum DrainError {
     Absent,
     Page(String),
+}
+
+async fn read_publisher(
+    state: &SharedState,
+    stop: &AtomicBool,
+    publisher: Publisher,
+) -> Result<bool, DrainError> {
+    // Absence and routing refusals are normal while publishers roll out. Do
+    // not create source_runtime rows or change an existing health result.
+    let mut route = match Route::open(state, publisher).await {
+        Ok(route) => route,
+        Err(OpenError::Absent) => return Err(DrainError::Absent),
+        Err(OpenError::Other) => return Ok(false),
+    };
+    drain_pages(state, publisher, crate::state::now_ms(), stop, &mut route)
+        .await
+        .map_err(DrainError::Page)
+}
+
+pub(crate) async fn follow_job_facts(state: &SharedState, stop: &AtomicBool) {
+    while !state.quota_bus().hello_acked() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    poll_job_facts(state, stop, || {
+        read_publisher(state, stop, Publisher::Prefrontal)
+    })
+    .await;
+}
+
+async fn poll_job_facts<F: Future<Output = Result<bool, DrainError>>>(
+    state: &SharedState,
+    stop: &AtomicBool,
+    mut read: impl FnMut() -> F,
+) {
+    let publisher = Publisher::Prefrontal;
+    let source = crate::event_wakes::Source::Attribution(publisher.key());
+    let wakes = state.event_wakes();
+    let mut next_due = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        tokio::select! {
+            () = tokio::time::sleep_until(next_due) => {},
+            () = wakes.prefrontal_wake() => {},
+        }
+        let started = Instant::now();
+        let now = crate::state::now_ms();
+        let Some(ticket) = wakes.begin_periodic(source, started >= next_due, now) else {
+            continue;
+        };
+        next_due = started + JOB_FACT_POLL;
+        if stop.load(Ordering::Relaxed) {
+            ticket.finish(false);
+            return;
+        }
+        let result = read().await;
+        if matches!(result, Ok(true)) && !stop.load(Ordering::Relaxed) {
+            state.job_fact_currency().caught_up(Instant::now());
+        }
+        finish_read(stop, publisher, ticket, now, result);
+    }
 }
 
 pub(super) fn drain_all(state: &SharedState, stop: &AtomicBool, full_tick: bool) {
@@ -255,18 +380,7 @@ pub(super) fn drain_all(state: &SharedState, stop: &AtomicBool, full_tick: bool)
         return;
     };
     drain_selected(state, stop, full_tick, crate::state::now_ms, |publisher| {
-        runtime.block_on(async {
-            // Absence and routing refusals are normal while publishers roll out.
-            // Do not create source_runtime rows or change an existing health result.
-            let mut route = match Route::open(state, publisher).await {
-                Ok(route) => route,
-                Err(OpenError::Absent) => return Err(DrainError::Absent),
-                Err(OpenError::Other) => return Ok(false),
-            };
-            drain_pages(state, publisher, crate::state::now_ms(), stop, &mut route)
-                .await
-                .map_err(DrainError::Page)
-        })
+        runtime.block_on(read_publisher(state, stop, publisher))
     });
 }
 
@@ -277,7 +391,10 @@ fn drain_selected(
     mut now_ms: impl FnMut() -> i64,
     mut read: impl FnMut(Publisher) -> Result<bool, DrainError>,
 ) {
-    for publisher in Publisher::ALL {
+    for publisher in Publisher::ALL
+        .into_iter()
+        .filter(|publisher| *publisher != Publisher::Prefrontal)
+    {
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -289,18 +406,24 @@ fn drain_selected(
         ) else {
             continue;
         };
-        match read(publisher) {
-            Err(DrainError::Absent) => ticket.finish_absent(now),
-            Ok(committed) => ticket.finish(committed),
-            Err(DrainError::Page(error)) => {
-                ticket.finish(false);
-                if !stop.load(Ordering::Relaxed) {
-                    tracing::warn!(
-                        publisher = publisher.key(),
-                        %error,
-                        "attribution page was not committed"
-                    );
-                }
+        finish_read(stop, publisher, ticket, now, read(publisher));
+    }
+}
+
+fn finish_read(
+    stop: &AtomicBool,
+    publisher: Publisher,
+    ticket: crate::event_wakes::Ticket<'_>,
+    now: i64,
+    result: Result<bool, DrainError>,
+) {
+    match result {
+        Err(DrainError::Absent) => ticket.finish_absent(now),
+        Ok(committed) => ticket.finish(committed),
+        Err(DrainError::Page(error)) => {
+            ticket.finish(false);
+            if !stop.load(Ordering::Relaxed) {
+                tracing::warn!(publisher = publisher.key(), %error, "attribution page was not committed");
             }
         }
     }

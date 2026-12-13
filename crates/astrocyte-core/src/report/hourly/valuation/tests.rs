@@ -88,10 +88,13 @@ fn drain(conn: &mut Connection) -> Vec<i64> {
         let ready = maintenance.read_chunk(&tx).unwrap();
         tx.commit().unwrap();
         if ready {
-            let hour = maintenance.pending.as_ref().unwrap().hour.number;
+            let hour = maintenance
+                .pending
+                .as_ref()
+                .map(|pending| pending.hour.number);
             let tx = conn.transaction().unwrap();
             if maintenance.publish(&tx).unwrap() {
-                hours.push(hour);
+                hours.extend(hour);
             }
             tx.commit().unwrap();
         } else if !maintenance.has_pending() {
@@ -472,8 +475,7 @@ fn spend_report_values_media_cache_writes_billed_as_base_input() {
 fn spend_report_revalues_media_cache_writes_in_preupgrade_hour() {
     let mut conn = Connection::open_in_memory().unwrap();
     crate::store::initialize_connection(&conn).unwrap();
-    let (previous, upgrade) = crate::store::MIGRATIONS
-        .split_at(crate::store::MIGRATIONS.partition_point(|migration| migration.version <= 77));
+    let (previous, upgrade) = crate::store::migration_parts(78);
     for step in previous {
         conn.execute_batch(step.statements).unwrap();
     }
@@ -524,9 +526,8 @@ fn spend_report_revalues_media_cache_writes_in_preupgrade_hour() {
     };
     assert_eq!(totals(&conn), (2, 1, 1));
 
-    for step in upgrade {
-        conn.execute_batch(step.statements).unwrap();
-    }
+    // The dirty-queue assertions concern the media valuation migration alone.
+    conn.execute_batch(upgrade.statements).unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM summary_dirty_hour", [], |row| row
             .get::<_, i64>(0))
@@ -1728,3 +1729,6 @@ mod surface_tests;
 
 #[path = "perf_tests.rs"]
 mod perf_tests;
+
+#[path = "runs_reconcile_tests.rs"]
+mod runs_reconcile_tests;

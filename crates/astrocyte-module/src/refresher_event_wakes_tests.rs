@@ -124,7 +124,7 @@ fn runs_subscribe_summary_publication_notifies_after_run_cells_rebuilt() {
         false,
     )
     .unwrap();
-    let notices = state.open_runs_watch().unwrap();
+    let notices = state.open_runs_watch(false).unwrap();
     let before = notices.borrow().clone();
     let mut maintenance = astrocyte_core::report::SummaryMaintenance::default();
     summary_tick_within(

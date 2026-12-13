@@ -583,7 +583,14 @@ fn attribution_reader_yields_backlog_and_resumes_at_its_saved_cursor() {
             }
         },
     );
-    assert_eq!(seen, Publisher::ALL);
+    assert_eq!(
+        seen,
+        [
+            Publisher::Basal,
+            Publisher::MagicContext,
+            Publisher::Entorhinal
+        ]
+    );
     assert_eq!(peer.calls.len(), 8, "a publisher must yield after one turn");
 
     // An attached source with an unfinished turn remains due before its backstop.
@@ -596,6 +603,9 @@ fn attribution_reader_yields_backlog_and_resumes_at_its_saved_cursor() {
     assert_eq!(peer.calls[8]["after"], 10);
     assert_eq!(peer.calls.len(), 11);
 }
+
+#[path = "job_facts.rs"]
+mod job_facts;
 
 #[test]
 fn attribution_reader_refusals_route_errors_and_empty_pages_preserve_cursor_and_health() {

@@ -318,6 +318,7 @@ struct Event {
     session: Option<String>,
     work_class: Option<String>,
     broca_attempt: bool,
+    broca_producer: bool,
     measurements: Vec<Measurement>,
     reported_output: Option<Quantity>,
 }
@@ -417,10 +418,10 @@ fn event_key(
     }
 }
 
-fn base_sql(filter: &str, index: &str) -> String {
+fn base_sql(selected: &str) -> String {
     use crate::report::DERIVED_UNPRICED_SQL;
     let quantity = crate::report::reported_quantity_sql();
-    format!("WITH selected AS MATERIALIZED (SELECT * FROM usage_event INDEXED BY {index} WHERE {filter})
+    format!("WITH selected AS MATERIALIZED ({selected})
         SELECT e.event_key,e.producer,e.session,e.run_ref,e.flow_ref,e.producer_ref,e.occurred_at_ms,e.provider,e.model,e.work_class,
         m.role,m.unit,m.quantity_units,m.quantity_exponent,h.outcome,h.charge_nanos,h.currency,h.unpriced_reason,m.kind,
         CASE WHEN e.producer='broca' THEN EXISTS(SELECT 1 FROM broca_attempt_detail a WHERE a.event_key=e.event_key) ELSE 0 END,
@@ -437,9 +438,23 @@ fn visit(
     filter: &str,
     index: &str,
     values: &[&dyn rusqlite::ToSql],
+    observe: impl FnMut(Event) -> Result<(), ReportError>,
+) -> Result<(), ReportError> {
+    visit_selected(
+        conn,
+        &format!("SELECT * FROM usage_event INDEXED BY {index} WHERE {filter}"),
+        values,
+        observe,
+    )
+}
+
+fn visit_selected(
+    conn: &Connection,
+    selected: &str,
+    values: &[&dyn rusqlite::ToSql],
     mut observe: impl FnMut(Event) -> Result<(), ReportError>,
 ) -> Result<(), ReportError> {
-    let mut stmt = conn.prepare(&base_sql(filter, index))?;
+    let mut stmt = conn.prepare(&base_sql(selected))?;
     let mut rows = stmt.query(values)?;
     let mut current: Option<Event> = None;
     while let Some(row) = rows.next()? {
@@ -449,7 +464,9 @@ fn visit(
                 observe(event)?;
             }
             let session: Option<String> = row.get(2)?;
-            let key = event_key(row.get(1)?, session.clone(), row.get(3)?, row.get(4)?);
+            let producer: String = row.get(1)?;
+            let broca_producer = producer == "broca";
+            let key = event_key(producer, session.clone(), row.get(3)?, row.get(4)?);
             current = Some(Event {
                 id,
                 key,
@@ -460,6 +477,7 @@ fn visit(
                 session,
                 work_class: row.get(9)?,
                 broca_attempt: row.get(19)?,
+                broca_producer,
                 measurements: Vec::new(),
                 reported_output: None,
             });
@@ -514,6 +532,43 @@ fn visit(
         observe(event)?;
     }
     Ok(())
+}
+
+impl Event {
+    fn into_detail_item(self) -> DetailItem {
+        let (step_ref, segment_ref) = if self.broca_producer && !self.broca_attempt {
+            (None, Some(self.reference))
+        } else {
+            (Some(self.reference), None)
+        };
+        DetailItem {
+            step_ref,
+            segment_ref,
+            occurred_at_ms: self.time,
+            provider: self.provider,
+            model: self.model,
+            measurements: self.measurements,
+        }
+    }
+}
+
+pub(crate) fn detail_items(
+    conn: &Connection,
+    keys: &[i64],
+) -> Result<Vec<DetailItem>, ReportError> {
+    let keys = serde_json::to_string(keys)
+        .map_err(|_| ReportError::Integrity("cannot encode detail item keys"))?;
+    let mut items = BTreeMap::new();
+    visit_selected(
+        conn,
+        "SELECT * FROM usage_event WHERE event_key IN (SELECT value FROM json_each(?1))",
+        &[&keys],
+        |event| {
+            items.insert((event.time, event.id), event.into_detail_item());
+            Ok(())
+        },
+    )?;
+    Ok(items.into_values().collect())
 }
 
 fn merge_cell(left: &mut Cell, other: &Cell) -> Result<(), ReportError> {
@@ -666,11 +721,11 @@ fn encode<T: Serialize>(value: &T) -> Result<String, Error> {
         ReportError::Integrity("invalid runs cursor")
     })?))
 }
-fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, Error> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, Error> {
     let bytes = hex::decode(value).map_err(|_| Error::Refusal("invalid_request"))?;
     serde_json::from_slice(&bytes).map_err(|_| Error::Refusal("invalid_request"))
 }
-fn limit(requested: Option<u32>, default: u32, max: u32) -> Result<usize, Error> {
+pub(crate) fn limit(requested: Option<u32>, default: u32, max: u32) -> Result<usize, Error> {
     let value = requested.unwrap_or(default);
     if value == 0 || value > max {
         return Err(Error::Refusal("invalid_request"));
@@ -850,15 +905,20 @@ fn page_rows(conn: &Connection, cells: Cells) -> Result<Vec<RunRow>, Error> {
     Ok(rows)
 }
 
+pub(crate) fn check_list_range(from_ms: i64, to_ms: i64) -> Result<(), Error> {
+    if from_ms >= to_ms {
+        return Err(Error::Refusal("invalid_range"));
+    }
+    if i128::from(to_ms) - i128::from(from_ms) > i128::from(MAX_RANGE) {
+        return Err(Error::Refusal("range_too_large"));
+    }
+    Ok(())
+}
+
 /// The caller holds one read transaction across the whole operation.
 pub fn list(conn: &Connection, request: &ListRequest) -> Result<ListReply, Error> {
     use std::collections::BTreeSet;
-    if request.from_ms >= request.to_ms {
-        return Err(Error::Refusal("invalid_range"));
-    }
-    if i128::from(request.to_ms) - i128::from(request.from_ms) > i128::from(MAX_RANGE) {
-        return Err(Error::Refusal("range_too_large"));
-    }
+    check_list_range(request.from_ms, request.to_ms)?;
     if request
         .harness
         .as_ref()
@@ -1078,22 +1138,7 @@ pub fn detail(conn: &Connection, request: &DetailRequest) -> Result<DetailReply,
     );
     let mut items = BTreeMap::new();
     visit(conn, &page, index, values, |event| {
-        let segment = request.key.harness() == "broca" && !event.broca_attempt;
-        items.insert(
-            (event.time, event.id),
-            DetailItem {
-                step_ref: if segment {
-                    None
-                } else {
-                    Some(event.reference.clone())
-                },
-                segment_ref: if segment { Some(event.reference) } else { None },
-                occurred_at_ms: event.time,
-                provider: event.provider,
-                model: event.model,
-                measurements: event.measurements,
-            },
-        );
+        items.insert((event.time, event.id), event.into_detail_item());
         Ok(())
     })?;
     let more = items.len() > n;

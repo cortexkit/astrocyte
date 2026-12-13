@@ -1,0 +1,96 @@
+{
+  "result": {
+    "facts": [
+      {
+        "alfonso": null,
+        "effective_from_ms": 100,
+        "fact_id": "attr:fixture:1",
+        "parent": null,
+        "project_id": "fixture-project",
+        "recorded_at_ms": 100,
+        "seq": 1,
+        "started_at_ms": 100,
+        "subject": {
+          "id": "attempt_attribution_sample",
+          "job_kind": "seat",
+          "kind": "job"
+        },
+        "supersedes": null,
+        "task": "prefrontal.athena.classifier",
+        "title": "Compare fixture documents",
+        "workload": "athena_seat"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 120,
+        "fact_id": "attr:fixture:2",
+        "job": {
+          "id": "attempt_attribution_sample",
+          "kind": "seat"
+        },
+        "parent": null,
+        "project_id": "fixture-project",
+        "recorded_at_ms": 120,
+        "seq": 2,
+        "subject": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:seat_sample"
+        },
+        "supersedes": null,
+        "task": "prefrontal.athena.classifier",
+        "workload": "athena_seat"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 130,
+        "fact_id": "attr:fixture:3",
+        "job": {
+          "id": "attempt_attribution_sample",
+          "kind": "seat"
+        },
+        "parent": {
+          "harness": "broca",
+          "kind": "session",
+          "runner": "broca",
+          "session": "alfonso:seat_sample"
+        },
+        "project_id": "fixture-project",
+        "recorded_at_ms": 130,
+        "seq": 3,
+        "subject": {
+          "harness": "broca",
+          "kind": "run",
+          "run_id": "run_seat_sample"
+        },
+        "supersedes": null,
+        "task": "prefrontal.athena.classifier",
+        "workload": "athena_seat"
+      },
+      {
+        "alfonso": null,
+        "effective_from_ms": 140,
+        "ended_at_ms": 140,
+        "fact_id": "attr:fixture:4",
+        "parent": null,
+        "project_id": "fixture-project",
+        "recorded_at_ms": 140,
+        "seq": 4,
+        "started_at_ms": 100,
+        "status": "succeeded",
+        "subject": {
+          "id": "attempt_attribution_sample",
+          "job_kind": "seat",
+          "kind": "job"
+        },
+        "supersedes": "attr:fixture:1",
+        "task": "prefrontal.athena.classifier",
+        "title": "Compare fixture documents",
+        "workload": "athena_seat"
+      }
+    ],
+    "next": "4",
+    "through": 4
+  }
+}

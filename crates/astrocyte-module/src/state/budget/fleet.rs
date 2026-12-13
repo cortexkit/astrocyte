@@ -356,6 +356,17 @@ impl SharedState {
             .identify(computer);
     }
 
+    pub(crate) fn attested_computer(&self) -> Option<String> {
+        self.0
+            .budget
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fleet
+            .own()
+            .map(ToString::to_string)
+    }
+
     #[cfg(test)]
     pub(super) fn fleet_totals_record(
         &self,

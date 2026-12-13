@@ -21,6 +21,22 @@ pub const HANG_GUARD: Duration = Duration::from_secs(60);
 /// enough not to burn a core on a loaded runner.
 const POLL: Duration = Duration::from_millis(10);
 
+/// Commit lifecycle evidence through the normal write path that wakes Runs subscribers.
+pub fn record_run_event_for_test(
+    state: &crate::state::SharedState,
+    event: &astrocyte_core::run_event::RunEvent<'_>,
+) -> i64 {
+    state
+        .ordered_write(|tx| {
+            astrocyte_core::run_event::record_run_event(tx, event, event.event_key, event.at_ms)
+                .map_err(|error| error.to_string())?;
+            let revision =
+                astrocyte_core::execution::revision(tx).map_err(|error| error.to_string())?;
+            Ok((revision, false))
+        })
+        .unwrap()
+}
+
 #[cfg(test)]
 pub(crate) fn read_count(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(index)?;

@@ -1,0 +1,155 @@
+{
+  "payer_record": [
+    {
+      "account_ref": "acct-1",
+      "admission_id": null,
+      "attempt_id": "sample-head-attempt",
+      "auth_selection": "cred-1",
+      "charge_basis": "subscription_included",
+      "harness": "pi",
+      "model": "claude-opus-5-5",
+      "outcome": "completed",
+      "provider": "anthropic",
+      "provider_request_id": "req_sample-head-attempt",
+      "provider_response_id": "msg_sample-head-attempt",
+      "recorded_at_ms": 1000,
+      "request_kind": "main",
+      "run_id": "run_sample_head",
+      "seq": 1,
+      "session": "sample-head",
+      "step_ref": "pi:response:msg_sample-head-attempt",
+      "turn_id": "4bdb059355cee3575720b16996d5a8b0",
+      "usage_json": "{\"cache_write_1h_tokens\":16384,\"cache_write_5m_tokens\":8192}"
+    },
+    {
+      "account_ref": "acct-1",
+      "admission_id": null,
+      "attempt_id": "sample-worker-first-send",
+      "auth_selection": "cred-1",
+      "charge_basis": "subscription_included",
+      "harness": "opencode",
+      "model": "claude-opus-5-5",
+      "outcome": "failed",
+      "provider": "anthropic",
+      "provider_request_id": "req_sample-worker-first-send",
+      "provider_response_id": "msg_sample-worker-first-send",
+      "recorded_at_ms": 1000,
+      "request_kind": "resend_first_attempt",
+      "run_id": "run_sample_worker",
+      "seq": 2,
+      "session": "ses_sample_worker",
+      "step_ref": null,
+      "turn_id": "a6686f83d88ce9a7c448bb92d4c42645",
+      "usage_json": "{\"usage\":{\"cache_write_tokens\":0,\"cached_input_tokens\":8192,\"input_tokens\":96,\"output_tokens\":16}}"
+    },
+    {
+      "account_ref": "acct-1",
+      "admission_id": null,
+      "attempt_id": "sample-worker-attempt",
+      "auth_selection": "cred-1",
+      "charge_basis": "subscription_included",
+      "harness": "opencode",
+      "model": "claude-opus-5-5",
+      "outcome": "completed",
+      "provider": "anthropic",
+      "provider_request_id": "req_sample-worker-attempt",
+      "provider_response_id": "msg_sample-worker-attempt",
+      "recorded_at_ms": 1000,
+      "request_kind": "main",
+      "run_id": "run_sample_worker",
+      "seq": 3,
+      "session": "ses_sample_worker",
+      "step_ref": "entry_sample_worker",
+      "turn_id": "a6686f83d88ce9a7c448bb92d4c42645",
+      "usage_json": "{\"cache_write_1h_tokens\":16384,\"cache_write_5m_tokens\":8192}"
+    }
+  ],
+  "payer_session": [
+    {
+      "declared_at_ms": 1000,
+      "harness": "pi",
+      "owner_principal": "prefrontal-core",
+      "session": "sample-head"
+    },
+    {
+      "declared_at_ms": 1000,
+      "harness": "opencode",
+      "owner_principal": "prefrontal-core",
+      "session": "ses_sample_worker"
+    }
+  ],
+  "turns": [
+    {
+      "events": [
+        {
+          "at_ms": 1000,
+          "harness": "pi",
+          "quality": "strong",
+          "scope": {
+            "epoch": 1,
+            "owner": "reserved:prefrontal-core",
+            "ref": "agent-scope"
+          },
+          "seq": 4096,
+          "session_ref": "b074c071d6d442497c87adc482ade789",
+          "source": "protocol_event",
+          "turn_id": "4bdb059355cee3575720b16996d5a8b0"
+        },
+        {
+          "at_ms": 1000,
+          "ended_at_ms": 1000,
+          "harness": "pi",
+          "outcome": "completed",
+          "quality": "strong",
+          "scope": {
+            "epoch": 1,
+            "owner": "reserved:prefrontal-core",
+            "ref": "agent-scope"
+          },
+          "seq": 4097,
+          "session_ref": "b074c071d6d442497c87adc482ade789",
+          "source": "protocol_event",
+          "turn_id": "4bdb059355cee3575720b16996d5a8b0"
+        }
+      ],
+      "role": "head",
+      "run_id": "run_sample_head"
+    },
+    {
+      "events": [
+        {
+          "at_ms": 1000,
+          "harness": "opencode2",
+          "quality": "strong",
+          "scope": {
+            "epoch": 1,
+            "owner": "reserved:prefrontal-core",
+            "ref": "agent-scope"
+          },
+          "seq": 4096,
+          "session_ref": "f2085b8e3633e9b808e9ad8d2cd5831b",
+          "source": "protocol_event",
+          "turn_id": "a6686f83d88ce9a7c448bb92d4c42645"
+        },
+        {
+          "at_ms": 1000,
+          "ended_at_ms": 1000,
+          "harness": "opencode2",
+          "outcome": "completed",
+          "quality": "strong",
+          "scope": {
+            "epoch": 1,
+            "owner": "reserved:prefrontal-core",
+            "ref": "agent-scope"
+          },
+          "seq": 4097,
+          "session_ref": "f2085b8e3633e9b808e9ad8d2cd5831b",
+          "source": "protocol_event",
+          "turn_id": "a6686f83d88ce9a7c448bb92d4c42645"
+        }
+      ],
+      "role": "worker",
+      "run_id": "run_sample_worker"
+    }
+  ]
+}

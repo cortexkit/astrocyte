@@ -46,9 +46,9 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 85; an older
+5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 92; an older
 binary refuses a newer store. Immutable-table triggers reject rewrites even
-through `INSERT OR REPLACE`. Integer keys are never served. The
+through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
 [data model](docs/data-model.md#tables) describes the tables.
 
 ## Where usage comes from
@@ -135,9 +135,10 @@ dirty; rebuilds publish only unchanged hours. Per-call rows stay authoritative.
 A daily audit requeues differing hours.
 Details: [data model](docs/data-model.md#hourly-summaries).
 
-List value and deduced cost on `spend.report` come from separate valuation tables
-built from dated rates and ledger plans. They are valuations, never recorded
-spend; a rate or plan change rebuilds only the hours it touches.
+`spend.report` values usage from dated rates and ledger plans, not recorded prices.
+Runs v2 combines Model Runner events, payer links and job facts into executions.
+The [data model](docs/data-model.md#execution-projection-for-runs-v2) explains
+how rebuilds preserve paging and how Runs derives status and attribution.
 
 ## Subscription multiplier
 
@@ -198,7 +199,8 @@ Reads:
   `spend.reconcile`, `spend.quota.history`;
 - multiplier: `spend.multiplier.report`, `spend.multiplier.pace`;
 - usage: `usage.cache.sessions`, `usage.cache.steps`, `usage.runs.list`,
-  `usage.runs.detail`, `usage.steps.read`, and the watch `usage.steps.subscribe`;
+  `usage.runs.rows`, `usage.runs.detail`, `usage.runs.subscribe`,
+  `usage.steps.read`, `usage.steps.subscribe`;
 - `watermark.get`, THALAMUS's read watermark.
 
 Writes: `spend.event.ingest`, `spend.correction.ingest`,

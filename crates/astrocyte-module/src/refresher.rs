@@ -6,7 +6,7 @@
 //! current.
 
 #[path = "attribution_source.rs"]
-mod attribution_source;
+pub(crate) mod attribution_source;
 #[path = "broca_source.rs"]
 pub(crate) mod broca_source;
 #[path = "claude_code_source.rs"]
@@ -832,6 +832,8 @@ fn run_loop_full_with_clock(
             &stop,
         );
         quota_retention_tick(&state, &mut quota_retention, &stop);
+        let mut executions_behind =
+            !stop.load(Ordering::Relaxed) && crate::run_status::backfill_tick(&state);
         let mut summaries_behind = summary_tick(&state, &mut summaries, &stop);
         valuation_tick(&state, &mut valuations, &stop, Duration::from_millis(1_500));
         if !stop.load(Ordering::Relaxed) {
@@ -862,6 +864,9 @@ fn run_loop_full_with_clock(
                 {
                     drain_media_if_due(&state, source.as_ref(), &stop, false);
                 }
+            }
+            if executions_behind && !stop.load(Ordering::Relaxed) {
+                executions_behind = crate::run_status::backfill_tick(&state);
             }
             // A summary format change leaves every hour stale, and reports
             // read the whole ledger until each hour is rebuilt. At one budget

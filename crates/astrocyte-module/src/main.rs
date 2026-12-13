@@ -843,6 +843,7 @@ impl ModuleHandler for AstrocyteHandler {
             ops::OP_STEPS_SUBSCRIBE
                 | ops::OP_STEPS_READ
                 | ops::OP_RUNS_LIST
+                | ops::OP_RUNS_ROWS
                 | ops::OP_RUNS_DETAIL
                 | ops::OP_RUNS_SUBSCRIBE
         ) {
@@ -1759,6 +1760,10 @@ impl fmt::Display for ModuleError {
 impl Error for ModuleError {}
 
 #[cfg(test)]
+#[path = "runs_vectors/check.rs"]
+mod runs_v2_vector_check;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     mod ledger_confirmation;
@@ -2585,6 +2590,7 @@ mod tests {
                 "usage.cache.sessions",
                 "usage.cache.steps",
                 "usage.runs.list",
+                "usage.runs.rows",
                 "usage.runs.detail",
                 "usage.runs.subscribe",
                 "spend.quota.history",
@@ -3754,6 +3760,7 @@ mod tests {
             "usage.cache.sessions",
             "usage.cache.steps",
             "usage.runs.list",
+            "usage.runs.rows",
             "usage.runs.detail",
         ];
         let operations = manifest
@@ -3905,6 +3912,12 @@ mod tests {
                     json!({"key":{"kind":"session","harness":"opencode","session":"ses_synthetic"}}),
                 ),
                 request_frame(*channel, corr + 4, ops::OP_RUNS_SUBSCRIBE, json!({})),
+                request_frame(
+                    *channel,
+                    corr + 5,
+                    ops::OP_RUNS_ROWS,
+                    json!({"v":2,"keys":[],"from_ms":0,"to_ms":1}),
+                ),
             ] {
                 let corr = request.header.corr;
                 send(&mut stream, request).await;
@@ -4107,6 +4120,57 @@ mod tests {
         drop(stream);
         let _ = served(serving, "runs watch did not end at EOF").await;
         assert_eq!(state.runs_subscriptions_for_test(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn runs_subscribe_v2_vectors_match_stream_data_and_sha256sums() {
+        use astrocyte_core::run_event::{Kind, RunEvent, Runner};
+        let state = Arc::new(test_state());
+        let daemon = FakeDaemon::start().await;
+        let refresher = IdleRefresher::new();
+        let serving = serve_idle(&daemon, Arc::clone(&state), &refresher);
+        let mut stream = daemon.accept_and_ack().await;
+        bind_as(&mut stream, 8, 8, Principal::Direct, "desktop").await;
+        let mut request = request_frame(8, 100, ops::OP_RUNS_SUBSCRIBE, json!({"v":2}));
+        request.header.flags.0 |= subc_protocol::FLAG_SUBSCRIPTION;
+        let mut vectors = crate::runs_v2_vector_check::Vectors::new("usage-runs-subscribe-v2");
+        vectors.record("request.json", &request.body);
+        send(&mut stream, request).await;
+        tokio::time::timeout(HANG_GUARD, async {
+            while state.runs_subscriptions_for_test() != 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Runs v2 watch registered");
+        let revision = astrocyte_module::test_support::record_run_event_for_test(
+            &state,
+            &RunEvent {
+                event_key: "sample-start",
+                runner: Runner::Broca {
+                    run_id: "sample-watch-run",
+                    session: None,
+                },
+                kind: Kind::Started,
+                session_ref: "sample-watch-session",
+                epoch: None,
+                seq: None,
+                at_ms: 100,
+                terminal: None,
+                error_class: None,
+                body: b"sample-start",
+            },
+        );
+        let notice = frame_for(&mut stream, 8, 100).await;
+        assert_eq!(notice.header.ty, FrameType::StreamData);
+        let body: Value = serde_json::from_slice(&notice.body).unwrap();
+        assert_eq!(revision, 1);
+        assert_eq!(body["revision"], revision);
+        assert!(body["cursor"].as_str().unwrap().starts_with("runs2:"));
+        vectors.record("notice.json", &notice.body);
+        drop(stream);
+        let _ = served(serving, "Runs v2 watch did not end at EOF").await;
+        vectors.finish();
     }
 
     #[tokio::test(flavor = "multi_thread")]
