@@ -9,7 +9,9 @@ use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod broca_references;
 mod check;
+mod thalamus_references;
 mod v2;
 mod v2_1;
 mod v2_3;
