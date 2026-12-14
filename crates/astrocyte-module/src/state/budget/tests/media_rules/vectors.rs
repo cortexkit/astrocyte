@@ -34,7 +34,7 @@ fn body(id: &str, usage: &str) -> Value {
 }
 
 fn samples() -> BTreeMap<&'static str, Value> {
-    let state = prepared();
+    let state = prepared_with_presence(true);
     let mut default = verdict(&state, body("example-default", "alfonso"), NOW);
     let default_card = card_sample(&state, &mut default);
     settings(
@@ -107,7 +107,7 @@ fn samples() -> BTreeMap<&'static str, Value> {
 }
 
 fn additional_samples() -> BTreeMap<&'static str, Value> {
-    let state = prepared();
+    let state = prepared_with_presence(true);
     state.reset_budget_watch_clock_for_test();
     let default_status = status(&state, NOW);
     let default_check = check(&state, Some(PROJECT), NOW);
@@ -140,7 +140,7 @@ fn additional_samples() -> BTreeMap<&'static str, Value> {
 }
 
 fn scoped_limit_samples() -> BTreeMap<&'static str, Value> {
-    let state = prepared();
+    let state = prepared_with_presence(true);
     settings(
         &state,
         json!({"at_limit":"card", "project":{PROJECT:{"day_usd":1}},
@@ -162,7 +162,41 @@ fn scoped_limit_samples() -> BTreeMap<&'static str, Value> {
     ])
 }
 
-// budget-media-v1.3 pins the new wording; retain all other published fields.
+// budget-media-v1.4 advertises presence and changes the variable-price prompt.
+// Keep checking all other fields against the earlier published filings.
+fn v1_3_samples(samples: &BTreeMap<&'static str, Value>) -> BTreeMap<&'static str, Value> {
+    let mut old = samples.clone();
+    for (name, filing) in &mut old {
+        if !name.ends_with(".card.json") {
+            continue;
+        }
+        let media = &filing["scope"]["media"];
+        if matches!(media["reason"].as_str(), Some("allowance" | "limit")) {
+            filing.as_object_mut().unwrap().remove("require_presence");
+        }
+        let cost = filing["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|fact| fact["label"] == "Cost")
+            .unwrap()["value"]
+            .as_str()
+            .unwrap();
+        if let Some(reservation) = cost.strip_prefix("Estimated ") {
+            let output = filing["scope"]["media"]["output"].as_str().unwrap();
+            let prefix = format!("Make {output}? Estimated cost {reservation}. ");
+            let rest = filing["prompt"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&prefix)
+                .unwrap();
+            filing["prompt"] = json!(format!("Make {output} for {cost}? {rest}"));
+        }
+    }
+    old
+}
+
+// budget-media-v1.3 pins the estimate and reservation cost fact.
 fn old_card_wording(filing: &mut Value) {
     let facts = filing["facts"].as_array_mut().unwrap();
     let index = facts
@@ -279,23 +313,23 @@ fn media_rules_vectors_match_the_served_replies_settings_and_cards() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
     let export = std::env::var_os("ASTROCYTE_WRITE_MEDIA_VECTORS").map(PathBuf::from);
     let mut samples = samples();
+    let additional = additional_samples();
+    let scoped = scoped_limit_samples();
     if export.is_none() {
-        check_vectors(&root.join("budget-media-v1"), None, &samples, true);
+        let mut old = v1_3_samples(&samples);
+        check_vectors(&root.join("budget-media-v1"), None, &old, true);
+        old.extend(v1_3_samples(&additional));
+        check_vectors_old_wording(&root.join("budget-media-v1.2"), &old);
+        check_vectors_without_empty_media(&root.join("budget-media-v1.1"), &old);
+        old.extend(v1_3_samples(&scoped));
+        check_vectors(&root.join("budget-media-v1.3"), None, &old, false);
     }
-    samples.extend(additional_samples());
-    if export.is_none() {
-        check_vectors_old_wording(&root.join("budget-media-v1.2"), &samples);
-        check_vectors_without_empty_media(&root.join("budget-media-v1.1"), &samples);
-    }
-    samples.extend(scoped_limit_samples());
-    if let Some(output) = export.as_deref() {
-        check_vectors(
-            &root.join("budget-media-v1.3"),
-            Some(output),
-            &samples,
-            false,
-        );
-    } else {
-        check_vectors(&root.join("budget-media-v1.3"), None, &samples, false);
-    }
+    samples.extend(additional);
+    samples.extend(scoped);
+    check_vectors(
+        &root.join("budget-media-v1.4"),
+        export.as_deref(),
+        &samples,
+        false,
+    );
 }

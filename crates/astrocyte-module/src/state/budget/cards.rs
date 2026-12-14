@@ -48,6 +48,13 @@ impl Capabilities {
     }
 }
 
+pub(super) fn finish_media_draft(card: &mut BudgetCard, context: CardContext) {
+    // Keep the advertised presence requirement only for cards filed to
+    // override a limit or allowance. Filing and settlement use the saved flag.
+    card.require_presence &= matches!(media_approval_reason(&context), "allowance" | "limit");
+    card.media_context = Some(context);
+}
+
 pub(super) fn new_card(
     request: &VerdictRequest,
     owner: &HoldOwner,
@@ -214,13 +221,12 @@ fn describe_media(
             .map_err(|_| "Saved media card has an invalid request cost.")
     };
     let estimate = display(context.terms.est_cost_nanos)?;
-    let maximum = context.terms.max_cost_nanos.map(display).transpose()?;
-    let cost = match (&maximum, context.terms.max_cost_nanos) {
-        (Some(maximum), Some(nanos)) if nanos > context.terms.est_cost_nanos => {
-            format!("Estimated {estimate}, {maximum} to reserve")
-        }
-        _ => estimate,
-    };
+    let maximum = context
+        .terms
+        .max_cost_nanos
+        .filter(|&nanos| nanos > context.terms.est_cost_nanos)
+        .map(display)
+        .transpose()?;
     let reason = match &context.rule {
         Some(rule) if rule["default"] == true => "No allowance set.",
         Some(rule) if rule["mode"] == "ask" => "A media rule requires approval.",
@@ -228,10 +234,19 @@ fn describe_media(
         None => "This would exceed a spending limit.",
     };
     params["title"] = json!("Approve media spending");
-    params["prompt"] = json!(format!(
-        "Make {} for {cost}? {reason} Allow it once?",
-        media.output
-    ));
+    let output = &media.output;
+    let (prompt, cost) = if let Some(maximum) = maximum {
+        (
+            format!("Make {output}? Estimated cost {estimate}, {maximum} to reserve. {reason} Allow it once?"),
+            format!("Estimated {estimate}, {maximum} to reserve"),
+        )
+    } else {
+        (
+            format!("Make {output} for {estimate}? {reason} Allow it once?"),
+            estimate,
+        )
+    };
+    params["prompt"] = json!(prompt);
     let mut facts = vec![
         json!({"label":"Output", "value":media.output}),
         json!({"label":"Provider", "value":media.provider}),

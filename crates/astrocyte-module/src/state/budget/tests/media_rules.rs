@@ -15,14 +15,14 @@ fn settings(state: &SharedState, limits: Value) {
 }
 
 fn prepared() -> SharedState {
-    let state = test_state();
-    state.reconcile_budget_at(NOW, zone("UTC"));
-    enable_cards(&state);
-    state
+    prepared_with_presence(false)
 }
 
-fn enable_cards(state: &SharedState) {
-    state.publish_card_capabilities(Some(cards::Capabilities::default()));
+fn prepared_with_presence(presence: bool) -> SharedState {
+    let state = test_state();
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    state.publish_card_capabilities(Some(cards::tests::capabilities_with_presence(presence)));
+    state
 }
 
 fn rule(id: &str, scope: Value, kind: &str, mode: Value) -> Value {
@@ -74,7 +74,50 @@ fn placement(state: &SharedState, id: &str, workspace: &str, since: i64) {
         .unwrap();
 }
 
-fn assert_media_card_cost(maximum: Option<u64>, cost: &str) {
+#[test]
+fn media_card_presence_requirements_follow_reason_and_capability() {
+    let ask = rule("ask", json!({"project":PROJECT}), "video", json!("ask"));
+    let allowance = |limit| {
+        rule(
+            "allowance",
+            json!({"overall":true}),
+            "video",
+            once(limit, NOW),
+        )
+    };
+    for (reason, limits, needs_presence) in [
+        (
+            "default_ask",
+            json!({"overall":{"day_usd":1},"at_limit":"card"}),
+            false,
+        ),
+        ("rule_ask", json!({"media":[ask, allowance(1)]}), false),
+        ("allowance", json!({"media":[allowance(1)]}), true),
+        (
+            "limit",
+            json!({"media":[allowance(5)],"overall":{"day_usd":1},"at_limit":"card"}),
+            true,
+        ),
+    ] {
+        for presence in [true, false] {
+            let state = prepared_with_presence(presence);
+            settings(&state, limits.clone());
+            let reply = verdict(&state, request("presence", "alfonso", 2 * DOLLAR), NOW);
+            state.with_budget_ledger(|ledger, _, _| {
+                let card = &ledger.cards()[reply["card_id"].as_str().unwrap()];
+                let filing = cards::filing(card).unwrap();
+                assert_eq!(filing["scope"]["media"]["reason"], reason);
+                assert_eq!(
+                    filing.get("require_presence"),
+                    (presence && needs_presence).then_some(&json!(true)),
+                    "reason={reason}, presence capability={presence}"
+                );
+            });
+        }
+    }
+}
+
+fn assert_media_card_cost(maximum: Option<u64>, cost: &str, prompt_start: &str) {
     let state = prepared();
     let mut body = request("cost-wording", "alfonso", 1_120_000_000);
     if let Some(maximum) = maximum {
@@ -86,7 +129,7 @@ fn assert_media_card_cost(maximum: Option<u64>, cost: &str) {
     });
     assert_eq!(
         card["prompt"],
-        format!("Make one short video for {cost}? No allowance set. Allow it once?")
+        format!("{prompt_start} No allowance set. Allow it once?")
     );
     assert!(card["facts"]
         .as_array()
@@ -101,17 +144,25 @@ fn assert_media_card_cost(maximum: Option<u64>, cost: &str) {
 
 #[test]
 fn media_card_cost_without_maximum() {
-    assert_media_card_cost(None, "$1.12");
+    assert_media_card_cost(None, "$1.12", "Make one short video for $1.12?");
 }
 
 #[test]
 fn media_card_cost_with_equal_maximum() {
-    assert_media_card_cost(Some(1_120_000_000), "$1.12");
+    assert_media_card_cost(
+        Some(1_120_000_000),
+        "$1.12",
+        "Make one short video for $1.12?",
+    );
 }
 
 #[test]
 fn media_card_cost_with_higher_maximum() {
-    assert_media_card_cost(Some(1_680_000_000), "Estimated $1.12, $1.68 to reserve");
+    assert_media_card_cost(
+        Some(1_680_000_000),
+        "Estimated $1.12, $1.68 to reserve",
+        "Make one short video? Estimated cost $1.12, $1.68 to reserve.",
+    );
 }
 
 fn pushed(state: &SharedState, request: &str, at: i64) -> String {
@@ -333,7 +384,7 @@ fn media_rules_once_counts_only_matched_alfonso_spend_since_creation_across_prun
 
 #[tokio::test]
 async fn media_rules_default_card_approves_once_and_pins_exact_request_across_reload() {
-    let state = prepared();
+    let state = prepared_with_presence(true);
     let mut body = request("approval", "alfonso", DOLLAR);
     body["max_cost_nanos"] = json!(2 * DOLLAR);
     let ask = verdict(&state, body.clone(), NOW);
@@ -368,7 +419,8 @@ async fn media_rules_default_card_approves_once_and_pins_exact_request_across_re
         ask,
         "setting edits do not replace a pending card"
     );
-    cards::tests::approve_once(&state, ask["card_id"].as_str().unwrap(), NOW).await;
+    cards::tests::approve_once_without_presence(&state, ask["card_id"].as_str().unwrap(), NOW)
+        .await;
     let granted = verdict(&state, body.clone(), NOW);
     assert_eq!(granted["decision"], "allow");
     assert_eq!(status(&state, NOW)["media"][0]["held_nanos"], 2 * DOLLAR);
@@ -380,6 +432,26 @@ async fn media_rules_default_card_approves_once_and_pins_exact_request_across_re
         dispatch_with_clock(&state, OP_VERDICT, body, || NOW),
         Err(("malformed".into(), "media".into()))
     );
+}
+
+#[tokio::test]
+async fn media_rules_allowance_card_does_not_grant_without_verified_presence() {
+    let state = prepared_with_presence(true);
+    settings(
+        &state,
+        json!({"media":[rule("allowance",json!({"overall":true}),"video",once(1,NOW))]}),
+    );
+    let body = request("allowance-presence", "alfonso", 2 * DOLLAR);
+    let ask = verdict(&state, body.clone(), NOW);
+    assert_eq!(ask["decision"], "ask");
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    cards::tests::approve_once_without_presence(&state, ask["card_id"].as_str().unwrap(), NOW)
+        .await;
+    assert_eq!(verdict(&state, body, NOW)["decision"], "declined");
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_request("allowance-presence").is_none());
+    });
 }
 
 #[tokio::test]

@@ -1635,10 +1635,13 @@ The scope is display data; it does not grant permission. The `prompt` and
   `est_cost_nanos`, optional `max_cost_nanos`, and `currency: "USD"`.
   Money is in integer USD nanodollars.
 
-For a media card, the prompt and cost fact show `$1.12` when the maximum is
-absent or equals the estimate. When the maximum exceeds the estimate they show,
-for example, `Estimated $1.12, $1.68 to reserve`. The reservation is not a cap
-on what the vendor can bill.
+When the maximum is absent or equals the estimate, the prompt reads, for
+example, `Make one 10-second video for $1.12? No allowance set. Allow it once?`,
+and the `Cost` fact reads `$1.12`. When the maximum exceeds the estimate, the
+prompt reads `Make one 10-second video? Estimated cost $1.12, $1.68 to reserve.
+No allowance set. Allow it once?`, and the `Cost` fact reads
+`Estimated $1.12, $1.68 to reserve`. The reservation is not a cap on what the
+vendor can bill.
 
 `scope.media.reason` is one of:
 
@@ -1648,6 +1651,13 @@ on what the vendor can bill.
 | `rule_ask` | The deciding media rule asks, whether or not a limit also crosses. |
 | `allowance` | A media allowance would be crossed. |
 | `limit` | Only an ordinary spending limit would be crossed. |
+
+New `allowance` and `limit` cards set `require_presence: true` when Cingulate
+advertises presence support, just like ordinary spending limit cards. Without
+that capability, those new cards omit the field. `default_ask` and `rule_ask`
+cards do not require presence, even if an allowance or limit also crosses.
+Approval requires a verified presence result only if the card was saved with
+that requirement. Open cards keep their saved requirement.
 
 For `rule_ask` and `allowance`, `media.rule_id` is the settings ID and
 `media.rule` is the saved budget/v1 `MediaRule` from the verdict. Later settings

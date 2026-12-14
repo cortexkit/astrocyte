@@ -63,19 +63,34 @@ async fn tick(state: &SharedState, peer: &Fake, now: i64) {
 }
 
 pub(in crate::state::budget) async fn approve_once(state: &SharedState, id: &str, now: i64) {
-    answer_once(state, id, now, ALLOW).await;
+    answer_once(state, id, now, ALLOW, true).await;
+}
+
+pub(in crate::state::budget) async fn approve_once_without_presence(
+    state: &SharedState,
+    id: &str,
+    now: i64,
+) {
+    answer_once(state, id, now, ALLOW, false).await;
 }
 
 pub(in crate::state::budget) async fn deny_once(state: &SharedState, id: &str, now: i64) {
-    answer_once(state, id, now, DENY).await;
+    answer_once(state, id, now, DENY, true).await;
 }
 
-async fn answer_once(state: &SharedState, id: &str, now: i64, choice: &str) {
+pub(in crate::state::budget) fn capabilities_with_presence(presence: bool) -> Capabilities {
+    Capabilities {
+        presence,
+        ..Capabilities::default()
+    }
+}
+
+async fn answer_once(state: &SharedState, id: &str, now: i64, choice: &str, verified: bool) {
     let peer = Fake::default();
     state.flush_budget_mirror().unwrap();
     tick(state, &peer, now).await;
     assert!(state.flush_budget_mirror().unwrap());
-    peer.answer(id, "answered", Some(choice), true);
+    peer.answer(id, "answered", Some(choice), verified);
     tick(state, &peer, now).await;
 }
 
