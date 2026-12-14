@@ -115,6 +115,16 @@ async fn connect(
 }
 
 async fn account_name(access: &PeerAccess, consumer: &mut Option<SubcConsumer>) -> Option<String> {
+    account_name_within(access, consumer, NAME_TIMEOUT).await
+}
+
+/// Reads this computer's name from Connected Devices. A missing or late answer
+/// leaves the name out of the published record rather than delaying it.
+async fn account_name_within(
+    access: &PeerAccess,
+    consumer: &mut Option<SubcConsumer>,
+    limit: Duration,
+) -> Option<String> {
     let reply = peer_exchange::read_peer(
         access,
         consumer,
@@ -123,7 +133,7 @@ async fn account_name(access: &PeerAccess, consumer: &mut Option<SubcConsumer>) 
         },
         "fleet-spend-totals",
         br#"{"method":"callosum.identity_read","params":{}}"#.to_vec(),
-        Instant::now() + NAME_TIMEOUT,
+        Instant::now() + limit,
     )
     .await
     .ok()?;

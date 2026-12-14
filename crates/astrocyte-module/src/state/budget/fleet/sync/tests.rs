@@ -462,7 +462,10 @@ async fn budget_fleet_reads_callosum_name_and_omits_it_when_unavailable() {
     let mut consumer = None;
     let state = state(FIRST);
     for expected in [Some("Studio Desk"), None, Some("Workshop Desk"), None] {
-        let name = account_name(&access, &mut consumer).await;
+        // The production 250 ms budget includes the first connect and route
+        // open, which a loaded test runner can exceed. This test checks which
+        // answers name the computer, so it waits as long as the fixture's I/O.
+        let name = account_name_within(&access, &mut consumer, IO_TIMEOUT).await;
         let bytes = state.fleet_totals_record(NOW, name).unwrap().unwrap();
         let record: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
