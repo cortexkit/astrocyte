@@ -1,0 +1,30 @@
+{
+  "media": {
+    "image": {
+      "default": true,
+      "limits": [],
+      "mode": "ask"
+    },
+    "music": {
+      "default": true,
+      "limits": [],
+      "mode": "ask"
+    },
+    "speech": {
+      "default": true,
+      "limits": [],
+      "mode": "ask"
+    },
+    "transcription": {
+      "default": true,
+      "limits": [],
+      "mode": "ask"
+    },
+    "video": {
+      "limits": [],
+      "mode": "ask",
+      "rule_id": "video-review"
+    }
+  },
+  "ordinary_limits": []
+}

@@ -74,6 +74,46 @@ fn placement(state: &SharedState, id: &str, workspace: &str, since: i64) {
         .unwrap();
 }
 
+fn assert_media_card_cost(maximum: Option<u64>, cost: &str) {
+    let state = prepared();
+    let mut body = request("cost-wording", "alfonso", 1_120_000_000);
+    if let Some(maximum) = maximum {
+        body["max_cost_nanos"] = json!(maximum);
+    }
+    let reply = verdict(&state, body, NOW);
+    let card = state.with_budget_ledger(|ledger, _, _| {
+        cards::filing(&ledger.cards()[reply["card_id"].as_str().unwrap()]).unwrap()
+    });
+    assert_eq!(
+        card["prompt"],
+        format!("Make one short video for {cost}? No allowance set. Allow it once?")
+    );
+    assert!(card["facts"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"label":"Cost", "value":cost})));
+    assert_eq!(card["scope"]["media"]["est_cost_nanos"], 1_120_000_000_u64);
+    assert_eq!(
+        card["scope"]["media"].get("max_cost_nanos"),
+        maximum.map(|value| json!(value)).as_ref()
+    );
+}
+
+#[test]
+fn media_card_cost_without_maximum() {
+    assert_media_card_cost(None, "$1.12");
+}
+
+#[test]
+fn media_card_cost_with_equal_maximum() {
+    assert_media_card_cost(Some(1_120_000_000), "$1.12");
+}
+
+#[test]
+fn media_card_cost_with_higher_maximum() {
+    assert_media_card_cost(Some(1_680_000_000), "Estimated $1.12, $1.68 to reserve");
+}
+
 fn pushed(state: &SharedState, request: &str, at: i64) -> String {
     dispatch(state, OP_EVENT_INGEST, json!({
         "producer":"media-fixture", "producer_ref":request, "budget_request_id":request,

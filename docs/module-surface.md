@@ -1627,10 +1627,18 @@ The scope is display data; it does not grant permission. The `prompt` and
   the crossed limit), `agent_id` when known, and `project_id` or `credential_id`
   for project or sign-in limits, respectively.
 - A media card has `scope.spend_kind: "media"`, no top-level `limit`, and
-  `request_id` plus the available owner and workspace IDs. Its `scope.media`
+  `request_id` plus the available owner IDs. `scope.workspace_id` is present
+  for any reason when the request's project placement resolved a workspace at
+  verdict time, and absent otherwise. A crossed workspace allowance row's
+  `id` equals that workspace ID. Its `scope.media`
   gives the saved `kind`, `use`, `provider`, `model`, `output`,
   `est_cost_nanos`, optional `max_cost_nanos`, and `currency: "USD"`.
   Money is in integer USD nanodollars.
+
+For a media card, the prompt and cost fact show `$1.12` when the maximum is
+absent or equals the estimate. When the maximum exceeds the estimate they show,
+for example, `Estimated $1.12, $1.68 to reserve`. The reservation is not a cap
+on what the vendor can bill.
 
 `scope.media.reason` is one of:
 

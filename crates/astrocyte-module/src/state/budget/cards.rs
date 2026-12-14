@@ -215,10 +215,12 @@ fn describe_media(
     };
     let estimate = display(context.terms.est_cost_nanos)?;
     let maximum = context.terms.max_cost_nanos.map(display).transpose()?;
-    let cost = maximum.as_ref().map_or_else(
-        || format!("about {estimate}"),
-        |maximum| format!("about {estimate}, up to {maximum}"),
-    );
+    let cost = match (&maximum, context.terms.max_cost_nanos) {
+        (Some(maximum), Some(nanos)) if nanos > context.terms.est_cost_nanos => {
+            format!("Estimated {estimate}, {maximum} to reserve")
+        }
+        _ => estimate,
+    };
     let reason = match &context.rule {
         Some(rule) if rule["default"] == true => "No allowance set.",
         Some(rule) if rule["mode"] == "ask" => "A media rule requires approval.",
@@ -234,12 +236,9 @@ fn describe_media(
         json!({"label":"Output", "value":media.output}),
         json!({"label":"Provider", "value":media.provider}),
         json!({"label":"Model", "value":media.model}),
-        json!({"label":"Estimated cost", "value":estimate}),
+        json!({"label":"Cost", "value":cost}),
         json!({"label":"Why approval is needed", "value":reason}),
     ];
-    if let Some(maximum) = maximum {
-        facts.push(json!({"label":"Maximum cost", "value":maximum}));
-    }
     for (limits, media) in [
         (&context.crossed_media, true),
         (&context.crossed_ordinary, false),

@@ -139,6 +139,58 @@ fn additional_samples() -> BTreeMap<&'static str, Value> {
     ])
 }
 
+fn scoped_limit_samples() -> BTreeMap<&'static str, Value> {
+    let state = prepared();
+    settings(
+        &state,
+        json!({"at_limit":"card", "project":{PROJECT:{"day_usd":1}},
+        "media":[rule("agent-videos",json!({"alfonso":AGENT}),"video",once(2,NOW))]}),
+    );
+    placement(&state, "scoped-placement", WORKSPACE, NOW);
+    let mut request = body("example-scoped-limit", "alfonso");
+    request["max_cost_nanos"] = request["est_cost_nanos"].clone();
+    let mut reply = verdict(&state, request, NOW);
+    assert_eq!(reply["decision"], "pending");
+    let card = card_sample(&state, &mut reply);
+    assert_eq!(card["scope"]["workspace_id"], WORKSPACE);
+    assert_eq!(card["scope"]["media"]["reason"], "limit");
+    assert_eq!(card["scope"]["media"]["limits"][0]["scope"], "project");
+    assert_eq!(card["scope"]["media"]["limits"][0]["id"], PROJECT);
+    BTreeMap::from([
+        ("scoped-limit.reply.json", reply),
+        ("scoped-limit.card.json", card),
+    ])
+}
+
+// budget-media-v1.3 pins the new wording; retain all other published fields.
+fn old_card_wording(filing: &mut Value) {
+    let facts = filing["facts"].as_array_mut().unwrap();
+    let index = facts
+        .iter()
+        .position(|fact| fact["label"] == "Cost")
+        .unwrap();
+    let cost = facts[index]["value"].as_str().unwrap().to_owned();
+    let (estimate, maximum) = if let Some(range) = cost.strip_prefix("Estimated ") {
+        let (estimate, reserve) = range.split_once(", ").unwrap();
+        (estimate, Some(reserve.strip_suffix(" to reserve").unwrap()))
+    } else {
+        (cost.as_str(), None)
+    };
+    facts[index] = json!({"label":"Estimated cost", "value":estimate});
+    if let Some(maximum) = maximum {
+        let reason = facts
+            .iter()
+            .position(|fact| fact["label"] == "Why approval is needed")
+            .unwrap();
+        facts.insert(reason + 1, json!({"label":"Maximum cost", "value":maximum}));
+    }
+    let old_cost = maximum.map_or_else(
+        || format!("about {estimate}"),
+        |maximum| format!("about {estimate}, up to {maximum}"),
+    );
+    filing["prompt"] = json!(filing["prompt"].as_str().unwrap().replace(&cost, &old_cost));
+}
+
 fn check_vectors(
     dir: &std::path::Path,
     export: Option<&std::path::Path>,
@@ -173,6 +225,7 @@ fn check_vectors(
                 serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
             let mut filing = value.clone();
             filing["scope"] = pinned["scope"].clone();
+            old_card_wording(&mut filing);
             old = filing;
             &old
         } else {
@@ -200,11 +253,25 @@ fn check_vectors_without_empty_media(dir: &std::path::Path, samples: &BTreeMap<&
         let pinned: Value =
             serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
         let mut live = value.clone();
+        if name.ends_with(".card.json") {
+            old_card_wording(&mut live);
+        }
         if live.get("media") == Some(&json!([])) {
             live.as_object_mut().unwrap().remove("media");
         }
         assert_eq!(live, pinned, "{name}");
     }
+}
+
+// budget-media-v1.3 changes only card wording in the older v1.2 cases.
+fn check_vectors_old_wording(dir: &std::path::Path, samples: &BTreeMap<&str, Value>) {
+    let mut old = samples.clone();
+    for (name, value) in &mut old {
+        if name.ends_with(".card.json") {
+            old_card_wording(value);
+        }
+    }
+    check_vectors(dir, None, &old, false);
 }
 
 #[test]
@@ -216,15 +283,19 @@ fn media_rules_vectors_match_the_served_replies_settings_and_cards() {
         check_vectors(&root.join("budget-media-v1"), None, &samples, true);
     }
     samples.extend(additional_samples());
+    if export.is_none() {
+        check_vectors_old_wording(&root.join("budget-media-v1.2"), &samples);
+        check_vectors_without_empty_media(&root.join("budget-media-v1.1"), &samples);
+    }
+    samples.extend(scoped_limit_samples());
     if let Some(output) = export.as_deref() {
         check_vectors(
-            &root.join("budget-media-v1.2"),
+            &root.join("budget-media-v1.3"),
             Some(output),
             &samples,
             false,
         );
     } else {
-        check_vectors(&root.join("budget-media-v1.2"), None, &samples, false);
-        check_vectors_without_empty_media(&root.join("budget-media-v1.1"), &samples);
+        check_vectors(&root.join("budget-media-v1.3"), None, &samples, false);
     }
 }
