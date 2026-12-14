@@ -1,0 +1,39 @@
+{
+  "frame": "response",
+  "reply": {
+    "result": {
+      "facts": [
+        {
+          "alfonso": null,
+          "effective_from_ms": 1800000000000,
+          "fact_id": "attr:fixture:1",
+          "parent": null,
+          "project_id": "proj_example",
+          "recorded_at_ms": 1800000000000,
+          "seq": 1,
+          "subject": {
+            "harness": "broca",
+            "kind": "session",
+            "runner": "broca",
+            "session": "quick-session-chat"
+          },
+          "supersedes": null,
+          "task": "prefrontal.session.chat",
+          "workload": "session"
+        }
+      ],
+      "next": "1",
+      "through": 3
+    }
+  },
+  "request": {
+    "method": "attribution.read",
+    "params": {
+      "limit": 1
+    }
+  },
+  "route": {
+    "principal": "reserved:astrocyte",
+    "surface": "management"
+  }
+}

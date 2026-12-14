@@ -67,6 +67,58 @@ fn job_facts_reader_replays_all_frozen_opt_in_replies() {
     }
 }
 
+/// A quick session is a chat that isn't an Alfonso. Prefrontal's recorded
+/// fact files it under its project with no Alfonso and no job, so project,
+/// workspace and computer limits count its spend and per-Alfonso limits don't.
+#[test]
+fn quick_session_fact_files_under_its_project_with_no_alfonso_or_job() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../test-vectors/prefrontal-quick-session-attribution-v1/attribution.json"
+    ))
+    .unwrap();
+    let state = test_state();
+    let mut peer = Peer::new(vec![recorded["reply"].clone(), echo(&json!("1"))]);
+    run(&state, Publisher::Prefrontal, &mut peer);
+    let stored = state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT subject_kind,subject_runner,subject_harness,subject_session,alfonso,
+                        workload,task,project_id,(SELECT count(*) FROM job_fact)
+                 FROM attribution_fact",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        stored,
+        (
+            "session".into(),
+            "broca".into(),
+            "broca".into(),
+            "quick-session-chat".into(),
+            None,
+            "session".into(),
+            "prefrontal.session.chat".into(),
+            "proj_example".into(),
+            0,
+        )
+    );
+}
+
 #[test]
 fn job_facts_reader_rewinds_legacy_cursor_once_and_resumes_after_partial_replay() {
     let state = test_state();
