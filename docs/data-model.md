@@ -890,14 +890,17 @@ plan is in force on the current account or a Vault-stated alias. A Vault fee is
 not counted when a hand plan covers the whole interval for the opening account
 or a stated alias. A partial overlap does not reduce the Vault fee.
 
-Migration 94 adds the optional `person_id` and repairs open Vault plans created
-by the earlier account ID re-stamp. For this repair only, the migration checks
-for the old account followed by a colon and a suffix, since the stored history
-predates `person_id`. It closes the Vault plan one millisecond after its start
-only when an in-force hand plan on the old account started no later. The close
-trigger marks valuation hours dirty, startup logs the number closed, and hand
-plans are unchanged. The next Vault listing supplies the account link and
-reopens coverage backfill. From then on the shadowed repair interval has no fee.
+Migration 94 adds the optional `person_id` and repairs duplicate open plans.
+Vault changed Claude logins' account IDs to a combined `person:organization` ID,
+leaving a second open plan: a Vault plan beside the hand plan on the old account.
+For this repair only, the migration checks for the old account followed by a
+colon and a suffix, since the stored history predates `person_id`. It closes the
+Vault plan one millisecond after its start only when an in-force hand plan on
+the old account started no later. The close trigger marks valuation hours dirty,
+startup logs the number closed, and hand plans are unchanged. The next Vault
+listing supplies the account link so Astrocyte can check again which recorded
+calls a plan covers and reprice those calls as covered. From then on the
+shadowed repair interval has no fee.
 
 Migration 50 advances the shared spend/Run summary format to 6 and adds
 `runner` and the derived host `harness` to the spend summary cell key. Host

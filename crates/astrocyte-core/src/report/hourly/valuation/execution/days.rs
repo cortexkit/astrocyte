@@ -116,7 +116,7 @@ impl Pending {
             return Ok(None);
         }
         // A closed day still waits if an hour cannot yet build, for example
-        // while its atom partition is being rebuilt.
+        // while the hour's call summaries for individual runs and turns are rebuilt.
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT d.day,d.owner_id,k.kind,k.name,d.attribution,d.revision
             FROM valuation_run_day_dirty d CROSS JOIN execution_local_id k ON k.local_id=d.owner_id
