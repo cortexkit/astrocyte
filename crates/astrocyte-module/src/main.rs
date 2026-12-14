@@ -2592,6 +2592,7 @@ mod tests {
                 "spend.charge.explain",
                 "spend.ledger.coverage",
                 "spend.limits.events",
+                "spend.limits.media_check",
                 "spend.limits.status",
                 "spend.limits.subscribe",
                 "spend.multiplier.pace",
@@ -3798,6 +3799,7 @@ mod tests {
             .any(|capability| capability == subc_protocol::scope::FLOW_SCOPES_CAPABILITY));
         let expected = [
             "spend.limits.status",
+            "spend.limits.media_check",
             "spend.report",
             "spend.subscription.report",
             "spend.workclass.report",
