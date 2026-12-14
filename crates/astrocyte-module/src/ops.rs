@@ -1956,6 +1956,7 @@ mod tests {
             "spend.event.reprice",
             "spend.ledger.coverage",
             "spend.limits.events",
+            "spend.limits.media_check",
             "spend.limits.status",
             "spend.limits.subscribe",
             "spend.multiplier.pace",
