@@ -321,6 +321,7 @@ fn fusiform_charge_basis_replies_preserve_multiplier_and_vault_plan_reads() {
         );
         let mut wire: Value = serde_json::from_slice(payload).unwrap();
         let prices: PlanPricesResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert!(prices.plan_charge_basis.is_empty(), "{name}");
         // Check the round trip so silently discarding an unknown member cannot
         // count as decoding it.
         let decoded = serde_json::to_value(&prices).unwrap();
@@ -406,4 +407,59 @@ fn fusiform_charge_basis_unknown_auth_method_and_basis_decode() {
         decoded["prices"][plus]["charge_basis"],
         wire["prices"][plus]["charge_basis"]
     );
+}
+
+#[test]
+fn fusiform_charge_basis_v2_samples_preserve_plan_timelines() {
+    use crate::{charge_basis::ChargeBasisFacts, fact::ChargeBasis};
+    use sha2::{Digest, Sha256};
+
+    const CHECKSUMS: &str = include_str!("../test-vectors/fusiform-charge-basis-v2/SHA256SUMS");
+    const CASES: [(&str, &[u8], Option<ChargeBasis>); 4] = [
+        (
+            "before-entries.json",
+            include_bytes!("../test-vectors/fusiform-charge-basis-v2/before-entries.json"),
+            None,
+        ),
+        (
+            "current.json",
+            include_bytes!("../test-vectors/fusiform-charge-basis-v2/current.json"),
+            Some(ChargeBasis::SubscriptionIncluded),
+        ),
+        (
+            "synthetic-at-transition.json",
+            include_bytes!("../test-vectors/fusiform-charge-basis-v2/synthetic-at-transition.json"),
+            Some(ChargeBasis::SubscriptionIncluded),
+        ),
+        (
+            "synthetic-before-transition.json",
+            include_bytes!(
+                "../test-vectors/fusiform-charge-basis-v2/synthetic-before-transition.json"
+            ),
+            Some(ChargeBasis::MeteredApi),
+        ),
+    ];
+    assert_eq!(
+        format!("{:x}", Sha256::digest(CHECKSUMS)),
+        "cc3a4fcb5fd5ad60ba505fd91150d27e5cb33f102c984dd41f58235cf406f42f"
+    );
+    assert_eq!(CHECKSUMS.lines().count(), CASES.len());
+    for (name, payload, expected_basis) in CASES {
+        let expected_checksum = format!("{:x}  {name}", Sha256::digest(payload));
+        assert!(CHECKSUMS.lines().any(|line| line == expected_checksum));
+        let wire: Value = serde_json::from_slice(payload).unwrap();
+        let prices: PlanPricesResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&prices).unwrap()["plan_charge_basis"],
+            wire["plan_charge_basis"],
+            "{name}"
+        );
+        let at_ms = prices.resolved_at_ms;
+        let facts = ChargeBasisFacts::from_catalog(prices).unwrap();
+        assert_eq!(
+            facts.plan_at("openai", "plus", at_ms),
+            expected_basis,
+            "{name}"
+        );
+    }
 }

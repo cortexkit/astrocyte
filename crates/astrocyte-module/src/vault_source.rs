@@ -555,6 +555,7 @@ impl Stage {
             quota_pools: Vec::new(),
             service_tier_models: Vec::new(),
             charge_basis: Vec::new(),
+            plan_charge_basis: Vec::new(),
         });
         let vault_tiers = &self.vault_tiers;
         let prepared = state.with_conn(|conn| {

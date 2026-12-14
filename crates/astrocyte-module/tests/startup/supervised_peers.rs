@@ -328,7 +328,8 @@ fn answer_catalog(request: &Value, event_at: i64) -> Value {
         // The charge-basis cache reads plan facts on each rates refresh. This
         // fixture serves none, so pricing must not depend on them.
         "plan.prices" => json!({"prices":[],"resolved_at_ms":event_at,
-            "tier_vocabulary":"vendor tier","unit_policy":"US list, monthly","charge_basis":[]}),
+            "tier_vocabulary":"vendor tier","unit_policy":"US list, monthly",
+            "charge_basis":[],"plan_charge_basis":[]}),
         name => panic!("unexpected Fusiform call: {name}"),
     }
 }

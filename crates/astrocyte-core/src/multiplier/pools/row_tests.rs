@@ -43,6 +43,7 @@ fn prices(quota_pools: Vec<QuotaPoolWire>) -> PlanPricesResponse {
         quota_pools,
         service_tier_models: Vec::new(),
         charge_basis: Vec::new(),
+        plan_charge_basis: Vec::new(),
     }
 }
 

@@ -1281,6 +1281,7 @@ mod multiplier_stage_tests {
                 quota_pools: self.quota_pools.lock().unwrap().clone(),
                 service_tier_models: Vec::new(),
                 charge_basis: Vec::new(),
+                plan_charge_basis: Vec::new(),
             })
         }
     }

@@ -39,7 +39,7 @@ impl ChargeBasisFacts {
         if response
             .charge_basis
             .len()
-            .saturating_add(response.prices.len())
+            .saturating_add(response.plan_charge_basis.len())
             > MAX_CATALOG_FACTS
         {
             return Err("too many charge-basis facts");
@@ -67,37 +67,21 @@ impl ChargeBasisFacts {
                     basis: ChargeBasis::parse(&row.basis.0).unwrap_or(ChargeBasis::Unknown),
                 });
         }
-        for timeline in pairs.values_mut().flat_map(BTreeMap::values_mut) {
-            timeline.sort_unstable_by_key(|entry| entry.from_ms);
-            if timeline
-                .iter()
-                .any(|e| e.until_ms.is_some_and(|until| until <= e.from_ms))
-                || timeline
-                    .windows(2)
-                    .any(|w| w[0].until_ms.is_none_or(|until| until > w[1].from_ms))
-            {
-                return Err("invalid charge-basis pair timeline");
-            }
-        }
+        sort_and_validate(&mut pairs).map_err(|()| "invalid charge-basis pair timeline")?;
         let mut plans = Timelines::new();
-        for row in response.prices {
-            if let Some(basis) = row.charge_basis {
-                // plan.prices serves only the plan basis at the reply's read
-                // instant, not its effective time. Do not infer a basis for a
-                // call before that instant from a price boundary or timestamp.
-                let old = plans.entry(row.provider_id).or_default().insert(
-                    row.tier,
-                    vec![Entry {
-                        from_ms: response.resolved_at_ms,
-                        until_ms: None,
-                        basis: ChargeBasis::parse(&basis.0).unwrap_or(ChargeBasis::Unknown),
-                    }],
-                );
-                if old.is_some() {
-                    return Err("duplicate charge-basis plan row");
-                }
-            }
+        for row in response.plan_charge_basis {
+            plans
+                .entry(row.provider_id)
+                .or_default()
+                .entry(row.tier)
+                .or_default()
+                .push(Entry {
+                    from_ms: row.established_at_ms,
+                    until_ms: row.until_ms,
+                    basis: ChargeBasis::parse(&row.basis.0).unwrap_or(ChargeBasis::Unknown),
+                });
         }
+        sort_and_validate(&mut plans).map_err(|()| "invalid charge-basis plan timeline")?;
         Ok(Self { pairs, plans })
     }
 
@@ -108,6 +92,22 @@ impl ChargeBasisFacts {
     pub fn plan_at(&self, provider: &str, tier: &str, at_ms: i64) -> Option<ChargeBasis> {
         at(&self.plans, provider, tier, at_ms)
     }
+}
+
+fn sort_and_validate(timelines: &mut Timelines) -> Result<(), ()> {
+    for timeline in timelines.values_mut().flat_map(BTreeMap::values_mut) {
+        timeline.sort_unstable_by_key(|entry| entry.from_ms);
+        if timeline
+            .iter()
+            .any(|e| e.until_ms.is_some_and(|until| until <= e.from_ms))
+            || timeline
+                .windows(2)
+                .any(|w| w[0].until_ms.is_none_or(|until| until > w[1].from_ms))
+        {
+            return Err(());
+        }
+    }
+    Ok(())
 }
 
 fn at(timelines: &Timelines, provider: &str, key: &str, at_ms: i64) -> Option<ChargeBasis> {

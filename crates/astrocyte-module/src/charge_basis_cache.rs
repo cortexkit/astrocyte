@@ -69,12 +69,12 @@ mod tests {
     #[test]
     fn charge_basis_cache_refreshes_by_rates_version_and_retains_last_good_reply() {
         let current: PlanPricesResponse = serde_json::from_str(include_str!(
-            "../../astrocyte-core/test-vectors/fusiform-charge-basis-v1/synthetic-at-transition.json"
-        )).unwrap();
+            "../../astrocyte-core/test-vectors/fusiform-charge-basis-v2/synthetic-at-transition.json"
+        ))
+        .unwrap();
         let at_ms = current.resolved_at_ms;
-        let no_facts = PlanPricesResponse {
-            prices: vec![],
-            charge_basis: vec![],
+        let no_plan_facts = PlanPricesResponse {
+            plan_charge_basis: vec![],
             ..current.clone()
         };
         let unavailable = CatalogCallError {
@@ -85,7 +85,7 @@ mod tests {
             Err(unavailable.clone()),
             Ok(current),
             Err(unavailable),
-            Ok(no_facts),
+            Ok(no_plan_facts),
         ])));
         let cache = ChargeBasisCache::default();
         assert!(cache.refresh(&peer, 1).is_err());
@@ -96,7 +96,10 @@ mod tests {
         assert!(cache.refresh(&peer, 2).is_err());
         let (version, facts) = cache.snapshot().unwrap();
         assert_eq!(version, 1);
-        assert_eq!(facts.plan_at("openai", "plus", at_ms - 1), None);
+        assert_eq!(
+            facts.plan_at("openai", "plus", at_ms - 1),
+            Some(ChargeBasis::MeteredApi)
+        );
         assert_eq!(
             facts.plan_at("openai", "plus", at_ms),
             Some(ChargeBasis::SubscriptionIncluded)
@@ -114,7 +117,10 @@ mod tests {
         assert!(peer.0.lock().unwrap().is_empty());
         let (version, facts) = cache.snapshot().unwrap();
         assert_eq!(version, 2);
-        assert_eq!(facts.pair_at("synthetic-billing", "oauth", at_ms), None);
+        assert_eq!(
+            facts.pair_at("synthetic-billing", "oauth", at_ms),
+            Some(ChargeBasis::SubscriptionIncluded)
+        );
         assert_eq!(facts.plan_at("openai", "plus", at_ms), None);
     }
 }

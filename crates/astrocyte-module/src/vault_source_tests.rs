@@ -298,6 +298,7 @@ impl PlanPriceSource for Prices {
             quota_pools: Vec::new(),
             service_tier_models: Vec::new(),
             charge_basis: Vec::new(),
+            plan_charge_basis: Vec::new(),
         })
     }
 }

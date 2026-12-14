@@ -1,14 +1,78 @@
 use super::*;
 
 const TRANSITION: i64 = 1_797_206_401_000;
+const ESTABLISHED: i64 = 1_797_206_400_000;
 const PAIR: (&str, &str) = ("openai", "oauth");
 const PLAN: (&str, &str) = ("openai", "plus");
 
-fn fixture() -> ChargeBasisFacts {
-    let mut reply: PlanPricesResponse = serde_json::from_str(include_str!(
-        "../../test-vectors/fusiform-charge-basis-v1/synthetic-at-transition.json"
+fn timeline_reply() -> PlanPricesResponse {
+    serde_json::from_slice(include_bytes!(
+        "../../test-vectors/fusiform-charge-basis-v2/synthetic-at-transition.json"
     ))
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn charge_basis_plan_decision_uses_the_superseded_window() {
+    let facts = ChargeBasisFacts::from_catalog(timeline_reply()).unwrap();
+    assert_eq!(
+        decide(
+            None,
+            Some(PLAN),
+            PAIR,
+            Some(ESTABLISHED + 500),
+            Some(&facts)
+        ),
+        Decision {
+            basis: ChargeBasis::MeteredApi,
+            source: DecisionSource::Plan {
+                provider: PLAN.0,
+                tier: PLAN.1,
+            },
+        },
+    );
+}
+
+#[test]
+fn charge_basis_plan_facts_are_not_backdated_before_establishment() {
+    let facts = ChargeBasisFacts::from_catalog(timeline_reply()).unwrap();
+    assert_eq!(facts.plan_at(PLAN.0, PLAN.1, ESTABLISHED - 1), None);
+    assert_eq!(
+        facts.plan_at(PLAN.0, PLAN.1, ESTABLISHED),
+        Some(ChargeBasis::MeteredApi)
+    );
+}
+
+#[test]
+fn charge_basis_plan_timeline_rejects_empty_and_overlapping_windows() {
+    for until in [Some(ESTABLISHED), Some(TRANSITION + 1), None] {
+        let mut reply = timeline_reply();
+        reply.plan_charge_basis[1].until_ms = until;
+        assert_eq!(
+            ChargeBasisFacts::from_catalog(reply).err(),
+            Some("invalid charge-basis plan timeline")
+        );
+    }
+}
+
+#[test]
+fn charge_basis_plan_timeline_sorts_and_preserves_unknown_basis() {
+    let mut reply = timeline_reply();
+    reply.plan_charge_basis[2].basis.0 = "future_plan_basis".into();
+    reply.plan_charge_basis.reverse();
+    let facts = ChargeBasisFacts::from_catalog(reply).unwrap();
+    assert_eq!(
+        facts.plan_at(PLAN.0, PLAN.1, TRANSITION - 1),
+        Some(ChargeBasis::MeteredApi)
+    );
+    assert_eq!(
+        facts.plan_at(PLAN.0, PLAN.1, TRANSITION),
+        Some(ChargeBasis::Unknown)
+    );
+}
+
+fn fixture() -> ChargeBasisFacts {
+    let mut reply = timeline_reply();
     // Put the pair and plan on the same provider and make their current
     // values disagree. Use the same dated pair entries as the wire sample.
     for pair in &mut reply.charge_basis {
@@ -56,7 +120,7 @@ fn charge_basis_plan_precedes_pair_fact() {
 fn charge_basis_pair_uses_superseded_value_inside_its_window() {
     let facts = fixture();
     assert_eq!(
-        decide(None, Some(PLAN), PAIR, Some(TRANSITION - 1), Some(&facts)),
+        decide(None, None, PAIR, Some(TRANSITION - 1), Some(&facts)),
         Decision {
             basis: ChargeBasis::SubscriptionIncluded,
             source: DecisionSource::Pair

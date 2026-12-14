@@ -634,10 +634,11 @@ Reads never write. A refusal on a read is one of the codes below.
   `producer_basis`, `decided_basis`, and `source`. Each row includes a `count`
   and `disagrees` (true when the bases differ). Sources are `setting`,
   `plan:<provider>/<tier>`, `pair`, or `none`. Only new calls with a provider and
-  sign-in method have decisions. The catalog supplies dated pair facts but
-  only a snapshot of plan facts; a call before the snapshot instant falls back
-  to the pair fact or unknown unless a setting applies. Undated calls use no
-  catalog fact. The comparison does not feed pricing or change ledger coverage.
+  sign-in method have decisions. A setting wins. Otherwise the Tracker uses the
+  plan fact in force at the call's occurrence time, then the sign-in pair fact
+  in force at that time, or unknown if neither exists. Both come from the dated
+  timelines in `plan.prices`; the basis on a price row is not used. Undated calls
+  use no catalog fact. The comparison does not feed pricing or change ledger coverage.
 - `spend.ledger.coverage`: `set_aside_by_source`, `skipped_local_by_source`, `events_total`,
   `events_unpriced`, `events_undated`, `zero_measurement_events`,
   `unpriced_events_by_reason`, `unpriced_measurements_by_reason`,

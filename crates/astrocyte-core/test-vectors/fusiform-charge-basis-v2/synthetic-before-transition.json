@@ -1,0 +1,579 @@
+{
+  "charge_basis": [
+    {
+      "auth_method": "oauth",
+      "basis": "metered_api",
+      "established_at_ms": 1797206400000,
+      "provider_id": "synthetic-billing",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "quote": "Synthetic: each token is billed.",
+        "ref": "https://example.invalid/metered"
+      }
+    }
+  ],
+  "plan_charge_basis": [
+    {
+      "basis": "subscription_included",
+      "established_at_ms": 1797206400000,
+      "provider_id": "anthropic",
+      "source": {
+        "quote": "Synthetic: usage is included in the plan.",
+        "ref": "https://example.invalid/included"
+      },
+      "tier": "pro"
+    },
+    {
+      "basis": "metered_api",
+      "established_at_ms": 1797206400000,
+      "provider_id": "openai",
+      "review_by_ms": 1802390400000,
+      "source": {
+        "quote": "Synthetic: each token is billed.",
+        "ref": "https://example.invalid/metered"
+      },
+      "tier": "plus"
+    }
+  ],
+  "prices": [
+    {
+      "boundary_at_ms": 1791504000000,
+      "charge_basis": "metered_api",
+      "established_at_ms": 1796515200000,
+      "established_by": "fusiform",
+      "name": "Plus",
+      "price": {
+        "currency": "USD",
+        "exponent": 2,
+        "minor_units": 2000,
+        "period": "month"
+      },
+      "provider_id": "openai",
+      "provider_name": "OpenAI",
+      "quota_value": {
+        "refusal_reason": "No account on this plan in the measurement window, per astrocyte spend.multiplier.report read 2026-12-06.",
+        "review_by_ms": 1799107200000,
+        "state": "not_established"
+      },
+      "review_by_ms": 1804291200000,
+      "service_tiers": {
+        "established_at_ms": 1795996800000,
+        "established_by": "fusiform",
+        "review_by_ms": 1798588800000,
+        "source_ref": "https://developers.openai.com/codex/pricing (read 2026-11-30), Speed multipliers, Fast: 'GPT-6.2 Astra GPT-6.2 Sol | 2x | 2x', 'GPT-6.1 Sol GPT-6.1 Terra | 2.5x | 2x', 'GPT-6 Astra GPT-6 Sol GPT-6 Luna | 2.5x | 2x'. The rate varies by model, so the entry carries the highest. Feature availability says 'GPT-6.2 Astra and GPT-6.2 Sol are available on Plus, Pro, Business, Enterprise, and Edu ...' and lists 'Ultrafast (eligible Pro, Enterprise, and Edu plans)', so Plus has no Ultrafast; https://developers.openai.com/codex/whats-new/gpt-62-astra-sol gives Ultrafast to Pro $200 and Pro $500 only.",
+        "state": "established",
+        "tiers": [
+          {
+            "credit_rate": {
+              "exponent": 0,
+              "units": 2
+            },
+            "included_usage_rate": {
+              "exponent": 1,
+              "units": 25
+            },
+            "tier": "fast"
+          }
+        ]
+      },
+      "source_ref": "https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus",
+      "tier": "plus"
+    },
+    {
+      "boundary_at_ms": 1791504000000,
+      "established_at_ms": 1796515200000,
+      "established_by": "fusiform",
+      "provider_id": "openai",
+      "provider_name": "OpenAI",
+      "refusal_reason": "\"pro\" is an API plan string, not a vendor tier name. OpenAI publishes Pro 100 ($100), Pro 200 ($200) and Pro 500 ($500); the API plan string does not establish which an account holds, so this key cannot carry one price. The tier rows are openai/pro_100, openai/pro_200 and openai/pro_500; the account's tier is a fact about the account.",
+      "review_by_ms": 1804291200000,
+      "source_ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers",
+      "tier": "pro"
+    },
+    {
+      "boundary_at_ms": 1791504000000,
+      "established_at_ms": 1796515200000,
+      "established_by": "fusiform",
+      "price": {
+        "currency": "USD",
+        "exponent": 2,
+        "minor_units": 10000,
+        "period": "month"
+      },
+      "provider_id": "openai",
+      "provider_name": "OpenAI",
+      "quota_value": {
+        "refusal_reason": "Since 2026-11-26 the Codex reading has no stated model scope, so astrocyte measures no pool for this plan. The earlier 20.7x reading was saturated and unstable. Source: astrocyte spend.multiplier.report, read 2026-12-06.",
+        "review_by_ms": 1799107200000,
+        "state": "not_established"
+      },
+      "review_by_ms": 1804291200000,
+      "service_tiers": {
+        "established_at_ms": 1795996800000,
+        "established_by": "fusiform",
+        "review_by_ms": 1798588800000,
+        "source_ref": "https://developers.openai.com/codex/pricing (read 2026-11-30), Speed multipliers, Fast: 'GPT-6.2 Astra GPT-6.2 Sol | 2x | 2x', 'GPT-6.1 Sol GPT-6.1 Terra | 2.5x | 2x', 'GPT-6 Astra GPT-6 Sol GPT-6 Luna | 2.5x | 2x'. The rate varies by model, so the entry carries the highest. The Pro section lists '[Ultrafast mode] access on Pro $500', and https://developers.openai.com/codex/whats-new/gpt-62-astra-sol names Pro $200 and Pro $500 only, so Pro $100 has no Ultrafast.",
+        "state": "established",
+        "tiers": [
+          {
+            "credit_rate": {
+              "exponent": 0,
+              "units": 2
+            },
+            "included_usage_rate": {
+              "exponent": 1,
+              "units": 25
+            },
+            "tier": "fast"
+          }
+        ]
+      },
+      "source_ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers",
+      "tier": "pro_100"
+    },
+    {
+      "boundary_at_ms": 1791504000000,
+      "established_at_ms": 1796515200000,
+      "established_by": "fusiform",
+      "price": {
+        "currency": "USD",
+        "exponent": 2,
+        "minor_units": 20000,
+        "period": "month"
+      },
+      "provider_id": "openai",
+      "provider_name": "OpenAI",
+      "quota_value": {
+        "as_of_ms": 1797120000000,
+        "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. One Pro 200 account, Codex weekly ('primary') window, pool scope all. Each daily row covers the trailing 7 days. The routing-eligible days 2026-12-08 through 12-13 read 25.5, 25.6, 24.3, 21.8, 22.4 and 22.7 (clean-hours share 0.49-0.60). Excluded: 12-02 through 12-07 were saturated 36-45% of the time. The earlier 30.1-33.5x came from 11-29 to 12-01; the multiplier has drifted down.",
+        "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+        "high": {
+          "exponent": 1,
+          "units": 256
+        },
+        "low": {
+          "exponent": 1,
+          "units": 218
+        },
+        "review_by_ms": 1797724800000,
+        "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-12-13",
+        "state": "measured",
+        "token_mix": "Agentic coding through Codex; the mix was not restated in this read."
+      },
+      "review_by_ms": 1804291200000,
+      "service_tiers": {
+        "established_at_ms": 1795996800000,
+        "established_by": "fusiform",
+        "review_by_ms": 1798588800000,
+        "source_ref": "https://developers.openai.com/codex/pricing (read 2026-11-30), Speed multipliers, Fast: 'GPT-6.2 Astra GPT-6.2 Sol | 2x | 2x', 'GPT-6.1 Sol GPT-6.1 Terra | 2.5x | 2x', 'GPT-6 Astra GPT-6 Sol GPT-6 Luna | 2.5x | 2x'. The rate varies by model, so the entry carries the highest. https://developers.openai.com/codex/whats-new/gpt-62-astra-sol: 'Pro $200 subscribers can use Ultrafast with Sol.' That Ultrafast covers GPT-6.2 Sol only, so it is not listed as a plan-wide tier.",
+        "state": "established",
+        "tiers": [
+          {
+            "credit_rate": {
+              "exponent": 0,
+              "units": 2
+            },
+            "included_usage_rate": {
+              "exponent": 1,
+              "units": 25
+            },
+            "tier": "fast"
+          }
+        ]
+      },
+      "source_ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers",
+      "tier": "pro_200"
+    },
+    {
+      "boundary_at_ms": 1791504000000,
+      "established_at_ms": 1796515200000,
+      "established_by": "fusiform",
+      "price": {
+        "currency": "USD",
+        "exponent": 2,
+        "minor_units": 50000,
+        "period": "month"
+      },
+      "provider_id": "openai",
+      "provider_name": "OpenAI",
+      "quota_value": {
+        "as_of_ms": 1797120000000,
+        "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. One Pro 500 account, all-models pool. Each daily row covers the trailing 7 days. The routing-eligible days 2026-11-30 through 2026-12-12 ranged from 23.9 to 26.2 (clean share 0.14-0.24, saturated share 0-0.07). The partial day 12-13 is excluded.",
+        "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+        "high": {
+          "exponent": 1,
+          "units": 262
+        },
+        "low": {
+          "exponent": 1,
+          "units": 239
+        },
+        "review_by_ms": 1797724800000,
+        "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-12-13",
+        "state": "measured",
+        "token_mix": "Codex usage in the all-models pool; the mix was not restated in this read."
+      },
+      "review_by_ms": 1804291200000,
+      "service_tiers": {
+        "established_at_ms": 1795996800000,
+        "established_by": "fusiform",
+        "review_by_ms": 1798588800000,
+        "source_ref": "https://developers.openai.com/codex/pricing (read 2026-11-30), Speed multipliers, Fast: 'GPT-6.2 Astra GPT-6.2 Sol | 2x | 2x', 'GPT-6.1 Sol GPT-6.1 Terra | 2.5x | 2x', 'GPT-6 Astra GPT-6 Sol GPT-6 Luna | 2.5x | 2x'; Ultrafast: 'GPT-6.2 Astra GPT-6.2 Sol | 6x | 3x* / 6x', 'GPT-6 Astra | 8x | 6x', 'GPT-6.1 Sol | 8x | 6x'. The rates vary by model, so each entry carries the highest. The Pro section lists '[Ultrafast mode] access on Pro $500'. https://developers.openai.com/codex/agent-configuration/speed: 'On Pro $500, both models are available' (GPT-6.2 Astra and Sol) and 'GPT-6 Astra and GPT-6.1 Sol also support Ultrafast on Pro $500'.",
+        "state": "established",
+        "tiers": [
+          {
+            "credit_rate": {
+              "exponent": 0,
+              "units": 2
+            },
+            "included_usage_rate": {
+              "exponent": 1,
+              "units": 25
+            },
+            "tier": "fast"
+          },
+          {
+            "credit_rate": {
+              "exponent": 0,
+              "units": 6
+            },
+            "included_usage_rate": {
+              "exponent": 0,
+              "units": 8
+            },
+            "tier": "ultrafast"
+          }
+        ]
+      },
+      "source_ref": "https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers",
+      "tier": "pro_500"
+    }
+  ],
+  "resolved_at_ms": 1797206400999,
+  "service_tier_models": [
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1796947200000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.3-astra"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.3 Astra | 2x | 2x\nGPT-6.3 Astra and GPT-6.2 Sol are available on Plus, Pro, Business, Enterprise, and Edu in ChatGPT Work on the web, mobile, and desktop, and in the Codex app and CLI.\nYou can use Fast mode with GPT-6.3 Astra and GPT-6.2 Sol.",
+      "review_by_ms": 1799539200000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers; https://developers.openai.com/codex/pricing#feature-availability; https://learn.chatgpt.com/docs/agent-configuration/speed#fast-mode",
+      "tier": "plus"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 2x | 2x\nGPT-6.2 Astra and GPT-6.2 Sol are available on Plus",
+      "review_by_ms": 1798588800000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "tier": "plus"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 1,
+        "units": 25
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6-astra",
+        "openai/gpt-6-luna",
+        "openai/gpt-6-sol",
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-terra"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.1 Sol   GPT-6.1 Terra | 2.5x | 2x\nGPT-6 Astra   GPT-6 Sol   GPT-6 Luna | 2.5x | 2x",
+      "review_by_ms": 1798588800000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "tier": "plus"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1796947200000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.3-astra"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.3 Astra | 2x | 2x\nGPT-6.3 Astra and GPT-6.2 Sol are available on Plus, Pro, Business, Enterprise, and Edu in ChatGPT Work on the web, mobile, and desktop, and in the Codex app and CLI.\nYou can use Fast mode with GPT-6.3 Astra and GPT-6.2 Sol.",
+      "review_by_ms": 1799539200000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers; https://developers.openai.com/codex/pricing#feature-availability; https://learn.chatgpt.com/docs/agent-configuration/speed#fast-mode",
+      "tier": "pro_100"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 2x | 2x",
+      "review_by_ms": 1798588800000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "tier": "pro_100"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 1,
+        "units": 25
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6-astra",
+        "openai/gpt-6-luna",
+        "openai/gpt-6-sol",
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-terra"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.1 Sol   GPT-6.1 Terra | 2.5x | 2x\nGPT-6 Astra   GPT-6 Sol   GPT-6 Luna | 2.5x | 2x",
+      "review_by_ms": 1798588800000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "tier": "pro_100"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1796947200000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.3-astra"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.3 Astra | 2x | 2x\nGPT-6.3 Astra and GPT-6.2 Sol are available on Plus, Pro, Business, Enterprise, and Edu in ChatGPT Work on the web, mobile, and desktop, and in the Codex app and CLI.\nYou can use Fast mode with GPT-6.3 Astra and GPT-6.2 Sol.",
+      "review_by_ms": 1799539200000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers; https://developers.openai.com/codex/pricing#feature-availability; https://learn.chatgpt.com/docs/agent-configuration/speed#fast-mode",
+      "tier": "pro_200"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 2x | 2x",
+      "review_by_ms": 1798588800000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "tier": "pro_200"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 3
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 6
+      },
+      "mode": "ultrafast",
+      "models": [
+        "openai/gpt-6.2-sol"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 6x | 3x* / 6x\n* For GPT-6.2 Astra and GPT-6.2 Sol, eligible overages paid with purchased credits and eligible Enterprise pay-as-you-go usage cost 3x the Standard rate through February 28, 2027. Both cost 6x starting March 1, 2027 (Pacific time). Included usage stays at 6x throughout.\nPro $200 subscribers can use Ultrafast with Sol. Pro $500 subscribers can use it with either model",
+      "review_by_ms": 1803801600000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers; https://developers.openai.com/codex/whats-new/gpt-62-astra-sol",
+      "tier": "pro_200"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 1,
+        "units": 25
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6-astra",
+        "openai/gpt-6-luna",
+        "openai/gpt-6-sol",
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-terra"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.1 Sol   GPT-6.1 Terra | 2.5x | 2x\nGPT-6 Astra   GPT-6 Sol   GPT-6 Luna | 2.5x | 2x",
+      "review_by_ms": 1798588800000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "tier": "pro_200"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1796947200000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.3-astra"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.3 Astra | 2x | 2x\nGPT-6.3 Astra and GPT-6.2 Sol are available on Plus, Pro, Business, Enterprise, and Edu in ChatGPT Work on the web, mobile, and desktop, and in the Codex app and CLI.\nYou can use Fast mode with GPT-6.3 Astra and GPT-6.2 Sol.",
+      "review_by_ms": 1799539200000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers; https://developers.openai.com/codex/pricing#feature-availability; https://learn.chatgpt.com/docs/agent-configuration/speed#fast-mode",
+      "tier": "pro_500"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 2x | 2x",
+      "review_by_ms": 1798588800000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "tier": "pro_500"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 3
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 6
+      },
+      "mode": "ultrafast",
+      "models": [
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.2 Astra   GPT-6.2 Sol | 6x | 3x* / 6x\n* For GPT-6.2 Astra and GPT-6.2 Sol, eligible overages paid with purchased credits and eligible Enterprise pay-as-you-go usage cost 3x the Standard rate through February 28, 2027. Both cost 6x starting March 1, 2027 (Pacific time). Included usage stays at 6x throughout.\nPro $200 subscribers can use Ultrafast with Sol. Pro $500 subscribers can use it with either model",
+      "review_by_ms": 1803801600000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers; https://developers.openai.com/codex/whats-new/gpt-62-astra-sol",
+      "tier": "pro_500"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 2
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 1,
+        "units": 25
+      },
+      "mode": "fast",
+      "models": [
+        "openai/gpt-6-astra",
+        "openai/gpt-6-luna",
+        "openai/gpt-6-sol",
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-terra"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6.1 Sol   GPT-6.1 Terra | 2.5x | 2x\nGPT-6 Astra   GPT-6 Sol   GPT-6 Luna | 2.5x | 2x",
+      "review_by_ms": 1798588800000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers",
+      "tier": "pro_500"
+    },
+    {
+      "credit_rate": {
+        "exponent": 0,
+        "units": 6
+      },
+      "established_at_ms": 1795996800000,
+      "included_usage_rate": {
+        "exponent": 0,
+        "units": 8
+      },
+      "mode": "ultrafast",
+      "models": [
+        "openai/gpt-6-astra",
+        "openai/gpt-6.1-sol"
+      ],
+      "provider_id": "openai",
+      "quote": "GPT-6 Astra | 8x | 6x\nGPT-6.1 Sol | 8x | 6x\nGPT-6 Astra and GPT-6.1 Sol also support Ultrafast on Pro $500",
+      "review_by_ms": 1798588800000,
+      "source_ref": "https://developers.openai.com/codex/pricing#speed-multipliers; https://developers.openai.com/codex/agent-configuration/speed",
+      "tier": "pro_500"
+    }
+  ],
+  "tier_vocabulary": "The tier is the VENDOR'S OWN TIER NAME, never an API plan string. OpenAI's Pro 100, Pro 200 and Pro 500 are pro_100, pro_200 and pro_500 here. A consumer holding an API string must map it to a tier itself, with knowledge of the account.",
+  "unit_policy": "US list price, monthly-billed, web subscription. An operator on an annual term, in another country, or subscribed through an app store pays something else, and this plane cannot see which."
+}

@@ -1145,6 +1145,7 @@ mod tests {
                 quota_pools: Vec::new(),
                 service_tier_models: Vec::new(),
                 charge_basis: Vec::new(),
+                plan_charge_basis: Vec::new(),
             };
             prepare_reconciliation(&tx, &plans, &BTreeMap::new(), &prices, 500)
                 .unwrap()
