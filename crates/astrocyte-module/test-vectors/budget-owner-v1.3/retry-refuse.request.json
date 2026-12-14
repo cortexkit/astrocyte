@@ -1,0 +1,8 @@
+{
+  "method": "budget.verdict",
+  "params": {
+    "est_cost_nanos": 2000000000,
+    "kind": "model",
+    "request_id": "example-refused"
+  }
+}

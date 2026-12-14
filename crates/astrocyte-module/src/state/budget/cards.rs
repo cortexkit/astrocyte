@@ -149,7 +149,11 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         "project" => format!("This project reached its {limit} {adjective} limit."),
         _ => format!("This Alfonso reached its {limit} {adjective} limit."),
     };
-    let mut scope = json!({"limit": card.limit.scope});
+    let mut scope = if media.is_some() {
+        json!({"spend_kind": "media"})
+    } else {
+        json!({"spend_kind": "limit", "limit": card.limit.scope})
+    };
     if let Some(agent_id) = &card.agent_id {
         scope["agent_id"] = json!(agent_id);
     }
@@ -269,22 +273,61 @@ fn describe_media(
     if let Some(workspace_id) = &context.terms.workspace_id {
         scope["workspace_id"] = json!(workspace_id);
     }
-    if let Some(rule) = &context.rule {
-        scope["limit"] = rule["scope"].clone();
-    }
-    if let Some(rule_id) = &context.rule_id {
-        scope["rule_id"] = json!(rule_id);
-    }
-    if !context.crossed_media.is_empty() {
-        scope["crossed_media"] = json!(context.crossed_media);
-    }
-    if !context.crossed_ordinary.is_empty() {
-        scope["crossed_ordinary"] = json!(context.crossed_ordinary);
-    }
+    scope["media"] = media_scope(context, media);
     if card.explain_no_answer {
         params["no_answer"] = json!("The media request stays blocked without approval.");
     }
     Ok(())
+}
+
+fn media_approval_reason(context: &CardContext) -> &'static str {
+    match (context.rule_id.as_deref(), context.rule.as_ref()) {
+        (None, Some(rule)) if rule["default"] == true => "default_ask",
+        (Some(_), Some(rule)) if rule["mode"] == "ask" => "rule_ask",
+        _ if !context.crossed_media.is_empty() => "allowance",
+        _ => "limit",
+    }
+}
+
+fn media_scope(context: &CardContext, media: &MediaDetails) -> Value {
+    let allowances: Vec<_> = context
+        .crossed_media
+        .iter()
+        .map(|row| {
+            let mut allowance = json!({
+                "rule_id": row["rule_id"],
+                "scope": row["scope"],
+                "covers": row["covers"],
+                "period": row["period"],
+                "limit_nanos": row["limit_nanos"],
+                "remaining_nanos": row["remaining_nanos"],
+            });
+            if let Some(id) = row.get("id") {
+                allowance["id"] = id.clone();
+            }
+            allowance
+        })
+        .collect();
+    let mut scope = json!({
+        "kind": media.kind,
+        "use": media.usage,
+        "provider": media.provider,
+        "model": media.model,
+        "output": media.output,
+        "reason": media_approval_reason(context),
+        "est_cost_nanos": context.terms.est_cost_nanos,
+        "currency": "USD",
+        "allowances": allowances,
+        "limits": context.crossed_ordinary,
+    });
+    if let Some(maximum) = context.terms.max_cost_nanos {
+        scope["max_cost_nanos"] = json!(maximum);
+    }
+    if let Some((id, rule)) = context.rule_id.as_ref().zip(context.rule.as_ref()) {
+        scope["rule_id"] = json!(id);
+        scope["rule"] = rule.clone();
+    }
+    scope
 }
 
 #[derive(Deserialize)]

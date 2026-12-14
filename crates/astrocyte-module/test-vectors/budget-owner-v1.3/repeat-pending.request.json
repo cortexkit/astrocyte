@@ -1,0 +1,10 @@
+{
+  "method": "budget.verdict",
+  "params": {
+    "agent_id": "example-alfonso",
+    "est_cost_nanos": 3000000000,
+    "kind": "model",
+    "project_id": "example-project",
+    "request_id": "example-challenge"
+  }
+}

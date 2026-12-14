@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
 use crate::state::{leased_test_state, test_state};
-use astrocyte_core::budget_holds::store;
+use astrocyte_core::budget_holds::{store, RequestTerms};
 
 const FIRST_OF_MONTH: i64 = 1_767_225_600_000;
 const FORTY_MINUTES: i64 = 40 * 60_000;
@@ -144,6 +144,143 @@ impl ConsentPeer for Fake {
         };
         Ok(serde_json::to_vec(&json!({"result": reply})).unwrap())
     }
+}
+
+fn media_approval_context(rule_id: Option<&str>, rule: Option<Value>) -> CardContext {
+    CardContext {
+        terms: RequestTerms {
+            media: None,
+            est_cost_nanos: 0,
+            max_cost_nanos: None,
+            workspace_id: None,
+        },
+        rule_id: rule_id.map(str::to_owned),
+        rule,
+        crossed_media: vec![],
+        crossed_ordinary: vec![],
+    }
+}
+
+#[test]
+fn budget_media_card_reason_default_ask() {
+    let rule = json!({"scope":"overall", "covers":"media", "mode":"ask", "default":true});
+    let context = media_approval_context(None, Some(rule));
+    assert_eq!(media_approval_reason(&context), "default_ask");
+}
+
+#[test]
+fn budget_media_card_reason_rule_ask_even_with_a_crossed_allowance() {
+    let rule = json!({"scope":"project", "id":"project", "covers":"video", "mode":"ask"});
+    let mut context = media_approval_context(Some("project-video"), Some(rule));
+    context.crossed_media = vec![json!({"rule_id":"overall-video"})];
+    assert_eq!(media_approval_reason(&context), "rule_ask");
+}
+
+#[test]
+fn budget_media_card_reason_allowance() {
+    let rule = json!({"scope":"overall", "covers":"video", "mode":"limit"});
+    let mut context = media_approval_context(Some("overall-video"), Some(rule));
+    context.crossed_media = vec![json!({"rule_id":"overall-video"})];
+    context.crossed_ordinary = vec![json!({"scope":"overall", "period":"day"})];
+    assert_eq!(media_approval_reason(&context), "allowance");
+}
+
+#[test]
+fn budget_media_card_reason_limit() {
+    let mut context = media_approval_context(None, None);
+    context.crossed_ordinary = vec![json!({"scope":"overall", "period":"day"})];
+    assert_eq!(media_approval_reason(&context), "limit");
+}
+
+#[tokio::test]
+async fn budget_media_card_files_typed_scope_from_pre_upgrade_context_after_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&temp);
+    let settings = |state: &SharedState, mode: Value| {
+        state.0.desired.write().unwrap().config.spend_limits = serde_json::from_value(json!({
+            "overall": {"day_usd": 1}, "at_limit": "card",
+            "media": [{"id":"project-video", "scope":{"project":"project"},
+                "kind":"video", "mode":mode}]
+        }))
+        .unwrap();
+        state.reconcile_budget_at(
+            FIRST_OF_MONTH,
+            super::super::BudgetTimezone::Local("UTC".parse().unwrap()),
+        );
+        state.publish_card_capabilities(Some(Capabilities::default()));
+    };
+    settings(
+        &state,
+        json!({"limit":1, "period":"once", "since_ms":FIRST_OF_MONTH}),
+    );
+    let media = json!({"kind":"video", "use":"alfonso", "provider":"Provider A",
+        "model":"Model B", "output":"one 10-second video"});
+    let reply = verdict(
+        &state,
+        json!({"request_id":"older-media", "kind":"media", "agent_id":"sage",
+            "project_id":"project", "est_cost_nanos":1_120_000_000_u64,
+            "max_cost_nanos":1_680_000_000_u64, "media":media}),
+        FIRST_OF_MONTH,
+    );
+    assert_eq!(reply["decision"], "ask");
+    let id = reply["card_id"].as_str().unwrap();
+    assert!(state.flush_budget_mirror().unwrap());
+    // The stored context predates typed scope: the filing is not saved with the card.
+    let saved: String = state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT media_context FROM budget_card WHERE card_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(
+        saved
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            "crossed_media",
+            "crossed_ordinary",
+            "rule",
+            "rule_id",
+            "terms"
+        ]
+    );
+    drop(state);
+
+    let state = leased_test_state(&temp);
+    settings(&state, json!("ask"));
+    let peer = Fake::default();
+    tick(&state, &peer, FIRST_OF_MONTH).await;
+    let rows = peer.0.lock().unwrap();
+    assert_eq!(rows.filings.len(), 1);
+    let filed = &rows.filings[0];
+    assert_eq!(filed["args_digest"], id);
+    assert_eq!(filed["dedup_key"], id);
+    assert_eq!(
+        filed["scope"],
+        json!({
+            "agent_id":"sage", "project_id":"project", "request_id":"older-media",
+            "spend_kind":"media", "media":{
+                "kind":"video", "use":"alfonso", "provider":"Provider A", "model":"Model B",
+                "output":"one 10-second video", "reason":"allowance", "rule_id":"project-video",
+                "rule":{"scope":"project", "id":"project", "covers":"video", "mode":"limit",
+                    "period":"once", "limit_nanos":ONE_DOLLAR, "spent_nanos":0},
+                "est_cost_nanos":1_120_000_000_u64, "max_cost_nanos":1_680_000_000_u64, "currency":"USD",
+                "allowances":[{"rule_id":"project-video", "scope":"project", "id":"project",
+                    "covers":"video", "period":"once", "limit_nanos":ONE_DOLLAR, "remaining_nanos":ONE_DOLLAR}],
+                "limits":[{"scope":"overall", "period":"day", "limit_nanos":ONE_DOLLAR, "spent_nanos":0,
+                    "remaining_nanos":ONE_DOLLAR, "resets_at_ms":FIRST_OF_MONTH + 86_400_000}]
+            }
+        })
+    );
+    assert_eq!(filed["scope"]["media"]["rule"], reply["rule"]);
 }
 
 #[tokio::test]
@@ -536,9 +673,8 @@ fn budget_card_consent_requests_match_pinned_vectors() {
         json!({"method": "consent.request", "params": body})
     }
 
-    // Follow the budget-owner-v1 regeneration pattern: setting
-    // `ASTROCYTE_WRITE_BUDGET_OWNER_VECTORS` rewrites the files, otherwise
-    // the test compares the file bytes exactly.
+    // Export the cards with the other budget-owner-v1.3 samples, or compare
+    // both published sets byte for byte.
     fn check_pinned(name: &str, body: &Value) {
         let bytes = format!("{}\n", serde_json::to_string_pretty(body).unwrap());
         if let Some(output) = std::env::var_os("ASTROCYTE_WRITE_BUDGET_OWNER_VECTORS") {
@@ -547,12 +683,26 @@ fn budget_card_consent_requests_match_pinned_vectors() {
             std::fs::write(output.join(format!("{name}.json")), &bytes).unwrap();
             return;
         }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("test-vectors/budget-owner-v1")
-            .join(format!("{name}.json"));
-        let expected =
-            std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        assert_eq!(expected, bytes.as_bytes(), "{name}");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
+        let file = format!("{name}.json");
+        assert_eq!(
+            std::fs::read(root.join("budget-owner-v1.3").join(&file)).unwrap(),
+            bytes.as_bytes(),
+            "{name}"
+        );
+        // budget-owner-v1.3 pins the discriminator; only that field is absent
+        // from the published v1 card.
+        let mut legacy = body.clone();
+        legacy["params"]["scope"]
+            .as_object_mut()
+            .unwrap()
+            .remove("spend_kind");
+        let legacy_bytes = format!("{}\n", serde_json::to_string_pretty(&legacy).unwrap());
+        assert_eq!(
+            std::fs::read(root.join("budget-owner-v1").join(file)).unwrap(),
+            legacy_bytes.as_bytes(),
+            "{name}"
+        );
     }
 
     let alfonso = consent_envelope(json!({
@@ -642,7 +792,10 @@ fn budget_card_words_name_the_reached_limit_per_scope() {
         json!({"alfonso": {"alfa": {"month_usd": 1}}, "at_limit": "card"}),
         None,
     );
-    assert_eq!(scope, json!({"limit": "alfonso", "agent_id": "alfa"}));
+    assert_eq!(
+        scope,
+        json!({"spend_kind": "limit", "limit": "alfonso", "agent_id": "alfa"})
+    );
     assert_eq!(
         prompt,
         "This Alfonso reached its $1.00 monthly limit. This needs about $2.00 more. Allow it once?"
@@ -662,7 +815,7 @@ fn budget_card_words_name_the_reached_limit_per_scope() {
     );
     assert_eq!(
         scope,
-        json!({"limit": "project", "agent_id": "alfa", "project_id": "project"})
+        json!({"spend_kind": "limit", "limit": "project", "agent_id": "alfa", "project_id": "project"})
     );
     assert_eq!(
         prompt,
@@ -683,7 +836,7 @@ fn budget_card_words_name_the_reached_limit_per_scope() {
     );
     assert_eq!(
         scope,
-        json!({"limit": "sign_in", "agent_id": "alfa", "credential_id": "apikey:openai"})
+        json!({"spend_kind": "limit", "limit": "sign_in", "agent_id": "alfa", "credential_id": "apikey:openai"})
     );
     assert_eq!(
         prompt,
@@ -700,7 +853,10 @@ fn budget_card_words_name_the_reached_limit_per_scope() {
 
     let (prompt, facts, scope) =
         card_text(json!({"overall": {"day_usd": 1}, "at_limit": "card"}), None);
-    assert_eq!(scope, json!({"limit": "overall", "agent_id": "alfa"}));
+    assert_eq!(
+        scope,
+        json!({"spend_kind": "limit", "limit": "overall", "agent_id": "alfa"})
+    );
     assert_eq!(
         prompt,
         "Your $1.00 daily limit is reached. This needs about $2.00 more. Allow it once?"

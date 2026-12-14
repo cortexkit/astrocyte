@@ -4,21 +4,25 @@ const DAY_ONE: i64 = 1_767_268_800_000;
 
 fn wire_sample(name: &str, body: &Value) {
     let file = format!("{name}.json");
+    let bytes = format!("{}\n", serde_json::to_string_pretty(body).unwrap());
     if let Some(output) = std::env::var_os("ASTROCYTE_WRITE_BUDGET_OWNER_VECTORS") {
         let output = std::path::PathBuf::from(output);
         std::fs::create_dir_all(&output).unwrap();
-        let bytes = serde_json::to_string_pretty(body).unwrap();
-        std::fs::write(output.join(file), format!("{bytes}\n")).unwrap();
+        std::fs::write(output.join(file), bytes).unwrap();
         return;
     }
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/budget-owner-v1")
-        .join(file);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
+    let path = root.join("budget-owner-v1").join(&file);
     let expected: Value = serde_json::from_slice(
         &std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
     )
     .unwrap();
     assert_eq!(body, &expected, "{name}");
+    assert_eq!(
+        std::fs::read(root.join("budget-owner-v1.3").join(file)).unwrap(),
+        bytes.as_bytes(),
+        "{name}"
+    );
 }
 
 fn sample_request(name: &str, method: &str, params: &Value) {

@@ -1,0 +1,160 @@
+{
+  "media": {
+    "image": {
+      "limits": [
+        {
+          "covers": "media",
+          "estimated_nanos": 0,
+          "held_nanos": 1680000000,
+          "id": "example-project",
+          "limit_nanos": 3000000000,
+          "mode": "limit",
+          "period": "month",
+          "priced_nanos": 0,
+          "reached": false,
+          "remaining_nanos": 1320000000,
+          "resets_at_ms": 1769904000000,
+          "rule_id": "project-media",
+          "scope": "project",
+          "spent_nanos": 1680000000
+        },
+        {
+          "covers": "image",
+          "estimated_nanos": 0,
+          "held_nanos": 0,
+          "id": "example-workspace",
+          "limit_nanos": 6000000000,
+          "mode": "limit",
+          "period": "day",
+          "priced_nanos": 0,
+          "reached": false,
+          "remaining_nanos": 6000000000,
+          "resets_at_ms": 1767398400000,
+          "rule_id": "workspace-images",
+          "scope": "workspace",
+          "spent_nanos": 0
+        }
+      ],
+      "mode": "limit",
+      "rule_id": "project-media"
+    },
+    "music": {
+      "limits": [
+        {
+          "covers": "media",
+          "estimated_nanos": 0,
+          "held_nanos": 1680000000,
+          "id": "example-project",
+          "limit_nanos": 3000000000,
+          "mode": "limit",
+          "period": "month",
+          "priced_nanos": 0,
+          "reached": false,
+          "remaining_nanos": 1320000000,
+          "resets_at_ms": 1769904000000,
+          "rule_id": "project-media",
+          "scope": "project",
+          "spent_nanos": 1680000000
+        }
+      ],
+      "mode": "limit",
+      "rule_id": "project-media"
+    },
+    "speech": {
+      "limits": [
+        {
+          "covers": "media",
+          "estimated_nanos": 0,
+          "held_nanos": 1680000000,
+          "id": "example-project",
+          "limit_nanos": 3000000000,
+          "mode": "limit",
+          "period": "month",
+          "priced_nanos": 0,
+          "reached": false,
+          "remaining_nanos": 1320000000,
+          "resets_at_ms": 1769904000000,
+          "rule_id": "project-media",
+          "scope": "project",
+          "spent_nanos": 1680000000
+        }
+      ],
+      "mode": "limit",
+      "rule_id": "project-media"
+    },
+    "transcription": {
+      "limits": [
+        {
+          "covers": "media",
+          "estimated_nanos": 0,
+          "held_nanos": 1680000000,
+          "id": "example-project",
+          "limit_nanos": 3000000000,
+          "mode": "limit",
+          "period": "month",
+          "priced_nanos": 0,
+          "reached": false,
+          "remaining_nanos": 1320000000,
+          "resets_at_ms": 1769904000000,
+          "rule_id": "project-media",
+          "scope": "project",
+          "spent_nanos": 1680000000
+        }
+      ],
+      "mode": "limit",
+      "rule_id": "project-media"
+    },
+    "video": {
+      "limits": [
+        {
+          "covers": "video",
+          "estimated_nanos": 0,
+          "held_nanos": 1680000000,
+          "id": "example-agent",
+          "limit_nanos": 2000000000,
+          "mode": "limit",
+          "period": "once",
+          "priced_nanos": 0,
+          "reached": false,
+          "remaining_nanos": 320000000,
+          "rule_id": "agent-videos",
+          "scope": "alfonso",
+          "spent_nanos": 1680000000
+        },
+        {
+          "covers": "media",
+          "estimated_nanos": 0,
+          "held_nanos": 1680000000,
+          "id": "example-project",
+          "limit_nanos": 3000000000,
+          "mode": "limit",
+          "period": "month",
+          "priced_nanos": 0,
+          "reached": false,
+          "remaining_nanos": 1320000000,
+          "resets_at_ms": 1769904000000,
+          "rule_id": "project-media",
+          "scope": "project",
+          "spent_nanos": 1680000000
+        }
+      ],
+      "mode": "limit",
+      "rule_id": "agent-videos"
+    }
+  },
+  "ordinary_limits": [
+    {
+      "by_computer": {},
+      "estimated_nanos": 0,
+      "held_nanos": 1680000000,
+      "limit_nanos": 100000000000,
+      "period": "month",
+      "priced_nanos": 0,
+      "reached": false,
+      "remaining_nanos": 98320000000,
+      "resets_at_ms": 1769904000000,
+      "scope": "overall"
+    }
+  ],
+  "workspace_id": "example-workspace"
+}

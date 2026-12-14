@@ -65,14 +65,14 @@ fn samples() -> BTreeMap<&'static str, Value> {
     let mut exhausted = verdict(&state, body("example-exhausted", "alfonso"), NOW);
     let exhausted_card = card_sample(&state, &mut exhausted);
     assert_eq!(
-        exhausted_card["scope"]["crossed_media"]
+        exhausted_card["scope"]["media"]["allowances"]
             .as_array()
             .unwrap()
             .len(),
         2
     );
     assert_eq!(
-        exhausted_card["scope"]["crossed_ordinary"]
+        exhausted_card["scope"]["media"]["limits"]
             .as_array()
             .unwrap()
             .len(),
@@ -106,28 +106,99 @@ fn samples() -> BTreeMap<&'static str, Value> {
     ])
 }
 
-#[test]
-fn media_rules_vectors_match_the_served_replies_settings_and_cards() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/budget-media-v1");
-    let export = std::env::var_os("ASTROCYTE_WRITE_MEDIA_VECTORS").map(PathBuf::from);
-    if let Some(output) = &export {
+fn additional_samples() -> BTreeMap<&'static str, Value> {
+    let state = prepared();
+    state.reset_budget_watch_clock_for_test();
+    let default_status = status(&state, NOW);
+    let default_check = check(&state, Some(PROJECT), NOW);
+    settings(
+        &state,
+        json!({"media":[rule("video-review",json!({"overall":true}),"video",json!("ask"))]}),
+    );
+    state.reset_budget_watch_clock_for_test();
+    let rule_status = status(&state, NOW);
+    let rule_check = check(&state, Some(PROJECT), NOW);
+
+    settings(
+        &state,
+        json!({"at_limit":"card", "overall":{"day_usd":1},
+            "media":[rule("agent-videos",json!({"alfonso":AGENT}),"video",once(2,NOW))]}),
+    );
+    let mut request = body("example-limit-only", "alfonso");
+    request.as_object_mut().unwrap().remove("max_cost_nanos");
+    let mut limit = verdict(&state, request, NOW);
+    assert_eq!(limit["decision"], "pending");
+    let limit_card = card_sample(&state, &mut limit);
+    BTreeMap::from([
+        ("default-ask.status.reply.json", default_status),
+        ("default-ask.media-check.reply.json", default_check),
+        ("rule-ask.status.reply.json", rule_status),
+        ("rule-ask.media-check.reply.json", rule_check),
+        ("ordinary-limit-only.reply.json", limit),
+        ("ordinary-limit-only.card.json", limit_card),
+    ])
+}
+
+fn check_vectors(
+    dir: &std::path::Path,
+    export: Option<&std::path::Path>,
+    samples: &BTreeMap<&str, Value>,
+    legacy: bool,
+) {
+    if let Some(output) = export {
         std::fs::create_dir_all(output).unwrap();
     }
     let check_or_export = |name, bytes: &[u8]| {
-        if let Some(output) = &export {
+        if let Some(output) = export {
             std::fs::write(output.join(name), bytes).unwrap();
         } else {
             assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes, "{name}");
         }
     };
     let mut hashes = String::new();
-    let readme = std::fs::read(dir.join("README.md")).unwrap();
-    writeln!(hashes, "{:x}  README.md", Sha256::digest(readme)).unwrap();
-    for (name, value) in samples() {
-        let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
+    for name in if legacy {
+        &["README.md"][..]
+    } else {
+        &["README.md", "SOURCE.md"]
+    } {
+        let contents = std::fs::read(dir.join(name)).unwrap();
+        writeln!(hashes, "{:x}  {name}", Sha256::digest(contents)).unwrap();
+    }
+    for (&name, value) in samples {
+        let old;
+        let value = if legacy && name.ends_with(".card.json") {
+            // budget-media-v1.1 pins the current card scope. Keep checking every
+            // other filing field against the published v1 card.
+            let pinned: Value =
+                serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            let mut filing = value.clone();
+            filing["scope"] = pinned["scope"].clone();
+            old = filing;
+            &old
+        } else {
+            value
+        };
+        let mut bytes = serde_json::to_vec_pretty(value).unwrap();
         bytes.push(b'\n');
         writeln!(hashes, "{:x}  {name}", Sha256::digest(&bytes)).unwrap();
         check_or_export(name, &bytes);
     }
     check_or_export("SHA256SUMS", hashes.as_bytes());
+}
+
+#[test]
+fn media_rules_vectors_match_the_served_replies_settings_and_cards() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
+    let export = std::env::var_os("ASTROCYTE_WRITE_MEDIA_VECTORS").map(PathBuf::from);
+    let mut samples = samples();
+    if export.is_none() {
+        check_vectors(&root.join("budget-media-v1"), None, &samples, true);
+    }
+    samples.extend(additional_samples());
+    check_vectors(
+        &root.join("budget-media-v1.1"),
+        export.as_deref(),
+        &samples,
+        false,
+    );
 }

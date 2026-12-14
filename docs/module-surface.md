@@ -1561,15 +1561,16 @@ ask rule, no matching rule, or a crossed media allowance returns `ask` with
 target `id`, `covers` (`media` or one kind), and `mode` (`ask` or `limit`). A
 default ask has `scope: "overall"`, `covers: "media"`, `mode: "ask"` and
 `default: true`. An allowance includes `period`, `limit_nanos`, `spent_nanos`
-and, except for `once`, `resets_at_ms`. An ordinary card uses `pending` if
-the media rules would otherwise allow. One card lists the crossed media and
-ordinary limits. The same request ID replays that card until it is approved
-(`allow` with a hold) or denied (`declined` for a media card, `refuse` for an
-ordinary card). Approval covers only that request; its spend still counts
+and, except for `once`, `resets_at_ms`. If the media rules would otherwise
+allow and an ordinary limit calls for approval, the verdict is `pending` and
+the card still describes the media request. One card lists the crossed media
+and ordinary limits. The same request ID replays that card until it is approved
+(`allow` with a hold) or denied (`declined` after `ask`, `refuse` after
+`pending`). Approval covers only that request; its spend still counts
 toward every applicable limit. If approvals are unavailable when a new card is
 needed, the operation returns `unavailable` without placing a hold or filing a
 card; the spender must not proceed without a verdict. Budget examples are in
-`crates/astrocyte-module/test-vectors/budget-media-v1/`.
+`crates/astrocyte-module/test-vectors/budget-media-v1.1/`.
 
 A granted placement or extension replays the same hold and its current expiry
 and adds nothing, even if the limit has since been removed. A refusal or an
@@ -1611,6 +1612,40 @@ Voice and Media usage and `spend.event.ingest` only by the explicit
 call or stream ID. Astrocyte records the ID and any matching hold link in the
 same transaction as the event; an absent or unmatched ID does not prevent
 recording the event.
+
+#### Approval cards
+
+Astrocyte files cards with `consent.request`. Cingulate passes the card's
+`scope` through unchanged to app surfaces (list, get, watch and answer).
+The scope is display data; it does not grant permission. The `prompt` and
+`facts` are human-readable, not fields apps need to parse.
+
+- An ordinary card has `scope.spend_kind: "limit"`, `limit` (the scope of
+  the crossed limit), `agent_id` when known, and `project_id` or `credential_id`
+  for project or sign-in limits, respectively.
+- A media card has `scope.spend_kind: "media"`, no top-level `limit`, and
+  `request_id` plus the available owner and workspace IDs. Its `scope.media`
+  gives the saved `kind`, `use`, `provider`, `model`, `output`,
+  `est_cost_nanos`, optional `max_cost_nanos`, and `currency: "USD"`.
+  Money is in integer USD nanodollars.
+
+`scope.media.reason` is one of:
+
+| Reason | Why approval is needed |
+| --- | --- |
+| `default_ask` | No media rule matched. |
+| `rule_ask` | The deciding media rule asks, whether or not a limit also crosses. |
+| `allowance` | A media allowance would be crossed. |
+| `limit` | Only an ordinary spending limit would be crossed. |
+
+For `rule_ask` and `allowance`, `media.rule_id` is the settings ID and
+`media.rule` is the saved budget/v1 `MediaRule` from the verdict. Later settings
+edits do not change that snapshot. Neither field appears for `default_ask` or
+`limit`. `media.allowances` lists the saved crossed media allowances with
+`rule_id`, `scope`, optional scope target `id`, `covers`, `period`,
+`limit_nanos` and `remaining_nanos`. `media.limits` lists the saved crossed
+ordinary limits as budget/v1 `SpendLimit` objects plus `remaining_nanos`.
+Both arrays are present, including when empty.
 
 #### Status, events and watch
 
@@ -1678,7 +1713,7 @@ toward ordinary limits. Fleet totals do not carry media allowance totals.
   Re-read status and page events from the last cursor the client has read.
 
 Synthetic frame bodies for these operations and the pushed report are in
-`crates/astrocyte-module/test-vectors/budget-owner-v1/`. Current fleet status
+`crates/astrocyte-module/test-vectors/budget-owner-v1.3/`. Current fleet status
 and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1.1/`.
 
 ## 5. Calls astrocyte makes
