@@ -1,0 +1,9 @@
+{
+  "result": {
+    "disposition": "recorded",
+    "event_id": "example-event",
+    "quarantine_evidence_written": 0,
+    "transitions_written": 0,
+    "waiting_for_target": false
+  }
+}

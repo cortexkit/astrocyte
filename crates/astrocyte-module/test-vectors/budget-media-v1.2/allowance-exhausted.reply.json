@@ -1,0 +1,13 @@
+{
+  "card_id": "example-card",
+  "decision": "ask",
+  "rule": {
+    "covers": "video",
+    "id": "example-agent",
+    "limit_nanos": 2000000000,
+    "mode": "limit",
+    "period": "once",
+    "scope": "alfonso",
+    "spent_nanos": 1680000000
+  }
+}
