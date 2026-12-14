@@ -1,0 +1,163 @@
+use super::*;
+
+const TRANSITION: i64 = 1_797_206_401_000;
+const PAIR: (&str, &str) = ("openai", "oauth");
+const PLAN: (&str, &str) = ("openai", "plus");
+
+fn fixture() -> ChargeBasisFacts {
+    let mut reply: PlanPricesResponse = serde_json::from_str(include_str!(
+        "../../test-vectors/fusiform-charge-basis-v1/synthetic-at-transition.json"
+    ))
+    .unwrap();
+    // Put the pair and plan on the same provider and make their current
+    // values disagree. Use the same dated pair entries as the wire sample.
+    for pair in &mut reply.charge_basis {
+        pair.provider_id = PAIR.0.into();
+    }
+    reply.charge_basis[0].basis.0 = "subscription_included".into();
+    reply.charge_basis[1].basis.0 = "metered_api".into();
+    ChargeBasisFacts::from_catalog(reply).unwrap()
+}
+
+#[test]
+fn charge_basis_setting_overrides_plan_and_pair_even_when_unknown() {
+    let facts = fixture();
+    assert_eq!(
+        decide(
+            Some(ChargeBasis::Unknown),
+            Some(PLAN),
+            PAIR,
+            Some(TRANSITION),
+            Some(&facts)
+        ),
+        Decision {
+            basis: ChargeBasis::Unknown,
+            source: DecisionSource::Setting
+        },
+    );
+}
+
+#[test]
+fn charge_basis_plan_precedes_pair_fact() {
+    let facts = fixture();
+    assert_eq!(
+        decide(None, Some(PLAN), PAIR, Some(TRANSITION), Some(&facts)),
+        Decision {
+            basis: ChargeBasis::SubscriptionIncluded,
+            source: DecisionSource::Plan {
+                provider: "openai",
+                tier: "plus"
+            }
+        },
+    );
+}
+
+#[test]
+fn charge_basis_pair_uses_superseded_value_inside_its_window() {
+    let facts = fixture();
+    assert_eq!(
+        decide(None, Some(PLAN), PAIR, Some(TRANSITION - 1), Some(&facts)),
+        Decision {
+            basis: ChargeBasis::SubscriptionIncluded,
+            source: DecisionSource::Pair
+        },
+    );
+    assert_eq!(
+        decide(
+            None,
+            Some(("openai", "no-tier")),
+            PAIR,
+            Some(TRANSITION),
+            Some(&facts)
+        ),
+        Decision {
+            basis: ChargeBasis::MeteredApi,
+            source: DecisionSource::Pair
+        },
+    );
+}
+
+#[test]
+fn charge_basis_no_catalog_or_instant_returns_unestablished_unknown() {
+    let expected = Decision {
+        basis: ChargeBasis::Unknown,
+        source: DecisionSource::None,
+    };
+    assert_eq!(
+        decide(None, Some(PLAN), PAIR, Some(TRANSITION), None),
+        expected
+    );
+    assert_eq!(
+        decide(None, Some(PLAN), PAIR, None, Some(&fixture())),
+        expected
+    );
+    assert_eq!(
+        decide(
+            None,
+            None,
+            ("missing", "oauth"),
+            Some(TRANSITION),
+            Some(&fixture())
+        ),
+        expected
+    );
+}
+
+#[test]
+fn charge_basis_prefers_the_resolved_credential_for_sign_in_method() {
+    let mut event = serde_json::from_value(serde_json::json!({
+        "producer":"broca", "producer_ref":"call", "charge_basis":"unknown",
+        "auth_selection":"gateway:anthropic:route",
+    }))
+    .unwrap();
+    assert_eq!(credential_sign_in_method(&event), Some("gateway"));
+    event.resolved_credential = Some("oauth:anthropic:login".into());
+    assert_eq!(credential_sign_in_method(&event), Some("oauth"));
+}
+
+#[test]
+fn charge_basis_reuses_coverage_plan_lookup_for_account_and_paying_credential() {
+    let facts = fixture();
+    let mut conn = crate::test_support::conn();
+    let tx = conn.transaction().unwrap();
+    tx.execute_batch(
+        "INSERT INTO account_subscription(account_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms,operator)
+             VALUES ('paying-account','openai','openai/plus',2000,'USD',2,'month',1,'vault');
+         INSERT INTO credential_subscription(credential_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms,operator)
+             VALUES ('oauth:openai:other','openai','openai/unlisted',2000,'USD',2,'month',1,'vault'),
+                    ('oauth:openai:paying-login','openai','openai/plus',2000,'USD',2,'month',1,'vault');",
+    ).unwrap();
+    for (reference, payer, account_ref) in [
+        ("account-call", "oauth:openai:other", Some("paying-account")),
+        ("credential-call", "oauth:openai:paying-login", None),
+    ] {
+        let event = serde_json::from_value(serde_json::json!({
+            "producer":"fixture", "producer_ref":reference, "provider":"openai",
+            "auth_selection":payer, "charge_basis":"metered_api", "occurred_at_ms":TRANSITION,
+            "account_ref":account_ref,
+        }))
+        .unwrap();
+        let outcome = crate::ingest::record_event_in_tx(
+            &tx,
+            &event,
+            TRANSITION,
+            crate::ingest::DeliveryPath::Read,
+        )
+        .unwrap();
+        record_shadow_in_tx(&tx, &outcome, &event, "oauth", None, Some(&facts)).unwrap();
+    }
+    tx.commit().unwrap();
+    let rows = compare(
+        &conn,
+        &CompareRequest {
+            from_ms: TRANSITION,
+            to_ms: TRANSITION + 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].count, 2);
+    assert_eq!(rows[0].source, "plan:openai/plus");
+    assert_eq!(rows[0].decided_basis, "subscription_included");
+    assert!(rows[0].disagrees);
+}

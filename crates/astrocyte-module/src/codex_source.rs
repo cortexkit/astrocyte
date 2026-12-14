@@ -1718,6 +1718,24 @@ mod tests {
         assert!(state.producer_degraded_reason("codex").is_none());
     }
 
+    #[test]
+    fn charge_basis_bare_codex_transcripts_do_not_write_a_shadow_decision() {
+        let temp = TempDir::new().unwrap();
+        write_file(temp.path(), "sessions/rollout-a.jsonl", &parent_rollout());
+        let state = test_state();
+        run_iteration_with_codex(&state, &[], &CodexSource::at(temp.path()), &NEVER_STOP);
+        assert_eq!(event_refs(&state).len(), 2);
+        let rows: i64 = state
+            .with_conn(|conn| {
+                conn.query_row("SELECT count(*) FROM charge_basis_shadow", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
     /// Per-class totals of a raw `serde_json` scan that shares no code with
     /// the reader. It de-duplicates responses by content instead of by the
     /// reader's rules: a response is keyed by its conversation and its

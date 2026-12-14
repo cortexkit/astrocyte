@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 98.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -15,6 +15,7 @@ copies that timeout without running the table-creating probes.
 | Table | Holds | Writes |
 |---|---|---|
 | `usage_event` | Each row records one usage event per producer reference and lineage, its admission selection (`auth_selection`), the paying credential (`resolved_credential`) when reported, and its pricing projection. | insert; three projection columns, see below |
+| `charge_basis_shadow` | Each row compares the original producer basis for a call with the Tracker's intake decision, including the sign-in method and the source of the decision. Existing events are not backfilled. Pricing and corrections do not use or change these rows. | insert only, once per decided event |
 | `budget_event_stamp` | Each row keeps the request id and owner fields supplied with a pushed event, separate from the recorded facts. | insert only, once per stamped event |
 | `budget_event_link` | Each row links a usage event to its budget request and carries the matched hold's agent, project and sign-in IDs independently of the hold row. | insert once per linked event; prunable |
 | `budget_hold` | Each row identifies a hold by budget request and records its placement owner, sign-in and timing. | derived; updated and pruned |

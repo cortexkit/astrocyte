@@ -542,6 +542,38 @@ fn media_feed_pages_commit_before_ack_and_retry_failed_ack() {
 }
 
 #[test]
+fn charge_basis_media_sign_in_uses_the_wire_method_not_credential_id() {
+    let state = test_state();
+    crate::managed_settings::apply(
+        &state,
+        json!({
+            "charge_basis": {"example": {"apikey": "subscription_included", "oauth": "metered_api"}}
+        }),
+    )
+    .unwrap();
+    let mut oauth = vendor_entry(2);
+    oauth["record"]["auth_method"] = json!("oauth");
+    oauth["record"]["credential_ref"] = json!("apikey:example:misleading-prefix");
+    let peer = Peer::start(fixed_page(vec![vendor_entry(1), oauth, local_entry(3)]));
+    tick(&state, &peer.source());
+    let comparison = crate::ops::dispatch(
+        &state,
+        crate::ops::OP_CHARGE_BASIS_COMPARE,
+        json!({"from_ms": 1, "to_ms": 2}),
+    )
+    .unwrap();
+    assert_eq!(
+        comparison["rows"],
+        json!([
+            {"producer":"colliculus", "provider":"example", "sign_in_method":"apikey",
+             "producer_basis":"metered_api", "decided_basis":"subscription_included", "source":"setting", "count":1, "disagrees":true},
+            {"producer":"colliculus", "provider":"example", "sign_in_method":"oauth",
+             "producer_basis":"subscription_included", "decided_basis":"metered_api", "source":"setting", "count":1, "disagrees":true}
+        ])
+    );
+}
+
+#[test]
 fn media_ill_typed_record_is_set_aside_with_siblings_and_ack() {
     let state = test_state();
     let mut bad = vendor_entry(2);

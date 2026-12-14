@@ -849,3 +849,24 @@ ALTER TABLE budget_event_link ADD COLUMN media_kind TEXT;
 ALTER TABLE budget_event_link ADD COLUMN workspace_id TEXT;
 CREATE INDEX budget_event_link_media ON budget_event_link(event_id) WHERE media_kind IS NOT NULL;
 "#;
+
+pub(in crate::store) const V98: &str = r#"
+CREATE TABLE charge_basis_shadow (
+    event_key INTEGER PRIMARY KEY REFERENCES usage_event(event_key),
+    sign_in_method TEXT NOT NULL CHECK(sign_in_method <> ''),
+    producer_basis TEXT NOT NULL CHECK(producer_basis IN ('metered_api','subscription_included','unknown')),
+    decided_basis TEXT NOT NULL CHECK(decided_basis IN ('metered_api','subscription_included','unknown')),
+    source TEXT NOT NULL CHECK(source IN ('setting','pair','none') OR source LIKE 'plan:%/_%')
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER charge_basis_shadow_no_update BEFORE UPDATE ON charge_basis_shadow BEGIN
+    SELECT RAISE(ABORT, 'charge_basis_shadow is immutable');
+END;
+CREATE TRIGGER charge_basis_shadow_no_delete BEFORE DELETE ON charge_basis_shadow BEGIN
+    SELECT RAISE(ABORT, 'charge_basis_shadow is immutable');
+END;
+-- Deny replacement even when SQLite's recursive triggers are disabled.
+CREATE TRIGGER charge_basis_shadow_no_replace BEFORE INSERT ON charge_basis_shadow
+WHEN EXISTS (SELECT 1 FROM charge_basis_shadow WHERE event_key=NEW.event_key) BEGIN
+    SELECT RAISE(ABORT, 'charge_basis_shadow is immutable');
+END;
+"#;

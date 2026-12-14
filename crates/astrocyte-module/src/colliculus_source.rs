@@ -507,6 +507,16 @@ impl ColliculusSource {
                                 let outcome = record_media_event_in_tx(tx, &event, &media, now)
                                     .map_err(|error| format!("record media event: {error:?}"))?;
                                 state
+                                    .record_charge_basis_in_tx(
+                                        tx,
+                                        &outcome,
+                                        &event,
+                                        astrocyte_core::media::charge_basis_sign_in_method(record),
+                                    )
+                                    .map_err(|error| {
+                                        format!("record media charge basis: {error}")
+                                    })?;
+                                state
                                     .link_budget_event(
                                         tx,
                                         &outcome,

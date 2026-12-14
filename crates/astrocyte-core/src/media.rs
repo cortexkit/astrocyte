@@ -27,6 +27,14 @@ pub struct MediaEvidence {
     pub caller: Option<UsageCaller>,
 }
 
+pub fn charge_basis_sign_in_method(record: &UsageRecord) -> Option<&'static str> {
+    match record.auth_method.as_ref()? {
+        AuthMethod::ApiKey => Some("apikey"),
+        AuthMethod::Oauth => Some("oauth"),
+        _ => None,
+    }
+}
+
 pub(crate) fn read_facts(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<MediaFacts>> {
     read_json(row, column)
 }

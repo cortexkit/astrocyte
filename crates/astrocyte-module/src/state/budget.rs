@@ -188,6 +188,7 @@ impl SharedState {
         at: i64,
     ) -> Result<EventRecordOutcome, IngestError> {
         let outcome = record_event_in_tx(tx, request, at, DeliveryPath::Read)?;
+        self.record_credential_charge_basis_in_tx(tx, &outcome, request)?;
         self.link_budget_event(tx, &outcome, request.budget_request_id.as_deref(), at)?;
         Ok(outcome)
     }

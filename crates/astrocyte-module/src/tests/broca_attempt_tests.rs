@@ -916,6 +916,37 @@ fn broca_speed_twin_attempt_prices_the_base_row_at_its_fast_rate() {
 }
 
 #[test]
+fn charge_basis_model_runner_attempts_each_record_one_decision() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    load_vectors(POOLED, &path);
+    let state = test_state();
+    crate::managed_settings::apply(
+        &state,
+        json!({
+            "charge_basis": {"anthropic": {"apikey": "subscription_included"}}
+        }),
+    )
+    .unwrap();
+    drain(&state, &path);
+    drain(&state, &path);
+    let result = crate::ops::dispatch(
+        &state,
+        crate::ops::OP_CHARGE_BASIS_COMPARE,
+        json!({"from_ms":0, "to_ms":3001}),
+    )
+    .unwrap();
+    assert_eq!(
+        result["rows"],
+        json!([{
+            "producer":"broca", "provider":"anthropic", "sign_in_method":"apikey",
+            "producer_basis":"metered_api", "decided_basis":"subscription_included",
+            "source":"setting", "count":2, "disagrees":true
+        }])
+    );
+}
+
+#[test]
 fn broca_attempt_fast_mode_uses_only_fast_rates_and_retains_payer_and_split() {
     for fast_rates in [false, true] {
         let directory = TempDir::new().unwrap();

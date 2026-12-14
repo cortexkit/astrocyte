@@ -102,6 +102,7 @@ pub(super) fn drain_once_in_lane(
                             attempt,
                             now_ms,
                             |event, outcome| {
+                                state.record_credential_charge_basis_in_tx(tx, outcome, event)?;
                                 state.link_budget_event(
                                     tx,
                                     outcome,
@@ -218,6 +219,9 @@ fn record_read_call(
         astrocyte_core::ingest::DeliveryPath::Read,
     )
     .map_err(|error| format!("record producer event: {error:?}"))?;
+    state
+        .record_credential_charge_basis_in_tx(tx, &outcome, event)
+        .map_err(|error| format!("record producer charge basis: {error}"))?;
     if model_runner {
         state
             .link_budget_event(tx, &outcome, event.run_ref.as_deref(), now_ms)

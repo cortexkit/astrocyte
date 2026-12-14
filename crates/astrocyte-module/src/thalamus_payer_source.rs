@@ -1254,6 +1254,54 @@ mod tests {
     }
 
     #[test]
+    fn charge_basis_thalamus_payer_uses_the_payer_auth_selection() {
+        use serde_json::json;
+
+        let home = TempDir::new().unwrap();
+        let store = open_store(home.path());
+        let mut row = claude_code_keep_warm_row();
+        row["auth_selection"] = json!("oauth:anthropic:fixture");
+        store
+            .execute(
+                "UPDATE payer_meta SET value=?1 WHERE key='incarnation'",
+                [row["incarnation"].as_str().unwrap()],
+            )
+            .unwrap();
+        store
+            .execute(
+                "INSERT INTO payer_session VALUES ('claude-code',?1,'owner-cc',1000)",
+                [CLAUDE_CODE_SESSION],
+            )
+            .unwrap();
+        insert_recorded_row(&store, &row);
+        let state = test_state();
+        crate::managed_settings::apply(
+            &state,
+            json!({
+                "charge_basis": {"anthropic": {"oauth": "metered_api"}}
+            }),
+        )
+        .unwrap();
+        let source = ThalamusPayerSource::from_data_home(home.path().to_path_buf());
+        source
+            .drain_for_health(&state, 100_000, &AtomicBool::new(false))
+            .unwrap();
+        let result = crate::ops::dispatch(
+            &state,
+            crate::ops::OP_CHARGE_BASIS_COMPARE,
+            json!({"from_ms":0, "to_ms":100_001}),
+        )
+        .unwrap();
+        assert_eq!(
+            result["rows"],
+            json!([{
+                "producer":"thalamus-harness", "provider":"anthropic", "sign_in_method":"oauth",
+                "producer_basis":"subscription_included", "decided_basis":"metered_api", "source":"setting", "count":1, "disagrees":true
+            }])
+        );
+    }
+
+    #[test]
     fn thalamus_payer_claude_code_keep_warm_records_once() {
         replay_claude_code_keep_warm(
             &claude_code_keep_warm_row(),

@@ -92,6 +92,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.subscription.report` | read | none |
 | `spend.workclass.report` | read | none |
 | `spend.ledger.coverage` | read | none |
+| `spend.charge_basis.compare` | read | `from_ms`, `to_ms` |
 | `spend.charge.explain` | read | `event_id` |
 | `spend.reconcile` | read | `statement_id` |
 | `spend.multiplier.report` | read | `from_ms`, `to_ms` |
@@ -625,6 +626,18 @@ Reads never write. A refusal on a read is one of the codes below.
   `vault_unpriced_raw_tier_is_reported_and_later_price_records_plan` and
   `vault_shared_account_uses_latest_record_without_tick_order_churn`.
 - `spend.workclass.report`: `rows`, `producers`.
+- `spend.charge_basis.compare` is served to local apps only. It refuses flow
+  routes with `flow_scopes_unsupported` and other non-local routes with
+  `not_permitted`. The range `[from_ms, to_ms)` uses the call's occurrence time,
+  or recording time if undated. An empty or reversed range is `malformed`.
+  The reply has `rows` grouped by `producer`, `provider`, `sign_in_method`,
+  `producer_basis`, `decided_basis`, and `source`. Each row includes a `count`
+  and `disagrees` (true when the bases differ). Sources are `setting`,
+  `plan:<provider>/<tier>`, `pair`, or `none`. Only new calls with a provider and
+  sign-in method have decisions. The catalog supplies dated pair facts but
+  only a snapshot of plan facts; a call before the snapshot instant falls back
+  to the pair fact or unknown unless a setting applies. Undated calls use no
+  catalog fact. The comparison does not feed pricing or change ledger coverage.
 - `spend.ledger.coverage`: `set_aside_by_source`, `skipped_local_by_source`, `events_total`,
   `events_unpriced`, `events_undated`, `zero_measurement_events`,
   `unpriced_events_by_reason`, `unpriced_measurements_by_reason`,

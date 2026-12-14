@@ -797,6 +797,14 @@ impl ModuleHandler for AstrocyteHandler {
         if let Some(refused) = refuse_budget_principal(&request.method, route.principal.as_ref()) {
             return refused;
         }
+        if request.method == ops::OP_CHARGE_BASIS_COMPARE
+            && !matches!(route.principal, Some(Principal::Direct))
+        {
+            return refusal(
+                "not_permitted",
+                "Charge basis comparison is served to local apps only".into(),
+            );
+        }
         if ops::is_spend_limits_read(&request.method)
             && route.flow.is_none()
             && !route.may_read_feed
@@ -2590,6 +2598,7 @@ mod tests {
             named(ManagementOperationKind::Query),
             std::collections::BTreeSet::from([
                 "spend.charge.explain",
+                "spend.charge_basis.compare",
                 "spend.ledger.coverage",
                 "spend.limits.events",
                 "spend.limits.media_check",
@@ -3267,6 +3276,53 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_flow_stamped_watermark_read_is_refused_before_dispatch() {
         assert_flow_read_refused(ops::OP_WATERMARK_GET, thalamus_harness()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn charge_basis_comparison_is_served_only_to_local_apps_without_flows() {
+        let state = Arc::new(test_state());
+        let daemon = FakeDaemon::start().await;
+        let refresher = IdleRefresher::new();
+        let serving = serve_idle(&daemon, state, &refresher);
+        let mut stream = daemon.accept_and_ack().await;
+        bind_as(&mut stream, 5, 1, Principal::Direct, "app").await;
+        bind_as(&mut stream, 6, 2, thalamus_harness(), "module").await;
+        send(
+            &mut stream,
+            control_request(
+                3,
+                bind_body_as(7, 1, Some("flow-a"), Principal::Direct, "app"),
+            ),
+        )
+        .await;
+        assert_eq!(
+            frame_for(&mut stream, 0, 3).await.header.ty,
+            FrameType::Response
+        );
+        for route in [5, 6, 7] {
+            send(
+                &mut stream,
+                request_frame(
+                    route,
+                    10,
+                    ops::OP_CHARGE_BASIS_COMPARE,
+                    json!({"from_ms":0, "to_ms":1}),
+                ),
+            )
+            .await;
+            let frame = frame_for(&mut stream, route, 10).await;
+            match route {
+                5 => {
+                    assert_eq!(frame.header.ty, FrameType::Response);
+                    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+                    assert_eq!(body["result"]["rows"], json!([]));
+                }
+                6 => assert_eq!(refusal_code_of(&frame), "not_permitted"),
+                _ => assert_eq!(refusal_code_of(&frame), "flow_scopes_unsupported"),
+            }
+        }
+        drop(stream);
+        let _ = served(serving, "serving did not end at EOF").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
