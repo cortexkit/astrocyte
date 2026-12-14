@@ -26,7 +26,9 @@ fn plan_price_at_review(currency: &str, period: &str, at_ms: i64) -> PlanPriceUs
     let served = PlanPricesResponse {
         prices: vec![fusiform_protocol::PlanPriceWire {
             provider_id: "openai".into(),
+            provider_name: None,
             tier: "plus".into(),
+            name: None,
             price: Some(fusiform_protocol::PlanAmount {
                 minor_units: 20,
                 exponent: 0,
@@ -36,6 +38,7 @@ fn plan_price_at_review(currency: &str, period: &str, at_ms: i64) -> PlanPriceUs
             quota_value: None,
             service_tiers: None,
             concurrency: None,
+            charge_basis: None,
             refusal_reason: None,
             boundary_at_ms: 10,
             established_by: "fusiform".into(),
@@ -48,6 +51,7 @@ fn plan_price_at_review(currency: &str, period: &str, at_ms: i64) -> PlanPriceUs
         unit_policy: "list".into(),
         quota_pools: vec![],
         service_tier_models: vec![],
+        charge_basis: vec![],
     };
     let mut used = test_plan_price("acct", "openai/plus", None);
     fusiform_price(&served, "openai/plus", at_ms, &mut used);

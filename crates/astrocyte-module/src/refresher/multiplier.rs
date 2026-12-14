@@ -1234,7 +1234,9 @@ mod multiplier_stage_tests {
             }
             let price = |tier: &str, minor_units, boundary_at_ms| PlanPriceWire {
                 provider_id: "openai".into(),
+                provider_name: None,
                 tier: tier.into(),
+                name: None,
                 price: Some(PlanAmount {
                     minor_units,
                     exponent: 2,
@@ -1244,6 +1246,7 @@ mod multiplier_stage_tests {
                 quota_value: None,
                 service_tiers: None,
                 concurrency: None,
+                charge_basis: None,
                 refusal_reason: None,
                 boundary_at_ms,
                 established_by: "fusiform".into(),
@@ -1262,6 +1265,7 @@ mod multiplier_stage_tests {
                 unit_policy: "list".into(),
                 quota_pools: self.quota_pools.lock().unwrap().clone(),
                 service_tier_models: Vec::new(),
+                charge_basis: Vec::new(),
             })
         }
     }

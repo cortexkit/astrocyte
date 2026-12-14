@@ -197,3 +197,213 @@ fn fusiform_plan_prices_with_plan_names_decode() {
         assert_eq!(response.quota_pools.len(), pools, "{digest}");
     }
 }
+
+const CHARGE_BASIS_CURRENT: &[u8] =
+    include_bytes!("../test-vectors/fusiform-charge-basis-v1/current.json");
+
+// Filename, exact response bytes, and the basis in force for ChatGPT Plus.
+const CHARGE_BASIS_CASES: [(&str, &[u8], Option<&str>); 4] = [
+    (
+        "current.json",
+        CHARGE_BASIS_CURRENT,
+        Some("subscription_included"),
+    ),
+    (
+        "before-entries.json",
+        include_bytes!("../test-vectors/fusiform-charge-basis-v1/before-entries.json"),
+        None,
+    ),
+    (
+        "synthetic-before-transition.json",
+        include_bytes!("../test-vectors/fusiform-charge-basis-v1/synthetic-before-transition.json"),
+        Some("metered_api"),
+    ),
+    (
+        "synthetic-at-transition.json",
+        include_bytes!("../test-vectors/fusiform-charge-basis-v1/synthetic-at-transition.json"),
+        Some("subscription_included"),
+    ),
+];
+
+fn charge_basis_plan_index(wire: &Value, provider_id: &str, tier: &str) -> usize {
+    wire["prices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|row| row["provider_id"] == provider_id && row["tier"] == tier)
+        .unwrap_or_else(|| panic!("expected a plan row for {provider_id}/{tier}"))
+}
+
+#[test]
+fn fusiform_charge_basis_replies_preserve_multiplier_and_vault_plan_reads() {
+    use sha2::{Digest, Sha256};
+
+    const CHECKSUMS: &str = include_str!("../test-vectors/fusiform-charge-basis-v1/SHA256SUMS");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(CHECKSUMS)),
+        "86d1f9f2c9b3519626204a1c3e380e5ca4574d22898411156d8c7cdbab917ff2"
+    );
+    let checksums: BTreeMap<_, _> = CHECKSUMS
+        .lines()
+        .map(|line| {
+            let (digest, name) = line.split_once("  ").unwrap();
+            (name, digest)
+        })
+        .collect();
+    assert_eq!(checksums.len(), CHARGE_BASIS_CASES.len());
+
+    let conn = conn();
+    fixture_vault_plan(&conn, "openai/plus");
+    fixture_pool_schema_at_genesis(&conn);
+    let start = 1_796_947_200_000;
+    let end = start + DAY;
+    // Sample every ten minutes so the pool measures the day's quota change
+    // rather than discarding it as a gap between readings.
+    for step in 0_i64..=144 {
+        let at_ms = start + step * 600_000;
+        let used = if at_ms == end { 10 } else { 0 };
+        conn.execute(
+            "INSERT INTO window_sample (provider, account_ref, pool_key, fetched_at_instant,
+                 used_percent, resets_at, window_minutes, source, model_scope, api_provider)
+             VALUES ('codex', 'acct', 'primary', ?1, ?2,
+                 '2026-12-15T00:00:00Z', 10080, 'vault', 'all', 'openai')",
+            params![at_ms * NANOS_PER_MS, used],
+        )
+        .unwrap();
+    }
+    account_event(
+        &conn,
+        "call",
+        "codex",
+        "openai",
+        "gpt-test",
+        "subscription_included",
+        start + HOUR_MS,
+        &[("input", "fixture", 1_000_000)],
+    );
+    let tx = conn.unchecked_transaction().unwrap();
+    let day = pools::capture_pool_day(&tx, "codex", start, end).unwrap();
+    let vault_plans = crate::vault_plan::at(&tx, end).unwrap();
+    tx.commit().unwrap();
+
+    let rates = rates_for(&[("openai", "gpt-test")], TEN_PER_M, None);
+    let observe = |prices: &PlanPricesResponse| {
+        let planned = pools::plan_pools(&day.readings, &prices.quota_pools);
+        pools::compute_pool_observations(&day, &planned, &rates, &Default::default(), prices, end)
+            .unwrap()
+    };
+    let reconcile = |prices: &PlanPricesResponse| {
+        use crate::subscription::{plan_in_force, PlanLedger};
+
+        let tx = conn.unchecked_transaction().unwrap();
+        let diagnostics = crate::vault_plan::prepare_reconciliation(
+            &tx,
+            &vault_plans,
+            &BTreeMap::new(),
+            prices,
+            end,
+        )
+        .unwrap()
+        .apply_in_tx(&tx)
+        .unwrap();
+        let plan = plan_in_force(&tx, PlanLedger::Credential, "openai", "fixture-acct", end)
+            .unwrap()
+            .expect("opened the vault plan from the catalog price");
+        tx.rollback().unwrap();
+        (plan, diagnostics)
+    };
+
+    for (name, payload, expected_plus_basis) in CHARGE_BASIS_CASES {
+        assert_eq!(
+            format!("{:x}", Sha256::digest(payload)),
+            checksums[name],
+            "{name}"
+        );
+        let mut wire: Value = serde_json::from_slice(payload).unwrap();
+        let prices: PlanPricesResponse = serde_json::from_value(wire.clone()).unwrap();
+        // Check the round trip so silently discarding an unknown member cannot
+        // count as decoding it.
+        let decoded = serde_json::to_value(&prices).unwrap();
+        let plus = charge_basis_plan_index(&decoded, "openai", "plus");
+        assert_eq!(
+            decoded["prices"][plus].get("charge_basis").cloned(),
+            expected_plus_basis.map(Value::from),
+            "{name}: decoded reply must retain the per-plan charge basis"
+        );
+        if name == "current.json" {
+            let free = charge_basis_plan_index(&decoded, "ollama-cloud", "free");
+            assert!(decoded["prices"][free].get("charge_basis").is_none());
+        }
+        assert_eq!(
+            decoded["charge_basis"], wire["charge_basis"],
+            "{name}: decoded reply must retain the charge-basis list"
+        );
+
+        let observations = observe(&prices);
+        let reconciliation = reconcile(&prices);
+        for row in wire["prices"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("charge_basis");
+        }
+        let without_plan_basis: PlanPricesResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            observations,
+            observe(&without_plan_basis),
+            "{name}: without per-plan basis"
+        );
+        assert_eq!(
+            reconciliation,
+            reconcile(&without_plan_basis),
+            "{name}: without per-plan basis"
+        );
+
+        wire.as_object_mut()
+            .unwrap()
+            .remove("charge_basis")
+            .unwrap();
+        let legacy: PlanPricesResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            observations,
+            observe(&legacy),
+            "{name}: without charge-basis fields"
+        );
+        assert_eq!(
+            reconciliation,
+            reconcile(&legacy),
+            "{name}: without charge-basis fields"
+        );
+        let [observation] = observations.as_slice() else {
+            panic!("{name}: expected one measured pool");
+        };
+        let [price] = observation.plan_prices.as_slice() else {
+            panic!("{name}: expected one plan price");
+        };
+        assert_eq!(price.monthly_nanos, Some(20_000_000_000));
+        assert_eq!(observation.api_nanos, TEN_PER_M, "{name}");
+        assert!(observation.subscription_nanos > 0, "{name}");
+        assert!(observation.fee_paid_nanos > 0, "{name}");
+        assert!(
+            observation.multiplier.is_some_and(|ratio| ratio > 0.0),
+            "{name}"
+        );
+
+        let (plan, _) = reconciliation;
+        assert_eq!(plan.plan_name, "openai/plus");
+        assert_eq!(plan.recurring_cost_nanos().unwrap(), 20_000_000_000);
+    }
+}
+
+#[test]
+fn fusiform_charge_basis_unknown_auth_method_and_basis_decode() {
+    let mut wire: Value = serde_json::from_slice(CHARGE_BASIS_CURRENT).unwrap();
+    wire["charge_basis"][0]["auth_method"] = json!("future_sign_in");
+    wire["charge_basis"][0]["basis"] = json!("future_billing_basis");
+    let plus = charge_basis_plan_index(&wire, "openai", "plus");
+    wire["prices"][plus]["charge_basis"] = json!("future_plan_basis");
+    let prices: PlanPricesResponse = serde_json::from_value(wire.clone()).unwrap();
+    let decoded = serde_json::to_value(prices).unwrap();
+    assert_eq!(decoded["charge_basis"], wire["charge_basis"]);
+    assert_eq!(
+        decoded["prices"][plus]["charge_basis"],
+        wire["prices"][plus]["charge_basis"]
+    );
+}

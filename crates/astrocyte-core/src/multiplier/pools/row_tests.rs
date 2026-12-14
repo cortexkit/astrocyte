@@ -15,7 +15,9 @@ const TWO: (PlanLedger, &str) = (PlanLedger::Account, "two");
 fn prices(quota_pools: Vec<QuotaPoolWire>) -> PlanPricesResponse {
     let price = |dollars, at| PlanPriceWire {
         provider_id: CATALOG_PROVIDER.into(),
+        provider_name: None,
         tier: "max".into(),
+        name: None,
         price: Some(PlanAmount {
             minor_units: dollars,
             exponent: 0,
@@ -25,6 +27,7 @@ fn prices(quota_pools: Vec<QuotaPoolWire>) -> PlanPricesResponse {
         quota_value: None,
         service_tiers: None,
         concurrency: None,
+        charge_basis: None,
         refusal_reason: None,
         boundary_at_ms: at,
         established_by: "fusiform".into(),
@@ -39,6 +42,7 @@ fn prices(quota_pools: Vec<QuotaPoolWire>) -> PlanPricesResponse {
         unit_policy: "list".into(),
         quota_pools,
         service_tier_models: Vec::new(),
+        charge_basis: Vec::new(),
     }
 }
 

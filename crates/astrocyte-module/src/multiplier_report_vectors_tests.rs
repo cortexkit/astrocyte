@@ -171,9 +171,9 @@ fn seed(state: &SharedState, plan: &Plan, ends: &[i64], legacy: bool) {
         let (identities, rates) = pools::resolve_pool_models(&catalog, &models, END).unwrap();
         let prices = PlanPricesResponse {
             prices: vec![PlanPriceWire {
-                provider_id: plan.catalog.into(), tier: plan.tier.into(),
+                provider_id: plan.catalog.into(), provider_name: None, tier: plan.tier.into(), name: None,
                 price: Some(PlanAmount { minor_units: 30, exponent: 0, currency: "USD".into(), period: "month".into() }),
-                quota_value: None, service_tiers: None, concurrency: None, refusal_reason: None,
+                quota_value: None, service_tiers: None, concurrency: None, charge_basis: None, refusal_reason: None,
                 boundary_at_ms: 0, established_by: "synthetic".into(), established_at_ms: 0,
                 review_by_ms: END + DAY, source_ref: "https://example.invalid/prices".into(),
             }],
@@ -187,6 +187,7 @@ fn seed(state: &SharedState, plan: &Plan, ends: &[i64], legacy: bool) {
             }).collect(),
             resolved_at_ms: END, tier_vocabulary: "vendor".into(), unit_policy: "list".into(),
             service_tier_models: Vec::new(),
+            charge_basis: Vec::new(),
         };
         let tx = conn.unchecked_transaction().unwrap();
         tx.execute("UPDATE cortexkit_schema_version SET applied_at_unix=0 WHERE namespace='astrocyte' AND version=68", []).unwrap();

@@ -271,7 +271,9 @@ impl PlanPriceSource for Prices {
                 .iter()
                 .map(|(tier, minor)| PlanPriceWire {
                     provider_id: "openai".into(),
+                    provider_name: None,
                     tier: (*tier).into(),
+                    name: None,
                     price: Some(PlanAmount {
                         minor_units: *minor,
                         exponent: 2,
@@ -281,6 +283,7 @@ impl PlanPriceSource for Prices {
                     quota_value: None,
                     service_tiers: None,
                     concurrency: None,
+                    charge_basis: None,
                     refusal_reason: None,
                     boundary_at_ms: 0,
                     established_by: "fusiform".into(),
@@ -294,6 +297,7 @@ impl PlanPriceSource for Prices {
             unit_policy: "list".into(),
             quota_pools: Vec::new(),
             service_tier_models: Vec::new(),
+            charge_basis: Vec::new(),
         })
     }
 }
