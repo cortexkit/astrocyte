@@ -186,6 +186,27 @@ fn check_vectors(
     check_or_export("SHA256SUMS", hashes.as_bytes());
 }
 
+// The v1.1 pins predate the explicit empty `media` member on the no-rule
+// status reply (replacement set: budget-media-v1.2). The v1.1 files stay
+// byte-identical, so this drops only that member before comparing.
+fn check_vectors_without_empty_media(dir: &std::path::Path, samples: &BTreeMap<&str, Value>) {
+    let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    for line in sums.lines() {
+        let (expected, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected, "{name}");
+    }
+    for (&name, value) in samples {
+        let pinned: Value =
+            serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+        let mut live = value.clone();
+        if live.get("media") == Some(&json!([])) {
+            live.as_object_mut().unwrap().remove("media");
+        }
+        assert_eq!(live, pinned, "{name}");
+    }
+}
+
 #[test]
 fn media_rules_vectors_match_the_served_replies_settings_and_cards() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
@@ -195,10 +216,15 @@ fn media_rules_vectors_match_the_served_replies_settings_and_cards() {
         check_vectors(&root.join("budget-media-v1"), None, &samples, true);
     }
     samples.extend(additional_samples());
-    check_vectors(
-        &root.join("budget-media-v1.1"),
-        export.as_deref(),
-        &samples,
-        false,
-    );
+    if let Some(output) = export.as_deref() {
+        check_vectors(
+            &root.join("budget-media-v1.2"),
+            Some(output),
+            &samples,
+            false,
+        );
+    } else {
+        check_vectors(&root.join("budget-media-v1.2"), None, &samples, false);
+        check_vectors_without_empty_media(&root.join("budget-media-v1.1"), &samples);
+    }
 }

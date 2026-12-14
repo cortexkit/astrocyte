@@ -12,17 +12,29 @@ fn wire_sample(name: &str, body: &Value) {
         return;
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
-    let path = root.join("budget-owner-v1").join(&file);
-    let expected: Value = serde_json::from_slice(
-        &std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
-    )
-    .unwrap();
-    assert_eq!(body, &expected, "{name}");
+    let path = root.join("budget-owner-v1.4").join(&file);
     assert_eq!(
-        std::fs::read(root.join("budget-owner-v1.3").join(file)).unwrap(),
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
         bytes.as_bytes(),
         "{name}"
     );
+    // The v1 and v1.3 pins predate the explicit empty `media` member on
+    // status replies (replacement set: budget-owner-v1.4). Those folders stay
+    // byte-identical, so only that member is ignored below.
+    for legacy in ["budget-owner-v1", "budget-owner-v1.3"] {
+        let pinned = std::fs::read(root.join(legacy).join(&file)).unwrap();
+        if pinned == bytes.as_bytes() {
+            continue;
+        }
+        if body.get("result").and_then(|result| result.get("media")) == Some(&json!([])) {
+            let expected: Value = serde_json::from_slice(&pinned).unwrap();
+            let mut stripped = body.clone();
+            stripped["result"].as_object_mut().unwrap().remove("media");
+            assert_eq!(&stripped, &expected, "{name} ({legacy})");
+        } else {
+            assert_eq!(pinned, bytes.as_bytes(), "{name} ({legacy})");
+        }
+    }
 }
 
 fn sample_request(name: &str, method: &str, params: &Value) {
@@ -214,7 +226,7 @@ async fn budget_owner_v1_samples_round_trip_through_dispatch() {
 fn before_fleet_status(mut status: Value) -> Value {
     // Keep the published budget-owner-v1 bytes unchanged while checking that
     // consumers of its original members still see the same local-only values.
-    // The full current reply is pinned separately in budget-fleet-v1.
+    // The full current reply is pinned separately in budget-fleet-v1.2.
     let root = status.as_object_mut().unwrap();
     for member in ["computers", "synced_at_ms", "when_unreachable"] {
         root.remove(member);

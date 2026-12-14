@@ -1660,9 +1660,9 @@ toward ordinary limits. Fleet totals do not carry media allowance totals.
 - `spend.limits.status` returns `status_revision`, `time_zone` (the IANA name in
   use), `at_limit` (`refuse` or `card`), `when_unreachable` (`keep_going` or
   `stop`), `synced_at_ms`, `computers`, `overall`, `alfonso_default`, `alfonso`,
-   `project`, `sign_in`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
-   When configured, `media` lists the rules, each as the media verdict's `rule`
-   plus its settings `rule_id`. Allowance rows also include `priced_nanos`,
+   `project`, `sign_in`, `media`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
+   `media` is always present: it lists the rules, each as the media verdict's `rule`
+   plus its settings `rule_id`, and is `[]` when no rules are configured. Allowance rows also include `priced_nanos`,
    `held_nanos`, `estimated_nanos` and `reached`.
   `synced_at_ms` is the last full sync time (the older of the last successful
   publish and read), or null when either has never succeeded. `computers` has

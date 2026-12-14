@@ -95,35 +95,78 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+fn check_exact_set(dir: &Path, live: &BTreeMap<&str, Vec<u8>>) {
+    let mut files = live.clone();
+    for name in ["README.md", "SOURCE.md"] {
+        files.insert(name, std::fs::read(dir.join(name)).unwrap());
+    }
+    let mut hashes = String::new();
+    for (name, bytes) in &files {
+        writeln!(hashes, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
+    }
+    for (name, bytes) in &files {
+        if matches!(*name, "README.md" | "SOURCE.md") {
+            continue;
+        }
+        assert_eq!(&std::fs::read(dir.join(name)).unwrap(), bytes, "{name}");
+    }
+    assert_eq!(
+        &std::fs::read(dir.join("SHA256SUMS")).unwrap(),
+        hashes.as_bytes(),
+        "SHA256SUMS"
+    );
+}
+
+// The v1.1 pins predate the explicit empty `media` member on status replies
+// (replacement set: budget-fleet-v1.2). The v1.1 files stay byte-identical,
+// and their checksums are still verified above, so only that member is
+// ignored here.
+fn check_v1_1_set_ignoring_empty_media(dir: &Path, live: &BTreeMap<&str, Vec<u8>>) {
+    for (name, bytes) in live {
+        let pinned = std::fs::read(dir.join(name)).unwrap();
+        if pinned == *bytes {
+            continue;
+        }
+        let expected: Value = serde_json::from_slice(&pinned).unwrap();
+        let mut actual: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(actual["result"]["media"], json!([]), "{name}");
+        actual["result"].as_object_mut().unwrap().remove("media");
+        assert_eq!(actual, expected, "{name}");
+    }
+}
+
 #[test]
 fn budget_fleet_vectors_match_real_dispatch_and_sha256sums() {
     assert_checksums(
         "budget-fleet-v1",
         "691de26534dbb389fd09f56f2e9fd32d1d44996e4b349d9579648205fa1f40d5",
     );
-    let dir = sample_dir("budget-fleet-v1.1");
+    assert_checksums(
+        "budget-fleet-v1.1",
+        "3d41abe8ebc3222017688553e3b59c7cc1ae90efd922df348f8c803d8cefe1fd",
+    );
     let export = std::env::var_os("ASTROCYTE_WRITE_FLEET_VECTORS").map(PathBuf::from);
+    let live: BTreeMap<_, _> = vectors().into_iter().collect();
     if let Some(output) = &export {
+        let dir = sample_dir("budget-fleet-v1.2");
         std::fs::create_dir_all(output).unwrap();
-    }
-    let mut files: BTreeMap<_, _> = vectors().into_iter().collect();
-    for name in ["README.md", "SOURCE.md"] {
-        files.insert(name, std::fs::read(dir.join(name)).unwrap());
-    }
-    let mut hashes = String::new();
-    for (name, bytes) in files {
-        writeln!(hashes, "{:x}  {name}", Sha256::digest(&bytes)).unwrap();
-        if !matches!(name, "README.md" | "SOURCE.md") {
-            check_or_export(&dir, export.as_deref(), name, &bytes);
+        let mut files = live;
+        for name in ["README.md", "SOURCE.md"] {
+            files.insert(name, std::fs::read(dir.join(name)).unwrap());
         }
+        let mut hashes = String::new();
+        for (name, bytes) in &files {
+            writeln!(hashes, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
+        }
+        for (name, bytes) in &files {
+            if matches!(*name, "README.md" | "SOURCE.md") {
+                continue;
+            }
+            std::fs::write(output.join(name), bytes).unwrap();
+        }
+        std::fs::write(output.join("SHA256SUMS"), hashes.as_bytes()).unwrap();
+        return;
     }
-    check_or_export(&dir, export.as_deref(), "SHA256SUMS", hashes.as_bytes());
-}
-
-fn check_or_export(dir: &Path, export: Option<&Path>, name: &str, bytes: &[u8]) {
-    if let Some(output) = export {
-        std::fs::write(output.join(name), bytes).unwrap();
-    } else {
-        assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes, "{name}");
-    }
+    check_exact_set(&sample_dir("budget-fleet-v1.2"), &live);
+    check_v1_1_set_ignoring_empty_media(&sample_dir("budget-fleet-v1.1"), &live);
 }

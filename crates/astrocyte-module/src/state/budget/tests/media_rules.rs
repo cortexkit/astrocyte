@@ -83,6 +83,15 @@ fn pushed(state: &SharedState, request: &str, at: i64) -> String {
 }
 
 #[test]
+fn media_status_lists_no_rules_as_an_empty_array() {
+    // The phone tells a Tracker with no media rules apart from one without
+    // media support by the explicit empty list.
+    let state = prepared();
+    let reply = status(&state, NOW);
+    assert_eq!(reply["media"], json!([]));
+}
+
+#[test]
 fn media_rules_scope_beats_kind_and_maximum_is_held() {
     let state = prepared();
     settings(

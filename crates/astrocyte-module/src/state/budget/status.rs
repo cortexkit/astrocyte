@@ -45,7 +45,8 @@ pub(super) struct StatusBody {
     alfonso: BTreeMap<String, StatusRow>,
     project: BTreeMap<String, StatusRow>,
     sign_in: BTreeMap<String, StatusRow>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    // Always present, even with no rules, so the phone can tell a Tracker
+    // with no media rules apart from one without media support.
     media: Vec<Value>,
     unresolved_unmatched_metered_calls: i64,
     mirror_lag_ms: i64,

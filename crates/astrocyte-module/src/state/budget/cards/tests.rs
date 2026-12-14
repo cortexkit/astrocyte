@@ -673,7 +673,7 @@ fn budget_card_consent_requests_match_pinned_vectors() {
         json!({"method": "consent.request", "params": body})
     }
 
-    // Export the cards with the other budget-owner-v1.3 samples, or compare
+    // Export the cards with the other budget-owner-v1.4 samples, or compare
     // both published sets byte for byte.
     fn check_pinned(name: &str, body: &Value) {
         let bytes = format!("{}\n", serde_json::to_string_pretty(body).unwrap());
@@ -685,11 +685,14 @@ fn budget_card_consent_requests_match_pinned_vectors() {
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
         let file = format!("{name}.json");
-        assert_eq!(
-            std::fs::read(root.join("budget-owner-v1.3").join(&file)).unwrap(),
-            bytes.as_bytes(),
-            "{name}"
-        );
+        // The v1.4 cards are unchanged from v1.3; both sets pin the same bytes.
+        for set in ["budget-owner-v1.4", "budget-owner-v1.3"] {
+            assert_eq!(
+                std::fs::read(root.join(set).join(&file)).unwrap(),
+                bytes.as_bytes(),
+                "{name} ({set})"
+            );
+        }
         // budget-owner-v1.3 pins the discriminator; only that field is absent
         // from the published v1 card.
         let mut legacy = body.clone();
