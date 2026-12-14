@@ -40,6 +40,61 @@ fn stored_settings(handler: &AstrocyteHandler) -> (i64, i64, String) {
         .unwrap()
 }
 
+#[tokio::test]
+async fn charge_basis_config_reviews_applies_and_restores_the_last_good_view() {
+    use astrocyte_core::fact::ChargeBasis;
+
+    let handler = handler();
+    let base = view(json!({"harness_ingest": {"enabled": true, "exclude": []}}));
+    let setting = json!({"anthropic": {"oauth": "subscription_included"}});
+    let effective = json!({"charge_basis": setting});
+    let reply = handler
+        .config_review(ConfigReviewRequest::new(
+            base.generation,
+            vec![ConfigLayerSnapshot::file(
+                DEFAULT_MODULE_ID,
+                ConfigLayer::User,
+                "never-read-this-file.jsonc",
+                Some(serde_json::to_vec(&effective).unwrap()),
+            )],
+            Some(base),
+        ))
+        .await;
+    assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
+    let mut expected = subc_client_rs::config::FieldChange::new(
+        DEFAULT_MODULE_ID,
+        "/charge_basis",
+        RecordedValue::new(Value::Null),
+        RecordedValue::new(setting),
+        ApplyKind::Live,
+    );
+    expected.new_source = Layer::User;
+    assert_eq!(reply.fields, vec![expected]);
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = state::leased_test_state(&directory);
+    assert!(state.desired_config().charge_basis.is_empty());
+    managed_settings::apply(&state, effective).unwrap();
+    assert!(
+        managed_settings::apply(&state, json!({"charge_basis": {"anthropic": {"oauth": 3}}}))
+            .is_err()
+    );
+    let assert_applied = |state: &state::SharedState| {
+        assert_eq!(
+            state
+                .desired_config()
+                .charge_basis
+                .get("anthropic", "oauth"),
+            Some(ChargeBasis::SubscriptionIncluded),
+        )
+    };
+    assert_applied(&state);
+    drop(state);
+    let state = state::leased_test_state(&directory);
+    astrocyte_module::hydrate_startup(&state);
+    assert_applied(&state);
+}
+
 #[test]
 fn managed_config_spend_limits_reload_for_the_next_snapshot_and_survive_restart() {
     use astrocyte_module::config::{AtLimit, LimitAmount, SpendLimits};

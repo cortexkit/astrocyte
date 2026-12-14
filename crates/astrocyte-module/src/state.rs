@@ -64,6 +64,7 @@ struct Inner {
     budget: budget::BudgetState,
     desired: RwLock<DesiredSnapshot>,
     catalog: RwLock<Option<CatalogClient>>,
+    charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache,
     producer_degraded: RwLock<BTreeMap<String, String>>,
     projection: RwLock<ProjectionSnapshot>,
     projection_degraded: RwLock<Option<String>>,
@@ -358,6 +359,7 @@ impl SharedState {
                 degraded: None,
             }),
             catalog: RwLock::new(None),
+            charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache::default(),
             producer_degraded: RwLock::new(BTreeMap::new()),
             projection_degraded: RwLock::new(None),
             spend_last_attempt_ms: Mutex::new(None),
@@ -747,6 +749,10 @@ impl SharedState {
                 .as_ref()
                 .and_then(|p| p.capacity_runtime.as_ref()),
         )
+    }
+
+    pub(crate) fn charge_basis_cache(&self) -> &crate::charge_basis_cache::ChargeBasisCache {
+        &self.0.charge_basis_cache
     }
 
     pub fn catalog_client(&self) -> Option<CatalogClient> {
@@ -1373,12 +1379,13 @@ fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
     }
     let harness_ingest = config::decode_harness_ingest_column(ingest_column.as_deref())
         .map_err(|error| error.to_string())?;
-    let spend_limits = config::decode_stored_spend_limits(&canonical_bytes)
-        .map_err(|error| format!("invalid stored spend limits: {error}"))?;
+    let (spend_limits, charge_basis) = config::decode_stored_optional_settings(&canonical_bytes)
+        .map_err(|error| format!("invalid stored optional settings: {error}"))?;
     let validated = config::canonicalize(AstrocyteConfig {
         poll_interval_secs,
         harness_ingest,
         spend_limits,
+        charge_basis,
     })
     .map_err(|error| error.to_string())?;
     Ok((

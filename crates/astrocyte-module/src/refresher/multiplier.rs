@@ -522,9 +522,18 @@ const RATE_FETCH_MODEL_BUDGET: Duration = Duration::from_secs(5);
 /// discovery and publication. Timelines are keyed on fusiform's rates version,
 /// so a catalog move that changes no price queues nothing. Returns that version
 /// when models that may be tried now are still unread after the pass.
+#[cfg(test)]
 pub(super) fn rate_era_tick(
     state: &SharedState,
     backoff: &mut RateBackoff,
+) -> Result<Option<i64>, String> {
+    catalog_rates_tick(state, backoff, None)
+}
+
+pub(super) fn catalog_rates_tick(
+    state: &SharedState,
+    backoff: &mut RateBackoff,
+    plan_prices: Option<&dyn PlanPriceSource>,
 ) -> Result<Option<i64>, String> {
     let Some(catalog) = state.catalog_client() else {
         return Ok(None);
@@ -534,7 +543,13 @@ pub(super) fn rate_era_tick(
         .rates_version()
         .map_err(|error| format!("{error:?}"))?;
     backoff.catalog_seen(version);
-    rate_era_refresh(state, version, backoff)
+    let result = rate_era_refresh(state, version, backoff);
+    if let Some(source) = plan_prices {
+        if let Err(error) = state.charge_basis_cache().refresh(source, version) {
+            tracing::warn!(target: "charge_basis", %error, "charge-basis facts refresh deferred");
+        }
+    }
+    result
 }
 
 fn rate_era_refresh(

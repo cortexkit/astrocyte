@@ -8,6 +8,7 @@ mod bus_publications;
 #[cfg(test)]
 mod cache_steps_vectors;
 mod capacity_map;
+mod charge_basis_cache;
 pub mod config;
 mod event_wakes;
 mod fusiform_client;

@@ -85,6 +85,21 @@ the [Pi sessions contract](thalamus-pi-sessions-contract.md). It is enabled
 unless excluded. The new exclusion value adds no config member: existing
 documents and stored generations remain compatible without naming it.
 
+### `charge_basis`
+
+```jsonc
+"charge_basis": { "anthropic": { "oauth": "subscription_included" } }
+```
+
+**How each sign-in's usage is valued** is an Advanced setting for exceptions on
+this computer. It applies live from the user layer only. Provider IDs match
+`^[a-z0-9][a-z0-9._-]{0,63}$`; sign-in methods match `^[a-z][a-z0-9_-]{0,31}$`.
+Each value is `metered_api`, `subscription_included`, or `unknown`. An explicit
+`unknown` overrides Model Catalog facts; an omitted entry leaves the decision
+to the catalog. There are no default entries. This setting does not affect pricing:
+the Tracker still prices calls using the basis supplied or implied by the app
+that reported the usage.
+
 ### `spend_limits.when_unreachable`
 
 ```jsonc
@@ -132,7 +147,7 @@ counts the request. Media allowance totals are local to this computer; ordinary
 limit totals still include the fleet.
 
 The full declared settings schema is pinned in
-`crates/astrocyte-module/test-vectors/settings-declaration-v2/`.
+`crates/astrocyte-module/test-vectors/settings-declaration-v3/`.
 
 ## Served quota coverage and pricing
 

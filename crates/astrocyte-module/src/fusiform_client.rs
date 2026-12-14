@@ -1224,9 +1224,12 @@ pub(crate) mod fixtures {
                     body["name"] == OP_CATALOG_GET
                         || body["name"] == OP_CATALOG_STATUS
                         || body["name"] == "catalog.history"
+                        || body["name"] == OP_PLAN_PRICES
                 );
                 if body["name"] == OP_CATALOG_STATUS {
                     serde_json::from_value::<StatusRequest>(body["arguments"].clone()).unwrap();
+                } else if body["name"] == OP_PLAN_PRICES {
+                    serde_json::from_value::<PlanPricesRequest>(body["arguments"].clone()).unwrap();
                 } else if body["name"] == "catalog.history" {
                     let request: HistoryRequest =
                         serde_json::from_value(body["arguments"].clone()).unwrap();
@@ -1332,6 +1335,17 @@ pub(crate) mod fixtures {
 
         fn answer(&self, body: &Value) -> (FrameType, Value) {
             let boundary = self.boundary;
+            if body["name"] == OP_PLAN_PRICES {
+                return (
+                    FrameType::Response,
+                    json!({
+                        "prices": [],
+                        "resolved_at_ms": self.resolved_at_ms,
+                        "tier_vocabulary": "vendor",
+                        "unit_policy": "fixture prices",
+                    }),
+                );
+            }
             if body["name"] == "catalog.history" {
                 if body["arguments"]["provider_id"] == "anthropic"
                     && body["arguments"]["model_id"] == "claude-opus-5-5"

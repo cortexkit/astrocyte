@@ -2353,6 +2353,7 @@ mod loop_tests {
             poll_interval_secs: 11,
             harness_ingest: config::HarnessIngest::all_on(),
             spend_limits: config::SpendLimits::default(),
+            charge_basis: config::ChargeBasisSettings::default(),
         };
 
         let capacity = configured_capacity(&state, &config, None).unwrap();
@@ -2476,6 +2477,7 @@ mod loop_tests {
             poll_interval_secs: 60,
             harness_ingest: config::HarnessIngest::all_on(),
             spend_limits: config::SpendLimits::default(),
+            charge_basis: config::ChargeBasisSettings::default(),
         })
         .unwrap();
 

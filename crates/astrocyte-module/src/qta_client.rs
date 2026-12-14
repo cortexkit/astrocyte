@@ -525,6 +525,7 @@ mod tests {
                 poll_interval_secs: 3,
                 harness_ingest: crate::config::HarnessIngest::all_on(),
                 spend_limits: crate::config::SpendLimits::default(),
+                charge_basis: crate::config::ChargeBasisSettings::default(),
             },
             Some(PeerAccess::Fixture(peer.connection_file_path.clone())),
         )

@@ -216,14 +216,3 @@ impl SpendLimits {
         format!("{:x}", Sha256::digest(bytes))
     }
 }
-
-pub(crate) fn decode_stored_spend_limits(bytes: &[u8]) -> Result<SpendLimits, serde_json::Error> {
-    // Older generations can contain retired settings. Read only the spend limits.
-    #[derive(Deserialize)]
-    struct Stored {
-        #[serde(default)]
-        spend_limits: SpendLimits,
-    }
-
-    serde_json::from_slice::<Stored>(bytes).map(|stored| stored.spend_limits)
-}

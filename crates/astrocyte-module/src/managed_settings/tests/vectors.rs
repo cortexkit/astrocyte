@@ -14,11 +14,16 @@ fn settings_declaration_vectors_match_served_schema() {
         unreachable["x-ck-ordering"],
         serde_json::json!(["keep_going", "stop"])
     );
+    let charge_basis = &declaration.schema["properties"]["charge_basis"];
+    assert_eq!(charge_basis["x-ck-level"], "advanced");
+    assert_eq!(charge_basis["x-ck-layers"], serde_json::json!(["user"]));
+    assert_eq!(charge_basis["x-ck-apply"], "live");
+    assert!(charge_basis.get("default").is_none());
     let mut schema = serde_json::to_vec_pretty(&declaration.schema).unwrap();
     schema.push(b'\n');
 
     let dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/settings-declaration-v2");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/settings-declaration-v3");
     let mut hashes = String::new();
     for (name, bytes) in [
         ("README.md", std::fs::read(dir.join("README.md")).unwrap()),

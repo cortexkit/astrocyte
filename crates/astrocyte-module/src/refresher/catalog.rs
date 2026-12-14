@@ -140,7 +140,11 @@ pub(super) fn catalog_wake_tick(
         ticket.finish(false);
         return;
     }
-    match rate_era_tick(state, &mut multiplier.rate_backoff) {
+    match catalog_rates_tick(
+        state,
+        &mut multiplier.rate_backoff,
+        multiplier.plan_prices.as_deref(),
+    ) {
         Ok(pending) => {
             multiplier.rates_pending = pending;
             ticket.finish(true);
