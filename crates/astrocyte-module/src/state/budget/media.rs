@@ -277,6 +277,13 @@ pub(super) struct RuleStatus<'a> {
     pub rule: WireRule,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     spend: Option<Spend>,
+    // One-off allowances count spend from a saved start. Status surfaces that
+    // start so an editor can confirm a new start was applied; a new charge
+    // also moves the revision, so the revision alone does not prove it.
+    // Day and month rows reset on schedule and ask rows carry no spend,
+    // so they omit this member. Verdict rules and card scopes never carry it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since_ms: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -317,6 +324,7 @@ impl Published {
                 rule_id: &rule.id,
                 rule: ask_rule(Some(rule)),
                 spend: None,
+                since_ms: None,
             });
         };
         let window = Window::new(allowance, periods);
@@ -363,6 +371,10 @@ impl Published {
         wire.resets_at_ms = window
             .end
             .map(|time| u64::try_from(time).unwrap_or_default());
+        let since_ms = match allowance {
+            MediaAllowance::Once { since_ms, .. } => Some(*since_ms),
+            _ => None,
+        };
         Ok(RuleStatus {
             rule_id: &rule.id,
             rule: wire,
@@ -372,6 +384,7 @@ impl Published {
                 estimated_nanos: cap(estimated),
                 reached: counted >= i128::from(limit_nanos),
             }),
+            since_ms,
         })
     }
 }

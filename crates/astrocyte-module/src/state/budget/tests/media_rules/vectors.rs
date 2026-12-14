@@ -225,6 +225,36 @@ fn old_card_wording(filing: &mut Value) {
     filing["prompt"] = json!(filing["prompt"].as_str().unwrap().replace(&cost, &old_cost));
 }
 
+// budget-media-v1.5 adds `since_ms` to `once` status rows. Published sets stay
+// byte-identical, so comparators for v1 through v1.4 strip exactly that member
+// before comparing.
+fn strip_since_ms(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("rule_id") {
+                map.remove("since_ms");
+            }
+            for child in map.values_mut() {
+                strip_since_ms(child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                strip_since_ms(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn without_since_ms<'a>(samples: &BTreeMap<&'a str, Value>) -> BTreeMap<&'a str, Value> {
+    let mut old = samples.clone();
+    for value in old.values_mut() {
+        strip_since_ms(value);
+    }
+    old
+}
+
 fn check_vectors(
     dir: &std::path::Path,
     export: Option<&std::path::Path>,
@@ -316,20 +346,30 @@ fn media_rules_vectors_match_the_served_replies_settings_and_cards() {
     let additional = additional_samples();
     let scoped = scoped_limit_samples();
     if export.is_none() {
-        let mut old = v1_3_samples(&samples);
+        let mut old = without_since_ms(&v1_3_samples(&samples));
         check_vectors(&root.join("budget-media-v1"), None, &old, true);
-        old.extend(v1_3_samples(&additional));
+        old.extend(without_since_ms(&v1_3_samples(&additional)));
         check_vectors_old_wording(&root.join("budget-media-v1.2"), &old);
         check_vectors_without_empty_media(&root.join("budget-media-v1.1"), &old);
-        old.extend(v1_3_samples(&scoped));
+        old.extend(without_since_ms(&v1_3_samples(&scoped)));
         check_vectors(&root.join("budget-media-v1.3"), None, &old, false);
     }
     samples.extend(additional);
     samples.extend(scoped);
-    check_vectors(
-        &root.join("budget-media-v1.4"),
-        export.as_deref(),
-        &samples,
-        false,
-    );
+    if export.is_none() {
+        check_vectors(
+            &root.join("budget-media-v1.4"),
+            None,
+            &without_since_ms(&samples),
+            false,
+        );
+        check_vectors(&root.join("budget-media-v1.5"), None, &samples, false);
+    } else {
+        check_vectors(
+            &root.join("budget-media-v1.5"),
+            export.as_deref(),
+            &samples,
+            false,
+        );
+    }
 }

@@ -1684,7 +1684,9 @@ toward ordinary limits. Fleet totals do not carry media allowance totals.
    `project`, `sign_in`, `media`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
    `media` is always present: it lists the rules, each as the media verdict's `rule`
    plus its settings `rule_id`, and is `[]` when no rules are configured. Allowance rows also include `priced_nanos`,
-   `held_nanos`, `estimated_nanos` and `reached`.
+   `held_nanos`, `estimated_nanos` and `reached`. One-off (`once`) allowance rows also include `since_ms`,
+   the saved counting start, so an editor can confirm a new start was applied; `day`, `month` and `ask`
+   rows omit it. Verdict rules and card scopes never carry `since_ms`.
   `synced_at_ms` is the last full sync time (the older of the last successful
   publish and read), or null when either has never succeeded. `computers` has
   entries with `computer`, `this`, `written_at_ms`, `stale`, `limits_match`, and
@@ -1712,7 +1714,7 @@ toward ordinary limits. Fleet totals do not carry media allowance totals.
   entries keyed by `image`, `video`, `speech`, `transcription` and `music`.
   Each entry gives the deciding `mode`, either the deciding `rule_id` or
   `default: true`, and every matching allowance in `limits` (the same rows as
-  status plus `remaining_nanos`, never negative). `ordinary_limits` lists the
+  status plus `remaining_nanos`, never negative; one-off rows keep `since_ms`). `ordinary_limits` lists the
   applicable overall, Alfonso and project limits, also with remaining spend.
   Sign-in limits need the credential from the actual verdict and are not
   listed by this check. The check neither places holds nor requests cards.

@@ -1,0 +1,12 @@
+{
+  "card_id": "example-card",
+  "decision": "pending",
+  "limit": {
+    "id": "example-project",
+    "limit_nanos": 1000000000,
+    "period": "day",
+    "resets_at_ms": 1767398400000,
+    "scope": "project",
+    "spent_nanos": 0
+  }
+}

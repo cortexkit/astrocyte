@@ -196,6 +196,10 @@ impl Published {
                 .iter()
                 .map(|row| {
                     let mut value = json!(row);
+                    // Status rows carry the one-off start; card scopes leave it out.
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("since_ms");
+                    }
                     value["remaining_nanos"] = json!(row.remaining());
                     value
                 })

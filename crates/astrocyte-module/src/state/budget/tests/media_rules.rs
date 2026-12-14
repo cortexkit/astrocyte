@@ -183,6 +183,49 @@ fn media_status_lists_no_rules_as_an_empty_array() {
 }
 
 #[test]
+fn media_status_once_row_carries_since_ms_only() {
+    // One-off allowances count from a saved start, so status surfaces it for
+    // an editor confirming the new start. Day and month rows reset on
+    // schedule and ask rows carry no spend, so they leave it out. Verdict
+    // rules and card scopes leave it out too.
+    let state = prepared();
+    let since = NOW - 1_000;
+    settings(
+        &state,
+        json!({"media":[
+            rule("once-video", json!({"overall":true}), "video", once(10, since)),
+            rule("day-image", json!({"overall":true}), "image", json!({"limit":10,"period":"day"})),
+            rule("month-speech", json!({"overall":true}), "speech", json!({"limit":10,"period":"month"})),
+            rule("ask-music", json!({"overall":true}), "music", json!("ask")),
+        ]}),
+    );
+    let reply = status(&state, NOW);
+    let by_id = |id: &str| {
+        reply["media"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["rule_id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    let once_row = by_id("once-video");
+    assert_eq!(once_row["period"], "once");
+    assert_eq!(once_row["since_ms"], since);
+    assert!(once_row.get("resets_at_ms").is_none());
+    for id in ["day-image", "month-speech"] {
+        let row = by_id(id);
+        assert!(row.get("since_ms").is_none(), "{id}");
+        assert!(row["resets_at_ms"].is_number(), "{id}");
+    }
+    let ask_row = by_id("ask-music");
+    assert!(ask_row.get("since_ms").is_none());
+    assert!(ask_row.get("period").is_none());
+    let check_row = check(&state, Some(PROJECT), NOW)["media"]["video"]["limits"][0].clone();
+    assert_eq!(check_row["since_ms"], since);
+}
+
+#[test]
 fn media_rules_scope_beats_kind_and_maximum_is_held() {
     let state = prepared();
     settings(

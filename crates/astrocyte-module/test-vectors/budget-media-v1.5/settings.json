@@ -1,0 +1,67 @@
+{
+  "spend_limits": {
+    "media": [
+      {
+        "id": "agent-videos",
+        "kind": "video",
+        "mode": {
+          "limit": 2,
+          "period": "once",
+          "since_ms": 1767340800000
+        },
+        "scope": {
+          "alfonso": "example-agent"
+        }
+      },
+      {
+        "id": "project-media",
+        "kind": "all",
+        "mode": {
+          "limit": 3,
+          "period": "month"
+        },
+        "scope": {
+          "project": "example-project"
+        }
+      },
+      {
+        "id": "workspace-images",
+        "kind": "image",
+        "mode": {
+          "limit": 6,
+          "period": "day"
+        },
+        "scope": {
+          "workspace": "example-workspace"
+        }
+      },
+      {
+        "id": "speech",
+        "kind": "speech",
+        "mode": "ask",
+        "scope": {
+          "overall": true
+        }
+      },
+      {
+        "id": "transcription",
+        "kind": "transcription",
+        "mode": "ask",
+        "scope": {
+          "overall": true
+        }
+      },
+      {
+        "id": "music",
+        "kind": "music",
+        "mode": "ask",
+        "scope": {
+          "overall": true
+        }
+      }
+    ],
+    "overall": {
+      "month_usd": 100
+    }
+  }
+}
