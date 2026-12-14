@@ -1,7 +1,7 @@
 # THALAMUS payer records: who paid for each call (v1)
 
 This is the binding contract between the thalamus-harness module, which sends
-model requests for the Claude Code, OpenCode and Pi sessions it runs, and
+model requests for the Antigravity, Claude Code, OpenCode and Pi sessions it runs, and
 astrocyte, which records their usage. Change it only by agreement of both
 modules, and bump `schema_version` when an existing meaning changes.
 
@@ -18,7 +18,8 @@ The harness module knows the payer of every request it sends: its Claude Code
 gateway picks the vault login before forwarding, and the auth plugins inside
 OpenCode and Pi report each finished request to it. A few billable requests
 never appear in any transcript at all, such as keep-warm requests and title
-generation.
+generation. Antigravity has no transcript that astrocyte can read. The payer
+store is the only durable record of usage for those requests.
 
 Live step events are not a billing record: they are published without replay,
 so a missed event would be a missed call. Payer facts come through the durable
@@ -40,7 +41,7 @@ CREATE TABLE payer_meta (
   value TEXT NOT NULL
 );
 CREATE TABLE payer_session (
-  harness         TEXT NOT NULL,   -- 'claude-code', 'opencode' or 'pi'
+  harness         TEXT NOT NULL,   -- 'antigravity', 'claude-code', 'opencode' or 'pi'
   session         TEXT NOT NULL,   -- the host's own session id
   owner_principal TEXT,            -- who the work is for, as in the roots files
   declared_at_ms  INTEGER NOT NULL,
@@ -74,22 +75,25 @@ CREATE TABLE payer_record (
   forwards the session's first request, so astrocyte knows which transcript
   calls to wait for. Sessions that already exist when the harness module
   starts are inserted at start, before any of their requests go out.
-  `harness` uses the step feed's host names (`claude-code`, `opencode`, `pi`),
+  `harness` uses the host name (`antigravity`, `claude-code`, `opencode`, `pi`),
   never a runner's wire name such as `opencode2`. `session` is the host's own
-  session id, the one in the transcript astrocyte reads: OpenCode's `ses_…` id,
-  Pi's session id from its file name, and Claude Code's session UUID.
+  session id, the one in the transcript when there is one: OpenCode's `ses_…`
+  id, Pi's session id from its file name, or Claude Code's session UUID.
   `owner_principal` is the session owner the daemon attested at admission.
-- **One `payer_record` row per physical request that reached the provider.** A
+- **One `payer_record` row per physical request sent to the provider.** A
   request held or refused before it was sent gets no row.
 
 ### Row members
 
 - `attempt_id`: unique and never reused. It is the identity of the row.
-- `request_kind`: `main` for a request whose usage astrocyte records from a
-  transcript, or one of the row-less kinds whose usage it does not: `keep_warm`,
+- `request_kind`: `main` for an ordinary request, or one of the kinds that
+  never have a transcript entry with usage: `keep_warm`,
   `prime`, `resend_first_attempt`, `failed_before_row`, `title`,
   `compaction_hook`, `generate` and `fork_answer`. Any other value makes the
   row unreadable.
+  - Antigravity writes `main` for planner steps, `title` for title generation
+    and `compaction_hook` for compaction. Astrocyte records all three as
+    row-less calls because there is no transcript. Their `step_ref` is NULL.
   - `fork_answer` is the one model request a fork on a Pi head makes. It
     writes no transcript, so its row carries the usage, under the fork's own
     session (declared in `payer_session` with the head's `owner_principal`
@@ -125,9 +129,10 @@ CREATE TABLE payer_record (
 - `auth_selection`: the vault record id of the login used, as the vault names it.
 - `account_ref`: the provider account id, when known.
 - `outcome`, `provider_request_id`, `provider_response_id`: informational.
-- `usage_json`: required on every row-less kind; `main` rows follow the
+- `usage_json`: required on every row-less call, including Antigravity `main`
+  calls. Transcript-backed `main` rows follow the
   [cache-write lifetime amendment](#amendment-2026-11-15-cache-write-lifetimes-on-main-rows).
-  For row-less kinds it is one
+  For row-less calls it is one
   JSON object in the shape of BROCA's `bill-attempts/v1` envelope usage:
   - `usage`: an object with any of `input_tokens`, `cached_input_tokens` (cache
     read), `cache_write_tokens`, `output_tokens` and `reasoning_tokens`, each a
@@ -138,6 +143,8 @@ CREATE TABLE payer_record (
     A lone lifetime count does not replace the total or establish one when it is absent.
   - `reasoning_included_in_output`: required whenever `reasoning_tokens` is
     present, including a reported 0.
+  - `estimated`: when present, lists the estimated counters in a stopped,
+    single-model request. The reader keeps those marks on the measurements.
   - A request the vendor served with more than one model carries
     `usage_by_model` instead of `usage` and the two splits: an array of
     `{model_used, usage, cache_write_5m_tokens?, cache_write_1h_tokens?}` in
@@ -165,7 +172,7 @@ and reading continues.
   owner is kept. When both owners are present and differ, payer coverage
   counts the call once in `owner_disagreements`. Calls outside declared sessions
   are unchanged, and calls already recorded keep their original work class.
-- **A matched `main` row** gives its transcript call that charge basis,
+- **A matched transcript-backed `main` row** gives its call that charge basis,
   `auth_selection` and `account_ref`. A subscription call is then covered by
   its account's ledger plan, and a metered call is priced at list rates. The
   transcript stays the source of the token counts, with the cache-write
@@ -182,8 +189,11 @@ and reading continues.
   `owner_principal` as work class. A row with `usage_by_model` becomes one call
   per entry instead, each with that entry's `model_used` and usage and the
   producer reference `<attempt_id>#<n>`, where `n` is the entry's 1-based
-  position.
-- **An unmatched `main` row** records nothing and is counted. Its call is
+  position. When the row gives a Thalamus turn and run, the call links to that
+  turn in Runs. A cut Antigravity attempt keeps the counts it reported. A failed
+  attempt with an empty `usage` object is recorded without measurements, not as
+  zero usage. A NULL charge basis is unknown and the call stays unpriced.
+- **An unmatched transcript-backed `main` row** records nothing and is counted. Its call is
   recorded from the transcript with basis unknown, so no call is counted twice,
   whatever the match rate is.
 - **A recorded call is never rewritten.** A payer row that arrives after its
@@ -206,8 +216,9 @@ later is newer than it. A `payer_session` row is deleted with the session's last
 ## Amendment 2026-11-15: cache-write lifetimes on main rows
 
 This additive amendment keeps schema version 1 and the existing row-less usage
-envelope unchanged. Apart from the stopped-step envelope below, a `main` row's
-`usage_json` is either SQL NULL, as before, or exactly this JSON object:
+envelope unchanged. Apart from the stopped-step envelope below, a
+transcript-backed `main` row's `usage_json` is either SQL NULL, as before, or
+exactly this JSON object:
 
 ```json
 {"cache_write_5m_tokens": 4, "cache_write_1h_tokens": 7}
@@ -234,13 +245,14 @@ measurements and count the call once as `cache_split_mismatch`, exposed as
 `cache_split_mismatches` in THALAMUS payer coverage. They are not errors or
 set-aside records. With no split, the call is recorded exactly as before.
 
-Except for the stopped-step envelope below, any other non-NULL `usage_json` on a `main` row is a contract violation:
+Except for the stopped-step envelope below, any other non-NULL `usage_json` on a
+transcript-backed `main` row is a contract violation:
 astrocyte sets the row aside as evidence and excludes it from matching, exactly
 as before. This includes missing parts, extra members and malformed values;
 these rows count as set aside, not also as cache-split mismatches. The transcript
 retains its original measurements under the existing payer wait and timeout
-rules. Non-`main` rows do not refine transcript usage and keep their full existing
-usage envelope.
+rules. Row-less calls do not refine transcript usage and keep their full usage
+envelope.
 
 Only first recording may apply a split. Already recorded calls are immutable,
 including calls recorded before a split was available; a payer row arriving

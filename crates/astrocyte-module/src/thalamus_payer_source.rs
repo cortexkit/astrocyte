@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use astrocyte_core::{
     attempt_usage::{decode_attempt_usage, decode_stopped_attempt_usage, StoppedAttemptUsage},
     fact::{event_id, ChargeBasis},
-    ingest::EventRecordRequest,
+    ingest::{EventRecordRequest, StepDetail},
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 
@@ -507,14 +507,15 @@ fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> 
             .map_err(sql)?;
         Ok::<_, String>(())
     };
-    if matches!(harness.as_str(), "claude-code" | "opencode" | "pi") {
-        if kind == "main" && main_usage(usage.as_deref()).is_ok() {
+    if supported_harness(&harness) {
+        let rowless = rowless_kind(&harness, &kind);
+        if kind == "main" && !rowless && main_usage(usage.as_deref()).is_ok() {
             if let Some(step) = &step {
                 // Pi and Claude can store the owner's session on the event,
                 // so the stable producer step identifies the transcript call.
                 add_identity(&harness, None, step)?;
             }
-        } else if rowless_kind(&kind) && step.is_none() && !record.attempt_id.is_empty() {
+        } else if rowless && step.is_none() && !record.attempt_id.is_empty() {
             if let Some(decoded) = usage.and_then(|usage| decode_attempt_usage(&usage, &model).ok())
             {
                 for index in 0..decoded.models.len() {
@@ -532,18 +533,24 @@ fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> 
     Ok(())
 }
 
-fn rowless_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "keep_warm"
-            | "prime"
-            | "resend_first_attempt"
-            | "failed_before_row"
-            | "title"
-            | "compaction_hook"
-            | "generate"
-            | "fork_answer"
-    )
+fn supported_harness(harness: &str) -> bool {
+    matches!(harness, "claude-code" | "opencode" | "pi" | "antigravity")
+}
+
+fn rowless_kind(harness: &str, kind: &str) -> bool {
+    // Antigravity has no transcript, including for planner steps.
+    (harness == "antigravity" && kind == "main")
+        || matches!(
+            kind,
+            "keep_warm"
+                | "prime"
+                | "resend_first_attempt"
+                | "failed_before_row"
+                | "title"
+                | "compaction_hook"
+                | "generate"
+                | "fork_answer"
+        )
 }
 
 fn rowless_ref(attempt: &str, by_model: bool, index: usize) -> String {
@@ -573,10 +580,11 @@ fn record_row(
     record: &Record,
     at: i64,
 ) -> Result<Option<String>, String> {
-    if !matches!(record.harness.as_str(), "claude-code" | "opencode" | "pi") {
+    if !supported_harness(&record.harness) {
         return Ok(Some("unknown payer harness".into()));
     }
-    if record.request_kind == "main" {
+    let rowless = rowless_kind(&record.harness, &record.request_kind);
+    if record.request_kind == "main" && !rowless {
         if let Err(reason) = main_usage(record.usage_json.as_deref()) {
             return Ok(Some(reason));
         }
@@ -606,7 +614,7 @@ fn record_row(
         }
         return Ok(None);
     }
-    if !rowless_kind(&record.request_kind) {
+    if !rowless {
         return Ok(Some(format!(
             "unknown request_kind {}",
             harness_drain::bounded_producer_string(&record.request_kind)
@@ -665,7 +673,10 @@ fn record_row(
             charge_basis_mapping_version: None,
             charge_basis_overrides: None,
             measurements: usage.measurements,
-            step_detail: Default::default(),
+            step_detail: StepDetail {
+                estimated_measurements: usage.estimated_measurements,
+                ..StepDetail::default()
+            },
         };
         state
             .record_read_event_in_tx(tx, &request, at)

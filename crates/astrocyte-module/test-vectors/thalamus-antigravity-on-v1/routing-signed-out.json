@@ -1,0 +1,1 @@
+{"method":"route.account_observe","params":{"admission_id":"demo-admission","event_id":"demo-admission:7:signed_out","kind":"signed_out"}}

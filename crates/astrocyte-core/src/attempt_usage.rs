@@ -9,6 +9,7 @@ use crate::ingest::MeasurementInput;
 pub struct AttemptModelUsage {
     pub model: String,
     pub measurements: Vec<MeasurementInput>,
+    pub estimated_measurements: Vec<(String, String)>,
 }
 
 /// A single-model attempt or the ordered models of a fallback attempt.
@@ -75,6 +76,17 @@ pub fn decode_stopped_attempt_usage(envelope: &Value) -> Result<StoppedAttemptUs
 /// Decode the shared attempt envelope without inventing absent measurements.
 pub fn decode_attempt_usage(json: &str, model: &str) -> Result<AttemptUsage, String> {
     let envelope: Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
+    if envelope.get("estimated").is_some() {
+        let stopped = decode_stopped_attempt_usage(&envelope)?;
+        return Ok(AttemptUsage {
+            by_model: false,
+            models: vec![AttemptModelUsage {
+                model: model.to_owned(),
+                measurements: stopped.measurements,
+                estimated_measurements: stopped.estimated_measurements,
+            }],
+        });
+    }
     let envelope = object(&envelope, "attempt usage")?;
     let reasoning_included = reasoning_included(envelope)?;
     match (envelope.get("usage"), envelope.get("usage_by_model")) {
@@ -246,6 +258,7 @@ fn decode_model(
     Ok(AttemptModelUsage {
         model: model.to_string(),
         measurements,
+        estimated_measurements: Vec::new(),
     })
 }
 

@@ -774,12 +774,16 @@ created or restored. A change restarts at the lowest sequence, skipping attempt
 identities already mirrored. THALAMUS may delete its original rows only after the committed
 watermark permits it; the ledger's mirror remains available for later joins.
 
-The contract's row-less request kinds become ledger calls with producer
-`thalamus-harness`, session lineage, the attempt reference, the row's payer facts
-and the session owner's work class. `astrocyte-core::attempt_usage` decodes the
-shared attempt envelope: absent counts stay absent, lifetime cache writes retain
-their units, and reasoning included in output is subtracted to keep disjoint
-measurements. A fallback array becomes one call per model entry, in stored order,
+Antigravity has no transcript, so each payer row, including a `main` planner
+step, is the record of the call. These calls use the same path as other row-less
+calls: producer `thalamus-harness`, session lineage, the attempt reference, the
+row's payer facts and the session owner's work class. The payer row also links
+the call to its Thalamus turn in Runs. `astrocyte-core::attempt_usage` decodes the
+shared attempt envelope: absent counts stay absent, stopped-step estimates keep
+their marks, lifetime cache writes retain their units, and reasoning included
+in output is subtracted to keep disjoint measurements. A cut attempt keeps its
+reported counts. A failed attempt with no counts records no measurements, not
+zero usage. A fallback array becomes one call per model entry, in stored order,
 with references `<attempt_id>#1`, `<attempt_id>#2` and so on. Each is priced using
 its own model. An unreadable row is mirrored where its columns decode and set
 aside with its location and reason; the next row still reads.

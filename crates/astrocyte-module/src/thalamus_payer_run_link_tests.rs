@@ -4,9 +4,18 @@ use crate::refresher::{
     thalamus_payer_join::{WaitQueue, WaitingCall},
 };
 use crate::state::{test_state, SharedState};
-use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
+use crate::test_support::{
+    record_run_event_for_test,
+    thalamus_payer::{insert_recorded_row, open_store},
+};
+use astrocyte_core::{
+    execution,
+    run_event::{Kind, RunEvent, Runner},
+};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 const SAMPLE: &str = include_str!("../test-vectors/thalamus-payer-runs-v1/payer-turns.json");
@@ -375,4 +384,252 @@ fn thalamus_payer_run_links_cover_each_rowless_model_and_claude_step() {
             ]),
         ]
     );
+}
+
+fn antigravity_sample() -> (Value, Value) {
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-antigravity-on-v1");
+    let manifest = std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&manifest)),
+        "5b0873fe23be88dbf9951f4636c94b3879ab12239a18d0241e3e9b8e8557c804"
+    );
+    for line in manifest.lines() {
+        let (expected, file) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(directory.join(file)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected, "{file}");
+    }
+    let read =
+        |file| serde_json::from_slice(&std::fs::read(directory.join(file)).unwrap()).unwrap();
+    (read("payer-declaration.json"), read("payer-usage-row.json"))
+}
+
+fn rowless_measurements(state: &SharedState) -> Vec<Vec<rusqlite::types::Value>> {
+    rows(
+        state,
+        "SELECT e.producer_ref,m.role,m.unit,m.kind,m.source,m.quantity_units,m.quantity_exponent,
+                x.event_key IS NOT NULL
+         FROM usage_event e JOIN measurement m USING(event_key)
+         LEFT JOIN measurement_estimate x USING(event_key,role,unit)
+         ORDER BY e.producer_ref,m.role,m.unit",
+    )
+}
+
+fn token_row(
+    attempt: &str,
+    role: &str,
+    source: &str,
+    count: i64,
+    estimated: bool,
+) -> Vec<rusqlite::types::Value> {
+    let mut row = expected_text(&[attempt, role, "token", "billed", source]);
+    row.extend([count, 0, i64::from(estimated)].map(rusqlite::types::Value::Integer));
+    row
+}
+
+#[test]
+fn thalamus_payer_antigravity_records_attempts_and_links_runs() {
+    const ATTEMPT: &str = "f5216bb6-3774-4d24-8735-c39456e9c168";
+    let (declaration, main) = antigravity_sample();
+    let synthetic = |attempt, kind, outcome, usage| {
+        let mut row = main.clone();
+        row["attempt_id"] = json!(attempt);
+        row["request_kind"] = json!(kind);
+        row["outcome"] = json!(outcome);
+        row["usage_json"] = json!(usage);
+        row["admission_id"] = Value::Null;
+        row["turn_id"] = json!(format!("{attempt}-turn"));
+        row["run_id"] = json!(format!("{attempt}-run"));
+        row
+    };
+    let cut = synthetic(
+        "cut",
+        "main",
+        "cut",
+        r#"{"usage":{"input_tokens":8,"output_tokens":5},"estimated":["output_tokens"]}"#,
+    );
+    let failed = synthetic("failed", "main", "failed", r#"{"usage":{}}"#);
+    let title = synthetic(
+        "title",
+        "title",
+        "completed",
+        r#"{"usage":{"input_tokens":6,"output_tokens":1}}"#,
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let source = ThalamusPayerSource::from_data_home(home.path().to_owned());
+    let store = open_store(home.path());
+    let state = test_state();
+    schema_two(&store);
+    add_link_columns(&store);
+    let fixture = json!({"payer_session":[declaration],"payer_record":[main,cut,failed,title]});
+    seed(&store, &fixture);
+    for row in fixture["payer_record"].as_array().unwrap() {
+        set_link(&store, row);
+        store
+            .execute(
+                "UPDATE payer_record SET admission_id=?2 WHERE attempt_id=?1",
+                params![
+                    row["attempt_id"].as_str().unwrap(),
+                    row["admission_id"].as_str()
+                ],
+            )
+            .unwrap();
+    }
+    source.drain_for_health(&state, AT, &STOP).unwrap();
+
+    assert_eq!(
+        rows(
+            &state,
+            "SELECT producer_ref,terminal_status FROM usage_event ORDER BY producer_ref"
+        ),
+        [
+            expected_text(&["cut", "cut"]),
+            expected_text(&[ATTEMPT, "completed"]),
+            expected_text(&["failed", "failed"]),
+            expected_text(&["title", "completed"]),
+        ]
+    );
+    assert_eq!(
+        rows(
+            &state,
+            "SELECT e.producer,e.producer_lineage,e.session,e.harness,e.runner,e.work_class,
+                    e.provider,e.model,e.auth_selection,e.account_ref,e.charge_basis,e.vendor_request_id
+             FROM usage_event e JOIN thalamus_payer_record p ON p.attempt_id=e.producer_ref
+             WHERE p.request_kind='main' AND p.outcome='completed'",
+        ),
+        [expected_text(&[
+            "thalamus-harness", "demo-native-session", "demo-native-session", "antigravity",
+            "thalamus", "prefrontal-core", "google", "antigravity-gemini-4-neon", "demo-credential",
+            "demo-account", "unknown", "demo-request",
+        ])]
+    );
+    assert_eq!(
+        rowless_measurements(&state),
+        [
+            token_row("cut", "input", "usage.input_tokens", 8, false),
+            token_row("cut", "output", "usage.output_tokens", 5, true),
+            token_row(ATTEMPT, "cache_read", "usage.cached_input_tokens", 3, false),
+            token_row(ATTEMPT, "input", "usage.input_tokens", 7, false),
+            token_row(ATTEMPT, "output", "usage.output_tokens", 2, false),
+            token_row(ATTEMPT, "reasoning", "usage.reasoning_tokens", 4, false),
+            token_row("title", "input", "usage.input_tokens", 6, false),
+            token_row("title", "output", "usage.output_tokens", 1, false),
+        ]
+    );
+    assert_eq!(
+        crate::refresher::price_unpriced_events(&state, AT, &STOP).unwrap(),
+        0
+    );
+    assert!(rows(&state, "SELECT 1 FROM priced_charge").is_empty());
+    let [id] = <[_; 1]>::try_from(rows(&state,
+        "SELECT e.event_id FROM usage_event e JOIN thalamus_payer_record p ON p.attempt_id=e.producer_ref
+         WHERE p.request_kind='main' AND p.outcome='completed'"
+    )).unwrap();
+    let rusqlite::types::Value::Text(id) = &id[0] else {
+        panic!("expected a text event ID");
+    };
+    let explain =
+        crate::ops::dispatch(&state, "spend.charge.explain", json!({"event_id":id})).unwrap();
+    let measurements = explain["measurements"].as_array().unwrap();
+    assert_eq!(measurements.len(), 4);
+    for measurement in measurements {
+        assert_eq!(measurement["charges"], json!([]));
+        assert_eq!(measurement["derived_charge"]["outcome"], "unpriced");
+        assert_eq!(
+            measurement["derived_charge"]["unpriced_reason"],
+            "charge_basis_unknown"
+        );
+    }
+    assert_antigravity_runs_detail(&state, ATTEMPT);
+}
+
+fn assert_antigravity_runs_detail(state: &SharedState, attempt: &str) {
+    let computer = "00000000000000000000000000000001";
+    state.identify_budget_computer(Some(computer.parse().unwrap()));
+    record_run_event_for_test(
+        state,
+        &RunEvent {
+            event_key: "antigravity-turn-started",
+            runner: Runner::Thalamus {
+                turn_id: "demo-run",
+                harness: "antigravity",
+                ended_at_ms: None,
+            },
+            kind: Kind::Started,
+            session_ref: "demo-bound-session",
+            epoch: None,
+            seq: None,
+            at_ms: 900,
+            terminal: None,
+            error_class: None,
+            body: b"antigravity-turn-started",
+        },
+    );
+    state
+        .ordered_write(|tx| Ok(((), execution::drain_batch(tx)? != 0)))
+        .unwrap();
+    let key =
+        json!({"computer":computer,"kind":"run","id":{"runner":"thalamus","turn_id":"demo-run"}});
+    let detail = crate::ops::dispatch_with_clock(
+        state,
+        crate::ops::OP_RUNS_DETAIL,
+        json!({"v":2,"key":key}),
+        || AT,
+    )
+    .unwrap();
+    assert_eq!(detail["row"]["key"], key);
+    assert_eq!(detail["row"]["transcript"]["host_harness"], "antigravity");
+    assert_eq!(
+        detail["row"]["transcript"]["host_session"],
+        "demo-native-session"
+    );
+    assert_eq!(detail["row"]["transcript"]["run_id"], "demo-run");
+    let items = detail["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["step_ref"], attempt);
+    assert_eq!(items[0]["provider"], "google");
+    assert_eq!(items[0]["model"], "antigravity-gemini-4-neon");
+}
+
+#[test]
+fn thalamus_payer_rowless_estimates_preserve_unmarked_opencode_usage() {
+    let home = tempfile::tempdir().unwrap();
+    let source = ThalamusPayerSource::from_data_home(home.path().to_owned());
+    let store = open_store(home.path());
+    let state = test_state();
+    let sample = sample();
+    let worker = &sample["payer_record"][1];
+    let mut marked = worker.clone();
+    let mut usage: Value = serde_json::from_str(worker["usage_json"].as_str().unwrap()).unwrap();
+    usage["estimated"] = json!(["output_tokens"]);
+    marked["usage_json"] = json!(usage.to_string());
+    marked["attempt_id"] = json!("stopped-resend");
+    seed(
+        &store,
+        &json!({"payer_session":sample["payer_session"],"payer_record":[worker,marked]}),
+    );
+    source.drain_for_health(&state, AT, &STOP).unwrap();
+
+    let expected = [
+        ("sample-worker-first-send", false),
+        ("stopped-resend", true),
+    ]
+    .into_iter()
+    .flat_map(|(attempt, marked)| {
+        [
+            token_row(
+                attempt,
+                "cache_read",
+                "usage.cached_input_tokens",
+                8192,
+                false,
+            ),
+            token_row(attempt, "cache_write", "usage.cache_write_tokens", 0, false),
+            token_row(attempt, "input", "usage.input_tokens", 96, false),
+            token_row(attempt, "output", "usage.output_tokens", 16, marked),
+        ]
+    })
+    .collect::<Vec<_>>();
+    assert_eq!(rowless_measurements(&state), expected);
 }
