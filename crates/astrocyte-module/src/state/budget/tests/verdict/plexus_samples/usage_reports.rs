@@ -58,7 +58,7 @@ impl CatalogConnection for SearchCatalog {
     }
 }
 
-fn run_pricing(state: &SharedState, now: i64, per_result: bool) -> usize {
+pub(super) fn run_pricing(state: &SharedState, now: i64, per_result: bool) -> usize {
     let catalog = CatalogClient::connect(Arc::new(SearchCatalog { per_result })).unwrap();
     state.install_catalog(Some(catalog)).unwrap();
     crate::refresher::price_unpriced_events(state, now, &AtomicBool::new(false)).unwrap()

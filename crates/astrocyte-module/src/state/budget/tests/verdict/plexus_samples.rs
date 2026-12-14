@@ -1,6 +1,7 @@
 use super::*;
 use crate::ops::OP_LIMITS_STATUS;
 
+mod session_search;
 mod usage_reports;
 
 const VERDICT_FILE: &str = "budget.verdict.request.json";

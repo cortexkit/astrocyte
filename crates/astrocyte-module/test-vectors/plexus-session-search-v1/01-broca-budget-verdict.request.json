@@ -1,0 +1,1 @@
+{"method":"budget.verdict","params":{"est_cost_nanos":10000000,"kind":"search","project_id":"proj_example","request_id":"fixed-session-search-id"}}
