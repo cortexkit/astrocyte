@@ -1399,6 +1399,25 @@ only when both are available from the same payer row. `host_harness` is the
 payer's exact harness string, not the Tracker's runner harness name. A job's
 `transcript.runs` uses the same locator for each Thalamus member.
 
+In v2 detail, each run's transcript locator can also carry `chat` (the
+runner's `harness` and `session`), `system_mid`, `start_mid` and
+`first_reply_mid`. A job's detail gives each member its own references.
+`chat` identifies the chat to open, independently of the payer fields
+`host_harness` and `host_session`. `system_mid` is the system entry placed
+before the start, `start_mid` is the entry that began the run, and
+`first_reply_mid` is the first stored assistant entry. Model
+Runner gives the chat and start entries in its run-start event, with a
+recorded session header as a fallback, and its first reply comes from the
+stored replies in step and attempt order. Third-party harnesses give the
+chat, start and first reply in their turn-end event. If several applicable
+lifecycle events disagree on a reference, detail omits that reference.
+
+A detail item can carry `reply_mid`, the stored assistant entry for that call.
+Retries remain separate items; an attempt that did not store a reply has no
+`reply_mid`. A file-read call can have a `reply_mid` even if its run has no
+`chat` yet. Unrecorded references are omitted, not `null`, and are never
+inferred from timestamps or taken from the live step feed.
+
 List returns `{v, revision, rows, retired, next?, totals}`. A cursor binds the
 range and filters, including `include_unmanaged`. The fixed sort pair keeps a
 late start from moving a row. Paging never repeats a key or skips one that

@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 mod amounts;
 mod detail;
+mod references;
 mod refresh;
 mod selection;
 pub use amounts::{Figures, Totals};
@@ -174,6 +175,8 @@ enum RunTranscript {
         session_ref: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         session: Option<String>,
+        #[serde(flatten)]
+        references: references::References,
     },
     Thalamus {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,6 +187,8 @@ enum RunTranscript {
         host_harness: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         run_id: Option<String>,
+        #[serde(flatten)]
+        references: references::References,
     },
 }
 
@@ -406,7 +411,11 @@ fn runners(conn: &Connection, (kind, id): (&str, &str)) -> Result<Vec<Runner>, R
     Ok(result)
 }
 
-fn transcript(conn: &Connection, identity: &Identity) -> Result<Transcript, ReportError> {
+fn transcript(
+    conn: &Connection,
+    identity: &Identity,
+    with_references: bool,
+) -> Result<Transcript, ReportError> {
     let (kind, id) = identity.storage_parts();
     let mut stmt = conn.prepare_cached(
         "SELECT k.kind,k.name,a.session_ref,a.session,a.run_id,a.payer_harness
@@ -419,11 +428,19 @@ fn transcript(conn: &Connection, identity: &Identity) -> Result<Transcript, Repo
     while let Some(row) = rows.next()? {
         let session_ref = row.get(2)?;
         let session = row.get(3)?;
-        runs.push(match RunnerKind::stored(&row.get::<_, String>(0)?)? {
+        let runner = RunnerKind::stored(&row.get::<_, String>(0)?)?;
+        let atom_id: String = row.get(1)?;
+        let references = if with_references {
+            references::References::read(conn, &runner, &atom_id)?
+        } else {
+            references::References::default()
+        };
+        runs.push(match runner {
             RunnerKind::Broca => RunTranscript::Broca {
-                run_id: row.get(1)?,
+                run_id: atom_id,
                 session_ref,
                 session,
+                references,
             },
             RunnerKind::Thalamus => {
                 // Emit the host pair together; an older atom may have only the session.
@@ -433,6 +450,7 @@ fn transcript(conn: &Connection, identity: &Identity) -> Result<Transcript, Repo
                     host_session,
                     host_harness,
                     run_id: row.get(4)?,
+                    references,
                 }
             }
         });
@@ -469,6 +487,7 @@ impl Candidate {
         conn: &Connection,
         computer: &str,
         amounts: amounts::RowAmounts,
+        with_references: bool,
     ) -> Result<Row, ReportError> {
         let Self {
             identity,
@@ -492,7 +511,7 @@ impl Candidate {
             Identity::Run(_) => Vec::new(),
         };
         let runners = runners(conn, identity.storage_parts())?;
-        let transcript = transcript(conn, &identity)?;
+        let transcript = transcript(conn, &identity, with_references)?;
         Ok(Row {
             key: key(computer, identity),
             sort_start_ms,
@@ -591,7 +610,7 @@ fn list_inner(
             )
         })?;
         rows.push(measure("row_metadata", || {
-            candidate.render(conn, computer, values)
+            candidate.render(conn, computer, values, false)
         })?);
     }
     let next = rows

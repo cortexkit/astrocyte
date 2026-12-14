@@ -281,6 +281,8 @@ pub struct DetailItem {
     pub step_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segment_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_mid: Option<String>,
     pub occurred_at_ms: Option<i64>,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -535,7 +537,7 @@ fn visit_selected(
 }
 
 impl Event {
-    fn into_detail_item(self) -> DetailItem {
+    fn into_detail_item(self, reply_mid: Option<String>) -> DetailItem {
         let (step_ref, segment_ref) = if self.broca_producer && !self.broca_attempt {
             (None, Some(self.reference))
         } else {
@@ -544,6 +546,7 @@ impl Event {
         DetailItem {
             step_ref,
             segment_ref,
+            reply_mid,
             occurred_at_ms: self.time,
             provider: self.provider,
             model: self.model,
@@ -558,13 +561,21 @@ pub(crate) fn detail_items(
 ) -> Result<Vec<DetailItem>, ReportError> {
     let keys = serde_json::to_string(keys)
         .map_err(|_| ReportError::Integrity("cannot encode detail item keys"))?;
+    let mut statement = conn.prepare_cached(
+        "SELECT m.event_key,m.message_id FROM json_each(?1) k
+         CROSS JOIN step_message m ON m.event_key=k.value",
+    )?;
+    let mut replies = statement
+        .query_map([&keys], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<BTreeMap<i64, _>, _>>()?;
     let mut items = BTreeMap::new();
     visit_selected(
         conn,
         "SELECT * FROM usage_event WHERE event_key IN (SELECT value FROM json_each(?1))",
         &[&keys],
         |event| {
-            items.insert((event.time, event.id), event.into_detail_item());
+            let reply_mid = replies.remove(&event.id);
+            items.insert((event.time, event.id), event.into_detail_item(reply_mid));
             Ok(())
         },
     )?;
@@ -1138,7 +1149,7 @@ pub fn detail(conn: &Connection, request: &DetailRequest) -> Result<DetailReply,
     );
     let mut items = BTreeMap::new();
     visit(conn, &page, index, values, |event| {
-        items.insert((event.time, event.id), event.into_detail_item());
+        items.insert((event.time, event.id), event.into_detail_item(None));
         Ok(())
     })?;
     let more = items.len() > n;

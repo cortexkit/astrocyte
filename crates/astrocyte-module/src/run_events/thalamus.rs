@@ -217,4 +217,26 @@ mod tests {
             assert_eq!(result.err(), Some(reason));
         }
     }
+
+    #[test]
+    fn turn_ended_accepts_and_preserves_chat_and_message_references() {
+        const KEY: &str = "bind:turn_ended:2";
+        const BODY: &str = r#"{"turn_id":"turn","session_ref":"bind","scope":{"epoch":7},"harness":"pi","seq":2,"at_ms":1000,"session":"chat","start_message":"fc101000","first_reply":"fc101001"}"#;
+        let digest = ContentDigest::of_bytes(BODY.as_bytes());
+        let reply = json!({"result": {
+            "event_key": KEY, "event_name": "turn_ended", "body": BODY, "digest": digest.to_string()
+        }});
+        let turn = decode_reply(
+            reply.to_string().as_bytes(),
+            TurnClaim {
+                key: KEY,
+                digest,
+                session_ref: "bind",
+                seq: 2,
+            },
+            Kind::Ended,
+        )
+        .unwrap();
+        assert_eq!(turn.event().body, BODY.as_bytes());
+    }
 }

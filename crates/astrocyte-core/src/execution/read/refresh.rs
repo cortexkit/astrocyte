@@ -172,7 +172,9 @@ pub fn rows(
                     &candidate.identity,
                     Some((range.bounds(), &figures.allocation)),
                 )?;
-                reply.rows.push(candidate.render(conn, computer, values)?);
+                reply
+                    .rows
+                    .push(candidate.render(conn, computer, values, false)?);
                 continue;
             }
             let (kind, id) = requested.identity.storage_parts();

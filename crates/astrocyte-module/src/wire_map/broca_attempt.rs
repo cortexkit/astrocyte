@@ -16,6 +16,7 @@ pub(crate) struct WireModelAttempt {
     step_id: u64,
     attempt: u64,
     attempt_id: String,
+    reply_mid: Option<String>,
     outcome: String,
     http_status: Option<u16>,
     provider: String,
@@ -190,7 +191,10 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
                 charge_basis_mapping_version: wire.charge_basis_mapping_version,
                 charge_basis_overrides: wire.charge_basis_overrides.clone(),
                 measurements,
-                step_detail: Default::default(),
+                step_detail: astrocyte_core::ingest::StepDetail {
+                    message_id: wire.reply_mid.clone(),
+                    ..Default::default()
+                },
             },
             served_service_tier,
             mode,

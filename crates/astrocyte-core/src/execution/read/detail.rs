@@ -76,7 +76,7 @@ pub fn detail(
         &candidate.identity,
         bounds.zip(allocation.as_ref()),
     )?;
-    let row = candidate.render(conn, computer, values)?;
+    let row = candidate.render(conn, computer, values, true)?;
 
     let mut page: Vec<_> = atoms::call_times(conn, &request.key.identity)?
         .into_iter()

@@ -561,7 +561,7 @@ fn page_from_snapshot(snapshot: Snapshot, path: &Path) -> Result<ExportPage, Pul
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::refresher::{drain_once, run_iteration, Producer};
     use crate::state::{test_state, SharedState};
@@ -569,7 +569,7 @@ mod tests {
     use tempfile::TempDir;
 
     /// `export_meta` and `export_facts` exactly as BROCA declares them.
-    fn create_store(path: &Path, instance: &str, epoch: i64) {
+    pub(crate) fn create_store(path: &Path, instance: &str, epoch: i64) {
         let connection = Connection::open(path).unwrap();
         connection
             .execute_batch(
@@ -683,7 +683,7 @@ mod tests {
     }
 
     /// Insert one row with the given segment JSON, as [`add_fact`] does.
-    fn add_segment(path: &Path, export_seq: i64, fact_id: &str, segment_json: &str) {
+    pub(crate) fn add_segment(path: &Path, export_seq: i64, fact_id: &str, segment_json: &str) {
         let mut connection = Connection::open(path).unwrap();
         let tx = connection.transaction().unwrap();
         tx.execute(
@@ -700,7 +700,7 @@ mod tests {
         tx.commit().unwrap();
     }
 
-    fn source(path: &Path) -> BrocaSource {
+    pub(crate) fn source(path: &Path) -> BrocaSource {
         BrocaSource::at(path, Arc::new(AtomicBool::new(false)))
     }
 
