@@ -635,8 +635,9 @@ Reads never write. A refusal on a read is one of the codes below.
   and `disagrees` (true when the bases differ). Sources are `setting`,
   `plan:<provider>/<tier>`, `pair`, or `none`. Only new calls with a provider and
   sign-in method have decisions. A setting wins. Otherwise the Tracker uses the
-  plan fact in force at the call's occurrence time, then the sign-in pair fact
-  in force at that time, or unknown if neither exists. Both come from the dated
+  plan fact for the paying login's vault plan in force at the call's occurrence
+  time, then the sign-in pair fact in force at that time, or unknown if neither
+  exists. Hand-recorded plans are not consulted. Both facts come from the dated
   timelines in `plan.prices`; the basis on a price row is not used. Undated calls
   use no catalog fact. The comparison does not feed pricing or change ledger coverage.
 - `spend.ledger.coverage`: `set_aside_by_source`, `skipped_local_by_source`, `events_total`,

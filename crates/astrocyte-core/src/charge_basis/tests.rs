@@ -180,19 +180,33 @@ fn charge_basis_prefers_the_resolved_credential_for_sign_in_method() {
 }
 
 #[test]
-fn charge_basis_reuses_coverage_plan_lookup_for_account_and_paying_credential() {
+fn charge_basis_reads_the_paying_logins_vault_plan_not_a_hand_plan() {
     let facts = fixture();
     let mut conn = crate::test_support::conn();
     let tx = conn.transaction().unwrap();
-    tx.execute_batch(
+    // Live hand plans carry the operator's own name (`max-20x`), and they take
+    // precedence over vault plans for fees. Each login below has one, so the
+    // decision must come from the vault plan history instead. The newest
+    // vault row that has started wins, and a row not yet started is ignored.
+    tx.execute_batch(&format!(
         "INSERT INTO account_subscription(account_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms,operator)
-             VALUES ('paying-account','openai','openai/plus',2000,'USD',2,'month',1,'vault');
+             VALUES ('paying-account','openai','plus by hand',2000,'USD',2,'month',1,NULL);
          INSERT INTO credential_subscription(credential_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms,operator)
-             VALUES ('oauth:openai:other','openai','openai/unlisted',2000,'USD',2,'month',1,'vault'),
-                    ('oauth:openai:paying-login','openai','openai/plus',2000,'USD',2,'month',1,'vault');",
-    ).unwrap();
+             VALUES ('oauth:openai:paying-login','openai','plus by hand',2000,'USD',2,'month',1,NULL);
+         INSERT INTO vault_plan_history(credential_id,provider,account_id,plan_tier,plan_key,source,effective_from_ms,observed_at_ms)
+             VALUES ('oauth:openai:account-login','openai','paying-account','unlisted','openai/unlisted','detected',1,1),
+                    ('oauth:openai:account-login','openai','paying-account','plus','openai/plus','detected',2,2),
+                    ('oauth:openai:paying-login','openai',NULL,'plus','openai/plus','operator',1,1),
+                    ('oauth:openai:paying-login','openai',NULL,'unlisted','openai/unlisted','detected',{later},{later});",
+        later = TRANSITION + 1,
+    ))
+    .unwrap();
     for (reference, payer, account_ref) in [
-        ("account-call", "oauth:openai:other", Some("paying-account")),
+        (
+            "account-call",
+            "oauth:openai:account-login",
+            Some("paying-account"),
+        ),
         ("credential-call", "oauth:openai:paying-login", None),
     ] {
         let event = serde_json::from_value(serde_json::json!({

@@ -3,11 +3,10 @@
 use std::collections::BTreeMap;
 
 use fusiform_protocol::{ChargeAuthMethod, PlanPricesResponse};
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 
 use crate::fact::ChargeBasis;
 use crate::ingest::{EventRecordOutcome, EventRecordRequest, RecordDisposition};
-use crate::subscription::{self, SubscriptionError};
 
 mod comparison;
 pub use comparison::{compare, CompareRequest, CompareRow};
@@ -171,6 +170,29 @@ pub fn decide<'a>(
     }
 }
 
+/// The paying login's vault plan key in force when the call occurred: the
+/// newest recorded row for the credential that has started by then, as the
+/// vault plan reconciler reads it. A hand-recorded plan is not consulted. It can
+/// take precedence for plan fees, but its name is the operator's own text, not
+/// a Model Catalog tier, so it cannot select a catalog fact.
+fn vault_plan_key(
+    tx: &Transaction<'_>,
+    credential: &str,
+    provider: &str,
+    at_ms: i64,
+) -> rusqlite::Result<Option<String>> {
+    let row: Option<(Option<String>, Option<String>)> = tx
+        .prepare_cached(
+            "SELECT provider,plan_key FROM vault_plan_history INDEXED BY vault_plan_credential_latest
+              WHERE credential_id=?1 AND effective_from_ms<=?2 ORDER BY history_id DESC LIMIT 1",
+        )?
+        .query_row(params![credential, at_ms], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    Ok(row.and_then(|(plan_provider, key)| {
+        key.filter(|_| plan_provider.as_deref() == Some(provider))
+    }))
+}
+
 fn paying_credential(event: &EventRecordRequest) -> Option<&str> {
     event
         .resolved_credential
@@ -201,32 +223,23 @@ pub fn record_shadow_in_tx(
     if outcome.disposition != RecordDisposition::Recorded || method.is_empty() {
         return Ok(());
     }
-    let plan = if let (None, Some(_), Some(at)) = (setting, facts, event.occurred_at_ms) {
-        // Coverage uses the time the call occurred, with no fallback for an
-        // undated event. Use its account and paying-credential lookup too.
-        subscription::covering_plan(
-            tx,
-            provider,
-            event.account_ref.as_deref(),
-            paying_credential(event),
-            at,
-        )
-        .map_err(|error| match error {
-            SubscriptionError::Store(error) => error,
-            other => rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
-                other.message(),
-            ))),
-        })?
-        .map(|(_, plan)| plan)
-    } else {
-        None
+    let plan_key = match (
+        setting,
+        facts,
+        event.occurred_at_ms,
+        paying_credential(event),
+    ) {
+        // Use the time the call occurred, with no fallback for an undated event.
+        (None, Some(_), Some(at), Some(credential)) => {
+            vault_plan_key(tx, credential, provider, at)?
+        }
+        _ => None,
     };
-    let plan = plan.as_ref().and_then(|plan| {
-        // The vault ledger stores a provider-qualified plan key, not the
-        // vendor's raw tier string. Never borrow a different provider's fact.
-        plan.plan_name
-            .split_once('/')
-            .filter(|(provider, tier)| *provider == plan.provider && !tier.is_empty())
+    let plan = plan_key.as_deref().and_then(|key| {
+        // The key is provider-qualified (`anthropic/max_20x`). Never borrow a
+        // different provider's fact.
+        key.split_once('/')
+            .filter(|(plan_provider, tier)| *plan_provider == provider && !tier.is_empty())
     });
     let decision = decide(
         setting,
