@@ -507,6 +507,7 @@ async fn media_rules_decline_replays_and_an_ordinary_card_stays_pending_when_med
     cards::tests::deny_once(&state, ask["card_id"].as_str().unwrap(), NOW).await;
     let mut declined = ask.clone();
     declined["decision"] = json!("declined");
+    declined["approval"] = json!({"elicitation_id":"el_1"});
     assert_eq!(verdict(&state, ask_terms.clone(), NOW), declined);
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();

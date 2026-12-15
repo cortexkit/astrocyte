@@ -8,7 +8,8 @@ use astrocyte_core::budget_holds::{
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use astrocyte_core::verdict::project_spend;
 use cortexkit_role_budget::{
-    Period, Scope as WireScope, SpendLimit, Verdict, VerdictRequest, MAX_NANOS,
+    is_wire_id, ApprovalCard, Period, Scope as WireScope, SpendLimit, Verdict, VerdictReply,
+    VerdictRequest, MAX_NANOS,
 };
 
 use super::{
@@ -38,7 +39,7 @@ impl SharedState {
         mut request: VerdictRequest,
         spender_module: &str,
         now: i64,
-    ) -> VerdictResult {
+    ) -> Result<VerdictReply, (String, String)> {
         let mut terms = media::request_terms(&request);
         if let Some(terms) = terms
             .as_mut()
@@ -81,7 +82,7 @@ impl SharedState {
             ) {
                 return Err(malformed(field));
             }
-            return Ok(granted(hold));
+            return Ok(VerdictReply::new(granted(hold)));
         }
         if let Some(card) = published.ledger.active_card(&request.request_id) {
             media::saved_card_media(card).map_err(|error| internal(error.into()))?;
@@ -97,13 +98,31 @@ impl SharedState {
         if let Some(maximum) = terms.as_ref().and_then(|terms| terms.max_cost_nanos) {
             request.est_cost_nanos = maximum;
         }
-        match terms {
+        let verdict = match terms {
             Some(terms) if terms.alfonso_kind().is_some() => {
                 published.media_verdict(settings, request, terms, spender_module, now)
             }
             terms => published
                 .verdict(settings, request, terms, spender_module, now)
                 .map_err(internal),
+        }?;
+        let card_id = match &verdict {
+            Verdict::Pending { card_id, .. }
+            | Verdict::Ask { card_id, .. }
+            | Verdict::Declined { card_id, .. } => card_id,
+            _ => return Ok(VerdictReply::new(verdict)),
+        };
+        let approval = published
+            .ledger
+            .cards()
+            .get(card_id)
+            .and_then(|card| card.elicitation_id.as_deref())
+            .filter(|id| is_wire_id(id));
+        let reply = VerdictReply::new(verdict);
+        if let Some(id) = approval {
+            Ok(reply.with_approval(ApprovalCard::new(id)))
+        } else {
+            Ok(reply)
         }
     }
 

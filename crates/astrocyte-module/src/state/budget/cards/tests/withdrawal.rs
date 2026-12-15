@@ -33,9 +33,7 @@ async fn withdraw(state: &SharedState, peer: &impl ConsentPeer, id: &str, spende
 }
 
 async fn file(state: &SharedState, peer: &Fake) {
-    assert!(state.flush_budget_mirror().unwrap());
-    tick(state, peer, NOW).await;
-    assert!(state.flush_budget_mirror().unwrap());
+    flush_and_file(state, peer, NOW).await;
 }
 
 #[tokio::test]
@@ -45,10 +43,22 @@ async fn budget_card_wait_reasks_keep_the_open_card_without_writes_or_peer_calls
     let peer = Fake::default();
     let params = search("example-search");
     let pending = ask(&state, &params, NOW);
+    let id = pending_id(&pending);
+    assert!(pending.get("approval").is_none());
     file(&state, &peer).await;
-    let before = peer.0.lock().unwrap().calls.clone();
+    state.reload_budget().unwrap();
+    let (before, elicitation_id) = {
+        let rows = peer.0.lock().unwrap();
+        (
+            rows.calls.clone(),
+            rows.records[id]["elicitation_id"].clone(),
+        )
+    };
+    assert_eq!(elicitation_id, "el_1");
+    let mut filed = pending.clone();
+    filed["approval"] = json!({"elicitation_id":elicitation_id});
     for now in [NOW + 2_000, NOW + 4_000, NOW + 180_000] {
-        assert_eq!(ask(&state, &params, now), pending);
+        assert_eq!(ask(&state, &params, now), filed);
         assert!(!state.flush_budget_mirror().unwrap());
     }
     let rows = peer.0.lock().unwrap();
@@ -156,6 +166,7 @@ async fn budget_card_wait_poller_retires_a_withdrawn_card_without_latching_a_ref
     state.reload_budget().unwrap();
     let fresh = ask(&state, &params, NOW + 12_000);
     assert_ne!(pending_id(&fresh), pending_id(&pending));
+    assert!(fresh.get("approval").is_none());
 }
 
 #[tokio::test]

@@ -1601,6 +1601,16 @@ connector calls included, ask the plain question, because those spenders don't
 wait on a card. A retry while
 the card is open does not file it again or change its content.
 
+`card_id` is the Spending Tracker's own ID and stays the same while the card
+is open. The Tracker files the card with Approvals after replying. A `pending`,
+`ask` or `declined` verdict for a filed card also includes
+`"approval":{"elicitation_id":"el_2842"}`. Before filing, `approval` is
+absent, not `null`; it is never included on `allow` or `refuse`. To learn the
+Approvals ID, repeat with the same `request_id` no more than once every two
+seconds while waiting. Link to the person's card using `approval.elicitation_id`,
+not `card_id`, and don't send a link until `approval` is present. See the
+[served examples](../crates/astrocyte-module/test-vectors/budget-approval-v1/README.md).
+
 For `kind: "media"`, optional `media` describes what is being made:
 `kind` (`image`, `video`, `speech`, `transcription` or `music`), `use`
 (`alfonso` or `stack`), `provider` and `model` (each 1–256 Unicode scalar

@@ -1,0 +1,34 @@
+{
+  "reply": {
+    "result": {
+      "approval": {
+        "elicitation_id": "el_2"
+      },
+      "card_id": "example-media-card",
+      "decision": "ask",
+      "rule": {
+        "covers": "media",
+        "default": true,
+        "mode": "ask",
+        "scope": "overall"
+      }
+    }
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "agent_id": "example-agent",
+      "est_cost_nanos": 1000000000,
+      "kind": "media",
+      "media": {
+        "kind": "video",
+        "model": "example-model",
+        "output": "one short video",
+        "provider": "example-provider",
+        "use": "alfonso"
+      },
+      "request_id": "example-video"
+    }
+  },
+  "spender_principal": "example-spender"
+}

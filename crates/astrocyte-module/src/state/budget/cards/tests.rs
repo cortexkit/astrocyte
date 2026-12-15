@@ -6,6 +6,7 @@ use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
 use crate::state::{leased_test_state, test_state};
 use astrocyte_core::budget_holds::{store, RequestTerms};
 
+mod approval_vectors;
 mod withdrawal;
 
 const FIRST_OF_MONTH: i64 = 1_767_225_600_000;
@@ -62,6 +63,12 @@ async fn tick(state: &SharedState, peer: &Fake, now: i64) {
             now,
         )
         .await;
+}
+
+async fn flush_and_file(state: &SharedState, peer: &Fake, now: i64) {
+    assert!(state.flush_budget_mirror().unwrap());
+    tick(state, peer, now).await;
+    assert!(state.flush_budget_mirror().unwrap());
 }
 
 pub(in crate::state::budget) async fn approve_once(state: &SharedState, id: &str, now: i64) {
@@ -369,6 +376,7 @@ async fn budget_card_persists_before_filing_and_recovers_after_restart_before_se
     retry["credential_id"] = json!("different");
     let allowed = verdict(&state, retry, late);
     assert_eq!(allowed["decision"], "allow");
+    assert!(allowed.get("approval").is_none());
     assert_eq!(allowed["hold_expires_at_ms"], late + 30 * 60_000);
     state.with_budget_ledger(|ledger, _, _| {
         let hold = ledger.holds.by_increment("over").unwrap();
@@ -416,14 +424,15 @@ async fn budget_card_resends_unknown_pending_with_same_id_and_recovers_unknown_a
         assert_eq!(rows.filings[before]["dedup_key"], id);
         if answer_before_retry {
             assert_eq!(rows.filings.len(), before + 1);
-            assert_eq!(
-                verdict(&state, request(request_id, 2, None), now)["decision"],
-                "refuse"
-            );
+            let refused = verdict(&state, request(request_id, 2, None), now);
+            assert_eq!(refused["decision"], "refuse");
+            assert!(refused.get("approval").is_none());
         } else {
             assert_eq!(rows.filings.len(), before + 2);
             assert_eq!(rows.filings[before], rows.filings[before + 1]);
-            assert_eq!(verdict(&state, request(request_id, 2, None), now), pending);
+            let mut filed = pending.clone();
+            filed["approval"] = json!({"elicitation_id":rows.records[id]["elicitation_id"]});
+            assert_eq!(verdict(&state, request(request_id, 2, None), now), filed);
         }
     }
 }
@@ -449,10 +458,9 @@ async fn budget_card_denial_dismissal_expiry_and_missing_presence_refuse_after_r
         tick(&state, &peer, now).await;
         assert!(state.flush_budget_mirror().unwrap());
         state.reload_budget().unwrap();
-        assert_eq!(
-            verdict(&state, request(id, 2, None), now)["decision"],
-            "refuse"
-        );
+        let refused = verdict(&state, request(id, 2, None), now);
+        assert_eq!(refused["decision"], "refuse");
+        assert!(refused.get("approval").is_none());
         state.with_budget_ledger(|ledger, _, _| {
             assert_eq!(ledger.cards()[card].state, stored_status);
             assert!(ledger.holds.by_increment(id).is_none());
@@ -482,13 +490,16 @@ async fn budget_card_challenge_changes_and_release_ignore_late_answers() {
     limits(&state, 10, 1);
     let second = verdict(&state, increment.clone(), now);
     assert_eq!(second["limit"]["period"], "month");
+    assert!(second.get("approval").is_none());
     let month = pending_id(&second);
     assert_ne!(day, month);
     peer.answer(day, "answered", Some(ALLOW), true);
     assert!(state.flush_budget_mirror().unwrap());
     tick(&state, &peer, now).await;
     assert!(state.flush_budget_mirror().unwrap());
-    assert_eq!(verdict(&state, increment.clone(), now), second);
+    let mut filed = second.clone();
+    filed["approval"] = json!({"elicitation_id":"el_2"});
+    assert_eq!(verdict(&state, increment.clone(), now), filed);
 
     peer.answer(month, "answered", Some(DENY), false);
     tick(&state, &peer, now).await;
