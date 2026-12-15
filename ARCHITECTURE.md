@@ -46,7 +46,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 99; an older
+5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 100; an older
 binary refuses a newer store. Immutable-table triggers reject rewrites even
 through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
 [data model](docs/data-model.md#tables) describes the tables.
@@ -119,6 +119,7 @@ For new calls with provider and sign-in method, the Tracker records the charge
 basis from this computer's setting row, then the login's plan fact, then the
 pair fact, or unknown. With no setting, the producer's basis stands until the
 Tracker loads catalog facts. Calls missing either identifier keep the producer's basis.
+Startup restores cached catalog facts before intake.
 
 Pricing uses dated catalog rates and records the fact or refusal. Reasoning
 uses the output rate only when the catalog allows it and no variant is selected.

@@ -14,7 +14,10 @@ fn charge_basis_decision_rename_keeps_rows_triggers_and_pre_switch_basis() {
           FROM usage_event WHERE event_id='old-b';"
     )).unwrap();
 
-    assert_eq!(migrate_store(&store).unwrap().recorded, 99);
+    assert_eq!(
+        migrate_store(&store).unwrap().recorded,
+        MIGRATIONS.last().unwrap().version
+    );
     assert_eq!(migrate_store(&store).unwrap().applied, 0);
     store.with_conn(|conn| {
         conn.pragma_update(None, "recursive_triggers", false)?;

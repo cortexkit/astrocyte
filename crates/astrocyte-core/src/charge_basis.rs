@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 
 use fusiform_protocol::{ChargeAuthMethod, PlanPricesResponse};
 use rusqlite::{params, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
 
 use crate::fact::ChargeBasis;
 use crate::ingest::EventRecordRequest;
 
+mod cache;
 mod comparison;
 pub use comparison::{compare, CompareRequest, CompareRow};
 
@@ -16,7 +18,7 @@ mod tests;
 
 const MAX_CATALOG_FACTS: usize = 8_192;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 struct Entry {
     from_ms: i64,
     until_ms: Option<i64>,
@@ -25,7 +27,7 @@ struct Entry {
 
 type Timelines = BTreeMap<String, BTreeMap<String, Vec<Entry>>>;
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 pub struct ChargeBasisFacts {
     pairs: Timelines,
     plans: Timelines,

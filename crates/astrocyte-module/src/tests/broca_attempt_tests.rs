@@ -972,7 +972,7 @@ fn charge_basis_model_runner_uses_producer_only_until_catalog_facts_are_loaded()
     create_store(&path, "no-catalog", 1);
     let mut fact = sample_rows(LEGACY).pop().unwrap();
     append_values(&path, &[fact.clone()]);
-    let state = test_state();
+    let state = crate::state::leased_test_state(&directory);
     assert!(state.charge_basis_cache().snapshot().is_none());
     assert_eq!(drain(&state, &path).events_recorded, 1);
     price(&state, false, false);
@@ -984,9 +984,10 @@ fn charge_basis_model_runner_uses_producer_only_until_catalog_facts_are_loaded()
     reply.charge_basis.clear();
     reply.plan_charge_basis.clear();
     state
-        .charge_basis_cache()
-        .refresh(&ChargeBasisCatalog(reply), 1)
+        .refresh_charge_basis(&ChargeBasisCatalog(reply), 1)
         .unwrap();
+    drop(state);
+    let state = crate::state::leased_test_state(&directory);
     fact["fact_id"] = json!("second-call");
     add_segment(&path, 2, "second-call", &fact.to_string());
     assert_eq!(drain(&state, &path).events_recorded, 1);
@@ -1055,10 +1056,7 @@ fn charge_basis_model_runner_plan_prices_unknown_as_covered_and_replays_producer
     }).unwrap();
     let refresh = |reply, version| {
         let catalog = ChargeBasisCatalog(serde_json::from_value(reply).unwrap());
-        state
-            .charge_basis_cache()
-            .refresh(&catalog, version)
-            .unwrap();
+        state.refresh_charge_basis(&catalog, version).unwrap();
     };
     refresh(reply.clone(), 1);
     assert_eq!(drain(&state, &path).events_recorded, 1);

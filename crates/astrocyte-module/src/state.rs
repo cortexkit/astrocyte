@@ -343,6 +343,9 @@ impl SharedState {
             config,
             generation,
         );
+        state
+            .with_conn(|conn| state.charge_basis_cache().load(conn))
+            .map_err(|error| format!("hydrate charge-basis cache: {error}"))?;
         state.reload_budget()?;
         state.refresh_projection()?;
         Ok(state)

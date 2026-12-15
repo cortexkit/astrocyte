@@ -545,7 +545,7 @@ pub(super) fn catalog_rates_tick(
     backoff.catalog_seen(version);
     let result = rate_era_refresh(state, version, backoff);
     if let Some(source) = plan_prices {
-        if let Err(error) = state.charge_basis_cache().refresh(source, version) {
+        if let Err(error) = state.refresh_charge_basis(source, version) {
             tracing::warn!(target: "charge_basis", %error, "charge-basis facts refresh deferred");
         }
     }

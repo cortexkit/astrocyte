@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 99.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 100.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -16,6 +16,7 @@ copies that timeout without running the table-creating probes.
 |---|---|---|
 | `usage_event` | Each row records one usage event per producer reference and lineage, its admission selection (`auth_selection`), the paying credential (`resolved_credential`) when reported, and its pricing projection. | insert; three projection columns, see below |
 | `charge_basis_decision` | Stores the original producer basis, the Tracker's intake decision, the sign-in method and the decision's source. Redelivery compares against the producer basis. Pricing reads the call's basis in `usage_event`, and corrections do not change this evidence. Migration 99 renames the table without changing existing rows. | insert only, once per decided event |
+| `charge_basis_cache` | Stores the last good pair and plan timelines, their catalog `rates_version`, and the UTC millisecond when the reply was read. Migration 100 leaves the table empty until a successful read. | one row, replaced only on a successful refresh |
 | `budget_event_stamp` | Each row keeps the request id and owner fields supplied with a pushed event, separate from the recorded facts. | insert only, once per stamped event |
 | `budget_event_link` | Each row links a usage event to its budget request and carries the matched hold's agent, project and sign-in IDs independently of the hold row. | insert once per linked event; prunable |
 | `budget_hold` | Each row identifies a hold by budget request and records its placement owner, sign-in and timing. | derived; updated and pruned |
@@ -527,11 +528,13 @@ When a new call names a provider and sign-in method, the Tracker stores its
 decision in `usage_event.charge_basis`. The first available value wins: this
 computer's setting row, the paying login's dated catalog plan fact, the dated
 catalog fact for the provider and sign-in pair, then `unknown`. A call without
-either identifier keeps the supplied basis. If there is no setting row and the
-Tracker hasn't loaded catalog facts since start, the producer's basis stands
-and the decision source is `producer`. Settings and catalog changes do not
-re-decide or reprice existing calls. Calls recorded before migration 99 retain
-their stored basis, even if a diagnostic decision row disagrees.
+either identifier keeps the supplied basis. At startup the Tracker loads cached
+catalog facts before intake starts. If there is no setting row and the store
+has never cached a successful read, the producer's basis stands and the decision
+source is `producer`. A successful reply with no applicable fact gives `unknown`,
+even after a restart. A failed refresh keeps the last good copy. Settings and
+catalog changes do not re-decide or reprice existing calls. Calls recorded before
+migration 99 retain their stored basis, even if a diagnostic decision row disagrees.
 
 `charge_basis` is one of:
 
