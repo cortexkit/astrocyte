@@ -15,6 +15,7 @@ mod thalamus_references;
 mod v2;
 mod v2_1;
 mod v2_3;
+mod v2_4;
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/usage-runs-v1");
 const SESSION: &str = "ses_SyntheticRuns7pUwcjKtrYmEu0ILcUmY92";

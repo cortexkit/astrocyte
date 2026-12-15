@@ -19,17 +19,17 @@ const HEAD_RUN: &str = "run_000000000000000000000001";
 const HEAD_HEADER: &str = "sample-head-header";
 const PI_SESSION: &str = "sample-pi-chat";
 
-fn detail(state: &SharedState, key: Value) -> Value {
+pub(super) fn detail(state: &SharedState, key: Value) -> Value {
     let reply = read(state, ops::OP_RUNS_DETAIL, json!({"v":2,"key":key}));
     assert_eq!(reply["result"]["row"]["key"], key, "{reply}");
     reply
 }
 
-fn locator(reply: &Value) -> &Value {
+pub(super) fn locator(reply: &Value) -> &Value {
     &reply["result"]["row"]["transcript"]
 }
 
-fn broca_start(
+pub(super) fn broca_start(
     state: &SharedState,
     run_id: &str,
     session: Option<&str>,
@@ -68,21 +68,24 @@ fn record_lifecycle(state: &SharedState, event: RunEvent<'_>) {
         .unwrap();
 }
 
-fn head_attempts(state: &SharedState) {
+pub(super) type SampleAttempt<'a> = (i64, u64, u64, i64, Option<&'a str>);
+
+pub(super) fn record_attempts(
+    state: &SharedState,
+    run_id: &str,
+    chat_session: &str,
+    attempts: &[SampleAttempt<'_>],
+) {
     use broca_source::tests::{add_segment, create_store, source};
 
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("run-index.db");
     create_store(&path, "sample-broca", 1);
-    for (seq, step, attempt, time, reply_mid) in [
-        (1, 1, 1, 91, None),
-        (2, 1, 2, 95, Some("mid_000000000000000000000002")),
-        (3, 2, 1, 90, Some("mid_000000000000000000000003")),
-    ] {
+    for &(seq, step, attempt, time, reply_mid) in attempts {
         let fact_id = format!("{seq:064x}");
         let mut body = json!({
-            "kind":"model_attempt","fact_id":fact_id,"run_id":HEAD_RUN,
-            "session":{"harness":"broca","session":"sample-head-chat"},
+            "kind":"model_attempt","fact_id":fact_id,"run_id":run_id,
+            "session":{"harness":"broca","session":chat_session},
             "step_id":step,"attempt":attempt,"attempt_id":format!("attempt-{seq}"),
             "outcome":if reply_mid.is_some() { "complete" } else { "http_error" },
             "http_status":if reply_mid.is_some() { 200 } else { 503 },
@@ -110,18 +113,24 @@ fn head_attempts(state: &SharedState) {
         NOW,
     )
     .unwrap();
-    assert_eq!(result.events_recorded, 3);
+    assert_eq!(result.events_recorded, attempts.len());
     state
         .ordered_write(|tx| Ok(((), execution::drain_batch(tx)? != 0)))
         .unwrap();
 }
 
-fn turn_end(state: &SharedState, harness: &str, turn: &str, extra: Value) {
+pub(super) fn turn_end(
+    state: &SharedState,
+    harness: &str,
+    turn: &str,
+    outcome: &str,
+    extra: Value,
+) {
     let bind = format!("bind-{harness}");
     let event_key = format!("{bind}:turn_ended:1");
     let mut body = json!({
         "turn_id":turn,"session_ref":bind,"scope":{"epoch":1},"harness":harness,
-        "seq":1,"at_ms":100,"ended_at_ms":100,"outcome":"completed",
+        "seq":1,"at_ms":100,"ended_at_ms":100,"outcome":outcome,
     });
     body.as_object_mut()
         .unwrap()
@@ -140,14 +149,20 @@ fn turn_end(state: &SharedState, harness: &str, turn: &str, extra: Value) {
             epoch: Some("1"),
             seq: Some(1),
             at_ms: 100,
-            terminal: Some("completed"),
-            error_class: None,
+            terminal: Some(outcome),
+            error_class: body["error_class"].as_str(),
             body: body.to_string().as_bytes(),
         },
     );
 }
 
-fn linked_call(state: &SharedState, producer: &str, host: &str, turn: &str, mid: Option<&str>) {
+pub(super) fn linked_call(
+    state: &SharedState,
+    producer: &str,
+    host: &str,
+    turn: &str,
+    mid: Option<&str>,
+) {
     let attempt = format!("{turn}:payer");
     let host_run = format!("{turn}:host-run");
     let mut request: EventRecordRequest = serde_json::from_value(json!({
@@ -175,7 +190,7 @@ fn linked_call(state: &SharedState, producer: &str, host: &str, turn: &str, mid:
     }).unwrap();
 }
 
-fn turn_key(turn_id: &str) -> Value {
+pub(super) fn turn_key(turn_id: &str) -> Value {
     key("run", json!({"runner":"thalamus","turn_id":turn_id}))
 }
 
@@ -203,6 +218,7 @@ fn thalamus_cases(state: &SharedState, vectors: &mut Vectors) -> Value {
             state,
             harness,
             &turn,
+            "completed",
             json!({"session":session,"start_message":start,"first_reply":first_reply}),
         );
         linked_call(state, producer, session, &turn, Some(first_reply));
@@ -234,7 +250,16 @@ fn head_case(state: &SharedState, vectors: &mut Vectors) -> Value {
             "session":"sample-head-chat","start_mid":"mid_000000000000000000000001",
         }),
     );
-    head_attempts(state);
+    record_attempts(
+        state,
+        HEAD_RUN,
+        "sample-head-chat",
+        &[
+            (1, 1, 1, 91, None),
+            (2, 1, 2, 95, Some("mid_000000000000000000000002")),
+            (3, 2, 1, 90, Some("mid_000000000000000000000003")),
+        ],
+    );
     let reply = detail(state, broca_key(HEAD_RUN));
     assert_eq!(
         locator(&reply),
@@ -357,14 +382,18 @@ fn job_case(state: &SharedState, vectors: &mut Vectors, head: Value, pi: Value) 
     save(vectors, "detail-job.json", &reply);
 }
 
+pub(super) fn record_cases(vectors: &mut Vectors) {
+    let state = fixture();
+    let pi = thalamus_cases(&state, vectors);
+    let head = head_case(&state, vectors);
+    partial_cases(&state, vectors);
+    job_case(&state, vectors, head, pi);
+}
+
 #[test]
 fn runs_v2_vectors_v2_3_match_real_dispatch_and_sha256sums() {
-    let state = fixture();
     let mut vectors = Vectors::new("usage-runs-v2.3");
-    let pi = thalamus_cases(&state, &mut vectors);
-    let head = head_case(&state, &mut vectors);
-    partial_cases(&state, &mut vectors);
-    job_case(&state, &mut vectors, head, pi);
+    record_cases(&mut vectors);
     vectors.finish();
 }
 
