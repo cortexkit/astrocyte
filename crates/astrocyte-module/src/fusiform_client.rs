@@ -1336,6 +1336,10 @@ pub(crate) mod fixtures {
         fn answer(&self, body: &Value) -> (FrameType, Value) {
             let boundary = self.boundary;
             if body["name"] == OP_PLAN_PRICES {
+                // The fixture event pays with an Anthropic API key and states
+                // `metered_api`. The Tracker decides that pair the same way
+                // whether or not the refresher has read these facts yet, so
+                // tests don't depend on that timing.
                 return (
                     FrameType::Response,
                     json!({
@@ -1343,6 +1347,13 @@ pub(crate) mod fixtures {
                         "resolved_at_ms": self.resolved_at_ms,
                         "tier_vocabulary": "vendor",
                         "unit_policy": "fixture prices",
+                        "charge_basis": [{
+                            "provider_id": "anthropic",
+                            "auth_method": "apikey",
+                            "basis": "metered_api",
+                            "established_at_ms": 0,
+                            "source": {"ref": "fixture", "quote": "fixture"},
+                        }],
                     }),
                 );
             }
