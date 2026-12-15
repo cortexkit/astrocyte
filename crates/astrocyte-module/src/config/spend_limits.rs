@@ -3,6 +3,8 @@ use serde_json::Number;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+use astrocyte_core::budget_periods::BudgetTimezone;
+
 pub(crate) const MAX_LIMIT_USD: u32 = 1_000_000;
 const NANOS_PER_CENT: u32 = 10_000_000;
 const _: () = assert!(
@@ -176,6 +178,32 @@ fn media_rules<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<MediaRu
     Ok(rules)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+struct ConfiguredZone(BudgetTimezone);
+
+impl TryFrom<String> for ConfiguredZone {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        BudgetTimezone::from_iana(&name)
+            .map(Self)
+            .ok_or_else(|| format!("invalid spend limits time zone {name:?}"))
+    }
+}
+
+impl From<ConfiguredZone> for String {
+    fn from(zone: ConfiguredZone) -> Self {
+        zone.0.zone().name().into()
+    }
+}
+
+fn configured_zone<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<ConfiguredZone>, D::Error> {
+    ConfiguredZone::deserialize(input).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpendLimits {
@@ -197,6 +225,11 @@ pub struct SpendLimits {
     pub at_limit: AtLimit,
     #[serde(skip_serializing_if = "WhenUnreachable::is_default")]
     pub when_unreachable: WhenUnreachable,
+    #[serde(
+        deserialize_with = "configured_zone",
+        skip_serializing_if = "Option::is_none"
+    )]
+    time_zone: Option<ConfiguredZone>,
 }
 
 impl SpendLimits {
@@ -206,13 +239,16 @@ impl SpendLimits {
 
     pub(crate) fn fingerprint(&self) -> String {
         let mut value = serde_json::to_value(self).expect("spend limits serialize to JSON");
-        // Fleet peers compare ordinary limits only. Local media edits must not invalidate their totals.
-        value
-            .as_object_mut()
-            .expect("spend limits are an object")
-            .remove("media");
+        // The record carries the zone and media identities separately from ordinary limits.
+        let members = value.as_object_mut().expect("spend limits are an object");
+        members.remove("media");
+        members.remove("time_zone");
         value.sort_all_objects();
         let bytes = serde_json::to_vec(&value).expect("JSON values serialize to bytes");
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    pub(crate) fn configured_timezone(&self) -> Option<BudgetTimezone> {
+        self.time_zone.map(|zone| zone.0)
     }
 }

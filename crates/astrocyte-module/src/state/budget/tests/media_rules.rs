@@ -8,7 +8,9 @@ const PROJECT: &str = "example-project";
 const WORKSPACE: &str = "example-workspace";
 const DOLLAR: u64 = 1_000_000_000;
 
+mod fleet;
 mod vectors;
+pub(super) use fleet::shared_zone_samples;
 
 fn settings(state: &SharedState, limits: Value) {
     crate::managed_settings::apply(state, json!({"spend_limits": limits})).unwrap();
@@ -393,7 +395,7 @@ fn media_rules_once_counts_only_matched_alfonso_spend_since_creation_across_prun
         json!({"media":[allowance(8,NOW)],"overall":{"month_usd":100}}),
     );
     let future = NOW + 68 * 24 * 60 * 60 * 1_000;
-    state.reconcile_budget_inner(future, zone("UTC"), true);
+    state.reconcile_budget_inner(future, Some(zone("UTC")), true);
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();
     state.reconcile_budget_at(future, zone("UTC"));

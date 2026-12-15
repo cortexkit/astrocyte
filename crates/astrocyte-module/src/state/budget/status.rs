@@ -172,6 +172,7 @@ impl SharedState {
             local: &local,
             ledger: &published.ledger,
             fleet: &published.fleet,
+            time_zone: published.zone.zone().name(),
         };
         let alfonso = rows.row(
             &Scope::Alfonso(agent.clone()),
@@ -304,6 +305,7 @@ impl SharedState {
 
 impl Published {
     fn status(&self, settings: &SpendLimits, now: i64) -> Result<StatusBody, String> {
+        let time_zone = self.zone.zone().name();
         let periods = BudgetPeriods::at(now, self.zone.zone())
             .ok_or("could not resolve spend limit periods")?;
         let reservations = self
@@ -320,7 +322,7 @@ impl Published {
             .filter(|scope| {
                 reservations.contains_key(*scope) || local.month(scope) != WideSpend::default()
             })
-            .chain(self.fleet.scopes(periods))
+            .chain(self.fleet.scopes(periods, time_zone))
             .cloned()
             .collect();
         configured_scopes(settings, &mut scopes);
@@ -331,16 +333,17 @@ impl Published {
                 ledger: &self.ledger,
                 local: &local,
                 fleet: &self.fleet,
+                time_zone,
             }
             .row(key, caps, default)
         };
         let alfonso_default = EffectiveLimits::from(&settings.alfonso_default);
         let mut status = StatusBody {
-            time_zone: self.zone.zone().name(),
+            time_zone,
             at_limit: settings.at_limit,
             when_unreachable: settings.when_unreachable,
             synced_at_ms: self.fleet.synced_at_ms(),
-            computers: self.fleet.computers(settings, now).collect(),
+            computers: self.fleet.computers(settings, time_zone, now).collect(),
             overall: row(&Scope::Overall, Some(&settings.overall), None),
             alfonso_default,
             alfonso: BTreeMap::new(),
@@ -351,7 +354,7 @@ impl Published {
                 .iter()
                 .map(|rule| {
                     self.media_row(rule, periods, now)
-                        .map(|row| serde_json::json!(row))
+                        .map(|row| row.as_status())
                 })
                 .collect::<Result<Vec<_>, _>>()?,
             unresolved_unmatched_metered_calls: self.unresolved_unmatched_metered_calls,
@@ -386,6 +389,7 @@ struct RowSpend<'a> {
     ledger: &'a BudgetLedger,
     local: &'a LocalSpend<'a>,
     fleet: &'a FleetTotals,
+    time_zone: &'static str,
 }
 
 impl RowSpend<'_> {
@@ -408,7 +412,10 @@ impl RowSpend<'_> {
             if let Some(own) = self.fleet.own() {
                 by_computer.insert(own.clone(), totals);
             }
-            for (computer, spend) in self.fleet.contributions(key, &kind, periods) {
+            for (computer, spend) in self
+                .fleet
+                .contributions(key, &kind, periods, self.time_zone)
+            {
                 totals = totals.add(spend);
                 by_computer.insert(computer.clone(), spend);
             }

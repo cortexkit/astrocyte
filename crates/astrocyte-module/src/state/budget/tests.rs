@@ -22,6 +22,46 @@ mod mirror;
 mod verdict;
 
 #[test]
+fn budget_time_zone_is_live_optional_and_refuses_invalid_updates() {
+    let state = test_state();
+    let apply = |limits| crate::managed_settings::apply(&state, json!({"spend_limits": limits}));
+    let status = || state.read_budget_status(NOW).unwrap();
+    apply(json!({})).unwrap();
+    state.reconcile_budget_inner(NOW, None, false);
+    assert_eq!(
+        status()["time_zone"],
+        BudgetTimezone::system().zone().name()
+    );
+
+    apply(json!({"time_zone":"Europe/Madrid"})).unwrap();
+    state.reconcile_budget_inner(NOW, None, false);
+    assert_eq!(status()["time_zone"], "Europe/Madrid");
+    let periods = BudgetPeriods::at(NOW, zone("Europe/Madrid").zone()).unwrap();
+    assert_eq!(
+        status()["overall"]["day"]["resets_at_ms"],
+        periods.day.resets_at_ms
+    );
+    assert_eq!(
+        status()["overall"]["month"]["resets_at_ms"],
+        periods.month.resets_at_ms
+    );
+    assert!(state.0.budget.detail().is_none());
+    let generation = state.desired_generation();
+    let errors = apply(json!({"time_zone":"Mars/Olympus"})).unwrap_err();
+    assert!(!errors.is_empty());
+    assert_eq!(state.desired_generation(), generation);
+    assert_eq!(status()["time_zone"], "Europe/Madrid");
+    assert!(state.0.desired.read().unwrap().degraded.is_some());
+
+    apply(json!({})).unwrap();
+    state.reconcile_budget_inner(NOW, None, false);
+    assert_eq!(
+        status()["time_zone"],
+        BudgetTimezone::system().zone().name()
+    );
+}
+
+#[test]
 fn budget_reconciliation_publishes_priced_held_and_estimated_together() {
     use astrocyte_core::budget_holds::{store, HoldOwner, Increment, ReservationAmounts};
 

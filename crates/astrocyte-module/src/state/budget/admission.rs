@@ -371,7 +371,12 @@ impl Published {
                 _ => limit.reservation(own_before),
             };
             let projection = project_spend(priced, before, own, own_after);
-            let remote = self.fleet.counted(key, limit.wire_period(), totals.periods);
+            let remote = self.fleet.counted(
+                key,
+                limit.wire_period(),
+                totals.periods,
+                self.zone.zone().name(),
+            );
             let fleet_amount = |local: i128| local.checked_add(remote).and_then(wire_amount);
             let spent_wire = projection.before_nanos.and_then(fleet_amount);
             let first_spent = *first_spent.get_or_insert(spent_wire.unwrap_or(MAX_NANOS));
@@ -406,9 +411,12 @@ impl Published {
         }
         .as_status()
         .counted();
-        let remote = self
-            .fleet
-            .counted(&limit.scope, limit.wire_period(), periods);
+        let remote = self.fleet.counted(
+            &limit.scope,
+            limit.wire_period(),
+            periods,
+            self.zone.zone().name(),
+        );
         wire_amount(local.saturating_add(remote)).unwrap_or(MAX_NANOS)
     }
 

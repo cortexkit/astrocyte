@@ -33,7 +33,7 @@ fn body(id: &str, usage: &str) -> Value {
     body
 }
 
-fn samples() -> BTreeMap<&'static str, Value> {
+fn samples(include_peer: bool) -> BTreeMap<&'static str, Value> {
     let state = prepared_with_presence(true);
     let mut default = verdict(&state, body("example-default", "alfonso"), NOW);
     let default_card = card_sample(&state, &mut default);
@@ -46,6 +46,20 @@ fn samples() -> BTreeMap<&'static str, Value> {
 
     let sample = settings_sample();
     settings(&state, sample["spend_limits"].clone());
+    if include_peer {
+        use super::fleet::{computer, receive, OWN, PEER};
+        use subc_protocol::MachineId;
+        state.identify_budget_computer(Some(MachineId::parse(OWN).unwrap()));
+        let peer = computer(PEER);
+        settings(&peer, sample["spend_limits"].clone());
+        let spent = verdict(&peer, request("example-peer", "alfonso", 200_000_000), NOW);
+        assert!(spent["hold_id"].is_string());
+        let record = peer
+            .fleet_totals_record(NOW, Some("Workshop Desk".into()))
+            .unwrap()
+            .unwrap();
+        receive(&state, &serde_json::from_slice(&record).unwrap(), NOW);
+    }
     placement(&state, "example-placement", WORKSPACE, NOW);
     let mut allow = verdict(&state, body("example-allowed", "alfonso"), NOW);
     assert!(allow["hold_id"].is_string());
@@ -55,7 +69,11 @@ fn samples() -> BTreeMap<&'static str, Value> {
     let check = check(&state, Some(PROJECT), NOW);
     assert_eq!(
         check["media"]["video"]["limits"][0]["remaining_nanos"],
-        320_000_000
+        if include_peer {
+            120_000_000
+        } else {
+            320_000_000
+        }
     );
 
     let mut crossing = sample["spend_limits"].clone();
@@ -338,38 +356,89 @@ fn check_vectors_old_wording(dir: &std::path::Path, samples: &BTreeMap<&str, Val
     check_vectors(dir, None, &old, false);
 }
 
+fn strip_empty_breakdown(samples: &mut BTreeMap<&str, Value>) {
+    for (name, value) in samples {
+        if !name.ends_with("status.reply.json") {
+            continue;
+        }
+        for row in value["media"].as_array_mut().unwrap() {
+            if let Some(breakdown) = row.as_object_mut().unwrap().remove("by_computer") {
+                assert_eq!(breakdown, json!({}), "{name}");
+            }
+        }
+    }
+}
+
+fn assert_card_key_sets(old: &Value, current: &Value, location: &str) {
+    if let Some(old) = old.as_object() {
+        let current = current.as_object().unwrap();
+        assert!(old.keys().eq(current.keys()), "card key set at {location}");
+        for (key, value) in old {
+            assert_card_key_sets(value, &current[key], &format!("{location}/{key}"));
+        }
+    } else if let Some(old) = old.as_array() {
+        let current = current.as_array().unwrap();
+        assert_eq!(old.len(), current.len(), "card array at {location}");
+        for (index, (old, current)) in old.iter().zip(current).enumerate() {
+            assert_card_key_sets(old, current, &format!("{location}/{index}"));
+        }
+    }
+}
+
+#[test]
+fn media_fleet_card_scope_media_keeps_published_v1_5_key_sets() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/budget-media-v1.5");
+    let mut live = samples(true);
+    live.extend(additional_samples());
+    live.extend(scoped_limit_samples());
+    for (name, filing) in live
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(".card.json"))
+    {
+        let old: Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+        assert_card_key_sets(&old["scope"]["media"], &filing["scope"]["media"], name);
+    }
+}
+
 #[test]
 fn media_rules_vectors_match_the_served_replies_settings_and_cards() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
     let export = std::env::var_os("ASTROCYTE_WRITE_MEDIA_VECTORS").map(PathBuf::from);
-    let mut samples = samples();
-    let additional = additional_samples();
+    let mut local_samples = samples(false);
+    let mut additional = additional_samples();
     let scoped = scoped_limit_samples();
     if export.is_none() {
-        let mut old = without_since_ms(&v1_3_samples(&samples));
+        strip_empty_breakdown(&mut local_samples);
+        strip_empty_breakdown(&mut additional);
+        let mut old = without_since_ms(&v1_3_samples(&local_samples));
         check_vectors(&root.join("budget-media-v1"), None, &old, true);
         old.extend(without_since_ms(&v1_3_samples(&additional)));
         check_vectors_old_wording(&root.join("budget-media-v1.2"), &old);
         check_vectors_without_empty_media(&root.join("budget-media-v1.1"), &old);
         old.extend(without_since_ms(&v1_3_samples(&scoped)));
         check_vectors(&root.join("budget-media-v1.3"), None, &old, false);
-    }
-    samples.extend(additional);
-    samples.extend(scoped);
-    if export.is_none() {
+        local_samples.extend(additional);
+        local_samples.extend(scoped);
         check_vectors(
             &root.join("budget-media-v1.4"),
             None,
-            &without_since_ms(&samples),
+            &without_since_ms(&local_samples),
             false,
         );
-        check_vectors(&root.join("budget-media-v1.5"), None, &samples, false);
-    } else {
-        check_vectors(
-            &root.join("budget-media-v1.5"),
-            export.as_deref(),
-            &samples,
-            false,
-        );
+        check_vectors(&root.join("budget-media-v1.5"), None, &local_samples, false);
     }
+    let mut live = samples(true);
+    live.extend(additional_samples());
+    live.extend(scoped_limit_samples());
+    let (_, mismatch, _) = shared_zone_samples();
+    live.insert(
+        "status-zone-mismatch.reply.json",
+        json!({"result":mismatch}),
+    );
+    check_vectors(
+        &root.join("budget-media-v1.6"),
+        export.as_deref(),
+        &live,
+        false,
+    );
 }

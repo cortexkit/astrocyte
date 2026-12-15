@@ -1,0 +1,188 @@
+{
+  "result": {
+    "alfonso": {
+      "example-agent": {
+        "day": {
+          "by_computer": {
+            "00000000000000000000000000000001": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "priced_nanos": 0
+            },
+            "00000000000000000000000000000002": {
+              "estimated_nanos": 0,
+              "held_nanos": 0,
+              "priced_nanos": 0
+            }
+          },
+          "estimated_nanos": 0,
+          "held_nanos": 2000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1767394800000,
+          "source": "none"
+        },
+        "month": {
+          "by_computer": {
+            "00000000000000000000000000000001": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "priced_nanos": 0
+            },
+            "00000000000000000000000000000002": {
+              "estimated_nanos": 0,
+              "held_nanos": 0,
+              "priced_nanos": 0
+            }
+          },
+          "estimated_nanos": 0,
+          "held_nanos": 2000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1769900400000,
+          "source": "none"
+        }
+      }
+    },
+    "alfonso_default": {},
+    "at_limit": "refuse",
+    "computers": [
+      {
+        "computer": "00000000000000000000000000000001",
+        "limits_match": true,
+        "name": "Studio Desk",
+        "stale": false,
+        "this": true,
+        "time_zone": "Europe/Madrid",
+        "written_at_ms": 1767340800000
+      },
+      {
+        "computer": "00000000000000000000000000000002",
+        "limits_match": true,
+        "name": "Workshop Desk",
+        "stale": false,
+        "this": false,
+        "time_zone": "Europe/Madrid",
+        "written_at_ms": 1767340800000
+      }
+    ],
+    "media": [
+      {
+        "by_computer": {
+          "00000000000000000000000000000001": {
+            "estimated_nanos": 0,
+            "held_nanos": 2000000000,
+            "priced_nanos": 0
+          },
+          "00000000000000000000000000000002": {
+            "estimated_nanos": 0,
+            "held_nanos": 3000000000,
+            "priced_nanos": 0
+          }
+        },
+        "covers": "video",
+        "estimated_nanos": 0,
+        "held_nanos": 5000000000,
+        "limit_nanos": 10000000000,
+        "mode": "limit",
+        "period": "day",
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1767394800000,
+        "rule_id": "video-day",
+        "scope": "overall",
+        "spent_nanos": 5000000000
+      }
+    ],
+    "mirror_lag_ms": 0,
+    "overall": {
+      "day": {
+        "by_computer": {
+          "00000000000000000000000000000001": {
+            "estimated_nanos": 0,
+            "held_nanos": 2000000000,
+            "priced_nanos": 0
+          },
+          "00000000000000000000000000000002": {
+            "estimated_nanos": 0,
+            "held_nanos": 3000000000,
+            "priced_nanos": 0
+          }
+        },
+        "estimated_nanos": 0,
+        "held_nanos": 5000000000,
+        "limit_nanos": 20000000000,
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1767394800000
+      },
+      "month": {
+        "by_computer": {
+          "00000000000000000000000000000001": {
+            "estimated_nanos": 0,
+            "held_nanos": 2000000000,
+            "priced_nanos": 0
+          },
+          "00000000000000000000000000000002": {
+            "estimated_nanos": 0,
+            "held_nanos": 3000000000,
+            "priced_nanos": 0
+          }
+        },
+        "estimated_nanos": 0,
+        "held_nanos": 5000000000,
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1769900400000
+      }
+    },
+    "project": {
+      "example-project": {
+        "day": {
+          "by_computer": {
+            "00000000000000000000000000000001": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "priced_nanos": 0
+            },
+            "00000000000000000000000000000002": {
+              "estimated_nanos": 0,
+              "held_nanos": 0,
+              "priced_nanos": 0
+            }
+          },
+          "estimated_nanos": 0,
+          "held_nanos": 2000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1767394800000
+        },
+        "month": {
+          "by_computer": {
+            "00000000000000000000000000000001": {
+              "estimated_nanos": 0,
+              "held_nanos": 2000000000,
+              "priced_nanos": 0
+            },
+            "00000000000000000000000000000002": {
+              "estimated_nanos": 0,
+              "held_nanos": 0,
+              "priced_nanos": 0
+            }
+          },
+          "estimated_nanos": 0,
+          "held_nanos": 2000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1769900400000
+        }
+      }
+    },
+    "sign_in": {},
+    "status_revision": 1767340800000,
+    "synced_at_ms": 1767340800000,
+    "time_zone": "Europe/Madrid",
+    "unresolved_unmatched_metered_calls": 0,
+    "when_unreachable": "keep_going"
+  }
+}

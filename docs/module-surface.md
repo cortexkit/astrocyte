@@ -1544,9 +1544,10 @@ Samples, generated through the real handler and pinned by test, are in
 
 Astrocyte advertises `budget/v1` and `budget-media/v1`. Limits count current USD charges for
 `metered_api` calls and counted reservations. Subscription-included calls do not
-count. Periods follow the computer's local time zone, including daylight saving.
+count. Periods follow `spend_limits.time_zone` or, when unset, the computer's
+system time zone, including daylight saving.
 For each scope and period, Astrocyte adds the latest known spend from other
-computers whose period start matches the local one. A different limits
+computers whose zone and period start match the local ones. A different limits
 fingerprint does not exclude spend; each computer enforces its own settings.
 Ordinary admission reads memory only. Alfonso media admission also resolves
 the project's current workspace from stored placement facts. Spend reports and
@@ -1709,8 +1710,18 @@ as prefrontal may read spend limits. Of these operations, flows can call
 `spend.limits.status` and `spend.limits.media_check`.
 
 Media allowance totals count matched Alfonso media usage and its reservations
-on this computer only. Stack use and calls without a matching hold only count
-toward ordinary limits. Fleet totals do not carry media allowance totals.
+across computers. Stack use and calls without a matching hold only count toward
+ordinary limits. The v1 fleet record may include `media`, omitted when there
+are no allowance rules. Each entry has `rule_id`, `rule_digest`,
+`window_start_ms`, `priced_nanos`, `held_nanos` and `estimated_nanos`. Remote
+spend counts only when the rule ID, digest and window start all match. The
+digest covers scope, kind and period, including `since_ms` for one-off
+allowances, but not the amount. An older record without `media` contributes no
+media spend. Calendar allowances also require the same time zone. Records are
+still limited to 64 KiB. When unsynced, `stop` refuses media requests covered by
+an ordinary limit through the ordinary `totals_unsynced` path. Without an
+ordinary limit, a media allowance checks the last known matching totals even
+in `stop` mode.
 
 - `spend.limits.status` returns `status_revision`, `time_zone` (the IANA name in
   use), `at_limit` (`refuse` or `card`), `when_unreachable` (`keep_going` or
@@ -1718,15 +1729,16 @@ toward ordinary limits. Fleet totals do not carry media allowance totals.
    `project`, `sign_in`, `media`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
    `media` is always present: it lists the rules, each as the media verdict's `rule`
    plus its settings `rule_id`, and is `[]` when no rules are configured. Allowance rows also include `priced_nanos`,
-   `held_nanos`, `estimated_nanos` and `reached`. One-off (`once`) allowance rows also include `since_ms`,
+    `held_nanos`, `estimated_nanos` and `reached` for the fleet, and `by_computer`
+    with the same amounts per computer as ordinary limits. One-off (`once`) allowance rows also include `since_ms`,
    the saved counting start, so an editor can confirm a new start was applied; `day`, `month` and `ask`
    rows omit it. Verdict rules and card scopes never carry `since_ms`.
   `synced_at_ms` is the last full sync time (the older of the last successful
   publish and read), or null when either has never succeeded. `computers` has
-  entries with `computer`, `this`, `written_at_ms`, `stale`, `limits_match`, and
+   entries with `computer`, `this`, `time_zone`, `written_at_ms`, `stale`, `limits_match`, and
   an optional `name` from Connected Devices. The local entry's `written_at_ms`
   is null until it publishes. An entry is stale after five minutes.
-  `limits_match` compares the settings fingerprints.
+   `limits_match` compares the settings fingerprints and the time zones.
   `overall` is a row; `alfonso`, `project` and `sign_in` map ids to rows. They
   cover configured limits and current-month spend, with sign-ins keyed by
   vault credential id. Each row has `day` and `month`, each with
@@ -1748,7 +1760,8 @@ toward ordinary limits. Fleet totals do not carry media allowance totals.
   entries keyed by `image`, `video`, `speech`, `transcription` and `music`.
   Each entry gives the deciding `mode`, either the deciding `rule_id` or
   `default: true`, and every matching allowance in `limits` (the same rows as
-  status plus `remaining_nanos`, never negative; one-off rows keep `since_ms`). `ordinary_limits` lists the
+   status, omitting `by_computer` and adding `remaining_nanos`, never negative;
+   one-off rows keep `since_ms`). `ordinary_limits` lists the
   applicable overall, Alfonso and project limits, also with remaining spend.
   Sign-in limits need the credential from the actual verdict and are not
   listed by this check. The check neither places holds nor requests cards.
@@ -1771,7 +1784,8 @@ toward ordinary limits. Fleet totals do not carry media allowance totals.
 
 Synthetic frame bodies for these operations and the pushed report are in
 `crates/astrocyte-module/test-vectors/budget-owner-v1.3/`. Current fleet status
-and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1.1/`.
+and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1.3/`.
+Media card and status examples are in `crates/astrocyte-module/test-vectors/budget-media-v1.6/`.
 
 ## 5. Calls astrocyte makes
 

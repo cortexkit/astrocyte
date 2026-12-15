@@ -12,7 +12,7 @@ fn reply_bytes(reply: Value) -> Vec<u8> {
     bytes
 }
 
-fn vectors() -> Vec<(&'static str, Vec<u8>)> {
+fn original_scenarios() -> Vec<(&'static str, Vec<u8>)> {
     let (state, _) = fixture();
     state.identify_budget_computer(Some(MachineId::parse(OWN).unwrap()));
     state.reset_budget_watch_clock_for_test();
@@ -117,20 +117,30 @@ fn check_exact_set(dir: &Path, live: &BTreeMap<&str, Vec<u8>>) {
     );
 }
 
-// The v1.1 pins predate the explicit empty `media` member on status replies
-// (replacement set: budget-fleet-v1.2). The v1.1 files stay byte-identical,
-// and their checksums are still verified above, so only that member is
-// ignored here.
-fn check_v1_1_set_ignoring_empty_media(dir: &Path, live: &BTreeMap<&str, Vec<u8>>) {
+fn without_computer_zones(mut reply: Value) -> Value {
+    for computer in reply["result"]["computers"].as_array_mut().unwrap() {
+        assert_eq!(
+            computer.as_object_mut().unwrap().remove("time_zone"),
+            Some(json!("UTC"))
+        );
+    }
+    reply
+}
+
+// Older status replies had neither an empty media list nor a zone per computer.
+fn check_v1_1_set(dir: &Path, live: &BTreeMap<&str, Vec<u8>>) {
     for (name, bytes) in live {
         let pinned = std::fs::read(dir.join(name)).unwrap();
         if pinned == *bytes {
             continue;
         }
         let expected: Value = serde_json::from_slice(&pinned).unwrap();
-        let mut actual: Value = serde_json::from_slice(bytes).unwrap();
-        assert_eq!(actual["result"]["media"], json!([]), "{name}");
-        actual["result"].as_object_mut().unwrap().remove("media");
+        let mut actual = without_computer_zones(serde_json::from_slice(bytes).unwrap());
+        assert_eq!(
+            actual["result"].as_object_mut().unwrap().remove("media"),
+            Some(json!([])),
+            "{name}"
+        );
         assert_eq!(actual, expected, "{name}");
     }
 }
@@ -145,10 +155,27 @@ fn budget_fleet_vectors_match_real_dispatch_and_sha256sums() {
         "budget-fleet-v1.1",
         "3d41abe8ebc3222017688553e3b59c7cc1ae90efd922df348f8c803d8cefe1fd",
     );
+    assert_checksums(
+        "budget-fleet-v1.2",
+        "09d6d0663d96eea8f11f889af01d41b9f06a651905eb5650666abbe6b81be5ab",
+    );
     let export = std::env::var_os("ASTROCYTE_WRITE_FLEET_VECTORS").map(PathBuf::from);
-    let live: BTreeMap<_, _> = vectors().into_iter().collect();
+    let mut live: BTreeMap<_, _> = original_scenarios().into_iter().collect();
+    check_v1_1_set(&sample_dir("budget-fleet-v1.1"), &live);
+    let mut previous = live.clone();
+    for (name, bytes) in &mut previous {
+        if name.starts_with("status-") {
+            let reply = without_computer_zones(serde_json::from_slice(bytes).unwrap());
+            *bytes = reply_bytes(reply["result"].clone());
+        }
+    }
+    check_exact_set(&sample_dir("budget-fleet-v1.2"), &previous);
+    let (shared, mismatch, media_record) = super::super::super::media_rules::shared_zone_samples();
+    live.insert("status-shared-zone.reply.json", reply_bytes(shared));
+    live.insert("status-zone-mismatch.reply.json", reply_bytes(mismatch));
+    live.insert("totals-media-record.json", media_record);
     if let Some(output) = &export {
-        let dir = sample_dir("budget-fleet-v1.2");
+        let dir = sample_dir("budget-fleet-v1.3");
         std::fs::create_dir_all(output).unwrap();
         let mut files = live;
         for name in ["README.md", "SOURCE.md"] {
@@ -167,6 +194,5 @@ fn budget_fleet_vectors_match_real_dispatch_and_sha256sums() {
         std::fs::write(output.join("SHA256SUMS"), hashes.as_bytes()).unwrap();
         return;
     }
-    check_exact_set(&sample_dir("budget-fleet-v1.2"), &live);
-    check_v1_1_set_ignoring_empty_media(&sample_dir("budget-fleet-v1.1"), &live);
+    check_exact_set(&sample_dir("budget-fleet-v1.3"), &live);
 }

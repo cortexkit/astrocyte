@@ -402,7 +402,7 @@ fn budget_limit_events_prune_only_rows_older_than_ninety_days() {
     let last_cursor = before[1].0;
 
     const NINETY_DAYS: i64 = 90 * 86_400_000;
-    state.reconcile_budget_inner(day_start + NINETY_DAYS, zone("UTC"), true);
+    state.reconcile_budget_inner(day_start + NINETY_DAYS, Some(zone("UTC")), true);
     assert_eq!(
         state.with_budget_ledger(|ledger, _, _| ledger.events().len()),
         1
@@ -419,7 +419,7 @@ fn budget_limit_events_prune_only_rows_older_than_ninety_days() {
     assert_eq!(page["rows"][0]["request_id"], "on-the-boundary");
     assert_eq!(page["rows"][0]["cursor"], page["through"]);
 
-    state.reconcile_budget_inner(day_start + NINETY_DAYS + 1, zone("UTC"), true);
+    state.reconcile_budget_inner(day_start + NINETY_DAYS + 1, Some(zone("UTC")), true);
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();
     assert!(stored_events(&state).is_empty());

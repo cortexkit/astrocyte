@@ -100,6 +100,20 @@ to the catalog. There are no default entries. This setting does not affect prici
 the Tracker still prices calls using the basis supplied or implied by the app
 that reported the usage.
 
+### `spend_limits.time_zone`
+
+```jsonc
+"spend_limits": { "time_zone": "Europe/Madrid" }
+```
+
+This optional IANA time zone sets midnight for day and month limits and media
+allowances, including daylight saving changes. Set the same zone on each
+computer to reset together. Without a setting, each computer uses its system
+zone and falls back to UTC with a health detail if that zone is unavailable or
+unrecognized. An invalid configured name is refused, leaving the previous
+settings in effect. The setting applies live from the user layer, and does not
+affect one-off allowances.
+
 ### `spend_limits.when_unreachable`
 
 ```jsonc
@@ -108,14 +122,17 @@ that reported the usage.
 
 **When this computer can't reach the others** controls how spend limits work
 without a current fleet connection. `keep_going` (the default) checks against
-the last known totals for the matching day or month, even if those totals are
-stale. `stop` refuses new paid requests under a limit without asking for
+the last known totals for matching periods, even if those totals are stale.
+`stop` refuses new paid requests under an ordinary limit without asking for
 approval unless this computer has published its totals and read the fleet
 totals within the last 60 seconds. Requests with no applicable limit or a zero
 estimate are unchanged. Without a hub credential or a provisioned totals bucket,
 local totals are still served. An unsynced connection degrades health only in
-`stop` mode. Changing to `stop` makes the setting stricter; the settings
-declaration orders `keep_going` before `stop` and marks it `raise_only`.
+`stop` mode. A media request covered by an ordinary limit still follows that
+limit's sync policy. A media allowance without an ordinary limit uses the
+last known matching totals even in `stop` mode. The settings declaration
+treats a switch to `stop` as tightening the limit, and a switch to `keep_going`
+as loosening it.
 
 ### `spend_limits.media`
 
@@ -140,14 +157,21 @@ The most specific matching rule decides whether to ask or try an allowance:
 Alfonso, project, workspace, then overall; at the same scope a specific kind
 beats `all`. With no rule, ask each time. Allowances use the same USD numeric
 amounts as ordinary limits ($0–$1,000,000, rounded down to cents). Day and
-month use local calendar boundaries. `once` requires `since_ms`, has no reset,
+month use the spend limits' time zone. `once` requires `since_ms`, has no reset,
 and keeps its prior spend when only the amount changes. Other periods refuse
 `since_ms`. Every matching allowance and every applicable ordinary limit still
-counts the request. Media allowance totals are local to this computer; ordinary
-limit totals still include the fleet.
+counts the request. Media allowance totals include spend from computers with
+matching rules and counting windows. Changing the amount does not stop that
+spend from counting; changing a one-off allowance's start does.
 
 The full declared settings schema is pinned in
-`crates/astrocyte-module/test-vectors/settings-declaration-v3/`.
+`crates/astrocyte-module/test-vectors/settings-declaration-v4/`. The sample shows
+the fleet-sharing marks; the live declaration does not emit them until daemon
+0.67.1 is installed on every computer. Once enabled, a computer can override a
+shared overall or default Alfonso amount for one period without affecting the
+other. A local `alfonso`, `project`, `sign_in` or `media` value instead replaces
+the entire shared map or list, even if it is empty. The time zone and the two
+limit policies can also be overridden individually.
 
 ## Served quota coverage and pricing
 

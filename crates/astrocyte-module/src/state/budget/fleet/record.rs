@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use astrocyte_core::budget_totals::{BudgetTotals, Scope};
+use astrocyte_core::budget_totals::Scope;
 use cortexkit_role_budget::MAX_NANOS;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subc_protocol::MachineId;
@@ -24,12 +24,35 @@ pub(super) struct Record {
     )]
     pub(super) name: Option<String>,
     pub(super) written_at_ms: i64,
-    time_zone: String,
+    pub(super) time_zone: String,
     pub(super) day_start_ms: i64,
     pub(super) month_start_ms: i64,
     pub(super) limits_fingerprint: String,
     #[serde(with = "scope_rows")]
     pub(super) scopes: BTreeMap<Scope, PeriodSpend>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) media: Vec<MediaSpend>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::state::budget) struct MediaSpend {
+    pub(in crate::state::budget) rule_id: String,
+    pub(in crate::state::budget) rule_digest: String,
+    pub(in crate::state::budget) window_start_ms: i64,
+    pub(in crate::state::budget) priced_nanos: u64,
+    pub(in crate::state::budget) held_nanos: u64,
+    pub(in crate::state::budget) estimated_nanos: u64,
+}
+
+impl MediaSpend {
+    pub(super) fn amounts(&self) -> Spend {
+        Spend {
+            priced_nanos: self.priced_nanos,
+            held_nanos: self.held_nanos,
+            estimated_nanos: self.estimated_nanos,
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -144,8 +167,8 @@ impl Record {
         written_at_ms: i64,
         zone: BudgetTimezone,
         settings: &SpendLimits,
-        totals: &BudgetTotals,
         spend: &LocalSpend<'_>,
+        media: Vec<MediaSpend>,
     ) -> Result<Self, EncodeError> {
         let mut scopes = BTreeSet::from([Scope::Overall]);
         super::configured_scopes(settings, &mut scopes);
@@ -174,10 +197,11 @@ impl Record {
             name,
             written_at_ms,
             time_zone: zone.zone().name().into(),
-            day_start_ms: totals.periods.day.start_ms,
-            month_start_ms: totals.periods.month.start_ms,
+            day_start_ms: spend.periods.day.start_ms,
+            month_start_ms: spend.periods.month.start_ms,
             limits_fingerprint: settings.fingerprint(),
             scopes,
+            media,
         };
         record
             .validate_metadata()
@@ -193,6 +217,7 @@ impl Record {
             && self.month_start_ms == other.month_start_ms
             && self.limits_fingerprint == other.limits_fingerprint
             && self.scopes == other.scopes
+            && self.media == other.media
     }
 
     pub(super) fn encode(&self) -> Result<Vec<u8>, EncodeError> {
@@ -227,16 +252,26 @@ impl Record {
         {
             return Err("invalid fleet totals periods");
         }
-        if self.limits_fingerprint.len() != 64
-            || !self
-                .limits_fingerprint
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if !is_digest(&self.limits_fingerprint) {
             return Err("invalid spend limits fingerprint");
+        }
+        let mut rule_ids = BTreeSet::new();
+        if self.media.iter().any(|row| {
+            !rule_ids.insert(&row.rule_id)
+                || !is_digest(&row.rule_digest)
+                || !row.amounts().within_wire_range()
+        }) {
+            return Err("invalid fleet media spend");
         }
         Ok(())
     }
+}
+
+fn is_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Spend {
@@ -245,4 +280,13 @@ impl Spend {
             .into_iter()
             .all(|amount| amount <= MAX_NANOS)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn budget_fleet_v1_record_without_media_round_trips_byte_identically() {
+    let bytes = include_bytes!("../../../../test-vectors/budget-fleet-v1.1/totals-record.json");
+    let record = Record::decode(bytes).unwrap();
+    assert!(record.media.is_empty());
+    assert_eq!(&record.encode().unwrap(), bytes);
 }

@@ -59,6 +59,63 @@ fn scoped_request(request_id: &str, dollars: u64) -> Value {
 }
 
 #[test]
+fn budget_fleet_configured_zone_matches_peers_and_excludes_other_zones() {
+    let computer = |id, time_zone| {
+        let state = test_state();
+        state.identify_budget_computer(Some(MachineId::parse(id).unwrap()));
+        limits(
+            &state,
+            json!({"time_zone":time_zone,"overall":{"day_usd":10}}),
+        );
+        state.reconcile_budget_inner(NOW, None, false);
+        state
+    };
+    let own = computer(OWN, "Europe/Madrid");
+    let peer = computer(PEER, "Europe/Madrid");
+    // Paris and Madrid have the same period starts, but different configured names.
+    let other = computer(OTHER, "Europe/Paris");
+    let now = NOW;
+    assert_eq!(settings_fingerprint(&own), settings_fingerprint(&other));
+    for (state, id, spend) in [(&own, OWN, 2), (&peer, PEER, 3), (&other, OTHER, 8)] {
+        hold(&verdict(state, request(id, spend), now));
+    }
+    for (target, source, id) in [
+        (&own, &peer, PEER),
+        (&own, &other, OTHER),
+        (&peer, &own, OWN),
+    ] {
+        let bytes = source.fleet_totals_record(now, None).unwrap().unwrap();
+        assert!(target
+            .receive_fleet_totals(&MachineId::parse(id).unwrap(), &bytes, now)
+            .unwrap());
+    }
+    for state in [&own, &peer] {
+        let status = status(state, now);
+        assert_eq!(status["time_zone"], "Europe/Madrid");
+        assert_eq!(status["computers"][0]["time_zone"], "Europe/Madrid");
+        assert_eq!(status["computers"][1]["time_zone"], "Europe/Madrid");
+        assert_eq!(status["computers"][1]["limits_match"], true);
+        assert_eq!(status["overall"]["day"]["held_nanos"], 5 * DOLLAR);
+        assert_eq!(
+            status["overall"]["day"]["by_computer"][OWN],
+            amounts(0, 2, 0)
+        );
+        assert_eq!(
+            status["overall"]["day"]["by_computer"][PEER],
+            amounts(0, 3, 0)
+        );
+        assert!(status["overall"]["day"]["by_computer"].get(OTHER).is_none());
+    }
+    let excluded = &status(&own, now)["computers"][2];
+    assert_eq!(excluded["time_zone"], "Europe/Paris");
+    assert_eq!(excluded["limits_match"], false);
+    assert_eq!(
+        verdict(&own, request("fleet-crossing", 6), now)["limit"]["spent_nanos"],
+        5 * DOLLAR
+    );
+}
+
+#[test]
 fn budget_fleet_verdict_sums_each_scope_and_period_across_computers() {
     for (scope, id) in [
         ("overall", None),

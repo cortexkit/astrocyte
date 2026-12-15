@@ -13,6 +13,8 @@ const ENABLED: &str = "/harness_ingest/enabled";
 const EXCLUDE: &str = "/harness_ingest/exclude";
 const SPEND_LIMITS: &str = "/spend_limits";
 const CHARGE_BASIS: &str = "/charge_basis";
+// Wait for daemon 0.67.1 on every computer before declaring fleet marks live.
+const FLEET_MARKS: bool = false;
 
 pub fn declaration() -> Option<ConfigDeclareRequest> {
     let home = cortexkit_store_types::resolve_config_home();
@@ -25,7 +27,7 @@ pub fn declaration() -> Option<ConfigDeclareRequest> {
 fn declaration_under(home: &Path) -> Option<ConfigDeclareRequest> {
     home.is_absolute().then(|| {
         ConfigDeclareRequest::new(
-            document(),
+            document(FLEET_MARKS),
             home.join("cortexkit")
                 .join("astrocyte.jsonc")
                 .to_string_lossy(),
@@ -34,8 +36,8 @@ fn declaration_under(home: &Path) -> Option<ConfigDeclareRequest> {
     })
 }
 
-fn document() -> Value {
-    json!({
+fn document(fleet_marks: bool) -> Value {
+    let mut schema = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "title": "Spending Tracker",
@@ -79,7 +81,7 @@ fn document() -> Value {
             "spend_limits": {
                 "type": "object",
                 "title": "Spend limits",
-                "description": "Limit paid usage per local day or month.",
+                "description": "Limit paid usage per day or month.",
                 "unevaluatedProperties": false,
                 "properties": {
                     "overall": period_limits("Overall limits", true),
@@ -88,6 +90,14 @@ fn document() -> Value {
                     "project": scope_limits("Project limits", true),
                     "sign_in": scope_limits("Sign-in limits", true),
                     "media": media_rules(),
+                    "time_zone": {
+                        "type": "string",
+                        "title": "Spend limit time zone",
+                        "description": "Use this IANA time zone for daily and monthly resets. Leave it unset to use this computer's time zone.",
+                        "x-ck-required": false,
+                        "x-ck-apply": "live",
+                        "x-ck-layers": ["user"]
+                    },
                     "when_unreachable": {
                         "type": "string",
                         "title": "When this computer can't reach the others",
@@ -119,7 +129,27 @@ fn document() -> Value {
                 }
             }
         }
-    })
+    });
+    if fleet_marks {
+        let limits = &mut schema["properties"]["spend_limits"]["properties"];
+        for unit in [
+            "alfonso",
+            "project",
+            "sign_in",
+            "media",
+            "at_limit",
+            "when_unreachable",
+            "time_zone",
+        ] {
+            limits[unit]["x-ck-fleet"] = json!(true);
+        }
+        for unit in ["overall", "alfonso_default"] {
+            for period in ["day_usd", "month_usd"] {
+                limits[unit]["properties"][period]["x-ck-fleet"] = json!(true);
+            }
+        }
+    }
+    schema
 }
 
 fn charge_basis() -> Value {
@@ -231,8 +261,8 @@ fn period_limits(title: &str, absent_is_loosest: bool) -> Value {
         "title": title,
         "unevaluatedProperties": false,
         "properties": {
-            "day_usd": dollars("Daily limit", "Maximum paid usage in a local day, in US dollars."),
-            "month_usd": dollars("Monthly limit", "Maximum paid usage in a local month, in US dollars.")
+            "day_usd": dollars("Daily limit", "Maximum paid usage in a day, in US dollars."),
+            "month_usd": dollars("Monthly limit", "Maximum paid usage in a month, in US dollars.")
         }
     });
     // An absent override inherits the default, which may be tighter than a new value.
@@ -244,8 +274,10 @@ fn period_limits(title: &str, absent_is_loosest: bool) -> Value {
 
 fn schema() -> &'static Schema {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
-    SCHEMA
-        .get_or_init(|| Schema::new(document()).expect("Spending Tracker settings schema is valid"))
+    // The local reviewer validates user values; only the daemon interprets x-ck-fleet.
+    SCHEMA.get_or_init(|| {
+        Schema::new(document(false)).expect("Spending Tracker settings schema is valid")
+    })
 }
 
 pub fn apply(state: &SharedState, effective: Value) -> Result<(), Vec<String>> {
@@ -425,7 +457,7 @@ mod tests {
 
     #[test]
     fn managed_config_spend_limits_schema_is_closed_and_checks_dollar_range() {
-        let schema = Schema::new(document()).unwrap();
+        let schema = schema();
         let ctx = ValidationContext::new(config::DEFAULT_MODULE_ID, None);
         let review = |limits| {
             schema.review_tuple(
@@ -463,7 +495,7 @@ mod tests {
             assert_eq!(review(invalid).unwrap_err().path, path);
         }
 
-        let doc = document();
+        let doc = document(false);
         let limits = &doc["properties"]["spend_limits"]["properties"];
         let day = &limits["overall"]["properties"]["day_usd"];
         assert_eq!(day["x-ck-apply"], "live");
@@ -486,7 +518,7 @@ mod tests {
 
     #[test]
     fn managed_config_spend_limits_use_the_pinned_tightening_classifier() {
-        let schema = Schema::new(document()).unwrap();
+        let schema = schema();
         let ctx = ValidationContext::new(config::DEFAULT_MODULE_ID, None);
         let effective = |limits| {
             schema

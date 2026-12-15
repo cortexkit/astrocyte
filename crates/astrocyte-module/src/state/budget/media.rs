@@ -8,7 +8,11 @@ use cortexkit_role_budget::{
     Covers, MediaPeriod, MediaRule as WireRule, MediaScope, VerdictRequest, MAX_NANOS,
 };
 use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use subc_protocol::MachineId;
 
+use super::fleet::{MediaSpend, Spend as FleetSpend, WideSpend};
 use super::{admission::wire_amount, BudgetPeriods, Published, SharedState};
 use crate::config::{MediaAllowance, MediaRule, MediaRuleKind, MediaRuleMode, MediaRuleScope};
 
@@ -258,6 +262,15 @@ impl Window {
     fn contains(&self, at: i64) -> bool {
         at >= self.start && self.end.is_none_or(|end| at < end)
     }
+
+    fn rule_digest(&self, rule: &MediaRule) -> String {
+        // Encode scope, kind and period in a fixed order, using the same names as the wire.
+        // A one-off start is part of the rule; the amount and calendar start are not.
+        let since_ms = self.end.is_none().then_some(self.start);
+        let bytes = serde_json::to_vec(&(&rule.scope, rule.kind, &self.period, since_ms))
+            .expect("media rule identity serializes to JSON");
+        format!("{:x}", Sha256::digest(bytes))
+    }
 }
 
 pub(super) fn ask_rule(rule: Option<&MediaRule>) -> WireRule {
@@ -284,6 +297,8 @@ pub(super) struct RuleStatus<'a> {
     // so they omit this member. Verdict rules and card scopes never carry it.
     #[serde(skip_serializing_if = "Option::is_none")]
     since_ms: Option<i64>,
+    #[serde(skip)]
+    by_computer: Option<BTreeMap<MachineId, FleetSpend>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -295,6 +310,14 @@ struct Spend {
 }
 
 impl RuleStatus<'_> {
+    pub(super) fn as_status(&self) -> Value {
+        let mut row = serde_json::json!(self);
+        if let Some(by_computer) = &self.by_computer {
+            row["by_computer"] = serde_json::json!(by_computer);
+        }
+        row
+    }
+
     pub(super) fn remaining(&self) -> u64 {
         self.rule
             .limit_nanos
@@ -313,22 +336,43 @@ impl RuleStatus<'_> {
 }
 
 impl Published {
-    pub(super) fn media_row<'a>(
+    pub(super) fn local_media_record(
         &self,
-        rule: &'a MediaRule,
+        rules: &[MediaRule],
         periods: BudgetPeriods,
         now: i64,
-    ) -> Result<RuleStatus<'a>, String> {
-        let MediaRuleMode::Limit(allowance) = &rule.mode else {
-            return Ok(RuleStatus {
-                rule_id: &rule.id,
-                rule: ask_rule(Some(rule)),
-                spend: None,
-                since_ms: None,
-            });
-        };
-        let window = Window::new(allowance, periods);
-        let priced = self.media_prices.sum(rule, &window);
+    ) -> Result<Vec<MediaSpend>, String> {
+        rules
+            .iter()
+            .filter_map(|rule| {
+                let MediaRuleMode::Limit(allowance) = &rule.mode else {
+                    return None;
+                };
+                let window = Window::new(allowance, periods);
+                Some(
+                    self.local_media_spend(rule, &window, now)
+                        .and_then(|spend| {
+                            let spend = spend.to_wire()?;
+                            Ok(MediaSpend {
+                                rule_id: rule.id.clone(),
+                                rule_digest: window.rule_digest(rule),
+                                window_start_ms: window.start,
+                                priced_nanos: spend.priced_nanos,
+                                held_nanos: spend.held_nanos,
+                                estimated_nanos: spend.estimated_nanos,
+                            })
+                        }),
+                )
+            })
+            .collect()
+    }
+
+    fn local_media_spend(
+        &self,
+        rule: &MediaRule,
+        window: &Window,
+        now: i64,
+    ) -> Result<WideSpend, String> {
         let (mut held, mut estimated) = (0_i128, 0_i128);
         for hold in self.ledger.holds.media_holds() {
             let Some(terms) = hold.placement_terms() else {
@@ -355,6 +399,47 @@ impl Published {
             {
                 estimated = estimated.saturating_add(hold.reservation(matched)?);
             }
+        }
+        Ok(WideSpend {
+            priced_nanos: self.media_prices.sum(rule, window),
+            held_nanos: held,
+            estimated_nanos: estimated,
+        })
+    }
+
+    pub(super) fn media_row<'a>(
+        &self,
+        rule: &'a MediaRule,
+        periods: BudgetPeriods,
+        now: i64,
+    ) -> Result<RuleStatus<'a>, String> {
+        let MediaRuleMode::Limit(allowance) = &rule.mode else {
+            return Ok(RuleStatus {
+                rule_id: &rule.id,
+                rule: ask_rule(Some(rule)),
+                spend: None,
+                since_ms: None,
+                by_computer: None,
+            });
+        };
+        let window = Window::new(allowance, periods);
+        let local = self.local_media_spend(rule, &window, now)?;
+        let mut by_computer = BTreeMap::new();
+        if let Some(own) = self.fleet.own() {
+            by_computer.insert(own.clone(), local.as_status());
+        }
+        let digest = window.rule_digest(rule);
+        let calendar_zone = window.end.map(|_| self.zone.zone().name());
+        let (mut priced, mut held, mut estimated) =
+            (local.priced_nanos, local.held_nanos, local.estimated_nanos);
+        for (computer, spend) in
+            self.fleet
+                .media_contributions(&rule.id, &digest, window.start, calendar_zone)
+        {
+            priced = priced.saturating_add(i128::from(spend.priced_nanos));
+            held = held.saturating_add(i128::from(spend.held_nanos));
+            estimated = estimated.saturating_add(i128::from(spend.estimated_nanos));
+            by_computer.insert(computer.clone(), spend);
         }
         let counted = priced.saturating_add(held).saturating_add(estimated);
         let limit_nanos = u64::try_from(allowance.amount().nanos()).unwrap_or_default();
@@ -385,6 +470,7 @@ impl Published {
                 reached: counted >= i128::from(limit_nanos),
             }),
             since_ms,
+            by_computer: Some(by_computer),
         })
     }
 }

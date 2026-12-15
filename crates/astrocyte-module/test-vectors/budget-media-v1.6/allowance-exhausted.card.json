@@ -1,0 +1,123 @@
+{
+  "args_digest": "example-card",
+  "dedup_key": "example-card",
+  "default": "deny",
+  "expires_in_ms": 86400000,
+  "facts": [
+    {
+      "label": "Output",
+      "value": "one 10-second video"
+    },
+    {
+      "label": "Provider",
+      "value": "example-provider"
+    },
+    {
+      "label": "Model",
+      "value": "example-model"
+    },
+    {
+      "label": "Cost",
+      "value": "Estimated $1.12, $1.68 to reserve"
+    },
+    {
+      "label": "Why approval is needed",
+      "value": "This would exceed a media allowance."
+    },
+    {
+      "label": "Alfonso video allowance",
+      "value": "$2.00 limit, $0.12 left"
+    },
+    {
+      "label": "Project media allowance",
+      "value": "$3.00 limit, $1.12 left"
+    },
+    {
+      "label": "Overall day limit",
+      "value": "$2.00 limit, $0.12 left"
+    }
+  ],
+  "kind": "consent",
+  "late_execution": "execute",
+  "material_damage": true,
+  "on_expiry": "deny",
+  "options": [
+    {
+      "effect": "grant",
+      "id": "allow_once",
+      "label": "Allow once"
+    },
+    {
+      "effect": "decline",
+      "id": "deny",
+      "label": "Don't allow"
+    }
+  ],
+  "prompt": "Make one 10-second video? Estimated cost $1.12, $1.68 to reserve. This would exceed a media allowance. Allow it once?",
+  "requester_ref": "example-card",
+  "require_presence": true,
+  "scope": {
+    "agent_id": "example-agent",
+    "media": {
+      "allowances": [
+        {
+          "covers": "video",
+          "id": "example-agent",
+          "limit_nanos": 2000000000,
+          "period": "once",
+          "remaining_nanos": 120000000,
+          "rule_id": "agent-videos",
+          "scope": "alfonso"
+        },
+        {
+          "covers": "media",
+          "id": "example-project",
+          "limit_nanos": 3000000000,
+          "period": "month",
+          "remaining_nanos": 1120000000,
+          "rule_id": "project-media",
+          "scope": "project"
+        }
+      ],
+      "currency": "USD",
+      "est_cost_nanos": 1120000000,
+      "kind": "video",
+      "limits": [
+        {
+          "limit_nanos": 2000000000,
+          "period": "day",
+          "remaining_nanos": 120000000,
+          "resets_at_ms": 1767398400000,
+          "scope": "overall",
+          "spent_nanos": 1880000000
+        }
+      ],
+      "max_cost_nanos": 1680000000,
+      "model": "example-model",
+      "output": "one 10-second video",
+      "provider": "example-provider",
+      "reason": "allowance",
+      "rule": {
+        "covers": "video",
+        "id": "example-agent",
+        "limit_nanos": 2000000000,
+        "mode": "limit",
+        "period": "once",
+        "scope": "alfonso",
+        "spent_nanos": 1880000000
+      },
+      "rule_id": "agent-videos",
+      "use": "alfonso"
+    },
+    "project_id": "example-project",
+    "request_id": "example-exhausted",
+    "spend_kind": "media",
+    "workspace_id": "example-workspace"
+  },
+  "target": {
+    "kind": "spend",
+    "label": "Spending Tracker"
+  },
+  "title": "Approve media spending",
+  "urgency": "normal"
+}

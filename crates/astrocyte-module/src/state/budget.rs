@@ -88,15 +88,15 @@ struct Published {
     last_status: Option<Arc<status::StatusBody>>,
 }
 
-impl Default for Published {
-    fn default() -> Self {
+impl Published {
+    fn new(zone: BudgetTimezone) -> Self {
         Self {
             ledger: BudgetLedger::default(),
             fleet: fleet::FleetTotals::default(),
             matched: MatchedByRequest::default(),
             media_prices: media::Prices::default(),
             totals: None,
-            zone: BudgetTimezone::system(),
+            zone,
             detail: None,
             card_capabilities: None,
             card_unavailable: false,
@@ -113,7 +113,6 @@ struct Signal {
     running: bool,
 }
 
-#[derive(Default)]
 pub(super) struct BudgetState {
     published: RwLock<Published>,
     status_watch: status::StatusWatch,
@@ -122,6 +121,28 @@ pub(super) struct BudgetState {
 }
 
 impl BudgetState {
+    pub(super) fn new(configured: Option<BudgetTimezone>) -> Self {
+        Self {
+            published: RwLock::new(Published::new(
+                configured.unwrap_or_else(BudgetTimezone::system),
+            )),
+            status_watch: status::StatusWatch::default(),
+            signal: Mutex::default(),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub(super) fn update_timezone(&self, configured: Option<BudgetTimezone>) {
+        let zone = configured.unwrap_or_else(BudgetTimezone::system);
+        let mut published = self
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        published.zone = zone;
+        published.detail = zone.health_detail().map(str::to_owned);
+        self.wake();
+    }
+
     pub(super) fn wake(&self) {
         let mut signal = self
             .signal
@@ -304,7 +325,7 @@ impl SharedState {
     }
 
     pub(crate) fn reconcile_budget(&self) {
-        self.reconcile_budget_at(now_ms(), BudgetTimezone::system());
+        self.reconcile_budget_inner(now_ms(), None, false);
     }
 
     #[cfg(test)]
@@ -312,11 +333,23 @@ impl SharedState {
         self.reconcile_budget_at(now, BudgetTimezone::Local("UTC".parse().unwrap()));
     }
 
+    #[cfg(test)]
     fn reconcile_budget_at(&self, now: i64, zone: BudgetTimezone) {
-        self.reconcile_budget_inner(now, zone, false);
+        self.reconcile_budget_inner(now, Some(zone), false);
     }
 
-    fn reconcile_budget_inner(&self, now: i64, zone: BudgetTimezone, prune: bool) {
+    fn reconcile_budget_inner(&self, now: i64, zone_override: Option<BudgetTimezone>, prune: bool) {
+        let configured = self
+            .0
+            .desired
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .spend_limits
+            .configured_timezone();
+        let zone = zone_override
+            .or(configured)
+            .unwrap_or_else(BudgetTimezone::system);
         let result = BudgetPeriods::at(now, zone.zone())
             .ok_or_else(|| "could not resolve the current day and month".to_string())
             .and_then(|periods| {
@@ -333,6 +366,15 @@ impl SharedState {
         let result = result.map(|(totals, matched, charges, unresolved)| {
             (totals, matched, media::Prices::from(charges), unresolved)
         });
+        // A live edit can arrive during the store read. Do not publish periods from the old setting.
+        let desired = self
+            .0
+            .desired
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if configured != desired.config.spend_limits.configured_timezone() {
+            return;
+        }
         let mut published = self
             .0
             .budget
@@ -427,7 +469,7 @@ impl<'a> BudgetWorker<'a> {
         {
             let prune = Instant::now() >= prune_at;
             if pending || prune || Instant::now() >= reconcile_at {
-                state.reconcile_budget_inner(now_ms(), BudgetTimezone::system(), prune);
+                state.reconcile_budget_inner(now_ms(), None, prune);
                 reconcile_at = Instant::now() + next_reconcile_delay(state, interval, now_ms());
                 if prune {
                     prune_at = Instant::now() + PRUNE_INTERVAL;

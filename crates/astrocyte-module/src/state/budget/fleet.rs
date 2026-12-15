@@ -11,6 +11,7 @@ use crate::config::SpendLimits;
 
 mod record;
 mod sync;
+pub(super) use record::MediaSpend;
 use record::{EncodeError, Record};
 
 const STALE_AFTER_MS: i64 = 5 * 60_000;
@@ -43,6 +44,7 @@ pub(super) struct ComputerStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     this: bool,
+    time_zone: String,
     written_at_ms: Option<i64>,
     stale: bool,
     limits_match: bool,
@@ -112,6 +114,7 @@ impl FleetTotals {
     pub(super) fn computers(
         &self,
         settings: &SpendLimits,
+        time_zone: &'static str,
         now: i64,
     ) -> impl Iterator<Item = ComputerStatus> + '_ {
         let fingerprint = settings.fingerprint();
@@ -127,6 +130,7 @@ impl FleetTotals {
                         .as_ref()
                         .and_then(|record| record.name.clone()),
                     this: true,
+                    time_zone: time_zone.into(),
                     written_at_ms,
                     stale: written_at_ms.is_some_and(stale),
                     limits_match: true,
@@ -138,22 +142,32 @@ impl FleetTotals {
                     computer: record.computer.clone(),
                     name: record.name.clone(),
                     this: false,
+                    time_zone: record.time_zone.clone(),
                     written_at_ms: Some(record.written_at_ms),
                     stale: stale(record.written_at_ms),
-                    limits_match: record.limits_fingerprint == fingerprint,
+                    limits_match: record.limits_fingerprint == fingerprint
+                        && record.time_zone == time_zone,
                 }
             }))
     }
 
-    pub(super) fn scopes(&self, periods: BudgetPeriods) -> impl Iterator<Item = &Scope> {
-        self.remotes.values().flat_map(move |received| {
-            let record = &received.record;
-            record.scopes.iter().filter_map(move |(scope, spend)| {
-                ((spend.day.is_some() && record.day_start_ms == periods.day.start_ms)
-                    || (spend.month.is_some() && record.month_start_ms == periods.month.start_ms))
-                    .then_some(scope)
+    pub(super) fn scopes(
+        &self,
+        periods: BudgetPeriods,
+        time_zone: &'static str,
+    ) -> impl Iterator<Item = &Scope> {
+        self.remotes
+            .values()
+            .filter(move |received| received.record.time_zone == time_zone)
+            .flat_map(move |received| {
+                let record = &received.record;
+                record.scopes.iter().filter_map(move |(scope, spend)| {
+                    ((spend.day.is_some() && record.day_start_ms == periods.day.start_ms)
+                        || (spend.month.is_some()
+                            && record.month_start_ms == periods.month.start_ms))
+                        .then_some(scope)
+                })
             })
-        })
     }
 
     pub(super) fn contributions<'a>(
@@ -161,9 +175,13 @@ impl FleetTotals {
         key: &'a Scope,
         period: &'a Period,
         periods: BudgetPeriods,
+        time_zone: &'static str,
     ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
         self.remotes.iter().filter_map(move |(computer, received)| {
             let record = &received.record;
+            if record.time_zone != time_zone {
+                return None;
+            }
             let scope = record.scopes.get(key);
             let spend = match period {
                 Period::Day if record.day_start_ms == periods.day.start_ms => {
@@ -178,10 +196,40 @@ impl FleetTotals {
         })
     }
 
-    pub(super) fn counted(&self, key: &Scope, period: Period, periods: BudgetPeriods) -> i128 {
-        self.contributions(key, &period, periods)
+    pub(super) fn counted(
+        &self,
+        key: &Scope,
+        period: Period,
+        periods: BudgetPeriods,
+        time_zone: &'static str,
+    ) -> i128 {
+        self.contributions(key, &period, periods, time_zone)
             .map(|(_, spend)| spend.counted())
             .sum()
+    }
+
+    pub(super) fn media_contributions<'a>(
+        &'a self,
+        rule_id: &'a str,
+        rule_digest: &'a str,
+        window_start_ms: i64,
+        calendar_zone: Option<&'static str>,
+    ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
+        self.remotes.iter().filter_map(move |(computer, received)| {
+            let record = &received.record;
+            if calendar_zone.is_some_and(|zone| record.time_zone != zone) {
+                return None;
+            }
+            record
+                .media
+                .iter()
+                .find(|row| {
+                    row.rule_id == rule_id
+                        && row.rule_digest == rule_digest
+                        && row.window_start_ms == window_start_ms
+                })
+                .map(|row| (computer, row.amounts()))
+        })
     }
 }
 
@@ -212,9 +260,9 @@ impl Spend {
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct WideSpend {
-    priced_nanos: i128,
-    held_nanos: i128,
-    estimated_nanos: i128,
+    pub(super) priced_nanos: i128,
+    pub(super) held_nanos: i128,
+    pub(super) estimated_nanos: i128,
 }
 
 impl WideSpend {
@@ -226,17 +274,20 @@ impl WideSpend {
         }
     }
 
-    fn as_record_spend(&self) -> Result<Option<Spend>, EncodeError> {
+    pub(super) fn to_wire(&self) -> Result<Spend, String> {
         let wire = |nanos| {
-            wire_amount(nanos).ok_or_else(|| {
-                EncodeError::Invalid("local fleet spend is outside the budget wire range".into())
-            })
+            wire_amount(nanos)
+                .ok_or_else(|| "local fleet spend is outside the budget wire range".to_string())
         };
-        let spend = Spend {
+        Ok(Spend {
             priced_nanos: wire(self.priced_nanos)?,
             held_nanos: wire(self.held_nanos)?,
             estimated_nanos: wire(self.estimated_nanos)?,
-        };
+        })
+    }
+
+    fn as_record_spend(&self) -> Result<Option<Spend>, EncodeError> {
+        let spend = self.to_wire().map_err(EncodeError::Invalid)?;
         Ok((spend != Spend::default()).then_some(spend))
     }
 }
@@ -386,7 +437,7 @@ impl SharedState {
         now: i64,
         name: Option<String>,
     ) -> Result<Option<Record>, String> {
-        let (settings, totals, reservations, zone, computer) = {
+        let (settings, totals, reservations, zone, computer, media) = {
             let desired = self
                 .0
                 .desired
@@ -402,7 +453,7 @@ impl SharedState {
                 return Ok(None);
             };
             let Some(totals) = published.totals.clone().filter(|totals| {
-                (totals.periods.day.start_ms..totals.periods.day.resets_at_ms).contains(&now)
+                BudgetPeriods::at(now, published.zone.zone()) == Some(totals.periods)
             }) else {
                 return Ok(None);
             };
@@ -411,12 +462,18 @@ impl SharedState {
                     .ledger
                     .holds
                     .reservations(&published.matched, totals.periods, now)?;
+            let media = published.local_media_record(
+                &desired.config.spend_limits.media,
+                totals.periods,
+                now,
+            )?;
             (
                 desired.config.spend_limits.clone(),
                 totals,
                 reservations,
                 published.zone,
                 computer,
+                media,
             )
         };
         let local = LocalSpend {
@@ -424,7 +481,7 @@ impl SharedState {
             reservations: &reservations,
             periods: totals.periods,
         };
-        Record::build(computer, name, now, zone, &settings, &totals, &local)
+        Record::build(computer, name, now, zone, &settings, &local, media)
             .map(Some)
             .map_err(|error| match error {
                 EncodeError::Invalid(reason) => reason,

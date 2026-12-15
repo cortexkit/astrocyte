@@ -352,7 +352,7 @@ impl SharedState {
         Self(Arc::new(Inner {
             store,
             writer: Mutex::new(()),
-            budget: budget::BudgetState::default(),
+            budget: budget::BudgetState::new(config.spend_limits.configured_timezone()),
             crash: tokio::sync::watch::channel(None).0,
             desired: RwLock::new(DesiredSnapshot {
                 config,
@@ -885,6 +885,10 @@ impl SharedState {
                 && config.spend_limits.at_limit == config::AtLimit::Refuse
             {
                 self.disable_budget_cards(now_ms());
+            }
+            let zone = config.spend_limits.configured_timezone();
+            if zone != desired.config.spend_limits.configured_timezone() {
+                self.0.budget.update_timezone(zone);
             }
             *desired = DesiredSnapshot {
                 config,
