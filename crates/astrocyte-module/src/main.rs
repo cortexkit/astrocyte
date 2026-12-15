@@ -2475,6 +2475,15 @@ mod tests {
         let resolved_at_ms = 45_678;
         let peer = CatalogPeer::start(event_at - 1, 9, resolved_at_ms);
         let state = Arc::new(test_state());
+        // The fake catalog serves no charge-basis facts. Once the refresher has
+        // read them, an undecided pair becomes unknown and the call stays
+        // unpriced, so whether this event priced would depend on which came
+        // first. A setting row decides the basis before any catalog read.
+        crate::managed_settings::apply(
+            &state,
+            json!({"charge_basis": {"anthropic": {"apikey": "metered_api"}}}),
+        )
+        .unwrap();
         state.install_test_catalog_path(peer.path.clone());
         let stop = Arc::new(AtomicBool::new(false));
         // The refresher's first loop iteration prices whatever is queued. If
