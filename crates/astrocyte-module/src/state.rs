@@ -343,9 +343,9 @@ impl SharedState {
             config,
             generation,
         );
-        state
-            .with_conn(|conn| state.charge_basis_cache().load(conn))
-            .map_err(|error| format!("hydrate charge-basis cache: {error}"))?;
+        if let Err(error) = state.with_conn(|conn| state.charge_basis_cache().load(conn)) {
+            tracing::warn!(target: "charge_basis", %error, "could not load cached charge-basis facts");
+        }
         state.reload_budget()?;
         state.refresh_projection()?;
         Ok(state)

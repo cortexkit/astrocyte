@@ -529,12 +529,15 @@ decision in `usage_event.charge_basis`. The first available value wins: this
 computer's setting row, the paying login's dated catalog plan fact, the dated
 catalog fact for the provider and sign-in pair, then `unknown`. A call without
 either identifier keeps the supplied basis. At startup the Tracker loads cached
-catalog facts before intake starts. If there is no setting row and the store
-has never cached a successful read, the producer's basis stands and the decision
-source is `producer`. A successful reply with no applicable fact gives `unknown`,
-even after a restart. A failed refresh keeps the last good copy. Settings and
-catalog changes do not re-decide or reprice existing calls. Calls recorded before
-migration 99 retain their stored basis, even if a diagnostic decision row disagrees.
+catalog facts before intake starts. If the cached copy cannot be loaded, the
+Tracker logs a warning and continues without it; the next successful refresh
+replaces the copy. If there is no setting row and the Tracker has not loaded a
+catalog snapshot, the producer's basis stands and the decision source is
+`producer`. A successful reply with no applicable fact gives `unknown`, even
+after a restart. A failed refresh keeps the last good copy. Settings and catalog
+changes do not re-decide or reprice existing calls. Calls from before the Tracker
+began pricing from its intake decision (schema version 99) retain their stored
+basis, even if a diagnostic decision row disagrees.
 
 `charge_basis` is one of:
 

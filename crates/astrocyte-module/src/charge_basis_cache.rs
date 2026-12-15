@@ -176,6 +176,39 @@ mod tests {
         assert_eq!(facts.plan_at("openai", "plus", at_ms), None);
     }
 
+    fn push_and_read_basis(
+        state: &SharedState,
+        producer_ref: &str,
+        at_ms: i64,
+    ) -> (String, String, String) {
+        let recorded = ops::dispatch(
+            state,
+            ops::OP_EVENT_INGEST,
+            json!({
+                "producer":"restart-fixture", "producer_ref":producer_ref,
+                "provider":"synthetic-billing", "model":"fixture",
+                "auth_selection":"oauth:synthetic-billing:fixture", "occurred_at_ms":at_ms,
+                "charge_basis":"metered_api", "measurements":[
+                    {"role":"input", "unit":"token", "kind":"raw", "source":"usage",
+                     "quantity_units":1, "quantity_exponent":0}
+                ]
+            }),
+        )
+        .unwrap();
+        state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT d.producer_basis,e.charge_basis,d.source
+                     FROM usage_event e JOIN charge_basis_decision d USING(event_key)
+                     WHERE e.event_id=?1",
+                    [recorded["event_id"].as_str().unwrap()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    }
+
     #[test]
     fn charge_basis_cache_restart_uses_persisted_facts_on_first_push() {
         let directory = tempfile::tempdir().unwrap();
@@ -187,33 +220,8 @@ mod tests {
         drop(state);
 
         let state = leased_test_state(&directory);
-        ops::dispatch(
-            &state,
-            ops::OP_EVENT_INGEST,
-            json!({
-                "producer":"restart-fixture", "producer_ref":"first-call",
-                "provider":"synthetic-billing", "model":"fixture",
-                "auth_selection":"oauth:synthetic-billing:fixture", "occurred_at_ms":at_ms,
-                "charge_basis":"metered_api", "measurements":[
-                    {"role":"input", "unit":"token", "kind":"raw", "source":"usage",
-                     "quantity_units":1, "quantity_exponent":0}
-                ]
-            }),
-        )
-        .unwrap();
-        let recorded: (String, String, String) = state
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT d.producer_basis,e.charge_basis,d.source
-                     FROM usage_event e JOIN charge_basis_decision d USING(event_key)",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .map_err(|error| error.to_string())
-            })
-            .unwrap();
         assert_eq!(
-            recorded,
+            push_and_read_basis(&state, "first-call", at_ms),
             (
                 "metered_api".into(),
                 "subscription_included".into(),
@@ -224,6 +232,55 @@ mod tests {
         assert_eq!(
             facts.plan_at("openai", "plus", at_ms),
             Some(ChargeBasis::SubscriptionIncluded)
+        );
+    }
+
+    #[test]
+    fn charge_basis_cache_restart_ignores_undecodable_facts_and_refresh_repairs_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = leased_test_state(&directory);
+        let undecodable = r#"{"legacy":true}"#;
+        state
+            .ordered_write(|tx| {
+                tx.execute(
+                    "INSERT INTO charge_basis_cache(id,rates_version,read_at_ms,facts_json)
+                     VALUES(1,1,0,?1)",
+                    [undecodable],
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(((), false))
+            })
+            .unwrap();
+        drop(state);
+
+        let state = leased_test_state(&directory);
+        let reply = catalog_reply();
+        let at_ms = reply.resolved_at_ms;
+        assert_eq!(
+            push_and_read_basis(&state, "first-call", at_ms),
+            (
+                "metered_api".into(),
+                "metered_api".into(),
+                "producer".into()
+            )
+        );
+        assert_eq!(stored_copy(&state), Some((1, 0, undecodable.into())));
+
+        let peer = Peer(Mutex::new(VecDeque::from([Ok(reply)])));
+        state.refresh_charge_basis(&peer, 1).unwrap();
+        let (version, _, json) = stored_copy(&state).unwrap();
+        assert_eq!(version, 1);
+        assert_ne!(json, undecodable);
+        drop(state);
+
+        let state = leased_test_state(&directory);
+        assert_eq!(
+            push_and_read_basis(&state, "second-call", at_ms),
+            (
+                "metered_api".into(),
+                "subscription_included".into(),
+                "pair".into()
+            )
         );
     }
 }
