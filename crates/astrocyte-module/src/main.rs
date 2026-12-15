@@ -1418,6 +1418,8 @@ fn manifest(module_id: &str) -> ModuleManifest {
         .expect("Spending Tracker is a valid module display name")
         .module_name(Some("Astrocyte".to_string()))
         .expect("Astrocyte is a valid module name")
+        .icon("chart-line")
+        .expect("chart-line is a valid Lucide icon name")
         // Astrocyte reads the logs and databases of the tools it tracks without loading their code.
         .hosts_third_party_code(false)
         .provider_declarations(Some(
@@ -2630,6 +2632,7 @@ mod tests {
         assert_eq!(manifest.display_name.as_deref(), Some("Spending Tracker"));
         let wire = serde_json::to_value(&manifest).unwrap();
         assert_eq!(wire["display_name"], "Spending Tracker");
+        assert_eq!(wire["icon"], "chart-line");
     }
 
     #[test]
