@@ -46,7 +46,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 98; an older
+5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 99; an older
 binary refuses a newer store. Immutable-table triggers reject rewrites even
 through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
 [data model](docs/data-model.md#tables) describes the tables.
@@ -115,17 +115,15 @@ backstop. Spend verdicts never contact the hub.
 
 ## Pricing
 
-Pricing uses the catalog entry in force at the call. `parse_rate_key` in
-`catalog_client.rs` is the rate-key grammar shared with the multiplier.
-Reasoning tokens use the output rate only when the model's catalog rule
-applies and no reasoning variant is selected. Otherwise they need their own rate.
+For new calls with provider and sign-in method, the Tracker records the charge
+basis from this computer's setting row, then the login's plan fact, then the
+pair fact, or unknown. With no setting, the producer's basis stands until the
+Tracker loads catalog facts. Calls missing either identifier keep the producer's basis.
 
-A charge records which catalog fact priced it, or why the measurement is
-unpriced. A call with an unknown basis records no charge rows; its measurements
-read as unpriced for that reason. Repricing
-(`spend.event.reprice`) and basis correction (`spend.basis.correct`) append new
-heads. The [data model](docs/data-model.md#money) covers units, rounding and the
-charge chain.
+Pricing uses dated catalog rates and records the fact or refusal. Reasoning
+uses the output rate only when the catalog allows it and no variant is selected.
+Unknown basis yields no charge rows. `spend.event.reprice` and
+`spend.basis.correct` append charge-chain entries. See the [data model](docs/data-model.md#money).
 
 ## Hourly summaries
 

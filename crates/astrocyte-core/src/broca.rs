@@ -332,18 +332,17 @@ pub fn record_attempt_in_tx<'a>(
     attempt: &'a Attempt,
     recorded_at_ms: i64,
 ) -> Result<AttemptRecordOutcome<'a>, IngestError> {
-    record_attempt_with_in_tx(tx, attempt, recorded_at_ms, |_, _| Ok(()))
+    record_attempt_with_in_tx(tx, attempt, recorded_at_ms, |event| {
+        ingest::record_event_in_tx(tx, event, recorded_at_ms, DeliveryPath::Read)
+    })
 }
 
-/// Apply caller-supplied evidence to each newly recorded share in this transaction.
+/// Let the caller record each new share with its intake context in this transaction.
 pub fn record_attempt_with_in_tx<'a>(
     tx: &Transaction<'_>,
     attempt: &'a Attempt,
     recorded_at_ms: i64,
-    mut record_evidence: impl FnMut(
-        &EventRecordRequest,
-        &ingest::EventRecordOutcome,
-    ) -> rusqlite::Result<()>,
+    mut record_call: impl FnMut(&EventRecordRequest) -> Result<ingest::EventRecordOutcome, IngestError>,
 ) -> Result<AttemptRecordOutcome<'a>, IngestError> {
     let AttemptShares {
         eligible,
@@ -399,8 +398,7 @@ pub fn record_attempt_with_in_tx<'a>(
                 ?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
     )?;
     for (index, call) in eligible {
-        let outcome =
-            ingest::record_event_in_tx(tx, &call.event, recorded_at_ms, DeliveryPath::Read)?;
+        let outcome = record_call(&call.event)?;
         if outcome.disposition != RecordDisposition::Recorded {
             return Err(ingest::stored_value_error(
                 0,
@@ -410,7 +408,6 @@ pub fn record_attempt_with_in_tx<'a>(
             .into());
         }
         ingest::write_measurement_estimates(tx, &outcome.event_id, &call.estimated_measurements)?;
-        record_evidence(&call.event, &outcome)?;
         insert.execute(params![
             outcome.event_id,
             attempt.fact_id,

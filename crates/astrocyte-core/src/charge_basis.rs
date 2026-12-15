@@ -6,7 +6,7 @@ use fusiform_protocol::{ChargeAuthMethod, PlanPricesResponse};
 use rusqlite::{params, OptionalExtension, Transaction};
 
 use crate::fact::ChargeBasis;
-use crate::ingest::{EventRecordOutcome, EventRecordRequest, RecordDisposition};
+use crate::ingest::EventRecordRequest;
 
 mod comparison;
 pub use comparison::{compare, CompareRequest, CompareRow};
@@ -207,21 +207,43 @@ pub fn credential_sign_in_method(event: &EventRecordRequest) -> Option<&str> {
         .filter(|method| !method.is_empty())
 }
 
-/// Append the shadow decision only when the ingest path inserted a new event.
-/// The immutable row never supplies a pricing or settlement input.
-pub fn record_shadow_in_tx(
+/// Local inputs for deciding a new call. Catalog facts are already cached.
+pub struct DecisionInputs<'a> {
+    pub method: &'a str,
+    pub setting: Option<ChargeBasis>,
+    pub facts: Option<&'a ChargeBasisFacts>,
+}
+
+pub(crate) struct EventDecision<'a> {
+    pub(crate) basis: ChargeBasis,
+    method: &'a str,
+    source: String,
+}
+
+pub(crate) fn decide_event<'a>(
     tx: &Transaction<'_>,
-    outcome: &EventRecordOutcome,
     event: &EventRecordRequest,
-    method: &str,
-    setting: Option<ChargeBasis>,
-    facts: Option<&ChargeBasisFacts>,
-) -> rusqlite::Result<()> {
+    inputs: DecisionInputs<'a>,
+) -> rusqlite::Result<Option<EventDecision<'a>>> {
     let Some(provider) = event.provider.as_deref().filter(|id| !id.is_empty()) else {
-        return Ok(());
+        return Ok(None);
     };
-    if outcome.disposition != RecordDisposition::Recorded || method.is_empty() {
-        return Ok(());
+    let DecisionInputs {
+        method,
+        setting,
+        facts,
+    } = inputs;
+    if method.is_empty() {
+        return Ok(None);
+    }
+    // A cold cache says nothing about a login's basis. A loaded catalog with
+    // no matching fact, on the other hand, can lead to an unknown decision.
+    if setting.is_none() && facts.is_none() {
+        return Ok(Some(EventDecision {
+            basis: event.charge_basis,
+            method,
+            source: "producer".into(),
+        }));
     }
     let plan_key = match (
         setting,
@@ -254,9 +276,22 @@ pub fn record_shadow_in_tx(
         DecisionSource::Pair => "pair".into(),
         DecisionSource::None => "none".into(),
     };
+    Ok(Some(EventDecision {
+        basis: decision.basis,
+        method,
+        source,
+    }))
+}
+
+pub(crate) fn record_decision_in_tx(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    producer_basis: ChargeBasis,
+    decision: &EventDecision<'_>,
+) -> rusqlite::Result<()> {
     tx.prepare_cached(
-        "INSERT INTO charge_basis_shadow(event_key, sign_in_method, producer_basis, decided_basis, source)
+        "INSERT INTO charge_basis_decision(event_key, sign_in_method, producer_basis, decided_basis, source)
          VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1), ?2, ?3, ?4, ?5)",
-    )?.execute(params![outcome.event_id, method, event.charge_basis.as_str(), decision.basis.as_str(), source])?;
+    )?.execute(params![event_id, decision.method, producer_basis.as_str(), decision.basis.as_str(), decision.source])?;
     Ok(())
 }

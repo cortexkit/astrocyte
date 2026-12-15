@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use astrocyte_core::ingest::{record_media_event_in_tx, RecordDisposition};
+use astrocyte_core::ingest::{DeliveryPath, RecordDisposition};
 use cortexkit_role_media::usage::{
     self, UsageAckAnswer, UsageAckRequest, UsageEntry, UsageFeed, UsageReadRequest,
 };
@@ -504,18 +504,16 @@ impl ColliculusSource {
                     if let Some(record) = &entry.record {
                         match astrocyte_core::media::map_record(record) {
                             Ok(Some((event, media))) => {
-                                let outcome = record_media_event_in_tx(tx, &event, &media, now)
-                                    .map_err(|error| format!("record media event: {error:?}"))?;
-                                state
-                                    .record_charge_basis_in_tx(
+                                let outcome = state
+                                    .record_call_in_tx(
                                         tx,
-                                        &outcome,
                                         &event,
+                                        now,
+                                        DeliveryPath::Read,
+                                        Some(&media),
                                         astrocyte_core::media::charge_basis_sign_in_method(record),
                                     )
-                                    .map_err(|error| {
-                                        format!("record media charge basis: {error}")
-                                    })?;
+                                    .map_err(|error| format!("record media event: {error:?}"))?;
                                 state
                                     .link_budget_event(
                                         tx,

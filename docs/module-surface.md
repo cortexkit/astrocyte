@@ -167,6 +167,13 @@ Records one usage event pushed by a peer. Required: `producer`,
 `attempt_ordinal`. `measurements` defaults to empty; each item has `role`,
 `unit`, `kind`, `source` and optional `quantity_units`, `quantity_exponent`.
 
+For a new event with a provider and sign-in method, pricing uses the Tracker's
+decision: this computer's setting row, the paying login's plan fact, the
+provider and sign-in pair fact, then `unknown`. Otherwise it uses the supplied
+basis. Without a setting row, the producer's basis stands until the Tracker
+loads catalog facts. Redelivery always compares with the basis the producer
+sent, not a later catalog value or the Tracker's decision.
+
 After budget admission, set `budget_request_id` to the request ID that placed
 the hold, not an extension ID or the returned `hold_id`. The optional `owner`
 object carries `agent_id` and/or `project_id`, both optional strings, from the
@@ -633,13 +640,16 @@ Reads never write. A refusal on a read is one of the codes below.
   The reply has `rows` grouped by `producer`, `provider`, `sign_in_method`,
   `producer_basis`, `decided_basis`, and `source`. Each row includes a `count`
   and `disagrees` (true when the bases differ). Sources are `setting`,
-  `plan:<provider>/<tier>`, `pair`, or `none`. Only new calls with a provider and
-  sign-in method have decisions. A setting wins. Otherwise the Tracker uses the
+  `plan:<provider>/<tier>`, `pair`, `producer`, or `none`. Only new calls with a
+  provider and sign-in method have decisions. A setting wins. Otherwise the Tracker uses the
   plan fact for the paying login's vault plan in force at the call's occurrence
   time, then the sign-in pair fact in force at that time, or unknown if neither
-  exists. Hand-recorded plans are not consulted. Both facts come from the dated
-  timelines in `plan.prices`; the basis on a price row is not used. Undated calls
-  use no catalog fact. The comparison does not feed pricing or change ledger coverage.
+  exists. `producer` means the Tracker had no catalog facts loaded at intake
+  and no setting row matched. Hand-recorded plans are not consulted. Both facts
+  come from dated timelines in `plan.prices`, not the basis on a price row. Undated calls
+  use no catalog fact. The read is diagnostic: pricing uses the call's recorded
+  basis, which is the Tracker's decision for new calls that have both identifiers.
+  Older calls retain their recorded basis.
 - `spend.ledger.coverage`: `set_aside_by_source`, `skipped_local_by_source`, `events_total`,
   `events_unpriced`, `events_undated`, `zero_measurement_events`,
   `unpriced_events_by_reason`, `unpriced_measurements_by_reason`,

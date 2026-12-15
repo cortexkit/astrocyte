@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::canon::{canonical_hash, jcs_serialize, CanonError};
+use crate::charge_basis::{decide_event, record_decision_in_tx, DecisionInputs};
 use crate::fact::{event_id, ChargeBasis};
 
 mod budget_stamp;
@@ -552,7 +553,7 @@ pub fn record_event_in_tx(
     recorded_at_ms: i64,
     delivery: DeliveryPath,
 ) -> Result<EventRecordOutcome, IngestError> {
-    record_event_with_facts_in_tx(tx, request, recorded_at_ms, delivery, None)
+    record_event_with_facts_in_tx(tx, request, recorded_at_ms, delivery, None, None)
 }
 
 /// Records media pricing and caller evidence with the event. Passing it separately keeps the
@@ -563,15 +564,25 @@ pub fn record_media_event_in_tx(
     media: &crate::media::MediaEvidence,
     recorded_at_ms: i64,
 ) -> Result<EventRecordOutcome, IngestError> {
-    record_event_with_facts_in_tx(tx, request, recorded_at_ms, DeliveryPath::Read, Some(media))
+    record_event_with_facts_in_tx(
+        tx,
+        request,
+        recorded_at_ms,
+        DeliveryPath::Read,
+        Some(media),
+        None,
+    )
 }
 
-fn record_event_with_facts_in_tx(
+/// Records a delivery with any media evidence and cached charge-basis inputs.
+/// Charge basis is decided only for a new call, before pricing sees the event.
+pub fn record_event_with_facts_in_tx(
     tx: &Transaction<'_>,
     request: &EventRecordRequest,
     recorded_at_ms: i64,
     delivery: DeliveryPath,
     media: Option<&crate::media::MediaEvidence>,
+    basis_inputs: Option<DecisionInputs<'_>>,
 ) -> Result<EventRecordOutcome, IngestError> {
     validate_event_request(request, recorded_at_ms)?;
     // Payer reads can name a hold without supplying any owner fields.
@@ -626,8 +637,23 @@ fn record_event_with_facts_in_tx(
         });
     }
 
-    let local_event_id =
-        insert_event(tx, request, recorded_at_ms, media.map(|media| &media.facts))?;
+    let decision = basis_inputs
+        .map(|inputs| decide_event(tx, request, inputs))
+        .transpose()?
+        .flatten();
+    let charge_basis = decision
+        .as_ref()
+        .map_or(request.charge_basis, |decision| decision.basis);
+    let local_event_id = insert_event(
+        tx,
+        request,
+        recorded_at_ms,
+        media.map(|media| &media.facts),
+        charge_basis,
+    )?;
+    if let Some(decision) = &decision {
+        record_decision_in_tx(tx, &local_event_id, request.charge_basis, decision)?;
+    }
     if stamps_budget {
         budget_stamp::insert(tx, &local_event_id, request)?;
     }
@@ -1078,8 +1104,7 @@ fn load_event_payload(
     request: &EventRecordRequest,
     include_media_caller: bool,
 ) -> Result<Option<(String, i64, EventPayload)>, IngestError> {
-    // `IS` is null-safe equality: a lineage-absent request must find the
-    // lineage-absent stored row, which `= NULL` could never match.
+    // `IS` matches absent lineages, which `= NULL` would miss.
     let stored = tx
         .prepare_cached(
             "SELECT prior_event_ref,harness,project_root,session,run_ref,work_class,
@@ -1145,6 +1170,19 @@ fn load_event_payload(
     let Some((event_id, event_key, mut payload)) = stored else {
         return Ok(None);
     };
+    // Calls without a provider never get a decision row. For other calls, the
+    // producer's basis can differ from the one the event stores for pricing.
+    if payload.provider.as_deref().is_some_and(|id| !id.is_empty()) {
+        let producer_basis = tx
+            .prepare_cached("SELECT producer_basis FROM charge_basis_decision WHERE event_key=?1")?
+            .query_row([event_key], |row| row.get::<_, String>(0))
+            .optional()?;
+        if let Some(basis) = producer_basis {
+            payload.charge_basis = ChargeBasis::parse(&basis).ok_or_else(|| {
+                stored_value_error(0, "charge_basis_decision.producer_basis", &basis)
+            })?;
+        }
+    }
     if let Some(media) = payload.media.as_mut().filter(|_| include_media_caller) {
         media.caller = crate::media::read_caller(tx, event_key)?;
     }
@@ -1186,6 +1224,7 @@ fn insert_event(
     request: &EventRecordRequest,
     recorded_at_ms: i64,
     media: Option<&crate::media::MediaFacts>,
+    charge_basis: ChargeBasis,
 ) -> Result<String, IngestError> {
     // Identity is {producer, producer_lineage, producer_ref} and must not
     // change: the same charge re-exported with the same pin must dedupe.
@@ -1228,7 +1267,7 @@ fn insert_event(
             request.model,
             request.account_ref,
             request.auth_selection,
-            request.charge_basis.as_str(),
+            charge_basis.as_str(),
             request.charge_basis_mapping_version,
             request.charge_basis_overrides,
             request.flow_ref,

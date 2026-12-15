@@ -6,8 +6,7 @@ use astrocyte_core::budget_holds::{store, MatchedByRequest};
 use astrocyte_core::budget_periods::{previous_month_start_ms, BudgetPeriods, BudgetTimezone};
 use astrocyte_core::budget_totals::{read_priced, BudgetTotals};
 use astrocyte_core::ingest::{
-    record_event_in_tx, DeliveryPath, EventRecordOutcome, EventRecordRequest, IngestError,
-    RecordDisposition,
+    DeliveryPath, EventRecordOutcome, EventRecordRequest, IngestError, RecordDisposition,
 };
 use rusqlite::{Connection, Transaction};
 
@@ -208,8 +207,7 @@ impl SharedState {
         request: &EventRecordRequest,
         at: i64,
     ) -> Result<EventRecordOutcome, IngestError> {
-        let outcome = record_event_in_tx(tx, request, at, DeliveryPath::Read)?;
-        self.record_credential_charge_basis_in_tx(tx, &outcome, request)?;
+        let outcome = self.record_credential_event_in_tx(tx, request, at, DeliveryPath::Read)?;
         self.link_budget_event(tx, &outcome, request.budget_request_id.as_deref(), at)?;
         Ok(outcome)
     }

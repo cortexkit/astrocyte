@@ -944,6 +944,251 @@ fn charge_basis_model_runner_attempts_each_record_one_decision() {
             "source":"setting", "count":2, "disagrees":true
         }])
     );
+    assert_eq!(
+        read_rows(
+            &state,
+            "SELECT charge_basis FROM usage_event ORDER BY event_key",
+            |row| row.get::<_, String>(0)
+        ),
+        ["subscription_included", "subscription_included"]
+    );
+}
+
+struct ChargeBasisCatalog(fusiform_protocol::PlanPricesResponse);
+
+impl astrocyte_core::multiplier::PlanPriceSource for ChargeBasisCatalog {
+    fn plan_prices(
+        &self,
+        _: fusiform_protocol::PlanPricesRequest,
+    ) -> Result<fusiform_protocol::PlanPricesResponse, CatalogCallError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn charge_basis_model_runner_uses_producer_only_until_catalog_facts_are_loaded() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "no-catalog", 1);
+    let mut fact = sample_rows(LEGACY).pop().unwrap();
+    append_values(&path, &[fact.clone()]);
+    let state = test_state();
+    assert!(state.charge_basis_cache().snapshot().is_none());
+    assert_eq!(drain(&state, &path).events_recorded, 1);
+    price(&state, false, false);
+
+    let mut reply: fusiform_protocol::PlanPricesResponse = serde_json::from_str(include_str!(
+        "../../../astrocyte-core/test-vectors/fusiform-charge-basis-v2/synthetic-at-transition.json"
+    ))
+    .unwrap();
+    reply.charge_basis.clear();
+    reply.plan_charge_basis.clear();
+    state
+        .charge_basis_cache()
+        .refresh(&ChargeBasisCatalog(reply), 1)
+        .unwrap();
+    fact["fact_id"] = json!("second-call");
+    add_segment(&path, 2, "second-call", &fact.to_string());
+    assert_eq!(drain(&state, &path).events_recorded, 1);
+    price(&state, false, false);
+
+    let rows = read_rows(
+        &state,
+        "SELECT e.charge_basis,d.producer_basis,d.decided_basis,d.source,
+                (SELECT SUM(charge_nanos) FROM priced_charge p WHERE p.event_key=e.event_key)
+         FROM usage_event e JOIN charge_basis_decision d USING(event_key) ORDER BY e.event_key",
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        },
+    );
+    assert_eq!(
+        rows,
+        [
+            (
+                "metered_api".into(),
+                "metered_api".into(),
+                "metered_api".into(),
+                "producer".into(),
+                Some(12_000)
+            ),
+            (
+                "unknown".into(),
+                "metered_api".into(),
+                "unknown".into(),
+                "none".into(),
+                None
+            ),
+        ]
+    );
+}
+
+#[test]
+fn charge_basis_model_runner_plan_prices_unknown_as_covered_and_replays_producer_basis() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "plan-basis", 1);
+    let state = test_state();
+    let mut reply: Value = serde_json::from_str(include_str!(
+        "../../../astrocyte-core/test-vectors/fusiform-charge-basis-v2/synthetic-at-transition.json"
+    ))
+    .unwrap();
+    let at = reply["resolved_at_ms"].as_i64().unwrap();
+    let mut fact = sample_rows(LEGACY).pop().unwrap();
+    fact["occurred_at_ms"] = json!(at);
+    fact["auth_selection"] = json!("oauth:anthropic:plan-login");
+    fact["charge_basis"] = json!("unknown");
+    append_values(&path, &[fact.clone()]);
+    state.ordered_write(|tx| {
+        tx.execute_batch(
+            "INSERT INTO vault_plan_history(credential_id,provider,plan_tier,plan_key,source,effective_from_ms,observed_at_ms)
+               VALUES ('oauth:anthropic:plan-login','anthropic','pro','anthropic/pro','detected',1,1);
+             INSERT INTO credential_subscription(credential_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms,operator)
+               VALUES ('oauth:anthropic:plan-login','anthropic','pro',2000,'USD',2,'month',1,NULL);",
+        ).map_err(|error| error.to_string())?;
+        Ok(((), true))
+    }).unwrap();
+    let refresh = |reply, version| {
+        let catalog = ChargeBasisCatalog(serde_json::from_value(reply).unwrap());
+        state
+            .charge_basis_cache()
+            .refresh(&catalog, version)
+            .unwrap();
+    };
+    refresh(reply.clone(), 1);
+    assert_eq!(drain(&state, &path).events_recorded, 1);
+    price(&state, false, false);
+
+    let charges = || {
+        read_rows(
+            &state,
+            "SELECT outcome,charge_nanos FROM priced_charge ORDER BY charge_key",
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+    };
+    let before = charges();
+    assert_eq!(
+        before,
+        [("covered".into(), Some(0)), ("covered".into(), Some(0))]
+    );
+    let comparison = || {
+        crate::ops::dispatch(
+            &state,
+            crate::ops::OP_CHARGE_BASIS_COMPARE,
+            json!({"from_ms":at, "to_ms":at + 1}),
+        )
+        .unwrap()["rows"]
+            .clone()
+    };
+    let original_decision = json!([{
+        "producer":"broca", "provider":"anthropic", "sign_in_method":"oauth",
+        "producer_basis":"unknown", "decided_basis":"subscription_included",
+        "source":"plan:anthropic/pro", "count":1, "disagrees":true
+    }]);
+    assert_eq!(comparison(), original_decision);
+
+    reply["plan_charge_basis"][0]["basis"] = json!("metered_api");
+    refresh(reply, 2);
+    let snapshot = state.charge_basis_cache().snapshot().unwrap();
+    assert_eq!(
+        snapshot.1.plan_at("anthropic", "pro", at),
+        Some(astrocyte_core::fact::ChargeBasis::MeteredApi)
+    );
+    let store = Connection::open(&path).unwrap();
+    let replay = || {
+        store
+            .execute("UPDATE export_meta SET source_epoch=source_epoch+1", [])
+            .unwrap();
+        drain(&state, &path)
+    };
+    assert_eq!(replay().quarantined_redeliveries, 0);
+    assert_eq!(count(&state, "rejected_delivery"), 0);
+
+    // The new producer value matches the stored pricing basis, not what it originally sent.
+    fact["charge_basis"] = json!("subscription_included");
+    store
+        .execute(
+            "UPDATE export_facts SET segment_json=?1 WHERE export_seq=1",
+            [fact.to_string()],
+        )
+        .unwrap();
+    assert_eq!(replay().quarantined_redeliveries, 1);
+    assert_eq!(count(&state, "rejected_delivery"), 1);
+    assert_eq!(count(&state, "usage_event"), 1);
+    assert_eq!(comparison(), original_decision);
+    assert_eq!(charges(), before);
+}
+
+#[test]
+fn charge_basis_model_runner_go_uses_the_setting_without_a_plan_fact() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "go-basis", 1);
+    let mut fact = sample_rows(LEGACY).pop().unwrap();
+    fact["provider"] = json!("opencode-go");
+    fact["auth_selection"] = json!("apikey:opencode-go:login");
+    append_values(&path, &[fact]);
+    let state = test_state();
+    crate::managed_settings::apply(
+        &state,
+        json!({
+            "charge_basis": {"opencode-go": {"apikey": "subscription_included"}}
+        }),
+    )
+    .unwrap();
+    assert!(state.charge_basis_cache().snapshot().is_none());
+    assert_eq!(drain(&state, &path).events_recorded, 1);
+    let rows = read_rows(&state, "SELECT charge_basis FROM usage_event", |r| {
+        r.get::<_, String>(0)
+    });
+    assert_eq!(rows, ["subscription_included"]);
+    let result = crate::ops::dispatch(
+        &state,
+        crate::ops::OP_CHARGE_BASIS_COMPARE,
+        json!({"from_ms":0, "to_ms":3001}),
+    )
+    .unwrap();
+    assert_eq!(
+        result["rows"],
+        json!([{
+            "producer":"broca", "provider":"opencode-go", "sign_in_method":"apikey",
+            "producer_basis":"metered_api", "decided_basis":"subscription_included",
+            "source":"setting", "count":1, "disagrees":true
+        }])
+    );
+}
+
+#[test]
+fn charge_basis_model_runner_keeps_producer_basis_without_sign_in_method() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "no-sign-in", 1);
+    let mut fact = sample_rows(LEGACY).pop().unwrap();
+    fact.as_object_mut().unwrap().remove("auth_selection");
+    append_values(&path, &[fact]);
+    let state = test_state();
+    assert_eq!(drain(&state, &path).events_recorded, 1);
+    price(&state, false, false);
+    assert_eq!(
+        read_rows(
+            &state,
+            "SELECT charge_basis,outcome,charge_nanos FROM priced_charge ORDER BY role",
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?
+            ))
+        ),
+        [
+            ("metered_api".into(), "priced".into(), 10_000),
+            ("metered_api".into(), "priced".into(), 2_000)
+        ]
+    );
 }
 
 #[test]

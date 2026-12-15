@@ -101,9 +101,9 @@ impl BrocaSource {
 /// `spend.basis.correct` overwrites `usage_event.charge_basis`, so the
 /// original delivery no longer matches the event's current basis. The scope
 /// stamp is attribution only and never changes money, so an operator's
-/// correction must not keep the call from its agent, run and flow scope. Only
-/// an event with a `priced_charge` row whose origin is `basis_correction` is
-/// compared this way; an uncorrected event still needs an exact basis match.
+/// correction must not keep the call from its agent, run and flow scope. Calls
+/// with a decision row already retain the original producer basis. For other
+/// calls, only a `basis_correction` charge justifies comparing this way.
 /// The basis in force before the first correction survives only on a
 /// `priced_charge` row written before that correction. When no such row exists
 /// (the event was corrected before it was priced, or was never priced because
@@ -125,6 +125,7 @@ fn restates_before_basis_correction(
                  ORDER BY pc.pricing_generation,pc.charge_key LIMIT 1)
              FROM usage_event e
              WHERE e.producer=?1 AND e.producer_lineage IS ?2 AND e.producer_ref=?3
+               AND NOT EXISTS (SELECT 1 FROM charge_basis_decision d WHERE d.event_key=e.event_key)
                AND EXISTS (SELECT 1 FROM priced_charge pc
                            WHERE pc.event_key=e.event_key AND pc.origin='basis_correction')",
             params![event.producer, event.producer_lineage, event.producer_ref],

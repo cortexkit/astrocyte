@@ -824,16 +824,14 @@ fn op_event_ingest(state: &SharedState, params: Value) -> OpResult {
         .map_err(|error| ("malformed".into(), format!("event params: {error}")))?;
     state.ordered_op_write(|tx| {
         let recorded_at = now_ms();
-        let outcome = astrocyte_core::ingest::record_event_in_tx(
-            tx,
-            &request,
-            recorded_at,
-            astrocyte_core::ingest::DeliveryPath::Pushed,
-        )
-        .map_err(map_ingest_error)?;
-        state
-            .record_credential_charge_basis_in_tx(tx, &outcome, &request)
-            .map_err(|error| map_ingest_error(error.into()))?;
+        let outcome = state
+            .record_credential_event_in_tx(
+                tx,
+                &request,
+                recorded_at,
+                astrocyte_core::ingest::DeliveryPath::Pushed,
+            )
+            .map_err(map_ingest_error)?;
         state
             .link_budget_event(
                 tx,
@@ -2743,11 +2741,18 @@ mod tests {
     }
 
     #[test]
-    fn charge_basis_disagreement_keeps_producer_pricing_and_is_not_rewritten_on_redelivery() {
-        use crate::fusiform_client::{fixtures::CatalogPeer, FusiformClient};
-        use astrocyte_core::catalog_client::CatalogClient;
-
+    fn charge_basis_setting_controls_pushed_pricing_and_is_not_rewritten_on_redelivery() {
         let state = test_state();
+        dispatch(
+            &state,
+            OP_SUBSCRIPTION_SET,
+            json!({
+                "account_ref":"fixture", "provider":"anthropic", "plan_name":"plan",
+                "recurring_cost_minor":100, "currency":"USD", "amount_exponent":2,
+                "period":"month", "effective_from":1
+            }),
+        )
+        .unwrap();
         crate::managed_settings::apply(
             &state,
             json!({
@@ -2757,17 +2762,14 @@ mod tests {
         .unwrap();
         let event = json!({
             "producer":"comparison-fixture", "producer_ref":"call-1", "provider":"anthropic",
-            "model":"claude", "auth_selection":"apikey:anthropic:fixture", "occurred_at_ms":1000,
+            "model":"claude", "account_ref":"fixture",
+            "auth_selection":"apikey:anthropic:fixture", "occurred_at_ms":1000,
             "charge_basis":"metered_api", "measurements":[
                 {"role":"input", "unit":"token", "kind":"raw", "source":"usage", "quantity_units":2_000_000, "quantity_exponent":0}
             ]
         });
         let recorded = dispatch(&state, OP_EVENT_INGEST, event.clone()).unwrap();
-        let peer = CatalogPeer::start(1, 9, 1000);
-        let client = FusiformClient::for_test(peer.path.clone()).unwrap();
-        state
-            .install_catalog(Some(CatalogClient::connect(Arc::new(client)).unwrap()))
-            .unwrap();
+        assert!(state.charge_basis_cache().snapshot().is_none());
         let priced = dispatch(
             &state,
             OP_EVENT_REPRICE,
@@ -2787,9 +2789,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             charge,
-            ("metered_api".into(), "priced".into(), 6_000, "USD".into())
+            (
+                "subscription_included".into(),
+                "covered".into(),
+                0,
+                "USD".into()
+            )
         );
-        peer.finish();
 
         let mut second_event = event.clone();
         second_event["producer_ref"] = json!("call-2");
@@ -2803,6 +2809,7 @@ mod tests {
         .unwrap();
         let redelivery = dispatch(&state, OP_EVENT_INGEST, event).unwrap();
         assert_eq!(redelivery["event_id"], recorded["event_id"]);
+        assert_eq!(redelivery["disposition"], "exact_redelivery");
         let rows = |from, to| {
             dispatch(
                 &state,

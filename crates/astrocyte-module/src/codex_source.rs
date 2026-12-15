@@ -1719,7 +1719,7 @@ mod tests {
     }
 
     #[test]
-    fn charge_basis_bare_codex_transcripts_do_not_write_a_shadow_decision() {
+    fn charge_basis_bare_codex_transcripts_do_not_write_a_decision() {
         let temp = TempDir::new().unwrap();
         write_file(temp.path(), "sessions/rollout-a.jsonl", &parent_rollout());
         let state = test_state();
@@ -1727,7 +1727,7 @@ mod tests {
         assert_eq!(event_refs(&state).len(), 2);
         let rows: i64 = state
             .with_conn(|conn| {
-                conn.query_row("SELECT count(*) FROM charge_basis_shadow", [], |row| {
+                conn.query_row("SELECT count(*) FROM charge_basis_decision", [], |row| {
                     row.get(0)
                 })
                 .map_err(|error| error.to_string())

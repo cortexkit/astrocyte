@@ -215,14 +215,19 @@ fn charge_basis_reads_the_paying_logins_vault_plan_not_a_hand_plan() {
             "account_ref":account_ref,
         }))
         .unwrap();
-        let outcome = crate::ingest::record_event_in_tx(
+        crate::ingest::record_event_with_facts_in_tx(
             &tx,
             &event,
             TRANSITION,
             crate::ingest::DeliveryPath::Read,
+            None,
+            Some(DecisionInputs {
+                method: "oauth",
+                setting: None,
+                facts: Some(&facts),
+            }),
         )
         .unwrap();
-        record_shadow_in_tx(&tx, &outcome, &event, "oauth", None, Some(&facts)).unwrap();
     }
     tx.commit().unwrap();
     let rows = compare(

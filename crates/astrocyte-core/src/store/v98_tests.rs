@@ -8,8 +8,9 @@ fn charge_basis_migration_preserves_existing_calls_and_enforces_immutable_eviden
          VALUES ('call','producer','ref','openai','oauth:openai:login','metered_api',1)"
     )).unwrap();
 
-    assert_eq!(migrate_store(&store).unwrap().recorded, 98);
-    assert_eq!(migrate_store(&store).unwrap().applied, 0);
+    let through_98 = &MIGRATIONS[..=before.len()];
+    assert_eq!(store.migrate("astrocyte", through_98).unwrap().recorded, 98);
+    assert_eq!(store.migrate("astrocyte", through_98).unwrap().applied, 0);
     store.with_conn(|conn| {
         let before: (String, i64) = conn.query_row(
             "SELECT charge_basis, (SELECT count(*) FROM charge_basis_shadow) FROM usage_event WHERE event_id='call'",

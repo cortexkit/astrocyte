@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 98.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 99.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -15,7 +15,7 @@ copies that timeout without running the table-creating probes.
 | Table | Holds | Writes |
 |---|---|---|
 | `usage_event` | Each row records one usage event per producer reference and lineage, its admission selection (`auth_selection`), the paying credential (`resolved_credential`) when reported, and its pricing projection. | insert; three projection columns, see below |
-| `charge_basis_shadow` | Each row compares the original producer basis for a call with the Tracker's intake decision, including the sign-in method and the source of the decision. Existing events are not backfilled. Pricing and corrections do not use or change these rows. | insert only, once per decided event |
+| `charge_basis_decision` | Stores the original producer basis, the Tracker's intake decision, the sign-in method and the decision's source. Redelivery compares against the producer basis. Pricing reads the call's basis in `usage_event`, and corrections do not change this evidence. Migration 99 renames the table without changing existing rows. | insert only, once per decided event |
 | `budget_event_stamp` | Each row keeps the request id and owner fields supplied with a pushed event, separate from the recorded facts. | insert only, once per stamped event |
 | `budget_event_link` | Each row links a usage event to its budget request and carries the matched hold's agent, project and sign-in IDs independently of the hold row. | insert once per linked event; prunable |
 | `budget_hold` | Each row identifies a hold by budget request and records its placement owner, sign-in and timing. | derived; updated and pruned |
@@ -523,12 +523,23 @@ when they are the only measurements on an event, or in runs' unpriced counts.
 
 ## Charge basis
 
+When a new call names a provider and sign-in method, the Tracker stores its
+decision in `usage_event.charge_basis`. The first available value wins: this
+computer's setting row, the paying login's dated catalog plan fact, the dated
+catalog fact for the provider and sign-in pair, then `unknown`. A call without
+either identifier keeps the supplied basis. If there is no setting row and the
+Tracker hasn't loaded catalog facts since start, the producer's basis stands
+and the decision source is `producer`. Settings and catalog changes do not
+re-decide or reprice existing calls. Calls recorded before migration 99 retain
+their stored basis, even if a diagnostic decision row disagrees.
+
 `charge_basis` is one of:
 
 | Basis | Meaning | Pricing |
 |---|---|---|
 | `metered_api` | Billed per token at list price | Catalog rate; `priced` or `unpriced` |
 | `subscription_included` | Covered by a subscription plan | `covered` at zero when a plan is in force at the event's instant; else `unpriced` with `no_subscription_in_force`. |
+| `unknown` | No basis was established | `unpriced` with `charge_basis_unknown` |
 
 Coverage, call valuation and subscription reporting all use `match_plan` to
 choose which plan covers a call. A hand plan in force on the event's account wins.
@@ -543,11 +554,9 @@ An event without an account can match a credential plan but cannot inherit a
 hand plan through an alias; an event with neither identifier is never covered.
 Without a matching account or alias hand plan, Vault matching still prefers the
 paying credential to a single unambiguous credential plan for the account.
-| `unknown` | The producer cannot say who paid | `unpriced` with `charge_basis_unknown` |
-
 Transcripts alone leave the basis `unknown`, because they do not say how the
-call was paid for. A matching payer fact can set the basis before the first
-write. A pricing act that examines an event with no `occurred_at_ms`
+call was paid for. A matching payer fact can identify the paying login before
+the first write. A pricing act that examines an event with no `occurred_at_ms`
 records `undated_event`. The automatic pass skips calls whose basis is unknown.
 A metered event whose model the catalog does not cover is stored `unpriced` with
 `no_catalog_coverage`, including when the catalog refuses the dated read

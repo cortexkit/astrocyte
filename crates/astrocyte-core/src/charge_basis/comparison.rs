@@ -24,7 +24,7 @@ pub fn compare(conn: &Connection, range: &CompareRequest) -> rusqlite::Result<Ve
     let mut statement = conn.prepare_cached(
         "SELECT e.producer, e.provider, s.sign_in_method, s.producer_basis,
                 s.decided_basis, s.source, COUNT(*), s.producer_basis != s.decided_basis
-         FROM charge_basis_shadow s JOIN usage_event e ON e.event_key=s.event_key
+         FROM charge_basis_decision s JOIN usage_event e ON e.event_key=s.event_key
          WHERE COALESCE(e.occurred_at_ms,e.recorded_at_ms) >= ?1
            AND COALESCE(e.occurred_at_ms,e.recorded_at_ms) < ?2
          GROUP BY e.producer, e.provider, s.sign_in_method, s.producer_basis, s.decided_basis, s.source

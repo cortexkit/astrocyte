@@ -1,7 +1,10 @@
 //! Source page validation and drain health live here, apart from the loop that orders stages.
 
 use super::*;
-use astrocyte_core::{broca, ingest::RecordDisposition};
+use astrocyte_core::{
+    broca,
+    ingest::{DeliveryPath, RecordDisposition},
+};
 
 pub fn drain_once(
     state: &SharedState,
@@ -97,21 +100,23 @@ pub(super) fn drain_once_in_lane(
                 let locator = || format!("{discovery_path:?}:{}:export_seq:{seq}", cursor.lineage);
                 let keep_stamp = match fact {
                     broca_source::BrocaFact::Attempt(attempt, _) => {
-                        let outcome = broca::record_attempt_with_in_tx(
-                            tx,
-                            attempt,
-                            now_ms,
-                            |event, outcome| {
-                                state.record_credential_charge_basis_in_tx(tx, outcome, event)?;
+                        let outcome =
+                            broca::record_attempt_with_in_tx(tx, attempt, now_ms, |event| {
+                                let outcome = state.record_credential_event_in_tx(
+                                    tx,
+                                    event,
+                                    now_ms,
+                                    DeliveryPath::Read,
+                                )?;
                                 state.link_budget_event(
                                     tx,
-                                    outcome,
+                                    &outcome,
                                     event.run_ref.as_deref(),
                                     now_ms,
-                                )
-                            },
-                        )
-                        .map_err(|error| format!("record BROCA attempt: {error:?}"))?;
+                                )?;
+                                Ok(outcome)
+                            })
+                            .map_err(|error| format!("record BROCA attempt: {error:?}"))?;
                         events_recorded += attempt.calls.len() - outcome.skipped_shares.len();
                         if outcome.disposition == RecordDisposition::QuarantinedRedelivery {
                             quarantined_redeliveries += 1;
@@ -212,16 +217,9 @@ fn record_read_call(
 ) -> Result<bool, String> {
     // Re-reading a local store is not a producer redelivery and does not write
     // redelivery_log. A conflicting payload is still quarantined.
-    let outcome = astrocyte_core::ingest::record_event_in_tx(
-        tx,
-        event,
-        now_ms,
-        astrocyte_core::ingest::DeliveryPath::Read,
-    )
-    .map_err(|error| format!("record producer event: {error:?}"))?;
-    state
-        .record_credential_charge_basis_in_tx(tx, &outcome, event)
-        .map_err(|error| format!("record producer charge basis: {error}"))?;
+    let outcome = state
+        .record_credential_event_in_tx(tx, event, now_ms, DeliveryPath::Read)
+        .map_err(|error| format!("record producer event: {error:?}"))?;
     if model_runner {
         state
             .link_budget_event(tx, &outcome, event.run_ref.as_deref(), now_ms)
