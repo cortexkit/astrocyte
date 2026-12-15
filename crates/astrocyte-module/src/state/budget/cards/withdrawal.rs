@@ -112,7 +112,7 @@ impl SharedState {
     }
 }
 
-async fn withdraw_peer_card(
+pub(super) async fn withdraw_peer_card(
     peer: &impl ConsentPeer,
     card: &BudgetCard,
     id: &str,

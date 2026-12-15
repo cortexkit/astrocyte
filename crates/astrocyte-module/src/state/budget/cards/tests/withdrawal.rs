@@ -294,3 +294,68 @@ async fn budget_card_wait_withdraw_retires_a_filing_accepted_while_it_waits() {
     assert_eq!(rows.filings.len(), 1);
     assert_eq!(rows.records[pending_id(&pending)]["state"], "withdrawn");
 }
+
+/// Cingulate's recorded `consent.withdraw` exchanges for a Spending Tracker
+/// card (tag `consent-requester-astrocyte-withdraw-v1`, pinned verbatim with
+/// its SHA256SUMS). The recording files the `rule-ask` media card, so the
+/// replay gives the Tracker's card that card's requester ref and presence
+/// rule. Every reply byte is Cingulate's.
+#[tokio::test]
+async fn budget_card_wait_withdraw_replays_cingulate_recorded_replies() {
+    const DIR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/cingulate-withdraw-v1/"
+    );
+    let read = |name: &str| std::fs::read(format!("{DIR}{name}")).unwrap();
+    let sums = String::from_utf8(read("SHA256SUMS")).unwrap();
+    assert_eq!(sums.lines().count(), 24);
+    for line in sums.lines() {
+        let (digest, name) = line.split_once("  ").unwrap();
+        use sha2::{Digest, Sha256};
+        let actual = format!("{:x}", Sha256::digest(read(name)));
+        assert_eq!(actual, digest, "{name} changed since it was recorded");
+    }
+
+    struct Recorded(Vec<u8>);
+    impl ConsentPeer for Recorded {
+        async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, Unavailable> {
+            assert_eq!(method, "consent.withdraw");
+            assert_eq!(params, json!({"elicitation_id": "el_1"}));
+            Ok(self.0.clone())
+        }
+    }
+
+    let state = test_state();
+    prepare(&state, 1, 10);
+    let pending = ask(&state, &search("example-search"), NOW);
+    let mut card =
+        state.with_budget_ledger(|ledger, _, _| ledger.cards()[pending_id(&pending)].clone());
+    card.card_id = "example-card".into();
+    card.require_presence = false;
+    let request: Value =
+        serde_json::from_slice(&read("withdraw-pending-withdraw-request.json")).unwrap();
+    assert_eq!(request["method"], "consent.withdraw");
+
+    // Withdrawn while pending: this withdraw settled the card.
+    let peer = Recorded(read("withdraw-pending-withdraw-reply.json"));
+    let withdrawn = super::super::withdrawal::withdraw_peer_card(&peer, &card, "el_1").await;
+    assert!(matches!(withdrawn, Ok(("abandoned", true))));
+
+    // The phone answered first: the answer stands and nothing was withdrawn.
+    let peer = Recorded(read("answered-then-withdraw-withdraw-reply.json"));
+    let answered = super::super::withdrawal::withdraw_peer_card(&peer, &card, "el_1").await;
+    assert!(matches!(answered, Ok(("approved", false))));
+
+    // A second withdraw returns the same withdrawn record. The Tracker never
+    // sends it: a card it already holds as withdrawn answers `false` locally
+    // (`budget_card_wait_withdraw_checks_filing_principal_after_restart`).
+    assert_eq!(
+        read("withdraw-twice-withdraw-again-reply.json"),
+        read("withdraw-twice-withdraw-reply.json")
+    );
+
+    // An id Cingulate doesn't hold for this requester is a missing card.
+    let refusal: Value =
+        serde_json::from_slice(&read("withdraw-unknown-withdraw-refusal.json")).unwrap();
+    assert!(is_missing_card(refusal["code"].as_str().unwrap()));
+}

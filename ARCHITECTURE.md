@@ -117,9 +117,9 @@ backstop. Spend verdicts never contact the hub.
 
 For new calls with provider and sign-in method, the Tracker records the charge
 basis from this computer's setting row, then the login's plan fact, then the
-pair fact, or unknown. With no setting, the producer's basis stands until the
-Tracker loads catalog facts. Calls missing either identifier keep the producer's basis.
-Startup restores cached catalog facts before intake.
+pair fact, or unknown. Startup restores the last catalog facts read; with no
+setting and none ever read, the producer's basis stands. Calls missing either
+identifier keep the producer's basis.
 
 Pricing uses dated catalog rates and records the fact or refusal. Reasoning
 uses the output rate only when the catalog allows it and no variant is selected.
@@ -203,9 +203,8 @@ Reads:
   `usage.steps.read`, `usage.steps.subscribe`;
 - `watermark.get`, THALAMUS's read watermark.
 
-Admission writes: `budget.verdict`, `budget.release`, `budget.withdraw`.
-
-Ledger writes: `spend.event.ingest`, `spend.correction.ingest`,
+Writes: `budget.verdict`, `budget.release`, `budget.withdraw`,
+`spend.event.ingest`, `spend.correction.ingest`,
 `spend.chargeability.settle`, `spend.statement.import`,
 `spend.subscription.set`, `spend.subscription.close`, and three operator
 corrections: `spend.event.reprice`, `spend.basis.correct` and

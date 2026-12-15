@@ -480,12 +480,20 @@ impl ConsentPeer for Route<'_> {
         .await
         {
             Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(CallError::Module(error))) if error.code == "elicitation_not_found" => {
+            Ok(Err(CallError::Module(error))) if is_missing_card(&error.code) => {
                 Err(Unavailable::MissingCard)
             }
             _ => Err(Unavailable::Peer),
         }
     }
+}
+
+/// Cingulate refuses an id it doesn't hold for this requester with the same code
+/// it uses for another requester's card, so it can't tell the two apart for us.
+/// The Tracker only asks about ids Cingulate returned on its own route, so
+/// either code means the card is gone.
+fn is_missing_card(code: &str) -> bool {
+    matches!(code, "elicitation_not_found" | "elicitation_not_owner")
 }
 
 async fn open_card_route(consumer: &SubcConsumer) -> Result<RouteHandle, Unavailable> {
