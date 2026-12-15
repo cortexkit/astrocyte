@@ -174,12 +174,11 @@ async fn budget_card_wait_withdraw_never_files_a_known_unsent_card() {
 }
 
 #[tokio::test]
-async fn budget_card_wait_connector_wording_is_pinned_before_filing() {
+async fn budget_card_wait_search_wording_is_pinned_before_filing() {
     let state = test_state();
     prepare(&state, 1, 10);
     let peer = Fake::default();
-    let mut params = search("example-connector");
-    params["kind"] = json!("connector");
+    let mut params = search("example-search");
     let pending = ask(&state, &params, NOW);
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();
@@ -187,7 +186,25 @@ async fn budget_card_wait_connector_wording_is_pinned_before_filing() {
     assert_eq!(ask(&state, &params, NOW + 2_000), pending);
     tick(&state, &peer, NOW + 2_000).await;
     let rows = peer.0.lock().unwrap();
-    assert_eq!(rows.filings[0]["prompt"], "Your $1.00 daily limit is reached. This needs about $2.00 more. Allow once runs this call. If the agent has stopped waiting, it runs when the agent resumes it.");
+    assert_eq!(rows.filings[0]["prompt"], "Your $1.00 daily limit is reached. This needs about $2.00 more. Allow once runs this search. If the agent has stopped waiting, it runs when the agent resumes it.");
+}
+
+/// No connector spender waits on its card, so a connector card makes no
+/// promise to run later.
+#[tokio::test]
+async fn budget_card_wait_connector_card_keeps_the_plain_question() {
+    let state = test_state();
+    prepare(&state, 1, 10);
+    let peer = Fake::default();
+    let mut params = search("example-connector");
+    params["kind"] = json!("connector");
+    ask(&state, &params, NOW);
+    file(&state, &peer).await;
+    let rows = peer.0.lock().unwrap();
+    assert_eq!(
+        rows.filings[0]["prompt"],
+        "Your $1.00 daily limit is reached. This needs about $2.00 more. Allow it once?"
+    );
 }
 
 #[tokio::test]

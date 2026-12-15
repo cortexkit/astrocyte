@@ -149,9 +149,10 @@ pub(super) fn record_filing_request(
     use cortexkit_role_budget::Kind;
     card.filing_request = Some(CardFilingRequest {
         spender_module: spender.into(),
+        // Only searches wait on their card and resume today. A connector
+        // spender doesn't, so its card must not promise that it runs later.
         wording: match request.kind {
             Kind::Search => Some(CardWaitWording::SearchV1),
-            Kind::Connector => Some(CardWaitWording::ConnectorV1),
             _ => None,
         },
     });
@@ -217,15 +218,13 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         json!({"label": spent_label, "value": usd(card.counted_nanos)}),
         json!({"label": "This needs about", "value": more}),
     ];
-    let action = match card
+    let action = card
         .filing_request
         .as_ref()
         .and_then(|request| request.wording)
-    {
-        Some(CardWaitWording::SearchV1) => Some("this search"),
-        Some(CardWaitWording::ConnectorV1) => Some("this call"),
-        None => None,
-    };
+        .map(|wording| match wording {
+            CardWaitWording::SearchV1 => "this search",
+        });
     let question = action.map_or_else(
         || "Allow it once?".into(),
         |action| format!("Allow once runs {action}. If the agent has stopped waiting, it runs when the agent resumes it."),

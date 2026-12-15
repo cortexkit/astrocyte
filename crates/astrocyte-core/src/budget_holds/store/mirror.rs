@@ -57,7 +57,6 @@ pub struct CardFilingRequest {
 #[serde(rename_all = "snake_case")]
 pub enum CardWaitWording {
     SearchV1,
-    ConnectorV1,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]

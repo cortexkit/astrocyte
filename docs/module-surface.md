@@ -1595,8 +1595,10 @@ becomes the amount checked and reserved.
   outcome. If approved, a positive-estimate retry grants the original terms,
   not any new amount.
 
-Search and connector cards explain that approval runs only the reviewed request,
-including when the agent has stopped waiting and later resumes it. A retry while
+Search cards explain that approval runs only the reviewed request,
+including when the agent has stopped waiting and later resumes it. Other cards,
+connector calls included, ask the plain question, because those spenders don't
+wait on a card. A retry while
 the card is open does not file it again or change its content.
 
 For `kind: "media"`, optional `media` describes what is being made:
