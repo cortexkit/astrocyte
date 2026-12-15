@@ -8,7 +8,7 @@ use serde::{de::DeserializeOwned, Serialize};
 mod mirror;
 pub use mirror::{
     append_event, load_cards, load_events, newest_event_cursor, page_events, save_card, BudgetCard,
-    CardContext, LimitEvent, LimitKey,
+    CardContext, CardFilingRequest, CardWaitWording, LimitEvent, LimitKey,
 };
 
 fn encode<T: Serialize>(value: Option<&T>) -> rusqlite::Result<Option<String>> {

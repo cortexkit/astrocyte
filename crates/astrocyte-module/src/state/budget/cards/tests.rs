@@ -6,6 +6,8 @@ use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
 use crate::state::{leased_test_state, test_state};
 use astrocyte_core::budget_holds::{store, RequestTerms};
 
+mod withdrawal;
+
 const FIRST_OF_MONTH: i64 = 1_767_225_600_000;
 const FORTY_MINUTES: i64 = 40 * 60_000;
 const ONE_DOLLAR: u64 = 1_000_000_000;
@@ -101,6 +103,7 @@ struct Fake(Mutex<FakeRows>);
 struct FakeRows {
     records: BTreeMap<String, Value>,
     filings: Vec<Value>,
+    calls: Vec<(String, Value)>,
     lose_next_reply: bool,
     first_page_empty: bool,
 }
@@ -120,6 +123,7 @@ impl Fake {
 impl ConsentPeer for Fake {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, Unavailable> {
         let mut rows = self.0.lock().unwrap();
+        rows.calls.push((method.into(), params.clone()));
         let reply = match method {
             "consent.request" => {
                 assert_eq!(params["kind"], "consent");
@@ -142,6 +146,20 @@ impl ConsentPeer for Fake {
                 .find(|record| record["elicitation_id"] == params["elicitation_id"])
                 .ok_or(Unavailable::MissingCard)?
                 .clone(),
+            "consent.withdraw" => {
+                assert_eq!(params.as_object().unwrap().len(), 1);
+                let record = rows
+                    .records
+                    .values_mut()
+                    .find(|record| record["elicitation_id"] == params["elicitation_id"])
+                    .ok_or(Unavailable::MissingCard)?;
+                if record["state"] == "pending" {
+                    record["state"] = json!("withdrawn");
+                    record["settled_at_ms"] = json!(FIRST_OF_MONTH + 10_000);
+                    record.as_object_mut().unwrap().remove("answered_choice_id");
+                }
+                record.clone()
+            }
             "consent.answers" if rows.first_page_empty && params["since"] == 0 => {
                 json!({"records": [], "continuation": 1})
             }
@@ -150,7 +168,10 @@ impl ConsentPeer for Fake {
                     .records
                     .values()
                     .filter(|record| {
-                        matches!(record["state"].as_str(), Some("answered" | "expired"))
+                        matches!(
+                            record["state"].as_str(),
+                            Some("answered" | "expired" | "withdrawn")
+                        )
                     })
                     .collect();
                 json!({"records": records})
@@ -240,7 +261,15 @@ async fn budget_media_card_files_typed_scope_from_pre_upgrade_context_after_relo
     assert_eq!(reply["decision"], "ask");
     let id = reply["card_id"].as_str().unwrap();
     assert!(state.flush_budget_mirror().unwrap());
-    // The stored context predates typed scope: the filing is not saved with the card.
+    state.ordered_write(|tx| {
+        let changed = tx.execute(
+            "UPDATE budget_card SET media_context=json_remove(media_context,'$.filing_request') WHERE card_id=?1",
+            [id],
+        ).map_err(|error| error.to_string())?;
+        assert_eq!(changed, 1);
+        Ok(((), true))
+    }).unwrap();
+    // The old context has neither filing metadata nor a saved copy of the peer request.
     let saved: String = state
         .with_conn(|conn| {
             conn.query_row(
@@ -407,7 +436,7 @@ async fn budget_card_denial_dismissal_expiry_and_missing_presence_refuse_after_r
     let now = FIRST_OF_MONTH;
     for (id, status, choice, stored_status) in [
         ("denial", "answered", Some(DENY), "denied"),
-        ("dismissal", "withdrawn", None, "dismissed"),
+        ("dismissal", "dismissed", None, "dismissed"),
         ("expiry", "expired", None, "timed_out"),
         ("no-presence", "answered", Some(ALLOW), "denied"),
     ] {

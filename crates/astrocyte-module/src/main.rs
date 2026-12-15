@@ -909,6 +909,12 @@ impl ModuleHandler for AstrocyteHandler {
                 ops::budget_verdict_for_module(&self.state, &request.params, module_id)
             });
             route_reply::from_dispatch(method, outcome)
+        } else if let (ops::OP_BUDGET_WITHDRAW, Some(Principal::Reserved { module_id })) =
+            (method, route.principal.as_ref())
+        {
+            let outcome =
+                ops::budget_withdraw_for_module(&self.state, request.params, module_id).await;
+            route_reply::from_dispatch(method, outcome)
         } else {
             dispatch_route_request(&self.state, method, request.params, route.flow)
         };
@@ -1487,6 +1493,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 LOG_READ_WATERMARK_V1.to_string(),
                 cortexkit_role_budget::CONTRACT.to_string(),
                 cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY.to_string(),
+                cortexkit_role_budget::BUDGET_CARD_WAIT_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
             ],
@@ -2594,6 +2601,7 @@ mod tests {
             std::collections::BTreeSet::from([
                 "budget.release",
                 "budget.verdict",
+                "budget.withdraw",
                 "spend.basis.correct",
                 "spend.chargeability.settle",
                 "spend.correction.ingest",
@@ -3389,7 +3397,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn budget_verdict_and_release_admit_only_unscoped_reserved_modules() {
+    async fn budget_operations_admit_only_unscoped_reserved_modules() {
         let state = Arc::new(test_state());
         let daemon = FakeDaemon::start().await;
         let refresher = IdleRefresher::new();
@@ -3422,6 +3430,12 @@ mod tests {
                 ops::OP_BUDGET_RELEASE,
                 json!({"hold_id":"not-known"}),
                 json!({"released":false}),
+            ),
+            (
+                16,
+                "budget.withdraw",
+                json!({"request_id":"not-known"}),
+                json!({"withdrawn":false}),
             ),
         ] {
             for channel in [5, 7] {
@@ -3457,6 +3471,24 @@ mod tests {
                 ops::OP_BUDGET_RELEASE,
                 json!({"hold_id":null}),
                 "hold_id",
+            ),
+            (
+                17,
+                "budget.withdraw",
+                json!({"request_id":"not printable"}),
+                "request_id",
+            ),
+            (
+                18,
+                "budget.withdraw",
+                json!({"request_id":"run", "spender_module":"thalamus"}),
+                "spender_module",
+            ),
+            (
+                19,
+                ops::OP_VERDICT,
+                json!({"request_id":"not printable", "kind":"search", "est_cost_nanos":1}),
+                "request_id",
             ),
         ] {
             send(&mut stream, request_frame(6, corr, method, params)).await;
@@ -3850,6 +3882,7 @@ mod tests {
                 "log-read-watermark/v1",
                 "budget/v1",
                 "budget-media/v1",
+                "budget-card-wait/v1",
                 "bind-no-project/v1",
                 "flow-scopes/v1"
             ])

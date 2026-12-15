@@ -46,13 +46,13 @@ see [operations](operations.md).
   The manifest declares `flow-scopes/v1` and names these in `flow_operations`;
   the same list controls dispatch. Run reads retain their principal checks on
   flow routes.
-- Except for the two budget operations, every other operation on a flow route
+- Except for the budget operations, every other operation on a flow route
   is refused `flow_scopes_unsupported` before dispatch, including every ledger
   write and the principal-checked reads
   `usage.steps.subscribe`, `usage.steps.read`, `usage.runs.subscribe` and `watermark.get`. Without a
   flow, the step feed admits only local apps and Callosum phones and desktops, and
-  `watermark.get` admits only `thalamus-harness`. `budget.verdict` and
-  `budget.release` refuse flows with `not_permitted`. Tests:
+  `watermark.get` admits only `thalamus-harness`. `budget.verdict`,
+  `budget.release` and `budget.withdraw` refuse flows with `not_permitted`. Tests:
   `manifest_provides_flow_scopes_and_exact_read_operations`,
   `a_flow_stamped_subscription_report_is_advertised_and_served`,
   `a_flow_stamped_route_may_call_only_declared_operations`,
@@ -76,7 +76,7 @@ Integer bounds are the Rust type's range. Tests:
 `PUBLIC_OPERATION_NAMES` is the closed list. An unknown method is refused
 `unknown_method`. Ledger writes are serialized through one writer. Reads that
 query the store use a snapshot on a read-only connection and neither wait for
-nor block ingest. Budget admission and release change in-memory state and
+nor block ingest. Budget admission, release and withdrawal change in-memory state and
 persist it asynchronously.
 Test: `every_operation_name_reaches_its_own_handler`.
 
@@ -84,6 +84,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 |---|---|---|
  | `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?` |
 | `budget.release` | admission | `hold_id` |
+| `budget.withdraw` | admission | `request_id` |
  | `spend.limits.status` | read | none |
  | `spend.limits.media_check` | read | `agent_id`, `project_id?` |
 | `spend.limits.events` | read | `after?`, `limit?` |
@@ -1552,7 +1553,7 @@ Samples, generated through the real handler and pinned by test, are in
 
 ### Spend limits
 
-Astrocyte advertises `budget/v1` and `budget-media/v1`. Limits count current USD charges for
+Astrocyte advertises `budget/v1`, `budget-media/v1` and `budget-card-wait/v1`. Limits count current USD charges for
 `metered_api` calls and counted reservations. Subscription-included calls do not
 count. Periods follow `spend_limits.time_zone` or, when unset, the computer's
 system time zone, including daylight saving.
@@ -1563,11 +1564,11 @@ Ordinary admission reads memory only. Alfonso media admission also resolves
 the project's current workspace from stored placement facts. Spend reports and
 ledger rows remain local.
 Only reserved module principals may call
-`budget.verdict` and `budget.release`; apps and flows are refused
+`budget.verdict`, `budget.release` and `budget.withdraw`; apps and flows are refused
 `not_permitted`. Bad budget params are refused `malformed`, with the bad
 member in `detail.field`.
 
-#### Admission and release
+#### Admission, release and withdrawal
 
 `budget.verdict` requires `request_id` (1–128 printable ASCII characters,
 excluding space, unique on the computer), `kind` (`model`, `media`, `search`,
@@ -1593,6 +1594,10 @@ becomes the amount checked and reserved.
   and reports degraded health. Retry with the same `request_id` for the card
   outcome. If approved, a positive-estimate retry grants the original terms,
   not any new amount.
+
+Search and connector cards explain that approval runs only the reviewed request,
+including when the agent has stopped waiting and later resumes it. A retry while
+the card is open does not file it again or change its content.
 
 For `kind: "media"`, optional `media` describes what is being made:
 `kind` (`image`, `video`, `speech`, `transcription` or `music`), `use`
@@ -1653,6 +1658,12 @@ reservation to at most two minutes. A new granted extension can reopen a closed
 hold. The reservation is the granted estimates minus current matched priced
 spend, never below zero. A closed hold can still count as estimated spend while
 a matched metered call is unresolved and its budget period has not ended.
+
+`budget.withdraw` takes `request_id` and returns `{"result":{"withdrawn":true}}`
+when it withdraws that spender's open approval card. A later verdict with the
+same ID is checked fresh. It returns `withdrawn: false` for an unknown ID,
+another spender's card, or a card that is no longer open. An approval that
+settled first still stands. See the [served examples](../crates/astrocyte-module/test-vectors/budget-card-wait-v1/README.md).
 
 For Model Runner, the run ID is the placement's `request_id`. Astrocyte matches
 Voice and Media usage and `spend.event.ingest` only by the explicit

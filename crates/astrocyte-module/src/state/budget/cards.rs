@@ -1,18 +1,44 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use astrocyte_core::budget_holds::store::{BudgetCard, CardContext, LimitKey};
+use astrocyte_core::budget_holds::store::{
+    BudgetCard, CardContext, CardFilingRequest, CardWaitWording, LimitKey,
+};
 use astrocyte_core::budget_holds::{HoldOwner, MediaDetails};
 use cortexkit_role_budget::{SpendLimit, Verdict, VerdictRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use subc_client_rs::{CallError, SubcConsumer};
+use subc_client_rs::{CallError, RouteHandle, SubcConsumer};
 use subc_protocol::RouteTarget;
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::{now_ms, BudgetPeriods, SharedState};
 use crate::config::AtLimit;
 use crate::peer_exchange::{self, PeerAccess};
+
+mod withdrawal;
+
+#[derive(Default)]
+pub(super) struct Gates(Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>);
+
+impl Gates {
+    fn for_card(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        let mut gates = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(gate) = gates.get(id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() != 0);
+        let gate = Arc::new(AsyncMutex::new(()));
+        gates.insert(id.into(), Arc::downgrade(&gate));
+        gate
+    }
+}
 
 pub(super) const REQUESTER: &str = "card-requester-astrocyte/v1";
 const PRESENCE: &str = "consent-card-picks/v1";
@@ -111,7 +137,24 @@ pub(super) fn draft(
         explain_no_answer: capabilities.no_answer,
         elicitation_id: None,
         media_context: None,
+        filing_request: None,
     }
+}
+
+pub(super) fn record_filing_request(
+    card: &mut BudgetCard,
+    request: &VerdictRequest,
+    spender: &str,
+) {
+    use cortexkit_role_budget::Kind;
+    card.filing_request = Some(CardFilingRequest {
+        spender_module: spender.into(),
+        wording: match request.kind {
+            Kind::Search => Some(CardWaitWording::SearchV1),
+            Kind::Connector => Some(CardWaitWording::ConnectorV1),
+            _ => None,
+        },
+    });
 }
 
 pub(super) fn pending(card: &BudgetCard, mut limit: SpendLimit) -> Verdict {
@@ -174,10 +217,23 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         json!({"label": spent_label, "value": usd(card.counted_nanos)}),
         json!({"label": "This needs about", "value": more}),
     ];
+    let action = match card
+        .filing_request
+        .as_ref()
+        .and_then(|request| request.wording)
+    {
+        Some(CardWaitWording::SearchV1) => Some("this search"),
+        Some(CardWaitWording::ConnectorV1) => Some("this call"),
+        None => None,
+    };
+    let question = action.map_or_else(
+        || "Allow it once?".into(),
+        |action| format!("Allow once runs {action}. If the agent has stopped waiting, it runs when the agent resumes it."),
+    );
     let mut params = json!({
         "kind": "consent",
         "title": "Spending limit reached",
-        "prompt": format!("{reached} This needs about {more} more. Allow it once?"),
+        "prompt": format!("{reached} This needs about {more} more. {question}"),
         "target": {"kind": "spend", "label": "Spending Tracker"},
         "facts": facts,
         "scope": scope,
@@ -385,7 +441,8 @@ impl ConsentRecord {
                 Some("approved")
             }
             "answered" => Some("denied"),
-            "withdrawn" | "dismissed" => Some("dismissed"),
+            "withdrawn" => Some("abandoned"),
+            "dismissed" => Some("dismissed"),
             "expired" => Some("timed_out"),
             _ => None,
         }
@@ -408,7 +465,7 @@ trait ConsentPeer {
 
 struct Route<'a> {
     consumer: &'a SubcConsumer,
-    handle: subc_client_rs::RouteHandle,
+    handle: &'a RouteHandle,
 }
 
 impl ConsentPeer for Route<'_> {
@@ -418,7 +475,7 @@ impl ConsentPeer for Route<'_> {
         match tokio::time::timeout(
             PEER_TIMEOUT,
             self.consumer
-                .request(&self.handle, body, peer_exchange::options(PEER_TIMEOUT)),
+                .request(self.handle, body, peer_exchange::options(PEER_TIMEOUT)),
         )
         .await
         {
@@ -429,6 +486,23 @@ impl ConsentPeer for Route<'_> {
             _ => Err(Unavailable::Peer),
         }
     }
+}
+
+async fn open_card_route(consumer: &SubcConsumer) -> Result<RouteHandle, Unavailable> {
+    tokio::time::timeout(
+        PEER_TIMEOUT,
+        peer_exchange::open_route(
+            consumer,
+            RouteTarget::ManagementSurface {
+                module_id: PEER.into(),
+            },
+            "budget-cards",
+            peer_exchange::options(PEER_TIMEOUT),
+        ),
+    )
+    .await
+    .map_err(|_| Unavailable::Peer)?
+    .map_err(|_| Unavailable::Peer)
 }
 
 async fn call<T: serde::de::DeserializeOwned>(
@@ -527,20 +601,7 @@ impl SharedState {
         }
         let cards = self.pending_card_work(now_ms());
         if !cards.is_empty() {
-            let handle = tokio::time::timeout(
-                PEER_TIMEOUT,
-                peer_exchange::open_route(
-                    subc,
-                    RouteTarget::ManagementSurface {
-                        module_id: PEER.into(),
-                    },
-                    "budget-cards",
-                    peer_exchange::options(PEER_TIMEOUT),
-                ),
-            )
-            .await
-            .map_err(|_| Unavailable::Peer)?
-            .map_err(|_| Unavailable::Peer)?;
+            let handle = open_card_route(subc).await?;
             // A route handle cannot resend after Cingulate is replaced. Recheck
             // the catalog after opening so the capability observation covers the bind.
             let catalog = tokio::time::timeout(PEER_TIMEOUT, subc.catalog_list())
@@ -555,7 +616,7 @@ impl SharedState {
             self.poll_budget_cards(
                 &Route {
                     consumer: subc,
-                    handle,
+                    handle: &handle,
                 },
                 capabilities,
                 cards,
@@ -602,6 +663,8 @@ impl SharedState {
         now: i64,
     ) {
         for card in cards {
+            let gate = self.0.budget.card_gates.for_card(&card.card_id);
+            let _guard = gate.lock().await;
             if !self.is_current_card(&card) || !self.card_enabled(&card) {
                 continue;
             }
@@ -653,11 +716,7 @@ impl SharedState {
         if !self.is_current_card(card) || !self.card_enabled(card) {
             return Ok(());
         }
-        let params = filing(card).map_err(|error| {
-            tracing::error!(card_id = %card.card_id, error, "Could not file saved budget card");
-            Unavailable::InvalidCard
-        })?;
-        let filed: Filed = call(peer, "consent.request", params).await?;
+        let filed = self.send_card(peer, card).await?;
         // Cingulate deduplicates pending cards only. A settlement between the lookup
         // and refile can leave a second visible card. Prefer the earlier answer before
         // tracking the new id so that the extra card cannot change the first decision.
@@ -667,6 +726,19 @@ impl SharedState {
         updated.elicitation_id = Some(filed.elicitation_id);
         updated.sent_state = "sent".into();
         Ok(())
+    }
+
+    async fn send_card(
+        &self,
+        peer: &impl ConsentPeer,
+        card: &BudgetCard,
+    ) -> Result<Filed, Unavailable> {
+        let params = filing(card).map_err(|error| {
+            tracing::error!(card_id = %card.card_id, error, "Could not file saved budget card");
+            Unavailable::InvalidCard
+        })?;
+        self.with_budget_ledger(|ledger, _, _| ledger.note_card_send_attempt(&card.card_id));
+        call(peer, "consent.request", params).await
     }
 
     fn is_current_card(&self, card: &BudgetCard) -> bool {

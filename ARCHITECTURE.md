@@ -194,7 +194,7 @@ validates a settings file offline. The multiplier reads no settings.
 Dispatch and the manifest share `PUBLIC_OPERATION_NAMES` in `ops.rs`.
 
 Reads:
-- spend: `budget.verdict`, `spend.report`, `spend.subscription.report`,
+- spend: `spend.report`, `spend.subscription.report`,
   `spend.workclass.report`, `spend.ledger.coverage`, `spend.charge.explain`,
   `spend.reconcile`, `spend.quota.history`;
 - multiplier: `spend.multiplier.report`, `spend.multiplier.pace`;
@@ -203,7 +203,9 @@ Reads:
   `usage.steps.read`, `usage.steps.subscribe`;
 - `watermark.get`, THALAMUS's read watermark.
 
-Writes: `spend.event.ingest`, `spend.correction.ingest`,
+Admission writes: `budget.verdict`, `budget.release`, `budget.withdraw`.
+
+Ledger writes: `spend.event.ingest`, `spend.correction.ingest`,
 `spend.chargeability.settle`, `spend.statement.import`,
 `spend.subscription.set`, `spend.subscription.close`, and three operator
 corrections: `spend.event.reprice`, `spend.basis.correct` and

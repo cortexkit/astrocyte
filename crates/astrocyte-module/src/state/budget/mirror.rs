@@ -29,6 +29,7 @@ pub struct BudgetLedger {
     pub holds: HoldIndex,
     cards: BTreeMap<String, BudgetCard>,
     active_cards: BTreeMap<String, String>,
+    new_unsent_cards: BTreeSet<String>,
     events: BTreeMap<LimitKey, LimitEvent>,
     newest_committed_cursor: i64,
     pending: Batch,
@@ -78,6 +79,14 @@ impl BudgetLedger {
         if self.cards.get(&card.card_id) == Some(&card) {
             return;
         }
+        if card.state == "pending" && card.sent_state == "unsent" {
+            // Only a draft created in this process is known not to have reached Cingulate.
+            if !self.cards.contains_key(&card.card_id) {
+                self.new_unsent_cards.insert(card.card_id.clone());
+            }
+        } else {
+            self.new_unsent_cards.remove(&card.card_id);
+        }
         if card.state == "abandoned" {
             if self.active_cards.get(&card.request_id) == Some(&card.card_id) {
                 self.active_cards.remove(&card.request_id);
@@ -93,6 +102,14 @@ impl BudgetLedger {
 
     pub(super) fn active_card(&self, request_id: &str) -> Option<&BudgetCard> {
         self.cards.get(self.active_cards.get(request_id)?)
+    }
+
+    pub(super) fn never_attempted_card(&self, card_id: &str) -> bool {
+        self.new_unsent_cards.contains(card_id)
+    }
+
+    pub(super) fn note_card_send_attempt(&mut self, card_id: &str) {
+        self.new_unsent_cards.remove(card_id);
     }
 
     pub(super) fn abandon_card(&mut self, mut card: BudgetCard, now: i64) {
@@ -254,6 +271,8 @@ impl BudgetLedger {
             .retain(|_, card| !requests.contains(&card.hold_request_id));
         self.active_cards
             .retain(|_, id| self.cards.contains_key(id));
+        self.new_unsent_cards
+            .retain(|id| self.cards.contains_key(id));
         self.pending
             .cards
             .retain(|_, card| !requests.contains(&card.hold_request_id));

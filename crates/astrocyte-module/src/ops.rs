@@ -9,7 +9,8 @@ use astrocyte_core::report::{ReportError, ReportRequest};
 #[path = "../tests/support/analytics_vectors.rs"]
 mod analytics_vectors;
 use cortexkit_role_budget::{
-    validate_verdict_request, ReleaseReply, ReleaseRequest, MALFORMED, MAX_NANOS,
+    validate_verdict_request, ReleaseReply, ReleaseRequest, WithdrawReply, WithdrawRequest,
+    MALFORMED, MAX_NANOS,
 };
 use cortexkit_role_llm_runner::watermark::{
     WatermarkReply, WatermarkRequest, NOT_A_READ_SOURCE, WATERMARK_GET,
@@ -23,15 +24,20 @@ use crate::state::{now_ms, SharedState};
 
 pub const OP_VERDICT: &str = "budget.verdict";
 pub const OP_BUDGET_RELEASE: &str = "budget.release";
+pub const OP_BUDGET_WITHDRAW: &str = "budget.withdraw";
 pub const OP_LIMITS_STATUS: &str = "spend.limits.status";
 pub const OP_LIMITS_MEDIA_CHECK: &str = "spend.limits.media_check";
 pub const OP_LIMITS_EVENTS: &str = "spend.limits.events";
 pub const OP_LIMITS_SUBSCRIBE: &str = "spend.limits.subscribe";
 const _: () = assert!(same_str(OP_VERDICT, cortexkit_role_budget::VERDICT));
 const _: () = assert!(same_str(OP_BUDGET_RELEASE, cortexkit_role_budget::RELEASE));
+const _: () = assert!(same_str(
+    OP_BUDGET_WITHDRAW,
+    cortexkit_role_budget::WITHDRAW
+));
 
 pub fn is_budget_operation(name: &str) -> bool {
-    matches!(name, OP_VERDICT | OP_BUDGET_RELEASE)
+    matches!(name, OP_VERDICT | OP_BUDGET_RELEASE | OP_BUDGET_WITHDRAW)
 }
 
 pub fn is_spend_limits_read(name: &str) -> bool {
@@ -127,9 +133,10 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 34] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 35] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
+    OP_BUDGET_WITHDRAW,
     OP_LIMITS_STATUS,
     OP_LIMITS_MEDIA_CHECK,
     OP_LIMITS_EVENTS,
@@ -220,6 +227,7 @@ pub fn operation_schemas() -> Value {
 /// from drifting apart.
 fn operation_params_schema(name: &str) -> Value {
     let string = json!({"type": "string"});
+    let request_id = json!({"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+(?![\\s\\S])"});
     let optional_string = json!({"type": ["string", "null"]});
     let i64_value = json!({"type": "integer", "minimum": i64::MIN, "maximum": i64::MAX});
     let optional_i64 =
@@ -232,7 +240,7 @@ fn operation_params_schema(name: &str) -> Value {
         OP_VERDICT => closed_object(
             &["request_id", "kind", "est_cost_nanos"],
             json!({
-                "request_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+(?![\\s\\S])"},
+                "request_id": request_id,
                 "kind": {"enum": ["model", "media", "search", "connector", "embedding"]},
                 "est_cost_nanos": {"type": "integer", "minimum": 0, "maximum": MAX_NANOS},
                 "max_cost_nanos": {"type": "integer", "minimum": 0, "maximum": MAX_NANOS},
@@ -251,6 +259,7 @@ fn operation_params_schema(name: &str) -> Value {
             }),
         ),
         OP_BUDGET_RELEASE => closed_object(&["hold_id"], json!({"hold_id": string})),
+        OP_BUDGET_WITHDRAW => closed_object(&["request_id"], json!({"request_id": request_id})),
         OP_REPORT => closed_object(
             &["grouping", "grain", "timezone"],
             json!({
@@ -717,6 +726,13 @@ pub(crate) fn dispatch_with_clock(
     match method {
         OP_VERDICT => op_verdict(state, &params, "unknown", clock),
         OP_BUDGET_RELEASE => op_budget_release(state, params, clock),
+        OP_BUDGET_WITHDRAW => {
+            decode_budget_withdraw(params)?;
+            Err((
+                cortexkit_role_budget::NOT_PERMITTED.into(),
+                "Budget operations require a reserved module principal".into(),
+            ))
+        }
         OP_LIMITS_STATUS => crate::spend_limits_feed::status(state, params, clock),
         OP_LIMITS_MEDIA_CHECK => op_media_check(state, params, clock),
         OP_LIMITS_EVENTS => crate::spend_limits_feed::events(state, params),
@@ -1095,6 +1111,45 @@ fn op_budget_release(state: &SharedState, params: Value, clock: impl FnOnce() ->
     Ok(json!(ReleaseReply::new(
         state.budget_release(&request.hold_id, clock())
     )))
+}
+
+pub async fn budget_withdraw_for_module(
+    state: &SharedState,
+    params: Value,
+    module_id: &str,
+) -> OpResult {
+    dispatch_budget_withdraw(params, |id| async move {
+        state.budget_withdraw(&id, module_id).await
+    })
+    .await
+}
+
+pub(crate) async fn dispatch_budget_withdraw<F>(
+    params: Value,
+    withdraw: impl FnOnce(String) -> F,
+) -> OpResult
+where
+    F: std::future::Future<Output = Result<bool, String>>,
+{
+    let request = decode_budget_withdraw(params)?;
+    let withdrawn = withdraw(request.request_id)
+        .await
+        .map_err(|message| ("internal".into(), message))?;
+    Ok(json!(WithdrawReply::new(withdrawn)))
+}
+
+fn decode_budget_withdraw(params: Value) -> Result<WithdrawRequest, (String, String)> {
+    let malformed = |field: &str| (MALFORMED.into(), field.to_owned());
+    let members = params.as_object().ok_or_else(|| malformed("params"))?;
+    if let Some(field) = members.keys().find(|field| *field != "request_id") {
+        return Err(malformed(field));
+    }
+    let request: WithdrawRequest =
+        serde_json::from_value(params).map_err(|_| malformed("request_id"))?;
+    request
+        .validate()
+        .map_err(|error| (error.code.to_owned(), error.field))?;
+    Ok(request)
 }
 
 fn op_media_check(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
@@ -1977,6 +2032,7 @@ mod tests {
         let expected = [
             "budget.release",
             "budget.verdict",
+            "budget.withdraw",
             "spend.basis.correct",
             "spend.charge.explain",
             "spend.charge_basis.compare",
@@ -2184,6 +2240,11 @@ mod tests {
                 OP_BUDGET_RELEASE,
                 vec![json!({"hold_id":"hold"})],
                 json!({"hold_id": null}),
+            ),
+            sample(
+                OP_BUDGET_WITHDRAW,
+                vec![json!({"request_id":"example-search"})],
+                json!({"request_id":"has spaces"}),
             ),
             sample(OP_LIMITS_STATUS, vec![json!({})], json!({"unknown":1})),
             sample(

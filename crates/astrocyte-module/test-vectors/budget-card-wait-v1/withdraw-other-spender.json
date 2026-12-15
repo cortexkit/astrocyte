@@ -1,0 +1,14 @@
+{
+  "reply": {
+    "result": {
+      "withdrawn": false
+    }
+  },
+  "request": {
+    "method": "budget.withdraw",
+    "params": {
+      "request_id": "example-search"
+    }
+  },
+  "spender_principal": "example-other-spender"
+}

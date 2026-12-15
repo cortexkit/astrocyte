@@ -261,6 +261,7 @@ impl Published {
                             capabilities,
                             now,
                         );
+                        cards::record_filing_request(&mut card, &request, spender_module);
                         card.media_context = terms.map(|terms| CardContext {
                             terms,
                             rule_id: None,

@@ -215,6 +215,7 @@ impl Published {
                 .collect(),
         };
         let reply = card_reply(&card, &context)?;
+        cards::record_filing_request(&mut card, &request, spender);
         cards::finish_media_draft(&mut card, context);
         self.ledger.stage_card(card.clone(), now);
         if let Some((limit, periods)) = ordinary_card {

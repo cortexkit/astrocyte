@@ -1,0 +1,80 @@
+{
+  "filing": {
+    "method": "consent.request",
+    "params": {
+      "args_digest": "example-card-first",
+      "dedup_key": "example-card-first",
+      "default": "deny",
+      "expires_in_ms": 86400000,
+      "facts": [
+        {
+          "label": "Daily limit",
+          "value": "$1.00"
+        },
+        {
+          "label": "Spent today",
+          "value": "$0.00"
+        },
+        {
+          "label": "This needs about",
+          "value": "$2.00"
+        }
+      ],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "no_answer": "The spend stays blocked while it exceeds the limit.",
+      "on_expiry": "deny",
+      "options": [
+        {
+          "effect": "grant",
+          "id": "allow_once",
+          "label": "Allow once"
+        },
+        {
+          "effect": "decline",
+          "id": "deny",
+          "label": "Don't allow"
+        }
+      ],
+      "prompt": "Your $1.00 daily limit is reached. This needs about $2.00 more. Allow once runs this search. If the agent has stopped waiting, it runs when the agent resumes it.",
+      "requester_ref": "example-card-first",
+      "require_presence": true,
+      "scope": {
+        "agent_id": "example-agent",
+        "limit": "overall",
+        "spend_kind": "limit"
+      },
+      "target": {
+        "kind": "spend",
+        "label": "Spending Tracker"
+      },
+      "title": "Spending limit reached",
+      "urgency": "normal"
+    }
+  },
+  "reply": {
+    "result": {
+      "card_id": "example-card-first",
+      "decision": "pending",
+      "limit": {
+        "limit_nanos": 1000000000,
+        "period": "day",
+        "resets_at_ms": 1767312000000,
+        "scope": "overall",
+        "spent_nanos": 0
+      }
+    }
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "agent_id": "example-agent",
+      "credential_id": "example-sign-in",
+      "est_cost_nanos": 2000000000,
+      "kind": "search",
+      "request_id": "example-search"
+    }
+  },
+  "spender_principal": "example-search-spender"
+}

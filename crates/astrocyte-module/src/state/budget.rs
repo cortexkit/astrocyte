@@ -114,6 +114,7 @@ struct Signal {
 
 pub(super) struct BudgetState {
     published: RwLock<Published>,
+    card_gates: cards::Gates,
     status_watch: status::StatusWatch,
     signal: Mutex<Signal>,
     ready: Condvar,
@@ -125,6 +126,7 @@ impl BudgetState {
             published: RwLock::new(Published::new(
                 configured.unwrap_or_else(BudgetTimezone::system),
             )),
+            card_gates: cards::Gates::default(),
             status_watch: status::StatusWatch::default(),
             signal: Mutex::default(),
             ready: Condvar::new(),
