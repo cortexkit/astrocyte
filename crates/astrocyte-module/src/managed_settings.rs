@@ -13,8 +13,9 @@ const ENABLED: &str = "/harness_ingest/enabled";
 const EXCLUDE: &str = "/harness_ingest/exclude";
 const SPEND_LIMITS: &str = "/spend_limits";
 const CHARGE_BASIS: &str = "/charge_basis";
-// Wait for daemon 0.67.1 on every computer before declaring fleet marks live.
-const FLEET_MARKS: bool = false;
+// The fleet marks that share spend limits are live and require daemon 0.67.7
+// or later on every computer.
+const FLEET_MARKS: bool = true;
 
 pub fn declaration() -> Option<ConfigDeclareRequest> {
     let home = cortexkit_store_types::resolve_config_home();
@@ -583,6 +584,34 @@ mod tests {
                 !schema.permits_tightening(&both, &day),
                 "remove period from {scope}"
             );
+        }
+    }
+
+    #[test]
+    fn managed_config_fleet_declaration_accepts_user_documents() {
+        let home = tempfile::tempdir().unwrap();
+        let declaration = declaration_under(home.path()).unwrap();
+        let schema = Schema::new(declaration.schema).expect("daemon accepts the live declaration");
+        let day = &schema.normalized()["properties"]["spend_limits"]["properties"]["overall"]
+            ["properties"]["day_usd"];
+        assert_eq!(day["x-ck-fleet"], true, "daily limit must be fleet-marked");
+        assert_eq!(day["x-ck-bound"], "lower_only");
+
+        let context = ValidationContext::new(config::DEFAULT_MODULE_ID, None);
+        for (name, document) in [
+            ("empty settings", json!({})),
+            (
+                "overall daily limit only",
+                json!({"spend_limits": {"overall": {"day_usd": 10}}}),
+            ),
+            (
+                "empty Alfonso overrides",
+                json!({"spend_limits": {"alfonso": {}}}),
+            ),
+        ] {
+            schema
+                .validate_layer(Layer::User, &document, &context)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
         }
     }
 

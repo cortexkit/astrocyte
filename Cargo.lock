@@ -94,7 +94,7 @@ dependencies = [
  "sha2",
  "signal-hook",
  "subc-client-rs",
- "subc-config 0.2.1",
+ "subc-config 0.2.8",
  "subc-control",
  "subc-jsonc",
  "subc-os",
@@ -1793,7 +1793,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "subc-config 0.2.1",
+ "subc-config 0.2.8",
  "subc-control",
  "subc-os",
  "subc-protocol 0.40.0",
@@ -1818,9 +1818,9 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.2.1"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19c2afef6a0baf7ee5960d791e8f82262da832a19b9ae1ba8253a3be016716b"
+checksum = "3d6669af63256de5a11d115d152fced0aa879aa7d01f9b53a066ab2192ea77a3"
 dependencies = [
  "regex",
  "ryu",
@@ -1837,7 +1837,7 @@ checksum = "50b68edd3639187e30e92457d656241111be430a98f46d8f9deb02a5b99dca16"
 dependencies = [
  "serde",
  "serde_json",
- "subc-config 0.2.1",
+ "subc-config 0.2.8",
  "subc-protocol 0.40.0",
 ]
 
@@ -1895,7 +1895,7 @@ dependencies = [
  "base64",
  "serde",
  "serde_json",
- "subc-config 0.2.1",
+ "subc-config 0.2.8",
 ]
 
 [[package]]

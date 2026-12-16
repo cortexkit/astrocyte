@@ -31,7 +31,7 @@ subc-transport = "=0.20.0"
 subc-control = "=0.49.3"
 subc-os = "=0.1.62"
 subc-client-rs = "=0.49.3"
-subc-config = "=0.2.1"
+subc-config = "=0.2.8"
 subc-jsonc = "=0.1.5"
 
 cortexkit-log = "=0.3.5"

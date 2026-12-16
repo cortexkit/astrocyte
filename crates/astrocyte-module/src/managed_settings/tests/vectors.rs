@@ -40,7 +40,7 @@ fn settings_declaration_vectors_match_served_schema() {
     assert_eq!(charge_basis["x-ck-layers"], serde_json::json!(["user"]));
     assert_eq!(charge_basis["x-ck-apply"], "live");
     assert!(charge_basis.get("default").is_none());
-    let mut marked = super::super::document(true);
+    let mut marked = declaration.schema;
     let mut unmarked = marked.clone();
     let limits = &mut unmarked["properties"]["spend_limits"]["properties"];
     for path in [
@@ -65,13 +65,6 @@ fn settings_declaration_vectors_match_served_schema() {
     assert_eq!(time_zone["x-ck-apply"], "live");
     assert_eq!(time_zone["x-ck-layers"], json!(["user"]));
     assert!(time_zone.get("default").is_none());
-    let expected_live = if super::super::FLEET_MARKS {
-        &marked
-    } else {
-        &unmarked
-    };
-    assert_eq!(expected_live, &declaration.schema);
-
     let mut old = unmarked;
     old["properties"]["spend_limits"]["properties"]
         .as_object_mut()

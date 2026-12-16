@@ -9,8 +9,8 @@ the file format.
 
 `<config home>/cortexkit/astrocyte.jsonc`, where the config home is
 `XDG_CONFIG_HOME` if set, otherwise `~/.config` on Unix or `%APPDATA%` on Windows
-(falling back to `%USERPROFILE%\AppData\Roaming`). Only the user layer is
-supported. Astrocyte declares the path but never opens it when serving.
+(falling back to `%USERPROFILE%\AppData\Roaming`). This file holds this computer's
+user settings. Astrocyte declares the path but never opens it when serving.
 
 ## Check a file before you use it
 
@@ -60,8 +60,8 @@ snapshot on the next tick. Capacity is advisory and never blocks spend recording
 ## Members
 
 The root is a closed JSONC object (comments and trailing commas allowed).
-Unknown and repeated members are refused. Omitted settings use the defaults
-shown below.
+Unknown and repeated members are refused. Settings not supplied by the user or
+fleet layer use the defaults shown below.
 
 ### `harness_ingest`
 
@@ -164,14 +164,13 @@ counts the request. Media allowance totals include spend from computers with
 matching rules and counting windows. Changing the amount does not stop that
 spend from counting; changing a one-off allowance's start does.
 
-The full declared settings schema is pinned in
-`crates/astrocyte-module/test-vectors/settings-declaration-v4/`. The sample shows
-the fleet-sharing marks; the live declaration does not emit them until daemon
-0.67.1 is installed on every computer. Once enabled, a computer can override a
-shared overall or default Alfonso amount for one period without affecting the
-other. A local `alfonso`, `project`, `sign_in` or `media` value instead replaces
-the entire shared map or list, even if it is empty. The time zone and the two
-limit policies can also be overridden individually.
+The daemon's fleet layer shares spend limits across computers. A value in a
+computer's own settings overrides the shared value for that whole unit, even
+when the local value is an empty map or list. A unit is one period for an
+overall or default Alfonso amount, the entire `alfonso`, `project`, `sign_in`
+or `media` map or list, the time zone, or either limit policy individually.
+The declared settings schema is pinned in
+`crates/astrocyte-module/test-vectors/settings-declaration-v4/`.
 
 ## Served quota coverage and pricing
 
