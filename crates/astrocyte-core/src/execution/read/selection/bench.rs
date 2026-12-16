@@ -52,7 +52,7 @@ fn runs_v2_unfiltered_page_seeks_wire_order_without_sorting() {
         revision: 0,
         digest: String::new(),
     };
-    let (sql, params) = query().page_sql(Some(&cursor), PAGE).unwrap();
+    let (sql, params) = query().page_sql(Some((&cursor).into()), PAGE).unwrap();
     let plan = explain(&conn, &sql, &params);
     assert!(
         plan.iter()

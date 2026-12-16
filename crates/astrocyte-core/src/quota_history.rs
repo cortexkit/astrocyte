@@ -2,6 +2,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::fleet_quota::{QuotaPart, ShareWindow};
 use crate::multiplier::clean::{reset_tolerance_ms, RESET_TOLERANCE_MS};
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +96,49 @@ pub fn quota_history(
     conn: &Connection,
     request: &QuotaHistoryRequest,
 ) -> Result<QuotaHistory, HistoryError> {
+    let history = read_history(conn, request, false)?;
+    Ok(QuotaHistory {
+        windows: history
+            .windows
+            .into_iter()
+            .map(|(window, _)| window)
+            .collect(),
+        earliest_sample_ms: history.earliest_sample_ms,
+    })
+}
+
+/// Read this computer's quota history and the timestamps used to merge it.
+pub fn quota_part(
+    conn: &Connection,
+    request: &QuotaHistoryRequest,
+) -> Result<QuotaPart, HistoryError> {
+    let history = read_history(conn, request, true)?;
+    Ok(QuotaPart {
+        windows: history
+            .windows
+            .into_iter()
+            .map(|(window, last_accepted_ms)| ShareWindow {
+                window: window.into(),
+                last_accepted_ms,
+            })
+            .collect(),
+        earliest_sample_ms: history.earliest_sample_ms,
+        data_through_ms: history.data_through_ms,
+    })
+}
+
+#[derive(Default)]
+struct HistoryRead {
+    windows: Vec<(Window, i64)>,
+    earliest_sample_ms: Option<i64>,
+    data_through_ms: Option<i64>,
+}
+
+fn read_history(
+    conn: &Connection,
+    request: &QuotaHistoryRequest,
+    with_data_through: bool,
+) -> Result<HistoryRead, HistoryError> {
     let (grain_ms, days) = match request.grain {
         Grain::Hour => (HOUR_MS, 31),
         Grain::Day => (DAY_MS, 400),
@@ -123,10 +167,8 @@ pub fn quota_history(
     // An inclusive upper bound retains the final representable nanosecond
     // when the requested exclusive bucket edge lies beyond SQLite's integer.
     let end = clamp_instant(to - 1);
-    let mut report = QuotaHistory {
-        windows: Vec::new(),
-        earliest_sample_ms: None,
-    };
+    let mut report = HistoryRead::default();
+    let mut newest = None;
     for credential in [false, true] {
         let (table, field) = sample_table(credential);
         let mut next_pool = conn.prepare_cached(&next_series_sql(credential, NextSeries::Pool))?;
@@ -154,8 +196,16 @@ pub fn quota_history(
                         .earliest_sample_ms
                         .map_or(earliest_ms, |old| old.min(earliest_ms)),
                 );
+                if with_data_through {
+                    newest = newest.max(newest_accepted(
+                        conn,
+                        credential,
+                        (&provider, &identity, &pool),
+                        newest,
+                    )?);
+                }
                 if intersects {
-                    let window = read_window(
+                    if let Some(window) = read_window(
                         conn,
                         credential,
                         &provider,
@@ -163,8 +213,7 @@ pub fn quota_history(
                         &pool,
                         (start, end),
                         grain_ms,
-                    )?;
-                    if !window.buckets.is_empty() {
+                    )? {
                         report.windows.push(window);
                     }
                 }
@@ -182,7 +231,8 @@ pub fn quota_history(
             }
         }
     }
-    report.windows.sort_by(|a, b| {
+    report.data_through_ms = newest.map(|ns| ns.div_euclid(NANOS_PER_MS));
+    report.windows.sort_by(|(a, _), (b, _)| {
         (
             &a.quota_provider,
             a.account.is_none(),
@@ -279,6 +329,69 @@ fn reset_lookup_sql(credential: bool) -> String {
     )
 }
 
+fn reset_period_at(
+    conn: &Connection,
+    credential: bool,
+    (provider, identity, pool): (&str, &str, &str),
+    at: i64,
+) -> rusqlite::Result<Option<(i64, i64)>> {
+    conn.prepare_cached(
+        "SELECT reset_ms,first_fetched FROM quota_reset_period
+         WHERE credential=?1 AND provider=?2 AND identity=?3 AND pool_key=?4 AND first_fetched<=?5
+         ORDER BY reset_ms DESC LIMIT 1",
+    )?
+    .query_row(
+        params![i64::from(credential), provider, identity, pool, at],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+fn accepted(horizon: Option<i64>, reset: Option<i64>, minutes: Option<i64>) -> bool {
+    horizon.zip(reset).is_none_or(|(latest, reset)| {
+        latest.saturating_sub(reset) <= minutes.map_or(RESET_TOLERANCE_MS, reset_tolerance_ms)
+    })
+}
+
+fn newest_accepted(
+    conn: &Connection,
+    credential: bool,
+    key @ (provider, identity, pool): (&str, &str, &str),
+    newest: Option<i64>,
+) -> rusqlite::Result<Option<i64>> {
+    let (table, field) = sample_table(credential);
+    let reset = reset_lookup_sql(credential);
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT fetched_at_instant,window_minutes,{reset} FROM {table} s
+         WHERE provider=?1 AND {field}=?2 AND pool_key=?3 AND fetched_at_instant>=?4
+         ORDER BY fetched_at_instant DESC"
+    ))?;
+    let mut rows = statement.query(params![
+        provider,
+        identity,
+        pool,
+        newest.unwrap_or(i64::MIN)
+    ])?;
+    // Scan backward until a reading belongs to the current allowance period.
+    // The highest reset observed up to that reading marks the period's end;
+    // look it up again if the scan goes back before that reset first appeared.
+    let mut period = None;
+    while let Some(row) = rows.next()? {
+        let at = row.get(0)?;
+        let reset: Option<i64> = row.get(2)?;
+        if reset.is_none() {
+            return Ok(Some(at));
+        }
+        if period.is_none_or(|(_, first)| at < first) {
+            period = reset_period_at(conn, credential, key, at)?;
+        }
+        if accepted(period.map(|(reset, _)| reset), reset, row.get(1)?) {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
 fn previous_accepted(
     conn: &Connection,
     credential: bool,
@@ -306,9 +419,7 @@ fn previous_accepted(
     while let Some(row) = rows.next()? {
         let minutes: Option<i64> = row.get(1)?;
         let reset: Option<i64> = row.get(2)?;
-        if reset.is_none_or(|reset| {
-            horizon.saturating_sub(reset) <= minutes.map_or(RESET_TOLERANCE_MS, reset_tolerance_ms)
-        }) {
+        if accepted(Some(horizon), reset, minutes) {
             return row.get(0).map(Some);
         }
     }
@@ -323,18 +434,12 @@ fn read_window(
     pool: &str,
     (start, end): (i64, i64),
     grain_ms: i64,
-) -> rusqlite::Result<Window> {
-    let period = conn
-        .prepare_cached(
-            "SELECT reset_ms,first_fetched FROM quota_reset_period
-        WHERE credential=?1 AND provider=?2 AND identity=?3 AND pool_key=?4 AND first_fetched<?5
-        ORDER BY reset_ms DESC LIMIT 1",
-        )?
-        .query_row(
-            params![i64::from(credential), provider, identity, pool, start],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+) -> rusqlite::Result<Option<(Window, i64)>> {
+    let period = if let Some(before) = start.checked_sub(1) {
+        reset_period_at(conn, credential, (provider, identity, pool), before)?
+    } else {
+        None
+    };
     let mut previous =
         previous_accepted(conn, credential, (provider, identity, pool), start, period)?;
     // The latest reset time seen so far: the current allowance period's end.
@@ -350,6 +455,7 @@ fn read_window(
         buckets: Vec::new(),
         resets: Vec::new(),
     };
+    let mut last_accepted_ms = None;
     while let Some(row) = rows.next()? {
         let at_ns: i64 = row.get(0)?;
         let used: f64 = row.get(1)?;
@@ -362,11 +468,10 @@ fn read_window(
         // provider's cached answer from the previous allowance. The subscription
         // multiplier skips it, and so does this history, so it can't draw a
         // spike back to the old period's usage.
-        if let (Some(latest), Some(reset)) = (horizon, reset) {
-            if latest.saturating_sub(reset) > tolerance {
-                continue;
-            }
+        if !accepted(horizon, reset, minutes) {
+            continue;
         }
+        last_accepted_ms = Some(at_ms);
         window.window_minutes = minutes;
         if let Some(bucket) = window
             .buckets
@@ -404,7 +509,7 @@ fn read_window(
         }
         previous = Some(used);
     }
-    Ok(window)
+    Ok(last_accepted_ms.map(|last| (window, last)))
 }
 
 #[cfg(test)]
@@ -448,6 +553,41 @@ mod tests {
 
     fn request(from_ms: i64, to_ms: i64, grain: &str) -> QuotaHistoryRequest {
         serde_json::from_value(json!({"from_ms":from_ms,"to_ms":to_ms,"grain":grain})).unwrap()
+    }
+
+    #[test]
+    fn quota_part_reports_only_accepted_timestamps_for_selected_providers() {
+        let conn = conn();
+        sample(&conn, false, "account", -1, 90.0, None, PERIOD_ONE);
+        sample(&conn, false, "account", 0, 3.0, None, PERIOD_TWO);
+        sample(&conn, false, "account", 2, 91.0, None, PERIOD_ONE);
+        sample(&conn, true, "token", HOUR_MS, 4.0, None, PERIOD_TWO);
+        sample(&conn, true, "token", HOUR_MS + 1, 92.0, None, PERIOD_ONE);
+        conn.execute(
+            "INSERT INTO window_sample (provider,account_ref,pool_key,fetched_at_instant,used_percent)
+             VALUES ('other','account','primary',?1,5)",
+            [2 * HOUR_MS * NANOS_PER_MS],
+        ).unwrap();
+
+        let mut request = request(1, 3, "hour");
+        request.quota_providers = Some(vec!["claude".into()]);
+        let part = quota_part(&conn, &request).unwrap();
+        assert_eq!(part.earliest_sample_ms, Some(-1));
+        assert_eq!(part.data_through_ms, Some(HOUR_MS));
+        assert_eq!(part.windows.len(), 1);
+        assert_eq!(part.windows[0].last_accepted_ms, 0);
+        let history = quota_history(&conn, &request).unwrap();
+        assert_eq!(
+            serde_json::to_value(&part.windows[0].window).unwrap(),
+            serde_json::to_value(&history.windows[0]).unwrap(),
+        );
+        assert_eq!(part.windows[0].window.buckets[0].samples, 1);
+
+        request.quota_providers = Some(vec!["missing".into()]);
+        let empty = quota_part(&conn, &request).unwrap();
+        assert!(empty.windows.is_empty());
+        assert_eq!(empty.earliest_sample_ms, None);
+        assert_eq!(empty.data_through_ms, None);
     }
 
     #[test]

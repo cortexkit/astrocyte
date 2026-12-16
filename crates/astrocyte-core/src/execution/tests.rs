@@ -7,6 +7,8 @@ use crate::{store::VmCounter, test_support};
 use serde_json::{json, Value};
 
 mod atom_figures;
+#[path = "read/share/tests.rs"]
+mod fleet_share;
 mod list_v2;
 mod regrouping;
 mod status;

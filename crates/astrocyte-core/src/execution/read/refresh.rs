@@ -95,8 +95,7 @@ pub(super) fn range_figures(
             }
         }
     }
-    let count = query.count(conn)?;
-    let amounts = measure("range", || amounts::Range::read(conn, valuer, range, query))?;
+    let (count, amounts) = range_amounts(conn, valuer, range, query)?;
     let allocation = measure("allocation", || {
         valuer.allocation(range.from_ms, range.to_ms)
     })?;
@@ -113,6 +112,17 @@ pub(super) fn range_figures(
         });
     }
     Ok(figures)
+}
+
+pub(super) fn range_amounts(
+    conn: &Connection,
+    valuer: &mut Valuer<'_>,
+    range: &RangeRequest<'_>,
+    query: &selection::Query,
+) -> Result<(Count, amounts::Range), ReportError> {
+    let count = query.count(conn)?;
+    let amounts = measure("range", || amounts::Range::read(conn, valuer, range, query))?;
+    Ok((count, amounts))
 }
 
 /// Refresh only the supplied keys. Totals cover all matching executions and

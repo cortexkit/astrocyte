@@ -1,7 +1,7 @@
 use super::{json_text, selection::Query, Count, Model, RangeRequest};
 use crate::{
     execution::Identity,
-    money::round_nano_num,
+    fleet_runs::{self, ExactListValue, Money, ShareTotals},
     report::{
         hourly::{
             atoms, runs_storage,
@@ -26,12 +26,6 @@ const HOUR_MS: i64 = 3_600_000;
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, ReportError> {
     serde_json::from_str(value).map_err(|_| ReportError::Integrity("invalid Runs valuation cell"))
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct Money {
-    currency: String,
-    nanos: i64,
 }
 
 fn usd(nanos: i64) -> Money {
@@ -246,23 +240,40 @@ impl Amount {
         Ok(())
     }
 
-    fn render(
-        &self,
-        recorded: &atoms::Figures,
-        allocation: &Allocation,
-    ) -> Result<Figures, ReportError> {
+    fn exact_list_value(&self) -> ExactListValue {
+        ExactListValue {
+            currency: fleet_runs::ListCurrency::Usd,
+            numerator: self.numerator,
+            unvalued: self.unvalued.clone(),
+            not_yet_valued_hours: self.pending.len(),
+            base_rate_tier_untested_tokens: self.base_tokens,
+        }
+    }
+
+    fn share_usage(&self) -> Result<fleet_runs::Usage<ExactListValue>, ReportError> {
+        Ok(fleet_runs::Usage {
+            calls: self.recorded.calls,
+            tokens: self.recorded.tokens()?.into(),
+            cost: money(&self.recorded.cost)?,
+            list_value: self.exact_list_value(),
+        })
+    }
+
+    fn share_figures(&self) -> Result<fleet_runs::Figures<ExactListValue>, ReportError> {
+        Ok(fleet_runs::Figures {
+            usage: self.share_usage()?,
+            covered_by_plan_calls: self.recorded.covered_by_plan_calls,
+        })
+    }
+
+    fn render(&self, allocation: &Allocation) -> Result<Figures, ReportError> {
+        let recorded = &self.recorded;
         let (deduced, fee_share) = self.deduced(recorded, allocation, &Fraction::default())?;
         Ok(Figures {
             calls: recorded.calls,
             tokens: recorded.tokens()?,
             cost: money(&recorded.cost)?,
-            list_value: ListValue {
-                currency: "USD",
-                nanos: round_nano_num(self.numerator).map_err(|_| ReportError::Arithmetic)?,
-                unvalued: self.unvalued.clone(),
-                not_yet_valued_hours: self.pending.len(),
-                base_rate_tier_untested_tokens: self.base_tokens,
-            },
+            list_value: self.exact_list_value().render()?,
             deduced,
             fee_share: (fee_share != 0).then(|| usd(fee_share)),
             covered_by_plan_calls: recorded.covered_by_plan_calls,
@@ -911,14 +922,8 @@ impl Range {
         count: Count,
         allocation: &Allocation,
     ) -> Result<Totals, ReportError> {
-        let mut total = Amount::default();
-        total.merge(&self.executions)?;
-        for amount in self.earlier.values().chain(self.unmanaged.values()) {
-            total.merge(amount)?;
-        }
-        let render = |amount: &Amount| {
-            Ok::<_, ReportError>(Other::from(amount.render(&amount.recorded, allocation)?))
-        };
+        let total = self.combined()?;
+        let render = |amount: &Amount| amount.render(allocation).map(Other::from);
         let earlier_calls = self
             .earlier
             .iter()
@@ -968,12 +973,62 @@ impl Range {
             unspread_fees: (unspread != 0).then(|| usd(unspread)),
         })
     }
+
+    pub(super) fn share_totals(
+        &self,
+        request: &RangeRequest<'_>,
+        count: Count,
+    ) -> Result<ShareTotals, ReportError> {
+        let total = self.combined()?;
+        Ok(ShareTotals {
+            executions: count.executions,
+            running: count.running,
+            unknown: count.unknown,
+            cost: money(&total.recorded.cost)?,
+            unpriced_measurements: total.recorded.unpriced_measurements,
+            pending_measurements: total.recorded.pending_measurements,
+            covered_by_plan_calls: total.recorded.covered_by_plan_calls,
+            earlier_calls: self
+                .earlier
+                .iter()
+                .map(|(reason, amount)| {
+                    Ok(fleet_runs::Earlier {
+                        reason: (*reason).into(),
+                        figures: amount.share_usage()?,
+                    })
+                })
+                .collect::<Result<_, ReportError>>()?,
+            unmanaged: request
+                .include_unmanaged
+                .then(|| {
+                    self.unmanaged
+                        .iter()
+                        .map(|(harness, amount)| {
+                            Ok(fleet_runs::Unmanaged {
+                                harness: harness.clone(),
+                                figures: amount.share_usage()?,
+                            })
+                        })
+                        .collect::<Result<_, ReportError>>()
+                })
+                .transpose()?,
+        })
+    }
+
+    fn combined(&self) -> Result<Amount, ReportError> {
+        let mut total = Amount::default();
+        total.merge(&self.executions)?;
+        for amount in self.earlier.values().chain(self.unmanaged.values()) {
+            total.merge(amount)?;
+        }
+        Ok(total)
+    }
 }
 
-pub(super) struct RowAmounts {
-    pub range: Option<Figures>,
-    pub whole: Figures,
-    pub models: Vec<Model>,
+pub(super) struct RowAmounts<F> {
+    pub range: Option<F>,
+    pub whole: F,
+    pub models: Vec<Model<F>>,
     pub no_calls: Option<bool>,
 }
 
@@ -982,7 +1037,54 @@ pub(super) fn row(
     valuer: &mut Valuer<'_>,
     id: &Identity,
     range: Option<((i64, i64), &Allocation)>,
-) -> Result<RowAmounts, ReportError> {
+) -> Result<RowAmounts<Figures>, ReportError> {
+    let values = row_values(conn, valuer, id, range.map(|(bounds, _)| bounds))?;
+    let owned_allocation;
+    let whole_allocation = match range {
+        Some((bounds, allocation))
+            if values
+                .span
+                .is_none_or(|(first, last)| bounds.0 <= first && last < bounds.1) =>
+        {
+            allocation
+        }
+        _ => {
+            let (first, last) = values
+                .span
+                .map_or((0, 0), |(first, last)| (first, last.saturating_add(1)));
+            owned_allocation = valuer.allocation(first, last)?;
+            &owned_allocation
+        }
+    };
+    values.render(
+        range.map(|(_, allocation)| allocation),
+        whole_allocation,
+        Amount::render,
+    )
+}
+
+pub(super) fn share_row(
+    conn: &Connection,
+    valuer: &mut Valuer<'_>,
+    id: &Identity,
+    bounds: (i64, i64),
+) -> Result<RowAmounts<fleet_runs::Figures<ExactListValue>>, ReportError> {
+    row_values(conn, valuer, id, Some(bounds))?
+        .render(Some(()), (), |amount, ()| amount.share_figures())
+}
+
+struct RowValues {
+    span: Option<(i64, i64)>,
+    whole: Set,
+    ranged: Set,
+}
+
+fn row_values(
+    conn: &Connection,
+    valuer: &mut Valuer<'_>,
+    id: &Identity,
+    bounds: Option<(i64, i64)>,
+) -> Result<RowValues, ReportError> {
     let mut keys = atoms::call_times(conn, id)?;
     let span = keys.values().flatten().copied().fold(None, |span, at| {
         Some(span.map_or((at, at), |(first, last): (i64, i64)| {
@@ -1000,7 +1102,7 @@ pub(super) fn row(
             .saturating_add(1)
             .saturating_mul(HOUR_MS);
         whole_ready = valuer.ready_hours(from, to)?;
-        if let Some((bounds, _)) = range {
+        if let Some(bounds) = bounds {
             range_ready.extend(whole_ready.iter().copied().filter(|hour| {
                 hour.saturating_mul(HOUR_MS) >= bounds.0
                     && hour.saturating_add(1).saturating_mul(HOUR_MS) <= bounds.1
@@ -1029,7 +1131,7 @@ pub(super) fn row(
     let exact_whole =
         |at: Option<i64>| at.is_none_or(|at| !whole_ready.contains(&at.div_euclid(HOUR_MS)));
     let exact_range = |at: Option<i64>| {
-        range.is_some_and(|(bounds, _)| {
+        bounds.is_some_and(|bounds| {
             at.is_some_and(|at| {
                 (bounds.0..bounds.1).contains(&at) && !range_ready.contains(&at.div_euclid(HOUR_MS))
             })
@@ -1051,50 +1153,46 @@ pub(super) fn row(
             },
         )?;
     }
-    let owned_allocation;
-    let whole_allocation = match range {
-        Some((bounds, allocation))
-            if span.is_none_or(|(first, last)| bounds.0 <= first && last < bounds.1) =>
-        {
-            allocation
-        }
-        _ => {
-            let (first, last) =
-                span.map_or((0, 0), |(first, last)| (first, last.saturating_add(1)));
-            owned_allocation = valuer.allocation(first, last)?;
-            &owned_allocation
-        }
-    };
-    let no_calls = (whole.total.recorded.calls == 0).then_some(true);
-    let empty = Amount::default();
-    let models = whole
-        .models
-        .iter()
-        .map(|(key, whole)| {
-            let (provider, model) = key.clone();
-            let range = range
-                .map(|(_, allocation)| {
-                    let amount = ranged.models.get(key).unwrap_or(&empty);
-                    amount.render(&amount.recorded, allocation)
-                })
-                .transpose()?;
-            let whole = whole.render(&whole.recorded, whole_allocation)?;
-            Ok(Model {
-                provider,
-                model,
-                range,
-                whole,
-            })
-        })
-        .collect::<Result<_, ReportError>>()?;
-    Ok(RowAmounts {
-        range: range
-            .map(|(_, allocation)| ranged.total.render(&ranged.total.recorded, allocation))
-            .transpose()?,
-        whole: whole
-            .total
-            .render(&whole.total.recorded, whole_allocation)?,
-        models,
-        no_calls,
+    Ok(RowValues {
+        span,
+        whole,
+        ranged,
     })
+}
+
+impl RowValues {
+    fn render<F, T: Copy>(
+        &self,
+        range: Option<T>,
+        whole_context: T,
+        render: impl Fn(&Amount, T) -> Result<F, ReportError>,
+    ) -> Result<RowAmounts<F>, ReportError> {
+        let no_calls = (self.whole.total.recorded.calls == 0).then_some(true);
+        let empty = Amount::default();
+        let models = self
+            .whole
+            .models
+            .iter()
+            .map(|(key, whole)| {
+                let (provider, model) = key.clone();
+                let range = range
+                    .map(|context| render(self.ranged.models.get(key).unwrap_or(&empty), context))
+                    .transpose()?;
+                Ok(Model {
+                    provider,
+                    model,
+                    range,
+                    whole: render(whole, whole_context)?,
+                })
+            })
+            .collect::<Result<_, ReportError>>()?;
+        Ok(RowAmounts {
+            range: range
+                .map(|context| render(&self.ranged.total, context))
+                .transpose()?,
+            whole: render(&self.whole.total, whole_context)?,
+            models,
+            no_calls,
+        })
+    }
 }

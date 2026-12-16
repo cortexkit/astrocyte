@@ -5,6 +5,7 @@ use super::{
 use crate::report::hourly::valuation::execution::Valuer;
 use crate::{
     attribution::Attribution,
+    fleet_runs::Retired,
     report::ReportError,
     runs::{self, Error},
 };
@@ -17,9 +18,11 @@ mod detail;
 mod references;
 mod refresh;
 mod selection;
+mod share;
 pub use amounts::{Figures, Totals};
 pub use detail::{detail, DetailReply, DetailRequest};
 pub use refresh::{rows, RowsReply, RowsRequest, TotalsCache};
+pub use share::runs_part;
 
 /// Store-scoped material for caching totals. The caller also keys on the
 /// requested range, filters and inclusion of unmanaged calls.
@@ -95,6 +98,17 @@ impl RangeRequest<'_> {
             self.filters,
             self.include_unmanaged,
         ))?)))
+    }
+}
+
+impl<'a> From<&'a ListRequest> for RangeRequest<'a> {
+    fn from(request: &'a ListRequest) -> Self {
+        Self {
+            from_ms: request.from_ms,
+            to_ms: request.to_ms,
+            filters: &request.filters,
+            include_unmanaged: request.include_unmanaged,
+        }
     }
 }
 
@@ -196,12 +210,28 @@ enum RunTranscript {
 pub struct Row {
     pub key: Key,
     pub sort_start_ms: i64,
+    #[serde(flatten)]
+    timing: RowTiming,
+    pub status: Status,
+    #[serde(flatten)]
+    metadata: RowMetadata,
+    models: Vec<Model<Figures>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range: Option<Figures>,
+    whole: Figures,
+}
+
+#[derive(Debug, Serialize)]
+struct RowTiming {
     #[serde(skip_serializing_if = "Option::is_none")]
     started_at_ms: Option<i64>,
     start_source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     ended_at_ms: Option<i64>,
-    pub status: Status,
+}
+
+#[derive(Debug, Serialize)]
+struct RowMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     terminal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,25 +256,23 @@ pub struct Row {
     replaces: Vec<Key>,
     #[serde(skip_serializing_if = "Option::is_none")]
     no_calls: Option<bool>,
-    models: Vec<Model>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    range: Option<Figures>,
-    whole: Figures,
+}
+
+struct RowHeader {
+    key: Key,
+    sort_start_ms: i64,
+    timing: RowTiming,
+    status: Status,
+    metadata: RowMetadata,
 }
 
 #[derive(Debug, Serialize)]
-struct Model {
+struct Model<F> {
     provider: Option<String>,
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    range: Option<Figures>,
-    whole: Figures,
-}
-
-#[derive(Debug, Serialize)]
-struct Retired {
-    key: Key,
-    replaced_by: Option<Key>,
+    range: Option<F>,
+    whole: F,
 }
 
 #[derive(Debug, Serialize)]
@@ -482,27 +510,14 @@ fn retired(
 }
 
 impl Candidate {
-    fn render(
+    fn header(
         self,
         conn: &Connection,
         computer: &str,
-        amounts: amounts::RowAmounts,
+        no_calls: Option<bool>,
         with_references: bool,
-    ) -> Result<Row, ReportError> {
-        let Self {
-            identity,
-            sort_start_ms,
-            started_at_ms,
-            start_source,
-            ended_at_ms,
-            status,
-            terminal,
-            error_class,
-            title,
-            attribution,
-            ..
-        } = self;
-        let replaces = match &identity {
+    ) -> Result<RowHeader, ReportError> {
+        let replaces = match &self.identity {
             Identity::Job(job) => replaces(conn, job)
                 .map_err(|_| ReportError::Integrity("cannot read execution replacements"))?
                 .into_iter()
@@ -510,28 +525,55 @@ impl Candidate {
                 .collect(),
             Identity::Run(_) => Vec::new(),
         };
-        let runners = runners(conn, identity.storage_parts())?;
-        let transcript = transcript(conn, &identity, with_references)?;
-        Ok(Row {
-            key: key(computer, identity),
+        let runners = runners(conn, self.identity.storage_parts())?;
+        let transcript = transcript(conn, &self.identity, with_references)?;
+        Ok(RowHeader {
+            key: key(computer, self.identity),
+            sort_start_ms: self.sort_start_ms,
+            timing: RowTiming {
+                started_at_ms: self.started_at_ms,
+                start_source: self.start_source,
+                ended_at_ms: self.ended_at_ms,
+            },
+            status: self.status,
+            metadata: RowMetadata {
+                terminal: self.terminal,
+                error_class: self.error_class,
+                title: self.title,
+                alfonso: self.attribution.alfonso,
+                parent_alfonso: self.attribution.parent_alfonso,
+                workload: self.attribution.workload,
+                task: self.attribution.task,
+                project_id: self.attribution.project_id,
+                workspace: self.attribution.workspace,
+                runners,
+                transcript,
+                replaces,
+                no_calls,
+            },
+        })
+    }
+
+    fn render(
+        self,
+        conn: &Connection,
+        computer: &str,
+        amounts: amounts::RowAmounts<Figures>,
+        with_references: bool,
+    ) -> Result<Row, ReportError> {
+        let RowHeader {
+            key,
             sort_start_ms,
-            started_at_ms,
-            start_source,
-            ended_at_ms,
+            timing,
             status,
-            terminal,
-            error_class,
-            title,
-            alfonso: attribution.alfonso,
-            parent_alfonso: attribution.parent_alfonso,
-            workload: attribution.workload,
-            task: attribution.task,
-            project_id: attribution.project_id,
-            workspace: attribution.workspace,
-            runners,
-            transcript,
-            replaces,
-            no_calls: amounts.no_calls,
+            metadata,
+        } = self.header(conn, computer, amounts.no_calls, with_references)?;
+        Ok(Row {
+            key,
+            sort_start_ms,
+            timing,
+            status,
+            metadata,
             models: amounts.models,
             range: amounts.range,
             whole: amounts.whole,
@@ -576,12 +618,7 @@ fn list_inner(
     }
     runs::check_list_range(request.from_ms, request.to_ms)?;
     let n = runs::limit(request.limit, 50, 200)?;
-    let range = RangeRequest {
-        from_ms: request.from_ms,
-        to_ms: request.to_ms,
-        filters: &request.filters,
-        include_unmanaged: request.include_unmanaged,
-    };
+    let range = RangeRequest::from(request);
     let digest = range.digest("usage.runs.list/v2")?;
     let after: Option<Cursor> = request.after.as_deref().map(runs::decode).transpose()?;
     let revision =
@@ -595,7 +632,9 @@ fn list_inner(
     let computer = computer.ok_or(ReportError::Integrity("daemon machine ID unavailable"))?;
     let first_revision = after.as_ref().map_or(revision, |c| c.revision);
     let query = selection::Query::new(&range, clock, now_ms)?;
-    let candidates = measure("selection", || query.select(conn, after.as_ref(), n))?;
+    let candidates = measure("selection", || {
+        query.select(conn, after.as_ref().map(Into::into), n)
+    })?;
     let mut valuer = Valuer::new(conn, now_ms)?;
     let figures = refresh::range_figures(conn, &mut valuer, &range, &query, clock, now_ms, cache)?;
     let mut rows = Vec::new();

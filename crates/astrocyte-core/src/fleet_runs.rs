@@ -605,7 +605,7 @@ impl ExactListValue {
         )
     }
 
-    fn render(self) -> Result<ListValue, ReportError> {
+    pub(crate) fn render(self) -> Result<ListValue, ReportError> {
         let ListCurrency::Usd = self.currency;
         Ok(ListValue {
             currency: "USD",

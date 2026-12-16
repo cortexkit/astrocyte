@@ -70,6 +70,25 @@ pub(super) struct Query {
     pub(super) params: Vec<Value>,
 }
 
+pub(super) struct PageAfter<'a> {
+    pub sort_start_ms: i64,
+    pub kind: &'a str,
+    pub id: &'a str,
+    pub includes_equal: bool,
+}
+
+impl<'a> From<&'a Cursor> for PageAfter<'a> {
+    fn from(cursor: &'a Cursor) -> Self {
+        let (kind, id) = cursor.key.storage_parts();
+        Self {
+            sort_start_ms: cursor.sort_start_ms,
+            kind,
+            id,
+            includes_equal: false,
+        }
+    }
+}
+
 impl Query {
     pub(super) fn new(
         request: &RangeRequest<'_>,
@@ -165,7 +184,7 @@ impl Query {
     pub(super) fn select(
         &self,
         conn: &Connection,
-        after: Option<&Cursor>,
+        after: Option<PageAfter<'_>>,
         n: usize,
     ) -> Result<Vec<Candidate>, ReportError> {
         let (sql, params) = self.page_sql(after, n)?;
@@ -180,7 +199,7 @@ impl Query {
 
     fn page_sql(
         &self,
-        after: Option<&Cursor>,
+        after: Option<PageAfter<'_>>,
         n: usize,
     ) -> Result<(String, Vec<Value>), ReportError> {
         let mut params = self.params.clone();
@@ -191,17 +210,17 @@ impl Query {
         };
         let mut sql = format!("{} {}", candidate_sql(&self.status, from), self.filter);
         if let Some(after) = after {
-            let (kind, id) = after.key.storage_parts();
             if !self.unfiltered {
                 // Only the timestamp bound can seek an index before joining the key.
                 sql.push_str(" AND e.sort_start_ms<=?");
                 params.push(after.sort_start_ms.into());
             }
-            write!(sql, " AND ({sort},k.kind,k.name)<(?,?,?)").unwrap();
+            let op = if after.includes_equal { "<=" } else { "<" };
+            write!(sql, " AND ({sort},k.kind,k.name){op}(?,?,?)").unwrap();
             params.extend([
                 after.sort_start_ms.into(),
-                Value::Text(kind.into()),
-                Value::Text(id.into()),
+                Value::Text(after.kind.into()),
+                Value::Text(after.id.into()),
             ]);
         }
         // Local IDs reflect insertion order, not the public key's tie-break.
