@@ -247,11 +247,31 @@ fn list_value(state: &SharedState, catalog: &CatalogClient) -> Value {
         .clone()
 }
 
-fn assert_replay(name: &str, mode: Option<&str>, fast_rate: bool, nanos: i64) {
+fn replace_fast_tier(payer: &ThalamusPayerSource, tier: &str) {
+    let db = rusqlite::Connection::open(&payer.path).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE payer_record SET usage_json=?1 WHERE attempt_id='attempt-resp_speed_sample_oc2_1'",
+            [json!({"service_tier_applied":tier}).to_string()],
+        ).unwrap(),
+        1
+    );
+}
+
+fn assert_replay(
+    name: &str,
+    mode: Option<&str>,
+    fast_rate: bool,
+    nanos: i64,
+    tier_override: Option<&str>,
+) {
     let temp = tempfile::tempdir().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
     let state = test_state();
     let payer = payer(&home);
+    if let Some(tier) = tier_override {
+        replace_fast_tier(&payer, tier);
+    }
     let catalog = CatalogClient::connect(Arc::new(Rates { fast: fast_rate })).unwrap();
     state.install_catalog(Some(catalog.clone())).unwrap();
     native_transcript(&home, name);
@@ -263,6 +283,11 @@ fn assert_replay(name: &str, mode: Option<&str>, fast_rate: bool, nanos: i64) {
     assert_eq!(explain["event"]["provider"], "openai");
     assert_eq!(explain["event"]["model"], MODEL);
     assert_eq!(explain["event"]["charge_basis"], "subscription_included");
+    assert_eq!(
+        explain["event"]["auth_selection"],
+        "chatgpt:openai:speed-sample"
+    );
+    assert_eq!(explain["event"]["account_ref"], "speed-sample-account");
     assert_eq!(
         explain.get("mode_source"),
         mode.map(|_| json!("requested")).as_ref()
@@ -294,8 +319,9 @@ fn assert_replay(name: &str, mode: Option<&str>, fast_rate: bool, nanos: i64) {
 
     let list = list_value(&state, &catalog);
     assert_eq!(list["nanos"], nanos, "{name}: {list}");
-    assert_eq!(list["unvalued"]["tokens"], if fast_rate { 0 } else { 2144 });
-    if !fast_rate {
+    let priced = nanos > 0;
+    assert_eq!(list["unvalued"]["tokens"], if priced { 0 } else { 2144 });
+    if !priced {
         assert_eq!(list["unvalued"]["by_reason"]["no_rate"], 3);
     }
 
@@ -330,7 +356,7 @@ fn assert_replay(name: &str, mode: Option<&str>, fast_rate: bool, nanos: i64) {
             key.as_deref(),
             Some(format!("rate.{role}{suffix}").as_str())
         );
-        if fast_rate {
+        if priced {
             assert_eq!(outcome, "priced");
             let base_nanos = match role.as_str() {
                 "cache_read" | "input" => 1_536_000,
@@ -362,22 +388,49 @@ fn assert_replay(name: &str, mode: Option<&str>, fast_rate: bool, nanos: i64) {
 
 #[test]
 fn thalamus_speed_opencode_fast_uses_requested_rate() {
-    assert_replay(FAST, Some("fast"), true, 13_056_000);
+    assert_replay(FAST, Some("fast"), true, 13_056_000, None);
 }
 
 #[test]
 fn thalamus_speed_pi_ultrafast_uses_requested_rate_in_the_payer_namespace() {
-    assert_replay(ULTRAFAST, Some("ultrafast"), true, 26_112_000);
+    assert_replay(ULTRAFAST, Some("ultrafast"), true, 26_112_000, None);
 }
 
 #[test]
 fn thalamus_speed_opencode_standard_uses_base_rate() {
-    assert_replay(STANDARD, None, true, 3_264_000);
+    assert_replay(STANDARD, None, true, 3_264_000, None);
 }
 
 #[test]
 fn thalamus_speed_fast_with_no_fast_rate_never_uses_base_rate() {
-    assert_replay(FAST, Some("fast"), false, 0);
+    assert_replay(FAST, Some("fast"), false, 0, None);
+}
+
+#[test]
+fn thalamus_speed_unknown_mode_keeps_payer_and_does_not_use_base_rate() {
+    assert_replay(FAST, Some("flex"), true, 0, Some("flex"));
+    let max_tier = "x".repeat(64);
+    assert_replay(FAST, Some(&max_tier), true, 0, Some(&max_tier));
+}
+
+#[test]
+fn thalamus_speed_rejects_long_and_nonprintable_tier_names() {
+    for tier in ["x".repeat(65).as_str(), "fast\n", "fást"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let state = test_state();
+        let payer = payer(&home);
+        replace_fast_tier(&payer, tier);
+        drain(&state, &payer, AT);
+        assert_eq!(
+            query(&state, "SELECT reason FROM set_aside_record", |row| row
+                .get::<_, String>(
+                0
+            )),
+            ["main row must not carry usage_json"],
+            "tier {tier:?}"
+        );
+    }
 }
 
 #[test]

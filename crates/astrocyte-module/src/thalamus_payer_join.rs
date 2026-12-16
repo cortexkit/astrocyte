@@ -378,7 +378,7 @@ impl WaitQueue {
                             // applies to; a host may use a local provider alias.
                             ready.provider = Some(provider);
                             ready.model = Some(model);
-                            ready.step_detail.requested_mode = Some(mode.as_str().into());
+                            ready.step_detail.requested_mode = Some(mode);
                         } else if ready.provider.as_deref() == Some(provider.as_str())
                             && ready.model.as_ref().is_some_and(|model| !model.is_empty())
                         {

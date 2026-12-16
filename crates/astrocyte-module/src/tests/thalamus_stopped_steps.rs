@@ -392,6 +392,60 @@ fn thalamus_stopped_opencode2_sample_uses_payer_counts() {
     );
 }
 
+#[test]
+fn thalamus_stopped_opencode2_sample_with_tier_keeps_both_mode_and_estimated_counts() {
+    let replay = Replay::new();
+    // Derive a Fast stopped row from the pinned OpenCode 2 sample by adding
+    // the tier to its existing token estimates.
+    let mut row = sample("opencode2.json")["payer_row"].clone();
+    let mut usage: Value = serde_json::from_str(text(&row, "usage_json")).unwrap();
+    usage["service_tier_applied"] = json!("fast");
+    row["usage_json"] = json!(usage.to_string());
+    replay.declare_payer(text(&row, "harness"), text(&row, "session"));
+    replay.payer(&row);
+    let host = replay.host(&row, json!({"input":0,"output":0}), None);
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert_usage(&replay, OPENCODE_COUNTS);
+    assert_eq!(
+        replay.column("SELECT mode FROM event_requested_mode"),
+        ["fast"]
+    );
+    assert!(replay
+        .column("SELECT reason FROM set_aside_record")
+        .is_empty());
+}
+
+#[test]
+fn thalamus_speed_completed_row_keeps_both_mode_and_cache_split() {
+    let replay = Replay::new();
+    let mut row = sample("opencode2.json")["payer_row"].clone();
+    row["outcome"] = json!("completed");
+    row["usage_json"] = json!(json!({"service_tier_applied":"ultrafast",
+        "cache_write_5m_tokens":4,"cache_write_1h_tokens":6})
+    .to_string());
+    replay.declare_payer(text(&row, "harness"), text(&row, "session"));
+    replay.payer(&row);
+    let host = replay.host(&row, json!({"input":9,"cache":{"write":10}}), Some("stop"));
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert_usage(
+        &replay,
+        &[
+            "cache_write/token_cache_1h=6",
+            "cache_write/token_cache_5m=4",
+            "input/token=9",
+        ],
+    );
+    assert_eq!(
+        replay.column("SELECT mode FROM event_requested_mode"),
+        ["ultrafast"]
+    );
+    assert!(replay
+        .column("SELECT reason FROM set_aside_record")
+        .is_empty());
+}
+
 fn cache_steps_params(row: &Value) -> Value {
     json!({"harness": row["harness"], "session": row["session"]})
 }

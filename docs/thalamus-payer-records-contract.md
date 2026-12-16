@@ -132,10 +132,13 @@ CREATE TABLE payer_record (
 - `usage_json`: required on every row-less call, including Antigravity `main`
   calls. Transcript-backed `main` rows can use the
   [cache-write lifetime amendment](#amendment-2026-11-15-cache-write-lifetimes-on-main-rows).
-  For a completed OpenCode 2 or Pi call using a ChatGPT sign-in, a flat
-  `service_tier_applied` of `fast` or `ultrafast` gives the Model Catalog mode
-  Thalamus requested on the wire, not a provider-served tier. Standard omits
-  it, and SQL NULL is allowed. A tier-only object supplies no token counters.
+  For an OpenCode 2 or Pi call using a ChatGPT sign-in, the flat
+  `service_tier_applied` gives the Model Catalog mode Thalamus requested on the
+  wire, not a provider-served tier. It can appear alone or beside cache-write
+  lifetime counts or stopped-step estimates. Standard omits it, and SQL NULL
+  is allowed. The reader treats `standard` and `default` as no mode and keeps
+  any other nonempty name of up to 64 printable ASCII bytes verbatim. A
+  tier-only object supplies no token counters.
   For row-less calls it is one
   JSON object in the shape of BROCA's `bill-attempts/v1` envelope usage:
   - `usage`: an object with any of `input_tokens`, `cached_input_tokens` (cache

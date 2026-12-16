@@ -695,14 +695,13 @@ pub(crate) enum PayerMatch {
         account: Option<String>,
         admission_id: Option<String>,
         cache_split: CacheSplitMatch,
-        stopped_usage: Option<StoppedAttemptUsage>,
+        stopped_usage: Option<Box<StoppedAttemptUsage>>,
         provider_model: Option<(String, String)>,
-        requested_mode: Option<PayerMode>,
+        requested_mode: Option<String>,
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CacheWriteSplit {
     pub(crate) cache_write_5m_tokens: u64,
     pub(crate) cache_write_1h_tokens: u64,
@@ -715,73 +714,63 @@ pub(crate) enum CacheSplitMatch {
     Disagreement,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PayerMode {
-    Fast,
-    Ultrafast,
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportedCacheWriteSplit {
+    cache_write_5m_tokens: u64,
+    cache_write_1h_tokens: u64,
+    // The tier is validated independently of which counters were reported.
+    #[serde(rename = "service_tier_applied")]
+    _service_tier_applied: Option<serde::de::IgnoredAny>,
 }
 
-impl PayerMode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Fast => "fast",
-            Self::Ultrafast => "ultrafast",
-        }
-    }
-}
-
-enum MainUsage {
+#[derive(Default)]
+enum MainCounters {
+    #[default]
     None,
     CacheSplit(CacheWriteSplit),
-    Stopped(StoppedAttemptUsage),
-    RequestedMode(PayerMode),
+    Stopped(Box<StoppedAttemptUsage>),
 }
 
-impl MainUsage {
-    fn requested_mode(&self) -> Option<PayerMode> {
-        match self {
-            Self::RequestedMode(mode) => Some(*mode),
-            _ => None,
-        }
-    }
+#[derive(Default)]
+struct MainUsage {
+    requested_mode: Option<String>,
+    counters: MainCounters,
 }
 
 fn main_usage(json: Option<&str>) -> Result<MainUsage, String> {
     let Some(json) = json else {
-        return Ok(MainUsage::None);
+        return Ok(MainUsage::default());
     };
-    // Serde also accepts a struct as an array, but main usage must be an object.
     let invalid = || "main row must not carry usage_json".to_string();
-    if !json.trim_start().starts_with('{') {
-        return Err(invalid());
-    }
-    if let Ok(split) = serde_json::from_str(json) {
-        return Ok(MainUsage::CacheSplit(split));
-    }
     let value: serde_json::Value = serde_json::from_str(json).map_err(|_| invalid())?;
-    // Completed requests carry the requested mode alone. Only an explicit
-    // estimate report can replace the token measurements from the transcript.
-    if let Some(tier) = value
-        .as_object()
-        .filter(|values| values.len() == 1)
-        .and_then(|values| values.get("service_tier_applied"))
-    {
-        return match tier.as_str() {
-            Some("fast") => Ok(MainUsage::RequestedMode(PayerMode::Fast)),
-            Some("ultrafast") => Ok(MainUsage::RequestedMode(PayerMode::Ultrafast)),
-            Some(tier)
-                if astrocyte_core::catalog_client::stated_mode_condition(Some(tier)).is_none() =>
-            {
-                Ok(MainUsage::None)
-            }
-            _ => Err(invalid()),
-        };
-    }
-    if value.get("estimated").is_some() {
-        decode_stopped_attempt_usage(&value).map(MainUsage::Stopped)
+    let fields = value.as_object().ok_or_else(invalid)?;
+    let tier = fields.get("service_tier_applied");
+    let mode = if let Some(tier) = tier {
+        let name = tier.as_str().ok_or_else(invalid)?;
+        if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            return Err(invalid());
+        }
+        astrocyte_core::catalog_client::stated_mode_condition(Some(name)).map(str::to_owned)
     } else {
-        Err(invalid())
-    }
+        None
+    };
+    // A tier without counters does not change the transcript measurements.
+    let counters = if tier.is_some() && fields.len() == 1 {
+        MainCounters::None
+    } else if fields.contains_key("estimated") {
+        MainCounters::Stopped(Box::new(decode_stopped_attempt_usage(&value)?))
+    } else {
+        let split: ReportedCacheWriteSplit = serde_json::from_str(json).map_err(|_| invalid())?;
+        MainCounters::CacheSplit(CacheWriteSplit {
+            cache_write_5m_tokens: split.cache_write_5m_tokens,
+            cache_write_1h_tokens: split.cache_write_1h_tokens,
+        })
+    };
+    Ok(MainUsage {
+        requested_mode: mode,
+        counters,
+    })
 }
 
 struct MirroredPayer {
@@ -836,15 +825,15 @@ pub(crate) fn payer_match(
     let Some(first) = rows.first() else {
         return Ok(PayerMatch::Missing);
     };
-    let requested_mode = first.usage.requested_mode();
+    let requested_mode = &first.usage.requested_mode;
     if rows.iter().any(|row| {
         (&row.charge, &row.auth, &row.account) != (&first.charge, &first.auth, &first.account)
-            || row.usage.requested_mode() != requested_mode
+            || &row.usage.requested_mode != requested_mode
     }) {
         return Ok(PayerMatch::Conflict);
     }
-    let mut stopped = rows.iter().filter_map(|row| match &row.usage {
-        MainUsage::Stopped(usage) => Some(usage),
+    let mut stopped = rows.iter().filter_map(|row| match &row.usage.counters {
+        MainCounters::Stopped(usage) => Some(usage),
         _ => None,
     });
     let stopped_usage = stopped.next();
@@ -853,8 +842,8 @@ pub(crate) fn payer_match(
     }
     // A request with no reported parts cannot contradict a sibling's split,
     // but differing reported parts cannot safely identify one physical request.
-    let mut splits = rows.iter().filter_map(|row| match row.usage {
-        MainUsage::CacheSplit(split) => Some(split),
+    let mut splits = rows.iter().filter_map(|row| match row.usage.counters {
+        MainCounters::CacheSplit(split) => Some(split),
         _ => None,
     });
     let cache_split = match splits.next() {
@@ -887,7 +876,7 @@ pub(crate) fn payer_match(
         cache_split,
         stopped_usage: stopped_usage.cloned(),
         provider_model,
-        requested_mode,
+        requested_mode: requested_mode.clone(),
     })
 }
 
