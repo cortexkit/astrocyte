@@ -49,6 +49,8 @@ use subc_protocol::{
 
 use config::DEFAULT_MODULE_ID;
 
+mod fleet_admission;
+
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let process_started_at_ms = now_ms();
     // `--version` answers before logging, the launch nonce or any config is
@@ -789,6 +791,9 @@ impl ModuleHandler for AstrocyteHandler {
             Err(refusal) => return refusal,
         };
         let route = self.routes.of(ctx.route_handle());
+        if let Some(refused) = fleet_admission::refuse_share_route(&request.method, &route) {
+            return refused;
+        }
         if let Some(refused) =
             refuse_unsupported_flow_operation(&request.method, route.flow.as_deref())
         {
@@ -916,7 +921,12 @@ impl ModuleHandler for AstrocyteHandler {
                 ops::budget_withdraw_for_module(&self.state, request.params, module_id).await;
             route_reply::from_dispatch(method, outcome)
         } else {
-            dispatch_route_request(&self.state, method, request.params, route.flow)
+            if let Some(refused) =
+                fleet_admission::refuse_relay_fleet(method, &request.params, &route)
+            {
+                return refused;
+            }
+            dispatch_route_request(&self.state, method, request.params, &route)
         };
         route_reply::finish(method, outcome)
     }
@@ -946,6 +956,7 @@ impl ModuleHandler for AstrocyteHandler {
                 flow,
                 may_read_feed,
                 principal: request.principal.clone(),
+                is_computer_peer: fleet_admission::is_computer_peer(request),
             },
         );
         BindDecision::accept()
@@ -992,6 +1003,7 @@ struct RouteBind {
     /// The caller the daemon attested at bind. `watermark.get` answers for
     /// this principal only (see `ops::watermark_get`).
     principal: Option<Principal>,
+    is_computer_peer: bool,
 }
 
 /// Each bound route's `RouteBind`, keyed by the full route handle, so a
@@ -1286,8 +1298,15 @@ fn handle_route_request(
 ) -> HandlerOutcome {
     match decode_route_request(body) {
         Ok(request) => {
+            let route = RouteBind {
+                flow,
+                ..RouteBind::default()
+            };
+            if let Some(refused) = fleet_admission::refuse_share_route(&request.method, &route) {
+                return refused;
+            }
             if let Some(refused) =
-                refuse_unsupported_flow_operation(&request.method, flow.as_deref())
+                refuse_unsupported_flow_operation(&request.method, route.flow.as_deref())
             {
                 return refused;
             }
@@ -1299,7 +1318,7 @@ fn handle_route_request(
                 Err(refusal) => return refusal,
             };
             let method = request.method.as_str();
-            let outcome = dispatch_route_request(state, method, request.params, flow);
+            let outcome = dispatch_route_request(state, method, request.params, &route);
             route_reply::finish(method, outcome)
         }
         Err(refusal) => refusal,
@@ -1313,9 +1332,18 @@ fn dispatch_route_request(
     state: &Arc<SharedState>,
     method: &str,
     params: Value,
-    flow: Option<String>,
+    route: &RouteBind,
 ) -> HandlerOutcome {
-    if let Some(refused) = refuse_unsupported_flow_operation(method, flow.as_deref()) {
+    if let Some(refused) = fleet_admission::refuse_share_route(method, route) {
+        return refused;
+    }
+    if method == ops::OP_SHARE_READ {
+        return fleet_admission::dispatch_share_read(state, params);
+    }
+    if let Some(refused) = refuse_unsupported_flow_operation(method, route.flow.as_deref()) {
+        return refused;
+    }
+    if let Some(refused) = fleet_admission::refuse_flow_fleet(method, &params, route) {
         return refused;
     }
     // Dispatch performs synchronous SQLite work and may bridge the fusiform
@@ -1444,6 +1472,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
             }}))
             .expect("Callosum provider declarations are an object of objects"),
         ))
+        .role_declarations(fleet_admission::peer_sharing_declaration())
         .trust_tier(Some(TrustTier::FirstParty))
         // A listed operation lets the daemon skip the prompt for the trusted
         // desktop app. Every write still asks through `confirm_operation`, so
@@ -2627,6 +2656,7 @@ mod tests {
                 "spend.multiplier.report",
                 "spend.reconcile",
                 "spend.report",
+                "spend.share.read",
                 "spend.subscription.report",
                 "spend.workclass.report",
                 "usage.cache.sessions",
