@@ -38,6 +38,10 @@ pub struct WireSpendSegmentFact {
     /// when the admission credential is present.
     #[serde(default)]
     pub resolved_credential_id: Option<String>,
+    /// BROCA's own pay-per-use or plan-covered answer, kept as provenance.
+    /// Absent means BROCA didn't say and decodes as unknown; the Tracker
+    /// decides the recorded basis from the vault or the catalog.
+    #[serde(default)]
     pub charge_basis: ChargeBasis,
     pub usage: WireUsage,
     pub occurred_at_ms: Option<u64>,
@@ -399,6 +403,8 @@ pub struct WireSystemOneFact {
     pub account_ref: Option<String>,
     #[serde(default)]
     pub auth_selection: Option<String>,
+    /// As on a session fact: absent decodes as unknown.
+    #[serde(default)]
     pub charge_basis: ChargeBasis,
     pub occurred_at_ms: u64,
     /// Carried verbatim as on a session fact: absent or null is stored as
@@ -1344,5 +1350,47 @@ mod tests {
         fixture["usage"] = serde_json::json!({"input_tokens": 10, "cached_input_tokens": 4});
         let error = serde_json::from_value::<WireSystemOneFact>(fixture).unwrap_err();
         assert!(error.to_string().contains("cached_input_tokens"), "{error}");
+    }
+
+    /// Session and batch facts decode without `charge_basis`, as unknown, so
+    /// BROCA can stop sending its own answer once the Tracker decides it.
+    #[test]
+    fn segment_and_system_one_facts_decode_without_charge_basis() {
+        let mut segment = wire_fixture();
+        assert!(segment
+            .as_object_mut()
+            .unwrap()
+            .remove("charge_basis")
+            .is_some());
+        let request = map_fact(serde_json::from_value(segment).unwrap()).unwrap();
+        assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+        assert!(!request.measurements.is_empty());
+
+        let mut batch = system_one_fixture();
+        assert!(batch
+            .as_object_mut()
+            .unwrap()
+            .remove("charge_basis")
+            .is_some());
+        let request = map_system_one_fact(serde_json::from_value(batch).unwrap()).unwrap();
+        assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+        assert!(!request.measurements.is_empty());
+    }
+
+    /// A segment from before an account was selected carries empty usage and
+    /// no credential. It is recorded as one call with no measurements, which
+    /// pricing reports as unpriced, never as zero.
+    #[test]
+    fn segment_with_empty_usage_and_no_credential_maps_to_no_measurements() {
+        let mut segment = wire_fixture();
+        let object = segment.as_object_mut().unwrap();
+        object.remove("auth_selection");
+        object.remove("resolved_credential_id");
+        object.insert("charge_basis".into(), "unknown".into());
+        object.insert("usage".into(), serde_json::json!({}));
+        let request = map_fact(serde_json::from_value(segment).unwrap()).unwrap();
+        assert!(request.measurements.is_empty());
+        assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+        assert_eq!(request.auth_selection, None);
     }
 }
