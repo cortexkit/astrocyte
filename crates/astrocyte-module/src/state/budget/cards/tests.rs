@@ -7,6 +7,7 @@ use crate::state::{leased_test_state, test_state};
 use astrocyte_core::budget_holds::{store, RequestTerms};
 
 mod approval_vectors;
+mod card_never;
 mod withdrawal;
 
 const FIRST_OF_MONTH: i64 = 1_767_225_600_000;

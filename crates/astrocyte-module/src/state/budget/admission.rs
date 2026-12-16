@@ -8,8 +8,8 @@ use astrocyte_core::budget_holds::{
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use astrocyte_core::verdict::project_spend;
 use cortexkit_role_budget::{
-    is_wire_id, ApprovalCard, Period, Scope as WireScope, SpendLimit, Verdict, VerdictReply,
-    VerdictRequest, MAX_NANOS,
+    is_wire_id, ApprovalCard, CardPolicy, Period, Scope as WireScope, SpendLimit, Verdict,
+    VerdictReply, VerdictRequest, MAX_NANOS,
 };
 
 use super::{
@@ -266,6 +266,9 @@ impl Published {
                 };
                 match &active {
                     Some(card) if card.state == "approved" => {}
+                    _ if request.card == Some(CardPolicy::Never) => {
+                        return record(&mut self.ledger, Verdict::Refuse { limit });
+                    }
                     Some(card) if card.state == "pending" => {
                         return record(&mut self.ledger, cards::pending(card, limit));
                     }

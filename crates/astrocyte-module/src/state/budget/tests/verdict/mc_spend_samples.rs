@@ -4,6 +4,8 @@ use astrocyte_core::catalog_client::{CatalogCallError, CatalogClient, CatalogCon
 use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse, StatusRequest, StatusResponse};
 use std::sync::{atomic::AtomicBool, Arc};
 
+mod card_never_vectors;
+
 const MC_SET: &str = "mc-spend-report-samples-v1";
 const PROJECT: &str = "pj-spend-sample";
 const AGENT: &str = "ag-spend-sample";

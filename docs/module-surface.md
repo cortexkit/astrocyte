@@ -1777,6 +1777,16 @@ connector calls included, ask the plain question, because those spenders don't
 wait on a card. A retry while
 the card is open does not file it again or change its content.
 
+Optional `card` is a string with one supported value, `"never"`. When the
+verdict would be `pending`, the Spending Tracker instead returns `refuse`
+with the same limit and records the crossing without placing a hold or filing
+a card. If the verdict would repeat a matching open card, that card is left
+untouched. Other verdicts and holds are unchanged; a refusal with no card is
+checked again on retry. Omit `card` to use the normal `at_limit` behavior.
+Any other value, or any `card` on a `kind: "media"` request, is refused as
+`malformed` with `detail.field` set to `card`. See the
+[served examples](../crates/astrocyte-module/test-vectors/budget-card-never-v1/README.md).
+
 `card_id` is the Spending Tracker's own ID and stays the same while the card
 is open. The Tracker files the card with Approvals after replying. A `pending`,
 `ask` or `declined` verdict for a filed card also includes
