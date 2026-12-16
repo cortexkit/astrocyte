@@ -841,6 +841,81 @@ fn broca_attempt_vectors_bill_attempts_without_double_billing() {
     }
 }
 
+/// Model Runner's saved-admission replay (`tests/vectors/broca-spending-replay-v1`,
+/// from Model Runner's own billing projection, two independent sessions). A
+/// turn paused before an account was chosen writes two empty `unknown`
+/// segments (configuration, then the account freeze), one metered segment and
+/// one `model_attempt` on the selected key. All three segments are marked
+/// `usage_in_attempts`, so the attempt is the only call and the only charge.
+#[test]
+fn broca_saved_admission_segments_add_no_calls_or_charges() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/broca-spending-replay-v1");
+    let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    for line in sums.lines() {
+        let (hash, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), hash, "{name}");
+    }
+    // One input and one output token at the fake catalog's $1 per million
+    // tokens, eight times that for Ultrafast.
+    for (name, ultrafast, nanos) in [
+        ("projection-standard.jsonl", false, 2_000),
+        ("projection-ultrafast.jsonl", true, 16_000),
+    ] {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "saved-admission", 1);
+        let lines = std::fs::read_to_string(dir.join(name)).unwrap();
+        for (index, line) in lines.lines().enumerate() {
+            let payload: Value = serde_json::from_str(line).unwrap();
+            add_segment(
+                &path,
+                i64::try_from(index + 1).unwrap(),
+                payload["fact_id"].as_str().unwrap(),
+                line,
+            );
+        }
+        let state = test_state();
+        drain(&state, &path);
+
+        assert!(set_aside_rows(&state).is_empty(), "{name}");
+        assert_eq!(count(&state, "usage_event"), 1, "{name}");
+        assert_eq!(
+            read_rows(
+                &state,
+                "SELECT role,quantity_units FROM measurement ORDER BY role",
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            ),
+            [("input".to_string(), 1), ("output".to_string(), 1)],
+            "{name}"
+        );
+        check_segments(&state, 1_797_470_000_000);
+        assert_eq!(
+            coverage(&state)["broca_segment_usage_mismatches"],
+            0,
+            "{name}"
+        );
+
+        let catalog = CatalogClient::connect(Arc::new(RateCatalog {
+            fast: false,
+            ultrafast,
+            tiered: false,
+        }))
+        .unwrap();
+        state.install_catalog(Some(catalog)).unwrap();
+        crate::refresher::price_unpriced_events(&state, 4000, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            read_rows(
+                &state,
+                "SELECT COUNT(DISTINCT event_key),SUM(charge_nanos) FROM priced_charge",
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            ),
+            [(1, nanos)],
+            "{name}"
+        );
+    }
+}
+
 /// Broca's fast run on a route that serves fast as its own model
 /// (`tests/vectors/broca-speed-twin-1123`, from broca's attempt serializer).
 /// The attempt names the base row with `served_speed: fast` and no served
