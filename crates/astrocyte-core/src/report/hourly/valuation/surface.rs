@@ -1,10 +1,11 @@
 //! Additive spend-report valuations from hourly caches and bounded hour reductions.
 use super::*;
 use crate::money::round_nano_num;
-use fees::{Allocation, DayMember, DayWeights, FeeDays, PoolDay, Weights, DAY_MS};
+use fees::{day_span, Allocation, DayMember, DayWeights, FeeDays, PoolDay, Weights, DAY_MS};
+use fleet::{ExactListValue, FeeSpan, ReportPart, ShareRow, ShareTotal};
 
 pub(crate) mod attribution_report;
-mod range;
+pub(in crate::report) mod range;
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, ReportError> {
     serde_json::from_str(value).map_err(|_| ReportError::Integrity("invalid valuation payload"))
@@ -45,10 +46,21 @@ struct Accumulator {
     numerator: i128,
     unvalued: Unvalued,
     pending: BTreeSet<i64>,
+    unfetched: bool,
     base_tokens: i64,
     weights: Weights,
 }
 impl Accumulator {
+    fn exact_list_value(&self) -> ExactListValue {
+        ExactListValue {
+            numerator: self.numerator,
+            unvalued: self.unvalued.clone(),
+            not_yet_valued_hours: self.pending.len(),
+            base_rate_tier_untested_tokens: self.base_tokens,
+            ..Default::default()
+        }
+    }
+
     fn value(
         &self,
         allocation: &Allocation,
@@ -155,17 +167,25 @@ fn dimension(key: &Key, member: &PlanMember, dimension: Grouping) -> Option<Stri
         _ => key.0[dimension as usize].clone(),
     }
 }
-fn matches_plan(parsed: &ParsedReport, member: &PlanMember) -> bool {
-    parsed
+pub(in crate::report) fn matches_plan(request: &ReportRequest, member: &PlanMember) -> bool {
+    [
+        ("plan", Some(&member.plan)),
+        ("plan_account", member.plan_account.as_ref()),
+    ]
+    .into_iter()
+    .all(|(name, value)| {
+        request
+            .filters
+            .get(name)
+            .is_none_or(|allowed| allowed.iter().any(|entry| entry.as_ref() == value))
+    })
+}
+
+pub(in crate::report) fn only_plan_filters(request: &ReportRequest) -> bool {
+    request
         .filters
-        .iter()
-        .filter(|(d, _)| is_plan(d))
-        .all(|(d, values)| {
-            values.contains(&match d {
-                Grouping::Plan => Some(member.plan.clone()),
-                _ => member.plan_account.clone(),
-            })
-        })
+        .keys()
+        .all(|name| matches!(name.as_str(), "plan" | "plan_account"))
 }
 fn selects(parsed: &ParsedReport, key: &Key, member: &PlanMember) -> bool {
     parsed
@@ -293,14 +313,14 @@ pub(super) fn add_pending(day: &mut DayWeights, at: i64, member: &PlanMember) {
         });
     }
 }
-fn row_key(row: &SpendRow, grouping: &[Grouping]) -> BucketKey {
+fn row_key(row: &SpendRow, grouping: &[String]) -> BucketKey {
     BucketKey {
         start_ms: row.bucket_start_ms,
         end_ms: row.bucket_end_ms,
         currency: row.currency.clone(),
         grouping: grouping
             .iter()
-            .map(|d| (d.name().into(), row.grouping[d.name()].clone()))
+            .map(|name| (name.clone(), row.grouping[name].clone()))
             .collect(),
     }
 }
@@ -330,7 +350,7 @@ fn render_row(key: BucketKey, accumulator: &Accumulator) -> Result<SpendRow, Rep
         unpriced_measurements_by_reason: cell.declines.clone(),
     })
 }
-fn empty_total(currency: Option<String>) -> SpendTotal {
+pub(in crate::report) fn empty_total(currency: Option<String>) -> SpendTotal {
     SpendTotal {
         valuation: Default::default(),
         usage: Default::default(),
@@ -379,6 +399,98 @@ pub(crate) fn report(
     now_ms: i64,
     fold_range: bool,
 ) -> Result<SpendReport, ReportError> {
+    read(conn, request, now_ms)?.finish(request, now_ms, fold_range)
+}
+
+pub(in crate::report) struct ReportRead {
+    report: SpendReport,
+    buckets: BTreeMap<BucketKey, Accumulator>,
+    totals: BTreeMap<Option<String>, Accumulator>,
+    day: DayWeights,
+    plans: PlanBook,
+    fees: FeeDays,
+    range: Option<(i64, i64)>,
+}
+
+impl ReportRead {
+    pub(in crate::report) fn into_part(
+        self,
+        conn: &Connection,
+        request: &ReportRequest,
+    ) -> Result<ReportPart, ReportError> {
+        let Self {
+            report,
+            buckets,
+            totals,
+            day,
+            plans,
+            fees,
+            range,
+        } = self;
+        let empty = Accumulator::default();
+        let rows = report
+            .rows
+            .iter()
+            .map(|row| {
+                let acc = buckets
+                    .get(&row_key(row, &request.grouping))
+                    .unwrap_or(&empty);
+                ShareRow::new(row, acc.exact_list_value(), &acc.weights, !acc.unfetched)
+            })
+            .collect();
+        let totals = report
+            .totals
+            .iter()
+            .map(|total| {
+                let acc = totals.get(&total.currency).unwrap_or(&empty);
+                ShareTotal::new(total, acc.exact_list_value())
+            })
+            .collect();
+        let span = day_span(fees.start_ms, fees.end_ms)?;
+        let records = plans.fleet_records().filter(|entry| {
+            let record = &entry.record;
+            range.is_none()
+                || record.id.ledger == PlanLedger::Account
+                || span.is_some_and(|(start, end)| {
+                    record.id.effective_from_ms < end
+                        && record.until_ms.is_none_or(|until| {
+                            until > start && until > record.id.effective_from_ms
+                        })
+                })
+        });
+        // Summary freshness is independent of the selected range and rate cache.
+        let current: Option<i64> = conn.query_row(
+            "SELECT MAX(hour_number) FROM summary_hour s WHERE kind=0 AND built_revision=revision AND format_version=?1 AND NOT EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=s.kind AND d.hour_number=s.hour_number)",
+            [FORMAT],
+            |r| r.get(0),
+        )?;
+        let data_through_ms = current
+            .map(|hour| {
+                hour.checked_add(1)
+                    .and_then(|end| end.checked_mul(HOUR_MS))
+                    .ok_or(ReportError::Calendar)
+            })
+            .transpose()?;
+        Ok(ReportPart::new(
+            report,
+            rows,
+            totals,
+            span.map(|_| FeeSpan {
+                start_ms: fees.start_ms,
+                end_ms: fees.end_ms,
+            }),
+            records,
+            day,
+            data_through_ms,
+        ))
+    }
+}
+
+pub(in crate::report) fn read(
+    conn: &Connection,
+    request: &ReportRequest,
+    now_ms: i64,
+) -> Result<ReportRead, ReportError> {
     let parsed = ParsedReport::new(request)?;
     let plan_filter = parsed.filters.iter().any(|(d, _)| is_plan(d));
     let plan_request = parsed.grouping.iter().any(is_plan) || plan_filter;
@@ -524,6 +636,7 @@ pub(crate) fn report(
                     let total = totals.entry(key.1.clone()).or_default();
                     for acc in [accumulator, total] {
                         acc.observe(cell, hour, pending, member.clone(), key)?;
+                        acc.unfetched |= !fetched;
                         if pending {
                             for member in inferred.get(key).into_iter().flatten() {
                                 acc.weights.checked_add(
@@ -541,7 +654,6 @@ pub(crate) fn report(
             at = until;
         }
     }
-    let allocation = book.allocate(&day, now_ms)?;
     if plan_request {
         report.rows = buckets
             .iter()
@@ -563,44 +675,71 @@ pub(crate) fn report(
         };
         report.rate_staleness = population.staleness(now_ms);
     }
-    let empty = Accumulator::default();
-    for row in &mut report.rows {
-        let acc = buckets
-            .get(&row_key(row, &parsed.grouping))
-            .unwrap_or(&empty);
-        value_row(row, acc, &allocation)?;
-    }
-    if !report
-        .totals
-        .iter()
-        .any(|t| t.currency.as_deref() == Some("USD"))
-        && book
-            .days
-            .iter()
-            .any(|d| matches_plan(&parsed, &d.key.member) && d.fee != fees::Fraction::default())
-    {
-        report.totals.push(empty_total(Some("USD".into())));
-        report.totals.sort_by(|a, b| a.currency.cmp(&b.currency));
-    }
-    let fee_totals = allocation
-        .totals(parsed.filters.iter().all(|(d, _)| is_plan(d)), |member| {
-            matches_plan(&parsed, member)
-        })?;
-    for total in &mut report.totals {
+    Ok(ReportRead {
+        report,
+        buckets,
+        totals,
+        day,
+        plans,
+        fees: book,
+        range: parsed.range,
+    })
+}
+
+impl ReportRead {
+    fn finish(
+        self,
+        request: &ReportRequest,
+        now_ms: i64,
+        fold_range: bool,
+    ) -> Result<SpendReport, ReportError> {
+        let Self {
+            mut report,
+            buckets,
+            totals,
+            day,
+            fees: book,
+            range,
+            ..
+        } = self;
+        let matches_plan = |member: &PlanMember| matches_plan(request, member);
+        let allocation = book.allocate(&day, now_ms)?;
         let empty = Accumulator::default();
-        let acc = totals.get(&total.currency).unwrap_or(&empty);
-        total.valuation.row =
-            acc.value(&allocation, total.currency.as_deref(), total.total_nanos)?;
-        if total.currency.as_deref() == Some("USD") {
-            total.valuation.row.deduced =
-                usd_total_deduced(&allocation, &totals, total.total_nanos)?;
-            total.valuation.deduced_unspread_nanos = fee_totals.deduced_unspread_nanos;
-            total.valuation.deduced_non_usd_plans = Some(fee_totals.deduced_non_usd_plans);
-            total.valuation.deduced_conflict_plans = Some(fee_totals.deduced_conflict_plans);
+        for row in &mut report.rows {
+            let acc = buckets
+                .get(&row_key(row, &request.grouping))
+                .unwrap_or(&empty);
+            value_row(row, acc, &allocation)?;
         }
+        if !report
+            .totals
+            .iter()
+            .any(|t| t.currency.as_deref() == Some("USD"))
+            && book
+                .days
+                .iter()
+                .any(|d| matches_plan(&d.key.member) && d.fee != fees::Fraction::default())
+        {
+            report.totals.push(empty_total(Some("USD".into())));
+            report.totals.sort_by(|a, b| a.currency.cmp(&b.currency));
+        }
+        let fee_totals = allocation.totals(only_plan_filters(request), matches_plan)?;
+        for total in &mut report.totals {
+            let empty = Accumulator::default();
+            let acc = totals.get(&total.currency).unwrap_or(&empty);
+            total.valuation.row =
+                acc.value(&allocation, total.currency.as_deref(), total.total_nanos)?;
+            if total.currency.as_deref() == Some("USD") {
+                total.valuation.row.deduced =
+                    usd_total_deduced(&allocation, &totals, total.total_nanos)?;
+                total.valuation.deduced_unspread_nanos = fee_totals.deduced_unspread_nanos;
+                total.valuation.deduced_non_usd_plans = Some(fee_totals.deduced_non_usd_plans);
+                total.valuation.deduced_conflict_plans = Some(fee_totals.deduced_conflict_plans);
+            }
+        }
+        if fold_range {
+            report.rows = range::fold(report.rows, range)?;
+        }
+        Ok(report)
     }
-    if fold_range {
-        report.rows = range::fold(report.rows, parsed.range)?;
-    }
-    Ok(report)
 }

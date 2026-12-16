@@ -220,6 +220,13 @@ struct Output {
     coverage: AttributionCoverage,
     staleness: Cell,
 }
+
+#[derive(Clone, Copy)]
+struct Readiness {
+    pending: bool,
+    fetched: bool,
+}
+
 impl Output {
     fn observe(
         &mut self,
@@ -227,7 +234,7 @@ impl Output {
         at: i64,
         hour: Hour,
         cells: &ReportCells,
-        pending: bool,
+        Readiness { pending, fetched }: Readiness,
         inferred: &BTreeMap<AttributionKey, BTreeSet<PlanMember>>,
     ) -> Result<(), ReportError> {
         for ((key, member), cell) in cells {
@@ -254,6 +261,7 @@ impl Output {
             let total = self.totals.entry(key.currency.clone()).or_default();
             for acc in [row, total] {
                 acc.observe(&cell.value, hour, pending, member.clone(), &ordinary)?;
+                acc.unfetched |= !fetched;
                 sum(&mut acc.spend.metered, cell.metered)?;
                 if pending {
                     for member in inferred.get(key).into_iter().flatten() {
@@ -278,6 +286,14 @@ pub(crate) fn report(
     now: i64,
     fold_range: bool,
 ) -> Result<SpendReport, ReportError> {
+    read(conn, raw, now)?.finish(raw, now, fold_range)
+}
+
+pub(in crate::report) fn read(
+    conn: &Connection,
+    raw: &ReportRequest,
+    now: i64,
+) -> Result<ReportRead, ReportError> {
     let request = Request::new(raw)?;
     let (from, to) = request.range(conn, now)?;
     let cache_current = valuation_cache_current(conn)?;
@@ -382,52 +398,42 @@ pub(crate) fn report(
             let until = end.min(bounds.1);
             if request.parsed.range.is_none() || (at >= from && at < to) {
                 if at == start && until == end {
-                    output.observe(&request, at, hour, &cells, pending, &inferred)?;
+                    output.observe(
+                        &request,
+                        at,
+                        hour,
+                        &cells,
+                        Readiness { pending, fetched },
+                        &inferred,
+                    )?;
                 } else {
                     // Calendar seams need only the portion of this one hour;
                     // fee denominators above still use the complete UTC day's
                     // usage for each subscription pool, before any filters.
-                    let (split, _) =
+                    let (split, split_fetched) =
                         live.cells(&format!("occurred_at_ms>={at} AND occurred_at_ms<{until}"))?;
-                    output.observe(&request, at, hour, &split, pending, &inferred)?;
+                    output.observe(
+                        &request,
+                        at,
+                        hour,
+                        &split,
+                        Readiness {
+                            pending,
+                            fetched: split_fetched,
+                        },
+                        &inferred,
+                    )?;
                 }
             }
             at = until;
         }
     }
-    let allocation = book.allocate(&day, now)?;
-    let mut rows = Vec::with_capacity(output.buckets.len());
-    for (key, acc) in &output.buckets {
-        let mut row = render_row(key.clone(), acc)?;
-        value_row(&mut row, acc, &allocation)?;
-        rows.push(row);
-    }
-    let mut totals = recorded_totals(&rows)?;
-    if !totals
+    let rows = output
+        .buckets
         .iter()
-        .any(|total| total.currency.as_deref() == Some("USD"))
-        && book
-            .days
-            .iter()
-            .any(|day| day.fee != fees::Fraction::default())
-    {
-        totals.push(empty_total(Some("USD".into())));
-        totals.sort_by(|a, b| a.currency.cmp(&b.currency));
-    }
-    let fee_totals = allocation.totals(raw.filters.is_empty(), |_| true)?;
-    for total in &mut totals {
-        let empty = Accumulator::default();
-        let acc = output.totals.get(&total.currency).unwrap_or(&empty);
-        total.valuation.row =
-            acc.value(&allocation, total.currency.as_deref(), total.total_nanos)?;
-        if total.currency.as_deref() == Some("USD") {
-            total.valuation.row.deduced =
-                usd_total_deduced(&allocation, &output.totals, total.total_nanos)?;
-            total.valuation.deduced_unspread_nanos = fee_totals.deduced_unspread_nanos;
-            total.valuation.deduced_non_usd_plans = Some(fee_totals.deduced_non_usd_plans);
-            total.valuation.deduced_conflict_plans = Some(fee_totals.deduced_conflict_plans);
-        }
-    }
+        .map(|(key, acc)| render_row(key.clone(), acc))
+        .collect::<Result<Vec<_>, _>>()?;
+    let totals = recorded_totals(&rows)?;
     let mut undated = UndatedCoverage {
         events_undated: 0,
         events_report_total: output.staleness.events,
@@ -448,16 +454,21 @@ pub(crate) fn report(
                 .insert("missing_occurred_at".into(), undated.events_undated);
         }
     }
-    if fold_range {
-        rows = range::fold(rows, request.parsed.range)?;
-    }
-    Ok(SpendReport {
-        totals,
-        rows,
-        undated,
-        ingest_freshness: load_ingest_freshness(conn)?,
-        rate_staleness: output.staleness.staleness(now),
-        hierarchy_resolution: None,
-        attribution_coverage: Some(output.coverage),
+    Ok(ReportRead {
+        report: SpendReport {
+            totals,
+            rows,
+            undated,
+            ingest_freshness: load_ingest_freshness(conn)?,
+            rate_staleness: output.staleness.staleness(now),
+            hierarchy_resolution: None,
+            attribution_coverage: Some(output.coverage),
+        },
+        buckets: output.buckets,
+        totals: output.totals,
+        day,
+        plans,
+        fees: book,
+        range: request.parsed.range,
     })
 }

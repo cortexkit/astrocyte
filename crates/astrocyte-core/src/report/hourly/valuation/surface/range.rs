@@ -4,7 +4,7 @@ use std::collections::btree_map::Entry;
 
 type Group = (BTreeMap<String, Option<String>>, Option<String>);
 
-pub(super) fn fold(
+pub(in crate::report) fn fold(
     daily: Vec<SpendRow>,
     bounds: Option<(i64, i64)>,
 ) -> Result<Vec<SpendRow>, ReportError> {

@@ -47,6 +47,7 @@ pub struct FleetFees {
     rekeys: Option<Rekeys>,
     original_keys: BTreeMap<PlanMember, PlanMember>,
     conflicts: BTreeSet<PlanMember>,
+    usd_fee_members: BTreeSet<PlanMember>,
 }
 
 impl FleetFees {
@@ -73,12 +74,13 @@ impl FleetFees {
                 .iter()
                 .filter(|entry| !hands.shadowed(entry.plan))
                 .map(|entry| (&entry.plan.record, entry.member.clone()));
+            let fees = FeeDays::from_records(records, start, end)?;
             return Ok(Self {
-                allocation: FeeDays::from_records(records, start, end)?
-                    .allocate(part.day_weights, now_ms)?,
+                allocation: fees.allocate(part.day_weights, now_ms)?,
                 rekeys: None,
                 original_keys: BTreeMap::new(),
                 conflicts: BTreeSet::new(),
+                usd_fee_members: nonzero_members(&fees).cloned().collect(),
             });
         }
 
@@ -98,10 +100,13 @@ impl FleetFees {
         fees.non_usd
             .retain(|key| !conflicts.non_usd_entirely_suppressed.contains(key));
 
-        let original_keys = resolution
+        let original_keys: BTreeMap<_, _> = resolution
             .plans
             .iter()
             .map(|plan| (plan.key.clone(), reported[plan.origin].member.clone()))
+            .collect();
+        let usd_fee_members = nonzero_members(&fees)
+            .map(|key| original_keys[key].clone())
             .collect();
         let (rekeys, allocation_keys) = resolution.allocation_keys();
         for day in &mut fees.days {
@@ -135,6 +140,7 @@ impl FleetFees {
             rekeys: Some(rekeys),
             original_keys,
             conflicts: conflicts.canonicals,
+            usd_fee_members,
         })
     }
 
@@ -170,6 +176,18 @@ impl FleetFees {
             .count();
         Ok(totals)
     }
+
+    /// A USD total can carry plan fees even if no selected call recorded USD.
+    pub fn has_usd_fees(&self, matches: impl Fn(&PlanMember) -> bool) -> bool {
+        self.usd_fee_members.iter().any(matches)
+    }
+}
+
+fn nonzero_members(fees: &FeeDays) -> impl Iterator<Item = &PlanMember> {
+    fees.days
+        .iter()
+        .filter(|day| day.fee != Default::default())
+        .map(|day| &day.key.member)
 }
 
 fn add_weights<'a>(
