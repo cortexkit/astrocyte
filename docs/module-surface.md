@@ -385,13 +385,15 @@ local reply, and no discovery or peer request runs. `"fleet"` needs this
 computer's attested box ID and a successful Connected Devices roster. If
 either is unavailable the read refuses `fleet_unavailable`; a successful
 roster with no other participating computers still gives a fleet reply.
-`reserved:callosum` relay routes (including phone and paired-app routes)
-cannot request `"fleet"`: they get `not_permitted` before discovery. Where an
+Callosum's paired phone and app routes (`fed-phone:` and `fed-app:`) can request
+`"fleet"`, as can local apps. Other `reserved:callosum` relay routes, including
+`fed-computer:` share routes, get `not_permitted` before discovery. Where an
 operation already admits flows, flow routes can still read `"this"` but get
-`not_permitted` for `"fleet"`. These options do not grant any new caller
-access. For exact request and reply samples, see
+`not_permitted` for `"fleet"`. For exact request and reply samples, see
 [analytics-fleet-v1](../crates/astrocyte-module/test-vectors/analytics-fleet-v1/README.md).
 Additional exclusion and pagination samples are in [analytics-fleet-v1.1](../crates/astrocyte-module/test-vectors/analytics-fleet-v1.1/README.md).
+The [analytics-phone-v1](../crates/astrocyte-module/test-vectors/analytics-phone-v1/README.md)
+samples show all seven Analytics operations on a phone route.
 
 A fleet reply adds `computers`, with this computer first and the rest in
 ascending box ID order. Each entry has `computer` (box ID), `name` (null if
@@ -420,7 +422,8 @@ dropping a successful computer.
 
 ### Spending and other reads
 
-- `spend.report`: `totals`, `rows`, `undated`, `ingest_freshness`,
+- `spend.report`, served to local apps and to paired phones and desktop apps
+  through Callosum: `totals`, `rows`, `undated`, `ingest_freshness`,
   `rate_staleness`, and `hierarchy_resolution` (`unavailable`) when grouped by
   `project`. `grouping` names are `provider`, `model`, `account`,
   `auth_selection`, `charge_basis`, `work_class`, `project`, `producer`, `runner`,
@@ -781,7 +784,8 @@ dropping a successful computer.
   local keys are served. Refusals: `malformed` (empty `event_id`), `not_found`.
 - `spend.reconcile`: `statement`, `lines`, `summary`. Refusals: `malformed`,
   `statement_not_found`; a store failure is `store_error`.
-- `spend.multiplier.report`: migration 68 introduced per-pool observations.
+- `spend.multiplier.report` is served to local apps and to paired phones and
+  desktop apps through Callosum. Migration 68 introduced per-pool observations.
   For each quota provider, `latest` shows the
   unsuperseded, unretired pool rows of its newest recorded day, one per
   `(quota_provider, plan, pool_id)`. An empty day yields no rows for that
@@ -1031,9 +1035,16 @@ computers (`fed-computer:`) included.
 
 Astrocyte declares `usage.cache.steps`, `usage.steps.read` and
 `usage.steps.subscribe` to Callosum for paired phones and desktop apps, and
-`usage.cache.sessions` for paired desktop apps only. It does not declare spend
-reports to those apps over Callosum. The separate `spending-figures` share is
-for other computers' Spending Trackers, not those app or phone routes.
+`usage.cache.sessions` for paired desktop apps only. The Analytics operations
+in the same `phone_operations` declaration are `spend.report`,
+`spend.quota.history`, `spend.multiplier.report`, `usage.runs.list`,
+`usage.runs.rows`, `usage.runs.detail` and the `usage.runs.subscribe` watch.
+Callosum lets paired phones and desktop apps call each of these without a
+grant step. The device's access list has a switch for each, on by default.
+If the reply exceeds Callosum's relay body limit, Callosum refuses it with
+`fed_body_too_large` instead of truncating it.
+The separate `spending-figures` share is for other computers' Spending Trackers,
+not those app or phone routes.
 
 **Cursors** are opaque strings. They are ordered by astrocyte's commits, are
 stable across restarts and are never reused. Apps pass them back and never
@@ -1378,6 +1389,9 @@ These reads serve machine-wide session, BROCA run and BROCA flow costs from the
 ledger, never from client-side pricing. They share the live feed's admission
 check: `Principal::Direct` and reserved `callosum` routes with a `fed-phone:`
 or `fed-app:` identity harness. Every other caller is refused `not_permitted` before operation-specific parameters are decoded.
+The Callosum declaration exposes all three Runs reads to paired phones and
+desktop apps. List and detail can select the fleet in v2; rows reads only this
+computer.
 Each reply is the response frame's `result`, read from one SQLite snapshot.
 
 **Keys** are closed tagged objects:
@@ -1619,7 +1633,8 @@ See also the [v2 watch vectors](../crates/astrocyte-module/test-vectors/usage-ru
 
 A history of the insula quota readings astrocyte has recorded, read on the
 read-only connection. It makes no provider request and estimates neither usage
-nor spend. A route opened by an approved flow (§1) may not call it.
+nor spend. Local apps and Callosum's paired phone and desktop app routes can
+request it. A route opened by an approved flow (§1) may not call it.
 
 **Request:** `{from_ms, to_ms, grain, quota_providers?, computers?}`, for example
 `{"from_ms":0,"to_ms":3600000,"grain":"hour","quota_providers":["claude"]}`.

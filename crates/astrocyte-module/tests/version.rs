@@ -122,6 +122,10 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
     assert_eq!(manifest["display_name"], "Spending Tracker");
     assert_eq!(manifest["module_name"], "Astrocyte");
     assert_eq!(manifest["hosts_third_party_code"], false);
+    subc_protocol::manifest::validate_hello_provider_declarations(
+        &serde_json::json!({"manifest":&manifest}),
+    )
+    .unwrap();
     assert_eq!(
         manifest["provider_declarations"],
         serde_json::json!({"callosum": {
@@ -134,7 +138,21 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
                 {"surface": "management", "name": "spend.limits.status", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.limits.media_check", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.limits.events", "audience": ["app", "phone"]},
-                {"surface": "management", "name": "spend.limits.subscribe", "audience": ["app", "phone"]}
+                {"surface": "management", "name": "spend.limits.subscribe", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "spend.report", "audience": ["app", "phone"],
+                 "title": "Spending report", "description": "Read spending totals and trends."},
+                {"surface": "management", "name": "spend.quota.history", "audience": ["app", "phone"],
+                 "title": "Quota history", "description": "Read recorded quota usage over time."},
+                {"surface": "management", "name": "spend.multiplier.report", "audience": ["app", "phone"],
+                 "title": "Multiplier report", "description": "Read the latest and past subscription multiplier measurements."},
+                {"surface": "management", "name": "usage.runs.list", "audience": ["app", "phone"],
+                 "title": "Run list", "description": "List runs and their recorded usage and costs."},
+                {"surface": "management", "name": "usage.runs.rows", "audience": ["app", "phone"],
+                 "title": "Selected runs", "description": "Refresh usage and costs for selected runs."},
+                {"surface": "management", "name": "usage.runs.detail", "audience": ["app", "phone"],
+                 "title": "Run details", "description": "Read the usage and cost breakdown for a run."},
+                {"surface": "management", "name": "usage.runs.subscribe", "audience": ["app", "phone"],
+                 "title": "Run updates", "description": "Watch for changes to runs and their costs."}
             ]
         }})
     );

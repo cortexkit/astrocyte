@@ -1467,7 +1467,21 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     {"surface": "management", "name": ops::OP_LIMITS_STATUS, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_LIMITS_MEDIA_CHECK, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_LIMITS_EVENTS, "audience": ["app", "phone"]},
-                    {"surface": "management", "name": ops::OP_LIMITS_SUBSCRIBE, "audience": ["app", "phone"]}
+                    {"surface": "management", "name": ops::OP_LIMITS_SUBSCRIBE, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_REPORT, "audience": ["app", "phone"],
+                     "title": "Spending report", "description": "Read spending totals and trends."},
+                    {"surface": "management", "name": ops::OP_QUOTA_HISTORY, "audience": ["app", "phone"],
+                     "title": "Quota history", "description": "Read recorded quota usage over time."},
+                    {"surface": "management", "name": ops::OP_MULTIPLIER_REPORT, "audience": ["app", "phone"],
+                     "title": "Multiplier report", "description": "Read the latest and past subscription multiplier measurements."},
+                    {"surface": "management", "name": ops::OP_RUNS_LIST, "audience": ["app", "phone"],
+                     "title": "Run list", "description": "List runs and their recorded usage and costs."},
+                    {"surface": "management", "name": ops::OP_RUNS_ROWS, "audience": ["app", "phone"],
+                     "title": "Selected runs", "description": "Refresh usage and costs for selected runs."},
+                    {"surface": "management", "name": ops::OP_RUNS_DETAIL, "audience": ["app", "phone"],
+                     "title": "Run details", "description": "Read the usage and cost breakdown for a run."},
+                    {"surface": "management", "name": ops::OP_RUNS_SUBSCRIBE, "audience": ["app", "phone"],
+                     "title": "Run updates", "description": "Watch for changes to runs and their costs."}
                 ]
             }}))
             .expect("Callosum provider declarations are an object of objects"),

@@ -96,6 +96,8 @@ struct Inner {
     /// otherwise measured from the wall clock. See `set_recent_steps_now_for_test`.
     #[cfg(test)]
     recent_steps_now: Mutex<Option<i64>>,
+    #[cfg(any(test, feature = "test-support"))]
+    dispatch_now: std::sync::OnceLock<i64>,
     /// Test-only hold on the refresher loop's pricing pass, scoped to this
     /// state so a held test never silences the pass of a test running beside
     /// it. See `hold_pricing_pass_for_test` in refresher.rs.
@@ -393,6 +395,8 @@ impl SharedState {
             step_feed: crate::step_feed::FeedHub::default(),
             #[cfg(test)]
             recent_steps_now: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            dispatch_now: std::sync::OnceLock::new(),
             #[cfg(any(test, feature = "test-support"))]
             pricing_pass_hold: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -1191,6 +1195,20 @@ impl SharedState {
         #[cfg(test)]
         if let Some(now_ms) = *self.0.recent_steps_now.lock().unwrap() {
             return now_ms;
+        }
+        now_ms()
+    }
+
+    /// Pin the operation clock for samples taken on a real serving connection.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_dispatch_now_for_test(&self, now: i64) {
+        self.0.dispatch_now.set(now).unwrap();
+    }
+
+    pub(crate) fn dispatch_now_ms(&self) -> i64 {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(&now) = self.0.dispatch_now.get() {
+            return now;
         }
         now_ms()
     }

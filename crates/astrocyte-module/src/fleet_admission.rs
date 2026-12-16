@@ -53,10 +53,14 @@ pub(super) fn refuse_relay_fleet(
     params: &Value,
     route: &RouteBind,
 ) -> Option<HandlerOutcome> {
-    (is_callosum(route.principal.as_ref()) && requests_fleet(method, params)).then(|| {
+    // Use the same paired phone and app admission as Runs. Peer computers must not fan out.
+    (is_callosum(route.principal.as_ref())
+        && !route.may_read_feed
+        && requests_fleet(method, params))
+    .then(|| {
         refusal(
             "not_permitted",
-            "Fleet reads are not served to relay routes".into(),
+            "Fleet reads on relay routes are served only to paired apps and phones".into(),
         )
     })
 }
@@ -109,6 +113,8 @@ mod tests {
     };
     use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 
+    mod phone_samples;
+
     const LOCAL_BOX: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     // The peer computer's fingerprint as Connected Devices stamps it on a
     // relayed share route (from its `fleet-share-relay-v1` samples).
@@ -124,6 +130,10 @@ mod tests {
 
     impl ServingRoute {
         async fn start() -> Self {
+            Self::start_with(test_state(), LOCAL_BOX).await
+        }
+
+        async fn start_with(state: SharedState, machine_id: &str) -> Self {
             let daemon = FakeDaemon::start().await;
             let config = ModuleConfig {
                 connection_file_path: daemon.config.connection_file_path.clone(),
@@ -131,14 +141,14 @@ mod tests {
             };
             let refresher = IdleRefresher::new();
             let starter = refresher.starter();
-            let state = Arc::new(test_state());
+            let state = Arc::new(state);
             let task = tokio::spawn(async move {
                 serve_module(&config, state, starter, pending::<()>()).await
             });
             let (mut stream, _) = daemon.accept().await;
             let ack = hello_ack();
             let mut body: ModuleHelloAckBody = serde_json::from_slice(&ack.body).unwrap();
-            body.machine_id = Some(LOCAL_BOX.into());
+            body.machine_id = Some(machine_id.into());
             send(
                 &mut stream,
                 Frame::build(
@@ -175,7 +185,13 @@ mod tests {
                     "pair:1".into(),
                     "Paired device".into(),
                 )
-                .with_origin_principal(Some(reserved("prefrontal")));
+                .with_origin_principal(Some(reserved(
+                    if class == FederatedPeerClass::Computer {
+                        "astrocyte"
+                    } else {
+                        "prefrontal"
+                    },
+                )));
                 if class != FederatedPeerClass::Phone {
                     facts.peer_box_id = Some(PEER_BOX.into());
                 }
@@ -341,30 +357,32 @@ mod tests {
             body,
             json!({"result":{"windows":[],"earliest_sample_ms":null}})
         );
-        let mut wrong = part;
-        wrong["computers"] = json!("this");
-        let reply = route.call(13, ops::OP_SHARE_READ, &wrong).await;
-        assert_refused(
-            &reply,
-            "malformed",
-            "a share part cannot itself select computers",
-        );
+        for computers in ["this", "fleet"] {
+            let mut wrong = part.clone();
+            wrong["computers"] = json!(computers);
+            let reply = route.call(13, ops::OP_SHARE_READ, &wrong).await;
+            assert_refused(
+                &reply,
+                "malformed",
+                "a share part cannot itself select computers",
+            );
+        }
         route.finish().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn fleet_reads_are_refused_on_phone_and_app_routes_before_dispatch() {
+    async fn fleet_reads_are_refused_on_computer_and_other_relay_routes() {
         let mut route = ServingRoute::start().await;
         for (channel, peer, class) in [
-            (5, "phone", FederatedPeerClass::Phone),
-            (6, "app", FederatedPeerClass::App),
+            (5, "computer", Some(FederatedPeerClass::Computer)),
+            (6, "sim", None),
         ] {
             route
                 .bind(
                     channel,
                     reserved("callosum"),
                     &format!("fed-{peer}:{PEER_FINGERPRINT}"),
-                    Some(class),
+                    class,
                     false,
                 )
                 .await;
@@ -373,10 +391,6 @@ mod tests {
                 let reply = route.call(channel, method, &params).await;
                 assert_refused(&reply, "not_permitted", &format!("{peer}: {method}"));
             }
-            assert_runs_v1_refuses_fleet(&mut route, channel).await;
-            let params = json!({"v":2,"from_ms":0,"to_ms":300,"computers":"this"});
-            let reply = route.call(channel, ops::OP_RUNS_LIST, &params).await;
-            assert_eq!(reply.header.ty, FrameType::Response);
         }
         route.finish().await;
     }
@@ -385,15 +399,26 @@ mod tests {
     async fn flow_operations_keep_flow_and_runs_principal_precedence() {
         let mut route = ServingRoute::start().await;
         route.bind(5, Principal::Direct, "local", None, true).await;
-        for (method, mut params) in public_reads() {
-            params["computers"] = json!("fleet");
-            let reply = route.call(5, method, &params).await;
-            let code = if method == ops::OP_QUOTA_HISTORY {
-                "flow_scopes_unsupported"
-            } else {
-                "not_permitted"
-            };
-            assert_refused(&reply, code, method);
+        route
+            .bind(
+                7,
+                reserved("callosum"),
+                &format!("fed-phone:{PEER_FINGERPRINT}"),
+                Some(FederatedPeerClass::Phone),
+                true,
+            )
+            .await;
+        for channel in [5, 7] {
+            for (method, mut params) in public_reads() {
+                params["computers"] = json!("fleet");
+                let reply = route.call(channel, method, &params).await;
+                let code = if method == ops::OP_QUOTA_HISTORY {
+                    "flow_scopes_unsupported"
+                } else {
+                    "not_permitted"
+                };
+                assert_refused(&reply, code, method);
+            }
         }
         assert_runs_v1_refuses_fleet(&mut route, 5).await;
 

@@ -738,7 +738,7 @@ fn op_runs_detail(state: &SharedState, mut params: Value, clock: impl FnOnce() -
 }
 
 pub fn dispatch(state: &SharedState, method: &str, params: Value) -> OpResult {
-    dispatch_with_clock(state, method, params, now_ms)
+    dispatch_with_clock(state, method, params, || state.dispatch_now_ms())
 }
 
 pub(crate) fn dispatch_with_clock(
