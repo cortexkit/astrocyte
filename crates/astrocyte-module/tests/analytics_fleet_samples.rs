@@ -38,6 +38,10 @@ const DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/test-vectors/analytics-fleet-v1"
 );
+const DIR_V1_1: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/test-vectors/analytics-fleet-v1.1"
+);
 
 fn tracker(box_id: &str) -> SharedState {
     let tracker = test_state();
@@ -661,6 +665,153 @@ fn runs_samples() -> Vec<Value> {
         sample("runs-interleaved-two-page-walk-with-tie", [first, second]),
         sample("runs-forwarded-detail", [detail]),
     ]
+}
+
+fn excluded_report_samples() -> Vec<Value> {
+    let mut cases = Vec::new();
+    for (name, reason, null_name) in [
+        ("peer-not-shared", "not_shared", false),
+        ("peer-busy", "busy", false),
+        ("peer-timeout", "timeout", false),
+        ("peer-undecodable", "error", false),
+        ("peer-unknown-name", "busy", true),
+    ] {
+        let local = tracker(LOCAL);
+        let daemon = FleetDaemon::start(move |target, request| async move {
+            if request["op"] == "route.open" {
+                return FleetReply::Invalid;
+            }
+            if target == "callosum" {
+                return roster(vec![computer(
+                    PEER,
+                    PEER_FINGERPRINT,
+                    if null_name {
+                        Value::Null
+                    } else {
+                        json!("Desktop")
+                    },
+                    true,
+                    true,
+                )]);
+            }
+            assert_eq!(target, format!("fed:{PEER_FINGERPRINT}:astrocyte"));
+            assert_eq!(request["method"], ops::OP_SHARE_READ);
+            match reason {
+                "not_shared" => FleetReply::Refusal("fed_not_exposed", "Share is off"),
+                "busy" => FleetReply::Refusal("fed_busy", "Peer is busy"),
+                "timeout" => std::future::pending::<FleetReply>().await,
+                "error" => FleetReply::Invalid,
+                _ => unreachable!(),
+            }
+        });
+        daemon.install(&local);
+        let call = exchange(&local, ops::OP_REPORT, report_params(DAY));
+        let entries = report_result(&call)["computers"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["computer"], LOCAL);
+        assert_eq!(entries[0]["included"], true);
+        assert_eq!(
+            entries[1],
+            json!({
+                "computer": PEER,
+                "name": if null_name { Value::Null } else { json!("Desktop") },
+                "included": false,
+                "reason": reason,
+            })
+        );
+        cases.push(sample(name, [call]));
+    }
+    cases
+}
+
+fn runs_peer_fails_second_page() -> Value {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let local = tracker(LOCAL);
+    let peer = tracker(PEER);
+    priced_runs(&local, &[("local-first", 60), ("local-last", 20)], 19);
+    priced_runs(&peer, &[("peer-first", 50), ("peer-last", 10)], 29);
+    let shares = Arc::new(AtomicUsize::new(0));
+    let daemon = FleetDaemon::start(move |target, request| {
+        let peer = peer.clone();
+        let shares = shares.clone();
+        async move {
+            if request["op"] == "route.open" {
+                return FleetReply::Invalid;
+            }
+            if target == "callosum" {
+                return roster(vec![computer(
+                    PEER,
+                    PEER_FINGERPRINT,
+                    json!("Desktop"),
+                    true,
+                    true,
+                )]);
+            }
+            assert_eq!(target, format!("fed:{PEER_FINGERPRINT}:astrocyte"));
+            assert_eq!(request["method"], ops::OP_SHARE_READ);
+            if shares.fetch_add(1, Ordering::SeqCst) > 0 {
+                return FleetReply::Refusal("fed_busy", "Peer is busy");
+            }
+            ops::dispatch_share_read(&peer, request["params"].clone()).into()
+        }
+    });
+    daemon.install(&local);
+    let mut params = json!({"v":2,"computers":"fleet","from_ms":0,"to_ms":HOUR,"limit":2});
+    let first = exchange(&local, ops::OP_RUNS_LIST, params.clone());
+    assert_eq!(
+        run_keys(&first),
+        [(LOCAL, "local-first"), (PEER, "peer-first")]
+    );
+    let included = &first["reply"]["result"]["computers"][1];
+    assert_eq!(included["computer"], PEER);
+    assert_eq!(included["name"], "Desktop");
+    assert_eq!(included["included"], true);
+    assert!(included["revision"].is_number());
+    params["after"] = first["reply"]["result"]["next"].clone();
+    assert!(params["after"].is_string());
+    let second = exchange(&local, ops::OP_RUNS_LIST, params);
+    assert_eq!(run_keys(&second), [(LOCAL, "local-last")]);
+    let entries = second["reply"]["result"]["computers"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["computer"], LOCAL);
+    assert_eq!(entries[0]["included"], true);
+    assert_eq!(
+        entries[1],
+        json!({"computer":PEER,"name":"Desktop","included":false,"reason":"busy"})
+    );
+    sample("runs-peer-fails-second-page", [first, second])
+}
+
+#[test]
+fn analytics_fleet_v1_1_samples_match_served_handlers_and_sha256sums() {
+    let mut cases = excluded_report_samples();
+    cases.push(runs_peer_fails_second_page());
+    let vector = json!({"cases":cases});
+    let mut bytes = serde_json::to_vec_pretty(&vector).unwrap();
+    bytes.push(b'\n');
+    let dir = Path::new(DIR_V1_1);
+    let readme = std::fs::read(dir.join("README.md")).unwrap();
+    let hashes = format!(
+        "{:x}  cases.json\n{:x}  README.md\n",
+        Sha256::digest(&bytes),
+        Sha256::digest(&readme)
+    );
+    if let Some(output) = std::env::var_os("ASTROCYTE_EXPORT_FLEET_V1_1_SAMPLES") {
+        let output = Path::new(&output);
+        std::fs::create_dir_all(output).unwrap();
+        std::fs::write(output.join("cases.json"), bytes).unwrap();
+        std::fs::write(output.join("SHA256SUMS"), hashes).unwrap();
+    } else {
+        assert_eq!(std::fs::read(dir.join("cases.json")).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+            hashes
+        );
+    }
 }
 
 struct TrackerProcess(Child);

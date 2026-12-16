@@ -1,0 +1,913 @@
+{
+  "cases": [
+    {
+      "exchanges": [
+        {
+          "reply": {
+            "result": {
+              "computers": [
+                {
+                  "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "included": true,
+                  "ingest_freshness": {
+                    "producers": [
+                      {
+                        "consumed_ordinal": null,
+                        "high_water_ordinal": null,
+                        "lag": null,
+                        "last_success_ms": null,
+                        "lineage": null,
+                        "pending_known": 0,
+                        "pending_unknown": true,
+                        "source_key": "broca",
+                        "source_module": "broca"
+                      }
+                    ],
+                    "reason": "producer_relationship_state_unavailable",
+                    "status": "unavailable"
+                  },
+                  "name": null,
+                  "totals": []
+                },
+                {
+                  "computer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "included": false,
+                  "name": "Desktop",
+                  "reason": "not_shared"
+                }
+              ],
+              "ingest_freshness": {
+                "producers": [
+                  {
+                    "consumed_ordinal": null,
+                    "high_water_ordinal": null,
+                    "lag": null,
+                    "last_success_ms": null,
+                    "lineage": null,
+                    "pending_known": 0,
+                    "pending_unknown": true,
+                    "source_key": "broca",
+                    "source_module": "broca"
+                  }
+                ],
+                "reason": "producer_relationship_state_unavailable",
+                "status": "unavailable"
+              },
+              "rate_staleness": {
+                "age_ms": null,
+                "as_of_ms": 259200000,
+                "measurements_total": 0,
+                "oldest_resolved_at_ms": null,
+                "priced_measurements": 0
+              },
+              "rows": [],
+              "totals": [],
+              "undated": {
+                "events_report_total": 0,
+                "events_undated": 0,
+                "reasons": {}
+              }
+            }
+          },
+          "request": {
+            "method": "spend.report",
+            "params": {
+              "computers": "fleet",
+              "from_ms": 0,
+              "grain": "day",
+              "grouping": [
+                "model"
+              ],
+              "timezone": "UTC",
+              "to_ms": 86400000
+            }
+          }
+        }
+      ],
+      "name": "peer-not-shared"
+    },
+    {
+      "exchanges": [
+        {
+          "reply": {
+            "result": {
+              "computers": [
+                {
+                  "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "included": true,
+                  "ingest_freshness": {
+                    "producers": [
+                      {
+                        "consumed_ordinal": null,
+                        "high_water_ordinal": null,
+                        "lag": null,
+                        "last_success_ms": null,
+                        "lineage": null,
+                        "pending_known": 0,
+                        "pending_unknown": true,
+                        "source_key": "broca",
+                        "source_module": "broca"
+                      }
+                    ],
+                    "reason": "producer_relationship_state_unavailable",
+                    "status": "unavailable"
+                  },
+                  "name": null,
+                  "totals": []
+                },
+                {
+                  "computer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "included": false,
+                  "name": "Desktop",
+                  "reason": "busy"
+                }
+              ],
+              "ingest_freshness": {
+                "producers": [
+                  {
+                    "consumed_ordinal": null,
+                    "high_water_ordinal": null,
+                    "lag": null,
+                    "last_success_ms": null,
+                    "lineage": null,
+                    "pending_known": 0,
+                    "pending_unknown": true,
+                    "source_key": "broca",
+                    "source_module": "broca"
+                  }
+                ],
+                "reason": "producer_relationship_state_unavailable",
+                "status": "unavailable"
+              },
+              "rate_staleness": {
+                "age_ms": null,
+                "as_of_ms": 259200000,
+                "measurements_total": 0,
+                "oldest_resolved_at_ms": null,
+                "priced_measurements": 0
+              },
+              "rows": [],
+              "totals": [],
+              "undated": {
+                "events_report_total": 0,
+                "events_undated": 0,
+                "reasons": {}
+              }
+            }
+          },
+          "request": {
+            "method": "spend.report",
+            "params": {
+              "computers": "fleet",
+              "from_ms": 0,
+              "grain": "day",
+              "grouping": [
+                "model"
+              ],
+              "timezone": "UTC",
+              "to_ms": 86400000
+            }
+          }
+        }
+      ],
+      "name": "peer-busy"
+    },
+    {
+      "exchanges": [
+        {
+          "reply": {
+            "result": {
+              "computers": [
+                {
+                  "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "included": true,
+                  "ingest_freshness": {
+                    "producers": [
+                      {
+                        "consumed_ordinal": null,
+                        "high_water_ordinal": null,
+                        "lag": null,
+                        "last_success_ms": null,
+                        "lineage": null,
+                        "pending_known": 0,
+                        "pending_unknown": true,
+                        "source_key": "broca",
+                        "source_module": "broca"
+                      }
+                    ],
+                    "reason": "producer_relationship_state_unavailable",
+                    "status": "unavailable"
+                  },
+                  "name": null,
+                  "totals": []
+                },
+                {
+                  "computer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "included": false,
+                  "name": "Desktop",
+                  "reason": "timeout"
+                }
+              ],
+              "ingest_freshness": {
+                "producers": [
+                  {
+                    "consumed_ordinal": null,
+                    "high_water_ordinal": null,
+                    "lag": null,
+                    "last_success_ms": null,
+                    "lineage": null,
+                    "pending_known": 0,
+                    "pending_unknown": true,
+                    "source_key": "broca",
+                    "source_module": "broca"
+                  }
+                ],
+                "reason": "producer_relationship_state_unavailable",
+                "status": "unavailable"
+              },
+              "rate_staleness": {
+                "age_ms": null,
+                "as_of_ms": 259200000,
+                "measurements_total": 0,
+                "oldest_resolved_at_ms": null,
+                "priced_measurements": 0
+              },
+              "rows": [],
+              "totals": [],
+              "undated": {
+                "events_report_total": 0,
+                "events_undated": 0,
+                "reasons": {}
+              }
+            }
+          },
+          "request": {
+            "method": "spend.report",
+            "params": {
+              "computers": "fleet",
+              "from_ms": 0,
+              "grain": "day",
+              "grouping": [
+                "model"
+              ],
+              "timezone": "UTC",
+              "to_ms": 86400000
+            }
+          }
+        }
+      ],
+      "name": "peer-timeout"
+    },
+    {
+      "exchanges": [
+        {
+          "reply": {
+            "result": {
+              "computers": [
+                {
+                  "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "included": true,
+                  "ingest_freshness": {
+                    "producers": [
+                      {
+                        "consumed_ordinal": null,
+                        "high_water_ordinal": null,
+                        "lag": null,
+                        "last_success_ms": null,
+                        "lineage": null,
+                        "pending_known": 0,
+                        "pending_unknown": true,
+                        "source_key": "broca",
+                        "source_module": "broca"
+                      }
+                    ],
+                    "reason": "producer_relationship_state_unavailable",
+                    "status": "unavailable"
+                  },
+                  "name": null,
+                  "totals": []
+                },
+                {
+                  "computer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "included": false,
+                  "name": "Desktop",
+                  "reason": "error"
+                }
+              ],
+              "ingest_freshness": {
+                "producers": [
+                  {
+                    "consumed_ordinal": null,
+                    "high_water_ordinal": null,
+                    "lag": null,
+                    "last_success_ms": null,
+                    "lineage": null,
+                    "pending_known": 0,
+                    "pending_unknown": true,
+                    "source_key": "broca",
+                    "source_module": "broca"
+                  }
+                ],
+                "reason": "producer_relationship_state_unavailable",
+                "status": "unavailable"
+              },
+              "rate_staleness": {
+                "age_ms": null,
+                "as_of_ms": 259200000,
+                "measurements_total": 0,
+                "oldest_resolved_at_ms": null,
+                "priced_measurements": 0
+              },
+              "rows": [],
+              "totals": [],
+              "undated": {
+                "events_report_total": 0,
+                "events_undated": 0,
+                "reasons": {}
+              }
+            }
+          },
+          "request": {
+            "method": "spend.report",
+            "params": {
+              "computers": "fleet",
+              "from_ms": 0,
+              "grain": "day",
+              "grouping": [
+                "model"
+              ],
+              "timezone": "UTC",
+              "to_ms": 86400000
+            }
+          }
+        }
+      ],
+      "name": "peer-undecodable"
+    },
+    {
+      "exchanges": [
+        {
+          "reply": {
+            "result": {
+              "computers": [
+                {
+                  "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "included": true,
+                  "ingest_freshness": {
+                    "producers": [
+                      {
+                        "consumed_ordinal": null,
+                        "high_water_ordinal": null,
+                        "lag": null,
+                        "last_success_ms": null,
+                        "lineage": null,
+                        "pending_known": 0,
+                        "pending_unknown": true,
+                        "source_key": "broca",
+                        "source_module": "broca"
+                      }
+                    ],
+                    "reason": "producer_relationship_state_unavailable",
+                    "status": "unavailable"
+                  },
+                  "name": null,
+                  "totals": []
+                },
+                {
+                  "computer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "included": false,
+                  "name": null,
+                  "reason": "busy"
+                }
+              ],
+              "ingest_freshness": {
+                "producers": [
+                  {
+                    "consumed_ordinal": null,
+                    "high_water_ordinal": null,
+                    "lag": null,
+                    "last_success_ms": null,
+                    "lineage": null,
+                    "pending_known": 0,
+                    "pending_unknown": true,
+                    "source_key": "broca",
+                    "source_module": "broca"
+                  }
+                ],
+                "reason": "producer_relationship_state_unavailable",
+                "status": "unavailable"
+              },
+              "rate_staleness": {
+                "age_ms": null,
+                "as_of_ms": 259200000,
+                "measurements_total": 0,
+                "oldest_resolved_at_ms": null,
+                "priced_measurements": 0
+              },
+              "rows": [],
+              "totals": [],
+              "undated": {
+                "events_report_total": 0,
+                "events_undated": 0,
+                "reasons": {}
+              }
+            }
+          },
+          "request": {
+            "method": "spend.report",
+            "params": {
+              "computers": "fleet",
+              "from_ms": 0,
+              "grain": "day",
+              "grouping": [
+                "model"
+              ],
+              "timezone": "UTC",
+              "to_ms": 86400000
+            }
+          }
+        }
+      ],
+      "name": "peer-unknown-name"
+    },
+    {
+      "exchanges": [
+        {
+          "reply": {
+            "result": {
+              "computers": [
+                {
+                  "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "included": true,
+                  "name": null,
+                  "revision": 4
+                },
+                {
+                  "computer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "included": true,
+                  "name": "Desktop",
+                  "revision": 4
+                }
+              ],
+              "next": "7b22646967657374223a2231616162333734356331646638613233636262666132346339303831336363623035343532633036363635633431323236316539356534306265343034623561222c22706f736974696f6e223a7b22736f72745f73746172745f6d73223a35302c226b696e64223a2262726f6361222c226964223a22706565722d6669727374222c22636f6d7075746572223a226262626262626262626262626262626262626262626262626262626262626262227d2c227061727469636970616e7473223a7b226161616161616161616161616161616161616161616161616161616161616161223a7b226e616d65223a6e756c6c2c227068617365223a2273746172746564222c2266697273745f7265766973696f6e223a347d2c226262626262626262626262626262626262626262626262626262626262626262223a7b226e616d65223a224465736b746f70222c227068617365223a2273746172746564222c2266697273745f7265766973696f6e223a347d7d7d",
+              "retired": [],
+              "revision": 4,
+              "rows": [
+                {
+                  "key": {
+                    "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "id": {
+                      "run_id": "local-first",
+                      "runner": "broca"
+                    },
+                    "kind": "run"
+                  },
+                  "models": [
+                    {
+                      "model": "fixture-model",
+                      "provider": "anthropic",
+                      "range": {
+                        "calls": 1,
+                        "cost": [
+                          {
+                            "currency": "USD",
+                            "nanos": 19
+                          }
+                        ],
+                        "covered_by_plan_calls": 0,
+                        "list_value": {
+                          "currency": "USD",
+                          "nanos": 1000,
+                          "not_yet_valued_hours": 0,
+                          "unvalued": {
+                            "by_reason": {},
+                            "measurements": 0,
+                            "tokens": 0
+                          }
+                        },
+                        "tokens": {
+                          "input": 1
+                        }
+                      },
+                      "whole": {
+                        "calls": 1,
+                        "cost": [
+                          {
+                            "currency": "USD",
+                            "nanos": 19
+                          }
+                        ],
+                        "covered_by_plan_calls": 0,
+                        "list_value": {
+                          "currency": "USD",
+                          "nanos": 1000,
+                          "not_yet_valued_hours": 0,
+                          "unvalued": {
+                            "by_reason": {},
+                            "measurements": 0,
+                            "tokens": 0
+                          }
+                        },
+                        "tokens": {
+                          "input": 1
+                        }
+                      }
+                    }
+                  ],
+                  "range": {
+                    "calls": 1,
+                    "cost": [
+                      {
+                        "currency": "USD",
+                        "nanos": 19
+                      }
+                    ],
+                    "covered_by_plan_calls": 0,
+                    "list_value": {
+                      "currency": "USD",
+                      "nanos": 1000,
+                      "not_yet_valued_hours": 0,
+                      "unvalued": {
+                        "by_reason": {},
+                        "measurements": 0,
+                        "tokens": 0
+                      }
+                    },
+                    "tokens": {
+                      "input": 1
+                    }
+                  },
+                  "runners": [
+                    {
+                      "harness": "broca",
+                      "runner": "broca"
+                    }
+                  ],
+                  "sort_start_ms": 60,
+                  "start_source": "runner",
+                  "started_at_ms": 60,
+                  "status": "unknown",
+                  "transcript": {
+                    "run_id": "local-first",
+                    "runner": "broca",
+                    "session": "local-first",
+                    "session_ref": "local-first"
+                  },
+                  "whole": {
+                    "calls": 1,
+                    "cost": [
+                      {
+                        "currency": "USD",
+                        "nanos": 19
+                      }
+                    ],
+                    "covered_by_plan_calls": 0,
+                    "list_value": {
+                      "currency": "USD",
+                      "nanos": 1000,
+                      "not_yet_valued_hours": 0,
+                      "unvalued": {
+                        "by_reason": {},
+                        "measurements": 0,
+                        "tokens": 0
+                      }
+                    },
+                    "tokens": {
+                      "input": 1
+                    }
+                  }
+                },
+                {
+                  "key": {
+                    "computer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "id": {
+                      "run_id": "peer-first",
+                      "runner": "broca"
+                    },
+                    "kind": "run"
+                  },
+                  "models": [
+                    {
+                      "model": "fixture-model",
+                      "provider": "anthropic",
+                      "range": {
+                        "calls": 1,
+                        "cost": [
+                          {
+                            "currency": "USD",
+                            "nanos": 29
+                          }
+                        ],
+                        "covered_by_plan_calls": 0,
+                        "list_value": {
+                          "currency": "USD",
+                          "nanos": 1000,
+                          "not_yet_valued_hours": 0,
+                          "unvalued": {
+                            "by_reason": {},
+                            "measurements": 0,
+                            "tokens": 0
+                          }
+                        },
+                        "tokens": {
+                          "input": 1
+                        }
+                      },
+                      "whole": {
+                        "calls": 1,
+                        "cost": [
+                          {
+                            "currency": "USD",
+                            "nanos": 29
+                          }
+                        ],
+                        "covered_by_plan_calls": 0,
+                        "list_value": {
+                          "currency": "USD",
+                          "nanos": 1000,
+                          "not_yet_valued_hours": 0,
+                          "unvalued": {
+                            "by_reason": {},
+                            "measurements": 0,
+                            "tokens": 0
+                          }
+                        },
+                        "tokens": {
+                          "input": 1
+                        }
+                      }
+                    }
+                  ],
+                  "range": {
+                    "calls": 1,
+                    "cost": [
+                      {
+                        "currency": "USD",
+                        "nanos": 29
+                      }
+                    ],
+                    "covered_by_plan_calls": 0,
+                    "list_value": {
+                      "currency": "USD",
+                      "nanos": 1000,
+                      "not_yet_valued_hours": 0,
+                      "unvalued": {
+                        "by_reason": {},
+                        "measurements": 0,
+                        "tokens": 0
+                      }
+                    },
+                    "tokens": {
+                      "input": 1
+                    }
+                  },
+                  "runners": [
+                    {
+                      "harness": "broca",
+                      "runner": "broca"
+                    }
+                  ],
+                  "sort_start_ms": 50,
+                  "start_source": "runner",
+                  "started_at_ms": 50,
+                  "status": "unknown",
+                  "transcript": {
+                    "run_id": "peer-first",
+                    "runner": "broca",
+                    "session": "peer-first",
+                    "session_ref": "peer-first"
+                  },
+                  "whole": {
+                    "calls": 1,
+                    "cost": [
+                      {
+                        "currency": "USD",
+                        "nanos": 29
+                      }
+                    ],
+                    "covered_by_plan_calls": 0,
+                    "list_value": {
+                      "currency": "USD",
+                      "nanos": 1000,
+                      "not_yet_valued_hours": 0,
+                      "unvalued": {
+                        "by_reason": {},
+                        "measurements": 0,
+                        "tokens": 0
+                      }
+                    },
+                    "tokens": {
+                      "input": 1
+                    }
+                  }
+                }
+              ],
+              "totals": {
+                "cost": [
+                  {
+                    "currency": "USD",
+                    "nanos": 96
+                  }
+                ],
+                "covered_by_plan_calls": 0,
+                "earlier_calls": [],
+                "executions": 4,
+                "pending_measurements": 0,
+                "running": 0,
+                "unknown": 4,
+                "unpriced_measurements": 0
+              },
+              "v": 2
+            }
+          },
+          "request": {
+            "method": "usage.runs.list",
+            "params": {
+              "computers": "fleet",
+              "from_ms": 0,
+              "limit": 2,
+              "to_ms": 3600000,
+              "v": 2
+            }
+          }
+        },
+        {
+          "reply": {
+            "result": {
+              "computers": [
+                {
+                  "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "included": true,
+                  "name": null,
+                  "revision": 4
+                },
+                {
+                  "computer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "included": false,
+                  "name": "Desktop",
+                  "reason": "busy"
+                }
+              ],
+              "retired": [],
+              "revision": 4,
+              "rows": [
+                {
+                  "key": {
+                    "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "id": {
+                      "run_id": "local-last",
+                      "runner": "broca"
+                    },
+                    "kind": "run"
+                  },
+                  "models": [
+                    {
+                      "model": "fixture-model",
+                      "provider": "anthropic",
+                      "range": {
+                        "calls": 1,
+                        "cost": [
+                          {
+                            "currency": "USD",
+                            "nanos": 19
+                          }
+                        ],
+                        "covered_by_plan_calls": 0,
+                        "list_value": {
+                          "currency": "USD",
+                          "nanos": 1000,
+                          "not_yet_valued_hours": 0,
+                          "unvalued": {
+                            "by_reason": {},
+                            "measurements": 0,
+                            "tokens": 0
+                          }
+                        },
+                        "tokens": {
+                          "input": 1
+                        }
+                      },
+                      "whole": {
+                        "calls": 1,
+                        "cost": [
+                          {
+                            "currency": "USD",
+                            "nanos": 19
+                          }
+                        ],
+                        "covered_by_plan_calls": 0,
+                        "list_value": {
+                          "currency": "USD",
+                          "nanos": 1000,
+                          "not_yet_valued_hours": 0,
+                          "unvalued": {
+                            "by_reason": {},
+                            "measurements": 0,
+                            "tokens": 0
+                          }
+                        },
+                        "tokens": {
+                          "input": 1
+                        }
+                      }
+                    }
+                  ],
+                  "range": {
+                    "calls": 1,
+                    "cost": [
+                      {
+                        "currency": "USD",
+                        "nanos": 19
+                      }
+                    ],
+                    "covered_by_plan_calls": 0,
+                    "list_value": {
+                      "currency": "USD",
+                      "nanos": 1000,
+                      "not_yet_valued_hours": 0,
+                      "unvalued": {
+                        "by_reason": {},
+                        "measurements": 0,
+                        "tokens": 0
+                      }
+                    },
+                    "tokens": {
+                      "input": 1
+                    }
+                  },
+                  "runners": [
+                    {
+                      "harness": "broca",
+                      "runner": "broca"
+                    }
+                  ],
+                  "sort_start_ms": 20,
+                  "start_source": "runner",
+                  "started_at_ms": 20,
+                  "status": "unknown",
+                  "transcript": {
+                    "run_id": "local-last",
+                    "runner": "broca",
+                    "session": "local-last",
+                    "session_ref": "local-last"
+                  },
+                  "whole": {
+                    "calls": 1,
+                    "cost": [
+                      {
+                        "currency": "USD",
+                        "nanos": 19
+                      }
+                    ],
+                    "covered_by_plan_calls": 0,
+                    "list_value": {
+                      "currency": "USD",
+                      "nanos": 1000,
+                      "not_yet_valued_hours": 0,
+                      "unvalued": {
+                        "by_reason": {},
+                        "measurements": 0,
+                        "tokens": 0
+                      }
+                    },
+                    "tokens": {
+                      "input": 1
+                    }
+                  }
+                }
+              ],
+              "totals": {
+                "cost": [
+                  {
+                    "currency": "USD",
+                    "nanos": 38
+                  }
+                ],
+                "covered_by_plan_calls": 0,
+                "earlier_calls": [],
+                "executions": 2,
+                "pending_measurements": 0,
+                "running": 0,
+                "unknown": 2,
+                "unpriced_measurements": 0
+              },
+              "v": 2
+            }
+          },
+          "request": {
+            "method": "usage.runs.list",
+            "params": {
+              "after": "7b22646967657374223a2231616162333734356331646638613233636262666132346339303831336363623035343532633036363635633431323236316539356534306265343034623561222c22706f736974696f6e223a7b22736f72745f73746172745f6d73223a35302c226b696e64223a2262726f6361222c226964223a22706565722d6669727374222c22636f6d7075746572223a226262626262626262626262626262626262626262626262626262626262626262227d2c227061727469636970616e7473223a7b226161616161616161616161616161616161616161616161616161616161616161223a7b226e616d65223a6e756c6c2c227068617365223a2273746172746564222c2266697273745f7265766973696f6e223a347d2c226262626262626262626262626262626262626262626262626262626262626262223a7b226e616d65223a224465736b746f70222c227068617365223a2273746172746564222c2266697273745f7265766973696f6e223a347d7d7d",
+              "computers": "fleet",
+              "from_ms": 0,
+              "limit": 2,
+              "to_ms": 3600000,
+              "v": 2
+            }
+          }
+        }
+      ],
+      "name": "runs-peer-fails-second-page"
+    }
+  ]
+}

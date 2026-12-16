@@ -391,6 +391,7 @@ operation already admits flows, flow routes can still read `"this"` but get
 `not_permitted` for `"fleet"`. These options do not grant any new caller
 access. For exact request and reply samples, see
 [analytics-fleet-v1](../crates/astrocyte-module/test-vectors/analytics-fleet-v1/README.md).
+Additional exclusion and pagination samples are in [analytics-fleet-v1.1](../crates/astrocyte-module/test-vectors/analytics-fleet-v1.1/README.md).
 
 A fleet reply adds `computers`, with this computer first and the rest in
 ascending box ID order. Each entry has `computer` (box ID), `name` (null if
