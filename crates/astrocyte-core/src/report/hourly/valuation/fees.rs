@@ -1,5 +1,5 @@
 //! Calendar fees and exact per-record allocation, independent of report grouping.
-use super::{PlanBook, PlanMember};
+use super::{PlanBook, PlanMember, PlanRecord};
 use crate::report::ReportError;
 use crate::subscription::recurring_cost_nanos;
 use chrono::{Datelike, NaiveDate, Utc};
@@ -129,6 +129,25 @@ pub struct FeeDays {
     pub non_usd: BTreeSet<PlanMember>,
 }
 
+pub(super) fn day_span(start_ms: i64, end_ms: i64) -> Result<Option<(i64, i64)>, ReportError> {
+    if start_ms > end_ms {
+        return Err(ReportError::Arithmetic);
+    }
+    if start_ms == end_ms {
+        return Ok(None);
+    }
+    let first_day = start_ms
+        .div_euclid(DAY_MS)
+        .checked_mul(DAY_MS)
+        .ok_or(ReportError::Arithmetic)?;
+    let day_end = (end_ms - 1)
+        .div_euclid(DAY_MS)
+        .checked_mul(DAY_MS)
+        .and_then(|last_day| last_day.checked_add(DAY_MS))
+        .ok_or(ReportError::Arithmetic)?;
+    Ok(Some((first_day, day_end)))
+}
+
 fn period_days(day: i64, period: &str) -> Result<i64, ReportError> {
     let date = chrono::DateTime::<Utc>::from_timestamp_millis(day)
         .ok_or(ReportError::Arithmetic)?
@@ -169,38 +188,32 @@ impl FeeDays {
         start_ms: i64,
         end_ms: i64,
     ) -> Result<Self, ReportError> {
-        if start_ms > end_ms {
-            return Err(ReportError::Arithmetic);
-        }
-        if start_ms == end_ms {
-            return Ok(Self {
-                start_ms,
-                end_ms,
-                days: Vec::new(),
-                non_usd: BTreeSet::new(),
-            });
-        }
-        let first_day = start_ms
-            .div_euclid(DAY_MS)
-            .checked_mul(DAY_MS)
-            .ok_or(ReportError::Arithmetic)?;
-        let last_day = (end_ms - 1)
-            .div_euclid(DAY_MS)
-            .checked_mul(DAY_MS)
-            .ok_or(ReportError::Arithmetic)?;
-        let day_end = last_day
-            .checked_add(DAY_MS)
-            .ok_or(ReportError::Arithmetic)?;
+        Self::from_records(
+            book.records
+                .iter()
+                .filter(|record| !book.fee_is_shadowed(record))
+                .map(|record| (record, record.member())),
+            start_ms,
+            end_ms,
+        )
+    }
+
+    /// Build full UTC fee days from final intervals and their allocation keys.
+    pub(super) fn from_records<'a>(
+        records: impl IntoIterator<Item = (&'a PlanRecord, PlanMember)>,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Self, ReportError> {
         let mut result = Self {
             start_ms,
             end_ms,
             days: Vec::new(),
             non_usd: BTreeSet::new(),
         };
-        for record in &book.records {
-            if book.fee_is_shadowed(record) {
-                continue;
-            }
+        let Some((first_day, day_end)) = day_span(start_ms, end_ms)? else {
+            return Ok(result);
+        };
+        for (record, member) in records {
             let (from, to, minor, exponent, currency, period) = (
                 record.id.effective_from_ms,
                 record.until_ms,
@@ -209,10 +222,9 @@ impl FeeDays {
                 &record.currency,
                 &record.period,
             );
-            if from >= day_end || to.is_some_and(|to| to <= first_day) {
+            if from >= day_end || to.is_some_and(|to| to <= first_day || to <= from) {
                 continue;
             }
-            let member = record.member();
             if currency != "USD" {
                 if from < end_ms && to.is_none_or(|to| to > start_ms) {
                     result.non_usd.insert(member);
@@ -221,7 +233,7 @@ impl FeeDays {
             }
             let nanos =
                 recurring_cost_nanos(minor, exponent).map_err(|_| ReportError::Arithmetic)?;
-            let mut day = first_day.max(from.div_euclid(DAY_MS) * DAY_MS);
+            let mut day = first_day.max(from).div_euclid(DAY_MS) * DAY_MS;
             while day < day_end && to.is_none_or(|to| day < to) {
                 let next = day.checked_add(DAY_MS).ok_or(ReportError::Arithmetic)?;
                 let active_from_ms = day.max(from);

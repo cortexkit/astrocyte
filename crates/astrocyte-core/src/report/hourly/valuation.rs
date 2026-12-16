@@ -8,8 +8,9 @@ const VALUATION_FORMAT: &str = "served-rates-v1";
 
 pub(crate) mod execution;
 pub mod fees;
+pub mod fleet_fees;
 mod plans;
-pub use plans::PlanBook;
+pub use plans::{PlanBook, PlanRecord};
 pub mod surface;
 
 /// The immutable primary key of a record in either subscription ledger.

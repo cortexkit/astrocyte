@@ -1,0 +1,1013 @@
+//! Fee allocation over the included computers in a fleet report.
+//!
+//! Supply one `FleetFeePart` per included box: its reported records and aliases,
+//! and its unfiltered `DayWeights`. Record and weight keys are local to that box.
+//! Construct `FleetFees` over the report's fee span, then pass every contribution
+//! to a coalesced row as `(box id, &Weights)` to `row`. The resulting `RowShare`
+//! and pending days feed the normal row rounding; `totals` uses the normal
+//! unspread and plan-filter rules. Private allocation keys never leave this module.
+
+use super::fees::{
+    day_span, Allocation, DayMember, DayWeights, FeeDays, FeeTotals, RowShare, Weights, DAY_MS,
+};
+use super::{PlanBook, PlanMember, PlanRecord};
+use crate::report::ReportError;
+use crate::subscription::{match_plan, vault_fee_is_shadowed, MatchPlan, PlanLedger, PlanMatch};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+
+#[derive(Clone, Debug)]
+pub struct FleetPlanRecord {
+    pub record: PlanRecord,
+    pub aliases: Vec<String>,
+}
+
+impl PlanBook {
+    /// Unfiltered records, including shadowed vault records and hand-entered
+    /// plans of every date. A share producer can narrow vault records to its fee days.
+    pub fn fleet_records(&self) -> impl Iterator<Item = FleetPlanRecord> + '_ {
+        self.records.iter().map(|record| FleetPlanRecord {
+            aliases: self.hand_aliases(record).to_vec(),
+            record: record.clone(),
+        })
+    }
+}
+
+pub struct FleetFeePart<'a> {
+    pub computer: &'a str,
+    pub records: &'a [FleetPlanRecord],
+    pub day_weights: &'a DayWeights,
+}
+
+type Rekeys = BTreeMap<String, BTreeMap<PlanMember, PlanMember>>;
+
+pub struct FleetFees {
+    allocation: Allocation,
+    rekeys: Option<Rekeys>,
+    original_keys: BTreeMap<PlanMember, PlanMember>,
+    conflicts: BTreeSet<PlanMember>,
+}
+
+impl FleetFees {
+    pub fn new(
+        parts: &[FleetFeePart<'_>],
+        (start, end): (i64, i64),
+        now_ms: i64,
+    ) -> Result<Self, ReportError> {
+        let reported: Vec<_> = parts
+            .iter()
+            .flat_map(|part| {
+                part.records.iter().map(|plan| Reported {
+                    computer: part.computer,
+                    plan,
+                    member: plan.record.member(),
+                })
+            })
+            .collect();
+        let hands = Hands::new(&reported);
+
+        if let [part] = parts {
+            // Local fee shadowing removes the fee, but never changes local matching.
+            let records = reported
+                .iter()
+                .filter(|entry| !hands.shadowed(entry.plan))
+                .map(|entry| (&entry.plan.record, entry.member.clone()));
+            return Ok(Self {
+                allocation: FeeDays::from_records(records, start, end)?
+                    .allocate(part.day_weights, now_ms)?,
+                rekeys: None,
+                original_keys: BTreeMap::new(),
+                conflicts: BTreeSet::new(),
+            });
+        }
+
+        let mut resolution = Resolution::new(&reported, &hands, day_span(start, end)?);
+        resolution.vault_takeovers();
+        let conflicts = resolution.conflict_days((start, end))?;
+        let mut fees = FeeDays::from_records(
+            resolution
+                .plans
+                .iter()
+                .map(|plan| (&plan.record, plan.key.clone())),
+            start,
+            end,
+        )?;
+        fees.days
+            .retain(|day| !conflicts.suppressed.contains(&day.key));
+        fees.non_usd
+            .retain(|key| !conflicts.non_usd_entirely_suppressed.contains(key));
+
+        let original_keys = resolution
+            .plans
+            .iter()
+            .map(|plan| (plan.key.clone(), reported[plan.origin].member.clone()))
+            .collect();
+        let (rekeys, allocation_keys) = resolution.allocation_keys();
+        for day in &mut fees.days {
+            day.key.member = allocation_keys[&day.key.member].clone();
+        }
+        let excluded_weights: BTreeSet<_> = conflicts
+            .excluded_weights
+            .into_iter()
+            .map(|key| DayMember {
+                day_start_ms: key.day_start_ms,
+                member: allocation_keys[&key.member].clone(),
+            })
+            .collect();
+        let mut day_weights = DayWeights::default();
+        for part in parts {
+            day_weights
+                .not_current
+                .extend(part.day_weights.not_current.iter().cloned());
+            add_weights(
+                &mut day_weights.weights,
+                part.day_weights.weights.0.iter(),
+                rekeys.get(part.computer),
+            )?;
+        }
+        day_weights
+            .weights
+            .0
+            .retain(|key, _| !excluded_weights.contains(key));
+        Ok(Self {
+            allocation: fees.allocate(&day_weights, now_ms)?,
+            rekeys: Some(rekeys),
+            original_keys,
+            conflicts: conflicts.canonicals,
+        })
+    }
+
+    pub fn row<'a>(
+        &self,
+        contributions: impl IntoIterator<Item = (&'a str, &'a Weights)>,
+    ) -> Result<(RowShare, BTreeSet<i64>), ReportError> {
+        let mut weights = Weights::default();
+        for (box_id, contribution) in contributions {
+            if let Some(rekeys) = &self.rekeys {
+                add_weights(&mut weights, contribution.0.iter(), rekeys.get(box_id))?;
+            } else {
+                for (key, &weight) in &contribution.0 {
+                    weights.checked_add(key.clone(), weight)?;
+                }
+            }
+        }
+        self.allocation.row(&weights)
+    }
+
+    pub fn totals(
+        &self,
+        include_unspread: bool,
+        matches: impl Fn(&PlanMember) -> bool,
+    ) -> Result<FeeTotals, ReportError> {
+        let mut totals = self.allocation.totals(include_unspread, |key| {
+            matches(self.original_keys.get(key).unwrap_or(key))
+        })?;
+        totals.deduced_conflict_plans = self
+            .conflicts
+            .iter()
+            .filter(|key| matches(&self.original_keys[*key]))
+            .count();
+        Ok(totals)
+    }
+}
+
+fn add_weights<'a>(
+    target: &mut Weights,
+    source: impl Iterator<Item = (&'a DayMember, &'a i128)>,
+    rekeys: Option<&BTreeMap<PlanMember, PlanMember>>,
+) -> Result<(), ReportError> {
+    for (key, &weight) in source {
+        let mut key = key.clone();
+        if let Some(canonical) = rekeys.and_then(|keys| keys.get(&key.member)) {
+            key.member = canonical.clone();
+        } else if let Some(record) = &mut key.member.record {
+            // A record outside the reported fee days cannot receive any fee,
+            // but its presence can still make a row pending.
+            record.identity.clear();
+        }
+        target.checked_add(key, weight)?;
+    }
+    Ok(())
+}
+
+struct Reported<'a> {
+    computer: &'a str,
+    plan: &'a FleetPlanRecord,
+    member: PlanMember,
+}
+
+type Terms<'a> = (i64, u32, &'a str, &'a str, bool);
+type SignIn<'a> = (&'a str, Option<&'a str>);
+
+fn terms(record: &PlanRecord) -> Terms<'_> {
+    (
+        record.minor,
+        record.exponent,
+        &record.currency,
+        &record.period,
+        record.is_vault(),
+    )
+}
+
+impl Reported<'_> {
+    fn sign_in(&self) -> SignIn<'_> {
+        (&self.member.plan, self.member.plan_account.as_deref())
+    }
+
+    fn order(&self) -> (i64, Terms<'_>, &str) {
+        (
+            self.plan.record.start(),
+            terms(&self.plan.record),
+            self.computer,
+        )
+    }
+}
+
+type HandIndex<'a> = BTreeMap<(&'a str, &'a str), Vec<IndexedHand<'a>>>;
+
+#[derive(Clone, Copy)]
+struct IndexedHand<'a> {
+    index: usize,
+    record: &'a PlanRecord,
+}
+
+impl MatchPlan for IndexedHand<'_> {
+    fn operator(&self) -> Option<&str> {
+        self.record.operator()
+    }
+    fn start(&self) -> i64 {
+        self.record.start()
+    }
+    fn end(&self) -> Option<i64> {
+        self.record.end()
+    }
+}
+
+struct Hands<'a>(HandIndex<'a>);
+
+impl<'a> Hands<'a> {
+    fn new(reported: &'a [Reported<'_>]) -> Self {
+        let mut index = HandIndex::new();
+        for (i, entry) in reported.iter().enumerate() {
+            let record = &entry.plan.record;
+            if record.id.ledger == PlanLedger::Account && record.operator().is_none() {
+                index
+                    .entry((record.id.provider.as_str(), record.id.identity.as_str()))
+                    .or_default()
+                    .push(IndexedHand { index: i, record });
+            }
+        }
+        Self(index)
+    }
+
+    fn active<'b>(
+        &'b self,
+        vault: &'b PlanRecord,
+        account: &'b str,
+    ) -> impl Iterator<Item = IndexedHand<'a>> + 'b {
+        let at = vault.start();
+        self.0
+            .get(&(vault.id.provider.as_str(), account))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |hand| hand.start() <= at && hand.end().is_none_or(|end| at < end))
+    }
+
+    fn shadowed(&self, plan: &FleetPlanRecord) -> bool {
+        let vault = &plan.record;
+        vault.id.ledger == PlanLedger::Credential
+            && vault_fee_is_shadowed(
+                vault,
+                vault.opening_account.as_deref(),
+                &plan.aliases,
+                |account| {
+                    self.active(vault, account)
+                        .max_by_key(|hand| end_order(hand.end()))
+                },
+            )
+    }
+
+    fn receiver(&self, plan: &FleetPlanRecord, reported: &[Reported<'_>]) -> Option<usize> {
+        let vault = &plan.record;
+        // The coverage check decides whether the fee leaves. The existing
+        // matcher, not the coverage check, decides where the calls go.
+        let result = match_plan::<_, Infallible, &str, _, _>(
+            vault.opening_account.as_deref(),
+            Some(&vault.id.identity),
+            |ledger, account, filter| {
+                Ok(if ledger == PlanLedger::Account {
+                    self.active(vault, account)
+                        .filter(|hand| filter.accepts(hand))
+                        .min_by_key(|hand| (Reverse(hand.start()), reported[hand.index].order()))
+                } else {
+                    None
+                })
+            },
+            |_, _| Ok(&plan.aliases),
+            |_| Ok(std::iter::empty()),
+        );
+        match result {
+            Ok(PlanMatch::Found(_, hand)) => Some(hand.index),
+            _ => None,
+        }
+    }
+}
+
+fn end_order(end: Option<i64>) -> (bool, Option<i64>) {
+    (end.is_none(), end)
+}
+
+fn overlap(a: &PlanRecord, b: &PlanRecord, (start, end): (i64, i64)) -> Option<(i64, i64)> {
+    let start = start.max(a.start()).max(b.start());
+    let end = end.min(a.end().unwrap_or(end)).min(b.end().unwrap_or(end));
+    (start < end).then_some((start, end))
+}
+
+struct Components(Vec<usize>);
+
+impl Components {
+    fn new(len: usize) -> Self {
+        Self((0..len).collect())
+    }
+
+    fn root(&mut self, mut node: usize) -> usize {
+        while self.0[node] != node {
+            self.0[node] = self.0[self.0[node]];
+            node = self.0[node];
+        }
+        node
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.root(a), self.root(b));
+        self.0[a.max(b)] = a.min(b);
+    }
+}
+
+struct ResolvedPlan {
+    origin: usize,
+    record: PlanRecord,
+    key: PlanMember,
+}
+
+struct Resolution<'a> {
+    reported: &'a [Reported<'a>],
+    plans: Vec<ResolvedPlan>,
+    reported_to_plan: Vec<usize>,
+    shadowed: BTreeSet<usize>,
+    span: Option<(i64, i64)>,
+}
+
+impl<'a> Resolution<'a> {
+    fn new(reported: &'a [Reported<'a>], hands: &Hands<'_>, span: Option<(i64, i64)>) -> Self {
+        let mut result = Self {
+            reported,
+            span,
+            plans: Vec::new(),
+            reported_to_plan: vec![0; reported.len()],
+            shadowed: BTreeSet::new(),
+        };
+        let mut redirects = Vec::new();
+        let mut groups = BTreeMap::<(SignIn<'_>, Terms<'_>), Vec<usize>>::new();
+        for (i, entry) in reported.iter().enumerate() {
+            if hands.shadowed(entry.plan) {
+                result.shadowed.insert(i);
+                redirects.push((i, hands.receiver(entry.plan, reported)));
+                continue;
+            }
+            groups
+                .entry((entry.sign_in(), terms(&entry.plan.record)))
+                .or_default()
+                .push(i);
+        }
+        for group in groups.into_values() {
+            result.coalesce(group);
+        }
+        for (vault, hand) in redirects {
+            result.reported_to_plan[vault] =
+                hand.map_or(usize::MAX, |hand| result.reported_to_plan[hand]);
+        }
+        result
+    }
+
+    fn coalesce(&mut self, mut group: Vec<usize>) {
+        let reported = self.reported;
+        group.sort_by_key(|&i| reported[i].order());
+        let mut copies = Components::new(group.len());
+        if let Some(span) = self.span {
+            // Fees use whole UTC days, so equal terms that overlap on a
+            // charged day are copies even when the request starts or ends mid-day.
+            for (i, &left) in group.iter().enumerate() {
+                let a = &reported[left];
+                let from = span.0.max(a.plan.record.start());
+                let end = span.1.min(a.plan.record.end().unwrap_or(span.1));
+                if from >= end {
+                    continue;
+                }
+                for (j, &right) in group.iter().enumerate().skip(i + 1) {
+                    let b = &reported[right];
+                    if b.plan.record.start() >= end {
+                        break;
+                    }
+                    if a.computer != b.computer
+                        && overlap(&a.plan.record, &b.plan.record, span).is_some()
+                    {
+                        copies.join(i, j);
+                    }
+                }
+            }
+        }
+        for (i, &origin) in group.iter().enumerate() {
+            let member = &reported[origin].member;
+            let record = &reported[origin].plan.record;
+            let canonical = copies.root(i);
+            if canonical == i {
+                let index = self.plans.len();
+                let mut key = member.clone();
+                if let Some(record_id) = &mut key.record {
+                    record_id.identity = index.to_string();
+                }
+                self.reported_to_plan[origin] = index;
+                self.plans.push(ResolvedPlan {
+                    origin,
+                    record: record.clone(),
+                    key,
+                });
+            } else {
+                let index = self.reported_to_plan[group[canonical]];
+                self.reported_to_plan[origin] = index;
+                let final_record = &mut self.plans[index].record;
+                if end_order(record.end()) > end_order(final_record.end()) {
+                    final_record.until_ms = record.until_ms;
+                }
+            }
+        }
+    }
+
+    fn vault_takeovers(&mut self) {
+        let reported = self.reported;
+        let mut groups = BTreeMap::<SignIn<'_>, Vec<usize>>::new();
+        for (i, plan) in self.plans.iter().enumerate() {
+            if plan.record.is_vault() {
+                groups
+                    .entry(reported[plan.origin].sign_in())
+                    .or_default()
+                    .push(i);
+            }
+        }
+        for mut group in groups.into_values() {
+            let plans = &mut self.plans;
+            group.sort_by_key(|&i| reported[plans[i].origin].order());
+            let mut winners: Vec<usize> = Vec::new();
+            for i in group {
+                let start = plans[i].record.start();
+                if winners.last().is_some_and(|&j| {
+                    let a = &reported[plans[i].origin];
+                    let b = &reported[plans[j].origin];
+                    plans[j].record.start() == start
+                        && terms(&plans[j].record) != terms(&plans[i].record)
+                        && (a.computer != b.computer || a.member != b.member)
+                }) {
+                    plans[i].record.until_ms = Some(start);
+                } else {
+                    winners.push(i);
+                }
+            }
+            for (position, &i) in winners.iter().enumerate() {
+                let plan = &plans[i].record;
+                let takeover = winners[position + 1..]
+                    .iter()
+                    .map(|&j| &plans[j].record)
+                    .take_while(|later| plan.end().is_none_or(|end| later.start() < end))
+                    .find(|later| later.start() > plan.start() && terms(later) != terms(plan));
+                if let Some(later) = takeover {
+                    plans[i].record.until_ms = Some(later.start());
+                }
+            }
+        }
+    }
+
+    fn allocation_keys(&self) -> (Rekeys, BTreeMap<PlanMember, PlanMember>) {
+        let mut locals = BTreeMap::new();
+        let mut groups = Components::new(self.plans.len());
+        for (entry, &i) in self.reported.iter().zip(&self.reported_to_plan) {
+            if i == usize::MAX {
+                continue;
+            }
+            if let Some(old) = locals.insert((entry.computer, &entry.member), i) {
+                // The share supplies just one weight when local opening-account
+                // remapping gave multiple records the same key. Keep their shared
+                // denominator and let Allocation add the fee coefficients.
+                groups.join(old, i);
+            }
+        }
+        let mut rekeys = Rekeys::new();
+        for ((computer, local), i) in locals {
+            rekeys
+                .entry(computer.to_owned())
+                .or_default()
+                .insert(local.clone(), self.plans[groups.root(i)].key.clone());
+        }
+        let key_map = self
+            .plans
+            .iter()
+            .enumerate()
+            .map(|(i, plan)| (plan.key.clone(), self.plans[groups.root(i)].key.clone()))
+            .collect();
+        (rekeys, key_map)
+    }
+}
+
+#[derive(Default)]
+struct ConflictDays {
+    suppressed: BTreeSet<DayMember>,
+    excluded_weights: BTreeSet<DayMember>,
+    canonicals: BTreeSet<PlanMember>,
+    non_usd_entirely_suppressed: BTreeSet<PlanMember>,
+}
+
+type Neighbours = BTreeMap<usize, BTreeSet<usize>>;
+
+impl Resolution<'_> {
+    fn conflict_links(&self, span: (i64, i64)) -> Result<BTreeMap<i64, Neighbours>, ReportError> {
+        let mut groups = BTreeMap::<SignIn<'_>, Vec<usize>>::new();
+        for (i, entry) in self.reported.iter().enumerate() {
+            if !self.shadowed.contains(&i) {
+                groups.entry(entry.sign_in()).or_default().push(i);
+            }
+        }
+        let mut links = BTreeMap::<i64, Neighbours>::new();
+        for mut group in groups.into_values() {
+            group.sort_by_key(|&i| self.reported[i].order());
+            for (position, &i) in group.iter().enumerate() {
+                let a = &self.reported[i];
+                let a_record = &a.plan.record;
+                for &j in &group[position + 1..] {
+                    let b = &self.reported[j];
+                    let b_record = &b.plan.record;
+                    if b_record.start() >= a_record.end().unwrap_or(span.1).min(span.1) {
+                        break;
+                    }
+                    if a.computer == b.computer
+                        || terms(a_record) == terms(b_record)
+                        || (a_record.is_vault() && b_record.is_vault())
+                    {
+                        continue;
+                    }
+                    let (left, right) = (self.reported_to_plan[i], self.reported_to_plan[j]);
+                    // Coalescing cannot create a witness overlap, and a vault
+                    // takeover may have removed some or all of a reported overlap.
+                    let witness = overlap(a_record, b_record, span).and_then(|reported| {
+                        overlap(
+                            &self.plans[left].record,
+                            &self.plans[right].record,
+                            reported,
+                        )
+                    });
+                    let Some((from, end)) = witness else {
+                        continue;
+                    };
+                    let mut day = from.div_euclid(DAY_MS) * DAY_MS;
+                    while day < end {
+                        let neighbours = links.entry(day).or_default();
+                        neighbours.entry(left).or_default().insert(right);
+                        neighbours.entry(right).or_default().insert(left);
+                        day = day.checked_add(DAY_MS).ok_or(ReportError::Arithmetic)?;
+                    }
+                }
+            }
+        }
+        Ok(links)
+    }
+
+    fn conflict_days(&self, bounds: (i64, i64)) -> Result<ConflictDays, ReportError> {
+        let mut result = ConflictDays::default();
+        let Some(span) = self.span else {
+            return Ok(result);
+        };
+        let mut lost_non_usd_days = BTreeMap::<usize, i64>::new();
+        for (day, links) in self.conflict_links(span)? {
+            let mut seen = BTreeSet::new();
+            for &vertex in links.keys() {
+                if !seen.insert(vertex) {
+                    continue;
+                }
+                let mut component = vec![vertex];
+                let mut cursor = 0;
+                while let Some(&next) = component.get(cursor) {
+                    component.extend(links[&next].iter().copied().filter(|&p| seen.insert(p)));
+                    cursor += 1;
+                }
+                component.sort_by_key(|&i| self.reported[self.plans[i].origin].order());
+                if active_in_day(&self.plans[component[0]].record, day, bounds) {
+                    result
+                        .canonicals
+                        .insert(self.plans[component[0]].key.clone());
+                }
+                for (rank, i) in component.into_iter().enumerate() {
+                    let plan = &self.plans[i];
+                    let key = DayMember {
+                        day_start_ms: day,
+                        member: plan.key.clone(),
+                    };
+                    result.excluded_weights.insert(key.clone());
+                    if rank != 0 {
+                        result.suppressed.insert(key);
+                        if plan.record.currency != "USD" && active_in_day(&plan.record, day, bounds)
+                        {
+                            *lost_non_usd_days.entry(i).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (i, lost) in lost_non_usd_days {
+            let plan = &self.plans[i];
+            let from = bounds.0.max(plan.record.start());
+            let end = bounds.1.min(plan.record.end().unwrap_or(bounds.1));
+            let active_days = (end - 1).div_euclid(DAY_MS) - from.div_euclid(DAY_MS) + 1;
+            if active_days == lost {
+                result.non_usd_entirely_suppressed.insert(plan.key.clone());
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn active_in_day(record: &PlanRecord, day: i64, (start, end): (i64, i64)) -> bool {
+    day.max(start).max(record.start()) < (day + DAY_MS).min(end).min(record.end().unwrap_or(end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::valuation::{fees::Fraction, PlanRecordId};
+    use crate::test_support::conn;
+
+    const HALF: i64 = DAY_MS / 2;
+
+    fn record(
+        vault: bool,
+        from: i64,
+        until: Option<i64>,
+        minor: i64,
+        currency: &str,
+    ) -> FleetPlanRecord {
+        FleetPlanRecord {
+            record: PlanRecord::from_share(
+                PlanRecordId {
+                    ledger: if vault {
+                        PlanLedger::Credential
+                    } else {
+                        PlanLedger::Account
+                    },
+                    provider: "provider".into(),
+                    identity: if vault { "credential" } else { "account" }.into(),
+                    effective_from_ms: from,
+                },
+                until,
+                (minor, 9, currency.into(), "month".into()),
+                vault,
+                vault.then(|| "account".into()),
+            ),
+            aliases: Vec::new(),
+        }
+    }
+
+    fn weights(entries: &[(&FleetPlanRecord, i64, i128)]) -> DayWeights {
+        let mut day = DayWeights::default();
+        for &(plan, at, weight) in entries {
+            day.weights
+                .checked_add(
+                    DayMember {
+                        day_start_ms: at,
+                        member: plan.record.member(),
+                    },
+                    weight,
+                )
+                .unwrap();
+        }
+        day
+    }
+
+    fn part<'a>(
+        computer: &'a str,
+        records: &'a [FleetPlanRecord],
+        day_weights: &'a DayWeights,
+    ) -> FleetFeePart<'a> {
+        FleetFeePart {
+            computer,
+            records,
+            day_weights,
+        }
+    }
+
+    fn fee(fleet: &FleetFees, box_id: &str, day: &DayWeights) -> Fraction {
+        fleet.row([(box_id, &day.weights)]).unwrap().0.fee
+    }
+
+    fn totals(fleet: &FleetFees) -> FeeTotals {
+        fleet.totals(true, |_| true).unwrap()
+    }
+
+    #[test]
+    fn fleet_fees_one_box_is_exactly_the_local_allocator() {
+        let conn = conn();
+        conn.execute_batch(&format!(
+            "INSERT INTO account_subscription(account_ref, provider, plan_name, recurring_cost_minor,
+                currency, amount_exponent, period, effective_from_ms, effective_to_ms) VALUES
+                ('account','provider','before',31,'USD',9,'month',0,{HALF}),
+                ('account','provider','after',62,'USD',9,'month',{HALF},NULL),
+                ('euro','provider','euro',62,'EUR',9,'month',0,NULL);"
+        )).unwrap();
+        let book = PlanBook::load(&conn).unwrap();
+        let records = book.fleet_records().collect::<Vec<_>>();
+        let before = records.iter().find(|r| r.record.minor == 31).unwrap();
+        let after = records.iter().find(|r| r.record.start() == HALF).unwrap();
+        let day = weights(&[(before, 0, 3), (after, 0, 2)]);
+        let row = weights(&[(before, 0, 1), (after, 0, 1)]);
+        let local = FeeDays::from_book(&book, 0, DAY_MS)
+            .unwrap()
+            .allocate(&day, DAY_MS)
+            .unwrap();
+        let fleet = FleetFees::new(&[part("box", &records, &day)], (0, DAY_MS), DAY_MS).unwrap();
+        let (local_share, local_pending) = local.row(&row.weights).unwrap();
+        let (fleet_share, fleet_pending) = fleet.row([("box", &row.weights)]).unwrap();
+        assert_eq!(local_share.fee, Fraction::new(2, 3).unwrap());
+        assert_eq!(fleet_share, local_share);
+        assert_eq!(fleet_pending, local_pending);
+        assert_eq!(
+            fleet_share
+                .deduced("USD", 2, fleet_pending.len())
+                .unwrap()
+                .unwrap()
+                .nanos,
+            3
+        );
+        assert_eq!(totals(&fleet), local.totals(true, |_| true).unwrap());
+        assert_eq!(totals(&fleet).deduced_non_usd_plans, 1);
+    }
+
+    #[test]
+    fn fleet_fees_rekeys_both_boxes_and_rounds_only_after_coalescing() {
+        let a = record(true, 0, None, 11, "USD");
+        let b = record(true, HALF, None, 11, "USD");
+        let a_weights = weights(&[(&a, 0, 1), (&a, DAY_MS, 1)]);
+        let b_weights = weights(&[(&b, 0, 3), (&b, DAY_MS, 3)]);
+        let (a, b) = ([a], [b]);
+        let fleet = FleetFees::new(
+            &[part("a", &a, &a_weights), part("b", &b, &b_weights)],
+            (0, 2 * DAY_MS),
+            2 * DAY_MS,
+        )
+        .unwrap();
+        assert_eq!(fee(&fleet, "a", &a_weights), Fraction::new(11, 62).unwrap());
+        assert_eq!(fee(&fleet, "b", &b_weights), Fraction::new(33, 62).unwrap());
+        let (share, pending) = fleet
+            .row([("a", &a_weights.weights), ("b", &b_weights.weights)])
+            .unwrap();
+        assert_eq!(share.fee, Fraction::new(22, 31).unwrap());
+        assert_eq!(
+            share
+                .deduced("USD", 0, pending.len())
+                .unwrap()
+                .unwrap()
+                .nanos,
+            1
+        );
+        assert_eq!(totals(&fleet).deduced_unspread_nanos, Some(0));
+    }
+
+    #[test]
+    fn fleet_fees_coalesces_copies_across_a_chain_and_uses_whole_days() {
+        let a = record(true, 0, Some(DAY_MS), 31, "USD");
+        let b = record(true, HALF, Some(2 * DAY_MS), 31, "USD");
+        let c = record(true, DAY_MS + HALF, None, 31, "USD");
+        let a_weights = weights(&[(&a, 0, 1)]);
+        let b_weights = weights(&[(&b, 0, 1), (&b, DAY_MS, 1)]);
+        let c_weights = weights(&[(&c, DAY_MS, 1), (&c, 2 * DAY_MS, 1)]);
+        let (a, b, c) = ([a], [b], [c]);
+        let parts = [
+            part("c", &c, &c_weights),
+            part("b", &b, &b_weights),
+            part("a", &a, &a_weights),
+        ];
+        let fleet = FleetFees::new(&parts, (0, 3 * DAY_MS), 3 * DAY_MS).unwrap();
+        assert_eq!(fee(&fleet, "a", &a_weights), Fraction::new(1, 2).unwrap());
+        assert_eq!(fee(&fleet, "b", &b_weights), Fraction::new(1, 1).unwrap());
+        assert_eq!(fee(&fleet, "c", &c_weights), Fraction::new(3, 2).unwrap());
+
+        let partial = FleetFees::new(&parts, (0, HALF / 2), 3 * DAY_MS).unwrap();
+        assert_eq!(fee(&partial, "a", &a_weights), Fraction::new(1, 2).unwrap());
+    }
+
+    #[test]
+    fn fleet_fees_vault_changes_clip_coalesced_plans_and_never_fill_a_gap() {
+        let early = record(true, 0, Some(HALF), 62, "USD");
+        let same = record(true, 0, Some(DAY_MS), 62, "USD");
+        let late = record(true, HALF, Some(DAY_MS), 124, "USD");
+        let later_day = record(true, 2 * DAY_MS, None, 186, "USD");
+        let a_weights = weights(&[(&early, 0, 1), (&late, 0, 3)]);
+        let b_weights = weights(&[(&same, 0, 1), (&later_day, 2 * DAY_MS, 1)]);
+        let (a, b) = ([early, late], [same, later_day]);
+        let parts = [part("a", &a, &a_weights), part("b", &b, &b_weights)];
+        let fleet = FleetFees::new(&parts, (0, 3 * DAY_MS), 3 * DAY_MS).unwrap();
+        assert_eq!(fee(&fleet, "a", &a_weights), Fraction::new(5, 2).unwrap());
+        assert_eq!(fee(&fleet, "b", &b_weights), Fraction::new(13, 2).unwrap());
+        assert_eq!(
+            totals(&fleet),
+            FeeTotals {
+                deduced_unspread_nanos: Some(0),
+                deduced_non_usd_plans: 0,
+                deduced_conflict_plans: 0
+            }
+        );
+        let gap = FleetFees::new(&parts, (DAY_MS, 2 * DAY_MS), 3 * DAY_MS).unwrap();
+        assert_eq!(totals(&gap).deduced_unspread_nanos, Some(0));
+    }
+
+    #[test]
+    fn fleet_fees_equal_start_vault_loser_does_not_get_the_winners_share() {
+        let a = record(true, 0, None, 62, "USD");
+        let b = record(true, 0, None, 31, "USD");
+        assert_eq!(a.record.member(), b.record.member());
+        let a_weights = weights(&[(&a, 0, 9)]);
+        let b_weights = weights(&[(&b, 0, 1)]);
+        let (a, b) = ([a], [b]);
+        let fleet = FleetFees::new(
+            &[part("a", &a, &a_weights), part("b", &b, &b_weights)],
+            (0, DAY_MS),
+            DAY_MS,
+        )
+        .unwrap();
+        assert_eq!(fee(&fleet, "a", &a_weights), Fraction::default());
+        assert_eq!(fee(&fleet, "b", &b_weights), Fraction::new(1, 1).unwrap());
+        assert_eq!(totals(&fleet).deduced_conflict_plans, 0);
+    }
+
+    #[test]
+    fn fleet_fees_takeover_removes_conflict_witness_outside_final_intervals() {
+        let early = record(true, 0, None, 62, "USD");
+        let late = record(true, HALF, None, 124, "USD");
+        let hand = record(false, HALF + HALF / 2, None, 124, "USD");
+        let a_weights = weights(&[(&early, 0, 1)]);
+        let b_weights = weights(&[(&late, 0, 1), (&hand, 0, 1)]);
+        let (a, b) = ([early], [late, hand]);
+        let fleet = FleetFees::new(
+            &[part("a", &a, &a_weights), part("b", &b, &b_weights)],
+            (HALF + HALF / 2, DAY_MS),
+            DAY_MS,
+        )
+        .unwrap();
+        assert_eq!(fee(&fleet, "b", &b_weights), Fraction::new(3, 1).unwrap());
+        assert_eq!(totals(&fleet).deduced_conflict_plans, 0);
+        assert_eq!(totals(&fleet).deduced_unspread_nanos, Some(0));
+    }
+
+    #[test]
+    fn fleet_fees_conflict_chain_keeps_one_unspread_fee_and_unioned_pending_days() {
+        let x = record(false, 0, Some(HALF), 62, "USD");
+        let y = record(false, HALF, Some(DAY_MS), 124, "USD");
+        let z = record(false, HALF / 2, Some(HALF + HALF / 2), 186, "USD");
+        let a_weights = weights(&[(&x, 0, 1), (&y, 0, 2)]);
+        let mut b_weights = weights(&[(&z, 0, 0)]);
+        let (a, b) = ([x, y], [z]);
+        let current = FleetFees::new(
+            &[part("a", &a, &a_weights), part("b", &b, &b_weights)],
+            (0, DAY_MS),
+            DAY_MS,
+        )
+        .unwrap();
+        assert_eq!(fee(&current, "a", &a_weights), Fraction::default());
+        assert_eq!(
+            totals(&current),
+            FeeTotals {
+                deduced_unspread_nanos: Some(1),
+                deduced_non_usd_plans: 0,
+                deduced_conflict_plans: 1
+            }
+        );
+        assert_eq!(
+            current
+                .totals(false, |key| key.record.as_ref().unwrap().identity
+                    == "account")
+                .unwrap()
+                .deduced_conflict_plans,
+            1
+        );
+        assert_eq!(
+            current
+                .totals(true, |key| key.plan_account.as_deref() == Some("other"))
+                .unwrap()
+                .deduced_conflict_plans,
+            0
+        );
+        b_weights.not_current.insert(super::super::fees::PoolDay {
+            day_start_ms: 0,
+            pool: "provider".into(),
+        });
+        let pending = FleetFees::new(
+            &[part("a", &a, &a_weights), part("b", &b, &b_weights)],
+            (0, DAY_MS),
+            DAY_MS,
+        )
+        .unwrap();
+        let (row, days) = pending
+            .row([("a", &a_weights.weights), ("b", &b_weights.weights)])
+            .unwrap();
+        assert_eq!(
+            row.deduced("USD", 0, days.len())
+                .unwrap()
+                .unwrap()
+                .pending_days,
+            1
+        );
+        assert_eq!(
+            totals(&pending),
+            FeeTotals {
+                deduced_unspread_nanos: Some(0),
+                deduced_non_usd_plans: 0,
+                deduced_conflict_plans: 1
+            }
+        );
+    }
+
+    #[test]
+    fn fleet_fees_currency_diagnostics_follow_the_conflict_canonical_and_bounds() {
+        let usd = [record(false, 0, Some(DAY_MS), 62, "USD")];
+        let weights = DayWeights::default();
+        for (start, minor, until, expected_unspread, expected_non_usd) in [
+            (0, 124, Some(DAY_MS), 2, 0),
+            (0, 31, Some(DAY_MS), 0, 1),
+            (-HALF, 124, Some(DAY_MS), 0, 1),
+            (0, 124, None, 2, 1),
+        ] {
+            let eur = [record(false, start, until, minor, "EUR")];
+            let parts = [part("a", &usd, &weights), part("b", &eur, &weights)];
+            let fleet = FleetFees::new(&parts, (0, 2 * DAY_MS), 2 * DAY_MS).unwrap();
+            assert_eq!(
+                totals(&fleet),
+                FeeTotals {
+                    deduced_unspread_nanos: Some(expected_unspread),
+                    deduced_non_usd_plans: expected_non_usd,
+                    deduced_conflict_plans: 1
+                }
+            );
+            if until.is_none() {
+                let bounded = FleetFees::new(&parts, (0, DAY_MS), 2 * DAY_MS).unwrap();
+                assert_eq!(totals(&bounded).deduced_non_usd_plans, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn fleet_fees_hands_shadow_across_boxes_but_opening_account_gets_the_weight() {
+        let mut vault = record(true, HALF / 2, Some(DAY_MS), 310, "USD");
+        vault.aliases.push("alias".into());
+        let opening = record(false, 0, Some(HALF), 124, "USD");
+        let mut alias = record(false, 0, None, 186, "USD");
+        alias.record.id.identity = "alias".into();
+        let a_weights = weights(&[(&vault, 0, 1)]);
+        let b_weights = weights(&[(&opening, 0, 3), (&alias, 0, 1)]);
+        let (a, b, c) = ([vault], [opening.clone(), alias], [opening]);
+        let zero = DayWeights::default();
+        let fleet = FleetFees::new(
+            &[
+                part("b", &b, &b_weights),
+                part("a", &a, &a_weights),
+                part("0", &c, &zero),
+            ],
+            (0, DAY_MS),
+            DAY_MS,
+        )
+        .unwrap();
+        assert_eq!(fee(&fleet, "a", &a_weights), Fraction::new(1, 2).unwrap());
+        assert_eq!(fee(&fleet, "b", &b_weights), Fraction::new(15, 2).unwrap());
+        assert_eq!(totals(&fleet).deduced_unspread_nanos, Some(0));
+    }
+
+    #[test]
+    fn fleet_fees_preserves_shared_local_keys_when_other_box_has_no_copy() {
+        let vault = record(true, 0, Some(DAY_MS), 124, "USD");
+        let hand = record(false, 0, Some(HALF), 124, "USD");
+        assert_eq!(vault.record.member(), hand.record.member());
+        let a_weights = weights(&[(&vault, 0, 3)]);
+        let row_weights = weights(&[(&hand, 0, 2)]);
+        let a = [vault, hand];
+        let b_weights = DayWeights::default();
+        let local = FleetFees::new(&[part("a", &a, &a_weights)], (0, DAY_MS), DAY_MS).unwrap();
+        let fleet = FleetFees::new(
+            &[part("a", &a, &a_weights), part("b", &[], &b_weights)],
+            (0, DAY_MS),
+            DAY_MS,
+        )
+        .unwrap();
+        assert_eq!(fee(&local, "a", &row_weights), Fraction::new(4, 1).unwrap());
+        assert_eq!(
+            fee(&fleet, "a", &row_weights),
+            fee(&local, "a", &row_weights)
+        );
+    }
+}

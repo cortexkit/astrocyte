@@ -1,23 +1,44 @@
 use super::*;
 use crate::subscription::{match_plan, vault_fee_is_shadowed, MatchPlan, PlanLedger, PlanMatch};
 
-pub(crate) struct PlanRecord {
+#[derive(Clone, Debug)]
+pub struct PlanRecord {
     pub id: PlanRecordId,
     pub until_ms: Option<i64>,
     pub minor: i64,
     pub exponent: u32,
     pub currency: String,
     pub period: String,
-    operator: Option<String>,
-    opening_account: Option<String>,
+    pub(crate) operator: Option<String>,
+    pub opening_account: Option<String>,
 }
 
 impl PlanRecord {
-    fn is_vault(&self) -> bool {
+    /// Rebuild fee inputs from a plan record reported by another computer.
+    pub fn from_share(
+        id: PlanRecordId,
+        until_ms: Option<i64>,
+        (minor, exponent, currency, period): (i64, u32, String, String),
+        vault: bool,
+        opening_account: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            until_ms,
+            minor,
+            exponent,
+            currency,
+            period,
+            operator: vault.then(|| crate::vault_plan::VAULT_OPERATOR.into()),
+            opening_account,
+        }
+    }
+
+    pub fn is_vault(&self) -> bool {
         self.operator.as_deref() == Some(crate::vault_plan::VAULT_OPERATOR)
     }
 
-    pub(super) fn member(&self) -> PlanMember {
+    pub fn member(&self) -> PlanMember {
         // Keep the account label and cache key of an existing plan when its
         // ledger key moves from an account to a credential.
         let mut id = self.id.clone();
@@ -139,10 +160,7 @@ impl PlanBook {
             return false;
         }
         let account = record.opening_account.as_deref();
-        let aliases = account.map_or(&[] as &[String], |account| {
-            self.aliases.hand_accounts(&record.id.identity, account)
-        });
-        vault_fee_is_shadowed(record, account, aliases, |account| {
+        vault_fee_is_shadowed(record, account, self.hand_aliases(record), |account| {
             self.active(
                 PlanLedger::Account,
                 &record.id.provider,
@@ -150,6 +168,12 @@ impl PlanBook {
                 record.start(),
             )
             .next()
+        })
+    }
+
+    pub(super) fn hand_aliases(&self, record: &PlanRecord) -> &[String] {
+        record.opening_account.as_deref().map_or(&[], |account| {
+            self.aliases.hand_accounts(&record.id.identity, account)
         })
     }
 
