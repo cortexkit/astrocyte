@@ -2,8 +2,10 @@
 //! plans: a point on one plan is not interchangeable with a point on another.
 
 use super::calibration::{CalibrationBin, MIN_ACTIVE_DAYS};
+use super::fleet::{MultiplierSlice, SliceState};
 use super::measurement::{
-    measure_quota, measure_usage, record_unpriced, unpriced_tokens, CounterFee,
+    exact_usage, measure_quota, merge_unpriced, record_unpriced, unpriced_tokens, CounterFee,
+    Exposure,
 };
 use super::pools::{PoolCall, PoolLogin, PoolReadingRun};
 use super::*;
@@ -266,6 +268,7 @@ pub(super) fn measure_pool(
     reading_runs: &[PoolReadingRun<'_>],
     prices: &BTreeMap<&PoolLogin, PlanPriceUsed>,
     calls: &[&PoolCall],
+    remote: &[(&PoolLogin, &MultiplierSlice)],
     rates: &ResolvedRates,
 ) -> Result<(), MultiplierError> {
     let interval = (row.interval_start_ms, row.interval_end_ms);
@@ -281,25 +284,10 @@ pub(super) fn measure_pool(
             .as_deref()
             .and_then(|model| lookup.get_at(&event.provider, model, call.occurred_at_ms));
         let value = crate::valuation::value_event(resolution, event)?;
-        let zero_measurements = event.roles.is_empty();
-        let missing_quantity = value
-            .unpriced
-            .iter()
-            .any(|token| token.reason == "missing_quantity");
-        row.zero_measurement_events += u64::from(zero_measurements);
-        row.missing_quantity_events += u64::from(
-            event
-                .roles
-                .iter()
-                .any(|(_, _, _, quantity, exponent)| quantity.is_none() || exponent.is_none()),
-        );
-        if zero_measurements
-            || missing_quantity
-            || value
-                .unpriced
-                .iter()
-                .any(|token| token.quantity >= MATERIAL_TOKENS)
-        {
+        let exposure = Exposure::classify(event, &value);
+        row.zero_measurement_events += u64::from(exposure.zero_measurements);
+        row.missing_quantity_events += u64::from(exposure.missing_quantity);
+        if exposure.dirty {
             // Each call is keyed by its account or, when it has no account,
             // its paying credential. A bad hour vetoes only that login.
             bad_hours.insert((
@@ -307,16 +295,25 @@ pub(super) fn measure_pool(
                 call.occurred_at_ms.div_euclid(HOUR_MS) * HOUR_MS,
             ));
         }
-        if !zero_measurements
-            && event
-                .roles
-                .iter()
-                .all(|(_, _, _, quantity, exponent)| quantity.is_some() && exponent.is_some())
-        {
+        if exposure.has_fee_figures() {
             fee_calls.push((event, call.occurred_at_ms));
         }
         numerators.push(value.numerator);
-        record_unpriced(event, value.unpriced, &mut diagnostics)?;
+        record_unpriced(event, &value.unpriced, &mut diagnostics)?;
+    }
+    for &(login, slice) in remote {
+        if slice.state == SliceState::Dirty {
+            bad_hours.insert((login, slice.start_ms.div_euclid(HOUR_MS) * HOUR_MS));
+        }
+        row.zero_measurement_events = row
+            .zero_measurement_events
+            .checked_add(slice.zero_measurement_events)
+            .ok_or(MoneyError::OutOfRange)?;
+        row.missing_quantity_events = row
+            .missing_quantity_events
+            .checked_add(slice.missing_quantity_events)
+            .ok_or(MoneyError::OutOfRange)?;
+        merge_unpriced(&mut diagnostics, &slice.usage.unpriced)?;
     }
 
     let mut counters = BTreeMap::<_, PoolCounter>::new();
@@ -402,7 +399,35 @@ pub(super) fn measure_pool(
         }
     }
     let token_interval = Some(interval);
-    let usage = measure_usage(clean_calls, token_interval, &lookup)?;
+    let mut usage = exact_usage(clean_calls, token_interval, &lookup)?;
+    let mut fee_usage = exact_usage(fee_calls, token_interval, &lookup)?;
+    for &(login, slice) in remote {
+        let hour = slice.start_ms.div_euclid(HOUR_MS) * HOUR_MS;
+        let in_interval = slice.start_ms >= interval.0 && slice.end_ms <= interval.1;
+        if clean_hours.contains(&(login, hour)) {
+            let bin = calibration_bin(&mut bins, hour);
+            for line in slice.usage.by_producer.values() {
+                bin.api_numerator = bin
+                    .api_numerator
+                    .checked_add(line.numerator)
+                    .ok_or(MoneyError::OutOfRange)?;
+            }
+            usage.add_slice(
+                &slice.provider,
+                slice.model.as_deref(),
+                &slice.usage,
+                in_interval,
+            )?;
+        }
+        fee_usage.add_slice(
+            &slice.provider,
+            slice.model.as_deref(),
+            &slice.fee,
+            in_interval,
+        )?;
+    }
+    let usage = usage.finish(&lookup)?;
+    let fee_usage = fee_usage.finish(&lookup)?;
     let mut counter_fees: Vec<_> = counters
         .iter()
         .map(|(&login, counter)| (counter, &prices[login]))
@@ -425,7 +450,6 @@ pub(super) fn measure_pool(
         }),
     )?;
     row.multiplier = usage.ratio(quota.subscription_nanos);
-    let fee_usage = measure_usage(fee_calls, token_interval, &lookup)?;
     row.fee_api_nanos = Some(fee_usage.api_nanos);
     row.fee_multiplier = fee_usage.ratio(quota.fee_paid_nanos);
     row.tokens = usage.tokens;

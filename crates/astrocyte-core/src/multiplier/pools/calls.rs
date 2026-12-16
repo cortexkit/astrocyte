@@ -6,10 +6,12 @@ use crate::catalog_client::CatalogClient;
 use crate::valuation::EventTokens;
 
 use super::super::{
+    fleet::{MultiplierHoursReply, MultiplierSlice},
     for_events, resolve_rate_inputs, MultiplierError, ResolvedRates, PLAN_CALL_PREDICATE,
 };
 use super::{
-    call_logins, capture_pool_readings, PlannedPool, PoolCoverage, PoolLogin, PoolReadingCapture,
+    call_logins, call_logins_with_fallback, capture_pool_readings, PlannedPool, PoolCoverage,
+    PoolLogin, PoolReadingCapture,
 };
 
 #[derive(Debug)]
@@ -65,11 +67,76 @@ impl PoolModelIdentities {
         );
     }
 
-    fn get(&self, tokens: &EventTokens) -> Option<&PoolModelIdentity> {
-        self.models
-            .get(&tokens.provider)?
-            .get(tokens.model.as_deref()?)
+    pub(super) fn covers_call(
+        &self,
+        coverage: &PoolCoverage<'_>,
+        provider: &str,
+        model: Option<&str>,
+        fallback_models: &mut BTreeSet<String>,
+    ) -> bool {
+        let PoolCoverage::Subset(models) = coverage else {
+            return true;
+        };
+        let Some(model) = model else { return false };
+        // The served list identifies exact members even when there is no
+        // catalog card or a price reference for the model.
+        if !provider.is_empty()
+            && models
+                .iter()
+                .any(|id| id.split_once('/') == Some((provider, model)))
+        {
+            return true;
+        }
+        let Some(identity) = self
+            .models
+            .get(provider)
+            .and_then(|models| models.get(model))
+        else {
+            return false;
+        };
+        if !coverage.covers_model(Some(&identity.catalog_id)) {
+            return false;
+        }
+        if identity.via_fallback {
+            fallback_models.insert(format!("{provider}/{model}"));
+        }
+        true
     }
+}
+
+pub(super) struct MappedSlice<'a> {
+    pub login: &'a PoolLogin,
+    pub plan: &'a str,
+    pub slice: &'a MultiplierSlice,
+}
+
+pub(super) fn map_remote_slices<'a>(
+    readings: &'a PoolReadingCapture,
+    replies: &'a [MultiplierHoursReply],
+) -> Vec<MappedSlice<'a>> {
+    if replies.is_empty() {
+        return Vec::new();
+    }
+    let logins = stream_logins(readings);
+    replies
+        .iter()
+        .filter(|reply| !reply.is_pending(readings.interval_end_ms))
+        .flat_map(|reply| &reply.slices)
+        .filter_map(|slice| {
+            let (login, plan) = find_call_login(
+                readings,
+                &logins,
+                slice.start_ms,
+                call_logins_with_fallback(
+                    &readings.aliases,
+                    slice.account.as_deref(),
+                    slice.payer.as_deref(),
+                    slice.alias_login.as_deref(),
+                ),
+            )?;
+            Some(MappedSlice { login, plan, slice })
+        })
+        .collect()
 }
 
 /// Resolve a call's own catalog identity separately from the rates that price
@@ -119,11 +186,7 @@ fn capture_calls_in_snapshot(
     tx: &Connection,
     readings: PoolReadingCapture,
 ) -> Result<PoolDayCapture, MultiplierError> {
-    let logins: BTreeSet<_> = readings
-        .streams
-        .iter()
-        .map(|stream| readings.stream_login(&stream.login))
-        .collect();
+    let logins = stream_logins(&readings);
     let mut calls = Vec::new();
     if logins.is_empty() {
         return Ok(PoolDayCapture { readings, calls });
@@ -136,26 +199,18 @@ fn capture_calls_in_snapshot(
             Value::Integer(readings.interval_end_ms),
         ],
         |event, paying_credential| {
-            let mut candidates = call_logins(
+            let candidates = call_logins(
                 &readings.aliases,
                 event.account_ref.as_deref(),
                 paying_credential.as_deref(),
             );
-            if let Some((login, plan)) = candidates.find_map(|(ledger, id)| {
-                let login = PoolLogin {
-                    ledger,
-                    id: id.into(),
-                };
-                if !logins.contains(&login) {
-                    return None;
-                }
-                let plan = readings.plan_at(ledger, id, event.occurred_at_ms)?;
-                Some((login, plan))
-            }) {
+            if let Some((login, plan)) =
+                find_call_login(&readings, &logins, event.occurred_at_ms, candidates)
+            {
                 calls.push(PoolCall {
                     id: event.id,
                     occurred_at_ms: event.occurred_at_ms,
-                    login,
+                    login: login.clone(),
                     plan: plan.into(),
                     tokens: event.tokens,
                 });
@@ -164,6 +219,29 @@ fn capture_calls_in_snapshot(
         },
     )?;
     Ok(PoolDayCapture { readings, calls })
+}
+
+fn stream_logins(readings: &PoolReadingCapture) -> BTreeSet<&PoolLogin> {
+    readings
+        .streams
+        .iter()
+        .map(|stream| readings.stream_login(&stream.login))
+        .collect()
+}
+
+fn find_call_login<'a, 'b>(
+    readings: &'a PoolReadingCapture,
+    logins: &BTreeSet<&'a PoolLogin>,
+    at_ms: i64,
+    mut candidates: impl Iterator<Item = (crate::subscription::PlanLedger, &'b str)>,
+) -> Option<(&'a PoolLogin, &'a str)> {
+    candidates.find_map(|(ledger, id)| {
+        let login = *logins.get(&PoolLogin {
+            ledger,
+            id: id.into(),
+        })?;
+        Some((login, readings.plan_at(ledger, id, at_ms)?))
+    })
 }
 
 impl PoolDayCapture {
@@ -227,32 +305,14 @@ impl PoolDayCapture {
             if call.plan != pool.plan || !in_denominator(&call.login) {
                 continue;
             }
-            if let PoolCoverage::Subset(models) = coverage {
-                let provider = call.tokens.provider.as_str();
-                let Some(model) = call.tokens.model.as_deref() else {
-                    continue;
-                };
-                // The served list identifies exact members independently of
-                // whether the rate lookup found a card or a price reference.
-                if !provider.is_empty()
-                    && models
-                        .iter()
-                        .any(|listed| listed.split_once('/') == Some((provider, model)))
-                {
-                    calls.push(call);
-                    continue;
-                }
-                let Some(identity) = identities.get(&call.tokens) else {
-                    continue;
-                };
-                if !coverage.covers_model(Some(&identity.catalog_id)) {
-                    continue;
-                }
-                if identity.via_fallback {
-                    fallback_models.insert(format!("{provider}/{model}"));
-                }
+            if identities.covers_call(
+                &coverage,
+                &call.tokens.provider,
+                call.tokens.model.as_deref(),
+                &mut fallback_models,
+            ) {
+                calls.push(call);
             }
-            calls.push(call);
         }
         Some(PoolCallSelection {
             calls,

@@ -143,16 +143,16 @@ impl ProviderDay<'_> {
         )?)
     }
 
-    /// An outstanding backlog must still be on a head. A superseding set that
-    /// cleared that backlog already repaired this day, even after restart.
+    /// An outstanding backlog must still be on a head. A clean replacement
+    /// repairs the day until a newer observation records another backlog.
     pub fn needs_source_repair(self, conn: &Connection) -> Result<bool, MultiplierError> {
         Ok(conn.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM multiplier_observation o
+            "WITH backlog_heads AS (
+                 SELECT o.snapshot_at_ms FROM multiplier_observation o
                  WHERE o.quota_provider=?1 AND o.observation_day=?2 AND o.pool_scope IS NOT NULL
                    AND o.source_backlog<>'[]'
                    AND NOT EXISTS (SELECT 1 FROM multiplier_observation child WHERE child.supersedes=o.observation_id)
-             ) AND NOT EXISTS (
+             ) SELECT EXISTS (SELECT 1 FROM backlog_heads) AND NOT EXISTS (
                  SELECT 1 FROM multiplier_observation o
                  JOIN multiplier_observation child ON child.supersedes=o.observation_id
                  WHERE o.quota_provider=?1 AND o.observation_day=?2 AND o.pool_scope IS NOT NULL
@@ -160,8 +160,11 @@ impl ProviderDay<'_> {
                    AND NOT EXISTS (
                        SELECT 1 FROM multiplier_observation sibling
                        WHERE sibling.quota_provider=?1 AND sibling.observation_day=?2
-                         AND sibling.snapshot_at_ms=child.snapshot_at_ms AND sibling.source_backlog<>'[]'
-                   )
+                          AND sibling.snapshot_at_ms=child.snapshot_at_ms AND sibling.source_backlog<>'[]'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM backlog_heads WHERE snapshot_at_ms>child.snapshot_at_ms
+                    )
              )",
             params![self.provider, self.day],
             |row| row.get(0),

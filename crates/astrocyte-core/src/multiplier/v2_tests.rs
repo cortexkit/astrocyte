@@ -939,6 +939,40 @@ fn record_one(tx: &Transaction<'_>, row: &Observation) {
 }
 
 #[test]
+fn fleet_multiplier_source_repair_reopens_after_later_backlog() {
+    let mut conn = conn();
+    let mut missing = eligible_plan_observation(&conn);
+    missing.pool_scope = Some(PoolScope::All);
+    missing.source_backlog = vec!["computer:B".into()];
+    missing.routing_eligible = false;
+    let day = test_provider_day(&missing);
+    let tx = conn.transaction().unwrap();
+    record_one(&tx, &missing);
+    tx.commit().unwrap();
+    assert!(day.needs_source_repair(&conn).unwrap());
+
+    let mut repaired = missing.clone();
+    repaired.snapshot_at_ms += 1;
+    repaired.source_backlog.clear();
+    repaired.routing_eligible = true;
+    let mut missing_again = missing.clone();
+    missing_again.snapshot_at_ms += 2;
+    for (row, needs_repair) in [(repaired, false), (missing_again, true)] {
+        let version = day.version(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let written = day
+            .reconcile(&tx, row.snapshot_at_ms, std::slice::from_ref(&row), &version)
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.len(), 1);
+        assert!(serde_json::to_value(&written[0]).unwrap()["supersedes"].is_number());
+        tx.commit().unwrap();
+        assert_eq!(day.needs_source_repair(&conn).unwrap(), needs_repair);
+    }
+    assert_eq!(day.missing_backlog_sources(&conn).unwrap(), ["computer:B"]);
+}
+
+#[test]
 fn v2_latest_last_eligible_uses_newest_eligible_plan_head() {
     let mut conn = conn();
     let mut first = eligible_plan_observation(&conn);

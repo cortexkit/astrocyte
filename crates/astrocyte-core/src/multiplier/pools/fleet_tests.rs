@@ -1,0 +1,480 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use fusiform_protocol::HistorySegment;
+
+use crate::multiplier::fleet::{read_multiplier_hours, MultiplierHoursReply, SliceState};
+use crate::rate_era::{self, FetchedModel};
+
+use super::*;
+
+fn publish(conn: &Connection, model: &str, values: &[(i64, Option<i64>, i64)]) {
+    let segments: Vec<HistorySegment> = values
+        .iter()
+        .map(|(from, until, units)| {
+            serde_json::from_value(json!({
+                "from_ms": from, "until_ms": until, "state": "value", "value": {
+                    "state": "priced", "currency": "USD", "exponent": 9,
+                    "units": units, "unit_provenance": { "kind": "stated" }
+                }
+            }))
+            .unwrap()
+        })
+        .collect();
+    let segments = if segments.is_empty() {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([("rate.input".into(), segments)])
+    };
+    rate_era::publish(
+        conn,
+        &FetchedModel {
+            provider: CATALOG_PROVIDER.into(),
+            model: model.into(),
+            reference: None,
+            segments,
+        },
+        1,
+    )
+    .unwrap();
+}
+
+fn current_rates(conn: &Connection, models: &[&str]) -> ResolvedRates {
+    let models = models
+        .iter()
+        .map(|model| (CATALOG_PROVIDER.into(), (*model).into()))
+        .collect();
+    rate_era::resolved_rates(conn, &models, SNAPSHOT).unwrap()
+}
+
+fn capture_interval(conn: &Connection, start: i64, end: i64) -> PoolDayCapture {
+    let tx = conn.unchecked_transaction().unwrap();
+    let capture = capture_pool_day(&tx, PROVIDER, start, end).unwrap();
+    tx.commit().unwrap();
+    capture
+}
+
+fn reply(conn: &Connection, day: &PoolDayCapture, caught_up_at_ms: i64) -> MultiplierHoursReply {
+    let request = day.readings.multiplier_hours_request(SNAPSHOT);
+    let tx = conn.unchecked_transaction().unwrap();
+    let reply = read_multiplier_hours(&tx, &request, caught_up_at_ms).unwrap();
+    tx.commit().unwrap();
+    reply.validate_for(&request).unwrap();
+    let wire = serde_json::to_value(&reply).unwrap();
+    assert_eq!(
+        serde_json::from_value::<MultiplierHoursReply>(wire).unwrap(),
+        reply
+    );
+    reply
+}
+
+fn compute(
+    day: &PoolDayCapture,
+    rates: &ResolvedRates,
+    served: &PlanPricesResponse,
+    identities: &PoolModelIdentities,
+    replies: &[MultiplierHoursReply],
+) -> Vec<Observation> {
+    let pools = plan_pools(&day.readings, &served.quota_pools);
+    compute_fleet_pool_observations(day, &pools, rates, identities, served, SNAPSHOT, replies)
+        .unwrap()
+}
+
+#[test]
+fn fleet_multiplier_merges_exact_figures_against_one_quota_movement() {
+    let local = fixture();
+    let remote = fixture();
+    counter(&local, ACCOUNT, "secondary", ALL, 1);
+    for (conn, id) in [(&local, "local"), (&remote, "away")] {
+        publish(conn, "other", &[(0, None, 25)]);
+        event(conn, id, "other", Some(ACCOUNT), START + 1);
+    }
+    publish(&remote, "tiny", &[(0, None, 20)]);
+    event(&remote, "away-tiny", "tiny", Some(ACCOUNT), START + 1);
+    // Two 575,000 numerators on the first line round to 1 nano. The second
+    // line's 460,000 rounds to 0; the sum before rounding gives 2 nanos.
+    let day = capture_day(&local);
+    let served = prices(Vec::new());
+    let identity = PoolModelIdentities::default();
+    let rates = current_rates(&local, &["other"]);
+    let alone = compute(&day, &rates, &served, &identity, &[]);
+    let plan = plan_pools(&day.readings, &served.quota_pools);
+    assert_eq!(
+        alone,
+        compute_pool_observations(&day, &plan, &rates, &identity, &served, SNAPSHOT).unwrap()
+    );
+    assert_eq!(alone[0].tokens.input, MATERIAL);
+    let away = reply(&remote, &day, END);
+    assert_eq!(away.slices[0].account.as_deref(), Some(ACCOUNT.1));
+    assert!(away.slices[0].payer.is_none());
+    assert_eq!(away.slices[0].alias_login.as_deref(), Some("oauth:login"));
+    assert_eq!(away.slices[0].provider, CATALOG_PROVIDER);
+    assert_eq!(
+        serde_json::to_value(&away).unwrap()["slices"][0]["usage"]["by_producer"]
+            ["fixture-producer"]["numerator"],
+        "575000"
+    );
+    let merged = compute(&day, &rates, &served, &identity, &[away]);
+    assert_eq!(json!(merged[0].delta_percent), json!(12.0));
+    assert_eq!(merged[0].subscription_nanos, 840_000_000);
+    assert_eq!(merged[0].api_nanos, 2);
+    assert_eq!(merged[0].fee_api_nanos, Some(2));
+    assert_eq!(merged[0].tokens.input, 3 * MATERIAL);
+    assert_eq!(merged[0].api_nanos_by_model[0].events, 2);
+    assert_eq!(merged[0].api_nanos_by_model[0].api_nanos, 1);
+    assert_eq!(merged[0].api_nanos_by_model[1].api_nanos, 0);
+    assert_eq!(json!(merged[0].multiplier), json!(2.0 / 840_000_000.0));
+}
+
+#[test]
+fn fleet_multiplier_dirty_vetoes_but_pending_computers_contribute_nothing() {
+    let local = fixture();
+    let dirty = fixture();
+    let partial = fixture();
+    let empty = fixture();
+    counter(&local, ACCOUNT, "secondary", ALL, 1);
+    let good = "good";
+    let bad = "bad";
+    for conn in [&local, &dirty, &partial] {
+        publish(conn, good, &[(0, None, 2_000_000_000)]);
+        publish(conn, bad, &[]);
+    }
+    event(&local, "local-first", good, Some(ACCOUNT), START + 10);
+    event(
+        &local,
+        "local-second",
+        good,
+        Some(ACCOUNT),
+        START + HOUR_MS + 10,
+    );
+    event(&dirty, "away-dirty", bad, Some(ACCOUNT), START + 20);
+    for (id, model, hour) in [
+        ("partial-dirty", bad, 0),
+        ("partial-clean", good, 1),
+        ("partial-pending", "unloaded", 2),
+    ] {
+        event(
+            &partial,
+            id,
+            model,
+            Some(ACCOUNT),
+            START + hour * HOUR_MS + 20,
+        );
+    }
+    let day = capture_day(&local);
+    let served = prices(Vec::new());
+    let identity = PoolModelIdentities::default();
+    let rates = current_rates(&local, &[good, bad]);
+    let alone = compute(&day, &rates, &served, &identity, &[]);
+    let zero = reply(&empty, &day, END);
+    assert!(!zero.is_pending(END));
+    assert_eq!(compute(&day, &rates, &served, &identity, &[zero]), alone);
+
+    let bad = reply(&dirty, &day, END);
+    assert_eq!(bad.slices[0].state, SliceState::Dirty);
+    let after_veto = compute(&day, &rates, &served, &identity, std::slice::from_ref(&bad));
+    assert_eq!(after_veto[0].api_nanos, 46_000_000);
+    assert_eq!(after_veto[0].tokens.input, MATERIAL);
+    assert_eq!(after_veto[0].fee_api_nanos, Some(92_000_000));
+    assert_eq!(json!(after_veto[0].delta_percent), json!(6.0));
+    assert_eq!(after_veto[0].unpriced_tokens[0].tokens, MATERIAL);
+
+    let pending = reply(&partial, &day, END);
+    assert_eq!(
+        pending
+            .slices
+            .iter()
+            .map(|slice| slice.state)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([SliceState::Pending, SliceState::Dirty, SliceState::Clean])
+    );
+    assert!(pending.is_pending(END));
+    assert_eq!(
+        compute(
+            &day,
+            &rates,
+            &served,
+            &identity,
+            std::slice::from_ref(&pending)
+        ),
+        alone
+    );
+    assert_eq!(
+        compute(&day, &rates, &served, &identity, &[bad, pending]),
+        after_veto
+    );
+    let short = reply(&dirty, &day, END - 1);
+    assert!(short.is_pending(END));
+    assert_eq!(compute(&day, &rates, &served, &identity, &[short]), alone);
+}
+
+#[test]
+fn fleet_multiplier_two_subset_pools_match_the_single_ledger() {
+    let local = fixture();
+    let remote = fixture();
+    let sonnet = "extra:6:Sonnet";
+    for key in [FABLE, sonnet] {
+        counter(&local, ACCOUNT, key, SUBSET, 1);
+    }
+    let served = prices(vec![
+        list(CATALOG_PROVIDER, "Fable", &["anthropic/fable"]),
+        list(CATALOG_PROVIDER, "Sonnet", &["anthropic/other"]),
+    ]);
+    let mut identities = PoolModelIdentities::default();
+    identities.record(
+        CATALOG_PROVIDER,
+        "fable-low",
+        CATALOG_PROVIDER,
+        "fable",
+        true,
+    );
+    for conn in [&local, &remote] {
+        publish(conn, "other", &[(0, None, 2_000_000_000)]);
+        publish(conn, "fable-low", &[(0, None, 3_000_000_000)]);
+    }
+    event(&local, "local-sonnet", "other", Some(ACCOUNT), START + 10);
+    let calls = [("away-sonnet", "other"), ("away-fable", "fable-low")];
+    for (id, model) in calls {
+        event(&remote, id, model, Some(ACCOUNT), START + 20);
+    }
+    let rates = current_rates(&local, &["other", "fable-low"]);
+    let day = capture_day(&local);
+    let merged = compute(
+        &day,
+        &rates,
+        &served,
+        &identities,
+        &[reply(&remote, &day, END)],
+    );
+    for (id, model) in calls {
+        event(&local, id, model, Some(ACCOUNT), START + 20);
+    }
+    assert_eq!(
+        merged,
+        rows_at(&capture_day(&local), &rates, &served, &identities)
+    );
+    assert_eq!(merged.len(), 2);
+    assert_eq!(
+        merged
+            .iter()
+            .find(|row| row.window_pool_key == sonnet)
+            .unwrap()
+            .api_nanos,
+        92_000_000
+    );
+    let fable = merged
+        .iter()
+        .find(|row| row.window_pool_key == FABLE)
+        .unwrap();
+    assert_eq!(fable.api_nanos, 69_000_000);
+    assert_eq!(
+        fable.pool_member_models,
+        Some(vec!["anthropic/fable-low".into()])
+    );
+}
+
+fn rows_at(
+    day: &PoolDayCapture,
+    rates: &ResolvedRates,
+    served: &PlanPricesResponse,
+    identities: &PoolModelIdentities,
+) -> Vec<Observation> {
+    let planned = plan_pools(&day.readings, &served.quota_pools);
+    compute_pool_observations(day, &planned, rates, identities, served, SNAPSHOT).unwrap()
+}
+
+#[test]
+fn fleet_multiplier_calls_without_readings_match_the_single_ledger() {
+    let local = fixture();
+    let remote = crate::test_support::conn();
+    counter(&local, ACCOUNT, "secondary", ALL, 1);
+    let served = prices(Vec::new());
+    let identities = PoolModelIdentities::default();
+    for conn in [&local, &remote] {
+        publish(conn, "other", &[(0, None, 2_000_000_000)]);
+    }
+    event(&remote, "away-only", "other", Some(ACCOUNT), START + 20);
+    let day = capture_day(&local);
+    assert!(day
+        .models_for_pools(&plan_pools(&day.readings, &[]))
+        .is_empty());
+    let rates = current_rates(&local, &["other"]);
+    let merged = compute(
+        &day,
+        &rates,
+        &served,
+        &identities,
+        &[reply(&remote, &day, END)],
+    );
+    event(&local, "away-only", "other", Some(ACCOUNT), START + 20);
+    assert_eq!(
+        merged,
+        rows_at(&capture_day(&local), &rates, &served, &identities)
+    );
+    assert_eq!(merged[0].api_nanos, 46_000_000);
+}
+
+#[test]
+fn fleet_multiplier_token_interval_cut_matches_the_single_ledger() {
+    let local = fixture();
+    let remote = fixture();
+    let start = START + STEP;
+    let end = END - STEP;
+    counter(&local, ACCOUNT, "secondary", ALL, 1);
+    for conn in [&local, &remote] {
+        publish(
+            conn,
+            "other",
+            &[
+                (0, Some(start), 5_000_000_000),
+                (start, None, 2_000_000_000),
+            ],
+        );
+    }
+    let served = prices(Vec::new());
+    let ids = PoolModelIdentities::default();
+    let calls = [
+        ("outside-start", start - 1),
+        ("inside-start", start),
+        ("inside-full-hour", START + HOUR_MS),
+        ("outside-end", end),
+    ];
+    for (id, at) in calls {
+        event(&remote, id, "other", Some(ACCOUNT), at);
+    }
+    let day = capture_interval(&local, start, end);
+    let away = reply(&remote, &day, end);
+    assert_eq!(
+        away.slices
+            .iter()
+            .map(|slice| (slice.start_ms, slice.end_ms))
+            .collect::<Vec<_>>(),
+        [
+            (start, START + HOUR_MS),
+            (START + HOUR_MS, START + 2 * HOUR_MS)
+        ]
+    );
+    let rates = current_rates(&local, &["other"]);
+    let merged = compute(&day, &rates, &served, &ids, &[away]);
+    for (id, at) in calls {
+        event(&local, id, "other", Some(ACCOUNT), at);
+    }
+    assert_eq!(
+        merged,
+        rows_at(&capture_interval(&local, start, end), &rates, &served, &ids)
+    );
+    assert_eq!(merged[0].api_nanos, 46_000_000);
+    assert_eq!(merged[0].fee_api_nanos, Some(92_000_000));
+}
+
+fn add_alias(conn: &Connection, account: &str, credential: &str) {
+    let tx = conn.unchecked_transaction().unwrap();
+    vault_plan::append_in_tx(
+        &tx,
+        &VaultPlan {
+            credential_id: credential.into(),
+            provider: Some(CATALOG_PROVIDER.into()),
+            account_id: Some(account.into()),
+            person_id: None,
+            plan_key: Some(PLAN.into()),
+            plan_tier: Some("max".into()),
+            source: "operator".into(),
+            effective_from_ms: -1,
+            observed_at_ms: -1,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn fleet_multiplier_remote_alias_fallback_matches_the_single_ledger() {
+    let local = fixture();
+    let remote = crate::test_support::conn();
+    let alias = (PlanLedger::Account, "older-account-label");
+    let served = prices(Vec::new());
+    let identities = PoolModelIdentities::default();
+    counter(&local, ACCOUNT, "secondary", ALL, 1);
+    add_alias(&remote, alias.1, "oauth:login");
+    for conn in [&local, &remote] {
+        publish(conn, "other", &[(0, None, 2_000_000_000)]);
+    }
+    event(&remote, "away-alias", "other", Some(alias), START + 20);
+    let day = capture_day(&local);
+    let rates = current_rates(&local, &["other"]);
+    let away = reply(&remote, &day, END);
+    assert_eq!(away.slices[0].alias_login.as_deref(), Some("oauth:login"));
+    let merged = compute(
+        &day,
+        &rates,
+        &served,
+        &identities,
+        std::slice::from_ref(&away),
+    );
+    assert_eq!(merged[0].api_nanos, 46_000_000);
+
+    add_alias(&local, alias.1, "a-different-local-credential");
+    assert_eq!(
+        compute(&capture_day(&local), &rates, &served, &identities, &[away])[0].api_nanos,
+        0
+    );
+
+    let combined = fixture();
+    add_alias(&combined, alias.1, "oauth:login");
+    // Preserve the asker's display account while making the older label
+    // an alias of the same credential in the single ledger.
+    vault_plan(&combined, ACCOUNT, Some(PLAN), 1);
+    counter(&combined, ACCOUNT, "secondary", ALL, 1);
+    event(&combined, "away-alias", "other", Some(alias), START + 20);
+    assert_eq!(
+        merged,
+        rows_at(&capture_day(&combined), &rates, &served, &identities)
+    );
+}
+
+#[test]
+fn fleet_multiplier_mid_hour_plan_change_matches_the_single_ledger() {
+    let local = fixture();
+    let remote = fixture();
+    let change = START + HOUR_MS + STEP;
+    vault_plan(&local, ACCOUNT, Some("anthropic/other-plan"), change);
+    counter(&local, ACCOUNT, "secondary", ALL, 1);
+    let served = prices(Vec::new());
+    let ids = PoolModelIdentities::default();
+    for conn in [&local, &remote] {
+        publish(
+            conn,
+            "other",
+            &[
+                (0, Some(change), 2_000_000_000),
+                (change, None, 3_000_000_000),
+            ],
+        );
+    }
+    let calls = [("away-before", change - 1), ("away-after", change)];
+    for (id, at) in calls {
+        event(&remote, id, "other", Some(ACCOUNT), at);
+    }
+    let day = capture_day(&local);
+    assert_eq!(
+        day.readings.multiplier_hours_request(SNAPSHOT).cuts_ms,
+        [change]
+    );
+    let away = reply(&remote, &day, END);
+    assert_eq!(away.slices.len(), 2);
+    assert_eq!(away.slices[1].start_ms, change);
+    assert_eq!(
+        away.slices[1].usage.by_producer["fixture-producer"].numerator,
+        69_000_000_000_000
+    );
+    let rates = current_rates(&local, &["other"]);
+    let merged = compute(&day, &rates, &served, &ids, &[away]);
+    for (id, at) in calls {
+        event(&local, id, "other", Some(ACCOUNT), at);
+    }
+    assert_eq!(merged, rows_at(&capture_day(&local), &rates, &served, &ids));
+    let old = merged
+        .iter()
+        .find(|row| row.plan.as_deref() == Some(PLAN))
+        .unwrap();
+    assert_eq!(old.fee_api_nanos, Some(46_000_000));
+}

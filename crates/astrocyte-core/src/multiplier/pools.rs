@@ -6,7 +6,7 @@ use fusiform_protocol::QuotaPoolWire;
 
 use crate::{capacity::WindowModelScope, subscription::PlanLedger};
 
-use super::{clean, PoolScope};
+use super::{clean, fleet::MultiplierHoursRequest, PoolScope, HOUR_MS};
 
 mod calls;
 mod capture;
@@ -22,7 +22,7 @@ pub use calls::{
 };
 pub use capture::capture_pool_readings;
 pub(in crate::multiplier) use history::VaultPlanTimeline;
-pub use rows::compute_pool_observations;
+pub use rows::{compute_fleet_pool_observations, compute_pool_observations};
 
 /// Account and credential counters use separate identity namespaces.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,12 +36,21 @@ pub(super) fn call_logins<'a>(
     account: Option<&'a str>,
     payer: Option<&'a str>,
 ) -> impl Iterator<Item = (PlanLedger, &'a str)> {
+    call_logins_with_fallback(aliases, account, payer, None)
+}
+
+fn call_logins_with_fallback<'a>(
+    aliases: &'a crate::vault_plan::VaultAliases,
+    account: Option<&'a str>,
+    payer: Option<&'a str>,
+    remote_alias: Option<&'a str>,
+) -> impl Iterator<Item = (PlanLedger, &'a str)> {
     [
         payer
             .filter(|id| !id.is_empty())
             .map(|id| (PlanLedger::Credential, id)),
         account
-            .and_then(|id| aliases.unique_login(id))
+            .and_then(|id| aliases.unique_login(id).or(remote_alias))
             .map(|id| (PlanLedger::Credential, id)),
         crate::subscription::plan_lookup_key(account, payer),
     ]
@@ -95,6 +104,22 @@ impl PoolReadingCapture {
     /// the captured interval and any readings used to anchor its counters.
     pub fn plan_at(&self, ledger: PlanLedger, login: &str, at_ms: i64) -> Option<&str> {
         self.history.plan_at(ledger, login, at_ms)
+    }
+
+    /// The interval clips its first and last hour implicitly. Only interior
+    /// plan changes need explicit cuts to map a remote slice to one plan.
+    pub fn multiplier_hours_request(&self, snapshot_at_ms: i64) -> MultiplierHoursRequest {
+        MultiplierHoursRequest {
+            provider: self.quota_provider.clone(),
+            interval_start_ms: self.interval_start_ms,
+            interval_end_ms: self.interval_end_ms,
+            snapshot_at_ms,
+            cuts_ms: self
+                .history
+                .boundaries(self.interval_start_ms, self.interval_end_ms)
+                .filter(|at| at.rem_euclid(HOUR_MS) != 0)
+                .collect(),
+        }
     }
 
     fn stream_login<'a>(&'a self, raw: &'a PoolLogin) -> &'a PoolLogin {

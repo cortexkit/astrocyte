@@ -6,9 +6,10 @@ use serde_json::json;
 use crate::subscription::PlanLedger;
 
 use super::super::{
-    clean, fusiform_price, utc_day, MultiplierError, Observation, PlanPriceUsed, ResolvedRates,
-    RoleTokens, ERROR_DEFLATING,
+    clean, fleet::MultiplierHoursReply, fusiform_price, utc_day, MultiplierError, Observation,
+    PlanPriceUsed, ResolvedRates, RoleTokens, ERROR_DEFLATING,
 };
+use super::calls::map_remote_slices;
 use super::{PlannedPool, PoolDayCapture, PoolDiagnostic, PoolModelIdentities};
 
 const POOL_ERROR_INFLATING: &str = "Estimate, not a marginal tariff. Bounded boundary pairs are time-interpolated; unseen pre-reset burn and unrecorded traffic remain unknown.";
@@ -24,9 +25,33 @@ pub fn compute_pool_observations(
     served: &PlanPricesResponse,
     snapshot_at_ms: i64,
 ) -> Result<Vec<Observation>, MultiplierError> {
+    compute_fleet_pool_observations(
+        capture,
+        pools,
+        rates,
+        identities,
+        served,
+        snapshot_at_ms,
+        &[],
+    )
+}
+
+/// Assemble pool observations from local counters and both local and remote
+/// call figures. A pending reply cannot contribute any figures or vetoes.
+/// Validate reply boundaries against the fetch request before calling this.
+pub fn compute_fleet_pool_observations(
+    capture: &PoolDayCapture,
+    pools: &[PlannedPool<'_>],
+    rates: &ResolvedRates,
+    identities: &PoolModelIdentities,
+    served: &PlanPricesResponse,
+    snapshot_at_ms: i64,
+    remote: &[MultiplierHoursReply],
+) -> Result<Vec<Observation>, MultiplierError> {
     let start = capture.readings.interval_start_ms;
     let end = capture.readings.interval_end_ms;
     let day = utc_day(end)?;
+    let remote = map_remote_slices(&capture.readings, remote);
     let mut rows = Vec::with_capacity(pools.len());
     for pool in pools {
         let mut prices = BTreeMap::new();
@@ -51,12 +76,7 @@ pub fn compute_pool_observations(
         row.plan_prices.sort_by(|a, b| {
             (&a.credential_ref, &a.account_ref).cmp(&(&b.credential_ref, &b.account_ref))
         });
-        if let Some(reason) = pool
-            .diagnostic
-            .filter(|reason| *reason != PoolDiagnostic::WindowTie)
-        {
-            row.eligibility_reasons.push(reason.code().into());
-        } else {
+        if let Some(coverage) = pool.coverage() {
             let selected = capture
                 .select_calls_for_logins(pool, identities, |login| {
                     prices
@@ -69,11 +89,34 @@ pub fn compute_pool_observations(
                     )
                 })?;
             row.pool_member_models = selected.pool_member_models;
+            let mut remote_fallback = std::collections::BTreeSet::new();
+            let selected_remote: Vec<_> = remote
+                .iter()
+                .filter(|mapped| {
+                    mapped.plan == pool.plan
+                        && prices
+                            .get(mapped.login)
+                            .is_some_and(|price| price.monthly_nanos.is_some())
+                        && identities.covers_call(
+                            &coverage,
+                            &mapped.slice.provider,
+                            mapped.slice.model.as_deref(),
+                            &mut remote_fallback,
+                        )
+                })
+                .map(|mapped| (mapped.login, mapped.slice))
+                .collect();
+            if let Some(members) = row.pool_member_models.as_mut() {
+                members.extend(remote_fallback);
+                members.sort_unstable();
+                members.dedup();
+            }
             clean::measure_pool(
                 &mut row,
                 &pool.reading_runs,
                 &prices,
                 &selected.calls,
+                &selected_remote,
                 rates,
             )?;
             if pool.diagnostic == Some(PoolDiagnostic::WindowTie) {
@@ -82,6 +125,12 @@ pub fn compute_pool_observations(
                 row.routing_eligible = false;
                 row.eligibility_reasons = vec![PoolDiagnostic::WindowTie.code().into()];
             }
+        } else if let Some(reason) = pool.diagnostic {
+            row.eligibility_reasons.push(reason.code().into());
+        } else {
+            return Err(MultiplierError::InvalidObservation(
+                "a measured pool must have known coverage".into(),
+            ));
         }
         rows.push(row);
     }

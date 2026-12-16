@@ -46,6 +46,12 @@ impl VaultPlanTimeline {
             .get(ledger, login)
     }
 
+    pub(super) fn boundaries(&self, from: i64, to: i64) -> impl Iterator<Item = i64> + '_ {
+        self.states
+            .range((Excluded(from), Excluded(to)))
+            .map(|(&at, _)| at)
+    }
+
     pub(super) fn unchanged(
         &self,
         ledger: PlanLedger,

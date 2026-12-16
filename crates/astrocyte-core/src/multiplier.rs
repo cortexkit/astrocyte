@@ -24,6 +24,7 @@ use crate::valuation::{event_quantities, EventTokens, MeasuredRole};
 
 mod calibration;
 pub(crate) mod clean;
+pub mod fleet;
 mod measurement;
 mod pace;
 pub mod pools;
@@ -907,7 +908,8 @@ fn fusiform_price(served: &PlanPricesResponse, plan: &str, at_ms: i64, used: &mu
 // Token side (second read) and the observation
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RoleTokens {
     pub input: i64,
     pub cache_read: i64,
@@ -969,7 +971,8 @@ pub struct ModelLine {
     numerator: i128,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnpricedTokens {
     pub reason: String,
     pub model: String,

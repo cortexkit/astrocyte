@@ -8,6 +8,9 @@ use crate::multiplier::{
 use super::call_tests::{call, capture_day, INCLUDED, MATERIAL};
 use super::*;
 
+#[path = "fleet_tests.rs"]
+mod fleet_tests;
+
 const SNAPSHOT: i64 = END + 3 * DAY;
 const STEP: i64 = HOUR_MS / 6;
 const TWO: (PlanLedger, &str) = (PlanLedger::Account, "two");
