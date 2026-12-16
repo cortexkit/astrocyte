@@ -4,7 +4,7 @@ pub(crate) mod client;
 mod reads;
 pub(crate) mod roster;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod tests;
 
 pub(crate) use client::FleetClient;

@@ -1,9 +1,10 @@
 use std::{
     future::Future,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
+};
+#[cfg(test)]
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -12,18 +13,24 @@ use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{auth::authenticate_server, write_frame};
 use tokio::io::AsyncWriteExt;
 
+#[cfg(test)]
 use super::client::{self, Discovery, Failure};
 use crate::{
-    ops::{self, dispatch_share_read},
-    state::{test_state, SharedState},
+    ops,
+    state::SharedState,
     test_support::{self, Background, HANG_GUARD},
 };
+#[cfg(test)]
+use crate::{ops::dispatch_share_read, state::test_state};
 
+#[cfg(test)]
 const LOCAL: &str = "dddddddddddddddddddddddddddddddd";
+#[cfg(test)]
 const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+#[cfg(test)]
 const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-pub(crate) enum Reply {
+pub enum Reply {
     Result(Value),
     Refusal(&'static str, &'static str),
     Invalid,
@@ -38,14 +45,14 @@ impl From<ops::OpResult> for Reply {
     }
 }
 
-pub(crate) struct Daemon {
+pub struct Daemon {
     path: std::path::PathBuf,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
     task: Option<Background<()>>,
 }
 
 impl Daemon {
-    pub(crate) fn start<F, Fut>(respond: F) -> Self
+    pub fn start<F, Fut>(respond: F) -> Self
     where
         F: Fn(String, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Reply> + Send + 'static,
@@ -112,11 +119,11 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn install(&self, state: &SharedState) {
+    pub fn install(&self, state: &SharedState) {
         state.fleet_client().set_fixture(self.path.clone());
     }
 
-    pub(crate) fn requests(&self) -> Vec<(String, Value)> {
+    pub fn requests(&self) -> Vec<(String, Value)> {
         self.requests.lock().unwrap().clone()
     }
 }
@@ -128,35 +135,33 @@ impl Drop for Daemon {
     }
 }
 
-pub(crate) fn computer(
-    id: &str,
-    fingerprint: &str,
-    name: Value,
-    shared: bool,
-    reachable: bool,
-) -> Value {
+pub fn computer(id: &str, fingerprint: &str, name: Value, shared: bool, reachable: bool) -> Value {
     json!({"box_id": id, "fingerprint": fingerprint, "name": name, "reachable": reachable,
         "modules": if shared {vec!["astrocyte"]} else {vec!["insula"]}})
 }
 
-pub(crate) fn roster(computers: Vec<Value>) -> Reply {
+pub fn roster(computers: Vec<Value>) -> Reply {
     Reply::Result(json!({"version":"1", "computers":computers}))
 }
 
+#[cfg(test)]
 fn state(id: &str) -> SharedState {
     let state = test_state();
     state.identify_budget_computer(Some(id.parse().unwrap()));
     state
 }
 
+#[cfg(test)]
 fn open(request: &Value) -> bool {
     request["op"] == "route.open"
 }
 
+#[cfg(test)]
 fn run(state: &SharedState, method: &str, params: Value) -> ops::OpResult {
     ops::dispatch_with_clock(state, method, params, || 500)
 }
 
+#[cfg(test)]
 fn quota() -> Value {
     json!({"computers":"fleet","from_ms":0,"to_ms":300,"grain":"hour"})
 }
@@ -415,7 +420,7 @@ fn fleet_reason_table_and_share_revocation_with_a_cached_roster() {
     );
 }
 
-fn seed_run(state: &SharedState, id: &str, at: i64) {
+pub fn seed_run(state: &SharedState, id: &str, at: i64) {
     use astrocyte_core::{
         execution,
         run_event::{record_run_event, Kind, RunEvent, Runner},
@@ -463,6 +468,7 @@ fn seed_run(state: &SharedState, id: &str, at: i64) {
         .unwrap();
 }
 
+#[cfg(test)]
 fn detail(computer: &str, id: &str) -> Value {
     json!({"v":2,"computers":"fleet","key":{"computer":computer,
         "kind":"run","id":{"runner":"broca","run_id":id}},"limit":null})
@@ -571,6 +577,7 @@ fn fleet_detail_refuses_an_offline_owner_and_needs_discovery_even_for_a_local_ke
     assert_eq!(daemon.requests().len(), 1);
 }
 
+#[cfg(test)]
 fn seed_quota(state: &SharedState, at: i64, percent: i64) {
     state.with_conn(|conn| {
         conn.execute("INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at) VALUES('claude','account','primary',?1,?2,300,'2026-11-01T05:00:00Z')",
@@ -631,6 +638,7 @@ fn fleet_quota_and_runs_merge_parts_and_send_exhausted_figures_only() {
     assert!(next.get("after").is_none());
 }
 
+#[cfg(test)]
 fn report_daemon(
     remote: SharedState,
     id: &'static str,

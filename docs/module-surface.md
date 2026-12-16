@@ -18,7 +18,8 @@ see [operations](operations.md).
 - A success is a Response frame whose body is `{"result": <reply>}`.
 - A refusal is an Error frame whose body is `{"code": <code>, "message":
   <text>}`. `code` is a closed string from this document; `message` is for
-  people and is not a stable interface.
+  people and is not a stable interface except for the `share_part_unsupported`
+  prefix on `spend.share.read`.
 - A body that does not decode as `{method, params}` is refused
   `invalid_request`.
 - A request/reply read under `spend.*` or `usage.*`, or a call to
@@ -46,13 +47,14 @@ see [operations](operations.md).
   The manifest declares `flow-scopes/v1` and names these in `flow_operations`;
   the same list controls dispatch. Run reads retain their principal checks on
   flow routes.
-- Except for the budget operations, every other operation on a flow route
+- Except for the budget operations and `spend.share.read`, every other operation on a flow route
   is refused `flow_scopes_unsupported` before dispatch, including every ledger
   write and the principal-checked reads
   `usage.steps.subscribe`, `usage.steps.read`, `usage.runs.subscribe` and `watermark.get`. Without a
   flow, the step feed admits only local apps and Callosum phones and desktops, and
   `watermark.get` admits only `thalamus-harness`. `budget.verdict`,
-  `budget.release` and `budget.withdraw` refuse flows with `not_permitted`. Tests:
+  `budget.release`, `budget.withdraw` and `spend.share.read` refuse flows with
+  `not_permitted`. Tests:
   `manifest_provides_flow_scopes_and_exact_read_operations`,
   `a_flow_stamped_subscription_report_is_advertised_and_served`,
   `a_flow_stamped_route_may_call_only_declared_operations`,
@@ -89,8 +91,8 @@ Test: `every_operation_name_reaches_its_own_handler`.
  | `spend.limits.media_check` | read | `agent_id`, `project_id?` |
 | `spend.limits.events` | read | `after?`, `limit?` |
 | `spend.limits.subscribe` | read, watch | none |
-| `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where` |
-| `spend.share.read` | read | Internal read for another computer's Spending Tracker through Connected Devices; not served to apps, phones, or flows. |
+| `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where`, `computers` |
+| `spend.share.read` | peer read | `v: 1`, `part` and fields per part (see §4.6) |
 | `spend.subscription.report` | read | none |
 | `spend.workclass.report` | read | none |
 | `spend.ledger.coverage` | read | none |
@@ -101,11 +103,11 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.multiplier.pace` | read | `quota_provider`, `from_ms`, `to_ms`, `plan?`, `pool?` |
 | `usage.cache.sessions` | read | `since_ms?`, `harness?`, `limit?` |
 | `usage.cache.steps` | read | `harness`, `session`, `limit?`, `after_cursor?` |
-| `usage.runs.list` | read | `v?`, `from_ms`, `to_ms`, `limit?`, `after?`; `harness?` in v1, `where?`, `include_unmanaged?` in v2 |
+| `usage.runs.list` | read | `v?`, `from_ms`, `to_ms`, `limit?`, `after?`; `harness?` in v1, `where?`, `include_unmanaged?`, `computers?` in v2 |
 | `usage.runs.rows` | read | `v: 2`, `keys`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?` |
-| `usage.runs.detail` | read | `v?`, `key`, `limit?`, `after?`; optional `from_ms` and `to_ms` together in v2 |
+| `usage.runs.detail` | read | `v?`, `key`, `limit?`, `after?`; optional `from_ms` and `to_ms` together, and `computers?`, in v2 |
 | `usage.runs.subscribe` | read, watch | `v?` |
-| `spend.quota.history` | read | `from_ms`, `to_ms`, `grain`, `quota_providers?` |
+| `spend.quota.history` | read | `from_ms`, `to_ms`, `grain`, `quota_providers?`, `computers?` |
 | `usage.steps.subscribe` | read, watch | `harness?`, `session?` |
 | `usage.steps.read` | read | `after?`, `limit?`, `harness?`, `session?` |
 | `watermark.get` | read | none |
@@ -338,8 +340,18 @@ own provider/plan/pool head for the day or starts a chain if none exists. For a
 pool that drops out, recompute appends a `pool_retired` row: the old head no
 longer appears in the report. Pre-migration chains are not superseded.
 All rows and provider-day records commit in one transaction or none does.
+For provider-days with a measurable pool, recompute reads the other computers'
+inputs before the write transaction, with one three-second deadline per computer.
+If discovery says there is no fleet (see [Fleet reads](#fleet-reads)),
+recompute measures locally. Otherwise, until two hours after the interval ended,
+it refuses requests with incomplete inputs; after that bound it measures from
+the computers that answered in full and records missing inputs
+in `source_backlog` on measurable pools only. An incomplete reply from a
+computer contributes nothing, including any dirty slices it reported.
 If a provider-day marker or pool head changed while recompute read its inputs,
-Astrocyte retries the entire operation once with fresh inputs.
+Astrocyte rereads local inputs once but reuses the remote inputs, including the
+first attempt's `snapshot_at_ms`, provider set and cuts. There is no second
+remote fetch.
 Reply: `{"recomputed": [{quota_provider, plan, observation_day,
 observation_id, supersedes, multiplier, fee_multiplier}]}`.
 
@@ -348,12 +360,12 @@ observation_id, supersedes, multiplier, fee_multiplier}]}`.
 | `malformed` | `observation_day` is not a date. |
 | `invalid_range` | The requested interval has not ended. |
 | `unknown_quota_provider` | The named provider has no readings, observations or provider-day record, or no providers qualify when the name is omitted. |
-| `provider_day_changed` | Both attempts found a changed provider-day marker or pool head. |
+| `provider_day_changed` | Both attempts found a changed provider-day marker or pool head, or the retry needs a provider or cut not covered by the first attempt's remote inputs. Nothing is written. |
 | `vault_plans_pending` | The provider-day has quota readings but no vault plan history has arrived yet. |
 | `catalog_unavailable` | A catalog read was needed, but no Fusiform catalog is connected or the call failed. |
 | `plan_prices_unavailable` | Plan prices were needed and could not be read. |
 | `rate_fact_unrecognized` | The catalog served a rate this build cannot read. |
-| `source_reads_pending` | A pool may be measurable, but a tracked source is stale or has backlog and two hours have not passed since the interval ended. Recompute checks this even for an existing day. After the bound, measured rows with `source_backlog` are routing-ineligible. |
+| `source_reads_pending` | A pool may be measurable, but a tracked source is stale or has backlog, a required computer is missing or has pending slices, or discovery failed transiently, and two hours have not passed since the interval ended. Nothing is written, even when recomputing an existing day. |
 | `arithmetic_out_of_range` | An exact computation overflowed. |
 
 Tests: `a_recompute_supersedes_the_day_and_the_report_serves_it`,
@@ -363,6 +375,49 @@ Tests: `a_recompute_supersedes_the_day_and_the_report_serves_it`,
 ## 4. Read operations
 
 Reads never write. A refusal on a read is one of the codes below.
+
+### Fleet reads
+
+`spend.report`, `spend.quota.history`, `usage.runs.list` (v2) and
+`usage.runs.detail` (v2) accept `computers: "this"` or `computers: "fleet"`.
+Omitting `computers` is the same as `"this"`: the reply is byte-for-byte the
+local reply, and no discovery or peer request runs. `"fleet"` needs this
+computer's attested box ID and a successful Connected Devices roster. If
+either is unavailable the read refuses `fleet_unavailable`; a successful
+roster with no other participating computers still gives a fleet reply.
+`reserved:callosum` relay routes (including phone and paired-app routes)
+cannot request `"fleet"`: they get `not_permitted` before discovery. Where an
+operation already admits flows, flow routes can still read `"this"` but get
+`not_permitted` for `"fleet"`. These options do not grant any new caller
+access. For exact request and reply samples, see
+[analytics-fleet-v1](../crates/astrocyte-module/test-vectors/analytics-fleet-v1/README.md).
+
+A fleet reply adds `computers`, with this computer first and the rest in
+ascending box ID order. Each entry has `computer` (box ID), `name` (null if
+unknown) and `included`. Excluded entries carry a `reason`; `offline` can also
+carry `away_since_ms` from discovery. Operations below describe their other
+optional entry fields. Discovery uses a one-second deadline and caches only
+successes, for up to 30 seconds. `unknown_module`, `not_permitted` and
+`fed_not_authorized` at discovery mean there is no fleet. Older Connected
+Devices builds return `fed_not_authorized` because they do not admit the Tracker
+to discovery. That admission was added in Callosum commit `4a65aa0a`. A timeout,
+malformed reply or other discovery failure with no valid cached roster is
+transient. Peer reads run in parallel with one three-second
+deadline per computer, including route open. If a share reply is oversized, its
+computer is excluded with `reason: "error"`. If the merged fleet reply is
+oversized, the read refuses `reply_too_large` rather than truncating it or
+dropping a successful computer.
+
+| Reason | What it means |
+|---|---|
+| `not_shared` | The computer does not advertise astrocyte, the share is off (`fed_not_exposed`), or the computer is absent from a later roster in a Runs walk. |
+| `offline` | The roster reports it unreachable, or the peer or its module is unavailable (`fed_peer_away` or `unknown_module`). |
+| `busy` | The peer refused `fed_busy`. |
+| `timeout` | The computer's deadline passed. |
+| `older_build` | The peer refused `unknown_method` or `malformed` with a message starting `share_part_unsupported`. |
+| `error` | The peer replied with undecodable data or another error, including `reply_too_large` or `not_permitted`. |
+
+### Spending and other reads
 
 - `spend.report`: `totals`, `rows`, `undated`, `ingest_freshness`,
   `rate_staleness`, and `hierarchy_resolution` (`unavailable`) when grouped by
@@ -592,6 +647,37 @@ Reads never write. A refusal on a read is one of the codes below.
   `report_surface_range_free_fees_cover_empty_ledger_and_days_after_last_call`,
   `report_surface_currency_totals_expose_fees_once_and_do_not_add_empty_usd`,
   `report_surface_bundle_counter_is_served_in_rows_and_totals`.
+
+  For `computers: "fleet"`, the reply adds the [fleet entries](#fleet-reads).
+  Each included entry carries `totals` (counts, quantities, `total_nanos`,
+  `metered_nanos` and list value by currency), `ingest_freshness`, and
+  `data_through_ms` when known (the end of its latest current summary hour,
+  regardless of the report's bounds or filters). Deduced cost and fee diagnostics
+  are not included in per-computer totals. Top-level `ingest_freshness` still
+  describes this computer. The fleet adds counts, quantities, recorded spend
+  and attribution coverage from the included computers, and sums exact
+  list-value numerators before rounding. Per-computer list values round
+  separately and can differ from the fleet sum by up to one nanounit per
+  computer per currency. The same bucket, grouping and currency coalesce
+  into one row before rounding; `range` folds the coalesced day rows.
+
+  Unlike a single combined ledger, each computer matches its own calls
+  against its own plan book, even when those books differ within the same day.
+  The asker then reconciles overlapping records for the same sign-in and
+  spreads each resolved plan's fee across the included computers' matched
+  weights. A hand plan can shadow a vault plan; different vault terms are
+  treated as a plan change. For conflicting records involving a hand plan,
+  only the canonical fee for the day counts, as unspread, and the conflict is
+  reported in `deduced_conflict_plans`. A pool-day with a non-current hour
+  holding pool calls on any included computer is pending for the fleet.
+  Fee days are UTC even when the report buckets use another time zone. Without
+  bounds, the fee window spans the included computers' fee windows, including
+  days between them. Fleet plan-fee figures are served only by `spend.report`,
+  not by fleet Runs reads.
+
+  An invalid `computers` value (including null) is `malformed`.
+  A fleet request can also be refused `fleet_unavailable` or `not_permitted`
+  as described under [Fleet reads](#fleet-reads).
 - `spend.subscription.report` keeps `rows`, `coverage` and `ingest_freshness`.
   `rows` lists account plans only. The additive `credential_rows` lists covered
   usage of credential-keyed plans as `{provider, credential_ref,
@@ -761,6 +847,20 @@ Reads never write. A refusal on a read is one of the codes below.
   active-day count, held-out-day six-hour RMSE/R² and resampling parameters;
   older rows without calibration inputs return null there. Adequacy uses clean
   hours/points, active days and interval width, not a clean-, gap- or unknown-share floor.
+
+  Daily measurement uses the other computers' usage where this computer has
+  readings and a measurable pool. Quota movement still comes from this
+  computer alone. If a required computer is missing or has pending inputs,
+  or discovery failed transiently, measurement waits until the catch-up
+  deadline. After the deadline it measures using only computers whose inputs
+  are complete. On measurable pools, `source_backlog` then lists each missing
+  computer as `computer:<box id>` or a transient discovery failure as
+  `computer:discovery`. These rows are routing-ineligible, just like rows with
+  a local source backlog. The refresher can replace them when the inputs are
+  resolved within its seven-day look-back. No fleet (as defined under
+  [Fleet reads](#fleet-reads)) means local measurement without a computer
+  backlog. A `not_shared` or `older_build` peer does not delay a measurement;
+  diagnostic pools do not gain computer backlog entries.
 - `spend.multiplier.pace`: hourly usage by producer and work class, valued at
   the selected head's recorded rates without a catalog call. Optional `plan`
   and `pool` select a plan key and a `pool_id`. Candidates are eligible,
@@ -929,8 +1029,9 @@ computers (`fed-computer:`) included.
 
 Astrocyte declares `usage.cache.steps`, `usage.steps.read` and
 `usage.steps.subscribe` to Callosum for paired phones and desktop apps, and
-`usage.cache.sessions` for paired desktop apps only; spend reports stay on
-this computer.
+`usage.cache.sessions` for paired desktop apps only. It does not declare spend
+reports to those apps over Callosum. The separate `spending-figures` share is
+for other computers' Spending Trackers, not those app or phone routes.
 
 **Cursors** are opaque strings. They are ordered by astrocyte's commits, are
 stable across restarts and are never reused. Apps pass them back and never
@@ -1453,6 +1554,34 @@ each model without filtering items. Without a range those figures are omitted;
 1–200. Continue with the same key and range on detail or the same range and
 filters on list; a mismatched cursor is `invalid_request`.
 
+V2 list and detail accept `computers`. With `"fleet"`, both add the
+[fleet entries](#fleet-reads) and can refuse `fleet_unavailable` or
+`not_permitted` as described there. An invalid `computers` value (including
+null) is `invalid_request`. V1 list and detail, including requests that omit
+`v`, refuse a `computers` member as `malformed`. `usage.runs.rows` and
+`usage.runs.subscribe` do not have fleet forms.
+
+Fleet list merges executions in descending start, kind and ID order, breaking
+equal sort tuples by ascending box ID. Its opaque cursor binds the request
+and fixes participants on page one. A computer that fails later is excluded
+for the rest of the walk with its reason and page-one name. Newly discovered
+computers are not added until a new walk. Whole-range totals and retirements
+still include computers whose rows have been exhausted, while they are available.
+The top-level `revision` is this computer's; each included entry carries the
+computer's own `revision` on that page. Excluded entries omit `revision`, and
+list entries never carry `data_through_ms` or per-computer totals.
+
+Fleet detail reads only the owner named by `key.computer`, even when it is this
+computer. The other entries describe discovery alone, not a read on those
+computers. An unknown owner is `not_found`; a known but unavailable owner is
+`computer_unavailable` with its reason in the message. An available owner's
+`not_found` or `invalid_request` passes through. Detail has no `revision`,
+including in its entries, and no per-computer totals or `data_through_ms`.
+
+Fleet list and detail omit fee-derived figures and pending-fee markers from rows,
+models and totals, including `fee_share`, `deduced` and `totals.unspread_fees`.
+Fleet plan-fee figures are available only in fleet `spend.report`.
+
 See [usage-runs-v2.2](../crates/astrocyte-module/test-vectors/usage-runs-v2.2/README.md)
 for exact replies with recorded costs, allocated fees and transcript locators,
 and [usage-runs-v2](../crates/astrocyte-module/test-vectors/usage-runs-v2/README.md)
@@ -1490,7 +1619,7 @@ A history of the insula quota readings astrocyte has recorded, read on the
 read-only connection. It makes no provider request and estimates neither usage
 nor spend. A route opened by an approved flow (§1) may not call it.
 
-**Request:** `{from_ms, to_ms, grain, quota_providers?}`, for example
+**Request:** `{from_ms, to_ms, grain, quota_providers?, computers?}`, for example
 `{"from_ms":0,"to_ms":3600000,"grain":"hour","quota_providers":["claude"]}`.
 `grain` is `hour` or `day`, in UTC. The range is widened outward to whole UTC
 buckets, and readings are selected in that widened half-open range. The
@@ -1547,10 +1676,56 @@ member, a wrong type or another grain refuses `malformed`.
   A provider with no reading in the range can set it without appearing in
   `windows`.
 
+For `computers: "fleet"` the reply adds the [fleet entries](#fleet-reads).
+Each included entry carries `data_through_ms` when known: its latest accepted
+sample across all selected providers, regardless of the interval and even if
+that provider has no window in range. Entries carry no per-computer totals or
+revision. `earliest_sample_ms` is the minimum non-null value from included
+computers. Readings are never added: for each series (quota provider, account,
+credential and pool), the entire window, buckets and resets come from the
+computer with the latest accepted reading in the widened interval. A tie goes
+to the lowest box ID. Each fleet window adds `computer`, the source's box ID;
+its ordering is unchanged. For `"this"` the response above is unchanged.
+An invalid `computers` value (including null) is `malformed`; a fleet request
+can also be refused `fleet_unavailable` or `not_permitted`.
+
 Samples, generated through the real handler and pinned by test, are in
 `crates/astrocyte-module/test-vectors/analytics-quota-history-v2/`. Tests:
 `quota_history_buckets_raw_percent_predecessor_resets_and_credentials`,
 `quota_history_refuses_invalid_ranges_and_empty_filters`.
+
+### 4.6 `spend.share.read`
+
+This is a single-hop, read-only operation from one computer's Spending Tracker
+to another through Connected Devices. The manifest declares it as the only
+operation in the `peer-sharing/v1` share `spending-figures`, labeled
+“See this computer's spending figures for combined Analytics”. The share is
+off until the person turns it on. The route must have principal
+`reserved:callosum`, a `fed-computer:` harness and a federated scope of peer
+class `computer`. A flow or any other caller (including phone and paired-app
+routes) is refused `not_permitted` before the params are decoded.
+
+Params are a flat object: `{"v":1,"part":"<tag>",…}`. Each part is closed,
+accepts no `computers`, and refuses explicit null for optional members. An
+unknown member or wrong field type is `malformed`. An unsupported version or
+unknown part tag is `malformed` with a message starting `share_part_unsupported`.
+See the [share-read-v1 schema and request vectors](../crates/astrocyte-module/test-vectors/share-read-v1/README.md).
+
+| Part | Request fields besides `v` and `part` | Local reply |
+|---|---|---|
+| `report` | Public `spend.report` fields except `computers`, plus `now_ms`. | Report figures before plan fees, with exact list-value numerators, the fee span, plan records with applicable hand-account aliases, whole-day and row weights, non-current pool-days and fetch status. Includes `data_through_ms` when known. |
+| `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows with their last accepted sample times, `earliest_sample_ms` and `data_through_ms` when known. |
+| `runs_list` | V2 list fields except `v`, `computers` and `after`, plus `now_ms`, optional `position`, `first_revision` and `figures_only`. | Page after the optional fleet order tuple `{sort_start_ms, kind, id, computer}`, with revision, retirements and exact totals. `figures_only: true` requests figures but no rows; omission means false. `first_revision` is the baseline from the first reply. |
+| `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms`. | Local detail; a key owned by another computer is `not_found`. |
+| `multiplier_hours` | `provider`, `interval_start_ms`, `interval_end_ms`, `snapshot_at_ms`, optional `cuts_ms`. | Local slices by account, payer, provider, model and UTC hour or cut, with a unique alias login when known, exact usage and fee figures, diagnostics, slice state (`dirty`, `pending`, `clean`) and the calls' caught-up time. |
+
+`now_ms` is the asker's valuation clock; live run status still uses the callee's
+monotonic clock. For multiplier slices the callee resolves its own dated rates
+at `snapshot_at_ms`; rates are not sent in the request. Exact list-value,
+fee-weight and multiplier numerators travel as decimal strings. The callee
+does not discover or contact other computers, forward a request, or read an
+outbound catalog. A part that would exceed the frame limit refuses
+`reply_too_large`.
 
 ### Spend limits
 

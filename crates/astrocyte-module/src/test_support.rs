@@ -11,6 +11,20 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub use crate::fleet::tests::{
+    computer, roster, seed_run, Daemon as FleetDaemon, Reply as FleetReply,
+};
+
+/// Dispatch a real operation with a deterministic valuation clock for vectors.
+pub fn dispatch_at(
+    state: &crate::state::SharedState,
+    method: &str,
+    params: serde_json::Value,
+    now_ms: i64,
+) -> crate::ops::OpResult {
+    crate::ops::dispatch_with_clock(state, method, params, || now_ms)
+}
+
 /// How long a test waits for something that a healthy run does in well under
 /// a second. Long enough that load on a shared runner cannot reach it, short
 /// enough that a genuine hang fails within a minute instead of stalling the
@@ -129,7 +143,7 @@ INSERT INTO payer_meta VALUES ('schema_version','1'),('incarnation','first');
 
 /// Bind a fake daemon and publish its connection file before starting the peer
 /// thread, so client setup never races fixture publication.
-pub(crate) fn fake_daemon(
+pub fn fake_daemon(
     tag: &str,
     key_byte: u8,
     daemon_byte: u8,

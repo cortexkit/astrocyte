@@ -69,18 +69,18 @@ impl Failure {
 #[derive(Default)]
 pub(crate) struct FleetClient {
     roster: Mutex<Option<(Instant, Arc<Roster>)>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fixture: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 impl FleetClient {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_fixture(&self, path: std::path::PathBuf) {
         *self.fixture.lock().unwrap() = Some(path);
     }
 
     pub(crate) fn access(&self, state: &crate::state::SharedState) -> Option<PeerAccess> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(path) = self.fixture.lock().unwrap().clone() {
             return Some(PeerAccess::Fixture(path));
         }
