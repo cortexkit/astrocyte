@@ -71,6 +71,7 @@ struct Inner {
     projection_degraded: RwLock<Option<String>>,
     spend_last_attempt_ms: Mutex<Option<i64>>,
     multiplier_plan_refusal: Mutex<Option<String>>,
+    multiplier_reopened_days: Mutex<std::collections::BTreeSet<(String, String)>>,
     crash: tokio::sync::watch::Sender<Option<String>>,
     /// Last observed store presence per source, kept after an absent store deletes
     /// its runtime row so the change is logged only once.
@@ -369,6 +370,7 @@ impl SharedState {
             projection_degraded: RwLock::new(None),
             spend_last_attempt_ms: Mutex::new(None),
             multiplier_plan_refusal: Mutex::new(None),
+            multiplier_reopened_days: Mutex::default(),
             projection: RwLock::new(ProjectionSnapshot {
                 source_runtime: Vec::new(),
                 capacity_runtime: None,
@@ -717,6 +719,12 @@ impl SharedState {
 
     pub(crate) fn fleet_client(&self) -> &crate::fleet::FleetClient {
         &self.0.fleet_client
+    }
+
+    pub(crate) fn multiplier_reopened_days(
+        &self,
+    ) -> &Mutex<std::collections::BTreeSet<(String, String)>> {
+        &self.0.multiplier_reopened_days
     }
 
     #[cfg(any(test, feature = "test-support"))]

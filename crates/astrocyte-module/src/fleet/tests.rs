@@ -23,7 +23,7 @@ const LOCAL: &str = "dddddddddddddddddddddddddddddddd";
 const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-enum Reply {
+pub(crate) enum Reply {
     Result(Value),
     Refusal(&'static str, &'static str),
     Invalid,
@@ -38,14 +38,14 @@ impl From<ops::OpResult> for Reply {
     }
 }
 
-struct Daemon {
+pub(crate) struct Daemon {
     path: std::path::PathBuf,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
     task: Option<Background<()>>,
 }
 
 impl Daemon {
-    fn start<F, Fut>(respond: F) -> Self
+    pub(crate) fn start<F, Fut>(respond: F) -> Self
     where
         F: Fn(String, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Reply> + Send + 'static,
@@ -112,11 +112,11 @@ impl Daemon {
         }
     }
 
-    fn install(&self, state: &SharedState) {
+    pub(crate) fn install(&self, state: &SharedState) {
         state.fleet_client().set_fixture(self.path.clone());
     }
 
-    fn requests(&self) -> Vec<(String, Value)> {
+    pub(crate) fn requests(&self) -> Vec<(String, Value)> {
         self.requests.lock().unwrap().clone()
     }
 }
@@ -128,12 +128,18 @@ impl Drop for Daemon {
     }
 }
 
-fn computer(id: &str, fingerprint: &str, name: Value, shared: bool, reachable: bool) -> Value {
+pub(crate) fn computer(
+    id: &str,
+    fingerprint: &str,
+    name: Value,
+    shared: bool,
+    reachable: bool,
+) -> Value {
     json!({"box_id": id, "fingerprint": fingerprint, "name": name, "reachable": reachable,
         "modules": if shared {vec!["astrocyte"]} else {vec!["insula"]}})
 }
 
-fn roster(computers: Vec<Value>) -> Reply {
+pub(crate) fn roster(computers: Vec<Value>) -> Reply {
     Reply::Result(json!({"version":"1", "computers":computers}))
 }
 

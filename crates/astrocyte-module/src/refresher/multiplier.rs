@@ -3,12 +3,17 @@
 use super::*;
 use astrocyte_core::catalog_client::CatalogCallError;
 use astrocyte_core::multiplier::{
+    fleet::MultiplierHoursRequest,
     pools,
     provider_day::{self, ProviderDay},
 };
 use fusiform_protocol::{PlanPricesRequest, PlanPricesResponse};
 use std::collections::BTreeSet;
 use std::time::Instant;
+
+#[path = "fleet_multiplier.rs"]
+mod fleet_multiplier;
+use fleet_multiplier::{Batch, Peer};
 
 pub(super) const DAY_MS: i64 = 86_400_000;
 /// Each observation covers the seven UTC days that end at the day boundary.
@@ -277,10 +282,18 @@ impl MultiplierStage {
         let Some((_, oldest_day)) = days.first() else {
             return;
         };
+        let reopened = std::mem::take(&mut *state.multiplier_reopened_days().lock().unwrap());
         self.recorded.retain(|(_, day)| day >= oldest_day);
+        for key in reopened {
+            self.recorded.remove(&key);
+        }
         self.failure_logged
             .retain(|(_, day, _)| day.as_ref().is_none_or(|day| day >= oldest_day));
-        for (end_ms, day) in days {
+        // Gather all measurable provider-days before opening a peer route, so
+        // every computer spends just one deadline window on the whole tick.
+        let mut queued = Vec::new();
+        let mut peer = None;
+        'days: for (end_ms, day) in days {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
@@ -337,7 +350,7 @@ impl MultiplierStage {
                     }
                 };
                 let mut blocked = false;
-                let outcome = record_multiplier_day(
+                let inputs = prepare_multiplier_day(
                     state,
                     |request| {
                         read_plan_prices(self.plan_prices.as_deref(), request, |error| {
@@ -352,39 +365,128 @@ impl MultiplierStage {
                     provider_day,
                     now_ms,
                     mode,
+                );
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if blocked {
+                    break 'days;
+                }
+                let inputs = match inputs {
+                    Ok(inputs) => inputs,
+                    Err(error) => {
+                        self.handle_day_error(provider_day, now_ms, mode, catalog_pending, error);
+                        continue;
+                    }
+                };
+                if inputs.request.is_some()
+                    && peer.get_or_insert_with(|| Peer::new(state)).is_some()
+                {
+                    queued.push((recorded_key, end_ms, mode, inputs));
+                    continue;
+                }
+                self.finish_day(
+                    state,
+                    (provider_day, mode, inputs),
+                    now_ms,
+                    &Batch::Local,
                     catalog_pending,
                     stop,
                 );
-                if blocked {
-                    return;
+            }
+        }
+        let Some(Some(peer)) = peer else { return };
+        let requests = queued
+            .iter()
+            .filter_map(|(_, _, _, inputs)| inputs.request.clone())
+            .collect();
+        let batch = match peer.fetch(state, requests, stop) {
+            Ok(batch) => batch,
+            Err(error) => {
+                tracing::warn!(target: "multiplier", code = %error.code, message = %error.message, "fleet multiplier inputs could not be read");
+                return;
+            }
+        };
+        for ((provider, day), end_ms, mode, inputs) in queued {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let day = ProviderDay {
+                provider: &provider,
+                day: &day,
+                interval_start_ms: end_ms - MULTIPLIER_INTERVAL_MS,
+                interval_end_ms: end_ms,
+            };
+            self.finish_day(
+                state,
+                (day, mode, inputs),
+                now_ms,
+                &batch,
+                catalog_pending,
+                stop,
+            );
+        }
+    }
+
+    fn finish_day(
+        &mut self,
+        state: &SharedState,
+        (day, mode, inputs): (ProviderDay<'_>, DayMode, DayInputs),
+        now_ms: i64,
+        batch: &Batch,
+        catalog_pending: bool,
+        stop: &AtomicBool,
+    ) {
+        let calculation = match calculate_multiplier_day(state, inputs, now_ms, mode, batch) {
+            Ok(calculation) => calculation,
+            Err(error) => {
+                self.handle_day_error(day, now_ms, mode, catalog_pending, error);
+                return;
+            }
+        };
+        match record_multiplier_day(state, day, now_ms, mode, calculation, stop) {
+            Ok(DailyOutcome::Stopped | DailyOutcome::Deferred) => {}
+            Ok(DailyOutcome::Recorded(observations)) => {
+                if observations.iter().all(|row| row.source_backlog.is_empty()) {
+                    self.recorded.insert((day.provider.into(), day.day.into()));
                 }
-                match outcome {
-                    Ok(DailyOutcome::Stopped) => return,
-                    Ok(DailyOutcome::Deferred) => continue,
-                    Ok(DailyOutcome::Recorded(observations)) => {
-                        if observations.iter().all(|row| row.source_backlog.is_empty()) {
-                            self.recorded.insert(recorded_key);
-                        }
-                        for observation in observations {
-                            tracing::info!(
-                                target: "multiplier",
-                                quota_provider,
-                                %day,
-                                pool_key = observation.window_pool_key,
-                                multiplier = ?observation.multiplier,
-                                fee_multiplier = ?observation.fee_multiplier,
-                                delta_percent = observation.delta_percent,
-                                api_nanos = observation.api_nanos,
-                                subscription_nanos = observation.subscription_nanos,
-                                "multiplier observation recorded"
-                            );
-                        }
-                    }
-                    Err(failure) => {
-                        self.log_failure(&quota_provider, &day, failure);
-                    }
+                for observation in observations {
+                    tracing::info!(
+                        target: "multiplier",
+                        quota_provider = day.provider,
+                        day = day.day,
+                        pool_key = observation.window_pool_key,
+                        multiplier = ?observation.multiplier,
+                        fee_multiplier = ?observation.fee_multiplier,
+                        delta_percent = observation.delta_percent,
+                        api_nanos = observation.api_nanos,
+                        subscription_nanos = observation.subscription_nanos,
+                        "multiplier observation recorded"
+                    );
                 }
             }
+            Err(failure) => {
+                self.log_failure(day.provider, day.day, failure);
+            }
+        }
+    }
+
+    fn handle_day_error(
+        &mut self,
+        day: ProviderDay<'_>,
+        snapshot_at_ms: i64,
+        mode: DayMode,
+        catalog_pending: bool,
+        error: DayError,
+    ) {
+        let waiting = match error.code.as_str() {
+            "catalog_unavailable" => catalog_pending,
+            "source_reads_pending" => matches!(mode, DayMode::SourceRepair),
+            "vault_plans_pending" => snapshot_at_ms < mode.catch_up_deadline(day.interval_end_ms),
+            _ => false,
+        };
+        if !waiting {
+            self.log_failure(day.provider, day.day, error.into());
         }
     }
 
@@ -468,13 +570,26 @@ fn multiplier_stale_sources(
     if matches!(mode, DayMode::SourceRepair) {
         sources.extend(
             day.missing_backlog_sources(conn)
-                .map_err(multiplier_refusal)?,
+                .map_err(multiplier_refusal)?
+                .into_iter()
+                // Only local ingest sources are tracked in the runtime table.
+                .filter(|source| !source.starts_with("computer:")),
         );
         sources.sort_unstable();
     }
+    wait_for_sources(&sources, snapshot_at_ms, mode, day.interval_end_ms)?;
+    Ok(sources)
+}
+
+fn wait_for_sources(
+    sources: &[String],
+    snapshot_at_ms: i64,
+    mode: DayMode,
+    interval_end_ms: i64,
+) -> Result<(), (String, String)> {
     if !sources.is_empty()
         && (matches!(mode, DayMode::SourceRepair)
-            || snapshot_at_ms < mode.catch_up_deadline(day.interval_end_ms))
+            || snapshot_at_ms < mode.catch_up_deadline(interval_end_ms))
     {
         return Err((
             "source_reads_pending".into(),
@@ -484,7 +599,7 @@ fn multiplier_stale_sources(
             ),
         ));
     }
-    Ok(sources)
+    Ok(())
 }
 
 fn disclose_stale_sources(
@@ -631,33 +746,12 @@ enum DailyOutcome {
 
 fn record_multiplier_day(
     state: &SharedState,
-    plan_prices: impl FnOnce(PlanPricesRequest) -> Result<PlanPricesResponse, DayError>,
     day: ProviderDay<'_>,
     snapshot_at_ms: i64,
     mode: DayMode,
-    catalog_pending: bool,
+    (version, observations): DayCalculation,
     stop: &AtomicBool,
 ) -> Result<DailyOutcome, DayFailure> {
-    let (version, observations) =
-        match compute_multiplier_day_with(state, plan_prices, day, snapshot_at_ms, mode) {
-            Ok(calculation) => calculation,
-            Err(error) if catalog_pending && error.code == "catalog_unavailable" => {
-                return Ok(DailyOutcome::Deferred);
-            }
-            Err(error)
-                if matches!(mode, DayMode::SourceRepair)
-                    && error.code == "source_reads_pending" =>
-            {
-                return Ok(DailyOutcome::Deferred);
-            }
-            Err(error)
-                if error.code == "vault_plans_pending"
-                    && snapshot_at_ms < mode.catch_up_deadline(day.interval_end_ms) =>
-            {
-                return Ok(DailyOutcome::Deferred);
-            }
-            Err(error) => return Err(error.into()),
-        };
     // A plan-price or catalog read may finish after shutdown starts. Leave the
     // complete day for the next refresher instead of committing part of it.
     if stop.load(Ordering::Relaxed) {
@@ -751,6 +845,7 @@ thread_local! {
     static DAY_CAPTURE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
 fn compute_multiplier_day(
     state: &SharedState,
     plan_prices: Option<&dyn PlanPriceSource>,
@@ -758,24 +853,31 @@ fn compute_multiplier_day(
     snapshot_at_ms: i64,
     mode: DayMode,
 ) -> Result<DayCalculation, DayError> {
-    compute_multiplier_day_with(
+    let inputs = prepare_multiplier_day(
         state,
         |request| read_plan_prices(plan_prices, request, |_| {}),
         day,
         snapshot_at_ms,
         mode,
-    )
+    )?;
+    calculate_multiplier_day(state, inputs, snapshot_at_ms, mode, &Batch::Local)
 }
 
-/// Capture the whole provider day before asking the catalog for plan prices and
-/// model rates. All pools use the same quota readings, plans and usage records.
-fn compute_multiplier_day_with(
+struct DayInputs {
+    version: provider_day::ProviderDayVersion,
+    local: Option<(pools::PoolDayCapture, PlanPricesResponse, Vec<String>)>,
+    request: Option<MultiplierHoursRequest>,
+}
+
+/// Capture the whole provider day, then use served plan prices and pool lists
+/// to tell which days can actually use a remote contribution.
+fn prepare_multiplier_day(
     state: &SharedState,
     plan_prices: impl FnOnce(PlanPricesRequest) -> Result<PlanPricesResponse, DayError>,
     day: ProviderDay<'_>,
     snapshot_at_ms: i64,
     mode: DayMode,
-) -> Result<DayCalculation, DayError> {
+) -> Result<DayInputs, DayError> {
     let (version, capture, stale_sources) = state
         .with_read_op(|conn| {
             let readiness = multiplier_stale_sources(conn, day, snapshot_at_ms, mode);
@@ -842,16 +944,56 @@ fn compute_multiplier_day_with(
         })
         .map_err(DayError::from)?;
     let Some(capture) = capture else {
-        return Ok((version, Vec::new()));
+        return Ok(DayInputs {
+            version,
+            local: None,
+            request: None,
+        });
     };
     let served = plan_prices(PlanPricesRequest {
         provider_id: None,
         at_ms: Some(day.interval_end_ms),
     })?;
     let planned = pools::plan_pools(&capture.readings, &served.quota_pools);
+    // If even a repair no longer has a measurable pool, replace obsolete
+    // heads from local facts rather than asking peers for unused figures.
+    let request = planned
+        .iter()
+        .any(fleet_multiplier::measurable)
+        .then(|| capture.readings.multiplier_hours_request(snapshot_at_ms));
+    Ok(DayInputs {
+        version,
+        local: Some((capture, served, stale_sources)),
+        request,
+    })
+}
+
+fn calculate_multiplier_day(
+    state: &SharedState,
+    inputs: DayInputs,
+    snapshot_at_ms: i64,
+    mode: DayMode,
+    batch: &Batch,
+) -> Result<DayCalculation, DayError> {
+    let DayInputs {
+        version,
+        local,
+        request,
+    } = inputs;
+    let Some((capture, served, stale_sources)) = local else {
+        return Ok((version, Vec::new()));
+    };
+    let (remote, missing) = batch.inputs(request.as_ref(), mode)?;
+    let planned = pools::plan_pools(&capture.readings, &served.quota_pools);
     let models = capture.models_for_pools(&planned);
-    let subset_models = capture.models_for_subsets(&planned);
-    let (identities, rates) = if models.is_empty() {
+    let mut subset_models = capture.models_for_subsets(&planned);
+    if planned.iter().any(|pool| {
+        fleet_multiplier::measurable(pool)
+            && matches!(pool.coverage(), Some(pools::PoolCoverage::Subset(_)))
+    }) {
+        subset_models.extend(remote.iter().flat_map(|reply| reply.models()));
+    }
+    let (identities, rates) = if models.is_empty() && subset_models.is_empty() {
         (
             pools::PoolModelIdentities::default(),
             multiplier::ResolvedRates {
@@ -886,30 +1028,44 @@ fn compute_multiplier_day_with(
                     .map_err(DayError::from)?,
             )
         } else {
-            resolve(&models)?
+            subset_models.extend(models);
+            resolve(&subset_models)?
         }
     };
-    let mut observations = pools::compute_pool_observations(
+    let mut observations = fleet_multiplier::assemble(
         &capture,
         &planned,
         &rates,
         &identities,
         &served,
         snapshot_at_ms,
+        remote,
     )
     .map_err(multiplier_refusal)
     .map_err(DayError::from)?;
+    let combined_sources = (!missing.is_empty()).then(|| {
+        let mut sources = stale_sources.clone();
+        sources.extend_from_slice(missing);
+        sources.sort_unstable();
+        sources.dedup();
+        sources
+    });
     for (row, pool) in observations.iter_mut().zip(&planned) {
         if pool.coverage().is_some() {
-            disclose_stale_sources(row, &stale_sources, pool.diagnostic.is_none());
+            let sources = if fleet_multiplier::measurable(pool) {
+                combined_sources.as_deref().unwrap_or(&stale_sources)
+            } else {
+                &stale_sources
+            };
+            disclose_stale_sources(row, sources, pool.diagnostic.is_none());
         }
     }
     Ok((version, observations))
 }
 
-/// Recompute the same seven-day interval as the daily stage. Fusiform's
-/// plan-price and catalog reads all finish before the write transaction; a refusal leaves all requested days
-/// unchanged. Only chains with a stored pool scope are reconciled.
+/// Recompute the same seven-day interval as the daily stage. Peer and catalog
+/// reads finish before the write transaction; a refusal leaves all requested
+/// days unchanged. Only chains with a stored pool scope are reconciled.
 pub(crate) fn recompute_multiplier_day(
     state: &SharedState,
     plan_prices: Option<&dyn PlanPriceSource>,
@@ -924,7 +1080,17 @@ pub(crate) fn recompute_multiplier_day(
         )
     })?;
     provider_day::check_complete(interval_end_ms, now_ms).map_err(multiplier_refusal)?;
-    let attempt = || recompute_completed_day(state, plan_prices, request, now_ms, interval_end_ms);
+    let mut batch = None;
+    let mut attempt = || {
+        recompute_completed_day(
+            state,
+            plan_prices,
+            request,
+            now_ms,
+            interval_end_ms,
+            &mut batch,
+        )
+    };
     let reply = match attempt() {
         Err((code, _)) if code == "provider_day_changed" => attempt(),
         result => result,
@@ -939,6 +1105,7 @@ fn recompute_completed_day(
     request: &multiplier::MultiplierRecomputeRequest,
     now_ms: i64,
     interval_end_ms: i64,
+    batch: &mut Option<Batch>,
 ) -> Result<serde_json::Value, (String, String)> {
     let day = &request.observation_day;
     let interval_start_ms = interval_end_ms - MULTIPLIER_INTERVAL_MS;
@@ -962,7 +1129,7 @@ fn recompute_completed_day(
             "no quota provider has readings or a recorded day in range".into(),
         ));
     }
-    let mut calculations = Vec::new();
+    let mut prepared = Vec::new();
     for provider in &quota_providers {
         let day = ProviderDay {
             provider,
@@ -970,12 +1137,46 @@ fn recompute_completed_day(
             interval_start_ms,
             interval_end_ms,
         };
+        let inputs = prepare_multiplier_day(
+            state,
+            |request| read_plan_prices(plan_prices, request, |_| {}),
+            day,
+            now_ms,
+            DayMode::Recompute,
+        )
+        .map_err(|error| (error.code, error.message))?;
+        prepared.push((day, inputs));
+    }
+    let batch = match batch {
+        Some(batch) => batch,
+        None => batch.insert(match Peer::new(state) {
+            Some(peer) => {
+                let requests = prepared
+                    .iter()
+                    .filter_map(|(_, inputs)| inputs.request.clone())
+                    .collect();
+                peer.fetch(state, requests, &AtomicBool::new(false))
+                    .map_err(|error| (error.code, error.message))?
+            }
+            None => Batch::Local,
+        }),
+    };
+    let mut calculations = Vec::new();
+    let mut reopened = Vec::new();
+    for (day, inputs) in prepared {
         let (version, rows) =
-            compute_multiplier_day(state, plan_prices, day, now_ms, DayMode::Recompute)
+            calculate_multiplier_day(state, inputs, now_ms, DayMode::Recompute, batch)
                 .map_err(|error| (error.code, error.message))?;
+        if rows.iter().any(|row| {
+            row.source_backlog
+                .iter()
+                .any(|source| source.starts_with("computer:"))
+        }) {
+            reopened.push((day.provider.into(), day.day.into()));
+        }
         calculations.push((day, version, rows));
     }
-    state.ordered_op_write(|tx| {
+    let reply = state.ordered_op_write(|tx| {
         let mut recomputed = Vec::new();
         for (day, version, rows) in &calculations {
             let appended = day
@@ -993,7 +1194,15 @@ fn recompute_completed_day(
             recomputed.extend(appended);
         }
         Ok((serde_json::json!({ "recomputed": recomputed }), true))
-    })
+    })?;
+    if !reopened.is_empty() {
+        state
+            .multiplier_reopened_days()
+            .lock()
+            .unwrap()
+            .extend(reopened);
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -1016,6 +1225,559 @@ mod multiplier_stage_tests {
     use serde_json::json;
 
     use super::*;
+
+    mod fleet_multiplier_tests {
+        use super::*;
+        use crate::fleet::tests::{computer, roster, Daemon, Reply};
+        use serde_json::Value;
+        use std::sync::Mutex;
+
+        const LOCAL: &str = "dddddddddddddddddddddddddddddddd";
+        const REMOTE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const DEADLINE: i64 = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
+
+        #[derive(Clone, Copy)]
+        enum RemoteState {
+            Offline,
+            Pending,
+            Clean,
+            Transient,
+            Disabled,
+        }
+
+        fn attest(state: &SharedState) {
+            state.identify_budget_computer(Some(LOCAL.parse().unwrap()));
+        }
+
+        fn direct_state() -> SharedState {
+            // In-memory migrations omit the store framework's metadata. The
+            // pool reader needs the migration timestamp for fixture samples.
+            let state = state::test_state();
+            state.ordered_write(|tx| {
+                tx.execute_batch("CREATE TABLE cortexkit_schema_version(namespace TEXT, version INTEGER, applied_at_unix INTEGER);
+                                  INSERT INTO cortexkit_schema_version VALUES ('astrocyte',68,0)").unwrap();
+                Ok(((), false))
+            }).unwrap();
+            state
+        }
+
+        fn add_stable_usage(state: &SharedState) {
+            state.ordered_write(|tx| {
+                for day in 1..=7 {
+                    let id = format!("event-{day}");
+                    tx.execute("INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,provider,model,charge_basis,account_ref)
+                                VALUES (?1,'opencode',?1,?2,?2,'openai','m','subscription_included','acct')", params![id, DAY_START - day * DAY_MS]).unwrap();
+                    tx.execute("INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+                                SELECT event_key,'input','token','billed','usage.input',1000,0 FROM usage_event WHERE event_id=?1", [id]).unwrap();
+                }
+                Ok(((), true))
+            }).unwrap();
+        }
+
+        fn install_peer(
+            state: &SharedState,
+            initial: RemoteState,
+            remote: Option<SharedState>,
+        ) -> (Daemon, Arc<Mutex<RemoteState>>) {
+            let status = Arc::new(Mutex::new(initial));
+            let daemon = Daemon::start({
+                let status = status.clone();
+                move |target, request| {
+                    let status = *status.lock().unwrap();
+                    let remote = remote.clone();
+                    async move {
+                        if target == "callosum" {
+                            if request["op"] == "route.open" {
+                                return Reply::Invalid;
+                            }
+                            return match status {
+                                RemoteState::Transient => Reply::Refusal("fed_busy", "try later"),
+                                RemoteState::Disabled => {
+                                    Reply::Refusal("not_permitted", "no fleet")
+                                }
+                                _ => {
+                                    roster(vec![computer(REMOTE, "peer", Value::Null, true, true)])
+                                }
+                            };
+                        }
+                        assert_eq!(target, "fed:peer:astrocyte");
+                        if matches!(status, RemoteState::Offline) {
+                            return Reply::Refusal("fed_peer_away", "not reachable");
+                        }
+                        if request["op"] == "route.open" {
+                            return Reply::Invalid;
+                        }
+                        let params = &request["params"];
+                        assert_eq!(request["method"], "spend.share.read");
+                        assert_eq!(params["v"], 1);
+                        assert_eq!(params["part"], "multiplier_hours");
+                        assert!(params.get("rates").is_none());
+                        let end = params["interval_end_ms"].as_i64().unwrap();
+                        if matches!(status, RemoteState::Pending) {
+                            return Reply::Result(json!({"caught_up_at_ms":end - 1,"slices":[]}));
+                        }
+                        match remote {
+                            Some(state) => {
+                                crate::ops::dispatch_share_read(&state, params.clone()).into()
+                            }
+                            None => Reply::Result(json!({"caught_up_at_ms":end,"slices":[]})),
+                        }
+                    }
+                }
+            });
+            daemon.install(state);
+            (daemon, status)
+        }
+
+        fn head(state: &SharedState) -> Value {
+            day_heads(state)
+                .into_iter()
+                .find(|row| row["window_pool_key"] == "primary")
+                .unwrap()
+        }
+
+        fn assert_backlog(row: &Value, entry: &str) {
+            assert_eq!(row["source_backlog"], json!([entry]));
+            assert_eq!(row["routing_eligible"], false);
+            assert!(row["eligibility_reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("source_backlog")));
+        }
+
+        #[test]
+        fn fleet_multiplier_recompute_reopens_the_running_refresher_skip_set() {
+            let fusiform = FakeFusiform::new(false);
+            let remote = direct_state();
+            remote
+                .ordered_write(|tx| {
+                    tx.execute("DELETE FROM source_runtime", []).unwrap();
+                    Ok(((), true))
+                })
+                .unwrap();
+            add_stable_usage(&remote);
+            install_catalog(&remote, &fusiform);
+            rate_era_tick(&remote, &mut RateBackoff::default()).unwrap();
+
+            let state = direct_state();
+            attest(&state);
+            seed_usage_with(&state, false);
+            add_stable_usage(&state);
+            install_catalog(&state, &fusiform);
+            let (_daemon, status) = install_peer(&state, RemoteState::Offline, Some(remote));
+            let mut stage =
+                MultiplierStage::starting_at(Some(fusiform.clone()), DAY_START - DAY_MS);
+            stage.tick(&state, false, DEADLINE - 1);
+            assert!(day_heads(&state).is_empty());
+            stage.tick(&state, false, DEADLINE);
+            let local = head(&state);
+            assert_backlog(&local, &format!("computer:{REMOTE}"));
+            assert_eq!(local["api_nanos"], 70_000_000);
+
+            *status.lock().unwrap() = RemoteState::Clean;
+            stage.tick(&state, false, DEADLINE + 1);
+            let repaired = head(&state);
+            assert_eq!(
+                repaired["supersedes"], local["observation_id"],
+                "{:?}",
+                stage.failure_logged
+            );
+            assert_eq!(repaired["source_backlog"], json!([]));
+            assert_eq!(repaired["api_nanos"], 140_000_000);
+            assert_eq!(repaired["subscription_nanos"], local["subscription_nanos"]);
+            assert_eq!(repaired["routing_eligible"], true, "{repaired}");
+            assert!(stage.recorded.contains(&("codex".into(), DAY.into())));
+
+            *status.lock().unwrap() = RemoteState::Offline;
+            recompute(&state, &fusiform, DAY, Some("codex"), DEADLINE + 2).unwrap();
+            let reopened = head(&state);
+            assert_backlog(&reopened, &format!("computer:{REMOTE}"));
+            assert_eq!(reopened["api_nanos"], local["api_nanos"]);
+
+            *status.lock().unwrap() = RemoteState::Clean;
+            stage.tick(&state, false, DEADLINE + 3);
+            let repaired_again = head(&state);
+            assert_eq!(repaired_again["supersedes"], reopened["observation_id"]);
+            assert_eq!(repaired_again["api_nanos"], repaired["api_nanos"]);
+            assert_eq!(repaired_again["source_backlog"], json!([]));
+            assert_eq!(repaired_again["routing_eligible"], true);
+        }
+
+        #[test]
+        fn fleet_multiplier_late_start_waits_and_restart_repairs_the_persisted_backlog() {
+            let directory = tempfile::tempdir().unwrap();
+            let state = state::leased_test_state(&directory);
+            attest(&state);
+            seed_usage(&state);
+            let fusiform = FakeFusiform::new(false);
+            install_catalog(&state, &fusiform);
+            let (daemon, status) = install_peer(&state, RemoteState::Offline, None);
+            let late_start = DEADLINE + 1;
+            let late_deadline = late_start + MULTIPLIER_SOURCE_WAIT_MS;
+            let mut stage = MultiplierStage::starting_at(Some(fusiform.clone()), late_start);
+            stage.tick(&state, false, late_deadline - 1);
+            assert!(day_heads(&state).is_empty());
+            stage.tick(&state, false, late_deadline);
+            let local = head(&state);
+            assert_backlog(&local, &format!("computer:{REMOTE}"));
+            assert_eq!(local["api_nanos"], 10_000_000);
+
+            drop(state);
+            let restarted = state::leased_test_state(&directory);
+            attest(&restarted);
+            install_catalog(&restarted, &fusiform);
+            daemon.install(&restarted);
+            *status.lock().unwrap() = RemoteState::Clean;
+            MultiplierStage::starting_at(Some(fusiform), late_deadline + 1).tick(
+                &restarted,
+                false,
+                late_deadline + 1,
+            );
+            let repaired = head(&restarted);
+            assert_eq!(repaired["supersedes"], local["observation_id"]);
+            assert_eq!(repaired["source_backlog"], json!([]));
+            assert_eq!(repaired["api_nanos"], local["api_nanos"]);
+        }
+
+        #[test]
+        fn fleet_multiplier_repeated_transient_discovery_does_not_append_repairs() {
+            let state = direct_state();
+            attest(&state);
+            seed_usage(&state);
+            let fusiform = FakeFusiform::new(false);
+            install_catalog(&state, &fusiform);
+            let (daemon, status) = install_peer(&state, RemoteState::Transient, None);
+            let mut stage = MultiplierStage::new(Some(fusiform.clone()));
+            stage.tick(&state, false, DEADLINE - 1);
+            assert!(day_heads(&state).is_empty());
+            stage.tick(&state, false, DEADLINE);
+            let local = head(&state);
+            assert_backlog(&local, "computer:discovery");
+            let all = all_rows(&state);
+            for now in [DEADLINE + 1, DEADLINE + 2] {
+                stage.tick(&state, false, now);
+                assert_eq!(all_rows(&state), all);
+            }
+            assert_eq!(
+                daemon.requests().len(),
+                4,
+                "each transient is retried once per tick"
+            );
+            *status.lock().unwrap() = RemoteState::Clean;
+            stage.tick(&state, false, DEADLINE + 3);
+            let repaired = head(&state);
+            assert_eq!(repaired["supersedes"], local["observation_id"]);
+            assert_eq!(repaired["source_backlog"], json!([]));
+        }
+
+        #[test]
+        fn fleet_multiplier_unattested_and_no_fleet_both_measure_locally() {
+            for attested in [false, true] {
+                let state = direct_state();
+                if attested {
+                    attest(&state);
+                }
+                seed_usage(&state);
+                let fusiform = FakeFusiform::new(false);
+                install_catalog(&state, &fusiform);
+                let (daemon, _) = install_peer(&state, RemoteState::Disabled, None);
+                let mut stage = MultiplierStage::new(Some(fusiform.clone()));
+                stage.tick(&state, false, NOW);
+                let local = head(&state);
+                assert_eq!(local["source_backlog"], json!([]));
+                assert_eq!(local["api_nanos"], 10_000_000);
+                assert_eq!(daemon.requests().len(), usize::from(attested));
+                recompute(&state, &fusiform, DAY, None, NOW + 1).unwrap();
+                let recomputed = head(&state);
+                assert_eq!(recomputed["supersedes"], local["observation_id"]);
+                assert_eq!(recomputed["source_backlog"], json!([]));
+                assert_eq!(recomputed["api_nanos"], local["api_nanos"]);
+                assert_eq!(daemon.requests().len(), 2 * usize::from(attested));
+            }
+        }
+
+        #[test]
+        fn fleet_multiplier_pending_computer_blocks_recompute_until_the_deadline() {
+            let state = direct_state();
+            attest(&state);
+            seed_usage(&state);
+            let fusiform = FakeFusiform::new(false);
+            install_catalog(&state, &fusiform);
+            let (_daemon, _) = install_peer(&state, RemoteState::Pending, None);
+            let error = recompute(&state, &fusiform, DAY, Some("codex"), DEADLINE - 1).unwrap_err();
+            assert_eq!(error.0, "source_reads_pending");
+            assert!(error.1.contains(&format!("computer:{REMOTE}")));
+            assert!(all_rows(&state).is_empty());
+            assert!(recorded_provider_days(&state).is_empty());
+            recompute(&state, &fusiform, DAY, Some("codex"), DEADLINE).unwrap();
+            let local = head(&state);
+            assert_backlog(&local, &format!("computer:{REMOTE}"));
+            assert_eq!(local["api_nanos"], 10_000_000);
+        }
+
+        #[test]
+        fn fleet_multiplier_only_measurable_heads_use_remote_inputs() {
+            let state = direct_state();
+            attest(&state);
+            seed_usage(&state);
+            add_pool(&state, "extra:7:unknown", None, Some(10080));
+            let fusiform = FakeFusiform::new(false);
+            install_catalog(&state, &fusiform);
+            let (daemon, _) = install_peer(&state, RemoteState::Offline, None);
+            let mut stage = MultiplierStage::new(Some(fusiform.clone()));
+            stage.tick(&state, false, DEADLINE);
+            let heads = day_heads(&state);
+            assert_eq!(heads.len(), 2);
+            let measured = head(&state);
+            assert_backlog(&measured, &format!("computer:{REMOTE}"));
+            let diagnostic = heads
+                .iter()
+                .find(|row| row["pool_id"] == "unknown")
+                .unwrap();
+            assert_eq!(diagnostic["source_backlog"], json!([]));
+            assert_eq!(diagnostic["eligibility_reasons"], json!(["scope_unstated"]));
+            assert_eq!(
+                daemon.requests().len(),
+                1,
+                "one discovery for the mixed day"
+            );
+
+            // An equal-duration all-model pool ties with the previously
+            // measurable one. A repair can now replace both from local facts.
+            add_pool(&state, "extra:3:tie", Some("all"), Some(10080));
+            let marker = daemon.requests().len();
+            stage.tick(&state, false, DEADLINE + 1);
+            assert_eq!(daemon.requests().len(), marker);
+            let repaired = head(&state);
+            assert_eq!(repaired["supersedes"], measured["observation_id"]);
+            assert_eq!(repaired["source_backlog"], json!([]));
+            assert_eq!(repaired["eligibility_reasons"], json!(["window_tie"]));
+
+            // A cold diagnostic-only drain must never even discover peers.
+            let cold = direct_state();
+            attest(&cold);
+            seed_usage(&cold);
+            add_pool(&cold, "extra:3:tie", Some("all"), Some(10080));
+            install_catalog(&cold, &fusiform);
+            daemon.install(&cold);
+            MultiplierStage::new(Some(fusiform)).tick(&cold, false, DEADLINE);
+            assert_eq!(daemon.requests().len(), marker);
+            assert_eq!(head(&cold)["eligibility_reasons"], json!(["window_tie"]));
+        }
+
+        #[test]
+        fn fleet_multiplier_recompute_retry_pins_providers_and_cuts() {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Change {
+                MarkerOnly,
+                NewCut,
+                NewProvider,
+            }
+            fn change_plan(tx: &Transaction<'_>, at_ms: i64, tier: &str) {
+                assert!(astrocyte_core::vault_plan::append_in_tx(
+                    tx,
+                    &astrocyte_core::vault_plan::VaultPlan {
+                        credential_id: "fixture:acct".into(),
+                        provider: Some("openai".into()),
+                        account_id: Some("acct".into()),
+                        person_id: None,
+                        plan_tier: Some(tier.into()),
+                        plan_key: Some(format!("openai/{tier}")),
+                        source: "detected".into(),
+                        effective_from_ms: at_ms,
+                        observed_at_ms: at_ms,
+                    }
+                )
+                .unwrap());
+            }
+            let first_cut = DAY_START - 2 * DAY_MS + 123;
+            for change in [Change::MarkerOnly, Change::NewCut, Change::NewProvider] {
+                let state = direct_state();
+                attest(&state);
+                seed_usage(&state);
+                let fusiform = FakeFusiform::new(false);
+                install_catalog(&state, &fusiform);
+                state
+                    .ordered_write(|tx| {
+                        change_plan(tx, first_cut, "pro_100");
+                        Ok(((), true))
+                    })
+                    .unwrap();
+                let daemon = Daemon::start({
+                    let state = state.clone();
+                    let first = Arc::new(AtomicBool::new(true));
+                    move |target, request| {
+                        let state = state.clone();
+                        let first = first.clone();
+                        async move {
+                            if request["op"] == "route.open" {
+                                return Reply::Invalid;
+                            }
+                            if target == "callosum" {
+                                return roster(vec![computer(
+                                    REMOTE,
+                                    "peer",
+                                    Value::Null,
+                                    true,
+                                    true,
+                                )]);
+                            }
+                            if first.swap(false, Ordering::SeqCst) {
+                                // This takes the in-memory store's one connection;
+                                // a fleet wait holding a reader would deadlock it.
+                                state.ordered_write(|tx| {
+                                    let day = ProviderDay { provider: "codex", day: DAY, interval_start_ms: DAY_START - MULTIPLIER_INTERVAL_MS, interval_end_ms: DAY_START };
+                                    assert!(day.record(tx, NOW, &[]).unwrap());
+                                    match change {
+                                        Change::MarkerOnly => {}
+                                        Change::NewCut => change_plan(tx, first_cut + DAY_MS, "pro_20x"),
+                                        Change::NewProvider => {
+                                            tx.execute("INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at,model_scope,api_provider)
+                                                        SELECT 'second',account_ref,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at,model_scope,api_provider FROM window_sample", []).unwrap();
+                                        }
+                                    }
+                                    Ok(((), true))
+                                }).unwrap();
+                            }
+                            Reply::Result(json!({"caught_up_at_ms":DAY_START,"slices":[]}))
+                        }
+                    }
+                });
+                daemon.install(&state);
+                let result = recompute(&state, &fusiform, DAY, None, NOW);
+                if change == Change::MarkerOnly {
+                    assert!(!result.unwrap()["recomputed"].as_array().unwrap().is_empty());
+                    assert!(!all_rows(&state).is_empty());
+                } else {
+                    assert_eq!(result.unwrap_err().0, "provider_day_changed");
+                    assert!(all_rows(&state).is_empty());
+                }
+                assert_eq!(
+                    recorded_provider_days(&state),
+                    [("codex".into(), DAY.into(), NOW)]
+                );
+                let requests = daemon.requests();
+                assert_eq!(
+                    requests.len(),
+                    2,
+                    "one discovery and one remote fetch even on retry"
+                );
+                assert_eq!(
+                    requests[1].1["params"],
+                    json!({
+                        "v":1, "part":"multiplier_hours", "provider":"codex",
+                        "interval_start_ms":DAY_START - MULTIPLIER_INTERVAL_MS,
+                        "interval_end_ms":DAY_START, "snapshot_at_ms":NOW, "cuts_ms":[first_cut]
+                    })
+                );
+            }
+        }
+
+        #[test]
+        fn fleet_multiplier_timeout_covers_the_tick_and_does_not_hold_other_peers() {
+            const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let state = direct_state();
+            attest(&state);
+            seed_usage(&state);
+            let fusiform = FakeFusiform::new(false);
+            install_catalog(&state, &fusiform);
+            let (entered, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+            let slow_entered = Arc::new(tokio::sync::Notify::new());
+            let fast_first = Arc::new(AtomicBool::new(true));
+            let daemon = Daemon::start(move |target, request| {
+                let slow_entered = slow_entered.clone();
+                let entered = entered.clone();
+                let fast_first = fast_first.clone();
+                async move {
+                    if request["op"] == "route.open" {
+                        entered.send(target.clone()).unwrap();
+                        return Reply::Invalid;
+                    }
+                    if target == "callosum" {
+                        return roster(vec![
+                            computer(REMOTE, "slow", Value::Null, true, true),
+                            computer(OTHER, "fast", Value::Null, true, true),
+                        ]);
+                    }
+                    if target == "fed:slow:astrocyte" {
+                        slow_entered.notify_one();
+                        return std::future::pending().await;
+                    }
+                    assert_eq!(target, "fed:fast:astrocyte");
+                    if fast_first.swap(false, Ordering::SeqCst) {
+                        slow_entered.notified().await;
+                    }
+                    Reply::Result(json!({"caught_up_at_ms":DAY_START,"slices":[]}))
+                }
+            });
+            daemon.install(&state);
+            MultiplierStage::new(Some(fusiform)).tick(&state, false, DEADLINE);
+            let requests = daemon.requests();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|(target, _)| target == "fed:slow:astrocyte")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|(target, _)| target == "fed:fast:astrocyte")
+                    .count(),
+                7
+            );
+            let opens: Vec<_> = std::iter::from_fn(|| waiting.try_recv().ok()).collect();
+            assert_eq!(
+                opens
+                    .iter()
+                    .filter(|target| *target == "fed:slow:astrocyte")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                opens
+                    .iter()
+                    .filter(|target| *target == "fed:fast:astrocyte")
+                    .count(),
+                1
+            );
+            assert_backlog(&head(&state), &format!("computer:{REMOTE}"));
+        }
+
+        #[test]
+        fn fleet_multiplier_stop_cancels_the_batch_before_any_day_is_written() {
+            let state = direct_state();
+            attest(&state);
+            seed_usage(&state);
+            let fusiform = FakeFusiform::new(false);
+            install_catalog(&state, &fusiform);
+            let stop = Arc::new(AtomicBool::new(false));
+            let daemon = Daemon::start({
+                let stop = stop.clone();
+                move |target, request| {
+                    let stop = stop.clone();
+                    async move {
+                        if request["op"] == "route.open" {
+                            return Reply::Invalid;
+                        }
+                        if target == "callosum" {
+                            return roster(vec![computer(REMOTE, "peer", Value::Null, true, true)]);
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                        std::future::pending().await
+                    }
+                }
+            });
+            daemon.install(&state);
+            let mut stage = MultiplierStage::new(Some(fusiform));
+            stage.tick_until_stopped(&state, false, DEADLINE, &stop);
+            assert!(stop.load(Ordering::Relaxed));
+            assert_eq!(daemon.requests().len(), 2);
+            assert!(all_rows(&state).is_empty());
+            assert!(recorded_provider_days(&state).is_empty());
+        }
+    }
 
     /// 2024-10-04T00:00Z plus an hour: the first tick of that UTC day.
     const DAY_START: i64 = 20_000 * DAY_MS;

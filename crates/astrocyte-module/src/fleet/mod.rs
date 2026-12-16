@@ -5,7 +5,7 @@ mod reads;
 pub(crate) mod roster;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use client::FleetClient;
 pub(crate) use reads::dispatch;
