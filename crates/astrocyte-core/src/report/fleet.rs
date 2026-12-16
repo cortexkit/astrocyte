@@ -1,5 +1,6 @@
 //! Local report parts and the asker's merge. These reads use only their caller's
-//! snapshot; participation and remote calls are managed by the serving module.
+//! snapshot. Calling other computers and recording which ones took part belong
+//! to `astrocyte-module` (its `fleet` module).
 
 use super::*;
 pub(in crate::report) use crate::fleet_runs::ExactListValue;
@@ -1433,7 +1434,8 @@ mod tests {
         for computer in [&mut a, &mut b] {
             crate::rate_era::publish(computer, &view, 1).unwrap();
             record_call(computer, "call", Some(1));
-            // A dirty summary drives the reader's live reduction with the loaded rates.
+            // No summary hour is built for this call, so the read values it from
+            // the loaded rates rather than from a published summary.
         }
         for grouping in [&["provider"][..], &["alfonso"][..]] {
             let req = request("day", grouping);

@@ -115,7 +115,8 @@ type SeriesKey<'a> = (&'a str, bool, Option<&'a str>, Option<&'a str>, &'a str);
 
 impl Window {
     fn key(&self) -> SeriesKey<'_> {
-        // Today's order puts account-backed series before account-less ones.
+        // Account-backed series sort before account-less ones (`account.is_none()`
+        // is the second key), the same order `quota_history` uses on one computer.
         (
             &self.quota_provider,
             self.account.is_none(),
@@ -242,8 +243,9 @@ mod tests {
             from_percent: 100.0,
             to_percent: 0.0,
         });
-        // A's later stale reading (not accepted) is absent from both its
-        // buckets and last_accepted_ms; its provider-wide freshness is newer.
+        // Computer "a" reports a newer `data_through_ms` (800) than "b" (95), but
+        // its last accepted reading for this series is older (90 against 95), so
+        // "b"'s whole series wins.
         let mut winner = window(Some("account-1"), "sign-in", 95, 10.0);
         winner.window.resets.push(Reset {
             at_ms: 95,

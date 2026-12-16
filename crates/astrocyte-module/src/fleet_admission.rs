@@ -110,7 +110,8 @@ mod tests {
     use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 
     const LOCAL_BOX: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    // The computer stamp in Callosum's published fleet-share-relay-v1 cases.
+    // The peer computer's fingerprint as Connected Devices stamps it on a
+    // relayed share route (from its `fleet-share-relay-v1` samples).
     const PEER_FINGERPRINT: &str = "d19bf3f082782c87b783fe7134698aef";
     const PEER_BOX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 

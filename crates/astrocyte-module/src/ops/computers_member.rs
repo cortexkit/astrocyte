@@ -1,4 +1,6 @@
-//! Scope selection before the existing closed public request decoders.
+//! Takes a read's optional `computers` member (`"this"` or `"fleet"`) out of its
+//! params before the public request decoders run, because those decoders refuse
+//! unknown members.
 
 use serde_json::{json, Value};
 

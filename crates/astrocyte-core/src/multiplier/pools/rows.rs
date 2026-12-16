@@ -37,7 +37,9 @@ pub fn compute_pool_observations(
 }
 
 /// Assemble pool observations from local counters and both local and remote
-/// call figures. A pending reply cannot contribute any figures or vetoes.
+/// call figures. A reply that is still pending contributes nothing: neither its
+/// calls' values nor its dirty slices, which would otherwise keep a login-hour
+/// out of the clean hours.
 /// Validate reply boundaries against the fetch request before calling this.
 pub fn compute_fleet_pool_observations(
     capture: &PoolDayCapture,

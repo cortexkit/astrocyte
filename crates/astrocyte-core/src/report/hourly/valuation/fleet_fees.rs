@@ -309,8 +309,9 @@ impl<'a> Hands<'a> {
 
     fn receiver(&self, plan: &FleetPlanRecord, reported: &[Reported<'_>]) -> Option<usize> {
         let vault = &plan.record;
-        // The coverage check decides whether the fee leaves. The existing
-        // matcher, not the coverage check, decides where the calls go.
+        // `shadowed` decides whether this vault plan's fee is dropped because a
+        // hand plan covers it. Which hand plan then takes the vault plan's calls
+        // is decided here by `match_plan`, the rule one computer already uses.
         let result = match_plan::<_, Infallible, &str, _, _>(
             vault.opening_account.as_deref(),
             Some(&vault.id.identity),
