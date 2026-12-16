@@ -25,6 +25,7 @@ fn schema_v93_preserves_vault_plan_intervals_and_is_idempotent() {
             use crate::subscription::{
                 commit_reprice_in_tx, read_reprice, resolve_reprice_without_catalog,
             };
+            crate::store::add_requested_mode_schema(conn)?;
             v92_vault_account_plan(conn)?;
             let plan = read_reprice(conn, "one").unwrap();
             let resolved = resolve_reprice_without_catalog(&plan).unwrap();

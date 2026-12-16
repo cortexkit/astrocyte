@@ -366,18 +366,24 @@ impl WaitQueue {
                     cache_split,
                     stopped_usage,
                     provider_model,
+                    requested_mode,
                 } => {
                     ready.charge_basis = basis;
                     ready.auth_selection = Some(auth);
                     ready.account_ref = account;
                     ready.budget_request_id = admission_id;
-                    // A different provider's wire model might not be a catalog id
-                    // in the transcript's provider namespace.
-                    if let Some((_, model)) = provider_model.filter(|(provider, _)| {
-                        ready.provider.as_deref() == Some(provider.as_str())
+                    if let Some((provider, model)) = provider_model {
+                        if let Some(mode) = requested_mode {
+                            // The payer states the model and namespace the speed
+                            // applies to; a host may use a local provider alias.
+                            ready.provider = Some(provider);
+                            ready.model = Some(model);
+                            ready.step_detail.requested_mode = Some(mode.as_str().into());
+                        } else if ready.provider.as_deref() == Some(provider.as_str())
                             && ready.model.as_ref().is_some_and(|model| !model.is_empty())
-                    }) {
-                        ready.model = Some(model);
+                        {
+                            ready.model = Some(model);
+                        }
                     }
                     if let Some(usage) = stopped_usage {
                         ready.measurements = usage.measurements;

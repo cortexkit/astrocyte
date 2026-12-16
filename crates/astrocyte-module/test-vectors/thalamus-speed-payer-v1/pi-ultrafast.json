@@ -1,0 +1,44 @@
+{
+  "entry": {
+    "id": "692379f9",
+    "message": {
+      "api": "openai-codex-responses",
+      "content": [
+        {
+          "text": "Synthetic speed sample.",
+          "textSignature": "{\"v\":1,\"id\":\"msg_resp_speed_sample_pi_1\"}",
+          "type": "text"
+        }
+      ],
+      "durationMs": 25,
+      "model": "gpt-6.2-sol",
+      "provider": "kit-codex",
+      "rawStopReason": "completed",
+      "responseId": "resp_speed_sample_pi_1",
+      "role": "assistant",
+      "stopReason": "stop",
+      "thinkingLevel": "off",
+      "timestamp": 1797381835643,
+      "usage": {
+        "cacheRead": 512,
+        "cacheWrite": 0,
+        "cost": {
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "totalFromProvider": false
+        },
+        "input": 1536,
+        "output": 96,
+        "reasoning": 0,
+        "totalTokens": 2144
+      }
+    },
+    "parentId": "dcf8500c",
+    "timestamp": "2026-12-16T00:43:55.670Z",
+    "type": "message"
+  },
+  "session": "01a27c4e-4468-71a5-b3e2-f9a8b98be875"
+}

@@ -427,8 +427,9 @@ fn read_plan_in_tx(
         .query_row(
             "SELECT e.provider,e.model,e.account_ref,e.occurred_at_ms,e.charge_basis,e.currency,
                     e.pricing_generation,e.producer,e.event_key,e.media_facts,
-                    COALESCE(e.resolved_credential,e.auth_selection),broca.mode
+                    COALESCE(e.resolved_credential,e.auth_selection),COALESCE(broca.mode,r.mode)
              FROM usage_event e LEFT JOIN broca_attempt_detail broca USING(event_key)
+             LEFT JOIN event_requested_mode r USING(event_key)
              WHERE e.event_id=?1",
             [event_id],
             |row| {

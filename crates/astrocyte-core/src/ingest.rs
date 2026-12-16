@@ -202,6 +202,9 @@ pub struct StepDetail {
     pub message_id: Option<String>,
     /// Marks supplied alongside a reader's first recording, never backfilled on replay.
     pub estimated_measurements: Vec<(String, String)>,
+    /// The non-standard mode requested by the harness. Unlike diagnostic
+    /// detail, this affects pricing and is recorded only with a new call.
+    pub requested_mode: Option<String>,
 }
 
 impl StepDetail {
@@ -719,6 +722,15 @@ pub fn record_event_with_facts_in_tx(
         &request.step_detail.estimated_measurements,
     )?;
     record_step_detail(tx, &local_event_id, &request.step_detail)?;
+    if let Some(mode) =
+        crate::catalog_client::stated_mode_condition(request.step_detail.requested_mode.as_deref())
+    {
+        tx.execute(
+            "INSERT INTO event_requested_mode(event_key,mode)
+             SELECT event_key,?2 FROM usage_event WHERE event_id=?1",
+            params![local_event_id, mode],
+        )?;
+    }
     // Only new calls get a host message id: re-reading an old call must not
     // backfill the retained feed or change insert-once metadata.
     if let Some(message_id) = &request.step_detail.message_id {
@@ -2580,6 +2592,36 @@ mod tests {
             .unwrap()
         };
         assert_eq!(payload(&plain_id), payload(&detailed_id));
+    }
+
+    #[test]
+    fn requested_mode_is_insert_once_and_never_added_on_replay() {
+        let mut conn = conn();
+        let mut historical = request("historical", None, vec![]);
+        record_via(&mut conn, &historical, 2_000, DeliveryPath::Read);
+        historical.step_detail.requested_mode = Some("fast".into());
+        let replay = record_via(&mut conn, &historical, 3_000, DeliveryPath::Read);
+        assert_eq!(replay.disposition, RecordDisposition::ExactRedelivery);
+        assert_eq!(count(&conn, "event_requested_mode"), 0);
+
+        let mut fresh = request("fresh", None, vec![]);
+        fresh.step_detail.requested_mode = Some("ultrafast".into());
+        record_via(&mut conn, &fresh, 4_000, DeliveryPath::Read);
+        assert_eq!(count(&conn, "step_detail"), 0);
+        for (sql, trigger) in [
+            ("UPDATE event_requested_mode SET mode='fast'", "event_requested_mode_no_update"),
+            ("DELETE FROM event_requested_mode", "event_requested_mode_no_delete"),
+            ("INSERT OR REPLACE INTO event_requested_mode SELECT event_key,'fast' FROM event_requested_mode", "event_requested_mode_insert_once"),
+        ] {
+            let err = conn.execute(sql, []).unwrap_err();
+            assert!(err.to_string().contains(trigger), "{err}");
+        }
+        let mode: String = conn
+            .query_row("SELECT mode FROM event_requested_mode", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(mode, "ultrafast");
     }
 
     /// An exact re-read gives an event recorded without detail the row it

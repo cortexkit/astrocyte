@@ -176,7 +176,13 @@ fn reduce_both(
         ));
     }
     let mut payers = BTreeMap::new();
-    let mut stmt = conn.prepare(&format!("SELECT e.event_key,COALESCE(e.resolved_credential,e.auth_selection),b.event_key IS NOT NULL,b.mode,e.media_facts FROM usage_event e LEFT JOIN broca_attempt_detail b ON b.event_key=e.event_key WHERE e.event_key IN (SELECT event_key FROM usage_event WHERE {filter})"))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.event_key,COALESCE(e.resolved_credential,e.auth_selection),
+                b.event_key IS NOT NULL,COALESCE(b.mode,r.mode),e.media_facts
+         FROM usage_event e LEFT JOIN broca_attempt_detail b ON b.event_key=e.event_key
+         LEFT JOIN event_requested_mode r ON r.event_key=e.event_key
+         WHERE e.event_key IN (SELECT event_key FROM usage_event WHERE {filter})"
+    ))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         payers.insert(

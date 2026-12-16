@@ -2824,7 +2824,13 @@ pub fn explain_charge(
     let mode_source = if event.producer == "broca" {
         broca::read_mode_source(conn, &request.event_id)?
     } else {
-        None
+        let requested: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event_requested_mode
+             WHERE event_key=(SELECT event_key FROM usage_event WHERE event_id=?1))",
+            [&request.event_id],
+            |row| row.get(0),
+        )?;
+        requested.then_some(ModeSource::Requested)
     };
     let measurements = load_explained_measurements(conn, &request.event_id, event.charge_basis)?;
     let adjustments = load_explained_adjustments(conn, &request.event_id)?;

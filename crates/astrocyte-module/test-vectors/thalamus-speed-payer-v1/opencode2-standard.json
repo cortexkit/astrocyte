@@ -1,0 +1,43 @@
+{
+  "data": {
+    "agent": "build",
+    "content": [
+      {
+        "native": {
+          "itemId": "msg_resp_speed_sample_oc2_2"
+        },
+        "text": "Synthetic speed sample.",
+        "type": "text"
+      }
+    ],
+    "cost": 0.0040831999999999995,
+    "finish": "stop",
+    "model": {
+      "id": "gpt-6.2-sol",
+      "providerID": "openai",
+      "variant": "default"
+    },
+    "native": {
+      "responseId": "resp_speed_sample_oc2_2"
+    },
+    "time": {
+      "completed": 1797381843494,
+      "created": 1797381843460,
+      "firstToken": 1797381843483,
+      "streamed": 1797381843492
+    },
+    "tokens": {
+      "cache": {
+        "read": 512,
+        "write": 0
+      },
+      "input": 1536,
+      "output": 96,
+      "reasoning": 0
+    }
+  },
+  "id": "msg_27c4e69b900173y1nEYSEQNQOk",
+  "seq": 5,
+  "session_id": "ses_23ec4b02d402433d898a994b53ed458e",
+  "type": "assistant"
+}

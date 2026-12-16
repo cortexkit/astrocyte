@@ -44,6 +44,7 @@ fn schema_v95_queues_only_thalamus_atoms_and_backfills_the_host_pair() {
         tx.commit()?;
         assert!(!execution::has_pending(conn)?);
 
+        crate::store::add_requested_mode_schema(conn)?;
         let request = serde_json::from_value(json!({"v":2,"key":{
             "computer":"fixture-computer","kind":"run","id":{"runner":"thalamus","turn_id":"fixture-turn"},
         }})).unwrap();

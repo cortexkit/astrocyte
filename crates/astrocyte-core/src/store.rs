@@ -700,6 +700,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 100,
         statements: migrations::v100_v119::V100,
     },
+    Migration {
+        version: 101,
+        statements: migrations::v100_v119::V101,
+    },
 ];
 
 #[cfg(test)]
@@ -708,6 +712,13 @@ pub(crate) fn migration_parts(version: u32) -> (&'static [Migration], &'static M
     let migration = &rest[0];
     assert_eq!(migration.version, version);
     (previous, migration)
+}
+
+/// Let current pricing and report readers read a historical test fixture
+/// without running unrelated migrations that can change the fixture's state.
+#[cfg(test)]
+pub(crate) fn add_requested_mode_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(migrations::v100_v119::V101)
 }
 
 /// Counts the SQLite virtual-machine instructions a connection runs between
@@ -2588,10 +2599,11 @@ mod tests {
     #[test]
     fn schema_v23_explain_serves_generations_not_local_keys() {
         let conn = integer_store();
-        // The current explain reader runs after migrations. Add its estimate
-        // table without changing the v23 charge-chain fixture.
+        // The current explain reader runs after migrations. Add its evidence
+        // tables without changing the v23 charge-chain fixture.
         conn.execute_batch(migration_parts(85).1.statements)
             .unwrap();
+        add_requested_mode_schema(&conn).unwrap();
         seed_integer_chains(&conn);
         conn.execute_batch("UPDATE usage_event SET pricing_generation=2 WHERE event_key=10")
             .unwrap();

@@ -1,0 +1,97 @@
+{
+  "payer_meta": [
+    {
+      "key": "incarnation",
+      "value": "9614a80bcb10692e32dc386bda594344"
+    },
+    {
+      "key": "schema_version",
+      "value": "2"
+    }
+  ],
+  "payer_session": [
+    {
+      "harness": "opencode",
+      "session": "ses_0945276a289f4fb6934d00ae02f40c6a",
+      "owner_principal": "prefrontal-core",
+      "declared_at_ms": 1797381842274
+    },
+    {
+      "harness": "opencode",
+      "session": "ses_23ec4b02d402433d898a994b53ed458e",
+      "owner_principal": "prefrontal-core",
+      "declared_at_ms": 1797381843307
+    },
+    {
+      "harness": "pi",
+      "session": "01a27c4e-4468-71a5-b3e2-f9a8b98be875",
+      "owner_principal": "prefrontal-core",
+      "declared_at_ms": 1797381835509
+    }
+  ],
+  "payer_record": [
+    {
+      "seq": 1,
+      "attempt_id": "attempt-resp_speed_sample_pi_1",
+      "harness": "pi",
+      "session": "01a27c4e-4468-71a5-b3e2-f9a8b98be875",
+      "request_kind": "main",
+      "step_ref": "pi:response:resp_speed_sample_pi_1",
+      "recorded_at_ms": 1797381835703,
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "charge_basis": "subscription_included",
+      "auth_selection": "chatgpt:openai:speed-sample",
+      "account_ref": "speed-sample-account",
+      "outcome": "completed",
+      "provider_request_id": null,
+      "provider_response_id": "resp_speed_sample_pi_1",
+      "usage_json": "{\"service_tier_applied\":\"ultrafast\"}",
+      "admission_id": null,
+      "run_id": "run_b2dcadd849ef162c9601c81e",
+      "turn_id": "1563c09391f1e76996df662f89035482"
+    },
+    {
+      "seq": 2,
+      "attempt_id": "attempt-resp_speed_sample_oc2_1",
+      "harness": "opencode",
+      "session": "ses_0945276a289f4fb6934d00ae02f40c6a",
+      "request_kind": "main",
+      "step_ref": "msg_27c4e65d3001RlXIpgqipDjRj9",
+      "recorded_at_ms": 1797381842646,
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "charge_basis": "subscription_included",
+      "auth_selection": "chatgpt:openai:speed-sample",
+      "account_ref": "speed-sample-account",
+      "outcome": "completed",
+      "provider_request_id": "req_resp_speed_sample_oc2_1",
+      "provider_response_id": "resp_speed_sample_oc2_1",
+      "usage_json": "{\"service_tier_applied\":\"fast\"}",
+      "admission_id": null,
+      "run_id": "run_f7cc141fba8444b08e721882",
+      "turn_id": "80689a8f86c5ba01b169e42223ef0b43"
+    },
+    {
+      "seq": 3,
+      "attempt_id": "attempt-resp_speed_sample_oc2_2",
+      "harness": "opencode",
+      "session": "ses_23ec4b02d402433d898a994b53ed458e",
+      "request_kind": "main",
+      "step_ref": "msg_27c4e69b900173y1nEYSEQNQOk",
+      "recorded_at_ms": 1797381843548,
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "charge_basis": "subscription_included",
+      "auth_selection": "chatgpt:openai:speed-sample",
+      "account_ref": "speed-sample-account",
+      "outcome": "completed",
+      "provider_request_id": "req_resp_speed_sample_oc2_2",
+      "provider_response_id": "resp_speed_sample_oc2_2",
+      "usage_json": null,
+      "admission_id": null,
+      "run_id": "run_e068ab1a766f0333f21f8d58",
+      "turn_id": "beec746e90c102abac18ebfa48b084ca"
+    }
+  ]
+}

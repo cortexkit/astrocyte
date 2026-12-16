@@ -697,6 +697,7 @@ pub(crate) enum PayerMatch {
         cache_split: CacheSplitMatch,
         stopped_usage: Option<StoppedAttemptUsage>,
         provider_model: Option<(String, String)>,
+        requested_mode: Option<PayerMode>,
     },
 }
 
@@ -714,10 +715,35 @@ pub(crate) enum CacheSplitMatch {
     Disagreement,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PayerMode {
+    Fast,
+    Ultrafast,
+}
+
+impl PayerMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Ultrafast => "ultrafast",
+        }
+    }
+}
+
 enum MainUsage {
     None,
     CacheSplit(CacheWriteSplit),
     Stopped(StoppedAttemptUsage),
+    RequestedMode(PayerMode),
+}
+
+impl MainUsage {
+    fn requested_mode(&self) -> Option<PayerMode> {
+        match self {
+            Self::RequestedMode(mode) => Some(*mode),
+            _ => None,
+        }
+    }
 }
 
 fn main_usage(json: Option<&str>) -> Result<MainUsage, String> {
@@ -733,6 +759,24 @@ fn main_usage(json: Option<&str>) -> Result<MainUsage, String> {
         return Ok(MainUsage::CacheSplit(split));
     }
     let value: serde_json::Value = serde_json::from_str(json).map_err(|_| invalid())?;
+    // Completed requests carry the requested mode alone. Only an explicit
+    // estimate report can replace the token measurements from the transcript.
+    if let Some(tier) = value
+        .as_object()
+        .filter(|values| values.len() == 1)
+        .and_then(|values| values.get("service_tier_applied"))
+    {
+        return match tier.as_str() {
+            Some("fast") => Ok(MainUsage::RequestedMode(PayerMode::Fast)),
+            Some("ultrafast") => Ok(MainUsage::RequestedMode(PayerMode::Ultrafast)),
+            Some(tier)
+                if astrocyte_core::catalog_client::stated_mode_condition(Some(tier)).is_none() =>
+            {
+                Ok(MainUsage::None)
+            }
+            _ => Err(invalid()),
+        };
+    }
     if value.get("estimated").is_some() {
         decode_stopped_attempt_usage(&value).map(MainUsage::Stopped)
     } else {
@@ -792,8 +836,10 @@ pub(crate) fn payer_match(
     let Some(first) = rows.first() else {
         return Ok(PayerMatch::Missing);
     };
+    let requested_mode = first.usage.requested_mode();
     if rows.iter().any(|row| {
         (&row.charge, &row.auth, &row.account) != (&first.charge, &first.auth, &first.account)
+            || row.usage.requested_mode() != requested_mode
     }) {
         return Ok(PayerMatch::Conflict);
     }
@@ -816,12 +862,16 @@ pub(crate) fn payer_match(
         Some(split) if splits.all(|other| other == split) => CacheSplitMatch::Agreed(split),
         Some(_) => CacheSplitMatch::Disagreement,
     };
-    // Disagreement about the serving model does not invalidate the other payer facts.
+    // A requested mode needs one agreed catalog model. Without a mode,
+    // disagreement about the model does not invalidate the other payer facts.
     let provider_model = (!first.model.is_empty()
         && rows
             .iter()
             .all(|row| row.provider == first.provider && row.model == first.model))
     .then(|| (first.provider.clone(), first.model.clone()));
+    if requested_mode.is_some() && provider_model.is_none() {
+        return Ok(PayerMatch::Conflict);
+    }
     // A missing key says nothing about the hold. Conflicting keys leave only
     // the hold unknown; the payer's other agreed facts still apply.
     let mut admissions = rows.iter().filter_map(|row| row.admission_id.as_ref());
@@ -837,6 +887,7 @@ pub(crate) fn payer_match(
         cache_split,
         stopped_usage: stopped_usage.cloned(),
         provider_model,
+        requested_mode,
     })
 }
 
@@ -897,6 +948,10 @@ mod payer_refusal_fallback_218;
 #[cfg(test)]
 #[path = "tests/thalamus_stopped_steps.rs"]
 mod stopped_steps;
+
+#[cfg(test)]
+#[path = "tests/thalamus_speed.rs"]
+mod speed_tests;
 
 #[cfg(test)]
 mod tests {

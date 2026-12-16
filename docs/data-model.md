@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 100.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 101.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -38,6 +38,7 @@ copies that timeout without running the table-creating probes.
 | `broca_segment_recheck` | Queues already-checked segments whose attempt shares have changed. | derived queue |
 | `broca_segment_current_mismatch` | Lists the segments still differing at their most recent comparison. The original differences remain in `broca_segment_mismatch`. | derived |
 | `step_detail` | Each row records the finish reason or context window a harness reader saw for one event, for cache diagnostics. | insert only, once per event |
+| `event_requested_mode` | The non-standard mode a transcript-backed call requested. Migration 101 leaves historical calls unchanged. | insert only with a new call |
 | `step_detail_late` | Each row queues detail for a previously recorded event using an increasing ID that is not reused when the queue empties. | insert; delete completed entries in the transaction that appends to the feed and advances `step_feed_state.late_detail_high_water` |
 | `step_message` | Each row records the host's own message id for a newly recorded event, for joining live feed rows within their harness and session. Old events are not backfilled. | insert only, once per event |
 | `cache_step_sequence` | Each row maps a ledger event to a durable cache cursor. | insert |
@@ -562,7 +563,11 @@ Without a matching account or alias hand plan, Vault matching still prefers the
 paying credential to a single unambiguous credential plan for the account.
 Transcripts alone leave the basis `unknown`, because they do not say how the
 call was paid for. A matching payer fact can identify the paying login before
-the first write. A pricing act that examines an event with no `occurred_at_ms`
+the first write. For a Thalamus call with a non-standard applied tier, the payer
+also names the catalog provider, model and requested mode. Pricing and list
+valuation use `rate.<role>.mode.<mode>` without falling back to the base rate.
+The charge explanation marks the mode as `requested`, not `served`. Standard
+calls have no mode and use the base rate. A pricing act with no `occurred_at_ms`
 records `undated_event`. The automatic pass skips calls whose basis is unknown.
 A metered event whose model the catalog does not cover is stored `unpriced` with
 `no_catalog_coverage`, including when the catalog refuses the dated read

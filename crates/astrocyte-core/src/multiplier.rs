@@ -1132,9 +1132,11 @@ fn for_events(
     let sql = format!(
         "SELECT e.event_key, e.producer, COALESCE(e.provider,''), e.model, m.role, m.unit, m.source,
                 m.quantity_units,m.quantity_exponent,e.occurred_at_ms,e.work_class,e.account_ref,
-                b.event_key IS NOT NULL,b.mode,COALESCE(e.resolved_credential,e.auth_selection)
-         FROM usage_event e LEFT JOIN measurement m ON m.event_key=e.event_key
+                b.event_key IS NOT NULL,COALESCE(b.mode,r.mode),COALESCE(e.resolved_credential,e.auth_selection)
+         FROM usage_event e
          LEFT JOIN broca_attempt_detail b ON b.event_key=e.event_key
+         LEFT JOIN event_requested_mode r ON r.event_key=e.event_key
+         LEFT JOIN measurement m ON m.event_key=e.event_key
          WHERE {predicate} AND e.occurred_at_ms >= CAST(? AS INTEGER)
            AND e.occurred_at_ms < CAST(? AS INTEGER) ORDER BY e.event_key"
     );
