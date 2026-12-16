@@ -208,7 +208,7 @@ fn assert_link(state: &SharedState, placement: &str, record: &Value, credential:
         .unwrap();
     assert_eq!(link.0, name);
     assert_eq!(link.1, placement, "{name}");
-    assert_eq!(link.2, None, "{name}: the hold named no Alfonso");
+    assert_eq!(link.2, None, "{name}: the hold named no Fonso");
     assert_eq!(link.3, None, "{name}: the hold named no project");
     assert_eq!(link.4.as_deref(), credential, "{name}");
 }

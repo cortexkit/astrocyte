@@ -198,7 +198,7 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         "overall" => format!("Your {limit} {adjective} limit is reached."),
         "sign_in" => format!("This sign-in reached its {limit} {adjective} limit."),
         "project" => format!("This project reached its {limit} {adjective} limit."),
-        _ => format!("This Alfonso reached its {limit} {adjective} limit."),
+        _ => format!("This Fonso reached its {limit} {adjective} limit."),
     };
     let mut scope = if media.is_some() {
         json!({"spend_kind": "media"})
@@ -315,7 +315,7 @@ fn describe_media(
     ] {
         for limit in limits {
             let scope = match limit["scope"].as_str() {
-                Some("alfonso") => "Alfonso",
+                Some("alfonso") => "Fonso",
                 Some("project") => "Project",
                 Some("workspace") => "Workspace",
                 Some("sign_in") => "Sign-in",
@@ -564,7 +564,7 @@ impl SharedState {
     pub async fn run_budget_cards(&self) {
         let mut consumer = None;
         loop {
-            // Even with no rules and ordinary limits set to refuse, Alfonso media needs cards.
+            // Even with no rules and ordinary limits set to refuse, Fonso media needs cards.
             if self.card_tick(&mut consumer).await.is_err() {
                 consumer = None;
                 self.publish_card_capabilities(None);

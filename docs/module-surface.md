@@ -499,9 +499,10 @@ dropping a successful computer.
   A call joins its run fact first, then its session fact, then its flow fact.
   Session names meet through the runner's canonical reference and recorded
   aliases; runner labels are normalised for matching, not for reference
-  computation. The newest unsuperseded fact supplies its owning `alfonso` and
-  workload. `parent_alfonso` comes from the launching subject's own winning
-  fact. Workspace is the placement of that fact's project at the call's
+  computation. The newest unsuperseded fact supplies its owning Fonso
+  (a long-lived AI partner) as `alfonso`, and its workload. `parent_alfonso`
+  comes from the launching subject's own winning fact. Workspace is the
+  placement of that fact's project at the call's
   occurrence time. If none of those publisher facts matches, a BROCA call can
   use the daemon scope stamp on its export. A stamped flow joins the flow's
   publisher fact. A stamped agent supplies `alfonso`, with `parent_alfonso` and
@@ -512,8 +513,8 @@ dropping a successful computer.
   supplies `alfonso` only. This is the app's stated value, not a verified
   identity or a permission. Device evidence is not an attribution dimension.
   Without matching publisher or fallback evidence, all five values are null
-  (Not attributed). A known fact may itself name a null Alfonso, so a null
-  Alfonso group alone does not prove that every call lacks attribution.
+  (Not attributed). A known fact may itself omit the Fonso, so a null
+  `alfonso` group alone does not prove that every call lacks attribution.
 
   A request grouping or filtering by attribution additionally carries
   `attribution_coverage: {attributed_calls, unattributed_calls}`. These count
@@ -1736,7 +1737,7 @@ system time zone, including daylight saving.
 For each scope and period, Astrocyte adds the latest known spend from other
 computers whose zone and period start match the local ones. A different limits
 fingerprint does not exclude spend; each computer enforces its own settings.
-Ordinary admission reads memory only. Alfonso media admission also resolves
+Ordinary admission reads memory only. Fonso media admission also resolves
 the project's current workspace from stored placement facts. Spend reports and
 ledger rows remain local.
 Only reserved module principals may call
@@ -1801,12 +1802,12 @@ For `kind: "media"`, optional `media` describes what is being made:
 `kind` (`image`, `video`, `speech`, `transcription` or `music`), `use`
 (`alfonso` or `stack`), `provider` and `model` (each 1–256 Unicode scalar
 values), and `output` (1–200 Unicode scalar values on one line). `alfonso`
-requires `agent_id` and forbids `hold_id`; no request can extend an Alfonso
+requires `agent_id` and forbids `hold_id`; no request can extend a Fonso
 media hold. Stack use, including media requests without `media`, ignores media
 rules. Retries of a media request must keep the original media and both costs;
 a changed member is refused as `malformed`, naming that member.
 
-For Alfonso media, an ordinary refusal always wins. Otherwise a matching media
+For Fonso media, an ordinary refusal always wins. Otherwise a matching media
 ask rule, no matching rule, or a crossed media allowance returns `ask` with
 `rule` and `card_id` (not a `SpendLimit`). `rule` has `scope`, optional scope
 target `id`, `covers` (`media` or one kind), and `mode` (`ask` or `limit`). A
@@ -1928,7 +1929,7 @@ Local apps, Callosum's paired app and phone routes, and reserved modules such
 as prefrontal may read spend limits. Of these operations, flows can call
 `spend.limits.status` and `spend.limits.media_check`.
 
-Media allowance totals count matched Alfonso media usage and its reservations
+Media allowance totals count matched Fonso media usage and its reservations
 across computers. Stack use and calls without a matching hold only count toward
 ordinary limits. The v1 fleet record may include `media`, omitted when there
 are no allowance rules. Each entry has `rule_id`, `rule_digest`,
@@ -1968,7 +1969,7 @@ in `stop` mode.
   computer missing from a period did not count for that period: its day may
   be absent while its month still matches and contributes. If the daemon does not
   supply the local machine ID, Astrocyte uses only local totals and leaves
-  `computers` and `by_computer` empty. Alfonso periods also have `source` (`override`,
+  `computers` and `by_computer` empty. Fonso periods also have `source` (`override`,
   `default` or `none`), and `alfonso_default` gives `day_nanos` and/or
   `month_nanos` when configured. Money is unsigned integer USD nanodollars.
   `reached` means the amount counted meets the limit or a crossing event has
@@ -1981,7 +1982,7 @@ in `stop` mode.
   `default: true`, and every matching allowance in `limits` (the same rows as
    status, omitting `by_computer` and adding `remaining_nanos`, never negative;
    one-off rows keep `since_ms`). `ordinary_limits` lists the
-  applicable overall, Alfonso and project limits, also with remaining spend.
+  applicable overall, Fonso and project limits, also with remaining spend.
   Sign-in limits need the credential from the actual verdict and are not
   listed by this check. The check neither places holds nor requests cards.
 - `spend.limits.events` returns `{rows, through}`. `through` is the newest
@@ -2002,9 +2003,9 @@ in `stop` mode.
   Re-read status and page events from the last cursor the client has read.
 
 Synthetic frame bodies for these operations and the pushed report are in
-`crates/astrocyte-module/test-vectors/budget-owner-v1.3/`. Current fleet status
+`crates/astrocyte-module/test-vectors/budget-owner-v1.5/`. Current fleet status
 and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1.3/`.
-Media card and status examples are in `crates/astrocyte-module/test-vectors/budget-media-v1.6/`.
+Media card and status examples are in `crates/astrocyte-module/test-vectors/budget-media-v1.7/`.
 
 ## 5. Calls astrocyte makes
 

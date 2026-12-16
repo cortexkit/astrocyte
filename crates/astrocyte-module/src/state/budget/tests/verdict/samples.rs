@@ -12,11 +12,17 @@ fn wire_sample(name: &str, body: &Value) {
         return;
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
-    let path = root.join("budget-owner-v1.4").join(&file);
+    let path = root.join("budget-owner-v1.5").join(&file);
     assert_eq!(
         std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
         bytes.as_bytes(),
         "{name}"
+    );
+    // The operation and stream frames did not change in v1.5.
+    assert_eq!(
+        std::fs::read(root.join("budget-owner-v1.4").join(&file)).unwrap(),
+        bytes.as_bytes(),
+        "{name} (budget-owner-v1.4)"
     );
     // The v1 and v1.3 pins predate the explicit empty `media` member on
     // status replies (replacement set: budget-owner-v1.4). Those folders stay

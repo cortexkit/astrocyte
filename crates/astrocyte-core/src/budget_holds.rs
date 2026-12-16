@@ -308,7 +308,7 @@ impl HoldIndex {
                 continue;
             }
             let spend = matched.get(request_id).copied().unwrap_or_default();
-            // An unresolved Alfonso media call can still count toward a one-off rule.
+            // An unresolved Fonso media call can still count toward a one-off rule.
             if hold
                 .placement_terms()
                 .and_then(RequestTerms::alfonso_kind)

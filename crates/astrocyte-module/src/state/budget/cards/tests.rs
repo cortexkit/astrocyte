@@ -691,7 +691,7 @@ async fn budget_card_denial_does_not_latch_across_a_mode_or_period_change() {
 fn budget_card_consent_requests_match_pinned_vectors() {
     // Build the exact Cingulate `consent.request` envelope through the
     // production card builder, so a change to the card text fails the test.
-    // Both cards use the synthetic Alfonso `alfa`, project `project` and
+    // Both cards use the synthetic Fonso `alfa`, project `project` and
     // request `run-1`; the random card id is replaced with `example-card`
     // so the pinned files stay deterministic.
     fn consent_envelope(settings: Value) -> Value {
@@ -729,8 +729,8 @@ fn budget_card_consent_requests_match_pinned_vectors() {
         json!({"method": "consent.request", "params": body})
     }
 
-    // Export the cards with the other budget-owner-v1.4 samples, or compare
-    // both published sets byte for byte.
+    // Export the cards with the other budget-owner vectors, or compare the
+    // current cards and their historical forms against the published bytes.
     fn check_pinned(name: &str, body: &Value) {
         let bytes = format!("{}\n", serde_json::to_string_pretty(body).unwrap());
         if let Some(output) = std::env::var_os("ASTROCYTE_WRITE_BUDGET_OWNER_VECTORS") {
@@ -741,17 +741,30 @@ fn budget_card_consent_requests_match_pinned_vectors() {
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
         let file = format!("{name}.json");
-        // The v1.4 cards are unchanged from v1.3; both sets pin the same bytes.
+        assert_eq!(
+            std::fs::read(root.join("budget-owner-v1.5").join(&file)).unwrap(),
+            bytes.as_bytes(),
+            "{name} (budget-owner-v1.5)"
+        );
+        // The v1.4 and v1.3 cards use the former partner name in the prompt.
+        let mut legacy = body.clone();
+        if let Some(rest) = body["params"]["prompt"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("This Fonso ")
+        {
+            legacy["params"]["prompt"] = json!(format!("This Alfonso {rest}"));
+        }
+        let legacy_bytes = format!("{}\n", serde_json::to_string_pretty(&legacy).unwrap());
         for set in ["budget-owner-v1.4", "budget-owner-v1.3"] {
             assert_eq!(
                 std::fs::read(root.join(set).join(&file)).unwrap(),
-                bytes.as_bytes(),
+                legacy_bytes.as_bytes(),
                 "{name} ({set})"
             );
         }
         // budget-owner-v1.3 pins the discriminator; only that field is absent
         // from the published v1 card.
-        let mut legacy = body.clone();
         legacy["params"]["scope"]
             .as_object_mut()
             .unwrap()
@@ -772,7 +785,7 @@ fn budget_card_consent_requests_match_pinned_vectors() {
     assert_eq!(alfonso["params"]["scope"]["agent_id"], "alfa");
     assert_eq!(
         alfonso["params"]["prompt"],
-        "This Alfonso reached its $1.00 daily limit. This needs about $2.00 more. Allow it once?"
+        "This Fonso reached its $1.00 daily limit. This needs about $2.00 more. Allow it once?"
     );
     check_pinned("card-consent-request", &alfonso);
 
@@ -857,7 +870,7 @@ fn budget_card_words_name_the_reached_limit_per_scope() {
     );
     assert_eq!(
         prompt,
-        "This Alfonso reached its $1.00 monthly limit. This needs about $2.00 more. Allow it once?"
+        "This Fonso reached its $1.00 monthly limit. This needs about $2.00 more. Allow it once?"
     );
     assert_eq!(
         facts,

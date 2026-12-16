@@ -146,15 +146,15 @@ as loosening it.
 }
 ```
 
-These live user settings apply to media requested by Alfonsos, not to the
-stack's own voice, dictation or calls. `scope` has exactly one member:
+These live user settings cover media requested by a Fonso (a long-lived AI partner),
+not the stack's own voice, dictation or calls. `scope` has exactly one member:
 `alfonso`, `project`, `workspace` (each with its ID), or `overall: true`.
 `kind` is `all`, `image`, `video`, `speech`, `transcription` or `music`.
 Rule IDs and scope-target/kind pairs must be unique. Invalid settings leave
 the previous configuration in effect.
 
 The most specific matching rule decides whether to ask or try an allowance:
-Alfonso, project, workspace, then overall; at the same scope a specific kind
+Fonso, project, workspace, then overall; at the same scope a specific kind
 beats `all`. With no rule, ask each time. Allowances use the same USD numeric
 amounts as ordinary limits ($0–$1,000,000, rounded down to cents). Day and
 month use the spend limits' time zone. `once` requires `since_ms`, has no reset,
@@ -167,10 +167,10 @@ spend from counting; changing a one-off allowance's start does.
 The daemon's fleet layer shares spend limits across computers. A value in a
 computer's own settings overrides the shared value for that whole unit, even
 when the local value is an empty map or list. A unit is one period for an
-overall or default Alfonso amount, the entire `alfonso`, `project`, `sign_in`
+overall or default Fonso amount, the entire `alfonso`, `project`, `sign_in`
 or `media` map or list, the time zone, or either limit policy individually.
 The declared settings schema is pinned in
-`crates/astrocyte-module/test-vectors/settings-declaration-v4/`.
+`crates/astrocyte-module/test-vectors/settings-declaration-v5/`.
 
 ## Served quota coverage and pricing
 

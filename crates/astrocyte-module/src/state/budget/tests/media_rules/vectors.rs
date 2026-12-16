@@ -369,6 +369,19 @@ fn strip_empty_breakdown(samples: &mut BTreeMap<&str, Value>) {
     }
 }
 
+fn restore_allowance_label(samples: &mut BTreeMap<&str, Value>) {
+    let Some(card) = samples.get_mut("allowance-exhausted.card.json") else {
+        return;
+    };
+    let label = card["facts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|fact| fact["label"] == "Fonso video allowance")
+        .unwrap();
+    label["label"] = json!("Alfonso video allowance");
+}
+
 fn assert_card_key_sets(old: &Value, current: &Value, location: &str) {
     if let Some(old) = old.as_object() {
         let current = current.as_object().unwrap();
@@ -408,6 +421,7 @@ fn media_rules_vectors_match_the_served_replies_settings_and_cards() {
     let mut additional = additional_samples();
     let scoped = scoped_limit_samples();
     if export.is_none() {
+        restore_allowance_label(&mut local_samples);
         strip_empty_breakdown(&mut local_samples);
         strip_empty_breakdown(&mut additional);
         let mut old = without_since_ms(&v1_3_samples(&local_samples));
@@ -435,8 +449,13 @@ fn media_rules_vectors_match_the_served_replies_settings_and_cards() {
         "status-zone-mismatch.reply.json",
         json!({"result":mismatch}),
     );
+    if export.is_none() {
+        let mut old = live.clone();
+        restore_allowance_label(&mut old);
+        check_vectors(&root.join("budget-media-v1.6"), None, &old, false);
+    }
     check_vectors(
-        &root.join("budget-media-v1.6"),
+        &root.join("budget-media-v1.7"),
         export.as_deref(),
         &live,
         false,

@@ -67,9 +67,9 @@ fn job_facts_reader_replays_all_frozen_opt_in_replies() {
     }
 }
 
-/// A quick session is a chat that isn't an Alfonso. Prefrontal's recorded
-/// fact files it under its project with no Alfonso and no job, so project,
-/// workspace and computer limits count its spend and per-Alfonso limits don't.
+/// A quick session is a chat that isn't a Fonso. Prefrontal's recorded
+/// fact files it under its project with no Fonso and no job, so project,
+/// workspace and computer limits count its spend and per-Fonso limits don't.
 #[test]
 fn quick_session_fact_files_under_its_project_with_no_alfonso_or_job() {
     let recorded: Value = serde_json::from_str(include_str!(

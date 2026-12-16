@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -24,6 +24,15 @@ fn restore_local_wording(value: &mut Value) {
     }
 }
 
+fn restore_partner_wording(value: &mut Value) {
+    let limits = &mut value["properties"]["spend_limits"]["properties"];
+    limits["alfonso"]["title"] = json!("Alfonso overrides");
+    limits["alfonso_default"]["title"] = json!("Default Alfonso limits");
+    limits["media"]["title"] = json!("Alfonso media rules");
+    limits["media"]["description"] =
+        json!("Ask for approval or set an allowance for media an Alfonso requests.");
+}
+
 #[test]
 fn settings_declaration_vectors_match_served_schema() {
     let home = tempfile::tempdir().unwrap();
@@ -41,8 +50,10 @@ fn settings_declaration_vectors_match_served_schema() {
     assert_eq!(charge_basis["x-ck-apply"], "live");
     assert!(charge_basis.get("default").is_none());
     let mut marked = declaration.schema;
-    let mut unmarked = marked.clone();
-    let limits = &mut unmarked["properties"]["spend_limits"]["properties"];
+    let mut previous = marked.clone();
+    restore_partner_wording(&mut previous);
+    let mut old = previous.clone();
+    let limits = &mut old["properties"]["spend_limits"]["properties"];
     for path in [
         "/overall/properties/day_usd",
         "/overall/properties/month_usd",
@@ -65,7 +76,6 @@ fn settings_declaration_vectors_match_served_schema() {
     assert_eq!(time_zone["x-ck-apply"], "live");
     assert_eq!(time_zone["x-ck-layers"], json!(["user"]));
     assert!(time_zone.get("default").is_none());
-    let mut old = unmarked;
     old["properties"]["spend_limits"]["properties"]
         .as_object_mut()
         .unwrap()
@@ -78,12 +88,21 @@ fn settings_declaration_vectors_match_served_schema() {
         include_bytes!("../../../test-vectors/settings-declaration-v3/schema.json")
     );
 
-    marked.sort_all_objects();
-    let mut schema = serde_json::to_vec_pretty(&marked).unwrap();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
+    check_vectors(&root.join("settings-declaration-v4"), None, &mut previous);
+    let export = std::env::var_os("ASTROCYTE_WRITE_SETTINGS_VECTORS").map(PathBuf::from);
+    check_vectors(
+        &root.join("settings-declaration-v5"),
+        export.as_deref(),
+        &mut marked,
+    );
+}
+
+fn check_vectors(dir: &Path, export: Option<&Path>, schema: &mut Value) {
+    schema.sort_all_objects();
+    let mut schema = serde_json::to_vec_pretty(schema).unwrap();
     schema.push(b'\n');
 
-    let dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/settings-declaration-v4");
     let mut hashes = String::new();
     for (name, bytes) in [
         ("README.md", std::fs::read(dir.join("README.md")).unwrap()),
@@ -92,12 +111,11 @@ fn settings_declaration_vectors_match_served_schema() {
     ] {
         writeln!(hashes, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
     }
-    let export = std::env::var_os("ASTROCYTE_WRITE_SETTINGS_VECTORS").map(PathBuf::from);
-    if let Some(output) = &export {
+    if let Some(output) = export {
         std::fs::create_dir_all(output).unwrap();
     }
     for (name, bytes) in [("schema.json", schema), ("SHA256SUMS", hashes.into_bytes())] {
-        if let Some(output) = &export {
+        if let Some(output) = export {
             std::fs::write(output.join(name), bytes).unwrap();
         } else {
             assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes, "{name}");

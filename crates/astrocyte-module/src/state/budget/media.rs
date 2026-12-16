@@ -41,7 +41,7 @@ pub(super) fn saved_card_media(
     {
         return Err("Saved budget card has an invalid request cost.");
     }
-    // Ordinary cards may save request costs too, but only Alfonso media cards save rule or crossing details.
+    // Ordinary cards may save request costs too, but only Fonso media cards save rule or crossing details.
     let has_approval_context = context.rule.is_some()
         || context.rule_id.is_some()
         || !context.crossed_media.is_empty()
@@ -50,8 +50,8 @@ pub(super) fn saved_card_media(
         Some(media) if media.usage == "alfonso" && has_approval_context => {
             Ok(Some((context, media)))
         }
-        Some(media) if media.usage == "alfonso" => Err("Saved Alfonso media card has no limit."),
-        _ if has_approval_context => Err("Saved Alfonso media card has no Alfonso media details."),
+        Some(media) if media.usage == "alfonso" => Err("Saved Fonso media card has no limit."),
+        _ if has_approval_context => Err("Saved Fonso media card has no Fonso media details."),
         _ => Ok(None),
     }
 }

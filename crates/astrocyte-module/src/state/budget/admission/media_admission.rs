@@ -100,7 +100,7 @@ impl Published {
 
         let kind = terms
             .alfonso_kind()
-            .ok_or_else(|| internal("Missing Alfonso media details for a media verdict.".into()))?;
+            .ok_or_else(|| internal("Missing Fonso media details for a media verdict.".into()))?;
         let matching =
             media::matching(&settings.media, &owner, terms.workspace_id.as_deref(), kind);
         let deciding = matching.first().copied();

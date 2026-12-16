@@ -156,8 +156,9 @@ Schema 81 adds a partial index on `thalamus_payer_record` by harness, session
 and recorded time for keep-warm rows (test: `schema_v81_indexes_existing_keep_warms`).
 
 The attribution tuple is (alfonso, parent_alfonso, workload, project_id, workspace).
-`alfonso` identifies the owning agent; `parent_alfonso` identifies the agent that
-owns the launching subject, which can differ from the child's owner.
+`alfonso` identifies the owning Fonso (a long-lived AI partner); `parent_alfonso`
+identifies the Fonso that owns the launching subject, which can differ from the
+child's owner.
 Calls write the all-null tuple, represented by value id zero, only when no
 publisher fact, BROCA stamp or media caller record supplies attribution. Task
 remains in publisher facts but is not part of this projection because it can
@@ -183,7 +184,7 @@ per-source counts appear in ledger coverage. Workload names contain lowercase
 letters, digits, underscores and hyphens, at most 64 bytes; task names also allow
 dot-separated components, at most 128 bytes. Missing runners are never inferred
 from a harness. A runner-less session subject is set aside; a runner-less parent
-keeps the fact but is separately counted and cannot supply a parent Alfonso.
+keeps the fact but is separately counted and cannot supply a parent Fonso.
 
 An attribution correction's known `supersedes` target must have the same
 publisher and exact published subject; placements require the same publisher

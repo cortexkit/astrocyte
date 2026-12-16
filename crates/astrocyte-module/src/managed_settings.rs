@@ -86,8 +86,8 @@ fn document(fleet_marks: bool) -> Value {
                 "unevaluatedProperties": false,
                 "properties": {
                     "overall": period_limits("Overall limits", true),
-                    "alfonso_default": period_limits("Default Alfonso limits", true),
-                    "alfonso": scope_limits("Alfonso overrides", false),
+                    "alfonso_default": period_limits("Default Fonso limits", true),
+                    "alfonso": scope_limits("Fonso overrides", false),
                     "project": scope_limits("Project limits", true),
                     "sign_in": scope_limits("Sign-in limits", true),
                     "media": media_rules(),
@@ -203,8 +203,8 @@ fn media_rules() -> Value {
     };
     json!({
         "type": "array",
-        "title": "Alfonso media rules",
-        "description": "Ask for approval or set an allowance for media an Alfonso requests.",
+        "title": "Fonso media rules",
+        "description": "Ask for approval or set an allowance for media a Fonso requests.",
         "x-ck-kind": "json",
         "x-ck-required": false,
         "x-ck-apply": "live",
@@ -605,7 +605,7 @@ mod tests {
                 json!({"spend_limits": {"overall": {"day_usd": 10}}}),
             ),
             (
-                "empty Alfonso overrides",
+                "empty Fonso overrides",
                 json!({"spend_limits": {"alfonso": {}}}),
             ),
         ] {
