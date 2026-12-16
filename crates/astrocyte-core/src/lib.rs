@@ -18,6 +18,8 @@ pub mod catalog_client;
 pub mod charge_basis;
 pub mod execution;
 pub mod fact;
+pub mod fleet_quota;
+pub mod fleet_runs;
 pub mod ingest;
 pub mod media;
 pub mod money;
