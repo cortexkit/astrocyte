@@ -8,6 +8,11 @@ use astrocyte_core::report::{ReportError, ReportRequest};
 #[cfg(test)]
 #[path = "../tests/support/analytics_vectors.rs"]
 mod analytics_vectors;
+pub(crate) mod computers_member;
+#[doc(hidden)]
+pub mod share_read;
+pub use share_read::dispatch_share_read;
+
 use cortexkit_role_budget::{
     validate_verdict_request, ReleaseReply, ReleaseRequest, WithdrawReply, WithdrawRequest,
     MALFORMED, MAX_NANOS,
@@ -48,6 +53,7 @@ pub fn is_spend_limits_read(name: &str) -> bool {
 }
 
 pub const OP_REPORT: &str = "spend.report";
+pub const OP_SHARE_READ: &str = "spend.share.read";
 pub const OP_EVENT_INGEST: &str = "spend.event.ingest";
 pub const OP_CORRECTION_INGEST: &str = "spend.correction.ingest";
 pub const OP_CHARGEABILITY_SETTLE: &str = "spend.chargeability.settle";
@@ -133,7 +139,7 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 35] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 36] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
     OP_BUDGET_WITHDRAW,
@@ -142,6 +148,7 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 35] = [
     OP_LIMITS_EVENTS,
     OP_LIMITS_SUBSCRIBE,
     OP_REPORT,
+    OP_SHARE_READ,
     OP_EVENT_INGEST,
     OP_CORRECTION_INGEST,
     OP_CHARGEABILITY_SETTLE,
@@ -236,6 +243,7 @@ fn operation_params_schema(name: &str) -> Value {
     let optional_u32 = json!({"type": ["integer", "null"], "minimum": 0, "maximum": u32::MAX});
     let charge_basis = json!({"enum": ["metered_api", "subscription_included", "unknown"]});
     match name {
+        OP_SHARE_READ => share_read::params_schema(),
         OP_CORRECTION_INGEST => correction_ingest_schema(),
         OP_VERDICT => closed_object(
             &["request_id", "kind", "est_cost_nanos"],
@@ -266,6 +274,7 @@ fn operation_params_schema(name: &str) -> Value {
                 "grouping": {"type": "array", "items": string},
                 "grain": string,
                 "timezone": string,
+                "computers": computers_member::schema(),
                 "from_ms": optional_i64,
                 "to_ms": optional_i64,
                 "where": {"type":"object","additionalProperties":{"type":"array","items":{"type":["string","null"]}}},
@@ -475,6 +484,7 @@ fn operation_params_schema(name: &str) -> Value {
                 "from_ms": i64_value,
                 "to_ms": i64_value,
                 "grain": {"enum": ["hour", "day"]},
+                "computers": computers_member::schema(),
                 "quota_providers": {"type": ["array", "null"], "items": string},
             }),
         ),
@@ -542,7 +552,7 @@ fn runs_detail_params_schema(
         closed_object(&["kind","harness","flow_id"],json!({"kind":{"enum":["flow"]},"harness":string,"flow_id":string}))
     ]},"limit":optional_u32,"after":optional_string}),
     );
-    let common = json!({"v":{"enum":[2]},"key":execution_key_schema(),
+    let common = json!({"v":{"enum":[2]},"key":execution_key_schema(),"computers":computers_member::schema(),
         "limit":{"type":["integer","null"],"minimum":1,"maximum":200},"after":optional_string});
     let mut ranged = common.clone();
     ranged["from_ms"] = i64_value.clone();
@@ -550,7 +560,8 @@ fn runs_detail_params_schema(
     let mut schema = closed_object(
         &["key"],
         json!({"v":{"enum":[1,2]},"key":{"type":"object"},
-        "limit":optional_u32,"after":optional_string,"from_ms":ranged["from_ms"],"to_ms":ranged["to_ms"]}),
+         "limit":optional_u32,"after":optional_string,"from_ms":ranged["from_ms"],"to_ms":ranged["to_ms"],
+         "computers":computers_member::schema()}),
     );
     schema["oneOf"] = json!([
         v1,
@@ -567,7 +578,7 @@ fn runs_list_params_schema(
     optional_string: Value,
 ) -> Value {
     let properties = json!({"v":{"enum":[1,2]},"from_ms":i64_value,"to_ms":i64_value,
-    "harness":optional_string,"limit":optional_u32,"after":optional_string,
+    "harness":optional_string,"limit":optional_u32,"after":optional_string,"computers":computers_member::schema(),
     "include_unmanaged":{"type":"boolean"},"where":runs_filters_schema(&string, &optional_string)});
     let variant = |version, required: &[&str], excluded: &[&str]| {
         let mut properties = properties.as_object().unwrap().clone();
@@ -578,7 +589,11 @@ fn runs_list_params_schema(
         closed_object(required, Value::Object(properties))
     };
     let variants = json!([
-        variant(1, &["from_ms", "to_ms"], &["where", "include_unmanaged"]),
+        variant(
+            1,
+            &["from_ms", "to_ms"],
+            &["where", "include_unmanaged", "computers"]
+        ),
         variant(2, &["v", "from_ms", "to_ms"], &["harness"])
     ]);
     let mut schema = closed_object(&["from_ms", "to_ms"], properties);
@@ -640,13 +655,15 @@ fn op_runs_list(state: &SharedState, mut params: Value, clock: impl FnOnce() -> 
     })
 }
 
-fn op_runs_list_v2(state: &SharedState, params: Value, now: i64) -> OpResult {
+fn op_runs_list_v2(state: &SharedState, mut params: Value, now: i64) -> OpResult {
+    let computers = computers_member::take(&mut params, "invalid_request", "runs list v2 params")?;
     let request = serde_json::from_value(params).map_err(|e| {
         (
             "invalid_request".into(),
             format!("runs list v2 params: {e}"),
         )
     })?;
+    computers.require_this()?;
     let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
     let computer = state.attested_computer();
     read_value(state, |conn| {
@@ -683,12 +700,15 @@ fn op_runs_rows(state: &SharedState, params: Value, now: i64) -> OpResult {
 
 fn op_runs_detail(state: &SharedState, mut params: Value, clock: impl FnOnce() -> i64) -> OpResult {
     if runs_v2(&mut params)? {
+        let computers =
+            computers_member::take(&mut params, "invalid_request", "runs detail v2 params")?;
         let request = serde_json::from_value(params).map_err(|e| {
             (
                 "invalid_request".into(),
                 format!("runs detail v2 params: {e}"),
             )
         })?;
+        computers.require_this()?;
         let now = clock();
         let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
         let computer = state.attested_computer();
@@ -738,6 +758,10 @@ pub(crate) fn dispatch_with_clock(
         OP_LIMITS_EVENTS => crate::spend_limits_feed::events(state, params),
         OP_LIMITS_SUBSCRIBE => crate::spend_limits_feed::dispatch_subscribe(params),
         OP_REPORT => op_report(state, params, clock),
+        OP_SHARE_READ => Err((
+            "not_permitted".into(),
+            "Share reads require a computer peer".into(),
+        )),
         OP_EVENT_INGEST => op_event_ingest(state, params),
         OP_CORRECTION_INGEST => op_correction_ingest(state, params),
         OP_CHARGEABILITY_SETTLE => op_chargeability_settle(state, params),
@@ -760,7 +784,7 @@ pub(crate) fn dispatch_with_clock(
         OP_RUNS_LIST => op_runs_list(state, params, clock),
         OP_RUNS_ROWS => op_runs_rows(state, params, clock()),
         OP_RUNS_DETAIL => op_runs_detail(state, params, clock),
-        OP_QUOTA_HISTORY => crate::quota_history::read(state, params),
+        OP_QUOTA_HISTORY => op_quota_history(state, params),
         OP_STEPS_SUBSCRIBE => op_steps_subscribe(params),
         OP_RUNS_SUBSCRIBE => op_runs_subscribe(params),
         OP_STEPS_READ => crate::step_feed::read(state, params)
@@ -1166,10 +1190,23 @@ fn op_media_check(state: &SharedState, params: Value, clock: impl FnOnce() -> i6
         .map_err(|error| ("internal".into(), error))
 }
 
-fn op_report(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+fn op_report(state: &SharedState, mut params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+    let computers = computers_member::take(&mut params, "malformed", "report params")?;
     let request: ReportRequest = serde_json::from_value(params)
         .map_err(|error| ("malformed".into(), format!("report params: {error}")))?;
+    computers.require_this()?;
     state.public_projection().report(&request, clock())
+}
+
+fn op_quota_history(state: &SharedState, mut params: Value) -> OpResult {
+    let computers = computers_member::take(&mut params, "malformed", "quota history params")?;
+    if computers == computers_member::Computers::Fleet {
+        let _: astrocyte_core::quota_history::QuotaHistoryRequest =
+            serde::Deserialize::deserialize(&params)
+                .map_err(|error| ("malformed".into(), format!("quota history params: {error}")))?;
+        computers.require_this()?;
+    }
+    crate::quota_history::read(state, params)
 }
 
 fn op_subscription_report(state: &SharedState, params: Value) -> OpResult {
@@ -2050,6 +2087,7 @@ mod tests {
             "spend.multiplier.report",
             "spend.reconcile",
             "spend.report",
+            "spend.share.read",
             "spend.statement.import",
             "spend.subscription.close",
             "spend.subscription.report",
@@ -2090,7 +2128,7 @@ mod tests {
     #[test]
     fn every_operation_name_reaches_its_own_handler() {
         // Each operation is paired with the marker its own handler writes.
-        const ROUTES: [(&str, &str); 32] = HANDLER_MARKERS;
+        const ROUTES: [(&str, &str); 33] = HANDLER_MARKERS;
 
         // The markers only discriminate while none of them is a prefix of
         // another: three of these begin with the word "subscription", and if
@@ -2161,12 +2199,13 @@ mod tests {
     /// request-decoding error. A refusal with code `malformed` and a message
     /// starting with that literal came from the decoder; any other answer
     /// means the decoder accepted the params.
-    const HANDLER_MARKERS: [(&str, &str); 32] = [
+    const HANDLER_MARKERS: [(&str, &str); 33] = [
         (OP_LIMITS_STATUS, "limits status params: "),
         (OP_LIMITS_MEDIA_CHECK, "media check params: "),
         (OP_LIMITS_EVENTS, "limits events params: "),
         (OP_LIMITS_SUBSCRIBE, "limits subscribe params: "),
         (OP_REPORT, "report params: "),
+        (OP_SHARE_READ, "Share reads require a computer peer"),
         (OP_EVENT_INGEST, "event params: "),
         (OP_CORRECTION_INGEST, "correction params: "),
         (OP_CHARGEABILITY_SETTLE, "settlement params: "),
@@ -2202,6 +2241,8 @@ mod tests {
             "invalid_params"
         } else if name == OP_RUNS_ROWS {
             "invalid_request"
+        } else if name == OP_SHARE_READ {
+            "not_permitted"
         } else {
             "malformed"
         }
@@ -2269,7 +2310,7 @@ mod tests {
                 OP_REPORT,
                 vec![
                     json!({"grouping": [], "grain": "day", "timezone": "UTC"}),
-                    json!({"grouping": ["provider", "model"], "grain": "day", "timezone": "UTC"}),
+                    json!({"grouping": ["provider", "model"], "grain": "day", "timezone": "UTC", "computers": "this"}),
                     json!({"grouping": ["producer", "model"], "grain": "hour", "timezone": "UTC", "from_ms": 0, "to_ms": 1, "where": {"work_class": [null, "review"]}}),
                     json!({"grouping": [], "grain": "day", "timezone": "UTC", "from_ms": null, "to_ms": null}),
                 ],
@@ -2475,7 +2516,7 @@ mod tests {
                 vec![
                     json!({"from_ms":0,"to_ms":1}),
                     json!({"from_ms":0,"to_ms":1,"harness":null,"limit":50,"after":null}),
-                    json!({"v":2,"from_ms":0,"to_ms":1,"where":{"status":["stopped"]},"include_unmanaged":true}),
+                    json!({"v":2,"from_ms":0,"to_ms":1,"where":{"status":["stopped"]},"include_unmanaged":true,"computers":"this"}),
                 ],
                 json!({"from_ms":"bad","to_ms":1}),
             ),
@@ -2483,7 +2524,7 @@ mod tests {
                 OP_QUOTA_HISTORY,
                 vec![
                     json!({"from_ms":0,"to_ms":1,"grain":"hour"}),
-                    json!({"from_ms":0,"to_ms":1,"grain":"day","quota_providers":["claude"]}),
+                    json!({"from_ms":0,"to_ms":1,"grain":"day","quota_providers":["claude"],"computers":"this"}),
                     json!({"from_ms":0,"to_ms":1,"grain":"day","quota_providers":null}),
                 ],
                 json!({"from_ms":0,"to_ms":1,"grain":"week"}),
@@ -2502,7 +2543,7 @@ mod tests {
                     json!({"key":{"kind":"session","harness":"opencode","session":"ses_synthetic"}}),
                     json!({"key":{"kind":"run","harness":"broca","run_id":"run-sid-Synthetic"},"limit":200,"after":null}),
                     json!({"key":{"kind":"flow","harness":"broca","flow_id":"flow-synthetic"}}),
-                    json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","run_id":"run"}},"from_ms":0,"to_ms":1}),
+                    json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","run_id":"run"}},"from_ms":0,"to_ms":1,"computers":"this"}),
                 ],
                 json!({"key":{"kind":"run","harness":"broca","session":"wrong"}}),
             ),
@@ -2713,7 +2754,11 @@ mod tests {
         let schemas = artifact["operations"].as_array().unwrap();
         let samples = schema_samples();
         let sampled: std::collections::BTreeSet<_> = samples.iter().map(|s| s.name).collect();
-        let served: std::collections::BTreeSet<_> = PUBLIC_OPERATION_NAMES.into_iter().collect();
+        // Share decoder samples use the separate entry point for computer peers.
+        let served: std::collections::BTreeSet<_> = PUBLIC_OPERATION_NAMES
+            .into_iter()
+            .filter(|name| *name != OP_SHARE_READ)
+            .collect();
         assert_eq!(sampled, served, "every served operation needs samples");
         assert_eq!(samples.len(), served.len(), "one sample set per operation");
 

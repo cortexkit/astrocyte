@@ -1,0 +1,21 @@
+[
+  {"name":"report","valid":true,"params":{"v":1,"part":"report","now_ms":400,"grouping":["model"],"grain":"day","timezone":"UTC","where":{"model":[null,"sample"]}}},
+  {"name":"report-null-bound","valid":false,"params":{"v":1,"part":"report","now_ms":400,"grouping":[],"grain":"day","timezone":"UTC","from_ms":null}},
+  {"name":"quota","valid":true,"params":{"v":1,"part":"quota","from_ms":0,"to_ms":300,"grain":"hour","quota_providers":["claude"]}},
+  {"name":"quota-computers-forbidden","valid":false,"params":{"v":1,"part":"quota","from_ms":0,"to_ms":300,"grain":"hour","computers":"this"}},
+  {"name":"quota-null-provider-list","valid":false,"params":{"v":1,"part":"quota","from_ms":0,"to_ms":300,"grain":"hour","quota_providers":null}},
+  {"name":"runs-list-first-page","valid":true,"params":{"v":1,"part":"runs_list","now_ms":400,"from_ms":0,"to_ms":300,"limit":2,"include_unmanaged":true,"where":{"workspace":[null]}}},
+  {"name":"runs-list-first-page-null-position","valid":false,"params":{"v":1,"part":"runs_list","now_ms":400,"from_ms":0,"to_ms":300,"position":null}},
+  {"name":"runs-list-unstarted-with-baseline","valid":true,"params":{"v":1,"part":"runs_list","now_ms":400,"from_ms":0,"to_ms":300,"position":{"sort_start_ms":70,"kind":"broca","id":"fixture-run","computer":"00000000000000000000000000000002"},"first_revision":7}},
+  {"name":"runs-list-unstarted-null-baseline","valid":false,"params":{"v":1,"part":"runs_list","now_ms":400,"from_ms":0,"to_ms":300,"position":{"sort_start_ms":70,"kind":"broca","id":"fixture-run","computer":"00000000000000000000000000000002"},"first_revision":null}},
+  {"name":"runs-list-figures-only","valid":true,"params":{"v":1,"part":"runs_list","now_ms":400,"from_ms":0,"to_ms":300,"position":{"sort_start_ms":70,"kind":"broca","id":"fixture-run","computer":"00000000000000000000000000000002"},"first_revision":7,"figures_only":true}},
+  {"name":"runs-list-explicit-false","valid":false,"params":{"v":1,"part":"runs_list","now_ms":400,"from_ms":0,"to_ms":300,"position":{"sort_start_ms":70,"kind":"broca","id":"fixture-run","computer":"00000000000000000000000000000002"},"first_revision":7,"figures_only":false}},
+  {"name":"runs-list-local-cursor","valid":false,"params":{"v":1,"part":"runs_list","now_ms":400,"from_ms":0,"to_ms":300,"after":"opaque"}},
+  {"name":"runs-detail","valid":true,"params":{"v":1,"part":"runs_detail","now_ms":400,"from_ms":0,"to_ms":300,"key":{"computer":"00000000000000000000000000000001","kind":"run","id":{"runner":"broca","run_id":"fixture-run"}},"after":"opaque","limit":50}},
+  {"name":"runs-detail-whole","valid":true,"params":{"v":1,"part":"runs_detail","now_ms":400,"key":{"computer":"00000000000000000000000000000001","kind":"run","id":{"runner":"broca","run_id":"fixture-run"}}}},
+  {"name":"runs-detail-null-cursor","valid":false,"params":{"v":1,"part":"runs_detail","now_ms":400,"key":{"computer":"00000000000000000000000000000001","kind":"run","id":{"runner":"broca","run_id":"fixture-run"}},"after":null}},
+  {"name":"multiplier-hours","valid":true,"params":{"v":1,"part":"multiplier_hours","provider":"claude","interval_start_ms":0,"interval_end_ms":3600000,"snapshot_at_ms":3700000,"cuts_ms":[50,100]}},
+  {"name":"multiplier-hours-null-cuts","valid":false,"params":{"v":1,"part":"multiplier_hours","provider":"claude","interval_start_ms":0,"interval_end_ms":3600000,"snapshot_at_ms":3700000,"cuts_ms":null}},
+  {"name":"unknown-part","valid":false,"unsupported":true,"params":{"v":1,"part":"plans"}},
+  {"name":"unknown-version","valid":false,"unsupported":true,"params":{"v":2,"part":"quota","from_ms":0,"to_ms":300,"grain":"hour"}}
+]

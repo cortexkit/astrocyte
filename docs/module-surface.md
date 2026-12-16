@@ -90,6 +90,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.limits.events` | read | `after?`, `limit?` |
 | `spend.limits.subscribe` | read, watch | none |
 | `spend.report` | read | `grouping` (string array), `grain`, `timezone`; optional paired `from_ms`/`to_ms`, `where` |
+| `spend.share.read` | read | Internal read for another computer's Spending Tracker through Connected Devices; not served to apps, phones, or flows. |
 | `spend.subscription.report` | read | none |
 | `spend.workclass.report` | read | none |
 | `spend.ledger.coverage` | read | none |

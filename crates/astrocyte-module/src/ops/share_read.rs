@@ -1,0 +1,681 @@
+//! The wire format and local readers for a computer peer's spending share.
+
+use super::{closed_object, map_report_error, map_runs_error, operation_params_schema, OpResult};
+use crate::state::{now_ms, SharedState};
+use astrocyte_core::{
+    execution::read::{self, DetailReply, DetailRequest, ListRequest},
+    fleet_runs::{self, Position},
+    multiplier::fleet::{read_multiplier_hours, MultiplierHoursRequest},
+    quota_history::{quota_part, QuotaHistoryRequest},
+    report::{fleet, ReportRequest},
+};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{json, Map, Value};
+
+const VERSION: u64 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharePart {
+    Report,
+    Quota,
+    RunsList,
+    RunsDetail,
+    MultiplierHours,
+}
+
+impl SharePart {
+    const ALL: [Self; 5] = [
+        Self::Report,
+        Self::Quota,
+        Self::RunsList,
+        Self::RunsDetail,
+        Self::MultiplierHours,
+    ];
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::Quota => "quota",
+            Self::RunsList => "runs_list",
+            Self::RunsDetail => "runs_detail",
+            Self::MultiplierHours => "multiplier_hours",
+        }
+    }
+}
+
+enum Request {
+    Report(ReportRequest, i64),
+    Quota(QuotaHistoryRequest),
+    RunsList {
+        request: ListRequest,
+        now_ms: i64,
+        position: Option<Position>,
+        first_revision: Option<i64>,
+        figures_only: bool,
+    },
+    RunsDetail(DetailRequest, i64),
+    MultiplierHours(MultiplierHoursRequest),
+}
+
+type Refusal = (String, String);
+
+fn malformed(message: impl std::fmt::Display) -> Refusal {
+    ("malformed".into(), format!("share read params: {message}"))
+}
+
+fn unsupported(message: impl std::fmt::Display) -> Refusal {
+    (
+        "malformed".into(),
+        format!("share_part_unsupported: {message}"),
+    )
+}
+
+fn decode_members<T: DeserializeOwned>(members: Map<String, Value>) -> Result<T, Refusal> {
+    serde_json::from_value(Value::Object(members)).map_err(malformed)
+}
+
+fn decode_member<T: DeserializeOwned>(
+    members: &mut Map<String, Value>,
+    name: &str,
+) -> Result<Option<T>, Refusal> {
+    members
+        .remove(name)
+        .map(|value| {
+            serde_json::from_value(value).map_err(|error| malformed(format!("{name}: {error}")))
+        })
+        .transpose()
+}
+
+fn valuation_clock(members: &mut Map<String, Value>) -> Result<i64, Refusal> {
+    decode_member(members, "now_ms")?.ok_or_else(|| malformed("missing now_ms"))
+}
+
+fn decode(params: Value) -> Result<Request, Refusal> {
+    let Value::Object(mut members) = params else {
+        return Err(malformed("expected an object"));
+    };
+    match members.remove("v") {
+        Some(v) if v.as_u64() == Some(VERSION) => (),
+        Some(v) if v.is_i64() || v.is_u64() => {
+            return Err(unsupported(format!("unknown version {v}")))
+        }
+        _ => return Err(malformed("v must be an integer")),
+    }
+    let tag: String =
+        decode_member(&mut members, "part")?.ok_or_else(|| malformed("missing part"))?;
+    let part = SharePart::ALL
+        .into_iter()
+        .find(|part| part.tag() == tag)
+        .ok_or_else(|| unsupported("unknown part"))?;
+
+    // The local decoders already close every object and keep null entries in
+    // filters for unknown dimension values. Only top-level members are stricter
+    // here: optional members on the share wire must be omitted, not null.
+    if let Some((name, _)) = members.iter().find(|(_, value)| value.is_null()) {
+        return Err(malformed(format!("{name} must not be null")));
+    }
+    match part {
+        SharePart::Report => {
+            let now = valuation_clock(&mut members)?;
+            Ok(Request::Report(decode_members(members)?, now))
+        }
+        SharePart::Quota => Ok(Request::Quota(decode_members(members)?)),
+        SharePart::RunsList => {
+            let now_ms = valuation_clock(&mut members)?;
+            let position = decode_member(&mut members, "position")?;
+            let first_revision = decode_member(&mut members, "first_revision")?;
+            let figures_only = match decode_member(&mut members, "figures_only")? {
+                None => false,
+                Some(true) => true,
+                Some(false) => return Err(malformed("omit figures_only or set it to true")),
+            };
+            if members.contains_key("after") {
+                return Err(malformed("runs_list uses position, not after"));
+            }
+            members.insert("v".into(), json!(2));
+            Ok(Request::RunsList {
+                request: decode_members(members)?,
+                now_ms,
+                position,
+                first_revision,
+                figures_only,
+            })
+        }
+        SharePart::RunsDetail => {
+            let now = valuation_clock(&mut members)?;
+            members.insert("v".into(), json!(2));
+            let request: DetailRequest = decode_members(members)?;
+            if request.from_ms.is_some() != request.to_ms.is_some() {
+                return Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
+                    "invalid_range",
+                )));
+            }
+            if request
+                .limit
+                .is_some_and(|limit| !(1..=200).contains(&limit))
+            {
+                return Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
+                    "invalid_request",
+                )));
+            }
+            Ok(Request::RunsDetail(request, now))
+        }
+        SharePart::MultiplierHours => Ok(Request::MultiplierHours(decode_members(members)?)),
+    }
+}
+
+/// Encode the flat members of one outbound part. The caller supplies only the
+/// part's members, not the share version or tag.
+pub fn encode(part: SharePart, members: Value) -> OpResult {
+    let Value::Object(mut members) = members else {
+        return Err(malformed("expected an object"));
+    };
+    if members.contains_key("v") || members.contains_key("part") {
+        return Err(malformed("the encoder supplies v and part"));
+    }
+    members.insert("v".into(), json!(VERSION));
+    members.insert("part".into(), json!(part.tag()));
+    let params = Value::Object(members);
+    decode(params.clone())?;
+    Ok(params)
+}
+
+/// Called only after route admission has established a computer peer. Normal
+/// operation dispatch cannot reach these collectors. The route reply adapter
+/// checks the encoded envelope (including its header) before sending it.
+pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
+    match decode(params)? {
+        Request::Report(request, now) => {
+            let part = state.with_read_op(|conn| {
+                fleet::read_part(conn, &request, now).map_err(map_report_error)
+            })?;
+            value(part)
+        }
+        Request::Quota(request) => {
+            let part = state.with_read_op(|conn| {
+                quota_part(conn, &request).map_err(|error| (error.code().into(), error.message()))
+            })?;
+            value(part)
+        }
+        Request::RunsList {
+            request,
+            now_ms: now,
+            position,
+            first_revision,
+            figures_only,
+        } => {
+            let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
+            let computer = local_computer(state)?;
+            let limit = usize::try_from(request.limit.unwrap_or(50)).map_err(|_| {
+                map_runs_error(astrocyte_core::runs::Error::Refusal("invalid_request"))
+            })?;
+            let part = state.with_read_op(|conn| {
+                read::runs_part(
+                    conn,
+                    &request,
+                    Some(&computer),
+                    status,
+                    now,
+                    fleet_runs::Read {
+                        computer: &computer,
+                        position: position.as_ref(),
+                        first_revision,
+                        figures_only,
+                        limit,
+                    },
+                )
+                .map_err(map_runs_error)
+            })?;
+            value(part)
+        }
+        Request::RunsDetail(request, now) => {
+            let computer = local_computer(state)?;
+            if request.key.computer != computer {
+                return Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
+                    "not_found",
+                )));
+            }
+            let status = crate::run_status::snapshot(state, now_ms(), tokio::time::Instant::now());
+            let detail = state.with_read_op(|conn| {
+                read::detail(conn, &request, Some(&computer), status, now).map_err(map_runs_error)
+            })?;
+            detail_value(detail)
+        }
+        Request::MultiplierHours(request) => {
+            let part = state.with_read_op(|conn| {
+                let caught_up_at_ms = caught_up_at(conn)?;
+                read_multiplier_hours(conn, &request, caught_up_at_ms)
+                    .map_err(|error| (error.code().into(), error.message()))
+            })?;
+            value(part)
+        }
+    }
+}
+
+fn local_computer(state: &SharedState) -> Result<String, Refusal> {
+    state
+        .attested_computer()
+        .ok_or_else(|| ("internal".into(), "daemon machine ID unavailable".into()))
+}
+
+fn value(part: impl Serialize) -> OpResult {
+    serde_json::to_value(part).map_err(|error| {
+        (
+            "internal".into(),
+            format!("cannot encode spending share: {error}"),
+        )
+    })
+}
+
+fn detail_value(detail: DetailReply) -> OpResult {
+    // Only the computer that owns a run serves its detail. There are no list
+    // values from other computers to add, so the owner's rounded values stand.
+    // Project the server's own row through the same figure type as fleet list
+    // rows. That type has no fee share or deduced cost, including in models.
+    let row: fleet_runs::Row<Value> =
+        serde_json::from_value(value(detail.row)?).map_err(|error| {
+            (
+                "internal".into(),
+                format!("cannot project spending share detail: {error}"),
+            )
+        })?;
+    #[derive(Serialize)]
+    struct Detail {
+        v: u32,
+        row: fleet_runs::Row<Value>,
+        items: Vec<astrocyte_core::runs::DetailItem>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+    }
+    value(Detail {
+        v: detail.v,
+        row,
+        items: detail.items,
+        next: detail.next,
+    })
+}
+
+fn caught_up_at(conn: &rusqlite::Connection) -> Result<i64, Refusal> {
+    // Compute the latest interval end that would not count any source as stale.
+    // If even one source has known backlog or has never succeeded, absence of
+    // a slice cannot prove zero calls. A source with unknown backlog can only
+    // prove coverage through its explicit cutoff and its last successful read.
+    conn.query_row(
+        "SELECT COALESCE(MIN(CASE
+            WHEN last_success_ms IS NULL OR pending_known > 0 THEN ?1
+            WHEN pending_unknown != 0 THEN MIN(last_success_ms, COALESCE(multiplier_covered_through_ms, ?1))
+            ELSE last_success_ms END), ?2)
+         FROM source_runtime",
+        [i64::MIN, now_ms()],
+        |row| row.get(0),
+    ).map_err(|error| ("internal".into(), error.to_string()))
+}
+
+pub(super) fn params_schema() -> Value {
+    let integer = json!({"type":"integer", "minimum": i64::MIN, "maximum": i64::MAX});
+    let string = json!({"type":"string"});
+    let report = operation_params_schema(super::OP_REPORT);
+    let quota = operation_params_schema(super::OP_QUOTA_HISTORY);
+    let runs = operation_params_schema(super::OP_RUNS_LIST);
+    let detail = operation_params_schema(super::OP_RUNS_DETAIL);
+    let mut list = part_schema(&runs["oneOf"][1], SharePart::RunsList, &integer);
+    list["properties"].as_object_mut().unwrap().remove("after");
+    list["properties"]["position"] = closed_object(
+        &["sort_start_ms", "kind", "id", "computer"],
+        json!({"sort_start_ms":integer,"kind":string,"id":string,"computer":string}),
+    );
+    list["properties"]["first_revision"] = integer.clone();
+    list["properties"]["figures_only"] = json!({"enum":[true]});
+
+    json!({"type":"object", "oneOf":[
+        part_schema(&report, SharePart::Report, &integer),
+        part_schema(&quota, SharePart::Quota, &integer),
+        list,
+        part_schema(&detail["oneOf"][1], SharePart::RunsDetail, &integer),
+        part_schema(&detail["oneOf"][2], SharePart::RunsDetail, &integer),
+        part_schema(&closed_object(&["provider","interval_start_ms","interval_end_ms","snapshot_at_ms"], json!({
+            "provider": string,
+            "interval_start_ms": integer,
+            "interval_end_ms": integer,
+            "snapshot_at_ms": integer,
+            "cuts_ms": {"type":"array","items": integer}
+        })), SharePart::MultiplierHours, &integer),
+    ]})
+}
+
+fn part_schema(public: &Value, part: SharePart, integer: &Value) -> Value {
+    let mut shape = public.clone();
+    let required = shape["required"].as_array_mut().unwrap();
+    required.retain(|name| name != "v");
+    required.extend([json!("v"), json!("part")]);
+    if matches!(
+        part,
+        SharePart::Report | SharePart::RunsList | SharePart::RunsDetail
+    ) {
+        required.push(json!("now_ms"));
+        shape["properties"]["now_ms"] = integer.clone();
+    }
+    let properties = shape["properties"].as_object_mut().unwrap();
+    properties.remove("computers");
+    properties.insert("v".into(), json!({"enum":[VERSION]}));
+    properties.insert("part".into(), json!({"enum":[part.tag()]}));
+    for property in properties.values_mut() {
+        if let Some(types) = property["type"].as_array() {
+            property["type"] = types.iter().find(|ty| *ty != "null").unwrap().clone();
+        }
+    }
+    shape
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ops, route_reply, state::test_state};
+    use astrocyte_core::{
+        execution, rate_era,
+        run_event::{record_run_event, Kind, RunEvent, Runner},
+    };
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+
+    const COMPUTER: &str = "00000000000000000000000000000001";
+    const OTHER: &str = "00000000000000000000000000000002";
+    const HOUR: i64 = 3_600_000;
+    const RUN: &str = "fixture-run";
+    const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/share-read-v1");
+    const CASES: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/share-read-v1/cases.json"
+    ));
+    const SCHEMA: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/share-read-v1/schema.json"
+    ));
+    const SUMS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/share-read-v1/SHA256SUMS"
+    ));
+
+    fn key(computer: &str) -> Value {
+        json!({"computer":computer,"kind":"run","id":{"runner":"broca","run_id":RUN}})
+    }
+
+    fn fixture() -> SharedState {
+        let state = test_state();
+        state.identify_budget_computer(Some(COMPUTER.parse().unwrap()));
+        assert!(state.catalog_client().is_none());
+        state
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        valid: bool,
+        #[serde(default)]
+        unsupported: bool,
+        params: Value,
+    }
+
+    fn published_schema() -> Value {
+        ops::operation_schemas()["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|operation| operation["name"] == ops::OP_SHARE_READ)
+            .unwrap()["params"]
+            .clone()
+    }
+
+    #[test]
+    fn share_schema_artifact_and_vector_checksums_match() {
+        assert_eq!(
+            serde_json::from_str::<Value>(SCHEMA).unwrap(),
+            published_schema()
+        );
+        let sums = [("cases.json", CASES), ("schema.json", SCHEMA)]
+            .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)));
+        assert_eq!(SUMS, sums.concat());
+    }
+
+    #[test]
+    fn vectors_use_the_client_encoder_server_decoder_and_published_schema() {
+        let cases: Vec<Case> = serde_json::from_str(CASES).unwrap();
+        let schema = published_schema();
+        let state = fixture();
+        for case in cases {
+            assert_eq!(
+                ops::tests::schema_accepts(&schema, &case.params).is_ok(),
+                case.valid,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                decode(case.params.clone()).is_ok(),
+                case.valid,
+                "{}",
+                case.name
+            );
+            if case.params["v"] == VERSION {
+                if let Some(part) = SharePart::ALL
+                    .into_iter()
+                    .find(|part| case.params["part"] == part.tag())
+                {
+                    let mut members = case.params.as_object().unwrap().clone();
+                    members.remove("part");
+                    members.remove("v");
+                    let encoded = encode(part, Value::Object(members));
+                    if case.valid {
+                        assert_eq!(encoded.unwrap(), case.params, "{}", case.name);
+                    } else {
+                        assert_eq!(encoded.unwrap_err().0, "malformed", "{}", case.name);
+                    }
+                }
+            }
+            if case.valid {
+                let mut unrelated = case.params;
+                unrelated["computers"] = json!("this");
+                assert!(
+                    ops::tests::schema_accepts(&schema, &unrelated).is_err(),
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    dispatch_share_read(&state, unrelated).unwrap_err().0,
+                    "malformed",
+                    "{}",
+                    case.name
+                );
+            } else {
+                let (code, message) = dispatch_share_read(&state, case.params).unwrap_err();
+                assert_eq!(code, "malformed", "{}", case.name);
+                assert_eq!(
+                    message.starts_with("share_part_unsupported"),
+                    case.unsupported,
+                    "{}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "regenerates the share request schema artifact"]
+    fn write_share_schema_artifact() {
+        std::fs::write(
+            format!("{DIR}/schema.json"),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&published_schema()).unwrap()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ordinary_dispatch_cannot_serve_a_share_even_with_valid_params() {
+        let state = fixture();
+        for params in [
+            json!({"v":1,"part":"quota","from_ms":0,"to_ms":300,"grain":"hour"}),
+            Value::Null,
+        ] {
+            assert_eq!(
+                ops::dispatch(&state, ops::OP_SHARE_READ, params)
+                    .unwrap_err()
+                    .0,
+                "not_permitted"
+            );
+        }
+        assert!(!ops::FLOW_OPERATION_NAMES.contains(&ops::OP_SHARE_READ));
+    }
+
+    fn seed_call_and_run(state: &SharedState) {
+        state.ordered_write(|tx| {
+            let history = serde_json::from_value(json!({
+                "source":"fixture", "provider_id":"anthropic", "model_id":"sample-model", "fact_prefix":"rate.",
+                "eras":[], "served_by_key":{"rate.input":[{"from_ms":0,"until_ms":null,"state":"value",
+                    "value":{"state":"priced","units":575000,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]}
+            })).unwrap();
+            let fetched = rate_era::fetched(history, "anthropic", "sample-model", None).unwrap();
+            rate_era::publish(tx, &fetched, 1).unwrap();
+            record_run_event(tx, &RunEvent {
+                event_key: "fixture-start", runner: Runner::Broca {run_id:RUN, session:Some("fixture-session")},
+                kind: Kind::Started, session_ref: "fixture-session", epoch: None, seq: None,
+                at_ms: 20, terminal: None, error_class: None, body: b"fixture-start",
+            }, "fixture-start", 400).unwrap();
+            let request = serde_json::from_value(json!({
+                "producer":"broca","producer_ref":"fixture-call","provider":"anthropic","model":"sample-model",
+                "account_ref":"fixture-account","session":"fixture-session","run_ref":RUN,"occurred_at_ms":70,
+                "charge_basis":"subscription_included","measurements":[{"role":"input","unit":"token","kind":"billed",
+                "source":"fixture","quantity_units":1,"quantity_exponent":0}]
+            })).unwrap();
+            astrocyte_core::ingest::record_event_in_tx(tx, &request, 400, astrocyte_core::ingest::DeliveryPath::Read).unwrap();
+            execution::drain_batch(tx)?;
+            Ok(((), true))
+        }).unwrap();
+    }
+
+    #[test]
+    fn local_report_and_runs_parts_keep_exact_values_and_detail_agrees_with_list() {
+        let state = fixture();
+        seed_call_and_run(&state);
+        let report = dispatch_share_read(
+            &state,
+            json!({"v":1,"part":"report","now_ms":400,
+            "grouping":["model"],"grain":"day","timezone":"UTC"}),
+        )
+        .unwrap();
+        assert_eq!(report["rows"][0]["model"], "sample-model");
+        assert_eq!(report["rows"][0]["list_value"]["numerator"], "575000");
+
+        let request = json!({"v":1,"part":"runs_list","now_ms":400,"from_ms":0,"to_ms":300});
+        let list = dispatch_share_read(&state, request.clone()).unwrap();
+        assert_eq!(list["rows"][0]["key"], key(COMPUTER));
+        assert_eq!(
+            list["rows"][0]["range"]["list_value"]["numerator"],
+            "575000"
+        );
+        let output: fleet_runs::RunsPart = serde_json::from_value(list.clone()).unwrap();
+        let row = value(output.rows.into_iter().next().unwrap().render().unwrap()).unwrap();
+        let detail = dispatch_share_read(
+            &state,
+            json!({"v":1,"part":"runs_detail","now_ms":400,
+            "from_ms":0,"to_ms":300,"key":key(COMPUTER)}),
+        )
+        .unwrap();
+        for period in ["range", "whole"] {
+            assert_eq!(
+                detail["row"][period]["list_value"],
+                row[period]["list_value"]
+            );
+            assert_eq!(detail["row"][period]["list_value"]["nanos"], 1);
+            assert!(detail["row"][period].get("deduced").is_none());
+            assert!(detail["row"][period].get("fee_share").is_none());
+            assert!(detail["row"]["models"][0][period].get("deduced").is_none());
+            assert!(detail["row"]["models"][0][period]
+                .get("fee_share")
+                .is_none());
+        }
+        assert_eq!(detail["items"].as_array().unwrap().len(), 1);
+        assert!(detail.get("revision").is_none());
+        let refusal = dispatch_share_read(
+            &state,
+            json!({"v":1,"part":"runs_detail","now_ms":400,
+            "key":key(OTHER)}),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.0, "not_found");
+
+        let mut exhausted = request;
+        exhausted["figures_only"] = json!(true);
+        exhausted["first_revision"] = list["revision"].clone();
+        let figures = dispatch_share_read(&state, exhausted).unwrap();
+        assert_eq!(figures["rows"], json!([]));
+        assert_eq!(figures["totals"], list["totals"]);
+        assert!(figures.get("next").is_none());
+    }
+
+    #[test]
+    fn local_quota_and_multiplier_read_without_clients_even_with_subset_windows() {
+        let state = fixture();
+        seed_call_and_run(&state);
+        state.with_conn(|conn| {
+            conn.execute_batch("UPDATE source_runtime SET last_success_ms=4000000,pending_known=0,pending_unknown=0;
+                INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,used_percent,window_minutes,model_scope,api_provider,resets_at)
+                VALUES ('claude','fixture-account','Fable',100000000,12,10080,'subset','anthropic','1970-02-01T00:00:00Z'),
+                       ('codex','other','primary',4000000000000,1,300,'all','openai','1970-02-01T00:00:00Z');
+                INSERT INTO source_runtime(source_key,source_module,desired_generation,last_success_ms,pending_known,pending_unknown,multiplier_covered_through_ms)
+                VALUES ('fixture','broca',0,4000000,0,1,3600000);")
+                .map_err(|error| error.to_string())
+        }).unwrap();
+        let quota = dispatch_share_read(
+            &state,
+            json!({"v":1,"part":"quota","from_ms":0,"to_ms":300,"grain":"hour"}),
+        )
+        .unwrap();
+        assert_eq!(quota["data_through_ms"], 4_000_000);
+        assert_eq!(quota["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(quota["windows"][0]["last_accepted_ms"], 100);
+
+        let request = json!({"v":1,"part":"multiplier_hours","provider":"claude","interval_start_ms":0,
+            "interval_end_ms":HOUR,"snapshot_at_ms":HOUR+100,"cuts_ms":[50,100]});
+        let hours = dispatch_share_read(&state, request.clone()).unwrap();
+        assert_eq!(hours["caught_up_at_ms"], HOUR);
+        assert_eq!(hours["slices"].as_array().unwrap().len(), 1);
+        let slice = &hours["slices"][0];
+        assert_eq!(slice["state"], "clean");
+        assert_eq!(slice["account"], "fixture-account");
+        assert_eq!(slice["start_ms"], 50);
+        assert_eq!(slice["end_ms"], 100);
+        assert_eq!(
+            slice["usage"]["by_producer"]["broca"]["numerator"],
+            "575000"
+        );
+        assert_eq!(slice["fee"]["by_producer"]["broca"]["numerator"], "575000");
+
+        state
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE source_runtime SET lineage='fixture',consumed_ordinal=10,high_water_ordinal=11,
+                        pending_known=1,pending_unknown=0 WHERE source_key='fixture'",
+                    [],
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let hours = dispatch_share_read(&state, request).unwrap();
+        assert_eq!(hours["caught_up_at_ms"], i64::MIN);
+    }
+
+    #[test]
+    fn routed_share_reply_over_one_frame_is_refused_not_truncated() {
+        use subc_client_rs::HandlerOutcome;
+        let method = ops::OP_SHARE_READ;
+        let result = json!({"rows":[{"model":"x".repeat(subc_protocol::MAX_DELIVERED_FRAME_LEN)}]});
+        let outcome = route_reply::finish(method, route_reply::from_dispatch(method, Ok(result)));
+        let HandlerOutcome::ErrorWithDetail { code, detail, .. } = outcome else {
+            panic!("a share reply exceeding the delivered frame must be refused");
+        };
+        assert_eq!(code, "reply_too_large");
+        assert_eq!(detail["rows"], 1);
+    }
+}

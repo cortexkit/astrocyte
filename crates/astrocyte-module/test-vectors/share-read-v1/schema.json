@@ -1,0 +1,627 @@
+{
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "from_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "grain": {
+          "type": "string"
+        },
+        "grouping": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "now_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "part": {
+          "enum": [
+            "report"
+          ]
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "to_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "v": {
+          "enum": [
+            1
+          ]
+        },
+        "where": {
+          "additionalProperties": {
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "grouping",
+        "grain",
+        "timezone",
+        "v",
+        "part",
+        "now_ms"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "from_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "grain": {
+          "enum": [
+            "hour",
+            "day"
+          ]
+        },
+        "part": {
+          "enum": [
+            "quota"
+          ]
+        },
+        "quota_providers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "to_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "v": {
+          "enum": [
+            1
+          ]
+        }
+      },
+      "required": [
+        "from_ms",
+        "to_ms",
+        "grain",
+        "v",
+        "part"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "figures_only": {
+          "enum": [
+            true
+          ]
+        },
+        "first_revision": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "from_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "include_unmanaged": {
+          "type": "boolean"
+        },
+        "limit": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "now_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "part": {
+          "enum": [
+            "runs_list"
+          ]
+        },
+        "position": {
+          "additionalProperties": false,
+          "properties": {
+            "computer": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "sort_start_ms": {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "sort_start_ms",
+            "kind",
+            "id",
+            "computer"
+          ],
+          "type": "object"
+        },
+        "to_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "v": {
+          "enum": [
+            1
+          ]
+        },
+        "where": {
+          "additionalProperties": false,
+          "properties": {
+            "alfonso": {
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": "array"
+            },
+            "project_id": {
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": "array"
+            },
+            "runner": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "harness": {
+                    "type": "string"
+                  },
+                  "runner": {
+                    "enum": [
+                      "broca",
+                      "thalamus"
+                    ]
+                  }
+                },
+                "required": [
+                  "runner"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "status": {
+              "items": {
+                "enum": [
+                  "running",
+                  "unknown",
+                  "succeeded",
+                  "stopped",
+                  "failed",
+                  "completed_unclassified"
+                ]
+              },
+              "type": "array"
+            },
+            "work": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "task": {
+                    "type": "string"
+                  },
+                  "workload": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "workload"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "workspace": {
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": "array"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "required": [
+        "from_ms",
+        "to_ms",
+        "v",
+        "part",
+        "now_ms"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "type": "string"
+        },
+        "key": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "computer": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "id": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "job_kind": {
+                      "enum": [
+                        "worker",
+                        "seat",
+                        "sidekick"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "job_kind",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                "kind": {
+                  "enum": [
+                    "job"
+                  ]
+                }
+              },
+              "required": [
+                "computer",
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "computer": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "id": {
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "run_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "runner": {
+                          "enum": [
+                            "broca"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "runner",
+                        "run_id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "runner": {
+                          "enum": [
+                            "thalamus"
+                          ]
+                        },
+                        "turn_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "runner",
+                        "turn_id"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "kind": {
+                  "enum": [
+                    "run"
+                  ]
+                }
+              },
+              "required": [
+                "computer",
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "limit": {
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "now_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "part": {
+          "enum": [
+            "runs_detail"
+          ]
+        },
+        "v": {
+          "enum": [
+            1
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "v",
+        "part",
+        "now_ms"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "type": "string"
+        },
+        "from_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "key": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "computer": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "id": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "job_kind": {
+                      "enum": [
+                        "worker",
+                        "seat",
+                        "sidekick"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "job_kind",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                "kind": {
+                  "enum": [
+                    "job"
+                  ]
+                }
+              },
+              "required": [
+                "computer",
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "computer": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "id": {
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "run_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "runner": {
+                          "enum": [
+                            "broca"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "runner",
+                        "run_id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "runner": {
+                          "enum": [
+                            "thalamus"
+                          ]
+                        },
+                        "turn_id": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "runner",
+                        "turn_id"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "kind": {
+                  "enum": [
+                    "run"
+                  ]
+                }
+              },
+              "required": [
+                "computer",
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "limit": {
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "now_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "part": {
+          "enum": [
+            "runs_detail"
+          ]
+        },
+        "to_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "v": {
+          "enum": [
+            1
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "from_ms",
+        "to_ms",
+        "v",
+        "part",
+        "now_ms"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "cuts_ms": {
+          "items": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "interval_end_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "interval_start_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "part": {
+          "enum": [
+            "multiplier_hours"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "snapshot_at_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "v": {
+          "enum": [
+            1
+          ]
+        }
+      },
+      "required": [
+        "provider",
+        "interval_start_ms",
+        "interval_end_ms",
+        "snapshot_at_ms",
+        "v",
+        "part"
+      ],
+      "type": "object"
+    }
+  ],
+  "type": "object"
+}
