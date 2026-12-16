@@ -620,7 +620,7 @@ fn correction_ingest_schema() -> Value {
 
 pub type OpResult = Result<Value, (String, String)>;
 
-fn map_runs_error(error: astrocyte_core::runs::Error) -> (String, String) {
+pub(crate) fn map_runs_error(error: astrocyte_core::runs::Error) -> (String, String) {
     match error {
         astrocyte_core::runs::Error::Refusal(code) => {
             (code.into(), format!("runs request refused: {code}"))
@@ -657,13 +657,15 @@ fn op_runs_list(state: &SharedState, mut params: Value, clock: impl FnOnce() -> 
 
 fn op_runs_list_v2(state: &SharedState, mut params: Value, now: i64) -> OpResult {
     let computers = computers_member::take(&mut params, "invalid_request", "runs list v2 params")?;
+    if computers == computers_member::Computers::Fleet {
+        return crate::fleet::dispatch(state, OP_RUNS_LIST, params, || now);
+    }
     let request = serde_json::from_value(params).map_err(|e| {
         (
             "invalid_request".into(),
             format!("runs list v2 params: {e}"),
         )
     })?;
-    computers.require_this()?;
     let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
     let computer = state.attested_computer();
     read_value(state, |conn| {
@@ -702,13 +704,15 @@ fn op_runs_detail(state: &SharedState, mut params: Value, clock: impl FnOnce() -
     if runs_v2(&mut params)? {
         let computers =
             computers_member::take(&mut params, "invalid_request", "runs detail v2 params")?;
+        if computers == computers_member::Computers::Fleet {
+            return crate::fleet::dispatch(state, OP_RUNS_DETAIL, params, clock);
+        }
         let request = serde_json::from_value(params).map_err(|e| {
             (
                 "invalid_request".into(),
                 format!("runs detail v2 params: {e}"),
             )
         })?;
-        computers.require_this()?;
         let now = clock();
         let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
         let computer = state.attested_computer();
@@ -1192,19 +1196,18 @@ fn op_media_check(state: &SharedState, params: Value, clock: impl FnOnce() -> i6
 
 fn op_report(state: &SharedState, mut params: Value, clock: impl FnOnce() -> i64) -> OpResult {
     let computers = computers_member::take(&mut params, "malformed", "report params")?;
+    if computers == computers_member::Computers::Fleet {
+        return crate::fleet::dispatch(state, OP_REPORT, params, clock);
+    }
     let request: ReportRequest = serde_json::from_value(params)
         .map_err(|error| ("malformed".into(), format!("report params: {error}")))?;
-    computers.require_this()?;
     state.public_projection().report(&request, clock())
 }
 
 fn op_quota_history(state: &SharedState, mut params: Value) -> OpResult {
     let computers = computers_member::take(&mut params, "malformed", "quota history params")?;
     if computers == computers_member::Computers::Fleet {
-        let _: astrocyte_core::quota_history::QuotaHistoryRequest =
-            serde::Deserialize::deserialize(&params)
-                .map_err(|error| ("malformed".into(), format!("quota history params: {error}")))?;
-        computers.require_this()?;
+        return crate::fleet::dispatch(state, OP_QUOTA_HISTORY, params, now_ms);
     }
     crate::quota_history::read(state, params)
 }

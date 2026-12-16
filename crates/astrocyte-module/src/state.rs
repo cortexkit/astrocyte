@@ -77,6 +77,7 @@ struct Inner {
     source_discovery: Mutex<HashMap<String, bool>>,
     payer_waiting: Mutex<BTreeMap<String, usize>>,
     quota_bus: Arc<crate::quota_events::Control>,
+    fleet_client: crate::fleet::FleetClient,
     run_events: crate::run_events::Control,
     job_fact_currency: crate::refresher::attribution_source::JobFactCurrency,
     #[cfg(any(test, feature = "test-support"))]
@@ -375,6 +376,7 @@ impl SharedState {
             source_discovery: Mutex::new(HashMap::new()),
             payer_waiting: Mutex::new(BTreeMap::new()),
             quota_bus: Arc::default(),
+            fleet_client: crate::fleet::FleetClient::default(),
             run_events: crate::run_events::Control::default(),
             job_fact_currency: crate::refresher::attribution_source::JobFactCurrency::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -711,6 +713,10 @@ impl SharedState {
             .quota_bus
             .has_staged_access()
             .then(|| crate::peer_exchange::PeerAccess::Module(Arc::clone(&self.0.quota_bus)))
+    }
+
+    pub(crate) fn fleet_client(&self) -> &crate::fleet::FleetClient {
+        &self.0.fleet_client
     }
 
     #[cfg(any(test, feature = "test-support"))]

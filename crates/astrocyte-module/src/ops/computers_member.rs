@@ -33,18 +33,6 @@ pub(super) fn schema() -> Value {
     json!({"enum": ["this", "fleet"]})
 }
 
-impl Computers {
-    pub(super) fn require_this(self) -> Result<(), (String, String)> {
-        match self {
-            Self::This => Ok(()),
-            Self::Fleet => Err((
-                "fleet_unavailable".into(),
-                "Fleet reads are unavailable".into(),
-            )),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

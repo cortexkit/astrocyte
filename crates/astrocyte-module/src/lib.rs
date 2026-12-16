@@ -11,6 +11,7 @@ mod capacity_map;
 mod charge_basis_cache;
 pub mod config;
 mod event_wakes;
+mod fleet;
 mod fusiform_client;
 mod harness_paths;
 pub mod managed_settings;

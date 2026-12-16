@@ -1,0 +1,24 @@
+    {
+      "caller": "reserved:prefrontal",
+      "name": "one-computer-away",
+      "reply": {
+        "computers": [
+          {
+            "away_since_ms": "1735689600000",
+            "box_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fingerprint": "11111111111111111111111111111111",
+            "modules": [
+              "aft",
+              "occipital"
+            ],
+            "name": "Fixture desktop",
+            "reachable": false
+          }
+        ],
+        "version": "2"
+      },
+      "request": {
+        "method": "callosum.remote_providers_read",
+        "params": {}
+      }
+    }

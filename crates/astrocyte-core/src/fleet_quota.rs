@@ -16,11 +16,44 @@ pub struct QuotaPart {
     pub data_through_ms: Option<i64>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ShareWindow {
     #[serde(flatten)]
     pub window: Window,
     pub last_accepted_ms: i64,
+}
+
+impl<'de> Deserialize<'de> for ShareWindow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Flatten buffers decimal numbers as internal maps when serde_json
+        // has arbitrary precision enabled. Read percentages as typed floats
+        // directly, without changing the flat wire shape.
+        #[derive(Deserialize)]
+        struct Wire {
+            quota_provider: String,
+            account: Option<String>,
+            credential: Option<String>,
+            pool: String,
+            window_minutes: Option<i64>,
+            buckets: Vec<Bucket>,
+            resets: Vec<Reset>,
+            last_accepted_ms: i64,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            window: Window {
+                quota_provider: wire.quota_provider,
+                account: wire.account,
+                credential: wire.credential,
+                pool: wire.pool,
+                window_minutes: wire.window_minutes,
+                buckets: wire.buckets,
+                resets: wire.resets,
+            },
+            last_accepted_ms: wire.last_accepted_ms,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -143,6 +176,24 @@ pub fn merge<'a>(parts: impl IntoIterator<Item = (&'a str, QuotaPart)>) -> Fleet
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn quota_part_round_trips_decimal_buckets_and_resets() {
+        let mut sample = window(Some("account"), "credential", 250, 35.0);
+        sample.window.resets.push(Reset {
+            at_ms: 200,
+            from_percent: 97.0,
+            to_percent: 12.5,
+        });
+        let part = QuotaPart {
+            windows: vec![sample],
+            earliest_sample_ms: Some(50),
+            data_through_ms: Some(250),
+        };
+        let bytes = serde_json::to_vec(&part).unwrap();
+        let decoded: QuotaPart = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+    }
 
     fn window(account: Option<&str>, credential: &str, accepted: i64, percent: f64) -> ShareWindow {
         ShareWindow {
