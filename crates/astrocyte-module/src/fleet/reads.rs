@@ -131,7 +131,9 @@ impl Session {
             .map(|(id, reply)| {
                 (
                     id,
-                    reply.and_then(|mut parts| parts.pop().ok_or(Failure::Invalid)),
+                    reply.and_then(|mut parts| {
+                        parts.pop().ok_or(Failure::Invalid("empty reply".into()))
+                    }),
                 )
             })
             .collect()

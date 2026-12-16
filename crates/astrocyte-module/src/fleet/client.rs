@@ -31,7 +31,8 @@ pub(crate) enum Failure {
     Module(ErrorBody),
     Route(ErrorBody),
     Timeout,
-    Invalid,
+    /// A connection or reply that could not be used, with what went wrong.
+    Invalid(String),
 }
 
 impl Failure {
@@ -39,7 +40,7 @@ impl Failure {
         match self {
             Self::Roster(reason) => *reason,
             Self::Timeout => Reason::Timeout,
-            Self::Invalid => Reason::Error,
+            Self::Invalid(_) => Reason::Error,
             Self::Module(error) | Self::Route(error) => match error.code.as_str() {
                 "fed_not_exposed" => Reason::NotShared,
                 "fed_peer_away" | "unknown_module" => Reason::Offline,
@@ -61,7 +62,29 @@ impl Failure {
         } else if error.outcome_cause() == Some(OutcomeUnknownCause::Deadline) {
             Self::Timeout
         } else {
-            Self::Invalid
+            Self::Invalid(error.to_string())
+        }
+    }
+
+    /// Older Callosum builds permanently refuse callers outside their
+    /// allowlist, and a computer without Connected Devices has no fleet.
+    fn means_no_fleet(&self) -> bool {
+        matches!(
+            self,
+            Self::Module(error) | Self::Route(error) if matches!(
+                error.code.as_str(),
+                "not_permitted" | "unknown_module" | "fed_not_authorized"
+            )
+        )
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Roster(reason) => format!("roster reason {reason:?}"),
+            Self::Module(error) => format!("module refused {}: {}", error.code, error.message),
+            Self::Route(error) => format!("route refused {}: {}", error.code, error.message),
+            Self::Timeout => "timed out".into(),
+            Self::Invalid(detail) => format!("unusable reply or connection: {detail}"),
         }
     }
 }
@@ -69,6 +92,9 @@ impl Failure {
 #[derive(Default)]
 pub(crate) struct FleetClient {
     roster: Mutex<Option<(Instant, Arc<Roster>)>>,
+    /// The last discovery failure logged, so a repeated failure logs once
+    /// rather than on every fleet read.
+    last_failure: std::sync::Mutex<Option<String>>,
     #[cfg(any(test, feature = "test-support"))]
     fixture: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
@@ -111,26 +137,51 @@ impl FleetClient {
             match reply {
                 Ok(mut replies) => match replies.pop().and_then(Roster::decode) {
                     Some(roster) => {
+                        self.note_discovery(None);
                         let roster = Arc::new(roster);
                         *cached = Some((Instant::now() + ROSTER_TTL, Arc::clone(&roster)));
                         Discovery::Roster(roster)
                     }
-                    None => Discovery::Transient,
+                    None => {
+                        self.note_discovery(Some("roster reply failed validation".into()));
+                        Discovery::Transient
+                    }
                 },
-                Err(Failure::Module(error) | Failure::Route(error))
-                    if matches!(
-                        error.code.as_str(),
-                        "not_permitted" | "unknown_module" | "fed_not_authorized"
-                    ) =>
-                {
-                    // Older Callosum builds permanently refuse callers outside their allowlist.
+                Err(failure) if failure.means_no_fleet() => {
+                    self.note_discovery(Some(failure.describe()));
                     Discovery::NoFleet
                 }
-                Err(_) => Discovery::Transient,
+                Err(failure) => {
+                    self.note_discovery(Some(failure.describe()));
+                    Discovery::Transient
+                }
             }
         })
         .await
-        .unwrap_or(Discovery::Transient)
+        .unwrap_or_else(|_| {
+            self.note_discovery(Some("timed out".into()));
+            Discovery::Transient
+        })
+    }
+
+    /// Log a discovery failure when it first appears or changes, and the
+    /// recovery once, so a failing fleet read is diagnosable without a line
+    /// per request.
+    fn note_discovery(&self, failure: Option<String>) {
+        let mut last = self
+            .last_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *last == failure {
+            return;
+        }
+        match &failure {
+            Some(detail) => {
+                tracing::warn!(%detail, "fleet discovery through Connected Devices failed")
+            }
+            None => tracing::info!("fleet discovery through Connected Devices recovered"),
+        }
+        *last = failure;
     }
 }
 
@@ -195,7 +246,7 @@ async fn exchange<T: DeserializeOwned>(
                 if message == "daemon connection timeout" {
                     Failure::Timeout
                 } else {
-                    Failure::Invalid
+                    Failure::Invalid(message.into())
                 }
             })?;
         let route = peer_exchange::open_route(
@@ -215,8 +266,8 @@ async fn exchange<T: DeserializeOwned>(
                 .request(&route, body, peer_exchange::options(remaining(deadline)?))
                 .await
                 .map_err(Failure::from_call)?;
-            let reply: Envelope<T> =
-                serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
+            let reply: Envelope<T> = serde_json::from_slice(&bytes)
+                .map_err(|error| Failure::Invalid(format!("reply did not decode: {error}")))?;
             remaining(deadline)?;
             replies.push(reply.result);
         }
