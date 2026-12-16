@@ -1,0 +1,496 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "harness_ingest": {
+      "description": "Choose which local AI apps contribute to your spending history.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Read usage from local AI apps to show spending from those apps in your spending history.",
+          "title": "Read local app usage",
+          "type": "boolean",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
+        "exclude": {
+          "default": [],
+          "description": "Stop reading selected sources and remove their health rows. Usage already recorded stays in your spending history.",
+          "items": {
+            "description": "A local AI usage source to skip.",
+            "enum": [
+              "claude-code",
+              "claude-code-thalamus",
+              "pi-thalamus",
+              "codex",
+              "opencode",
+              "opencode-thalamus",
+              "thalamus-payer",
+              "pi",
+              "gemini",
+              "goose",
+              "omp",
+              "kimi",
+              "broca",
+              "colliculus"
+            ],
+            "title": "Usage source",
+            "type": "string",
+            "x-ck-apply": "live",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-required": false
+          },
+          "title": "Skip usage sources",
+          "type": "array",
+          "uniqueItems": true,
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ]
+        }
+      },
+      "title": "Local app usage",
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "spend_limits": {
+      "description": "Limit paid usage per day or month.",
+      "properties": {
+        "alfonso": {
+          "default": {},
+          "patternProperties": {
+            ".*": {
+              "properties": {
+                "day_usd": {
+                  "description": "Maximum paid usage in a day, in US dollars.",
+                  "maximum": 1000000,
+                  "minimum": 0,
+                  "title": "Daily limit",
+                  "type": "number",
+                  "x-ck-apply": "live",
+                  "x-ck-bound": "lower_only",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-required": false
+                },
+                "month_usd": {
+                  "description": "Maximum paid usage in a month, in US dollars.",
+                  "maximum": 1000000,
+                  "minimum": 0,
+                  "title": "Monthly limit",
+                  "type": "number",
+                  "x-ck-apply": "live",
+                  "x-ck-bound": "lower_only",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-required": false
+                }
+              },
+              "title": "Limits by period",
+              "type": "object",
+              "unevaluatedProperties": false
+            }
+          },
+          "title": "Fonso overrides",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-fleet": true
+        },
+        "alfonso_default": {
+          "properties": {
+            "day_usd": {
+              "description": "Maximum paid usage in a day, in US dollars.",
+              "maximum": 1000000,
+              "minimum": 0,
+              "title": "Daily limit",
+              "type": "number",
+              "x-ck-apply": "live",
+              "x-ck-bound": "lower_only",
+              "x-ck-fleet": true,
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            },
+            "month_usd": {
+              "description": "Maximum paid usage in a month, in US dollars.",
+              "maximum": 1000000,
+              "minimum": 0,
+              "title": "Monthly limit",
+              "type": "number",
+              "x-ck-apply": "live",
+              "x-ck-bound": "lower_only",
+              "x-ck-fleet": true,
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "title": "Default Fonso limits",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-absent": "loosest"
+        },
+        "at_limit": {
+          "default": "refuse",
+          "description": "Refuse paid usage or ask for approval when it would exceed a limit.",
+          "enum": [
+            "refuse",
+            "card"
+          ],
+          "title": "At a spend limit",
+          "type": "string",
+          "x-ck-apply": "live",
+          "x-ck-bound": "raise_only",
+          "x-ck-fleet": true,
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-ordering": [
+            "refuse",
+            "card"
+          ],
+          "x-ck-safety": {
+            "balanced": {
+              "line": "Refuse spending above the limit.",
+              "value": "refuse"
+            },
+            "careful": {
+              "line": "Refuse spending above the limit.",
+              "value": "refuse"
+            },
+            "locked": {
+              "line": "Ask for approval before spending above the limit.",
+              "value": "card"
+            },
+            "open": {
+              "line": "Refuse spending above the limit.",
+              "value": "refuse"
+            }
+          }
+        },
+        "media": {
+          "description": "Ask for approval or set an allowance for media a Fonso requests.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "all",
+                  "image",
+                  "video",
+                  "speech",
+                  "transcription",
+                  "music"
+                ]
+              },
+              "mode": {
+                "oneOf": [
+                  {
+                    "const": "ask"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "limit": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "number"
+                      },
+                      "period": {
+                        "const": "day"
+                      }
+                    },
+                    "required": [
+                      "limit",
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "limit": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "number"
+                      },
+                      "period": {
+                        "const": "month"
+                      }
+                    },
+                    "required": [
+                      "limit",
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "limit": {
+                        "maximum": 1000000,
+                        "minimum": 0,
+                        "type": "number"
+                      },
+                      "period": {
+                        "const": "once"
+                      },
+                      "since_ms": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "limit",
+                      "period",
+                      "since_ms"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "scope": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "alfonso": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "alfonso"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "project": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "project"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "workspace": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "workspace"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "overall": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "overall"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "scope",
+              "kind",
+              "mode"
+            ],
+            "type": "object"
+          },
+          "title": "Fonso media rules",
+          "type": "array",
+          "x-ck-apply": "live",
+          "x-ck-fleet": true,
+          "x-ck-kind": "json",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
+        "overall": {
+          "properties": {
+            "day_usd": {
+              "description": "Maximum paid usage in a day, in US dollars.",
+              "maximum": 1000000,
+              "minimum": 0,
+              "title": "Daily limit",
+              "type": "number",
+              "x-ck-apply": "live",
+              "x-ck-bound": "lower_only",
+              "x-ck-fleet": true,
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            },
+            "month_usd": {
+              "description": "Maximum paid usage in a month, in US dollars.",
+              "maximum": 1000000,
+              "minimum": 0,
+              "title": "Monthly limit",
+              "type": "number",
+              "x-ck-apply": "live",
+              "x-ck-bound": "lower_only",
+              "x-ck-fleet": true,
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "title": "Overall limits",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-absent": "loosest"
+        },
+        "project": {
+          "default": {},
+          "patternProperties": {
+            ".*": {
+              "properties": {
+                "day_usd": {
+                  "description": "Maximum paid usage in a day, in US dollars.",
+                  "maximum": 1000000,
+                  "minimum": 0,
+                  "title": "Daily limit",
+                  "type": "number",
+                  "x-ck-apply": "live",
+                  "x-ck-bound": "lower_only",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-required": false
+                },
+                "month_usd": {
+                  "description": "Maximum paid usage in a month, in US dollars.",
+                  "maximum": 1000000,
+                  "minimum": 0,
+                  "title": "Monthly limit",
+                  "type": "number",
+                  "x-ck-apply": "live",
+                  "x-ck-bound": "lower_only",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-required": false
+                }
+              },
+              "title": "Limits by period",
+              "type": "object",
+              "unevaluatedProperties": false,
+              "x-ck-absent": "loosest"
+            }
+          },
+          "title": "Project limits",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-absent": "loosest",
+          "x-ck-fleet": true
+        },
+        "sign_in": {
+          "default": {},
+          "patternProperties": {
+            ".*": {
+              "properties": {
+                "day_usd": {
+                  "description": "Maximum paid usage in a day, in US dollars.",
+                  "maximum": 1000000,
+                  "minimum": 0,
+                  "title": "Daily limit",
+                  "type": "number",
+                  "x-ck-apply": "live",
+                  "x-ck-bound": "lower_only",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-required": false
+                },
+                "month_usd": {
+                  "description": "Maximum paid usage in a month, in US dollars.",
+                  "maximum": 1000000,
+                  "minimum": 0,
+                  "title": "Monthly limit",
+                  "type": "number",
+                  "x-ck-apply": "live",
+                  "x-ck-bound": "lower_only",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-required": false
+                }
+              },
+              "title": "Limits by period",
+              "type": "object",
+              "unevaluatedProperties": false,
+              "x-ck-absent": "loosest"
+            }
+          },
+          "title": "Sign-in limits",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-absent": "loosest",
+          "x-ck-fleet": true
+        },
+        "time_zone": {
+          "description": "Use this IANA time zone for daily and monthly resets. Leave it unset to use this computer's time zone.",
+          "title": "Spend limit time zone",
+          "type": "string",
+          "x-ck-apply": "live",
+          "x-ck-fleet": true,
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
+        "when_unreachable": {
+          "default": "keep_going",
+          "description": "Keep checking spend with the last known totals, or refuse paid usage under a limit until this computer syncs.",
+          "enum": [
+            "keep_going",
+            "stop"
+          ],
+          "title": "When this computer can't reach the others",
+          "type": "string",
+          "x-ck-apply": "live",
+          "x-ck-bound": "raise_only",
+          "x-ck-fleet": true,
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-ordering": [
+            "keep_going",
+            "stop"
+          ]
+        }
+      },
+      "title": "Spend limits",
+      "type": "object",
+      "unevaluatedProperties": false
+    }
+  },
+  "title": "Spending Tracker",
+  "type": "object",
+  "unevaluatedProperties": false
+}

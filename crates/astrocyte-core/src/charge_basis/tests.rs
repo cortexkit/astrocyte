@@ -16,13 +16,7 @@ fn timeline_reply() -> PlanPricesResponse {
 fn charge_basis_plan_decision_uses_the_superseded_window() {
     let facts = ChargeBasisFacts::from_catalog(timeline_reply()).unwrap();
     assert_eq!(
-        decide(
-            None,
-            Some(PLAN),
-            PAIR,
-            Some(ESTABLISHED + 500),
-            Some(&facts)
-        ),
+        decide(Some(PLAN), PAIR, Some(ESTABLISHED + 500), Some(&facts)),
         Decision {
             basis: ChargeBasis::MeteredApi,
             source: DecisionSource::Plan {
@@ -84,28 +78,10 @@ fn fixture() -> ChargeBasisFacts {
 }
 
 #[test]
-fn charge_basis_setting_overrides_plan_and_pair_even_when_unknown() {
-    let facts = fixture();
-    assert_eq!(
-        decide(
-            Some(ChargeBasis::Unknown),
-            Some(PLAN),
-            PAIR,
-            Some(TRANSITION),
-            Some(&facts)
-        ),
-        Decision {
-            basis: ChargeBasis::Unknown,
-            source: DecisionSource::Setting
-        },
-    );
-}
-
-#[test]
 fn charge_basis_plan_precedes_pair_fact() {
     let facts = fixture();
     assert_eq!(
-        decide(None, Some(PLAN), PAIR, Some(TRANSITION), Some(&facts)),
+        decide(Some(PLAN), PAIR, Some(TRANSITION), Some(&facts)),
         Decision {
             basis: ChargeBasis::SubscriptionIncluded,
             source: DecisionSource::Plan {
@@ -120,7 +96,7 @@ fn charge_basis_plan_precedes_pair_fact() {
 fn charge_basis_pair_uses_superseded_value_inside_its_window() {
     let facts = fixture();
     assert_eq!(
-        decide(None, None, PAIR, Some(TRANSITION - 1), Some(&facts)),
+        decide(None, PAIR, Some(TRANSITION - 1), Some(&facts)),
         Decision {
             basis: ChargeBasis::SubscriptionIncluded,
             source: DecisionSource::Pair
@@ -128,7 +104,6 @@ fn charge_basis_pair_uses_superseded_value_inside_its_window() {
     );
     assert_eq!(
         decide(
-            None,
             Some(("openai", "no-tier")),
             PAIR,
             Some(TRANSITION),
@@ -147,17 +122,10 @@ fn charge_basis_no_catalog_or_instant_returns_unestablished_unknown() {
         basis: ChargeBasis::Unknown,
         source: DecisionSource::None,
     };
-    assert_eq!(
-        decide(None, Some(PLAN), PAIR, Some(TRANSITION), None),
-        expected
-    );
-    assert_eq!(
-        decide(None, Some(PLAN), PAIR, None, Some(&fixture())),
-        expected
-    );
+    assert_eq!(decide(Some(PLAN), PAIR, Some(TRANSITION), None), expected);
+    assert_eq!(decide(Some(PLAN), PAIR, None, Some(&fixture())), expected);
     assert_eq!(
         decide(
-            None,
             None,
             ("missing", "oauth"),
             Some(TRANSITION),
@@ -223,7 +191,7 @@ fn charge_basis_reads_the_paying_logins_vault_plan_not_a_hand_plan() {
             None,
             Some(DecisionInputs {
                 method: "oauth",
-                setting: None,
+                vault: None,
                 facts: Some(&facts),
             }),
         )
@@ -240,7 +208,7 @@ fn charge_basis_reads_the_paying_logins_vault_plan_not_a_hand_plan() {
     .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].count, 2);
-    assert_eq!(rows[0].source, "plan:openai/plus");
+    assert_eq!(rows[0].source, "catalog:plan:openai/plus");
     assert_eq!(rows[0].decided_basis, "subscription_included");
     assert!(rows[0].disagrees);
 }

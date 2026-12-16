@@ -5,6 +5,8 @@ use fusiform_protocol::{PlanAmount, PlanPriceWire, PlanPricesResponse};
 use subc_protocol::{Flags, Frame, FrameType};
 use subc_transport::{connection_file, read_frame, write_frame};
 
+#[path = "vault_source/charge_basis_tests.rs"]
+mod charge_basis_tests;
 #[path = "vault_source/claude_org_replay.rs"]
 mod claude_org_replay;
 
@@ -874,6 +876,7 @@ fn vault_shared_account_uses_latest_record_without_tick_order_churn() {
         &state,
         vec![Ok(Listing {
             plans: vec![older.clone(), current.clone()],
+            charge_bases: BTreeMap::new(),
             invalid_plan_tier_since: Vec::new(),
             start_date_unspecified: Vec::new(),
         })],
@@ -886,6 +889,7 @@ fn vault_shared_account_uses_latest_record_without_tick_order_churn() {
             &state,
             vec![Ok(Listing {
                 plans,
+                charge_bases: BTreeMap::new(),
                 invalid_plan_tier_since: Vec::new(),
                 start_date_unspecified: Vec::new(),
             })],

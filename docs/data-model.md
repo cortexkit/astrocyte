@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 101.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 102.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -526,20 +526,27 @@ when they are the only measurements on an event, or in runs' unpriced counts.
 
 ## Charge basis
 
-When a new call names a provider and sign-in method, the Tracker stores its
-decision in `usage_event.charge_basis`. The first available value wins: this
-computer's setting row, the paying login's dated catalog plan fact, the dated
-catalog fact for the provider and sign-in pair, then `unknown`. A call without
-either identifier keeps the supplied basis. At startup the Tracker loads cached
-catalog facts before intake starts. If the cached copy cannot be loaded, the
-Tracker logs a warning and continues without it; the next successful refresh
-replaces the copy. If there is no setting row and the Tracker has not loaded a
-catalog snapshot, the producer's basis stands and the decision source is
-`producer`. A successful reply with no applicable fact gives `unknown`, even
-after a restart. A failed refresh keeps the last good copy. Settings and catalog
-changes do not re-decide or reprice existing calls. Calls from before the Tracker
-began pricing from its intake decision (schema version 99) retain their stored
-basis, even if a diagnostic decision row disagrees.
+Migration 102 adds Vault and catalog source labels without changing any prior
+decision rows. The Tracker decides the basis for a new call at intake and
+records it in `usage_event.charge_basis`. It uses `resolved_credential`, falling back to
+`auth_selection`, to find the paying credential in its latest successful Vault
+listing. A known answer wins, even for a late call. The recorded source is
+`vault:override`, `vault:plan`, `vault:method`, or `vault:unknown` if only the
+source is absent or unrecognized.
+
+If the Vault answer or credential is absent, the Tracker looks for dated
+catalog facts at the call's occurrence time. It checks the paying login's Vault
+plan first (`catalog:plan:<provider>/<tier>`), then the provider and sign-in
+method (`catalog:pair`). A loaded catalog with no applicable fact gives
+`unknown` (`none`). If no catalog facts are loaded, the producer's basis stands
+(`producer`). Without a provider or sign-in method for the catalog lookup, the
+supplied basis is kept. An omitted producer basis is stored as `unknown`.
+
+Intake does not call either peer from its write transaction. Startup loads the
+last good catalog copy if it can, and failed refreshes keep the last good
+answers. Later changes do not re-decide or reprice existing calls. Calls from
+before the Tracker priced from its intake decision (schema version 99) keep
+their stored basis even if a diagnostic decision row disagrees.
 
 `charge_basis` is one of:
 

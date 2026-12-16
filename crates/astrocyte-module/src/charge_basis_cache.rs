@@ -225,7 +225,7 @@ mod tests {
             (
                 "metered_api".into(),
                 "subscription_included".into(),
-                "pair".into()
+                "catalog:pair".into()
             )
         );
         let (_, facts) = state.charge_basis_cache().snapshot().unwrap();
@@ -279,7 +279,7 @@ mod tests {
             (
                 "metered_api".into(),
                 "subscription_included".into(),
-                "pair".into()
+                "catalog:pair".into()
             )
         );
     }

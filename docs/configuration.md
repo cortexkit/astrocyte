@@ -26,6 +26,11 @@ file cannot be read or decoded. Tests:
 `check_config_accepts_only_the_remaining_members`,
 `check_config_names_each_harness_ingest_refusal`.
 
+Remove the retired `charge_basis` key before installing this version.
+`--check-config` refuses a file that still contains it and names the key.
+Set any pay-per-use or plan-covered overrides on the sign-ins in the Credential
+Vault instead.
+
 ## When a change takes effect
 
 Settings take effect live when the daemon delivers a view Astrocyte accepts.
@@ -84,21 +89,6 @@ The `pi-thalamus` source reads THALAMUS's declared on-demand Pi sessions under
 the [Pi sessions contract](thalamus-pi-sessions-contract.md). It is enabled
 unless excluded. The new exclusion value adds no config member: existing
 documents and stored generations remain compatible without naming it.
-
-### `charge_basis`
-
-```jsonc
-"charge_basis": { "anthropic": { "oauth": "subscription_included" } }
-```
-
-**How each sign-in's usage is valued** is an Advanced setting for exceptions on
-this computer. It applies live from the user layer only. Provider IDs match
-`^[a-z0-9][a-z0-9._-]{0,63}$`; sign-in methods match `^[a-z][a-z0-9_-]{0,31}$`.
-Each value is `metered_api`, `subscription_included`, or `unknown`. An explicit
-`unknown` overrides Model Catalog facts; an omitted entry leaves the decision
-to the catalog. There are no default entries. This setting does not affect pricing:
-the Tracker still prices calls using the basis supplied or implied by the app
-that reported the usage.
 
 ### `spend_limits.time_zone`
 
@@ -170,7 +160,7 @@ when the local value is an empty map or list. A unit is one period for an
 overall or default Fonso amount, the entire `alfonso`, `project`, `sign_in`
 or `media` map or list, the time zone, or either limit policy individually.
 The declared settings schema is pinned in
-`crates/astrocyte-module/test-vectors/settings-declaration-v5/`.
+`crates/astrocyte-module/test-vectors/settings-declaration-v6/`.
 
 ## Served quota coverage and pricing
 

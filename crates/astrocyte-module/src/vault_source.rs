@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use astrocyte_core::charge_basis::{VaultBasis, VaultBasisSource};
+use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::multiplier::PlanPriceSource;
 use astrocyte_core::vault_plan::{self, VaultPlan};
 use cortexkit_claustrum_client::{decode_list_scoped_reply, WatchNotice};
@@ -27,6 +29,7 @@ type Snapshot = Result<Listing, String>;
 #[derive(Debug)]
 pub(crate) struct Listing {
     plans: Vec<VaultPlan>,
+    charge_bases: BTreeMap<String, VaultBasis>,
     invalid_plan_tier_since: Vec<InvalidPlanTierSince>,
     // Without an explicit start date, a new observation timestamp is not
     // evidence that an unchanged plan started at a different time.
@@ -55,6 +58,20 @@ fn decode_listing(value: Value, now: i64) -> Snapshot {
     let raw = value["result"]["credentials"]
         .as_array()
         .ok_or("invalid_listing")?;
+    let charge_bases = raw
+        .iter()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            let basis = match ChargeBasis::parse(row["charge_basis"].as_str()?)? {
+                ChargeBasis::Unknown => return None,
+                known => known,
+            };
+            let source = row["charge_basis_source"]
+                .as_str()
+                .and_then(VaultBasisSource::parse);
+            Some((id.to_owned(), VaultBasis { basis, source }))
+        })
+        .collect();
     let mut invalid_plan_tier_since = Vec::new();
     let mut start_date_unspecified = Vec::new();
     let plans = listing
@@ -124,6 +141,7 @@ fn decode_listing(value: Value, now: i64) -> Snapshot {
         .collect();
     Ok(Listing {
         plans,
+        charge_bases,
         invalid_plan_tier_since,
         start_date_unspecified,
     })
@@ -410,6 +428,7 @@ impl Stage {
                 }
                 Ok(listing) => {
                     let result = self.append_snapshot(state, &listing).and_then(|changes| {
+                        state.replace_vault_charge_bases(listing.charge_bases);
                         self.invalid_plan_tier_since = listing.invalid_plan_tier_since;
                         self.vault_tiers = listing
                             .plans

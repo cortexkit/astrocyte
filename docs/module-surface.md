@@ -162,21 +162,21 @@ its reads and authentication retain their 15-second deadlines.
 
 ### 3.1 `spend.event.ingest`
 
-Records one usage event pushed by a peer. Required: `producer`,
-`producer_ref`, `charge_basis` (`metered_api`, `subscription_included` or
-`unknown`). Optional strings: `producer_lineage`, `prior_event_ref`,
+Records one usage event pushed by a peer. Required: `producer` and
+`producer_ref`. Optional strings: `producer_lineage`, `prior_event_ref`,
 `harness`, `project_root`, `session`, `run_ref`, `work_class`,
 `terminal_status`, `vendor_request_id`, `provider`, `model`, `account_ref`,
 `auth_selection`, `budget_request_id`. Optional integers: `occurred_at_ms`, `emitted_at_ms`,
 `attempt_ordinal`. `measurements` defaults to empty; each item has `role`,
 `unit`, `kind`, `source` and optional `quantity_units`, `quantity_exponent`.
 
-For a new event with a provider and sign-in method, pricing uses the Tracker's
-decision: this computer's setting row, the paying login's plan fact, the
-provider and sign-in pair fact, then `unknown`. Otherwise it uses the supplied
-basis. Without a setting row, the producer's basis stands until the Tracker
-loads catalog facts. Redelivery always compares with the basis the producer
-sent, not a later catalog value or the Tracker's decision.
+`charge_basis` is optional: `metered_api`, `subscription_included` or
+`unknown`. Omission records `unknown` as the producer basis. For a new call,
+the Tracker uses the paying credential's latest Vault answer, if known. Without
+that answer, it uses dated catalog facts (the paying login's plan, then the
+provider and sign-in method), then `unknown`. The producer's basis stands if
+the catalog cache is cold or the call lacks a provider or sign-in method for the
+catalog lookup. Redelivery compares the producer basis, not the decision.
 
 After budget admission, set `budget_request_id` to the request ID that placed
 the hold, not an extension ID or the returned `hold_id`. The optional `owner`

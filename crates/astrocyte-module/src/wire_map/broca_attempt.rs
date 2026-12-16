@@ -33,6 +33,7 @@ pub(crate) struct WireModelAttempt {
     resolved_credential_id: Option<String>,
     account_ref: Option<String>,
     served_account_ref: Option<String>,
+    #[serde(default)]
     charge_basis: ChargeBasis,
     charge_basis_mapping_version: Option<u32>,
     charge_basis_overrides: Option<String>,

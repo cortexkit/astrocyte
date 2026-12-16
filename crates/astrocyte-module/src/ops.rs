@@ -281,7 +281,7 @@ fn operation_params_schema(name: &str) -> Value {
             }),
         ),
         OP_EVENT_INGEST => closed_object(
-            &["producer", "producer_ref", "charge_basis"],
+            &["producer", "producer_ref"],
             json!({
                 "producer": string,
                 "producer_lineage": optional_string,
@@ -2322,7 +2322,7 @@ mod tests {
             sample(
                 OP_EVENT_INGEST,
                 vec![
-                    json!({"producer": "p", "producer_ref": "schema-minimal", "charge_basis": "metered_api"}),
+                    json!({"producer": "p", "producer_ref": "schema-minimal"}),
                     json!({
                         "producer": "p", "producer_lineage": "l", "producer_ref": "schema-full",
                         "prior_event_ref": "prior", "harness": "h", "project_root": "/work",
@@ -2850,7 +2850,12 @@ mod tests {
     }
 
     #[test]
-    fn charge_basis_setting_controls_pushed_pricing_and_is_not_rewritten_on_redelivery() {
+    fn charge_basis_vault_prices_pushed_events_without_producer_basis_and_preserves_redelivery() {
+        use astrocyte_core::{
+            charge_basis::{VaultBasis, VaultBasisSource},
+            fact::ChargeBasis,
+        };
+
         let state = test_state();
         dispatch(
             &state,
@@ -2862,18 +2867,24 @@ mod tests {
             }),
         )
         .unwrap();
-        crate::managed_settings::apply(
-            &state,
-            json!({
-                "charge_basis": {"anthropic": {"apikey": "subscription_included"}}
-            }),
-        )
-        .unwrap();
+        let set_vault_basis = |basis| {
+            state.replace_vault_charge_bases(
+                [(
+                    "apikey:anthropic:fixture".into(),
+                    VaultBasis {
+                        basis,
+                        source: Some(VaultBasisSource::Override),
+                    },
+                )]
+                .into(),
+            )
+        };
+        set_vault_basis(ChargeBasis::SubscriptionIncluded);
         let event = json!({
             "producer":"comparison-fixture", "producer_ref":"call-1", "provider":"anthropic",
             "model":"claude", "account_ref":"fixture",
             "auth_selection":"apikey:anthropic:fixture", "occurred_at_ms":1000,
-            "charge_basis":"metered_api", "measurements":[
+            "measurements":[
                 {"role":"input", "unit":"token", "kind":"raw", "source":"usage", "quantity_units":2_000_000, "quantity_exponent":0}
             ]
         });
@@ -2909,13 +2920,7 @@ mod tests {
         let mut second_event = event.clone();
         second_event["producer_ref"] = json!("call-2");
         dispatch(&state, OP_EVENT_INGEST, second_event).unwrap();
-        crate::managed_settings::apply(
-            &state,
-            json!({
-                "charge_basis": {"anthropic": {"apikey": "metered_api"}}
-            }),
-        )
-        .unwrap();
+        set_vault_basis(ChargeBasis::MeteredApi);
         let redelivery = dispatch(&state, OP_EVENT_INGEST, event).unwrap();
         assert_eq!(redelivery["event_id"], recorded["event_id"]);
         assert_eq!(redelivery["disposition"], "exact_redelivery");
@@ -2932,8 +2937,8 @@ mod tests {
             rows(1000, 1001),
             json!({"rows":[{
                 "producer":"comparison-fixture", "provider":"anthropic", "sign_in_method":"apikey",
-                "producer_basis":"metered_api", "decided_basis":"subscription_included",
-                "source":"setting", "count":2, "disagrees":true
+                "producer_basis":"unknown", "decided_basis":"subscription_included",
+                "source":"vault:override", "count":2, "disagrees":true
             }]})
         );
     }

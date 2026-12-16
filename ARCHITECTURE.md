@@ -46,7 +46,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 101; an older
+5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 102; an older
 binary refuses a newer store. Immutable-table triggers reject rewrites even
 through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
 [data model](docs/data-model.md#tables) describes the tables.
@@ -115,11 +115,10 @@ backstop. Spend verdicts never contact the hub.
 
 ## Pricing
 
-For new calls with provider and sign-in method, the Tracker records the charge
-basis from this computer's setting row, then the login's plan fact, then the
-pair fact, or unknown. Startup restores the last catalog facts read; with no
-setting and none ever read, the producer's basis stands. Calls missing either
-identifier keep the producer's basis.
+New calls use the paying credential's latest Vault basis if known. Otherwise
+the Tracker uses dated catalog facts for the login's plan, then the provider
+and sign-in method, or records unknown. With a cold catalog cache, the producer's
+basis stands if the Vault has no answer. Later changes do not re-decide recorded calls.
 
 Pricing uses dated catalog rates and records the fact or refusal. Reasoning
 uses the output rate only when the catalog allows it and no variant is selected.

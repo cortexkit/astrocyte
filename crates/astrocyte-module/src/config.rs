@@ -4,10 +4,7 @@ use astrocyte_core::canon::jcs_serialize;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-mod charge_basis;
 mod spend_limits;
-pub use charge_basis::ChargeBasisSettings;
-pub(crate) use charge_basis::{AUTH_METHOD_PATTERN, PROVIDER_PATTERN};
 pub(crate) use spend_limits::MAX_LIMIT_USD;
 pub use spend_limits::{AtLimit, LimitAmount, PeriodLimits, SpendLimits, WhenUnreachable};
 pub use spend_limits::{MediaAllowance, MediaRule, MediaRuleKind, MediaRuleMode, MediaRuleScope};
@@ -24,8 +21,6 @@ pub struct AstrocyteConfig {
     pub harness_ingest: HarnessIngest,
     #[serde(default, skip_serializing_if = "SpendLimits::is_default")]
     pub spend_limits: SpendLimits,
-    #[serde(default, skip_serializing_if = "ChargeBasisSettings::is_empty")]
-    pub charge_basis: ChargeBasisSettings,
 }
 
 // Settings layers can omit members with defaults. Stored generations use the
@@ -35,7 +30,6 @@ pub struct AstrocyteConfig {
 struct Settings {
     harness_ingest: IngestSettings,
     spend_limits: SpendLimits,
-    charge_basis: ChargeBasisSettings,
 }
 
 #[derive(Deserialize)]
@@ -63,7 +57,6 @@ impl Settings {
                 exclude: self.harness_ingest.exclude,
             },
             spend_limits: self.spend_limits,
-            charge_basis: self.charge_basis,
         })
     }
 }
@@ -280,15 +273,13 @@ fn validate_closed_shape(value: &serde_json::Value) -> Result<(), ConfigError> {
     let object = value
         .as_object()
         .ok_or_else(|| ConfigError::Decode("desired root must be an object".into()))?;
-    if let Some(unknown) = object.keys().find(|member| {
-        !matches!(
-            member.as_str(),
-            "harness_ingest" | "spend_limits" | "charge_basis"
-        )
-    }) {
+    if let Some(unknown) = object
+        .keys()
+        .find(|member| !matches!(member.as_str(), "harness_ingest" | "spend_limits"))
+    {
         return Err(ConfigError::UnknownMember(unknown.clone()));
     }
-    for member in ["harness_ingest", "spend_limits", "charge_basis"] {
+    for member in ["harness_ingest", "spend_limits"] {
         if object.get(member).is_some_and(|value| !value.is_object()) {
             return Err(ConfigError::Decode(format!("{member} must be an object")));
         }
@@ -318,7 +309,6 @@ pub fn default_desired() -> DesiredContent {
         poll_interval_secs: PRODUCTION_POLL_INTERVAL_SECS,
         harness_ingest: HarnessIngest::all_on(),
         spend_limits: SpendLimits::default(),
-        charge_basis: ChargeBasisSettings::default(),
     })
     .expect("the default desired settings are valid")
 }
@@ -330,18 +320,16 @@ fn validate_config(config: &AstrocyteConfig) -> Result<(), ConfigError> {
 
 pub(crate) fn decode_stored_optional_settings(
     bytes: &[u8],
-) -> Result<(SpendLimits, ChargeBasisSettings), serde_json::Error> {
+) -> Result<SpendLimits, serde_json::Error> {
     // Older generations can contain retired settings. Read only the optional
     // settings that still live in the canonical document.
     #[derive(Deserialize)]
     struct Stored {
         #[serde(default)]
         spend_limits: SpendLimits,
-        #[serde(default)]
-        charge_basis: ChargeBasisSettings,
     }
 
-    serde_json::from_slice::<Stored>(bytes).map(|stored| (stored.spend_limits, stored.charge_basis))
+    serde_json::from_slice::<Stored>(bytes).map(|stored| stored.spend_limits)
 }
 
 fn validate_poll_interval(value: u64) -> Result<(), ConfigError> {

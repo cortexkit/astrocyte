@@ -40,59 +40,55 @@ fn stored_settings(handler: &AstrocyteHandler) -> (i64, i64, String) {
         .unwrap()
 }
 
-#[tokio::test]
-async fn charge_basis_config_reviews_applies_and_restores_the_last_good_view() {
-    use astrocyte_core::fact::ChargeBasis;
-
-    let handler = handler();
-    let base = view(json!({"harness_ingest": {"enabled": true, "exclude": []}}));
-    let setting = json!({"anthropic": {"oauth": "subscription_included"}});
-    let effective = json!({"charge_basis": setting});
-    let reply = handler
-        .config_review(ConfigReviewRequest::new(
-            base.generation,
-            vec![ConfigLayerSnapshot::file(
-                DEFAULT_MODULE_ID,
-                ConfigLayer::User,
-                "never-read-this-file.jsonc",
-                Some(serde_json::to_vec(&effective).unwrap()),
-            )],
-            Some(base),
-        ))
-        .await;
-    assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
-    let mut expected = subc_client_rs::config::FieldChange::new(
-        DEFAULT_MODULE_ID,
-        "/charge_basis",
-        RecordedValue::new(Value::Null),
-        RecordedValue::new(setting),
-        ApplyKind::Live,
-    );
-    expected.new_source = Layer::User;
-    assert_eq!(reply.fields, vec![expected]);
+#[test]
+fn charge_basis_stored_config_ignores_retired_key_without_losing_other_settings() {
+    use sha2::{Digest, Sha256};
 
     let directory = tempfile::tempdir().unwrap();
     let state = state::leased_test_state(&directory);
-    assert!(state.desired_config().charge_basis.is_empty());
-    managed_settings::apply(&state, effective).unwrap();
-    assert!(
-        managed_settings::apply(&state, json!({"charge_basis": {"anthropic": {"oauth": 3}}}))
-            .is_err()
-    );
-    let assert_applied = |state: &state::SharedState| {
-        assert_eq!(
-            state
-                .desired_config()
-                .charge_basis
-                .get("anthropic", "oauth"),
-            Some(ChargeBasis::SubscriptionIncluded),
-        )
-    };
-    assert_applied(&state);
+    let active = json!({
+        "harness_ingest": {"enabled":true, "exclude":["codex"]},
+        "spend_limits": {"overall":{"day_usd":5}, "when_unreachable":"stop"}
+    });
+    managed_settings::apply(&state, active.clone()).unwrap();
+    let expected = state.desired_config();
+    let mut retired = serde_json::to_value(&expected).unwrap();
+    retired["charge_basis"] = json!({"anthropic": {"oauth": "subscription_included"}});
+    let stored_bytes = serde_json::to_vec(&retired).unwrap();
+    let stored_hash = format!("{:x}", Sha256::digest(&stored_bytes));
+    let mut proposed = active;
+    proposed["charge_basis"] = retired["charge_basis"].clone();
+    assert!(managed_settings::apply(&state, proposed).is_err());
     drop(state);
+    rusqlite::Connection::open(directory.path().join("ledger.db"))
+        .unwrap()
+        .execute(
+            "UPDATE desired_config SET canonical_bytes=?1,content_hash=?2 WHERE id=1",
+            rusqlite::params![stored_bytes, stored_hash],
+        )
+        .unwrap();
+
     let state = state::leased_test_state(&directory);
     astrocyte_module::hydrate_startup(&state);
-    assert_applied(&state);
+    assert_eq!(state.desired_config(), expected);
+    crate::ops::dispatch(&state, crate::ops::OP_EVENT_INGEST, json!({
+        "producer":"pushed-fixture", "producer_ref":"fresh", "provider":"anthropic",
+        "auth_selection":"oauth:anthropic:fixture", "occurred_at_ms":1000, "charge_basis":"metered_api"
+    })).unwrap();
+    let rows = crate::ops::dispatch(
+        &state,
+        crate::ops::OP_CHARGE_BASIS_COMPARE,
+        json!({"from_ms":0, "to_ms":1001}),
+    )
+    .unwrap();
+    assert_eq!(
+        rows["rows"],
+        json!([{
+            "producer":"pushed-fixture", "provider":"anthropic", "sign_in_method":"oauth",
+            "producer_basis":"metered_api", "decided_basis":"metered_api",
+            "source":"producer", "count":1, "disagrees":false
+        }])
+    );
 }
 
 #[test]

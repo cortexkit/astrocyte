@@ -227,6 +227,7 @@ struct Record {
     recorded_at: i64,
     provider: String,
     model: String,
+    // A payer row can leave the producer's basis unstated (SQL NULL).
     charge_basis: Option<String>,
     auth_selection: String,
     account_ref: Option<String>,
@@ -1310,12 +1311,14 @@ mod tests {
 
     #[test]
     fn charge_basis_thalamus_payer_uses_the_payer_auth_selection() {
+        use astrocyte_core::charge_basis::{VaultBasis, VaultBasisSource};
         use serde_json::json;
 
         let home = TempDir::new().unwrap();
         let store = open_store(home.path());
         let mut row = claude_code_keep_warm_row();
         row["auth_selection"] = json!("oauth:anthropic:fixture");
+        row.as_object_mut().unwrap().remove("charge_basis");
         store
             .execute(
                 "UPDATE payer_meta SET value=?1 WHERE key='incarnation'",
@@ -1330,10 +1333,23 @@ mod tests {
             .unwrap();
         insert_recorded_row(&store, &row);
         let state = test_state();
-        crate::managed_settings::apply(
+        state.replace_vault_charge_bases(
+            [(
+                "oauth:anthropic:fixture".into(),
+                VaultBasis {
+                    basis: ChargeBasis::SubscriptionIncluded,
+                    source: Some(VaultBasisSource::Plan),
+                },
+            )]
+            .into(),
+        );
+        crate::ops::dispatch(
             &state,
+            crate::ops::OP_SUBSCRIPTION_SET,
             json!({
-                "charge_basis": {"anthropic": {"oauth": "metered_api"}}
+                "account_ref":"acct-1", "provider":"anthropic", "plan_name":"plan",
+                "recurring_cost_minor":100, "currency":"USD", "amount_exponent":2,
+                "period":"month", "effective_from":1
             }),
         )
         .unwrap();
@@ -1351,9 +1367,36 @@ mod tests {
             result["rows"],
             json!([{
                 "producer":"thalamus-harness", "provider":"anthropic", "sign_in_method":"oauth",
-                "producer_basis":"subscription_included", "decided_basis":"metered_api", "source":"setting", "count":1, "disagrees":true
+                "producer_basis":"unknown", "decided_basis":"subscription_included", "source":"vault:plan", "count":1, "disagrees":true
             }])
         );
+        let event_id = state
+            .with_conn(|conn| {
+                conn.query_row("SELECT event_id FROM usage_event", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        crate::ops::dispatch(
+            &state,
+            crate::ops::OP_EVENT_REPRICE,
+            json!({"event_id":event_id}),
+        )
+        .unwrap();
+        let (measurements, covered) = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT count(*) FROM measurement), count(*) FROM priced_charge
+                 WHERE outcome='covered' AND charge_nanos=0",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert!(measurements > 0);
+        assert_eq!(covered, measurements);
     }
 
     #[test]

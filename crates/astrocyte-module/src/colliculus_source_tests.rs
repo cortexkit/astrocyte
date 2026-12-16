@@ -543,14 +543,29 @@ fn media_feed_pages_commit_before_ack_and_retry_failed_ack() {
 
 #[test]
 fn charge_basis_media_sign_in_uses_the_wire_method_not_credential_id() {
+    use astrocyte_core::multiplier::PlanPriceSource;
+    use fusiform_protocol::{PlanPricesRequest, PlanPricesResponse};
+
+    struct Catalog;
+    impl PlanPriceSource for Catalog {
+        fn plan_prices(
+            &self,
+            _: PlanPricesRequest,
+        ) -> Result<PlanPricesResponse, CatalogCallError> {
+            Ok(serde_json::from_value(json!({
+                "resolved_at_ms": 1, "prices": [], "tier_vocabulary":"vendor", "unit_policy":"list",
+                "quota_pools":[], "service_tier_models":[], "plan_charge_basis":[],
+                "charge_basis": [
+                    {"provider_id":"example", "auth_method":"apikey", "basis":"subscription_included",
+                     "established_at_ms":0, "source":{"ref":"https://example.invalid/key","quote":"Covered"}},
+                    {"provider_id":"example", "auth_method":"oauth", "basis":"metered_api",
+                     "established_at_ms":0, "source":{"ref":"https://example.invalid/oauth","quote":"Metered"}}
+                ]
+            })).unwrap())
+        }
+    }
     let state = test_state();
-    crate::managed_settings::apply(
-        &state,
-        json!({
-            "charge_basis": {"example": {"apikey": "subscription_included", "oauth": "metered_api"}}
-        }),
-    )
-    .unwrap();
+    state.refresh_charge_basis(&Catalog, 1).unwrap();
     let mut oauth = vendor_entry(2);
     oauth["record"]["auth_method"] = json!("oauth");
     oauth["record"]["credential_ref"] = json!("apikey:example:misleading-prefix");
@@ -566,9 +581,9 @@ fn charge_basis_media_sign_in_uses_the_wire_method_not_credential_id() {
         comparison["rows"],
         json!([
             {"producer":"colliculus", "provider":"example", "sign_in_method":"apikey",
-             "producer_basis":"metered_api", "decided_basis":"subscription_included", "source":"setting", "count":1, "disagrees":true},
+             "producer_basis":"metered_api", "decided_basis":"subscription_included", "source":"catalog:pair", "count":1, "disagrees":true},
             {"producer":"colliculus", "provider":"example", "sign_in_method":"oauth",
-             "producer_basis":"subscription_included", "decided_basis":"metered_api", "source":"setting", "count":1, "disagrees":true}
+             "producer_basis":"subscription_included", "decided_basis":"metered_api", "source":"catalog:pair", "count":1, "disagrees":true}
         ])
     );
 }

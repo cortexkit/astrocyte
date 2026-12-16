@@ -7,7 +7,8 @@ use std::{
 };
 
 use astrocyte_core::{
-    capacity::CapacityFreshness, catalog_client::CatalogClient, store::StoreInitError,
+    capacity::CapacityFreshness, catalog_client::CatalogClient, charge_basis::VaultBasis,
+    store::StoreInitError,
 };
 use cortexkit_store::SqliteStore;
 use rusqlite::{Connection, OpenFlags, Transaction};
@@ -66,6 +67,7 @@ struct Inner {
     desired: RwLock<DesiredSnapshot>,
     catalog: RwLock<Option<CatalogClient>>,
     charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache,
+    vault_charge_bases: RwLock<BTreeMap<String, VaultBasis>>,
     producer_degraded: RwLock<BTreeMap<String, String>>,
     projection: RwLock<ProjectionSnapshot>,
     projection_degraded: RwLock<Option<String>>,
@@ -368,6 +370,7 @@ impl SharedState {
             }),
             catalog: RwLock::new(None),
             charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache::default(),
+            vault_charge_bases: RwLock::default(),
             producer_degraded: RwLock::new(BTreeMap::new()),
             projection_degraded: RwLock::new(None),
             spend_last_attempt_ms: Mutex::new(None),
@@ -1419,13 +1422,12 @@ fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
     }
     let harness_ingest = config::decode_harness_ingest_column(ingest_column.as_deref())
         .map_err(|error| error.to_string())?;
-    let (spend_limits, charge_basis) = config::decode_stored_optional_settings(&canonical_bytes)
+    let spend_limits = config::decode_stored_optional_settings(&canonical_bytes)
         .map_err(|error| format!("invalid stored optional settings: {error}"))?;
     let validated = config::canonicalize(AstrocyteConfig {
         poll_interval_secs,
         harness_ingest,
         spend_limits,
-        charge_basis,
     })
     .map_err(|error| error.to_string())?;
     Ok((

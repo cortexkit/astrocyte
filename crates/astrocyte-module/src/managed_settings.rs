@@ -12,7 +12,6 @@ use subc_config::{Schema, ValidationContext};
 const ENABLED: &str = "/harness_ingest/enabled";
 const EXCLUDE: &str = "/harness_ingest/exclude";
 const SPEND_LIMITS: &str = "/spend_limits";
-const CHARGE_BASIS: &str = "/charge_basis";
 // The fleet marks that share spend limits are live and require daemon 0.67.7
 // or later on every computer.
 const FLEET_MARKS: bool = true;
@@ -78,7 +77,6 @@ fn document(fleet_marks: bool) -> Value {
                     }
                 }
             },
-            "charge_basis": charge_basis(),
             "spend_limits": {
                 "type": "object",
                 "title": "Spend limits",
@@ -151,32 +149,6 @@ fn document(fleet_marks: bool) -> Value {
         }
     }
     schema
-}
-
-fn charge_basis() -> Value {
-    json!({
-        "type": "object",
-        "title": "How each sign-in's usage is valued",
-        "description": "Override the Model Catalog for selected providers and sign-in methods on this computer.",
-        "x-ck-level": "advanced",
-        "x-ck-apply": "live",
-        "x-ck-layers": ["user"],
-        "unevaluatedProperties": false,
-        "patternProperties": {(config::PROVIDER_PATTERN): {
-            "type": "object",
-            "title": "Sign-in methods",
-            "unevaluatedProperties": false,
-            "patternProperties": {(config::AUTH_METHOD_PATTERN): {
-                "type": "string",
-                "title": "Charge basis",
-                "description": "Treat usage as pay-per-use, plan-covered, or unknown.",
-                "enum": ["metered_api", "subscription_included", "unknown"],
-                "x-ck-required": false,
-                "x-ck-apply": "live",
-                "x-ck-layers": ["user"]
-            }}
-        }}
-    })
 }
 
 fn media_rules() -> Value {
@@ -351,7 +323,7 @@ fn review_fields(
     let base = request.base.as_ref();
     let defaults = schema().defaults();
     let mut fields = Vec::new();
-    for path in [ENABLED, EXCLUDE, SPEND_LIMITS, CHARGE_BASIS] {
+    for path in [ENABLED, EXCLUDE, SPEND_LIMITS] {
         let old = base.and_then(|view| view.effective.pointer(path));
         // Older approved views predate the optional limits.
         let old = if path == SPEND_LIMITS {

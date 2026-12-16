@@ -2525,15 +2525,17 @@ mod tests {
         let resolved_at_ms = 45_678;
         let peer = CatalogPeer::start(event_at - 1, 9, resolved_at_ms);
         let state = Arc::new(test_state());
-        // The fake catalog serves no charge-basis facts. Once the refresher has
-        // read them, an undecided pair becomes unknown and the call stays
-        // unpriced, so whether this event priced would depend on which came
-        // first. A setting row decides the basis before any catalog read.
-        crate::managed_settings::apply(
+        // Record before the refresher reads the fake catalog's empty basis
+        // facts: a cold cache keeps the producer's metered basis.
+        let event_id = crate::ops::dispatch(
             &state,
-            json!({"charge_basis": {"anthropic": {"apikey": "metered_api"}}}),
+            crate::ops::OP_EVENT_INGEST,
+            serde_json::to_value(event(event_at)).unwrap(),
         )
-        .unwrap();
+        .unwrap()["event_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         state.install_test_catalog_path(peer.path.clone());
         let stop = Arc::new(AtomicBool::new(false));
         // The refresher's first loop iteration prices whatever is queued. If
@@ -2560,15 +2562,6 @@ mod tests {
         wait_until("the refresher installing the configured catalog", || {
             state.catalog_client().is_some()
         });
-        let event_id = crate::ops::dispatch(
-            &state,
-            crate::ops::OP_EVENT_INGEST,
-            serde_json::to_value(event(event_at)).unwrap(),
-        )
-        .unwrap()["event_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
         let request = serde_json::to_vec(&json!({
             "method": crate::ops::OP_EVENT_REPRICE,
             "params": {"event_id": event_id}

@@ -150,6 +150,7 @@ pub struct EventRecordRequest {
     /// surface unchanged.
     #[serde(skip)]
     pub resolved_credential: Option<String>,
+    #[serde(default)]
     pub charge_basis: ChargeBasis,
     /// BROCA's charge-basis provenance, carried verbatim from its usage
     /// export: the shipped charge-basis table version, and which local

@@ -917,17 +917,25 @@ fn broca_speed_twin_attempt_prices_the_base_row_at_its_fast_rate() {
 
 #[test]
 fn charge_basis_model_runner_attempts_each_record_one_decision() {
+    use astrocyte_core::{
+        charge_basis::{VaultBasis, VaultBasisSource},
+        fact::ChargeBasis,
+    };
+
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("run-index.db");
     load_vectors(POOLED, &path);
     let state = test_state();
-    crate::managed_settings::apply(
-        &state,
-        json!({
-            "charge_basis": {"anthropic": {"apikey": "subscription_included"}}
-        }),
-    )
-    .unwrap();
+    state.replace_vault_charge_bases(
+        [(
+            "apikey:anthropic-pool-key-2".into(),
+            VaultBasis {
+                basis: ChargeBasis::SubscriptionIncluded,
+                source: Some(VaultBasisSource::Method),
+            },
+        )]
+        .into(),
+    );
     drain(&state, &path);
     drain(&state, &path);
     let result = crate::ops::dispatch(
@@ -941,7 +949,7 @@ fn charge_basis_model_runner_attempts_each_record_one_decision() {
         json!([{
             "producer":"broca", "provider":"anthropic", "sign_in_method":"apikey",
             "producer_basis":"metered_api", "decided_basis":"subscription_included",
-            "source":"setting", "count":2, "disagrees":true
+            "source":"vault:method", "count":2, "disagrees":true
         }])
     );
     assert_eq!(
@@ -963,6 +971,79 @@ impl astrocyte_core::multiplier::PlanPriceSource for ChargeBasisCatalog {
     ) -> Result<fusiform_protocol::PlanPricesResponse, CatalogCallError> {
         Ok(self.0.clone())
     }
+}
+
+#[test]
+fn charge_basis_model_runner_attempt_without_producer_basis_prices_as_covered() {
+    use astrocyte_core::{
+        charge_basis::{VaultBasis, VaultBasisSource},
+        fact::ChargeBasis,
+    };
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "no-producer-basis", 1);
+    let mut rows = sample_rows(POOLED);
+    for row in rows.iter_mut().filter(|row| row["kind"] == "model_attempt") {
+        assert!(row
+            .as_object_mut()
+            .unwrap()
+            .remove("charge_basis")
+            .is_some());
+    }
+    append_values(&path, &rows);
+    let state = test_state();
+    state.replace_vault_charge_bases(
+        [(
+            "apikey:anthropic-pool-key-2".into(),
+            VaultBasis {
+                basis: ChargeBasis::SubscriptionIncluded,
+                source: Some(VaultBasisSource::Override),
+            },
+        )]
+        .into(),
+    );
+    crate::ops::dispatch(
+        &state,
+        crate::ops::OP_SUBSCRIPTION_SET,
+        json!({
+            "account_ref":"acct2", "provider":"anthropic", "plan_name":"plan",
+            "recurring_cost_minor":100, "currency":"USD", "amount_exponent":2,
+            "period":"month", "effective_from":1
+        }),
+    )
+    .unwrap();
+    assert_eq!(drain(&state, &path).events_recorded, 2);
+    price(&state, false, false);
+
+    assert_eq!(
+        read_rows(
+            &state,
+            "SELECT d.producer_basis,e.charge_basis,d.source FROM usage_event e
+         JOIN charge_basis_decision d USING(event_key) ORDER BY e.event_key",
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?
+            ))
+        ),
+        vec![
+            (
+                "unknown".into(),
+                "subscription_included".into(),
+                "vault:override".into()
+            );
+            2
+        ]
+    );
+    assert!(count(&state, "measurement") > 0);
+    assert_eq!(
+        count(
+            &state,
+            "priced_charge WHERE outcome='covered' AND charge_nanos=0"
+        ),
+        count(&state, "measurement")
+    );
 }
 
 #[test]
@@ -1086,7 +1167,7 @@ fn charge_basis_model_runner_plan_prices_unknown_as_covered_and_replays_producer
     let original_decision = json!([{
         "producer":"broca", "provider":"anthropic", "sign_in_method":"oauth",
         "producer_basis":"unknown", "decided_basis":"subscription_included",
-        "source":"plan:anthropic/pro", "count":1, "disagrees":true
+        "source":"catalog:plan:anthropic/pro", "count":1, "disagrees":true
     }]);
     assert_eq!(comparison(), original_decision);
 
@@ -1123,22 +1204,40 @@ fn charge_basis_model_runner_plan_prices_unknown_as_covered_and_replays_producer
 }
 
 #[test]
-fn charge_basis_model_runner_go_uses_the_setting_without_a_plan_fact() {
+fn charge_basis_model_runner_go_uses_the_resolved_vault_credential_without_catalog() {
+    use astrocyte_core::{
+        charge_basis::{VaultBasis, VaultBasisSource},
+        fact::ChargeBasis,
+    };
+
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("run-index.db");
     create_store(&path, "go-basis", 1);
     let mut fact = sample_rows(LEGACY).pop().unwrap();
     fact["provider"] = json!("opencode-go");
-    fact["auth_selection"] = json!("apikey:opencode-go:login");
+    fact["auth_selection"] = json!("gateway:fixture:route");
+    fact["resolved_credential_id"] = json!("apikey:opencode-go:login");
     append_values(&path, &[fact]);
     let state = test_state();
-    crate::managed_settings::apply(
-        &state,
-        json!({
-            "charge_basis": {"opencode-go": {"apikey": "subscription_included"}}
-        }),
-    )
-    .unwrap();
+    state.replace_vault_charge_bases(
+        [
+            (
+                "gateway:fixture:route".into(),
+                VaultBasis {
+                    basis: ChargeBasis::MeteredApi,
+                    source: Some(VaultBasisSource::Method),
+                },
+            ),
+            (
+                "apikey:opencode-go:login".into(),
+                VaultBasis {
+                    basis: ChargeBasis::SubscriptionIncluded,
+                    source: Some(VaultBasisSource::Override),
+                },
+            ),
+        ]
+        .into(),
+    );
     assert!(state.charge_basis_cache().snapshot().is_none());
     assert_eq!(drain(&state, &path).events_recorded, 1);
     let rows = read_rows(&state, "SELECT charge_basis FROM usage_event", |r| {
@@ -1156,7 +1255,7 @@ fn charge_basis_model_runner_go_uses_the_setting_without_a_plan_fact() {
         json!([{
             "producer":"broca", "provider":"opencode-go", "sign_in_method":"apikey",
             "producer_basis":"metered_api", "decided_basis":"subscription_included",
-            "source":"setting", "count":1, "disagrees":true
+            "source":"vault:override", "count":1, "disagrees":true
         }])
     );
 }

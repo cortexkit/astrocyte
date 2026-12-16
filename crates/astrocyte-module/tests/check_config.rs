@@ -35,6 +35,10 @@ fn check_config_accepts_only_the_remaining_members() {
         ),
         ("reasoning_billed_as_output", "[]"),
         ("poll_interval_secs", "30"),
+        (
+            "charge_basis",
+            r#"{"anthropic":{"oauth":"subscription_included"}}"#,
+        ),
     ] {
         let document = VALID.replacen('{', &format!(r#"{{"{member}":{value},"#), 1);
         std::fs::write(&config, document).unwrap();

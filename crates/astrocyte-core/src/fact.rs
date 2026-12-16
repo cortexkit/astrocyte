@@ -13,11 +13,12 @@ use serde::{Deserialize, Serialize};
 use crate::canon::{canonical_string_object_hash, CanonError};
 
 /// How an event's measurements are charged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChargeBasis {
     MeteredApi,
     SubscriptionIncluded,
+    #[default]
     Unknown,
 }
 

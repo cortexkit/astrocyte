@@ -123,7 +123,6 @@ fn at(timelines: &Timelines, provider: &str, key: &str, at_ms: i64) -> Option<Ch
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DecisionSource<'a> {
-    Setting,
     Plan { provider: &'a str, tier: &'a str },
     Pair,
     None,
@@ -135,21 +134,13 @@ pub struct Decision<'a> {
     pub source: DecisionSource<'a>,
 }
 
-/// Decide from the caller's settings, paying plan and dated catalog facts.
-/// An explicit setting of unknown is a decision, not a missing value.
+/// Apply the catalog's dated plan and sign-in method rules in order.
 pub fn decide<'a>(
-    setting: Option<ChargeBasis>,
     plan: Option<(&'a str, &'a str)>,
     pair: (&str, &str),
     at_ms: Option<i64>,
     facts: Option<&ChargeBasisFacts>,
 ) -> Decision<'a> {
-    if let Some(basis) = setting {
-        return Decision {
-            basis,
-            source: DecisionSource::Setting,
-        };
-    }
     if let (Some(at_ms), Some(facts)) = (at_ms, facts) {
         if let Some((provider, tier)) = plan {
             if let Some(basis) = facts.plan_at(provider, tier, at_ms) {
@@ -195,7 +186,7 @@ fn vault_plan_key(
     }))
 }
 
-fn paying_credential(event: &EventRecordRequest) -> Option<&str> {
+pub fn paying_credential(event: &EventRecordRequest) -> Option<&str> {
     event
         .resolved_credential
         .as_deref()
@@ -209,10 +200,34 @@ pub fn credential_sign_in_method(event: &EventRecordRequest) -> Option<&str> {
         .filter(|method| !method.is_empty())
 }
 
-/// Local inputs for deciding a new call. Catalog facts are already cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultBasisSource {
+    Override,
+    Plan,
+    Method,
+}
+
+impl VaultBasisSource {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "override" => Some(Self::Override),
+            "plan" => Some(Self::Plan),
+            "method" => Some(Self::Method),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaultBasis {
+    pub basis: ChargeBasis,
+    pub source: Option<VaultBasisSource>,
+}
+
+/// Local inputs for deciding a new call. Vault answers and catalog facts are cached.
 pub struct DecisionInputs<'a> {
     pub method: &'a str,
-    pub setting: Option<ChargeBasis>,
+    pub vault: Option<VaultBasis>,
     pub facts: Option<&'a ChargeBasisFacts>,
 }
 
@@ -227,36 +242,42 @@ pub(crate) fn decide_event<'a>(
     event: &EventRecordRequest,
     inputs: DecisionInputs<'a>,
 ) -> rusqlite::Result<Option<EventDecision<'a>>> {
-    let Some(provider) = event.provider.as_deref().filter(|id| !id.is_empty()) else {
-        return Ok(None);
-    };
     let DecisionInputs {
         method,
-        setting,
+        vault,
         facts,
     } = inputs;
     if method.is_empty() {
         return Ok(None);
     }
+    if let Some(vault) = vault {
+        let source = match vault.source {
+            Some(VaultBasisSource::Override) => "vault:override",
+            Some(VaultBasisSource::Plan) => "vault:plan",
+            Some(VaultBasisSource::Method) => "vault:method",
+            None => "vault:unknown",
+        };
+        return Ok(Some(EventDecision {
+            basis: vault.basis,
+            method,
+            source: source.into(),
+        }));
+    }
+    let Some(provider) = event.provider.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
     // A cold cache says nothing about a login's basis. A loaded catalog with
     // no matching fact, on the other hand, can lead to an unknown decision.
-    if setting.is_none() && facts.is_none() {
+    if facts.is_none() {
         return Ok(Some(EventDecision {
             basis: event.charge_basis,
             method,
             source: "producer".into(),
         }));
     }
-    let plan_key = match (
-        setting,
-        facts,
-        event.occurred_at_ms,
-        paying_credential(event),
-    ) {
+    let plan_key = match (event.occurred_at_ms, paying_credential(event)) {
         // Use the time the call occurred, with no fallback for an undated event.
-        (None, Some(_), Some(at), Some(credential)) => {
-            vault_plan_key(tx, credential, provider, at)?
-        }
+        (Some(at), Some(credential)) => vault_plan_key(tx, credential, provider, at)?,
         _ => None,
     };
     let plan = plan_key.as_deref().and_then(|key| {
@@ -265,17 +286,10 @@ pub(crate) fn decide_event<'a>(
         key.split_once('/')
             .filter(|(plan_provider, tier)| *plan_provider == provider && !tier.is_empty())
     });
-    let decision = decide(
-        setting,
-        plan,
-        (provider, method),
-        event.occurred_at_ms,
-        facts,
-    );
+    let decision = decide(plan, (provider, method), event.occurred_at_ms, facts);
     let source = match decision.source {
-        DecisionSource::Setting => "setting".into(),
-        DecisionSource::Plan { provider, tier } => format!("plan:{provider}/{tier}"),
-        DecisionSource::Pair => "pair".into(),
+        DecisionSource::Plan { provider, tier } => format!("catalog:plan:{provider}/{tier}"),
+        DecisionSource::Pair => "catalog:pair".into(),
         DecisionSource::None => "none".into(),
     };
     Ok(Some(EventDecision {

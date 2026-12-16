@@ -44,13 +44,17 @@ fn settings_declaration_vectors_match_served_schema() {
         unreachable["x-ck-ordering"],
         serde_json::json!(["keep_going", "stop"])
     );
-    let charge_basis = &declaration.schema["properties"]["charge_basis"];
-    assert_eq!(charge_basis["x-ck-level"], "advanced");
-    assert_eq!(charge_basis["x-ck-layers"], serde_json::json!(["user"]));
-    assert_eq!(charge_basis["x-ck-apply"], "live");
-    assert!(charge_basis.get("default").is_none());
     let mut marked = declaration.schema;
-    let mut previous = marked.clone();
+    assert!(marked["properties"].get("charge_basis").is_none());
+    let mut v5 = marked.clone();
+    // Older samples still declared the retired setting. Take that property
+    // from the published schema instead of keeping a second builder for it.
+    let published_v5: Value = serde_json::from_slice(include_bytes!(
+        "../../../test-vectors/settings-declaration-v5/schema.json"
+    ))
+    .unwrap();
+    v5["properties"]["charge_basis"] = published_v5["properties"]["charge_basis"].clone();
+    let mut previous = v5.clone();
     restore_partner_wording(&mut previous);
     let mut old = previous.clone();
     let limits = &mut old["properties"]["spend_limits"]["properties"];
@@ -90,9 +94,10 @@ fn settings_declaration_vectors_match_served_schema() {
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
     check_vectors(&root.join("settings-declaration-v4"), None, &mut previous);
+    check_vectors(&root.join("settings-declaration-v5"), None, &mut v5);
     let export = std::env::var_os("ASTROCYTE_WRITE_SETTINGS_VECTORS").map(PathBuf::from);
     check_vectors(
-        &root.join("settings-declaration-v5"),
+        &root.join("settings-declaration-v6"),
         export.as_deref(),
         &mut marked,
     );
