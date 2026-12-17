@@ -863,7 +863,9 @@ dropping a successful computer.
   computer as `computer:<box id>` or a transient discovery failure as
   `computer:discovery`. These rows are routing-ineligible, just like rows with
   a local source backlog. The refresher can replace them when the inputs are
-  resolved within its seven-day look-back. No fleet (as defined under
+  resolved within its seven-day look-back. A day that waits only on other
+  computers is tried again after a minute, doubling up to ten minutes, not on
+  every refresher pass, because each try re-reads the day's calls. No fleet (as defined under
   [Fleet reads](#fleet-reads)) means local measurement without a computer
   backlog. A `not_shared` or `older_build` peer does not delay a measurement;
   diagnostic pools do not gain computer backlog entries.

@@ -8,7 +8,7 @@ use astrocyte_core::multiplier::{
     provider_day::{self, ProviderDay},
 };
 use fusiform_protocol::{PlanPricesRequest, PlanPricesResponse};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 #[path = "fleet_multiplier.rs"]
@@ -40,6 +40,9 @@ pub(crate) struct MultiplierStage {
     /// Keep every reason so interleaved retries of missed days do not repeat logs.
     failure_logged: BTreeSet<(String, Option<String>, String)>,
     dated_plan_backoff: Option<DatedPlanBackoff>,
+    /// Provider/day pairs waiting on another computer's inputs, with when to
+    /// try again (tick ms) and the current wait (ms).
+    fleet_retry: BTreeMap<(String, String), (i64, i64)>,
     /// The rates version whose model timelines are still being read, set
     /// when a full tick's pass ran out of time. Passes then continue between
     /// ticks until every model is read.
@@ -157,9 +160,35 @@ impl MultiplierStage {
             recorded: BTreeSet::new(),
             failure_logged: BTreeSet::new(),
             dated_plan_backoff: None,
+            fleet_retry: BTreeMap::new(),
             rates_pending: None,
             rate_backoff: RateBackoff::default(),
         }
+    }
+
+    /// Every attempt at a day re-reads the trailing week of its calls, so a
+    /// day that waits only on another computer (discovery failing, a peer
+    /// asleep or unreachable) is tried again after a minute, doubling up to
+    /// ten minutes, instead of on every tick. Recording the day or an
+    /// operator reopening it clears the wait.
+    const FLEET_RETRY_FIRST_MS: i64 = 60_000;
+    const FLEET_RETRY_MAX_MS: i64 = 10 * 60_000;
+
+    fn fleet_wait_pending(&self, key: &(String, String), now_ms: i64) -> bool {
+        self.fleet_retry
+            .get(key)
+            .is_some_and(|(retry_at_ms, _)| *retry_at_ms > now_ms)
+    }
+
+    fn fleet_retry_later(&mut self, key: (String, String), now_ms: i64) {
+        let wait_ms = self
+            .fleet_retry
+            .get(&key)
+            .map_or(Self::FLEET_RETRY_FIRST_MS, |(_, wait_ms)| {
+                wait_ms.saturating_mul(2).min(Self::FLEET_RETRY_MAX_MS)
+            });
+        self.fleet_retry
+            .insert(key, (now_ms.saturating_add(wait_ms), wait_ms));
     }
 
     /// True while model timelines for the current catalog are still unread.
@@ -284,8 +313,10 @@ impl MultiplierStage {
         };
         let reopened = std::mem::take(&mut *state.multiplier_reopened_days().lock().unwrap());
         self.recorded.retain(|(_, day)| day >= oldest_day);
+        self.fleet_retry.retain(|(_, day), _| day >= oldest_day);
         for key in reopened {
             self.recorded.remove(&key);
+            self.fleet_retry.remove(&key);
         }
         self.failure_logged
             .retain(|(_, day, _)| day.as_ref().is_none_or(|day| day >= oldest_day));
@@ -312,7 +343,9 @@ impl MultiplierStage {
                     return;
                 }
                 let recorded_key = (quota_provider.clone(), day.clone());
-                if self.recorded.contains(&recorded_key) {
+                if self.recorded.contains(&recorded_key)
+                    || self.fleet_wait_pending(&recorded_key, now_ms)
+                {
                     continue;
                 }
                 let provider_day = ProviderDay {
@@ -323,20 +356,36 @@ impl MultiplierStage {
                 };
                 let mode = match state.with_read_op(|conn| {
                     if !provider_day.recorded(conn).map_err(multiplier_refusal)? {
-                        Ok(Some(DayMode::Original {
-                            process_started_at_ms: self.process_started_at_ms,
-                        }))
+                        Ok(Some((
+                            DayMode::Original {
+                                process_started_at_ms: self.process_started_at_ms,
+                            },
+                            false,
+                        )))
                     } else if provider_day
                         .needs_source_repair(conn)
                         .map_err(multiplier_refusal)?
                     {
-                        Ok(Some(DayMode::SourceRepair))
+                        // A repair missing only other computers' inputs
+                        // cannot succeed until one of them answers.
+                        let fleet_only = provider_day
+                            .missing_backlog_sources(conn)
+                            .map_err(multiplier_refusal)?
+                            .iter()
+                            .all(|source| source.starts_with("computer:"));
+                        Ok(Some((DayMode::SourceRepair, fleet_only)))
                     } else {
                         Ok(None)
                     }
                 }) {
-                    Ok(Some(mode)) => mode,
+                    Ok(Some((mode, fleet_only))) => {
+                        if fleet_only {
+                            self.fleet_retry_later(recorded_key.clone(), now_ms);
+                        }
+                        mode
+                    }
                     Ok(None) => {
+                        self.fleet_retry.remove(&recorded_key);
                         self.recorded.insert(recorded_key);
                         continue;
                     }
@@ -448,7 +497,9 @@ impl MultiplierStage {
             Ok(DailyOutcome::Stopped | DailyOutcome::Deferred) => {}
             Ok(DailyOutcome::Recorded(observations)) => {
                 if observations.iter().all(|row| row.source_backlog.is_empty()) {
-                    self.recorded.insert((day.provider.into(), day.day.into()));
+                    let key = (day.provider.to_string(), day.day.to_string());
+                    self.fleet_retry.remove(&key);
+                    self.recorded.insert(key);
                 }
                 for observation in observations {
                     tracing::info!(
@@ -479,6 +530,16 @@ impl MultiplierStage {
         catalog_pending: bool,
         error: DayError,
     ) {
+        // The source list names other computers as `computer:<id>`; only
+        // those waits are spaced out, local sources are retried every tick.
+        let key = (day.provider.to_string(), day.day.to_string());
+        if error.code == "source_reads_pending"
+            && error.message.contains("computer:")
+            // A fleet-only repair already scheduled its retry when it started.
+            && !self.fleet_wait_pending(&key, snapshot_at_ms)
+        {
+            self.fleet_retry_later(key, snapshot_at_ms);
+        }
         let waiting = match error.code.as_str() {
             "catalog_unavailable" => catalog_pending,
             "source_reads_pending" => matches!(mode, DayMode::SourceRepair),
@@ -1369,13 +1430,15 @@ mod multiplier_stage_tests {
                 MultiplierStage::starting_at(Some(fusiform.clone()), DAY_START - DAY_MS);
             stage.tick(&state, false, DEADLINE - 1);
             assert!(day_heads(&state).is_empty());
-            stage.tick(&state, false, DEADLINE);
+            // The offline computer's day waits a minute before its next try.
+            let retry = DEADLINE - 1 + MultiplierStage::FLEET_RETRY_FIRST_MS;
+            stage.tick(&state, false, retry);
             let local = head(&state);
             assert_backlog(&local, &format!("computer:{REMOTE}"));
             assert_eq!(local["api_nanos"], 70_000_000);
 
             *status.lock().unwrap() = RemoteState::Clean;
-            stage.tick(&state, false, DEADLINE + 1);
+            stage.tick(&state, false, retry + 1);
             let repaired = head(&state);
             assert_eq!(
                 repaired["supersedes"], local["observation_id"],
@@ -1389,13 +1452,13 @@ mod multiplier_stage_tests {
             assert!(stage.recorded.contains(&("codex".into(), DAY.into())));
 
             *status.lock().unwrap() = RemoteState::Offline;
-            recompute(&state, &fusiform, DAY, Some("codex"), DEADLINE + 2).unwrap();
+            recompute(&state, &fusiform, DAY, Some("codex"), retry + 2).unwrap();
             let reopened = head(&state);
             assert_backlog(&reopened, &format!("computer:{REMOTE}"));
             assert_eq!(reopened["api_nanos"], local["api_nanos"]);
 
             *status.lock().unwrap() = RemoteState::Clean;
-            stage.tick(&state, false, DEADLINE + 3);
+            stage.tick(&state, false, retry + 3);
             let repaired_again = head(&state);
             assert_eq!(repaired_again["supersedes"], reopened["observation_id"]);
             assert_eq!(repaired_again["api_nanos"], repaired["api_nanos"]);
@@ -1417,7 +1480,8 @@ mod multiplier_stage_tests {
             let mut stage = MultiplierStage::starting_at(Some(fusiform.clone()), late_start);
             stage.tick(&state, false, late_deadline - 1);
             assert!(day_heads(&state).is_empty());
-            stage.tick(&state, false, late_deadline);
+            let retry = late_deadline - 1 + MultiplierStage::FLEET_RETRY_FIRST_MS;
+            stage.tick(&state, false, retry);
             let local = head(&state);
             assert_backlog(&local, &format!("computer:{REMOTE}"));
             assert_eq!(local["api_nanos"], 10_000_000);
@@ -1428,10 +1492,11 @@ mod multiplier_stage_tests {
             install_catalog(&restarted, &fusiform);
             daemon.install(&restarted);
             *status.lock().unwrap() = RemoteState::Clean;
-            MultiplierStage::starting_at(Some(fusiform), late_deadline + 1).tick(
+            // A restart starts with no waits, so the repair runs at once.
+            MultiplierStage::starting_at(Some(fusiform), retry + 1).tick(
                 &restarted,
                 false,
-                late_deadline + 1,
+                retry + 1,
             );
             let repaired = head(&restarted);
             assert_eq!(repaired["supersedes"], local["observation_id"]);
@@ -1448,23 +1513,31 @@ mod multiplier_stage_tests {
             install_catalog(&state, &fusiform);
             let (daemon, status) = install_peer(&state, RemoteState::Transient, None);
             let mut stage = MultiplierStage::new(Some(fusiform.clone()));
+            let first = MultiplierStage::FLEET_RETRY_FIRST_MS;
             stage.tick(&state, false, DEADLINE - 1);
             assert!(day_heads(&state).is_empty());
+            // Inside the minute's wait the day is not read again.
             stage.tick(&state, false, DEADLINE);
+            assert!(day_heads(&state).is_empty());
+            let retry = DEADLINE - 1 + first;
+            stage.tick(&state, false, retry);
             let local = head(&state);
             assert_backlog(&local, "computer:discovery");
             let all = all_rows(&state);
-            for now in [DEADLINE + 1, DEADLINE + 2] {
-                stage.tick(&state, false, now);
-                assert_eq!(all_rows(&state), all);
-            }
+            // The first repair runs on the next tick. It fails, so its wait
+            // doubles and the tick after it asks nothing.
+            stage.tick(&state, false, retry + 1);
+            assert_eq!(all_rows(&state), all);
+            let asked = daemon.requests().len();
+            stage.tick(&state, false, retry + 2);
+            assert_eq!(all_rows(&state), all);
             assert_eq!(
                 daemon.requests().len(),
-                4,
-                "each transient is retried once per tick"
+                asked,
+                "a failed transient waits before it is retried"
             );
             *status.lock().unwrap() = RemoteState::Clean;
-            stage.tick(&state, false, DEADLINE + 3);
+            stage.tick(&state, false, retry + 1 + 2 * first);
             let repaired = head(&state);
             assert_eq!(repaired["supersedes"], local["observation_id"]);
             assert_eq!(repaired["source_backlog"], json!([]));
