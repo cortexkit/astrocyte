@@ -2671,6 +2671,7 @@ mod tests {
         assert_eq!(
             named(ManagementOperationKind::Query),
             std::collections::BTreeSet::from([
+                "allowance.left",
                 "spend.charge.explain",
                 "spend.charge_basis.compare",
                 "spend.ledger.coverage",
