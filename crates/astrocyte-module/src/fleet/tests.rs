@@ -93,6 +93,9 @@ impl Daemon {
                                     } else {
                                         received.lock().unwrap().push((target.clone(), body.clone()));
                                         match respond(target.clone(), body).await {
+                                            // Connected Devices answers with the body itself; a
+                                            // Tracker share answers inside a `result` envelope.
+                                            Reply::Result(result) if target == "callosum" => (FrameType::Response, result),
                                             Reply::Result(result) => (FrameType::Response, json!({"result":result})),
                                             Reply::Refusal(code, message) => (FrameType::Error, json!({"code":code,"message":message})),
                                             Reply::Invalid => (FrameType::Response, json!({"wrong":7})),

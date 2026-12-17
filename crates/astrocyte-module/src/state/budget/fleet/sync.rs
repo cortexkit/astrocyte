@@ -137,9 +137,9 @@ async fn account_name_within(
     )
     .await
     .ok()?;
+    // Connected Devices answers with the body itself, not a `result` envelope.
     let reply: serde_json::Value = serde_json::from_slice(&reply).ok()?;
     reply
-        .get("result")?
         .get("account_name")?
         .as_str()
         .filter(|name| !name.is_empty())

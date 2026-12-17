@@ -131,6 +131,7 @@ impl FleetClient {
                 "fleet-discovery",
                 "callosum.remote_providers_read",
                 vec![json!({})],
+                Reply::Bare,
                 deadline,
             )
             .await;
@@ -204,6 +205,7 @@ pub(crate) async fn fetch<T: DeserializeOwned>(
                     "fleet-spending",
                     OP_SHARE_READ,
                     parts,
+                    Reply::Enveloped,
                     deadline,
                 )
                 .await
@@ -230,12 +232,22 @@ struct Envelope<T> {
     result: T,
 }
 
+/// How a reply body carries its answer. Connected Devices answers with the
+/// body itself (its `remote-providers-v1` and `identity-read-v1` samples);
+/// a Spending Tracker answers inside `{"result": ...}`.
+#[derive(Clone, Copy)]
+enum Reply {
+    Bare,
+    Enveloped,
+}
+
 async fn exchange<T: DeserializeOwned>(
     access: &PeerAccess,
     module_id: String,
     session: &str,
     method: &str,
     parts: Vec<Value>,
+    shape: Reply,
     deadline: Instant,
 ) -> Result<Vec<T>, Failure> {
     tokio::time::timeout_at(deadline, async {
@@ -266,10 +278,16 @@ async fn exchange<T: DeserializeOwned>(
                 .request(&route, body, peer_exchange::options(remaining(deadline)?))
                 .await
                 .map_err(Failure::from_call)?;
-            let reply: Envelope<T> = serde_json::from_slice(&bytes)
+            let decoded = match shape {
+                Reply::Bare => serde_json::from_slice::<T>(&bytes),
+                Reply::Enveloped => {
+                    serde_json::from_slice::<Envelope<T>>(&bytes).map(|reply| reply.result)
+                }
+            };
+            let reply = decoded
                 .map_err(|error| Failure::Invalid(format!("reply did not decode: {error}")))?;
             remaining(deadline)?;
-            replies.push(reply.result);
+            replies.push(reply);
         }
         Ok(replies)
     })

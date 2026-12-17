@@ -434,7 +434,8 @@ async fn budget_fleet_reads_callosum_name_and_omits_it_when_unavailable() {
                 )
             } else if let Some(case) = cases.next() {
                 assert_eq!(body, case["request"]);
-                (FrameType::Response, json!({"result":case["reply"]}))
+                // Connected Devices sends the sample's reply as the body.
+                (FrameType::Response, case["reply"].clone())
             } else {
                 assert_eq!(body, json!({"method":"callosum.identity_read","params":{}}));
                 refusals += 1;
