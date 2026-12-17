@@ -916,6 +916,295 @@ fn broca_saved_admission_segments_add_no_calls_or_charges() {
     }
 }
 
+/// Model Runner's usage facts written without `charge_basis`,
+/// `charge_basis_mapping_version` or `charge_basis_overrides`
+/// (`tests/vectors/broca-usage-facts-no-basis-v1.1`: the exact `segment_json`
+/// bytes Model Runner's own writers store, synthetic identities only). The
+/// Tracker decides each call's charge basis itself: the vault's answer for the
+/// paying credential first, else the Model Catalog's (provider, sign-in
+/// method) fact. Each file is replayed through the store drain and the
+/// pricing pass; the billed segment and its attempt are replayed in both
+/// reading orders.
+#[test]
+fn broca_usage_facts_without_charge_basis_are_decided_by_the_tracker() {
+    use astrocyte_core::{
+        charge_basis::{VaultBasis, VaultBasisSource},
+        fact::ChargeBasis,
+    };
+    const BILLED_SEGMENT: &str = "billed.segment.json";
+    const BILLED_ATTEMPT: &str = "billed.model_attempt.json";
+    const UNMEASURED: &str = "unmeasured.model_attempt.json";
+    const PRESELECTION: &str = "preselection.segment.json";
+    const WARM: &str = "warm.segment.json";
+    const SYSTEM_ONE: &str = "system_one.paid.json";
+
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/broca-usage-facts-no-basis-v1.1");
+    let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(sums.as_bytes())),
+        "4be4808750101ca4c410d2000624de5ce13a9b3c4ec1d9e88a879600a35d4150"
+    );
+    let names: Vec<_> = sums
+        .lines()
+        .map(|line| {
+            let (hash, name) = line.split_once("  ").unwrap();
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(bytes)), hash, "{name}");
+            name
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            BILLED_ATTEMPT,
+            BILLED_SEGMENT,
+            "manifest.json",
+            PRESELECTION,
+            SYSTEM_ONE,
+            UNMEASURED,
+            WARM
+        ]
+    );
+
+    // The catalog knows one sign-in method fact: a Typesafe API key is
+    // metered. No plan fact applies to any of these calls.
+    let mut catalog: Value = serde_json::from_str(include_str!(
+        "../../../astrocyte-core/test-vectors/fusiform-charge-basis-v2/synthetic-at-transition.json"
+    ))
+    .unwrap();
+    catalog["charge_basis"] = json!([{
+        "auth_method":"apikey", "basis":"metered_api", "provider_id":"typesafe",
+        "established_at_ms":1_700_000_000_000_i64,
+        "source":{"quote":"Synthetic: each token is billed.", "ref":"https://example.invalid/metered"}
+    }]);
+    catalog["plan_charge_basis"] = json!([]);
+    let catalog: fusiform_protocol::PlanPricesResponse = serde_json::from_value(catalog).unwrap();
+
+    let replay = |files: &[&str]| {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "usage-facts-no-basis", 1);
+        for (index, name) in files.iter().enumerate() {
+            let body = std::fs::read_to_string(dir.join(name)).unwrap();
+            let fact: Value = serde_json::from_str(&body).unwrap();
+            for member in [
+                "charge_basis",
+                "charge_basis_mapping_version",
+                "charge_basis_overrides",
+            ] {
+                assert!(fact.get(member).is_none(), "{name} carries {member}");
+            }
+            add_segment(
+                &path,
+                i64::try_from(index + 1).unwrap(),
+                fact["fact_id"].as_str().unwrap(),
+                &body,
+            );
+        }
+        let state = test_state();
+        // The vault's answer for the credential that paid Model Runner's calls.
+        state.replace_vault_charge_bases(
+            [(
+                "vault-credential-synthetic-1".into(),
+                VaultBasis {
+                    basis: ChargeBasis::MeteredApi,
+                    source: Some(VaultBasisSource::Method),
+                },
+            )]
+            .into(),
+        );
+        state
+            .refresh_charge_basis(&ChargeBasisCatalog(catalog.clone()), 1)
+            .unwrap();
+        drain(&state, &path);
+        assert!(set_aside_rows(&state).is_empty(), "{files:?}");
+        assert_eq!(count(&state, "rejected_delivery"), 0, "{files:?}");
+        price(&state, false, false);
+        state
+    };
+    // Each call with its decided basis, the decision's source, and its
+    // measurement and charge counts and total.
+    type Call = (String, String, Option<String>, i64, i64, Option<i64>);
+    let calls = |state: &SharedState| -> Vec<Call> {
+        read_rows(
+            state,
+            "SELECT e.producer_ref,e.charge_basis,d.source,
+                    (SELECT count(*) FROM measurement m WHERE m.event_key=e.event_key),
+                    (SELECT count(*) FROM priced_charge p WHERE p.event_key=e.event_key),
+                    (SELECT SUM(p.charge_nanos) FROM priced_charge p WHERE p.event_key=e.event_key)
+               FROM usage_event e LEFT JOIN charge_basis_decision d USING(event_key)
+              ORDER BY e.event_key",
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+    };
+    let fact_id = |name: &str| -> String {
+        let fact: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap();
+        fact["fact_id"].as_str().unwrap().to_owned()
+    };
+    let vault_call = |producer_ref: String, measured: i64, nanos: Option<i64>| -> Call {
+        (
+            producer_ref,
+            "metered_api".into(),
+            Some("vault:method".into()),
+            measured,
+            measured,
+            nanos,
+        )
+    };
+
+    // The billed set: the attempt is the one call and the one set of charges,
+    // whichever of the two facts is read first. The segment is kept as
+    // evidence for the attempt's usage and never priced. At the fake
+    // catalog's $1 per million tokens, 1,200 input and 340 output tokens
+    // cost 1,540,000 nanodollars.
+    let segment = fact_id(BILLED_SEGMENT);
+    let attempt = fact_id(BILLED_ATTEMPT);
+    for order in [
+        [BILLED_SEGMENT, BILLED_ATTEMPT],
+        [BILLED_ATTEMPT, BILLED_SEGMENT],
+    ] {
+        let state = replay(&order);
+        assert_eq!(
+            calls(&state),
+            [vault_call(
+                format!("model_attempt:{attempt}:0"),
+                2,
+                Some(1_540_000)
+            )],
+            "{order:?}"
+        );
+        assert_eq!(
+            read_rows(
+                &state,
+                "SELECT fact_id,share_index,segment_fact_id FROM broca_attempt_detail",
+                |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?
+                ))
+            ),
+            [(attempt.clone(), 0, Some(segment.clone()))],
+            "{order:?}"
+        );
+        assert_eq!(
+            read_rows(
+                &state,
+                "SELECT e.fact_id,e.run_id,m.role,m.unit,m.quantity_units
+                   FROM broca_segment_evidence e JOIN broca_segment_measurement m USING(segment_key)
+                  ORDER BY m.role",
+                |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?
+                ))
+            ),
+            ["input", "output"].map(|role| (
+                segment.clone(),
+                "billed".to_string(),
+                role.to_string(),
+                "token".to_string(),
+                Some(if role == "input" { 1200 } else { 340 })
+            )),
+            "{order:?}"
+        );
+        // The drain records at 3,000 ms, so the segment is checked an hour later.
+        assert_eq!(check_segments(&state, 3_603_001), 1, "{order:?}");
+        assert_eq!(
+            coverage(&state)["broca_segment_usage_mismatches"],
+            0,
+            "{order:?}"
+        );
+    }
+
+    // A request that got no answer has unknown usage: a call with no
+    // measurements, which is never priced at zero.
+    let state = replay(&[UNMEASURED]);
+    assert_eq!(
+        calls(&state),
+        [vault_call(
+            format!("model_attempt:{}:0", fact_id(UNMEASURED)),
+            0,
+            None
+        )]
+    );
+    assert_eq!(count(&state, "priced_charge"), 0);
+
+    // A cache warm is one call priced from its own usage: 4 input, 900 cache
+    // read and 1 output token.
+    let state = replay(&[WARM]);
+    assert_eq!(calls(&state), [vault_call(fact_id(WARM), 3, Some(905_000))]);
+
+    // A paid System One item names its key only by `auth_selection`, so its
+    // basis comes from the catalog's Typesafe API key fact: 100 input and 3
+    // output tokens.
+    let state = replay(&[SYSTEM_ONE]);
+    assert_eq!(
+        calls(&state),
+        [(
+            fact_id(SYSTEM_ONE),
+            "metered_api".into(),
+            Some("catalog:pair".into()),
+            2,
+            2,
+            Some(103_000)
+        )]
+    );
+    assert_eq!(
+        read_rows(
+            &state,
+            "SELECT e.auth_selection,e.resolved_credential,d.sign_in_method
+               FROM usage_event e JOIN charge_basis_decision d USING(event_key)",
+            |r| Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?
+            ))
+        ),
+        [(
+            Some("apikey:typesafe:synthetic".to_string()),
+            None,
+            "apikey".to_string()
+        )]
+    );
+
+    // The span before an account was chosen reached no provider. It is marked
+    // `usage_in_attempts` with no attempt sharing it, like the preselection
+    // segments in `tests/vectors/broca-spending-replay-v1`, so it is kept as
+    // evidence with no usage and adds no call and no charge.
+    let state = replay(&[PRESELECTION]);
+    let recorded = calls(&state);
+    assert!(recorded.is_empty(), "{recorded:?}");
+    assert_eq!(count(&state, "priced_charge"), 0);
+    assert_eq!(
+        read_rows(
+            &state,
+            "SELECT fact_id,run_id,
+                    (SELECT count(*) FROM broca_segment_measurement m
+                      WHERE m.segment_key=e.segment_key)
+               FROM broca_segment_evidence e",
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?
+            ))
+        ),
+        [(fact_id(PRESELECTION), "preselected".to_string(), 0)]
+    );
+}
+
 /// Broca's fast run on a route that serves fast as its own model
 /// (`tests/vectors/broca-speed-twin-1123`, from broca's attempt serializer).
 /// The attempt names the base row with `served_speed: fast` and no served

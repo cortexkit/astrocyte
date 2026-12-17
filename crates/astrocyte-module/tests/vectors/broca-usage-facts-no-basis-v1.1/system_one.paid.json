@@ -1,0 +1,1 @@
+{"kind":"system_one","fact_id":"16b2dd021996a085f5e364925a414f116c526a89314d0f5238e48bfc7e7aea59","batch_id":"synthetic-paid","item_index":0,"provider":"typesafe","model":"jev-1.13.0","auth_selection":"apikey:typesafe:synthetic","account_ref":"synthetic","flow_id":"synthetic-flow","usage":{"input_tokens":100,"output_tokens":3},"occurred_at_ms":1790000000410}

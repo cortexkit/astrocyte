@@ -1,0 +1,30 @@
+{
+  "description": "Synthetic usage facts as broca stores them without charge_basis, charge_basis_mapping_version or charge_basis_overrides. Each file holds the exact segment_json bytes of one stored export row.",
+  "feature_floor": "usage-facts/v1",
+  "format": "usage-facts-no-basis-v1",
+  "independent_inputs": {
+    "preselection.segment.json": "The span of a run before its sign-in was chosen: no credential and empty usage. No request reached a provider in it, so it is marked usage_in_attempts true with no attempt sharing it: record it, price nothing.",
+    "system_one.paid.json": "A paid System One item, through the outbox and its flush.",
+    "unmeasured.model_attempt.json": "A request that got no answer: no usage shares, so its usage is unknown, not zero.",
+    "warm.segment.json": "One cache warm, priced from its own usage."
+  },
+  "regenerate": "BROCA_USAGE_FACTS_SAMPLE_DIR=<folder> cargo nextest run --locked -p broca-store -E 'test(=usage_facts_written_without_the_charge_basis_reproduce_byte_for_byte)'. The recorder captures twice into fresh databases and fails unless both captures are byte-identical.",
+  "sets": [
+    {
+      "files": [
+        "billed.segment.json",
+        "billed.model_attempt.json"
+      ],
+      "name": "billed",
+      "rule": "The segment has usage_in_attempts true and the attempt's only usage share names it by segment_fact_id. Price the attempt and record the segment without pricing it, in either reading order: the set is one charge, from the attempt."
+    }
+  ],
+  "sha256": {
+    "billed.model_attempt.json": "d1aea0fae63ffcab018066481fdc845f165937b3e2db36e395c717d9e094feaf",
+    "billed.segment.json": "67979146b7113313862b9c1869ad44860838805602639c8bfbcdd826b74d36be",
+    "preselection.segment.json": "cb6dc2657e5b30c4e651b034ca4c5cde9fb2e5cef2afa453159fa92245828a9d",
+    "system_one.paid.json": "52f22e084ebd3eb97330340810d5252afbfb861b2ec3e7b21d09b2287db3f20a",
+    "unmeasured.model_attempt.json": "4502ba287980ef33e9e1bac666e3130b31ed22edc0c05d9daf95f2f885d71ef2",
+    "warm.segment.json": "f3c78f82742fd6cec0d559155a4aacd80929d386e3987ed5f22d717944248dde"
+  }
+}
