@@ -88,8 +88,14 @@ pub fn read_usage(
             else {
                 continue;
             };
-            let power = u32::try_from(exponent + 9).map_err(|_| "invalid measurement scale")?;
-            i128::from(units) * 10_i128.pow(power)
+            // Quantities are counted in billionths of a unit. A finer or larger
+            // quantity can't be counted exactly, so the read fails instead of
+            // undercounting (which would grant credit) or overflowing.
+            u32::try_from(exponent + 9)
+                .ok()
+                .and_then(|power| 10_i128.checked_pow(power))
+                .and_then(|scale| i128::from(units).checked_mul(scale))
+                .ok_or("measurement quantity outside the allowance scale")?
         };
         if quantity == 0 {
             continue;
