@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 102.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 103.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -17,6 +17,7 @@ copies that timeout without running the table-creating probes.
 | `usage_event` | Each row records one usage event per producer reference and lineage, its admission selection (`auth_selection`), the paying credential (`resolved_credential`) when reported, and its pricing projection. | insert; three projection columns, see below |
 | `charge_basis_decision` | Stores the original producer basis, the Tracker's intake decision, the sign-in method and the decision's source. Redelivery compares against the producer basis. Pricing reads the call's basis in `usage_event`, and corrections do not change this evidence. Migration 99 renames the table without changing existing rows. | insert only, once per decided event |
 | `charge_basis_cache` | Stores the last good pair and plan timelines, their catalog `rates_version`, and the UTC millisecond when the reply was read. Migration 100 leaves the table empty until a successful read. | one row, replaced only on a successful refresh |
+| `vault_charge_basis_cache` | Each row keeps one credential's charge basis and its source as the last applied Vault listing stated them. Migration 103 leaves the table empty until a listing is applied. | all rows replaced when an applied listing's answers differ; a failed listing leaves them |
 | `budget_event_stamp` | Each row keeps the request id and owner fields supplied with a pushed event, separate from the recorded facts. | insert only, once per stamped event |
 | `budget_event_link` | Each row links a usage event to its budget request and carries the matched hold's agent, project and sign-in IDs independently of the hold row. | insert once per linked event; prunable |
 | `budget_hold` | Each row identifies a hold by budget request and records its placement owner, sign-in and timing. | derived; updated and pruned |
@@ -532,7 +533,10 @@ records it in `usage_event.charge_basis`. It uses `resolved_credential`, falling
 `auth_selection`, to find the paying credential in its latest successful Vault
 listing. A known answer wins, even for a late call. The recorded source is
 `vault:override`, `vault:plan`, `vault:method`, or `vault:unknown` if only the
-source is absent or unrecognized.
+source is absent or unrecognized. Each applied listing's answers are saved in
+`vault_charge_basis_cache` (migration 103), and startup loads them before any
+call is recorded, so calls recorded after a restart and before the Vault answers
+again use the last listing's answers.
 
 If the Vault answer or credential is absent, the Tracker looks for dated
 catalog facts at the call's occurrence time. It checks the paying login's Vault

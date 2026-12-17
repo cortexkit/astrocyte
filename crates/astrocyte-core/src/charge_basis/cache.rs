@@ -1,6 +1,67 @@
+use std::collections::BTreeMap;
+
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use super::{sort_and_validate, ChargeBasisFacts, MAX_CATALOG_FACTS};
+use super::{sort_and_validate, ChargeBasisFacts, VaultBasis, VaultBasisSource, MAX_CATALOG_FACTS};
+use crate::fact::ChargeBasis;
+
+/// The Credential Vault's answers from its last applied listing, by credential
+/// id. A restart loads them so new calls are decided as before the restart
+/// until the vault answers again. A row whose basis no longer decodes is left
+/// out, as an unknown basis in a listing is.
+pub fn load_vault_answers(conn: &Connection) -> Result<BTreeMap<String, VaultBasis>, String> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT credential_id,charge_basis,charge_basis_source FROM vault_charge_basis_cache",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut answers = BTreeMap::new();
+    for row in rows {
+        let (id, basis, source) = row.map_err(|error| error.to_string())?;
+        let basis = match ChargeBasis::parse(&basis) {
+            Some(ChargeBasis::Unknown) | None => continue,
+            Some(known) => known,
+        };
+        let source = source.as_deref().and_then(VaultBasisSource::parse);
+        answers.insert(id, VaultBasis { basis, source });
+    }
+    Ok(answers)
+}
+
+/// Replace the saved vault answers with exactly one listing's answers. The
+/// caller compares first, so an unchanged listing opens no write.
+pub fn replace_vault_answers(
+    tx: &Transaction<'_>,
+    answers: &BTreeMap<String, VaultBasis>,
+) -> Result<(), String> {
+    tx.execute("DELETE FROM vault_charge_basis_cache", [])
+        .map_err(|error| error.to_string())?;
+    let mut insert = tx
+        .prepare_cached(
+            "INSERT INTO vault_charge_basis_cache(credential_id,charge_basis,charge_basis_source)
+             VALUES (?1,?2,?3)",
+        )
+        .map_err(|error| error.to_string())?;
+    for (id, answer) in answers {
+        insert
+            .execute(params![
+                id,
+                answer.basis.as_str(),
+                answer.source.map(VaultBasisSource::as_str)
+            ])
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
 
 impl ChargeBasisFacts {
     /// Restore the last good facts. Only a missing row means nothing has been loaded.

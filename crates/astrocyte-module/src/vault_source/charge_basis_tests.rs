@@ -305,3 +305,177 @@ fn vault_charge_basis_published_listings_decode_without_rewriting_sample_bytes()
         .into()
     );
 }
+
+const OPENCODE_GO: &str = "apikey:opencode-go";
+
+/// One listing that answers for each of `answers`: credential id, basis and
+/// source, the members the vault adds to each credential row.
+fn answers_listing(answers: &[(&str, &str, &str)]) -> Value {
+    let mut reply = vault_listing(answers[0].0, None, None, None);
+    let template = reply["result"]["credentials"][0].clone();
+    reply["result"]["credentials"] = answers
+        .iter()
+        .map(|(id, basis, source)| {
+            let mut row = template.clone();
+            row["id"] = json!(id);
+            row["charge_basis"] = json!(basis);
+            row["charge_basis_source"] = json!(source);
+            row
+        })
+        .collect();
+    reply
+}
+
+fn saved_answers(state: &SharedState) -> Vec<(String, String, Option<String>)> {
+    state
+        .with_conn(|conn| {
+            conn.prepare(
+                "SELECT credential_id,charge_basis,charge_basis_source
+                   FROM vault_charge_basis_cache ORDER BY credential_id",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+        })
+        .unwrap()
+}
+
+#[test]
+fn vault_charge_basis_restart_uses_saved_answer_on_first_push() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::state::leased_test_state(&directory);
+    apply(
+        &mut stage(),
+        &state,
+        vault_listing(
+            OPENCODE_GO,
+            None,
+            Some("subscription_included"),
+            Some("override"),
+        ),
+    );
+    drop(state);
+
+    // No stage and no listing after the restart: the vault has not answered.
+    let state = crate::state::leased_test_state(&directory);
+    let id = record(&state, "first-after-restart", OPENCODE_GO);
+    assert_decision(
+        &state,
+        &id,
+        "metered_api",
+        "subscription_included",
+        "vault:override",
+    );
+}
+
+#[test]
+fn vault_charge_basis_fresh_listing_replaces_saved_answers() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::state::leased_test_state(&directory);
+    let mut stage = stage();
+    apply(
+        &mut stage,
+        &state,
+        answers_listing(&[
+            (OPENCODE_GO, "subscription_included", "override"),
+            (KEY, "subscription_included", "plan"),
+        ]),
+    );
+    assert_eq!(
+        saved_answers(&state),
+        [
+            (
+                OPENCODE_GO.into(),
+                "subscription_included".into(),
+                Some("override".into())
+            ),
+            (
+                KEY.into(),
+                "subscription_included".into(),
+                Some("plan".into())
+            ),
+        ]
+    );
+    // The next listing changes one answer and drops the other credential.
+    apply(
+        &mut stage,
+        &state,
+        answers_listing(&[(OPENCODE_GO, "metered_api", "method")]),
+    );
+    assert_eq!(
+        saved_answers(&state),
+        [(
+            OPENCODE_GO.into(),
+            "metered_api".into(),
+            Some("method".into())
+        )]
+    );
+    drop(state);
+
+    let state = crate::state::leased_test_state(&directory);
+    let changed = record(&state, "changed", OPENCODE_GO);
+    assert_decision(
+        &state,
+        &changed,
+        "metered_api",
+        "metered_api",
+        "vault:method",
+    );
+    // With no saved answer and no catalog facts, the producer's basis stands.
+    let removed = record(&state, "removed", KEY);
+    assert_decision(&state, &removed, "metered_api", "metered_api", "producer");
+}
+
+#[test]
+fn vault_charge_basis_failed_listing_keeps_saved_answers() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::state::leased_test_state(&directory);
+    let mut first = stage();
+    apply(
+        &mut first,
+        &state,
+        vault_listing(
+            OPENCODE_GO,
+            None,
+            Some("subscription_included"),
+            Some("override"),
+        ),
+    );
+    let saved = saved_answers(&state);
+    assert_eq!(saved.len(), 1);
+    first
+        .reader
+        .snapshots
+        .lock()
+        .unwrap()
+        .push(Err("vault_timeout".into()));
+    first.tick(&state, None, OCCURRED_AT);
+    assert_eq!(saved_answers(&state), saved);
+    drop(state);
+
+    let state = crate::state::leased_test_state(&directory);
+    let mut restarted = stage();
+    restarted
+        .reader
+        .snapshots
+        .lock()
+        .unwrap()
+        .push(Err("vault_unavailable".into()));
+    restarted.tick(&state, None, OCCURRED_AT);
+    assert_eq!(
+        state.vault_report()["vault_read_status"],
+        json!({"status":"unavailable","reason":"vault_unavailable"})
+    );
+    assert_eq!(saved_answers(&state), saved);
+    let id = record(&state, "after-failed-listing", OPENCODE_GO);
+    assert_decision(
+        &state,
+        &id,
+        "metered_api",
+        "subscription_included",
+        "vault:override",
+    );
+}

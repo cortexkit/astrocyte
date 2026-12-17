@@ -48,7 +48,9 @@ fn charge_basis_migration_102_preserves_each_old_source_and_only_widens_the_chec
         })
         .unwrap();
     assert_eq!(before_rows.len(), 5);
-    let migrated = migrate_store(&store).unwrap();
+    // Stop at 102 so later migrations' tables don't enter the schema comparison.
+    let (through_102, _) = migration_parts(103);
+    let migrated = store.migrate("astrocyte", through_102).unwrap();
     assert_eq!((migrated.recorded, migrated.applied), (102, 1));
     store.with_conn(|conn| {
         assert_eq!(charge_basis_decision_bytes(conn)?, before_rows);

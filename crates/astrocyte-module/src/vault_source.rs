@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use astrocyte_core::charge_basis::{VaultBasis, VaultBasisSource};
+use astrocyte_core::charge_basis::{
+    load_vault_answers, replace_vault_answers, VaultBasis, VaultBasisSource,
+};
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::multiplier::PlanPriceSource;
 use astrocyte_core::vault_plan::{self, VaultPlan};
@@ -465,8 +467,13 @@ impl Stage {
         listing: &Listing,
     ) -> Result<SnapshotChanges, String> {
         let mut plans = listing.plans.clone();
+        let mut answers_changed = false;
         let mut changes = state.with_conn(|conn| {
             let mut changes = SnapshotChanges::default();
+            // The saved answers are what a restart decides with until the
+            // vault answers again; compare first so an unchanged listing
+            // opens no write.
+            answers_changed = load_vault_answers(conn)? != listing.charge_bases;
             for plan in &mut plans {
                 // With no start date from the vault, an unchanged plan keeps
                 // its recorded start, so a later listing does not restamp it;
@@ -492,13 +499,20 @@ impl Stage {
             }
             Ok(changes)
         })?;
-        if changes.history {
+        if changes.history || answers_changed {
+            let append = changes.history;
             changes.history = state.ordered_tail_write(|tx| {
                 let mut changed = false;
-                for plan in &plans {
-                    changed |=
-                        vault_plan::append_in_tx(tx, plan).map_err(|error| error.to_string())?;
+                if append {
+                    for plan in &plans {
+                        changed |= vault_plan::append_in_tx(tx, plan)
+                            .map_err(|error| error.to_string())?;
+                    }
                 }
+                if answers_changed {
+                    replace_vault_answers(tx, &listing.charge_bases)?;
+                }
+                // Only plan history changes what the projection shows.
                 Ok((changed, changed))
             })?;
         }

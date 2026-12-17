@@ -11,6 +11,7 @@ use crate::ingest::EventRecordRequest;
 
 mod cache;
 mod comparison;
+pub use cache::{load_vault_answers, replace_vault_answers};
 pub use comparison::{compare, CompareRequest, CompareRow};
 
 #[cfg(test)]
@@ -214,6 +215,14 @@ impl VaultBasisSource {
             "plan" => Some(Self::Plan),
             "method" => Some(Self::Method),
             _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Override => "override",
+            Self::Plan => "plan",
+            Self::Method => "method",
         }
     }
 }

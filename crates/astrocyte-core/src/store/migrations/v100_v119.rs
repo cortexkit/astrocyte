@@ -47,3 +47,14 @@ WHEN EXISTS (SELECT 1 FROM charge_basis_decision WHERE event_key=NEW.event_key) 
     SELECT RAISE(ABORT, 'charge_basis_decision is immutable');
 END;
 "#;
+
+pub(in crate::store) const V103: &str = r#"
+-- The Credential Vault's answers from its last applied listing, one row per
+-- credential. A copy, not ledger evidence: each applied listing replaces every
+-- row, so a restart can decide new calls before the vault answers again.
+CREATE TABLE vault_charge_basis_cache (
+    credential_id TEXT PRIMARY KEY,
+    charge_basis TEXT NOT NULL CHECK(charge_basis IN ('metered_api','subscription_included')),
+    charge_basis_source TEXT CHECK(charge_basis_source IN ('override','plan','method'))
+) STRICT, WITHOUT ROWID;
+"#;

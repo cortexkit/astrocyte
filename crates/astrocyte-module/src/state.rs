@@ -352,6 +352,14 @@ impl SharedState {
         if let Err(error) = state.with_conn(|conn| state.charge_basis_cache().load(conn)) {
             tracing::warn!(target: "charge_basis", %error, "could not load cached charge-basis facts");
         }
+        // Decide new calls with the vault's last answers until its next
+        // listing arrives, rather than with none.
+        match state.with_conn(astrocyte_core::charge_basis::load_vault_answers) {
+            Ok(answers) => state.replace_vault_charge_bases(answers),
+            Err(error) => {
+                tracing::warn!(target: "charge_basis", %error, "could not load saved vault charge-basis answers");
+            }
+        }
         state.reload_budget()?;
         state.refresh_projection()?;
         Ok(state)
