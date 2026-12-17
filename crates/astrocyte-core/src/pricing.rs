@@ -3405,8 +3405,8 @@ mod tests {
     }
 
     #[test]
-    fn unknown_input_video_catalog_role_refuses_without_any_stored_state() {
-        assert_catalog_refusal_without_rows("video", "rate.input_video", rate(6_000_000_000));
+    fn unknown_catalog_role_refuses_without_any_stored_state() {
+        assert_catalog_refusal_without_rows("hologram", "rate.input_hologram", rate(6_000_000_000));
     }
 
     /// Base `rate.input` at 3 USD/M with `rate.input.mode.fast` at 6 USD/M and

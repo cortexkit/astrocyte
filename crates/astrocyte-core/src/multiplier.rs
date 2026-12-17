@@ -4139,7 +4139,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_input_video_catalog_role_fails_the_day_without_rows() {
+    fn unknown_catalog_role_fails_the_day_without_rows() {
         let conn = conn();
         reading(&conn, "acct", 10, 0.0, None);
         reading(&conn, "acct", 90, 50.0, None);
@@ -4157,9 +4157,10 @@ mod tests {
             ],
         );
         let models = test_models(&conn, 0, 100);
-        let error = resolve_rates(&token_catalog(Some("input_video")), &models, 100).unwrap_err();
+        let error =
+            resolve_rates(&token_catalog(Some("input_hologram")), &models, 100).unwrap_err();
         assert_eq!(error.code(), "rate_fact_unrecognized");
-        assert!(error.message().contains("rate.input_video"));
+        assert!(error.message().contains("rate.input_hologram"));
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM multiplier_observation", [], |row| {
                 row.get(0)
