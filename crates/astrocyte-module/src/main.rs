@@ -794,6 +794,9 @@ impl ModuleHandler for AstrocyteHandler {
         if let Some(refused) = fleet_admission::refuse_share_route(&request.method, &route) {
             return refused;
         }
+        if let Some(refused) = fleet_admission::refuse_computer_route(&request.method, &route) {
+            return refused;
+        }
         if let Some(refused) =
             refuse_unsupported_flow_operation(&request.method, route.flow.as_deref())
         {
@@ -957,6 +960,7 @@ impl ModuleHandler for AstrocyteHandler {
                 may_read_feed,
                 principal: request.principal.clone(),
                 is_computer_peer: fleet_admission::is_computer_peer(request),
+                is_from_computer: fleet_admission::is_from_computer(request),
             },
         );
         BindDecision::accept()
@@ -1003,7 +1007,13 @@ struct RouteBind {
     /// The caller the daemon attested at bind. `watermark.get` answers for
     /// this principal only (see `ops::watermark_get`).
     principal: Option<Principal>,
+    /// Callosum relays this route from a paired computer with matching
+    /// harness and scope facts, so it may read the spending-figures share.
     is_computer_peer: bool,
+    /// The harness or the scope names another computer. Such a route is
+    /// served nothing but the spending-figures share (see
+    /// `fleet_admission::refuse_computer_route`).
+    is_from_computer: bool,
 }
 
 /// Each bound route's `RouteBind`, keyed by the full route handle, so a
@@ -1337,6 +1347,9 @@ fn dispatch_route_request(
     if let Some(refused) = fleet_admission::refuse_share_route(method, route) {
         return refused;
     }
+    if let Some(refused) = fleet_admission::refuse_computer_route(method, route) {
+        return refused;
+    }
     if method == ops::OP_SHARE_READ {
         return fleet_admission::dispatch_share_read(state, params);
     }
@@ -1527,10 +1540,14 @@ fn manifest(module_id: &str) -> ModuleManifest {
         .consumes(declared_consumers())
         // `watermark.get` is the one operation of `log-read-watermark/v1`.
         // `bind-no-project/v1` says no route's project is read at bind (only
-        // the principal, the harness and the scope's flow id), so the daemon
-        // sends none. subc-protocol keeps capability claims in this block's
-        // `provides`, apart from the role declarations in the manifest's own
-        // `provides`.
+        // the principal, the harness and the scope's flow id and peer class),
+        // so the daemon sends none. `scope-federated/v1` asks the daemon to
+        // pass Connected Devices' federated scope facts on relayed routes; the
+        // Tracker reads only their `peer_class`, to tell another computer
+        // (served only the spending-figures share) from a phone or paired
+        // desktop, whose access stays keyed on the principal and harness.
+        // subc-protocol keeps capability claims in this block's `provides`,
+        // apart from the role declarations in the manifest's own `provides`.
         .capabilities(Some(CapabilityDeclarations {
             provides: vec![
                 LOG_READ_WATERMARK_V1.to_string(),
@@ -1539,6 +1556,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 cortexkit_role_budget::BUDGET_CARD_WAIT_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
+                subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.to_string(),
             ],
             requires: Vec::new(),
             must_never_reach: Vec::new(),
@@ -3921,7 +3939,8 @@ mod tests {
                 "budget-media/v1",
                 "budget-card-wait/v1",
                 "bind-no-project/v1",
-                "flow-scopes/v1"
+                "flow-scopes/v1",
+                "scope-federated/v1"
             ])
         );
         subc_protocol::manifest::validate_manifest_capability_grammar(&wire).unwrap();

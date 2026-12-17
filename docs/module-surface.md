@@ -38,6 +38,11 @@ see [operations](operations.md).
 - A request whose handler panics is refused `internal`, and the module then
   stops with a non-zero exit, because a panic may have left shared state
   broken. Test: `handler_panic_replies_before_serving_ends_with_nonzero_exit`.
+- A write panic or a stopped refresher also ends the module with exit code 1,
+  so the supervisor restarts it; requests that fail meanwhile still get an
+  `internal` reply. When the daemon closes the connection (EOF) or says
+  GOODBYE, the module exits 0. On Unix, SIGTERM stops the module cleanly and
+  then re-raises the signal.
 - A route opened by an approved flow (work that runs for its owner without
   the owner present) may call exactly these reads: `spend.limits.status`, `spend.limits.media_check`,
   `spend.report`, `spend.subscription.report`, `spend.workclass.report`,
@@ -1723,6 +1728,23 @@ off until the person turns it on. The route must have principal
 `reserved:callosum`, a `fed-computer:` harness and a federated scope of peer
 class `computer`. A flow or any other caller (including phone and paired-app
 routes) is refused `not_permitted` before the params are decoded.
+
+The manifest declares `scope-federated/v1` in `capabilities.provides`, because
+the daemon passes Connected Devices' federated scope only to a module that
+declares it. Every relayed route then carries a scope, whether it comes from a
+phone, a paired desktop app or a paired computer. The Tracker reads only the
+scope's `peer_class` from it. Phones and desktop apps keep the access their
+principal and harness give them. A route from another computer, recognised by
+peer class `computer` or by a `fed-computer:` harness (either one is enough),
+may call only `spend.share.read`. Every other operation on such a route,
+including reads, watches, `watermark.get` and writes, is refused
+`not_permitted` before its params are decoded. Connected Devices' recorded
+route binds are replayed against this rule from
+`crates/astrocyte-module/tests/vectors/provider-route-binds-v1/` and
+`crates/astrocyte-module/tests/vectors/fleet-share-relay-v1/`. Tests:
+`provider_route_bind_samples_keep_devices_and_confine_the_computer`,
+`share_relay_samples_admit_only_the_share_on_computer_binds`,
+`one_computer_fact_confines_a_route_to_the_share`.
 
 Params are a flat object: `{"v":1,"part":"<tag>",…}`. Each part is closed,
 accepts no `computers`, and refuses explicit null for optional members. An

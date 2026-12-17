@@ -22,11 +22,37 @@ pub(super) fn is_computer_peer(bind: &RouteBindRequest) -> bool {
             .is_some_and(|peer| peer.peer_class == FederatedPeerClass::Computer)
 }
 
+/// Whether either fact Connected Devices puts on a route says the caller is
+/// another computer: the scope's `peer_class` or the `fed-computer:` harness.
+/// Unlike `is_computer_peer`, one fact is enough, so a route that names a
+/// computer in only one place is still confined to the share.
+pub(super) fn is_from_computer(bind: &RouteBindRequest) -> bool {
+    bind.identity.harness.starts_with("fed-computer:")
+        || bind
+            .scope
+            .as_ref()
+            .and_then(|stamp| stamp.attributes.federated.as_ref())
+            .is_some_and(|peer| peer.peer_class == FederatedPeerClass::Computer)
+}
+
 pub(super) fn refuse_share_route(method: &str, route: &RouteBind) -> Option<HandlerOutcome> {
     (method == ops::OP_SHARE_READ && (!route.is_computer_peer || route.flow.is_some())).then(|| {
         refusal(
             "not_permitted",
             "Spending figures are shared only with paired computers outside flows".into(),
+        )
+    })
+}
+
+/// Another computer is offered only the spending-figures share. Connected
+/// Devices exposes nothing else to it, but the Tracker refuses every other
+/// operation itself, before its params are decoded, so a relay that offered
+/// more could still not read the ledger, open a watch or write.
+pub(super) fn refuse_computer_route(method: &str, route: &RouteBind) -> Option<HandlerOutcome> {
+    (route.is_from_computer && method != ops::OP_SHARE_READ).then(|| {
+        refusal(
+            "not_permitted",
+            format!("{method} is not served to another computer; it may read only the shared spending figures"),
         )
     })
 }
@@ -114,6 +140,7 @@ mod tests {
     use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 
     mod phone_samples;
+    mod route_bind_samples;
 
     const LOCAL_BOX: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     // The peer computer's fingerprint as Connected Devices stamps it on a

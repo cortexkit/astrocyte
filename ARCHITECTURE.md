@@ -172,13 +172,13 @@ blocks neither a short read nor ingest.
 
 Direct ledger writes have a daemon confirmation gate, off until release; enabling
 it refuses writes wherever the deployed daemon cannot confirm the person.
-A flow's route may call only the manifest's
-`flow_operations`; all other operations are refused `flow_scopes_unsupported`
-before dispatch. Flows cannot read the step feed or `watermark.get`, and allowed
-run reads retain their principal checks. Only `thalamus-harness` may call
-`watermark.get`. A write panic, stopped refresher or handler panic exits 1 so
-the supervisor restarts the module; failed requests still get an `internal`
-reply. EOF and GOODBYE exit 0. On Unix, SIGTERM stops cleanly and then re-raises.
+A flow's route may call only the manifest's `flow_operations`, where run
+reads keep their principal checks; all other operations are refused
+`flow_scopes_unsupported` before dispatch. Declaring `scope-federated/v1`
+gives relayed routes a peer class; another computer's route (class `computer`
+or a `fed-computer:` harness) may call only `spend.share.read`. Only
+`thalamus-harness` may call `watermark.get`. A write panic, stopped refresher
+or handler panic exits 1 so the supervisor restarts the module.
 
 ## Configuration
 
