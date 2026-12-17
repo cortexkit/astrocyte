@@ -544,7 +544,12 @@ plan first (`catalog:plan:<provider>/<tier>`), then the provider and sign-in
 method (`catalog:pair`). A loaded catalog with no applicable fact gives
 `unknown` (`none`). If no catalog facts are loaded, the producer's basis stands
 (`producer`). Without a provider or sign-in method for the catalog lookup, the
-supplied basis is kept. An omitted producer basis is stored as `unknown`.
+supplied basis is kept. A paying credential names a sign-in method only in the
+Vault's id form `<method>:<provider>[:<label>]` with a Vault method (`apikey`,
+`chatgpt`, `oauth`, `antigravity`, `gateway`), so a sign-in plugin's own value
+such as `cred-1` keeps the producer's basis (`producer`), although the decision
+still records its text before the first `:` as the sign-in method. An omitted
+producer basis is stored as `unknown`.
 
 Intake does not call either peer from its write transaction. Startup loads the
 last good catalog copy if it can, and failed refreshes keep the last good

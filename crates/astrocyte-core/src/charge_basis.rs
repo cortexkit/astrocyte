@@ -48,14 +48,7 @@ impl ChargeBasisFacts {
         }
         let mut pairs = Timelines::new();
         for row in response.charge_basis {
-            if !matches!(
-                row.auth_method.0.as_str(),
-                ChargeAuthMethod::APIKEY
-                    | ChargeAuthMethod::CHATGPT
-                    | ChargeAuthMethod::OAUTH
-                    | ChargeAuthMethod::ANTIGRAVITY
-                    | ChargeAuthMethod::GATEWAY
-            ) {
+            if !VAULT_SIGN_IN_METHODS.contains(&row.auth_method.0.as_str()) {
                 continue;
             }
             pairs
@@ -194,6 +187,30 @@ pub fn paying_credential(event: &EventRecordRequest) -> Option<&str> {
         .or(event.auth_selection.as_deref())
 }
 
+/// The sign-in methods that begin a vault credential id
+/// (`<method>:<provider>[:<label>]`). The Model Catalog's (provider, sign-in
+/// method) rules name the same methods. A sign-in plugin's own selection, such
+/// as `cred-1` or Pi's `["local",…]` array, names none of them, so the catalog
+/// cannot judge a call paid that way.
+pub const VAULT_SIGN_IN_METHODS: [&str; 5] = [
+    ChargeAuthMethod::APIKEY,
+    ChargeAuthMethod::CHATGPT,
+    ChargeAuthMethod::OAUTH,
+    ChargeAuthMethod::ANTIGRAVITY,
+    ChargeAuthMethod::GATEWAY,
+];
+
+/// The sign-in method of a credential id in the vault's form, or `None` for
+/// any other value.
+pub fn vault_sign_in_method(credential: &str) -> Option<&str> {
+    let mut parts = credential.split(':');
+    let method = parts.next()?;
+    let provider = parts.next()?;
+    (VAULT_SIGN_IN_METHODS.contains(&method) && !provider.is_empty()).then_some(method)
+}
+
+/// The text before the paying credential's first `:`, which a decision
+/// records as its sign-in method whatever form the credential has.
 pub fn credential_sign_in_method(event: &EventRecordRequest) -> Option<&str> {
     paying_credential(event)?
         .split(':')

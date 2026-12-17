@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use astrocyte_core::{
-    charge_basis::{credential_sign_in_method, paying_credential, DecisionInputs, VaultBasis},
+    charge_basis::{
+        credential_sign_in_method, paying_credential, vault_sign_in_method, DecisionInputs,
+        VaultBasis,
+    },
     ingest::{
         record_event_with_facts_in_tx, DeliveryPath, EventRecordOutcome, EventRecordRequest,
         IngestError,
@@ -11,6 +14,13 @@ use astrocyte_core::{
 use rusqlite::Transaction;
 
 use super::SharedState;
+
+/// The sign-in method a call's charge-basis decision records, and whether the
+/// Model Catalog's rules may judge the call by it.
+struct SignInMethod<'a> {
+    name: &'a str,
+    catalog_judges: bool,
+}
 
 impl SharedState {
     pub(crate) fn replace_vault_charge_bases(&self, answers: BTreeMap<String, VaultBasis>) {
@@ -24,16 +34,22 @@ impl SharedState {
         at: i64,
         delivery: DeliveryPath,
     ) -> Result<EventRecordOutcome, IngestError> {
-        self.record_call_in_tx(
-            tx,
-            event,
-            at,
-            delivery,
-            None,
-            credential_sign_in_method(event),
-        )
+        // Only a vault credential id names a sign-in method the catalog can
+        // judge. For any other paying value, such as a sign-in plugin's own
+        // selection, the producer's basis stands unless the vault answers for
+        // that exact value.
+        let catalog_judges = paying_credential(event)
+            .and_then(vault_sign_in_method)
+            .is_some();
+        let method = credential_sign_in_method(event).map(|name| SignInMethod {
+            name,
+            catalog_judges,
+        });
+        self.record_decided_call_in_tx(tx, event, at, delivery, None, method)
     }
 
+    /// Records a call whose producer may state its own sign-in method. A
+    /// stated method is one the catalog can judge.
     pub(crate) fn record_call_in_tx(
         &self,
         tx: &Transaction<'_>,
@@ -43,17 +59,165 @@ impl SharedState {
         media: Option<&MediaEvidence>,
         method: Option<&str>,
     ) -> Result<EventRecordOutcome, IngestError> {
+        let method = method.map(|name| SignInMethod {
+            name,
+            catalog_judges: true,
+        });
+        self.record_decided_call_in_tx(tx, event, at, delivery, media, method)
+    }
+
+    fn record_decided_call_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        event: &EventRecordRequest,
+        at: i64,
+        delivery: DeliveryPath,
+        media: Option<&MediaEvidence>,
+        method: Option<SignInMethod<'_>>,
+    ) -> Result<EventRecordOutcome, IngestError> {
         let vault = paying_credential(event)
             .and_then(|id| self.0.vault_charge_bases.read().unwrap().get(id).copied());
-        let method = method.or_else(|| vault.and_then(|_| credential_sign_in_method(event)));
+        // A vault answer decides on its own, so it needs only a method to record.
+        let method = method.or_else(|| {
+            vault
+                .and_then(|_| credential_sign_in_method(event))
+                .map(|name| SignInMethod {
+                    name,
+                    catalog_judges: false,
+                })
+        });
+        // Without catalog facts, the decision keeps the producer's basis.
         let snapshot = method
-            .filter(|_| vault.is_none() && event.provider.is_some())
+            .as_ref()
+            .filter(|method| method.catalog_judges && vault.is_none() && event.provider.is_some())
             .and_then(|_| self.charge_basis_cache().snapshot());
         let inputs = method.map(|method| DecisionInputs {
-            method,
+            method: method.name,
             vault,
             facts: snapshot.as_ref().map(|(_, facts)| facts.as_ref()),
         });
         record_event_with_facts_in_tx(tx, event, at, delivery, media, inputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use astrocyte_core::catalog_client::CatalogCallError;
+    use astrocyte_core::charge_basis::{VaultBasis, VaultBasisSource};
+    use astrocyte_core::fact::ChargeBasis;
+    use astrocyte_core::ingest::DeliveryPath;
+    use astrocyte_core::multiplier::PlanPriceSource;
+    use fusiform_protocol::{PlanPricesRequest, PlanPricesResponse};
+    use serde_json::json;
+
+    use crate::state::test_state;
+
+    struct Facts;
+
+    impl PlanPriceSource for Facts {
+        fn plan_prices(
+            &self,
+            _: PlanPricesRequest,
+        ) -> Result<PlanPricesResponse, CatalogCallError> {
+            let mut reply: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../astrocyte-core/test-vectors/fusiform-charge-basis-v2/synthetic-at-transition.json"
+            ))
+            .unwrap();
+            reply["charge_basis"] = json!([{"auth_method":"oauth",
+                "basis":"subscription_included", "established_at_ms":1,
+                "provider_id":"anthropic",
+                "source":{"quote":"Synthetic rule.", "ref":"https://example.invalid/rule"}}]);
+            Ok(serde_json::from_value(reply).unwrap())
+        }
+    }
+
+    /// With catalog facts loaded, the catalog decides only for a vault
+    /// credential id. A sign-in plugin's own value keeps the producer's basis,
+    /// and a vault answer for any exact id still wins.
+    #[test]
+    fn charge_basis_catalog_judges_only_vault_credential_ids() {
+        let state = test_state();
+        state.refresh_charge_basis(&Facts, 1).unwrap();
+        state.replace_vault_charge_bases(
+            [(
+                "cred-vault".into(),
+                VaultBasis {
+                    basis: ChargeBasis::MeteredApi,
+                    source: Some(VaultBasisSource::Override),
+                },
+            )]
+            .into(),
+        );
+        let cases = [
+            ("vault-id", "oauth:anthropic:login", "metered_api"),
+            ("plugin-id", "cred-1", "subscription_included"),
+            (
+                "pi-plugin-id",
+                r#"["local","hash","uuid",1]"#,
+                "subscription_included",
+            ),
+            ("bare-method", "oauth", "subscription_included"),
+            ("vault-answer", "cred-vault", "subscription_included"),
+        ];
+        state
+            .ordered_write(|tx| {
+                for (reference, credential, basis) in cases {
+                    let event = serde_json::from_value(json!({
+                        "producer":"fixture", "producer_ref":reference, "provider":"anthropic",
+                        "auth_selection":credential, "charge_basis":basis, "occurred_at_ms":1_000,
+                    }))
+                    .unwrap();
+                    state
+                        .record_credential_event_in_tx(tx, &event, 1_000, DeliveryPath::Read)
+                        .map_err(|error| format!("{error:?}"))?;
+                }
+                Ok(((), true))
+            })
+            .unwrap();
+        let decisions = state
+            .with_conn(|conn| {
+                let mut statement = conn
+                    .prepare(
+                        "SELECT e.producer_ref,e.charge_basis,d.sign_in_method,d.source
+                         FROM usage_event e JOIN charge_basis_decision d USING(event_key)
+                         ORDER BY e.event_key",
+                    )
+                    .unwrap();
+                let rows = statement
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<(String, String, String, String)>>>()
+                    .unwrap();
+                Ok(rows)
+            })
+            .unwrap();
+        let expected = [
+            ("vault-id", "subscription_included", "oauth", "catalog:pair"),
+            ("plugin-id", "subscription_included", "cred-1", "producer"),
+            (
+                "pi-plugin-id",
+                "subscription_included",
+                r#"["local","hash","uuid",1]"#,
+                "producer",
+            ),
+            ("bare-method", "subscription_included", "oauth", "producer"),
+            (
+                "vault-answer",
+                "metered_api",
+                "cred-vault",
+                "vault:override",
+            ),
+        ]
+        .map(|(reference, basis, method, source)| {
+            (
+                reference.to_owned(),
+                basis.to_owned(),
+                method.to_owned(),
+                source.to_owned(),
+            )
+        });
+        assert_eq!(decisions, expected);
     }
 }

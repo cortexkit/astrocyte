@@ -148,6 +148,26 @@ fn charge_basis_prefers_the_resolved_credential_for_sign_in_method() {
 }
 
 #[test]
+fn charge_basis_vault_sign_in_method_reads_only_vault_credential_ids() {
+    for (credential, method) in [
+        ("oauth:anthropic:one", Some("oauth")),
+        ("apikey:anthropic-gw-acme", Some("apikey")),
+        ("gateway:fixture:route", Some("gateway")),
+        ("chatgpt:openai", Some("chatgpt")),
+        ("antigravity:google:login", Some("antigravity")),
+        // A sign-in plugin's own selections name no sign-in method.
+        ("cred-1", None),
+        (r#"["local","hash","uuid",1]"#, None),
+        ("oauth", None),
+        ("oauth:", None),
+        ("local:anthropic:one", None),
+        ("", None),
+    ] {
+        assert_eq!(vault_sign_in_method(credential), method, "{credential}");
+    }
+}
+
+#[test]
 fn charge_basis_reads_the_paying_logins_vault_plan_not_a_hand_plan() {
     let facts = fixture();
     let mut conn = crate::test_support::conn();
