@@ -1,0 +1,21 @@
+{
+  "account_ref": "acct-2",
+  "admission_id": null,
+  "attempt_id": "64bbb149-826c-4843-b313-59ed3772e9ab",
+  "auth_selection": "oauth:anthropic:two",
+  "charge_basis": null,
+  "harness": "claude-code",
+  "model": "claude-fable-5-2",
+  "outcome": "completed",
+  "provider": "anthropic",
+  "provider_request_id": "req_sample_refused",
+  "provider_response_id": "msg_sample_refused",
+  "recorded_at_ms": 1797513150039,
+  "request_kind": "main",
+  "run_id": "run_71af9215b5b24604d30880bc",
+  "seq": 1,
+  "session": "77cbfee8-116b-4f0c-bb5c-0de8a6010682",
+  "step_ref": "req_sample_refused",
+  "turn_id": "cc7ef1a54c569406dac96db1ccaa3042",
+  "usage_json": null
+}

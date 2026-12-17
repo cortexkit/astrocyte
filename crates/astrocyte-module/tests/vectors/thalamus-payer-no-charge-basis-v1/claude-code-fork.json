@@ -1,0 +1,21 @@
+{
+  "account_ref": "acct-1",
+  "admission_id": null,
+  "attempt_id": "fork_run_a5946d4deec642848e242bd406a46787",
+  "auth_selection": "oauth:anthropic:one",
+  "charge_basis": null,
+  "harness": "claude-code",
+  "model": "claude-haiku-5-5",
+  "outcome": "completed",
+  "provider": "anthropic",
+  "provider_request_id": "req_fork_plain",
+  "provider_response_id": "msg_fork_plain",
+  "recorded_at_ms": 1700000000000,
+  "request_kind": "fork_answer",
+  "run_id": null,
+  "seq": 1,
+  "session": "cc-fork-26be6b424ee64169a03bdc53e545dbdb",
+  "step_ref": null,
+  "turn_id": null,
+  "usage_json": "{\"usage_by_model\":[{\"cache_write_1h_tokens\":20,\"cache_write_5m_tokens\":10,\"model_used\":\"claude-haiku-5-5\",\"usage\":{\"cache_write_tokens\":30,\"cached_input_tokens\":900,\"input_tokens\":12,\"output_tokens\":7}}]}"
+}

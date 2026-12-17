@@ -936,6 +936,10 @@ mod run_link_tests;
 mod payer_refusal_fallback_218;
 
 #[cfg(test)]
+#[path = "tests/thalamus_payer_no_charge_basis.rs"]
+mod no_charge_basis;
+
+#[cfg(test)]
 #[path = "tests/thalamus_stopped_steps.rs"]
 mod stopped_steps;
 

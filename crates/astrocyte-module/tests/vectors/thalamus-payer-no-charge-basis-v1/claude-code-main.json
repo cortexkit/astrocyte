@@ -1,0 +1,21 @@
+{
+  "account_ref": "apikey:anthropic-gw-acme",
+  "admission_id": null,
+  "attempt_id": "ce62adaa-ebf8-441f-8fea-2a361e4898bf",
+  "auth_selection": "apikey:anthropic-gw-acme",
+  "charge_basis": null,
+  "harness": "claude-code",
+  "model": "claude-haiku-5-5",
+  "outcome": "completed",
+  "provider": "anthropic",
+  "provider_request_id": null,
+  "provider_response_id": "msg_routed",
+  "recorded_at_ms": 1797513150039,
+  "request_kind": "main",
+  "run_id": "run_eca52dfdf95739919741dcf6",
+  "seq": 1,
+  "session": "c4e97e00-4c11-488e-b099-2088791d515b",
+  "step_ref": "msg_routed",
+  "turn_id": "d4936d7b4c942c0cb81e4f4e61d328d1",
+  "usage_json": null
+}

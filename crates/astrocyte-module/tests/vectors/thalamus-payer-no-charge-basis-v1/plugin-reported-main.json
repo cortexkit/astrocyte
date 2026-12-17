@@ -1,0 +1,21 @@
+{
+  "account_ref": "acct-1",
+  "admission_id": null,
+  "attempt_id": "p1",
+  "auth_selection": "cred-1",
+  "charge_basis": "subscription_included",
+  "harness": "opencode",
+  "model": "claude-opus-5-5",
+  "outcome": "completed",
+  "provider": "anthropic",
+  "provider_request_id": "req_p1",
+  "provider_response_id": "msg_p1",
+  "recorded_at_ms": 1000,
+  "request_kind": "main",
+  "run_id": null,
+  "seq": 1,
+  "session": "ses_1",
+  "step_ref": "msg_1",
+  "turn_id": null,
+  "usage_json": null
+}
