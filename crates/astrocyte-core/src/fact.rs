@@ -86,6 +86,9 @@ pub struct UsageEvent {
     pub emitted_at_ms: Option<i64>,
     pub recorded_at_ms: i64,
     pub terminal_status: Option<String>,
+    /// The media provider did not receive end-of-call totals from the vendor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     pub attempt_ordinal: Option<u32>,
     pub vendor_request_id: Option<String>,
     pub provider: Option<String>,

@@ -782,6 +782,9 @@ dropping a successful computer.
   `transition`. BROCA calls also carry `mode_source` when a non-standard mode
   was selected for pricing: `served` if the attempt stated a served speed or
   tier, or `requested` if neither was reported and the requested tier was used.
+  A Voice and Media call whose vendor did not deliver end-of-call totals shows
+  `event.incomplete: true`. That member is otherwise absent. Reported counts
+  are priced as given and may understate the total; missing counts are not estimated.
   Each measurement supplies `role` and `unit`; its charges are
   identified by `pricing_generation` within that measurement. A measurement
   based on an estimated count carries `estimated: true` beside `measurement` and `charges`.

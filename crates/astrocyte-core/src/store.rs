@@ -2614,7 +2614,9 @@ mod tests {
     fn schema_v23_explain_serves_generations_not_local_keys() {
         let conn = integer_store();
         // The current explain reader runs after migrations. Add its evidence
-        // tables without changing the v23 charge-chain fixture.
+        // schema without changing the v23 charge-chain fixture.
+        conn.execute_batch(migration_parts(37).1.statements)
+            .unwrap();
         conn.execute_batch(migration_parts(85).1.statements)
             .unwrap();
         add_requested_mode_schema(&conn).unwrap();
@@ -2632,6 +2634,7 @@ mod tests {
         .unwrap();
         let value = serde_json::to_value(explanation).unwrap();
         assert_eq!(value["event"]["event_id"], "a");
+        assert!(value["event"].get("incomplete").is_none());
         let charges = value["measurements"][0]["charges"].as_array().unwrap();
         assert_eq!(charges.len(), 2);
         assert_eq!(charges[0]["pricing_generation"], 1);
@@ -4481,6 +4484,7 @@ mod tests {
             emitted_at_ms: Some(1_725_000_000_456),
             recorded_at_ms: 1_725_000_000_789,
             terminal_status: Some("completed".into()),
+            incomplete: false,
             attempt_ordinal: Some(0),
             vendor_request_id: Some("vendor-request-1".into()),
             provider: Some("runway".into()),
@@ -4559,6 +4563,7 @@ mod tests {
                     emitted_at_ms: row.get(11)?,
                     recorded_at_ms: row.get(12)?,
                     terminal_status: row.get(13)?,
+                    incomplete: false,
                     attempt_ordinal: attempt_ordinal
                         .map(|value| {
                             u32::try_from(value)

@@ -12,11 +12,13 @@ use serde_json::{json, Value};
 use crate::canon::jcs_serialize;
 use crate::ingest::{EventRecordRequest, IngestError, MeasurementInput};
 
-/// Producer-stated pricing facts stored on the event.
+/// Producer-stated media facts stored on the event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaFacts {
     pub selectors: BTreeMap<String, String>,
     pub failure: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// Media facts compared on every redelivery. Caller evidence lives outside the
@@ -163,6 +165,7 @@ pub fn map_record(
             facts: MediaFacts {
                 selectors: record.selectors.clone(),
                 failure: record.failure.as_ref().map(|failure| json!(failure)),
+                incomplete: record.incomplete,
             },
             // The wire check already bounds each string. Keep the exact IDs so
             // attribution and replay checks cannot confuse two truncated IDs.

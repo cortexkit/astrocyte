@@ -1110,7 +1110,9 @@ original reducers remain available for fallback and byte-equivalence tests.
 ## Schema 37: media facts and acknowledged progress
 
 Migration 37 adds nullable `usage_event.media_facts`, a JSON object containing
-producer-stated `selectors` and optional `failure`. These facts are immutable and
+producer-stated `selectors` and optional `failure`. It also holds `incomplete: true`
+when a media call lacks vendor end-of-call totals; its absence means the record
+is complete. The measurements are priced as given. These facts are immutable and
 participate in exact-redelivery comparison. The existing update guard keeps all
 its conditions; a companion guard rejects changes to the new member. Existing
 rows retain NULL and are not rewritten. Pricing copies the stored selectors into

@@ -292,7 +292,7 @@ impl CatalogConnection for VoiceCallCatalog {
     ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
         Ok(serde_json::from_value(json!({
             "source":"voice-call-fixture", "catalog_version":1,
-            "model_count":2, "era_count":2, "recent_polls":[]
+            "model_count":5, "era_count":5, "recent_polls":[]
         }))
         .unwrap())
     }
@@ -317,21 +317,23 @@ impl CatalogConnection for VoiceCallCatalog {
         per_second["per"] = json!(1);
         per_second["increment"] = json!({"kind":"none"});
         per_second["minimum_quantity"] = json!({"kind":"none"});
+        let realtime = json!({
+            "rate.input":rate(1_000_000),
+            "rate.input_audio":rate(2_000_000),
+            "rate.cache_read":rate(3_000_000),
+            "rate.cached_input_audio":rate(4_000_000),
+            "rate.output":rate(5_000_000),
+            "rate.output_audio":rate(6_000_000)
+        });
         Ok(serde_json::from_value(json!({
             "source":"voice-call-fixture", "resolved_at_ms":request.at_ms,
             "catalog_version":1,
             "models":{
-                "openai/gpt-realtime-2.1":{
-                    "rate.input":rate(1_000_000),
-                    "rate.input_audio":rate(2_000_000),
-                    "rate.cache_read":rate(3_000_000),
-                    "rate.cached_input_audio":rate(4_000_000),
-                    "rate.output":rate(5_000_000),
-                    "rate.output_audio":rate(6_000_000)
-                },
-                "openai/gpt-live-transcribe":{
-                    "rate.input_audio.per_second":per_second
-                }
+                "openai/gpt-realtime-2.1":realtime,
+                "openai/gpt-live-transcribe":{"rate.input_audio.per_second":per_second},
+                "openai/openai/gpt-realtime-2.1":realtime,
+                "openai/openai/gpt-live-transcribe":{"rate.input_audio.per_second":per_second},
+                "example/live-example":{"rate.input":rate(1_000_000)}
             },
             "withheld":[], "uncertain":[], "overridden":[]
         }))
@@ -1118,6 +1120,140 @@ fn media_voice_call_v1_pinned_reply_prices_each_record_at_its_model_rates() {
         ]));
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn media_incomplete_is_immutable_and_prices_only_reported_counts() {
+    use serde_json::value::RawValue;
+    use std::collections::BTreeMap;
+
+    // Pin the bytes bundled in cortexkit-role-media 0.2.1 to its published SHA256SUMS.
+    let vector = |name, digest| {
+        let text = cortexkit_role_media::vectors::file(name).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(text)), digest, "{name}");
+        serde_json::from_str::<BTreeMap<&str, &RawValue>>(text).unwrap()
+    };
+    let incomplete = vector(
+        "gemini-live.json",
+        "ed3f64e90639965de9878e64021d067a7f122d39db12de54b96efebfe15e4ac4",
+    )["usage_record"];
+    let complete = vector(
+        "call-usage.json",
+        "0a8a354497b99709268fe5b5c1716235d8e479a08fd9978b87c0f55cf43321fd",
+    )["records"];
+    let complete: Vec<&RawValue> = serde_json::from_str(complete.get()).unwrap();
+    let mut changed: Value = serde_json::from_str(incomplete.get()).unwrap();
+    changed.as_object_mut().unwrap().remove("incomplete");
+    let mut control = changed.clone();
+    control["record_id"] = json!("control-complete");
+
+    // The conflict drops only the marker. The control also gets its own ID so
+    // the same counts can reach pricing with and without the marker.
+    let changed = changed.to_string();
+    let control = control.to_string();
+    let records = [
+        incomplete.get(),
+        incomplete.get(),
+        &changed,
+        &control,
+        complete[0].get(),
+        complete[1].get(),
+    ];
+    let entries = records
+        .into_iter()
+        .enumerate()
+        .map(|(index, record)| format!(r#"{{"seq":{},"record":{record}}}"#, index + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!(r#"{{"result":{{"last_seq":6,"entries":[{entries}]}}}}"#).into_bytes();
+    let peer = Peer::start_bytes(Arc::new(move |value| {
+        let (kind, reply) = if value["op"] == "route.open" {
+            opened()
+        } else if value["method"] == "usage.ack" {
+            assert_eq!(value["params"]["through_seq"], 6);
+            result(json!({"acked_through_seq":6}))
+        } else {
+            assert_eq!(value["method"], "usage.read");
+            if value["params"]["after_seq"] == 0 {
+                return (FrameType::Response, body.clone());
+            }
+            assert_eq!(value["params"]["after_seq"], 6);
+            result(page(vec![]))
+        };
+        (kind, serde_json::to_vec(&reply).unwrap())
+    }));
+    let state = test_state();
+    tick(&state, &peer.source());
+    assert_eq!(cursor(&state).as_deref(), Some("6"));
+    assert_eq!(count(&state, "usage_event"), 4);
+    assert_eq!(count(&state, "measurement"), 5);
+    assert_eq!(count(&state, "set_aside_record"), 0);
+    assert_eq!(
+        count(&state, "rejected_delivery"),
+        1,
+        "only the changed replay conflicts"
+    );
+
+    state
+        .install_catalog(Some(
+            CatalogClient::connect(Arc::new(VoiceCallCatalog)).unwrap(),
+        ))
+        .unwrap();
+    let events = state
+        .with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT event_id, producer_ref FROM usage_event ORDER BY producer_ref")
+                .unwrap();
+            let events = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            Ok(events)
+        })
+        .unwrap();
+    for (id, reference) in &events {
+        let amounts: &[i64] = match reference.as_str() {
+            "alice/call-two-models/openai/openai/gpt-live-transcribe" => &[25_000_000],
+            "alice/call-two-models/openai/openai/gpt-realtime-2.1" => &[240, 1_440],
+            "control-complete" | "record-example" => &[6],
+            _ => panic!("unexpected record {reference}"),
+        };
+        // The published samples omit auth_method. Price the unmodified counts
+        // once an operator establishes their basis, rather than editing the feed.
+        crate::ops::dispatch(
+            &state,
+            crate::ops::OP_BASIS_CORRECT,
+            json!({
+                "event_id":id,"corrected_basis":"metered_api","reason":"fixture uses metered API"
+            }),
+        )
+        .unwrap();
+        let reply = crate::ops::dispatch(
+            &state,
+            crate::ops::OP_CHARGE_EXPLAIN,
+            json!({"event_id":id}),
+        )
+        .unwrap();
+        let measurements = reply["measurements"].as_array().unwrap();
+        assert_eq!(measurements.len(), amounts.len(), "{reference}");
+        for (measurement, &amount) in measurements.iter().zip(amounts) {
+            assert!(measurement.get("estimated").is_none(), "{reference}");
+            assert_eq!(measurement["measurement"]["kind"], "billed");
+            assert_eq!(measurement["charges"][0]["outcome"], "priced");
+            assert_eq!(
+                measurement["charges"][0]["charge_nanos"], amount,
+                "{reference}"
+            );
+        }
+        if reference == "record-example" {
+            assert_eq!(reply["event"]["incomplete"], json!(true));
+        } else {
+            assert!(reply["event"].get("incomplete").is_none(), "{reference}");
+        }
+    }
 }
 
 #[test]
