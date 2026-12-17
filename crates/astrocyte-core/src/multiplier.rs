@@ -1123,16 +1123,9 @@ thread_local! {
     static DECODED_ROLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Stream each event once with all its measurements. Time bounds and scope
-/// are shared by valuation, outside-coverage counts and pace; pace alone uses
-/// the event's occurrence time and work class to place it in an hourly bucket.
-fn for_events(
-    conn: &Connection,
-    predicate: &str,
-    values: &[SqlValue],
-    mut consume: impl FnMut(ScopedEvent, Option<String>) -> Result<(), MultiplierError>,
-) -> Result<(), MultiplierError> {
-    let sql = format!(
+fn for_events_sql(predicate: &str) -> String {
+    // Match the time index for the bounded scan, and keep each event's measurements together.
+    format!(
         "SELECT e.event_key, e.producer, COALESCE(e.provider,''), e.model, m.role, m.unit, m.source,
                 m.quantity_units,m.quantity_exponent,e.occurred_at_ms,e.work_class,e.account_ref,
                 b.event_key IS NOT NULL,COALESCE(b.mode,r.mode),COALESCE(e.resolved_credential,e.auth_selection)
@@ -1141,9 +1134,18 @@ fn for_events(
          LEFT JOIN event_requested_mode r ON r.event_key=e.event_key
          LEFT JOIN measurement m ON m.event_key=e.event_key
          WHERE {predicate} AND e.occurred_at_ms >= CAST(? AS INTEGER)
-           AND e.occurred_at_ms < CAST(? AS INTEGER) ORDER BY e.event_key"
-    );
-    let mut statement = conn.prepare(&sql)?;
+           AND e.occurred_at_ms < CAST(? AS INTEGER) ORDER BY e.occurred_at_ms, e.event_key"
+    )
+}
+
+/// Stream each event once with all its measurements for valuation, pace and fleet sharing.
+fn for_events(
+    conn: &Connection,
+    predicate: &str,
+    values: &[SqlValue],
+    mut consume: impl FnMut(ScopedEvent, Option<String>) -> Result<(), MultiplierError>,
+) -> Result<(), MultiplierError> {
+    let mut statement = conn.prepare(&for_events_sql(predicate))?;
     let mut rows = statement.query(params_from_iter(values.iter()))?;
     let mut current: Option<(ScopedEvent, Option<String>)> = None;
     while let Some(row) = rows.next()? {
@@ -1906,6 +1908,7 @@ mod tests {
     include!("fusiform_plan_price_tests.rs");
     include!("multiplier/v2_tests.rs");
     include!("multiplier/pace_tests.rs");
+    include!("multiplier/event_scan_tests.rs");
     include!("multiplier/context_tier_tests.rs");
     include!("multiplier/history_scaling_tests.rs");
     include!("multiplier/lineage_tests.rs");
