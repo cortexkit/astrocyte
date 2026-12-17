@@ -193,7 +193,16 @@ pub(crate) async fn fetch<T: DeserializeOwned>(
     roster: &Roster,
     jobs: BTreeMap<String, Vec<Value>>,
 ) -> BTreeMap<String, Result<Vec<T>, Failure>> {
-    let deadline = Instant::now() + COMPUTER_TIMEOUT;
+    fetch_with_budget(access, roster, jobs, COMPUTER_TIMEOUT).await
+}
+
+pub(crate) async fn fetch_with_budget<T: DeserializeOwned>(
+    access: &PeerAccess,
+    roster: &Roster,
+    jobs: BTreeMap<String, Vec<Value>>,
+    budget: Duration,
+) -> BTreeMap<String, Result<Vec<T>, Failure>> {
+    let deadline = Instant::now() + budget;
     join_all(jobs.into_iter().map(|(id, parts)| async move {
         let reply = match roster.unavailable(&id) {
             Some(unavailable) => Err(Failure::Roster(unavailable.reason)),

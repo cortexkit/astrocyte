@@ -13,7 +13,7 @@ use std::time::Instant;
 
 #[path = "fleet_multiplier.rs"]
 mod fleet_multiplier;
-use fleet_multiplier::{Batch, Peer};
+use fleet_multiplier::{Batch, FetchMode, Memo, Peer};
 
 pub(super) const DAY_MS: i64 = 86_400_000;
 /// Each observation covers the seven UTC days that end at the day boundary.
@@ -43,6 +43,7 @@ pub(crate) struct MultiplierStage {
     /// Provider/day pairs waiting on another computer's inputs, with when to
     /// try again (tick ms) and the current wait (ms).
     fleet_retry: BTreeMap<(String, String), (i64, i64)>,
+    fleet_memo: Memo,
     /// The rates version whose model timelines are still being read, set
     /// when a full tick's pass ran out of time. Passes then continue between
     /// ticks until every model is read.
@@ -161,6 +162,7 @@ impl MultiplierStage {
             failure_logged: BTreeSet::new(),
             dated_plan_backoff: None,
             fleet_retry: BTreeMap::new(),
+            fleet_memo: Memo::default(),
             rates_pending: None,
             rate_backoff: RateBackoff::default(),
         }
@@ -262,6 +264,7 @@ impl MultiplierStage {
         stop: &AtomicBool,
         now: &dyn Fn() -> Instant,
     ) {
+        self.fleet_memo.expire(now());
         // A newly ingested model needs a timeline even when the catalog has
         // not moved. Only status RPCs are wake/backstop-driven; local model
         // discovery and unread timelines still advance on every full tick.
@@ -356,34 +359,19 @@ impl MultiplierStage {
                 };
                 let mode = match state.with_read_op(|conn| {
                     if !provider_day.recorded(conn).map_err(multiplier_refusal)? {
-                        Ok(Some((
-                            DayMode::Original {
-                                process_started_at_ms: self.process_started_at_ms,
-                            },
-                            false,
-                        )))
+                        Ok(Some(DayMode::Original {
+                            process_started_at_ms: self.process_started_at_ms,
+                        }))
                     } else if provider_day
                         .needs_source_repair(conn)
                         .map_err(multiplier_refusal)?
                     {
-                        // A repair missing only other computers' inputs
-                        // cannot succeed until one of them answers.
-                        let fleet_only = provider_day
-                            .missing_backlog_sources(conn)
-                            .map_err(multiplier_refusal)?
-                            .iter()
-                            .all(|source| source.starts_with("computer:"));
-                        Ok(Some((DayMode::SourceRepair, fleet_only)))
+                        Ok(Some(DayMode::SourceRepair))
                     } else {
                         Ok(None)
                     }
                 }) {
-                    Ok(Some((mode, fleet_only))) => {
-                        if fleet_only {
-                            self.fleet_retry_later(recorded_key.clone(), now_ms);
-                        }
-                        mode
-                    }
+                    Ok(Some(mode)) => mode,
                     Ok(None) => {
                         self.fleet_retry.remove(&recorded_key);
                         self.recorded.insert(recorded_key);
@@ -449,7 +437,7 @@ impl MultiplierStage {
             .iter()
             .filter_map(|(_, _, _, inputs)| inputs.request.clone())
             .collect();
-        let batch = match peer.fetch(state, requests, stop) {
+        let batch = match peer.fetch(state, requests, stop, FetchMode::Tick(&mut self.fleet_memo)) {
             Ok(batch) => batch,
             Err(error) => {
                 tracing::warn!(target: "multiplier", code = %error.code, message = %error.message, "fleet multiplier inputs could not be read");
@@ -530,14 +518,13 @@ impl MultiplierStage {
         catalog_pending: bool,
         error: DayError,
     ) {
+        if error.code == "fleet_days_collecting" {
+            return;
+        }
         // The source list names other computers as `computer:<id>`; only
         // those waits are spaced out, local sources are retried every tick.
         let key = (day.provider.to_string(), day.day.to_string());
-        if error.code == "source_reads_pending"
-            && error.message.contains("computer:")
-            // A fleet-only repair already scheduled its retry when it started.
-            && !self.fleet_wait_pending(&key, snapshot_at_ms)
-        {
+        if error.code == "source_reads_pending" && error.message.contains("computer:") {
             self.fleet_retry_later(key, snapshot_at_ms);
         }
         let waiting = match error.code.as_str() {
@@ -582,6 +569,7 @@ fn multiplier_refusal(error: multiplier::MultiplierError) -> (String, String) {
 }
 
 /// Why a day could not be computed, and whether retries need a configuration change.
+#[derive(Debug)]
 struct DayError {
     code: String,
     message: String,
@@ -1216,8 +1204,13 @@ fn recompute_completed_day(
                     .iter()
                     .filter_map(|(_, inputs)| inputs.request.clone())
                     .collect();
-                peer.fetch(state, requests, &AtomicBool::new(false))
-                    .map_err(|error| (error.code, error.message))?
+                peer.fetch(
+                    state,
+                    requests,
+                    &AtomicBool::new(false),
+                    FetchMode::Recompute,
+                )
+                .map_err(|error| (error.code, error.message))?
             }
             None => Batch::Local,
         }),
@@ -1292,6 +1285,8 @@ mod multiplier_stage_tests {
         use crate::fleet::tests::{computer, roster, Daemon, Reply};
         use serde_json::Value;
         use std::sync::Mutex;
+
+        include!("fleet_multiplier_day_tests.rs");
 
         const LOCAL: &str = "dddddddddddddddddddddddddddddddd";
         const REMOTE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1438,7 +1433,7 @@ mod multiplier_stage_tests {
             assert_eq!(local["api_nanos"], 70_000_000);
 
             *status.lock().unwrap() = RemoteState::Clean;
-            stage.tick(&state, false, retry + 1);
+            let recompute_at = finish_overlapping_days(&mut stage, &state, retry + 1);
             let repaired = head(&state);
             assert_eq!(
                 repaired["supersedes"], local["observation_id"],
@@ -1452,13 +1447,13 @@ mod multiplier_stage_tests {
             assert!(stage.recorded.contains(&("codex".into(), DAY.into())));
 
             *status.lock().unwrap() = RemoteState::Offline;
-            recompute(&state, &fusiform, DAY, Some("codex"), retry + 2).unwrap();
+            recompute(&state, &fusiform, DAY, Some("codex"), recompute_at).unwrap();
             let reopened = head(&state);
             assert_backlog(&reopened, &format!("computer:{REMOTE}"));
             assert_eq!(reopened["api_nanos"], local["api_nanos"]);
 
             *status.lock().unwrap() = RemoteState::Clean;
-            stage.tick(&state, false, retry + 3);
+            finish_overlapping_days(&mut stage, &state, recompute_at + 1);
             let repaired_again = head(&state);
             assert_eq!(repaired_again["supersedes"], reopened["observation_id"]);
             assert_eq!(repaired_again["api_nanos"], repaired["api_nanos"]);
@@ -1493,9 +1488,9 @@ mod multiplier_stage_tests {
             daemon.install(&restarted);
             *status.lock().unwrap() = RemoteState::Clean;
             // A restart starts with no waits, so the repair runs at once.
-            MultiplierStage::starting_at(Some(fusiform), retry + 1).tick(
+            finish_overlapping_days(
+                &mut MultiplierStage::starting_at(Some(fusiform), retry + 1),
                 &restarted,
-                false,
                 retry + 1,
             );
             let repaired = head(&restarted);
@@ -1537,7 +1532,7 @@ mod multiplier_stage_tests {
                 "a failed transient waits before it is retried"
             );
             *status.lock().unwrap() = RemoteState::Clean;
-            stage.tick(&state, false, retry + 1 + 2 * first);
+            finish_overlapping_days(&mut stage, &state, retry + 1 + 2 * first);
             let repaired = head(&state);
             assert_eq!(repaired["supersedes"], local["observation_id"]);
             assert_eq!(repaired["source_backlog"], json!([]));
@@ -1732,15 +1727,15 @@ mod multiplier_stage_tests {
                 let requests = daemon.requests();
                 assert_eq!(
                     requests.len(),
-                    2,
-                    "one discovery and one remote fetch even on retry"
+                    8,
+                    "one discovery and seven day parts with no second fetch on retry"
                 );
                 assert_eq!(
-                    requests[1].1["params"],
+                    requests[6].1["params"],
                     json!({
                         "v":1, "part":"multiplier_hours", "provider":"codex",
-                        "interval_start_ms":DAY_START - MULTIPLIER_INTERVAL_MS,
-                        "interval_end_ms":DAY_START, "snapshot_at_ms":NOW, "cuts_ms":[first_cut]
+                        "interval_start_ms":DAY_START - 2 * DAY_MS,
+                        "interval_end_ms":DAY_START - DAY_MS, "snapshot_at_ms":NOW, "cuts_ms":[first_cut]
                     })
                 );
             }
@@ -1756,10 +1751,12 @@ mod multiplier_stage_tests {
             install_catalog(&state, &fusiform);
             let (entered, mut waiting) = tokio::sync::mpsc::unbounded_channel();
             let slow_entered = Arc::new(tokio::sync::Notify::new());
+            let slow_first = Arc::new(AtomicBool::new(true));
             let fast_first = Arc::new(AtomicBool::new(true));
             let daemon = Daemon::start(move |target, request| {
                 let slow_entered = slow_entered.clone();
                 let entered = entered.clone();
+                let slow_first = slow_first.clone();
                 let fast_first = fast_first.clone();
                 async move {
                     if request["op"] == "route.open" {
@@ -1773,18 +1770,28 @@ mod multiplier_stage_tests {
                         ]);
                     }
                     if target == "fed:slow:astrocyte" {
-                        slow_entered.notify_one();
-                        return std::future::pending().await;
+                        if slow_first.swap(false, Ordering::SeqCst) {
+                            slow_entered.notify_one();
+                            return std::future::pending().await;
+                        }
+                        return Reply::Refusal("fed_peer_away", "not reachable");
                     }
                     assert_eq!(target, "fed:fast:astrocyte");
                     if fast_first.swap(false, Ordering::SeqCst) {
-                        slow_entered.notified().await;
+                        tokio::time::timeout(
+                            crate::test_support::HANG_GUARD,
+                            slow_entered.notified(),
+                        )
+                        .await
+                        .unwrap();
+                        tokio::time::sleep(Duration::from_millis(3_100)).await;
                     }
                     Reply::Result(json!({"caught_up_at_ms":DAY_START,"slices":[]}))
                 }
             });
             daemon.install(&state);
-            MultiplierStage::new(Some(fusiform)).tick(&state, false, DEADLINE);
+            let mut stage = MultiplierStage::new(Some(fusiform));
+            stage.tick(&state, false, DEADLINE);
             let requests = daemon.requests();
             assert_eq!(
                 requests
@@ -1798,7 +1805,7 @@ mod multiplier_stage_tests {
                     .iter()
                     .filter(|(target, _)| target == "fed:fast:astrocyte")
                     .count(),
-                7
+                1
             );
             let opens: Vec<_> = std::iter::from_fn(|| waiting.try_recv().ok()).collect();
             assert_eq!(
@@ -1815,7 +1822,21 @@ mod multiplier_stage_tests {
                     .count(),
                 1
             );
-            assert_backlog(&head(&state), &format!("computer:{REMOTE}"));
+            assert!(day_heads(&state).is_empty());
+            // The fast computer finished its first day despite taking more
+            // than the three seconds allowed for an Analytics fetch. The next
+            // tick asks for its next day.
+            stage.tick(&state, false, DEADLINE + 1);
+            let fast_starts: Vec<_> = daemon
+                .requests()
+                .into_iter()
+                .filter(|(target, _)| target == "fed:fast:astrocyte")
+                .map(|(_, request)| request["params"]["interval_start_ms"].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                fast_starts,
+                [DAY_START - 13 * DAY_MS, DAY_START - 12 * DAY_MS,]
+            );
         }
 
         #[test]

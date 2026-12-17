@@ -748,10 +748,7 @@ fn fleet_fanout_opens_all_routes_and_sends_all_first_parts_before_waiting() {
 }
 
 #[tokio::test]
-async fn fleet_batch_deadline_covers_route_open_and_all_parts() {
-    use astrocyte_core::multiplier::fleet::{
-        MultiplierHoursReply, MultiplierSlice, SliceModelFigures, SliceState, SliceUsage,
-    };
+async fn fleet_analytics_deadline_covers_route_open_and_all_parts() {
     let daemon = Daemon::start(|target, request| async move {
         if target == "callosum" {
             return if open(&request) {
@@ -764,37 +761,13 @@ async fn fleet_batch_deadline_covers_route_open_and_all_parts() {
             tokio::time::sleep(Duration::from_millis(850)).await;
             return Reply::Invalid;
         }
-        let delay = if request["params"]["interval_start_ms"] == 0 {
+        let delay = if request["params"]["from_ms"] == 0 {
             350
         } else {
             2_300
         };
         tokio::time::sleep(Duration::from_millis(delay)).await;
-        let figures = SliceModelFigures {
-            numerator: i128::MAX,
-            ..Default::default()
-        };
-        let usage = SliceUsage {
-            by_producer: [("broca".into(), figures)].into(),
-            ..Default::default()
-        };
-        Reply::Result(json!(MultiplierHoursReply {
-            caught_up_at_ms: 7_200_000,
-            slices: vec![MultiplierSlice {
-                account: None,
-                payer: None,
-                provider: "anthropic".into(),
-                model: Some("fixture".into()),
-                start_ms: 0,
-                end_ms: 3_600_000,
-                alias_login: None,
-                state: SliceState::Clean,
-                zero_measurement_events: 0,
-                missing_quantity_events: 0,
-                fee: usage.clone(),
-                usage,
-            }],
-        }))
+        Reply::Result(json!({"windows":[],"earliest_sample_ms":null,"data_through_ms":80}))
     });
     let state = state(LOCAL);
     daemon.install(&state);
@@ -804,15 +777,25 @@ async fn fleet_batch_deadline_covers_route_open_and_all_parts() {
         panic!("expected a roster")
     };
     let jobs = [
-        (OWNER.into(), [0, 3_600_000].into_iter().map(|start| {
-            ops::share_read::encode(ops::share_read::SharePart::MultiplierHours, json!({
-                "provider":"anthropic","interval_start_ms":start,"interval_end_ms":start + 3_600_000,
-                "snapshot_at_ms":7_200_000
-            })).unwrap()
-        }).collect()),
+        (
+            OWNER.into(),
+            [0, 3_600_000]
+                .into_iter()
+                .map(|start| {
+                    ops::share_read::encode(
+                        ops::share_read::SharePart::Quota,
+                        json!({
+                            "from_ms":start,"to_ms":start + 3_600_000,"grain":"hour"
+                        }),
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        ),
         (OTHER.into(), vec![json!({"unreachable":true})]),
-    ].into();
-    let replies = client::fetch::<MultiplierHoursReply>(&access, &roster, jobs).await;
+    ]
+    .into();
+    let replies = client::fetch::<Value>(&access, &roster, jobs).await;
     assert!(matches!(replies[OWNER], Err(Failure::Timeout)));
     assert!(matches!(
         replies[OTHER],

@@ -160,7 +160,17 @@ fn decode(params: Value) -> Result<Request, Refusal> {
             }
             Ok(Request::RunsDetail(request, now))
         }
-        SharePart::MultiplierHours => Ok(Request::MultiplierHours(decode_members(members)?)),
+        SharePart::MultiplierHours => {
+            let request: MultiplierHoursRequest = decode_members(members)?;
+            if request
+                .interval_end_ms
+                .saturating_sub(request.interval_start_ms)
+                > 25 * 3_600_000
+            {
+                return Err(malformed("multiplier hours cover at most one day"));
+            }
+            Ok(Request::MultiplierHours(request))
+        }
     }
 }
 
@@ -664,6 +674,23 @@ mod tests {
             .unwrap();
         let hours = dispatch_share_read(&state, request).unwrap();
         assert_eq!(hours["caught_up_at_ms"], i64::MIN);
+    }
+
+    #[test]
+    fn fleet_multiplier_hours_refuses_more_than_25_hours() {
+        let state = fixture();
+        let request = json!({"v":1,"part":"multiplier_hours","provider":"claude","interval_start_ms":0,
+            "interval_end_ms":26 * HOUR,"snapshot_at_ms":26 * HOUR});
+        assert_eq!(
+            dispatch_share_read(&state, request.clone()).unwrap_err(),
+            malformed("multiplier hours cover at most one day")
+        );
+        let mut allowed = request;
+        allowed["interval_end_ms"] = json!(25 * HOUR);
+        assert_eq!(
+            dispatch_share_read(&state, allowed).unwrap()["slices"],
+            json!([])
+        );
     }
 
     #[test]

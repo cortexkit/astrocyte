@@ -17,6 +17,14 @@ observations after a source backlog clears. Neither changes the spend ledger.
 Coverage and pricing do not come from configuration: the only Astrocyte
 settings select which usage sources it reads.
 
+With fleet sharing, each peer supplies the seven-day interval in UTC day parts.
+Providers that need the same day and plan-change boundaries share the reply.
+A refresher tick asks each peer for at most one missing UTC day, with a
+10-second deadline. It reuses complete, caught-up replies for up to 15 minutes;
+pending replies are asked for again. A peer contributes only when all parts for
+the interval are available. Explicit recompute requests all missing parts in
+one pass, with a 45-second deadline per peer.
+
 ## Account and credential identities
 
 Quota readings retain their original streams, keyed by quota provider, account

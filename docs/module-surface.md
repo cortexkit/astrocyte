@@ -1762,11 +1762,12 @@ See the [share-read-v1 schema and request vectors](../crates/astrocyte-module/te
 
 `now_ms` is the asker's valuation clock; live run status still uses the callee's
 monotonic clock. For multiplier slices the callee resolves its own dated rates
-at `snapshot_at_ms`; rates are not sent in the request. Exact list-value,
-fee-weight and multiplier numerators travel as decimal strings. The callee
-does not discover or contact other computers, forward a request, or read an
-outbound catalog. A part that would exceed the frame limit refuses
-`reply_too_large`.
+at `snapshot_at_ms`; rates are not sent in the request. A `multiplier_hours`
+interval longer than 25 hours is `malformed` with the message "multiplier hours
+cover at most one day". Exact list-value, fee-weight and multiplier numerators
+travel as decimal strings. The callee does not discover or contact other
+computers, forward a request, or read an outbound catalog. A part that would
+exceed the frame limit refuses `reply_too_large`.
 
 ### Spend limits
 
