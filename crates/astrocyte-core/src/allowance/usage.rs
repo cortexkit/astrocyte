@@ -80,23 +80,7 @@ pub fn read_usage(
         let id: String = sql(row.get(0))?;
         let at: i64 = sql(row.get(1))?;
         let nanos = sql(row.get::<_, Option<i64>>(4))?.map(i128::from);
-        let quantity = if units[id.as_str()] == "usd" {
-            nanos.unwrap_or_default().max(0)
-        } else {
-            let Some((units, exponent)) =
-                sql(row.get::<_, Option<i64>>(2))?.zip(sql(row.get::<_, Option<i32>>(3))?)
-            else {
-                continue;
-            };
-            // Quantities are counted in billionths of a unit. A finer or larger
-            // quantity can't be counted exactly, so the read fails instead of
-            // undercounting (which would grant credit) or overflowing.
-            u32::try_from(exponent + 9)
-                .ok()
-                .and_then(|power| 10_i128.checked_pow(power))
-                .and_then(|scale| i128::from(units).checked_mul(scale))
-                .ok_or("measurement quantity outside the allowance scale")?
-        };
+        let quantity = quantity(row, units[id.as_str()], nanos)?;
         if quantity == 0 {
             continue;
         }
@@ -113,6 +97,50 @@ pub fn read_usage(
         }
     }
     Ok(keys)
+}
+
+pub(crate) fn read_dates(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    zone: chrono_tz::Tz,
+    units: &BTreeMap<&str, &str>,
+) -> Result<BTreeMap<String, BTreeMap<chrono::NaiveDate, i128>>, String> {
+    let json = serde_json::to_string(units).map_err(|error| error.to_string())?;
+    let mut statement = sql(conn.prepare_cached(USAGE_SQL))?;
+    let mut rows = sql(statement.query(params![from, to, json]))?;
+    let mut keys = BTreeMap::<_, BTreeMap<_, _>>::new();
+    while let Some(row) = sql(rows.next())? {
+        let id: String = sql(row.get(0))?;
+        let nanos = sql(row.get::<_, Option<i64>>(4))?.map(i128::from);
+        let quantity = quantity(row, units[id.as_str()], nanos)?;
+        if quantity != 0 {
+            let date = crate::calendar::local_date(sql(row.get(1))?, zone)
+                .ok_or("invalid local allowance day")?;
+            add(
+                keys.entry(id).or_default().entry(date).or_default(),
+                quantity,
+            )?;
+        }
+    }
+    Ok(keys)
+}
+
+fn quantity(row: &rusqlite::Row<'_>, unit: &str, nanos: Option<i128>) -> Result<i128, String> {
+    if unit == "usd" {
+        return Ok(nanos.unwrap_or_default().max(0));
+    }
+    let Some((units, exponent)) =
+        sql(row.get::<_, Option<i64>>(2))?.zip(sql(row.get::<_, Option<i32>>(3))?)
+    else {
+        return Ok(0);
+    };
+    // Failing on an inexact or overflowing quantity avoids granting extra credit.
+    u32::try_from(exponent + 9)
+        .ok()
+        .and_then(|power| 10_i128.checked_pow(power))
+        .and_then(|scale| i128::from(units).checked_mul(scale))
+        .ok_or_else(|| "measurement quantity outside the allowance scale".into())
 }
 
 fn add(value: &mut i128, increment: i128) -> Result<(), String> {

@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 104.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 105.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -17,7 +17,8 @@ copies that timeout without running the table-creating probes.
 | `usage_event` | Each row records one usage event per producer reference and lineage, its admission selection (`auth_selection`), the paying credential (`resolved_credential`) when reported, and its pricing projection. | insert; three projection columns, see below |
 | `charge_basis_decision` | Stores the original producer basis, the Tracker's intake decision, the sign-in method and the decision's source. Redelivery compares against the producer basis. Pricing reads the call's basis in `usage_event`, and corrections do not change this evidence. Migration 99 renames the table without changing existing rows. | insert only, once per decided event |
 | `charge_basis_cache` | Stores the last good pair and plan timelines, their catalog `rates_version`, and the UTC millisecond when the reply was read. Migration 100 leaves the table empty until a successful read. | one row, replaced only on a successful refresh |
-| `vault_charge_basis_cache` | Each row keeps one credential's charge basis and its source as the last applied Vault listing stated them. Migration 103 leaves the table empty until a listing is applied. | all rows replaced when an applied listing's answers differ; a failed listing leaves them |
+| `vault_charge_basis_cache` | Each row keeps one credential's charge basis and its source as the last applied Vault listing stated them, with any current allowance (migration 104). | All rows are replaced when an applied listing's answers differ; a failed listing leaves them unchanged. |
+| `vault_allowance_history` | Each row keeps a credential's monthly allowance `amount` and `unit`, or null for a removal, with the listing's `effective_month` in the shared spending-limits zone and `recorded_at_ms`. Migration 105 seeds active allowances from the saved copy's first-seen month, with timestamp zero because the copy had no listing timestamp. | Append-only, in the same transaction that saves an applied listing. Reports use the latest row effective at or before the reported month. Charges and measurements stay unchanged. |
 | `budget_event_stamp` | Each row keeps the request id and owner fields supplied with a pushed event, separate from the recorded facts. | insert only, once per stamped event |
 | `budget_event_link` | Each row links a usage event to its budget request and carries the matched hold's agent, project and sign-in IDs independently of the hold row. | insert once per linked event; prunable |
 | `budget_hold` | Each row identifies a hold by budget request and records its placement owner, sign-in and timing. | derived; updated and pruned |

@@ -880,6 +880,8 @@ fn vault_shared_account_uses_latest_record_without_tick_order_churn() {
         vec![Ok(Listing {
             plans: vec![older.clone(), current.clone()],
             charge_bases: BTreeMap::new(),
+            month: "1970-01".into(),
+            listed_at_ms: 201,
             invalid_allowances: Vec::new(),
             invalid_plan_tier_since: Vec::new(),
             start_date_unspecified: Vec::new(),
@@ -894,6 +896,8 @@ fn vault_shared_account_uses_latest_record_without_tick_order_churn() {
             vec![Ok(Listing {
                 plans,
                 charge_bases: BTreeMap::new(),
+                month: "1970-01".into(),
+                listed_at_ms: 202,
                 invalid_allowances: Vec::new(),
                 invalid_plan_tier_since: Vec::new(),
                 start_date_unspecified: Vec::new(),

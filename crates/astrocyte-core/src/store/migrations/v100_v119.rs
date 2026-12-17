@@ -64,3 +64,35 @@ ALTER TABLE vault_charge_basis_cache ADD COLUMN charge_allowance TEXT;
 ALTER TABLE budget_increment ADD COLUMN allowance_grant TEXT;
 ALTER TABLE budget_hold ADD COLUMN allowance_epoch INTEGER;
 "#;
+
+pub(in crate::store) const V105: &str = r#"
+CREATE TABLE vault_allowance_history (
+    credential_id TEXT NOT NULL,
+    effective_month TEXT NOT NULL,
+    amount TEXT,
+    unit TEXT,
+    recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0),
+    CHECK((amount IS NULL) = (unit IS NULL))
+) STRICT;
+CREATE INDEX vault_allowance_by_month ON vault_allowance_history(credential_id,effective_month DESC,recorded_at_ms DESC);
+-- The cache kept the first month, not the timestamp of that listing.
+INSERT INTO vault_allowance_history(credential_id,effective_month,amount,unit,recorded_at_ms)
+    SELECT credential_id,allowance->>'$.first_seen_month',allowance->>'$.setting.amount',allowance->>'$.setting.unit',0
+    FROM (SELECT credential_id,CASE WHEN json_valid(charge_allowance) THEN charge_allowance END AS allowance
+          FROM vault_charge_basis_cache WHERE charge_basis='metered_api')
+    WHERE json_type(allowance,'$.first_seen_month')='text'
+      AND allowance->>'$.first_seen_month' GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'
+      AND substr(allowance->>'$.first_seen_month',6,2) BETWEEN '01' AND '12'
+      AND json_type(allowance,'$.setting.amount')='text'
+      AND json_type(allowance,'$.setting.unit')='text';
+CREATE TRIGGER vault_allowance_history_no_update BEFORE UPDATE ON vault_allowance_history BEGIN
+    SELECT RAISE(ABORT, 'vault_allowance_history is immutable');
+END;
+CREATE TRIGGER vault_allowance_history_no_delete BEFORE DELETE ON vault_allowance_history BEGIN
+    SELECT RAISE(ABORT, 'vault_allowance_history is immutable');
+END;
+CREATE TRIGGER vault_allowance_history_no_replace BEFORE INSERT ON vault_allowance_history
+WHEN EXISTS (SELECT 1 FROM vault_allowance_history WHERE rowid=NEW.rowid) BEGIN
+    SELECT RAISE(ABORT, 'vault_allowance_history is immutable');
+END;
+"#;

@@ -1,10 +1,12 @@
 //! Additive spend-report valuations from hourly caches and bounded hour reductions.
 use super::*;
 use crate::money::round_nano_num;
+use crate::report::allowances::Billing;
 use fees::{day_span, Allocation, DayMember, DayWeights, FeeDays, PoolDay, Weights, DAY_MS};
 use fleet::{ExactListValue, FeeSpan, ReportPart, ShareRow, ShareTotal};
 
 pub(crate) mod attribution_report;
+mod credits;
 pub(in crate::report) mod range;
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, ReportError> {
@@ -352,6 +354,7 @@ fn render_row(key: BucketKey, accumulator: &Accumulator) -> Result<SpendRow, Rep
 }
 pub(in crate::report) fn empty_total(currency: Option<String>) -> SpendTotal {
     SpendTotal {
+        allowance_credit: None,
         valuation: Default::default(),
         usage: Default::default(),
         currency,
@@ -398,8 +401,9 @@ pub(crate) fn report(
     request: &ReportRequest,
     now_ms: i64,
     fold_range: bool,
+    billing: &Billing,
 ) -> Result<SpendReport, ReportError> {
-    read(conn, request, now_ms)?.finish(request, now_ms, fold_range)
+    read(conn, request, now_ms, billing)?.finish(request, now_ms, fold_range)
 }
 
 pub(in crate::report) struct ReportRead {
@@ -490,6 +494,7 @@ pub(in crate::report) fn read(
     conn: &Connection,
     request: &ReportRequest,
     now_ms: i64,
+    billing: &Billing,
 ) -> Result<ReportRead, ReportError> {
     let parsed = ParsedReport::new(request)?;
     let plan_filter = parsed.filters.iter().any(|(d, _)| is_plan(d));
@@ -533,6 +538,7 @@ pub(in crate::report) fn read(
     let mut day = DayWeights::default();
     let mut buckets: BTreeMap<BucketKey, Accumulator> = BTreeMap::new();
     let mut totals: BTreeMap<Option<String>, Accumulator> = BTreeMap::new();
+    let mut credits = credits::Credits::default();
     let mut dictionary = Values::new(conn);
     // Keep the bounded predicate separate so SQLite can seek by hour as well as kind.
     let (predicate, bounds) = if parsed.range.is_some() {
@@ -621,6 +627,7 @@ pub(in crate::report) fn read(
                     };
                     &split
                 };
+                credits.ordinary(conn, &parsed, (at, until), billing, selected, pending)?;
                 for ((key, member), cell) in selected {
                     let display = if pending {
                         PlanMember::non_pool("pending")
@@ -675,6 +682,7 @@ pub(in crate::report) fn read(
         };
         report.rate_staleness = population.staleness(now_ms);
     }
+    credits.apply(&mut report, &request.grouping)?;
     Ok(ReportRead {
         report,
         buckets,

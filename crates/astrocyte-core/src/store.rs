@@ -716,6 +716,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 104,
         statements: migrations::v100_v119::V104,
     },
+    Migration {
+        version: 105,
+        statements: migrations::v100_v119::V105,
+    },
 ];
 
 #[cfg(test)]
@@ -1011,6 +1015,47 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(floor, 17);
+        }
+    }
+
+    #[test]
+    fn allowance_migration_105_empty_store_and_populated_v104() {
+        for populated in [false, true] {
+            let (_directory, store) = migration_store();
+            if populated {
+                let (before, _) = migration_parts(105);
+                assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 104);
+                store.with_conn(|conn| conn.execute_batch(r#"
+                    INSERT INTO vault_charge_basis_cache VALUES
+                      ('free','metered_api','method','{"first_seen_month":"2025-01","setting":{"amount":"10","unit":"request"}}'),
+                      ('paid','metered_api','method',NULL),
+                      ('plan','subscription_included','method','{"first_seen_month":"2025-01","setting":{"amount":"10","unit":"request"}}');
+                "#)).unwrap();
+            }
+            let outcome = migrate_store(&store).unwrap();
+            assert_eq!(outcome.recorded, 105);
+            if populated {
+                assert_eq!(outcome.applied, 1);
+            }
+            store.with_conn(|conn| {
+                let count: u32 = conn.query_row("SELECT count(*) FROM vault_allowance_history", [], |row| row.get(0))?;
+                assert_eq!(count, u32::from(populated));
+                if populated {
+                    let row = conn.query_row("SELECT credential_id,effective_month,amount,unit,recorded_at_ms FROM vault_allowance_history", [], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))
+                    })?;
+                    assert_eq!(row, ("free".into(), "2025-01".into(), "10".into(), "request".into(), 0));
+                    assert_eq!(conn.query_row("SELECT count(*) FROM vault_charge_basis_cache", [], |row| row.get::<_, u32>(0))?, 3);
+                    for write in [
+                        "DELETE FROM vault_allowance_history",
+                        "UPDATE vault_allowance_history SET amount='20'",
+                        "INSERT OR REPLACE INTO vault_allowance_history(rowid,credential_id,effective_month,recorded_at_ms) VALUES(1,'free','2025-02',1)",
+                    ] {
+                        assert!(conn.execute(write, []).unwrap_err().to_string().contains("is immutable"));
+                    }
+                }
+                Ok(())
+            }).unwrap();
         }
     }
 

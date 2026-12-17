@@ -14,6 +14,9 @@ use subc_transport::{auth::authenticate_server, write_frame};
 use tokio::io::AsyncWriteExt;
 
 #[cfg(test)]
+mod allowance_vectors;
+
+#[cfg(test)]
 use super::client::{self, Discovery, Failure};
 use crate::{
     ops,

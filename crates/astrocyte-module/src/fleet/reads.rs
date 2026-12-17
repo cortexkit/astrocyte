@@ -5,7 +5,10 @@ use astrocyte_core::{
     fleet_quota::{self, QuotaPart},
     fleet_runs::{self, Computer, Reason, RunsPart, Walk},
     quota_history::{quota_part, QuotaHistoryRequest},
-    report::{fleet as report, ReportRequest},
+    report::{
+        allowances::{Plan, UsagePart},
+        fleet as report, ReportRequest,
+    },
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -140,21 +143,34 @@ impl Session {
     }
 
     fn all<T: DeserializeOwned>(&self, share: Value) -> (Vec<Computer>, BTreeMap<String, T>) {
+        self.all_except(share, BTreeMap::new())
+    }
+
+    fn all_except<T: DeserializeOwned>(
+        &self,
+        share: Value,
+        mut rejected: BTreeMap<String, Failure>,
+    ) -> (Vec<Computer>, BTreeMap<String, T>) {
         let mut remotes = self.fetch(
             self.roster
                 .others(&self.local)
+                .filter(|id| !rejected.contains_key(*id))
                 .map(|id| (id.into(), share.clone())),
         );
         let mut parts = BTreeMap::new();
         let entries = self
             .roster
-            .entries(&self.local, |id| match remotes.remove(id) {
-                Some(Ok(part)) => {
-                    parts.insert(id.into(), part);
-                    None
+            .entries(&self.local, |id| {
+                match remotes.remove(id).or_else(|| rejected.remove(id).map(Err)) {
+                    Some(Ok(part)) => {
+                        parts.insert(id.into(), part);
+                        None
+                    }
+                    Some(Err(failure)) => {
+                        Some(self.roster.computers[id].with_reason(failure.reason()))
+                    }
+                    None => self.roster.unavailable(id),
                 }
-                Some(Err(failure)) => Some(self.roster.computers[id].with_reason(failure.reason())),
-                None => self.roster.unavailable(id),
             })
             .collect();
         (entries, parts)
@@ -164,14 +180,53 @@ impl Session {
         &self,
         state: &SharedState,
         request: &ReportRequest,
-        share: Value,
+        mut share: Value,
         now: i64,
     ) -> OpResult {
-        let (entries, mut parts) = self.all(share);
+        let zone = state.allowance_time_zone().zone();
+        let (plan, usage) = state.with_read_op(|conn| {
+            let plan = Plan::load(conn, request, zone, Some(now)).map_err(map_report_error)?;
+            let usage = plan.local_usage(conn).map_err(map_report_error)?;
+            Ok((plan, usage))
+        })?;
+        let queries = plan
+            .requests()
+            .iter()
+            .map(|request| share_read::encode(SharePart::AllowanceUsage, json!(request)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut rejected = BTreeMap::new();
+        let mut peers = Vec::new();
+        if !queries.is_empty() {
+            let jobs = self
+                .roster
+                .others(&self.local)
+                .map(|id| (id.into(), queries.clone()))
+                .collect();
+            for (id, reply) in
+                self.runtime
+                    .block_on(client::fetch::<UsagePart>(&self.access, &self.roster, jobs))
+            {
+                match reply.and_then(|parts| {
+                    plan.peer_usage(parts)
+                        .ok_or_else(|| Failure::Invalid("invalid allowance usage".into()))
+                }) {
+                    Ok(usage) => peers.push(usage),
+                    Err(failure) => {
+                        rejected.insert(id, failure);
+                    }
+                }
+            }
+        }
+        let billing = plan.billing(usage, peers).map_err(map_report_error)?;
+        if let Some(part) = billing.part() {
+            share["allowance"] = json!(part);
+        }
+        let (entries, mut parts) = self.all_except(share, rejected);
         // Read only after every outbound call has completed. The callee can
         // take its own reader even while it is asking this computer for a share.
-        let local = state
-            .with_read_op(|conn| report::read_part(conn, request, now).map_err(map_report_error))?;
+        let local = state.with_read_op(|conn| {
+            report::read_billed_part(conn, request, now, &billing).map_err(map_report_error)
+        })?;
         parts.insert(self.local.clone(), local);
         let mut merged =
             report::merge(request, now, &self.local, parts).map_err(map_report_error)?;

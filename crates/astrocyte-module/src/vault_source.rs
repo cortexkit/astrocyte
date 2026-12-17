@@ -35,6 +35,8 @@ type Snapshot = Result<Listing, String>;
 pub(crate) struct Listing {
     plans: Vec<VaultPlan>,
     charge_bases: BTreeMap<String, VaultAnswer>,
+    month: String,
+    listed_at_ms: i64,
     invalid_allowances: Vec<String>,
     invalid_plan_tier_since: Vec<InvalidPlanTierSince>,
     // Without an explicit start date, a new observation timestamp is not
@@ -189,6 +191,8 @@ fn decode_listing_in_zone(value: Value, now: i64, zone: BudgetTimezone) -> Snaps
     Ok(Listing {
         plans,
         charge_bases,
+        month,
+        listed_at_ms: now,
         invalid_allowances,
         invalid_plan_tier_since,
         start_date_unspecified,
@@ -576,7 +580,12 @@ impl Stage {
                     }
                 }
                 if answers_changed {
-                    replace_vault_answers(tx, &listing.charge_bases)?;
+                    replace_vault_answers(
+                        tx,
+                        &listing.charge_bases,
+                        &listing.month,
+                        listing.listed_at_ms,
+                    )?;
                 }
                 // Only plan history changes what the projection shows.
                 Ok((changed, changed))

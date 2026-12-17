@@ -63,7 +63,11 @@ pub fn load_vault_answers(conn: &Connection) -> Result<BTreeMap<String, VaultAns
 pub fn replace_vault_answers(
     tx: &Transaction<'_>,
     answers: &BTreeMap<String, VaultAnswer>,
+    month: &str,
+    listed_at_ms: i64,
 ) -> Result<(), String> {
+    crate::allowance::append_history(tx, answers, month, listed_at_ms)
+        .map_err(|error| error.to_string())?;
     tx.execute("DELETE FROM vault_charge_basis_cache", [])
         .map_err(|error| error.to_string())?;
     let mut insert = tx

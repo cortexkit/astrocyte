@@ -1269,8 +1269,9 @@ impl PublicProjection {
     ) -> Result<Value, (String, String)> {
         // A refusal (an unknown grouping or grain) keeps its own code, as the
         // other served reports do; only a store failure is `internal`.
+        let zone = self.0.allowance_time_zone().zone();
         self.0.with_read_op(|conn| {
-            astrocyte_core::report::spend_report(conn, request, now_ms)
+            astrocyte_core::report::spend_report_in_zone(conn, request, now_ms, zone)
                 .map(|value| json!(value))
                 .map_err(crate::ops::map_report_error)
         })

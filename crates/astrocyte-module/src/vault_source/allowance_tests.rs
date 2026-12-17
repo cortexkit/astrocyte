@@ -82,3 +82,66 @@ fn vault_allowance_bad_amount_drops_only_that_allowance_and_warns_once() {
         .allowance
         .is_none());
 }
+
+#[test]
+fn vault_allowance_history_records_changed_settings_and_removals_only() {
+    let (mut reply, _) = pinned_listing();
+    let state = test_state();
+    let mut stage = stage();
+    let zone = BudgetTimezone::from_iana("America/New_York").unwrap();
+    let first = chrono::DateTime::parse_from_rfc3339("2026-02-01T01:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    for (days, amount, basis, source) in [
+        (0, "1000", "metered_api", "method"),
+        (1, "1000", "metered_api", "override"),
+        (2, "750", "metered_api", "override"),
+        (3, "800", "metered_api", "override"),
+        (31, "800", "subscription_included", "override"),
+        (32, "800", "subscription_included", "override"),
+    ] {
+        let at = first + days * DAY_MS;
+        let row = &mut reply["result"]["credentials"][0];
+        row["charge_basis"] = json!(basis);
+        row["charge_basis_source"] = json!(source);
+        row["charge_allowance"]["amount"] = json!(amount);
+        stage.apply(
+            &state,
+            vec![decode_listing_in_zone(reply.clone(), at, zone)],
+            None,
+            at,
+        );
+    }
+    let history = state.with_conn(|conn| {
+        let rows = conn.prepare("SELECT effective_month,amount,unit,recorded_at_ms FROM vault_allowance_history WHERE credential_id=?1 ORDER BY rowid")
+            .and_then(|mut stmt| stmt.query_map([KEY], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>());
+        rows.map_err(|error| error.to_string())
+    }).unwrap();
+    assert_eq!(
+        history,
+        [
+            (
+                "2026-01".into(),
+                Some("1000".into()),
+                Some("request".into()),
+                first
+            ),
+            (
+                "2026-02".into(),
+                Some("750".into()),
+                Some("request".into()),
+                first + 2 * DAY_MS
+            ),
+            (
+                "2026-02".into(),
+                Some("800".into()),
+                Some("request".into()),
+                first + 3 * DAY_MS
+            ),
+            ("2026-03".into(), None, None, first + 31 * DAY_MS),
+        ]
+    );
+    assert!(state.with_conn(load_vault_answers).unwrap()[KEY]
+        .allowance
+        .is_none());
+}

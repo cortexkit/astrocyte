@@ -186,11 +186,17 @@ struct Figures {
     unknown_quantities: BTreeMap<String, u64>,
     total_nanos: i64,
     metered_nanos: i64,
+    #[serde(default, skip_serializing_if = "zero_nanos")]
+    allowance_credit_nanos: i64,
     events_total: u64,
     events_priced: u64,
     events_unpriced: u64,
     cost_sample_n: u64,
     zero_measurement_events: u64,
+}
+
+fn zero_nanos(nanos: &i64) -> bool {
+    *nanos == 0
 }
 
 impl Figures {
@@ -234,6 +240,10 @@ impl ShareTotal {
                 list_value,
                 total_nanos: total.total_nanos,
                 metered_nanos: total.metered_nanos,
+                allowance_credit_nanos: total
+                    .allowance_credit
+                    .as_ref()
+                    .map_or(0, |credit| credit.nanos),
                 events_total: total.events_total,
                 events_priced: total.events_priced,
                 events_unpriced: total.events_unpriced,
@@ -260,6 +270,7 @@ impl ShareTotal {
             usage,
             total_nanos: f.total_nanos,
             metered_nanos: f.metered_nanos,
+            allowance_credit: AllowanceCredit::usd(f.allowance_credit_nanos),
             events_total: f.events_total,
             events_priced: f.events_priced,
             events_unpriced: f.events_unpriced,
@@ -486,6 +497,15 @@ pub fn read_part(
     request: &ReportRequest,
     now_ms: i64,
 ) -> Result<ReportPart, ReportError> {
+    read_billed_part(conn, request, now_ms, &allowances::Billing::default())
+}
+
+pub fn read_billed_part(
+    conn: &Connection,
+    request: &ReportRequest,
+    now_ms: i64,
+    billing: &allowances::Billing,
+) -> Result<ReportPart, ReportError> {
     let daily;
     let request = if request.grain == "range" {
         daily = ReportRequest {
@@ -497,9 +517,9 @@ pub fn read_part(
         request
     };
     let read = if analytics::attribution_request(request)? {
-        surface::attribution_report::read(conn, request, now_ms)?
+        surface::attribution_report::read(conn, request, now_ms, billing)?
     } else {
-        surface::read(conn, request, now_ms)?
+        surface::read(conn, request, now_ms, billing)?
     };
     read.into_part(conn, request)
 }
@@ -644,6 +664,7 @@ struct FigureSum {
     usage: UsageSum,
     total_nanos: i128,
     metered_nanos: i128,
+    allowance_credit_nanos: i128,
 }
 
 impl FigureSum {
@@ -651,6 +672,10 @@ impl FigureSum {
         self.usage.add(f)?;
         sum(&mut self.total_nanos, i128::from(f.total_nanos))?;
         sum(&mut self.metered_nanos, i128::from(f.metered_nanos))?;
+        sum(
+            &mut self.allowance_credit_nanos,
+            i128::from(f.allowance_credit_nanos),
+        )?;
         let total = &mut self.figures;
         add_count(&mut total.events_total, f.events_total)?;
         add_count(&mut total.events_priced, f.events_priced)?;
@@ -678,6 +703,7 @@ impl FigureSum {
         Ok(Figures {
             total_nanos: nanos(self.total_nanos)?,
             metered_nanos: nanos(self.metered_nanos)?,
+            allowance_credit_nanos: nanos(self.allowance_credit_nanos)?,
             ..self.figures
         })
     }
@@ -1098,6 +1124,7 @@ mod tests {
                 unknown_quantities: BTreeMap::from([("reasoning".into(), 1)]),
                 total_nanos: nanos,
                 metered_nanos: nanos,
+                allowance_credit_nanos: 0,
                 events_total: 3,
                 events_priced: 2,
                 events_unpriced: 1,

@@ -70,8 +70,12 @@ fn vault_charge_basis_cache_migration_103_adds_only_the_cache_table() {
 
 #[test]
 fn allowance_migration_104_adds_nullable_columns_and_preserves_existing_rows() {
+    let (through_104, _) = migration_parts(105);
     let (_directory, empty) = migration_store();
-    assert_eq!(migrate_store(&empty).unwrap().recorded, 104);
+    assert_eq!(
+        empty.migrate("astrocyte", through_104).unwrap().recorded,
+        104
+    );
     let (_directory, store) = migration_store();
     let (through_103, _) = migration_parts(104);
     store.migrate("astrocyte", through_103).unwrap();
@@ -87,7 +91,7 @@ fn allowance_migration_104_adds_nullable_columns_and_preserves_existing_rows() {
             Ok(())
         })
         .unwrap();
-    let migrated = migrate_store(&store).unwrap();
+    let migrated = store.migrate("astrocyte", through_104).unwrap();
     assert_eq!((migrated.recorded, migrated.applied), (104, 1));
     store
         .with_conn(|conn| {

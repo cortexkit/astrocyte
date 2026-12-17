@@ -46,7 +46,12 @@ impl Failure {
                 "fed_peer_away" | "unknown_module" => Reason::Offline,
                 "fed_busy" => Reason::Busy,
                 "unknown_method" => Reason::OlderBuild,
-                "malformed" if error.message.starts_with("share_part_unsupported") => {
+                "malformed"
+                    if error.message.starts_with("share_part_unsupported")
+                        || error
+                            .message
+                            .starts_with("share read params: unknown field `allowance`") =>
+                {
                     Reason::OlderBuild
                 }
                 _ => Reason::Error,

@@ -37,7 +37,7 @@ const DIMENSIONS: [Grouping; GROUPING_DIMENSIONS] = [
     Grouping::Harness,
 ];
 
-// Report dimensions, currency, and the hidden subscription payer. Keeping the
+// Report dimensions, currency, and the hidden paying credential. Keeping the
 // payer separate means it cannot become a served spend-report grouping.
 type Key = (
     [Option<String>; GROUPING_DIMENSIONS],
@@ -1724,6 +1724,7 @@ pub(super) fn spend(
         let total = headline
             .entry(row.currency.clone())
             .or_insert_with(|| SpendTotal {
+                allowance_credit: None,
                 valuation: Default::default(),
                 usage: UsageQuantities::default(),
                 currency: row.currency.clone(),
@@ -1991,6 +1992,7 @@ pub(super) fn subscription(
 
 #[cfg(test)]
 mod tests {
+    mod allowance_tests;
     use super::*;
     use crate::fact::ChargeBasis;
     use crate::test_support::conn;
@@ -3465,7 +3467,7 @@ mod tests {
             );
             assert_eq!(conn.query_row(
                 "SELECT count(*) FROM summary_cell c JOIN summary_value b ON b.value_id=c.charge_basis
-                 WHERE (c.account<>0 OR b.value<>'subscription_included') AND c.paying_credential<>0",
+                 WHERE b.value<>'metered_api' AND (c.account<>0 OR b.value<>'subscription_included') AND c.paying_credential<>0",
                 [], |row| row.get::<_, i64>(0)).unwrap(), 0);
             assert!(spend(
                 &conn,

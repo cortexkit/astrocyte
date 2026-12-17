@@ -7,7 +7,10 @@ use astrocyte_core::{
     fleet_runs::{self, Position},
     multiplier::fleet::{read_multiplier_hours, MultiplierHoursRequest},
     quota_history::{quota_part, QuotaHistoryRequest},
-    report::{fleet, ReportRequest},
+    report::{
+        allowances::{AllowancePart, Billing, UsageRequest},
+        fleet, ReportRequest,
+    },
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Map, Value};
@@ -21,15 +24,17 @@ pub enum SharePart {
     RunsList,
     RunsDetail,
     MultiplierHours,
+    AllowanceUsage,
 }
 
 impl SharePart {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Report,
         Self::Quota,
         Self::RunsList,
         Self::RunsDetail,
         Self::MultiplierHours,
+        Self::AllowanceUsage,
     ];
 
     const fn tag(self) -> &'static str {
@@ -39,12 +44,13 @@ impl SharePart {
             Self::RunsList => "runs_list",
             Self::RunsDetail => "runs_detail",
             Self::MultiplierHours => "multiplier_hours",
+            Self::AllowanceUsage => "allowance_usage",
         }
     }
 }
 
 enum Request {
-    Report(ReportRequest, i64),
+    Report(ReportRequest, i64, Billing),
     Quota(QuotaHistoryRequest),
     RunsList {
         request: ListRequest,
@@ -55,6 +61,7 @@ enum Request {
     },
     RunsDetail(DetailRequest, i64),
     MultiplierHours(MultiplierHoursRequest),
+    AllowanceUsage(UsageRequest),
 }
 
 type Refusal = (String, String);
@@ -117,7 +124,12 @@ fn decode(params: Value) -> Result<Request, Refusal> {
     match part {
         SharePart::Report => {
             let now = valuation_clock(&mut members)?;
-            Ok(Request::Report(decode_members(members)?, now))
+            let billing = decode_member::<AllowancePart>(&mut members, "allowance")?
+                .map(Billing::from_part)
+                .transpose()
+                .map_err(malformed)?
+                .unwrap_or_default();
+            Ok(Request::Report(decode_members(members)?, now, billing))
         }
         SharePart::Quota => Ok(Request::Quota(decode_members(members)?)),
         SharePart::RunsList => {
@@ -171,6 +183,11 @@ fn decode(params: Value) -> Result<Request, Refusal> {
             }
             Ok(Request::MultiplierHours(request))
         }
+        SharePart::AllowanceUsage => {
+            let request: UsageRequest = decode_members(members)?;
+            request.validate().map_err(malformed)?;
+            Ok(Request::AllowanceUsage(request))
+        }
     }
 }
 
@@ -195,10 +212,15 @@ pub fn encode(part: SharePart, members: Value) -> OpResult {
 /// checks the encoded envelope (including its header) before sending it.
 pub fn dispatch_share_read(state: &SharedState, params: Value) -> OpResult {
     match decode(params)? {
-        Request::Report(request, now) => {
+        Request::Report(request, now, billing) => {
             let part = state.with_read_op(|conn| {
-                fleet::read_part(conn, &request, now).map_err(map_report_error)
+                fleet::read_billed_part(conn, &request, now, &billing).map_err(map_report_error)
             })?;
+            value(part)
+        }
+        Request::AllowanceUsage(request) => {
+            let part =
+                state.with_read_op(|conn| request.read_part(conn).map_err(map_report_error))?;
             value(part)
         }
         Request::Quota(request) => {
@@ -324,7 +346,16 @@ fn caught_up_at(conn: &rusqlite::Connection) -> Result<i64, Refusal> {
 pub(super) fn params_schema() -> Value {
     let integer = json!({"type":"integer", "minimum": i64::MIN, "maximum": i64::MAX});
     let string = json!({"type":"string"});
-    let report = operation_params_schema(super::OP_REPORT);
+    let mut report = operation_params_schema(super::OP_REPORT);
+    report["properties"]["allowance"] = closed_object(
+        &["time_zone", "fractions"],
+        json!({
+            "time_zone":string,
+            "fractions":{"type":"object","additionalProperties":{"type":"object","additionalProperties":{
+                "type":"array","minItems":2,"maxItems":2,"items":string
+            }}}
+        }),
+    );
     let quota = operation_params_schema(super::OP_QUOTA_HISTORY);
     let runs = operation_params_schema(super::OP_RUNS_LIST);
     let detail = operation_params_schema(super::OP_RUNS_DETAIL);
@@ -350,6 +381,10 @@ pub(super) fn params_schema() -> Value {
             "snapshot_at_ms": integer,
             "cuts_ms": {"type":"array","items": integer}
         })), SharePart::MultiplierHours, &integer),
+        part_schema(&closed_object(&["keys","time_zone","from_ms","to_ms"], json!({
+            "time_zone":string, "from_ms":integer, "to_ms":integer,
+            "keys":{"type":"array","minItems":1,"maxItems":64,"items":closed_object(&["credential","unit"], json!({"credential":string,"unit":string}))}
+        })), SharePart::AllowanceUsage, &integer),
     ]})
 }
 
@@ -436,11 +471,28 @@ mod tests {
             .clone()
     }
 
+    fn original_share_schema() -> Value {
+        // Keep the published vectors pinned to their five-part contract. New
+        // allowance parts are covered by the current handler and schema tests.
+        let mut schema = published_schema();
+        let parts = schema["oneOf"].as_array_mut().unwrap();
+        parts.retain(|part| part["properties"]["part"]["enum"][0] != "allowance_usage");
+        for part in parts {
+            if part["properties"]["part"]["enum"][0] == "report" {
+                part["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("allowance");
+            }
+        }
+        schema
+    }
+
     #[test]
     fn share_schema_artifact_and_vector_checksums_match() {
         assert_eq!(
             serde_json::from_str::<Value>(SCHEMA).unwrap(),
-            published_schema()
+            original_share_schema()
         );
         let sums = [("cases.json", CASES), ("schema.json", SCHEMA)]
             .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)));
@@ -509,13 +561,56 @@ mod tests {
     }
 
     #[test]
+    fn allowance_share_schema_and_handler_enforce_bounds() {
+        let schema = published_schema();
+        let state = fixture();
+        let valid = json!({"v":1,"part":"allowance_usage","keys":[{"credential":"fixture","unit":"usd"}],
+            "time_zone":"UTC","from_ms":0,"to_ms":31*24*HOUR});
+        assert!(ops::tests::schema_accepts(&schema, &valid).is_ok());
+        assert_eq!(
+            dispatch_share_read(&state, valid.clone()).unwrap(),
+            json!({"fixture":[]})
+        );
+        for (member, value) in [
+            ("time_zone", json!("not/a/zone")),
+            ("to_ms", json!(31 * 24 * HOUR + 1)),
+            ("to_ms", json!(455 * 24 * HOUR)),
+            ("keys", json!([])),
+            (
+                "keys",
+                json!(vec![json!({"credential":"fixture","unit":"usd"}); 65]),
+            ),
+            (
+                "keys",
+                json!([{"credential":"fixture","unit":"request"},{"credential":"fixture","unit":"usd"}]),
+            ),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[member] = value;
+            assert_eq!(
+                dispatch_share_read(&state, invalid).unwrap_err().0,
+                "malformed"
+            );
+        }
+        let mut report = json!({"v":1,"part":"report","now_ms":1,"grouping":[],"grain":"day","timezone":"UTC",
+            "allowance":{"time_zone":"UTC","fractions":{"fixture":{"1970-01-01":["1","2"]}}}});
+        assert!(ops::tests::schema_accepts(&schema, &report).is_ok());
+        assert!(dispatch_share_read(&state, report.clone()).is_ok());
+        report["allowance"]["fractions"]["fixture"]["1970-01-01"] = json!(["2", "1"]);
+        assert_eq!(
+            dispatch_share_read(&state, report).unwrap_err().0,
+            "malformed"
+        );
+    }
+
+    #[test]
     #[ignore = "regenerates the share request schema artifact"]
     fn write_share_schema_artifact() {
         std::fs::write(
             format!("{DIR}/schema.json"),
             format!(
                 "{}\n",
-                serde_json::to_string_pretty(&published_schema()).unwrap()
+                serde_json::to_string_pretty(&original_share_schema()).unwrap()
             ),
         )
         .unwrap();

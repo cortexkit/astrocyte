@@ -285,14 +285,16 @@ pub(crate) fn report(
     raw: &ReportRequest,
     now: i64,
     fold_range: bool,
+    billing: &Billing,
 ) -> Result<SpendReport, ReportError> {
-    read(conn, raw, now)?.finish(raw, now, fold_range)
+    read(conn, raw, now, billing)?.finish(raw, now, fold_range)
 }
 
 pub(in crate::report) fn read(
     conn: &Connection,
     raw: &ReportRequest,
     now: i64,
+    billing: &Billing,
 ) -> Result<ReportRead, ReportError> {
     let request = Request::new(raw)?;
     let (from, to) = request.range(conn, now)?;
@@ -327,6 +329,7 @@ pub(in crate::report) fn read(
         resolver: crate::attribution::Resolver::default(),
     };
     let mut output = Output::default();
+    let mut credits = credits::Credits::default();
     let mut day = DayWeights::default();
     let first = day_start(from).div_euclid(HOUR_MS);
     let fee_last = (to - 1).div_euclid(DAY_MS) * 24 + 23;
@@ -397,6 +400,36 @@ pub(in crate::report) fn read(
             let bounds = analytics::bounds(at, request.parsed.timezone, request.parsed.grain)?;
             let until = end.min(bounds.1);
             if request.parsed.range.is_none() || (at >= from && at < to) {
+                // Attributed cells intentionally do not keep the paying key.
+                // Resolve only the allowance calls from this part of the hour.
+                let mut stamps = None;
+                credits::base_calls(conn, (at, until), billing, |call| {
+                    let stamps = match &stamps {
+                        Some(stamps) => stamps,
+                        None => stamps.insert(attribution::stamps(
+                            conn,
+                            &format!("occurred_at_ms>={at} AND occurred_at_ms<{until}"),
+                        )?),
+                    };
+                    let (tuple, _) = attribution::resolve(
+                        &mut live.resolver,
+                        conn,
+                        call.ledger,
+                        call.event,
+                        stamps,
+                    )?;
+                    let key = AttributionKey::new(&call.key, &tuple);
+                    if request.non_attribution(&key) && request.attribution(&key) {
+                        credits.observe(
+                            request.bucket(at, &key)?,
+                            call.date,
+                            call.payer,
+                            call.fraction,
+                            call.event.priced_nanos,
+                        )?;
+                    }
+                    Ok(())
+                })?;
                 if at == start && until == end {
                     output.observe(
                         &request,
@@ -454,16 +487,18 @@ pub(in crate::report) fn read(
                 .insert("missing_occurred_at".into(), undated.events_undated);
         }
     }
+    let mut report = SpendReport {
+        totals,
+        rows,
+        undated,
+        ingest_freshness: load_ingest_freshness(conn)?,
+        rate_staleness: output.staleness.staleness(now),
+        hierarchy_resolution: None,
+        attribution_coverage: Some(output.coverage),
+    };
+    credits.apply(&mut report, &raw.grouping)?;
     Ok(ReportRead {
-        report: SpendReport {
-            totals,
-            rows,
-            undated,
-            ingest_freshness: load_ingest_freshness(conn)?,
-            rate_staleness: output.staleness.staleness(now),
-            hierarchy_resolution: None,
-            attribution_coverage: Some(output.coverage),
-        },
+        report,
         buckets: output.buckets,
         totals: output.totals,
         day,

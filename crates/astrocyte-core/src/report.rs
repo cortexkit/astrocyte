@@ -13,6 +13,7 @@ use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use rusqlite::{params, Connection, OptionalExtension};
 
+pub mod allowances;
 mod analytics;
 pub mod fleet;
 pub(crate) mod hourly;
@@ -285,9 +286,8 @@ pub struct SpendRow {
     #[serde(flatten)]
     pub grouping: BTreeMap<String, Option<String>>,
     pub currency: Option<String>,
-    /// Catalog value after signed event adjustments; subscription-covered
-    /// usage contributes its recorded zero. This equals money charged only
-    /// when no account-level arrangement discounts metered API traffic.
+    /// Recorded charges after signed adjustments and monthly allowance credit.
+    /// Subscription-covered usage contributes its recorded zero.
     pub total_nanos: i64,
     /// The portion of `total_nanos` from events whose charge basis is
     /// `metered_api`, which is the portion an account-level arrangement can
@@ -326,9 +326,7 @@ pub struct SpendTotal {
     #[serde(flatten)]
     pub usage: UsageQuantities,
     pub currency: Option<String>,
-    /// Catalog value after signed event adjustments; subscription-covered
-    /// usage contributes its recorded zero. This equals money charged only
-    /// when no account-level arrangement discounts metered API traffic.
+    /// Sum of the rows' recorded charges after adjustments and allowance credit.
     pub total_nanos: i64,
     /// The portion of `total_nanos` from events whose charge basis is
     /// `metered_api`, which is the portion an account-level arrangement can
@@ -338,11 +336,28 @@ pub struct SpendTotal {
     /// tokens, and 111 output tokens while the provider's cost export was
     /// exactly zero because the organization was on an incentivized tier.
     pub metered_nanos: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowance_credit: Option<AllowanceCredit>,
     pub events_total: u64,
     pub events_priced: u64,
     pub events_unpriced: u64,
     pub cost_sample_n: u64,
     pub zero_measurement_events: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AllowanceCredit {
+    pub currency: &'static str,
+    pub nanos: i64,
+}
+
+impl AllowanceCredit {
+    fn usd(nanos: i64) -> Option<Self> {
+        (nanos != 0).then_some(Self {
+            currency: "USD",
+            nanos,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -427,6 +442,7 @@ pub enum ReportError {
     Store(rusqlite::Error),
     Arithmetic,
     Calendar,
+    Allowance(String),
     /// A stored row or an in-memory ledger relationship violates an invariant.
     Integrity(&'static str),
 }
@@ -573,8 +589,8 @@ struct LedgerEvent {
     /// Interned in `Ledger::values`, indexed by `Grouping as usize`. Only the
     /// dimensions the caller asked `load_ledger` for are filled in.
     dimensions: [Option<u32>; GROUPING_DIMENSIONS],
-    /// Hidden summary dimension, interned in `Ledger::values` only for
-    /// NULL-account subscription calls; never a spend-report grouping.
+    /// Hidden summary dimension for metered calls and NULL-account
+    /// subscription calls; never a spend-report grouping.
     paying_credential: Option<u32>,
     /// Only billed measurements participate in the pricing verdict.
     measurements: u32,
@@ -905,7 +921,8 @@ fn load_scoped_ledger_bound(
         "SELECT event_key,occurred_at_ms,currency,charge_basis,attempt_ordinal,
                  pricing_generation,provider,model,account_ref,auth_selection,
                  work_class,project_root,producer,
-                 CASE WHEN account_ref IS NULL AND charge_basis='subscription_included'
+                  CASE WHEN charge_basis='metered_api'
+                        OR (account_ref IS NULL AND charge_basis='subscription_included')
                        THEN COALESCE(resolved_credential,auth_selection) END,
                  runner,CASE WHEN producer='thalamus-harness' THEN harness ELSE producer END,
                  session,run_ref,flow_ref
@@ -1271,6 +1288,17 @@ pub fn spend_report(
     request: &ReportRequest,
     now_ms: i64,
 ) -> Result<SpendReport, ReportError> {
+    spend_report_in_zone(conn, request, now_ms, chrono_tz::UTC)
+}
+
+pub fn spend_report_in_zone(
+    conn: &Connection,
+    request: &ReportRequest,
+    now_ms: i64,
+    zone: Tz,
+) -> Result<SpendReport, ReportError> {
+    let plan = allowances::Plan::load(conn, request, zone, None)?;
+    let billing = plan.billing(plan.local_usage(conn)?, [])?;
     // Range changes only how finished day rows are presented, not which
     // calendar buckets are selected or how each bucket is valued.
     let fold_range = request.grain == "range";
@@ -1285,9 +1313,11 @@ pub fn spend_report(
         request
     };
     if analytics::attribution_request(request)? {
-        return valuation::surface::attribution_report::report(conn, request, now_ms, fold_range);
+        return valuation::surface::attribution_report::report(
+            conn, request, now_ms, fold_range, &billing,
+        );
     }
-    valuation::surface::report(conn, request, now_ms, fold_range)
+    valuation::surface::report(conn, request, now_ms, fold_range, &billing)
 }
 
 fn recorded_spend_report(
@@ -1447,6 +1477,7 @@ fn spend_report_from_ledger(
             currency: row.currency.clone(),
             total_nanos: 0,
             metered_nanos: 0,
+            allowance_credit: None,
             events_total: 0,
             events_priced: 0,
             events_unpriced: 0,

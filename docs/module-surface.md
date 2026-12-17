@@ -470,6 +470,17 @@ dropping a successful computer.
   `totals` and `attribution_coverage` match the equivalent day report.
   Test: `spend_report_range_matches_daily_values_across_dst`.
 
+  For metered USD charges on a key with a monthly allowance, rows and totals
+  report billed nanos. Each row groups the key's list nanos by paying credential
+  and local date in the shared spending-limits zone, not the report's `timezone`.
+  It multiplies each group's sum by that day's billed fraction and rounds once
+  to the nearest nano, ties to even. Earlier days consume the month's allowance
+  first, and calls on the day that exhausts it share the credit proportionally.
+  The USD total includes `allowance_credit {currency: "USD", nanos}` when the
+  credit is nonzero. `list_value` and recorded charges do not change. As with
+  other figures, `range` sums the finished day rows. See the [allowance report
+  samples](../crates/astrocyte-module/test-vectors/analytics-allowance-v1/README.md).
+
   `runner` groups calls by the recorded runner (`broca`, `thalamus` or
   `colliculus`); null identifies unmanaged calls. The label is recorded once,
   not derived from current session declarations.
@@ -1758,11 +1769,24 @@ See the [share-read-v1 schema and request vectors](../crates/astrocyte-module/te
 
 | Part | Request fields besides `v` and `part` | Local reply |
 |---|---|---|
-| `report` | Public `spend.report` fields except `computers`, plus `now_ms`. | Report figures before plan fees, with exact list-value numerators, the fee span, plan records with applicable hand-account aliases, whole-day and row weights, non-current pool-days and fetch status. Includes `data_through_ms` when known. |
+| `report` | Public `spend.report` fields except `computers`, plus `now_ms` and optional `allowance`. | Report figures before plan fees, with exact list-value numerators, the fee span, plan records with applicable hand-account aliases, whole-day and row weights, non-current pool-days and fetch status. Includes `data_through_ms` when known. |
 | `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows with their last accepted sample times, `earliest_sample_ms` and `data_through_ms` when known. |
 | `runs_list` | V2 list fields except `v`, `computers` and `after`, plus `now_ms`, optional `position`, `first_revision` and `figures_only`. | Page after the optional fleet order tuple `{sort_start_ms, kind, id, computer}`, with revision, retirements and exact totals. `figures_only: true` requests figures but no rows; omission means false. `first_revision` is the baseline from the first reply. |
 | `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms`. | Local detail; a key owned by another computer is `not_found`. |
 | `multiplier_hours` | `provider`, `interval_start_ms`, `interval_end_ms`, `snapshot_at_ms`, optional `cuts_ms`. | Local slices by account, payer, provider, model and UTC hour or cut, with a unique alias login when known, exact usage and fee figures, diagnostics, slice state (`dirty`, `pending`, `clean`) and the calls' caught-up time. |
+| `allowance_usage` | `keys` (1–64 distinct `{credential, unit}` entries), `time_zone`, `from_ms`, `to_ms` (1–14 whole local months, end exclusive). | An object keyed by credential, with per-local-date `["YYYY-MM-DD", usage]` pairs. Usage is an exact decimal string in the requested unit (`usd` is nanos). Keys with no usage have an empty array. |
+
+For fleet allowance reports, the asker uses its allowance history to ask each
+computer for the whole months needed to price the selected rows. It excludes a
+computer with a failed allowance read just as it excludes one with a failed
+report read. From the usage received it computes the keyed, per-date fractions
+and sends `allowance {time_zone, fractions}` with each report request. The
+sparse `fractions` object maps credential to local date to `[billed, total]`,
+both exact integer strings. The callee applies those fractions only to its own
+calls. A call whose key and date are not listed gets no credit. Unbounded fleet
+queries ask for usage from the first month of known allowance history through
+the current shared-zone month. Future-month calls are still included, at list
+price. Local reports use only their own usage over their actual range.
 
 `now_ms` is the asker's valuation clock; live run status still uses the callee's
 monotonic clock. For multiplier slices the callee resolves its own dated rates
@@ -1783,8 +1807,8 @@ For each scope and period, Astrocyte adds the latest known spend from other
 computers whose zone and period start match the local ones. A different limits
 fingerprint does not exclude spend; each computer enforces its own settings.
 Ordinary admission reads memory only. Fonso media admission also resolves
-the project's current workspace from stored placement facts. Spend reports and
-ledger rows remain local.
+the project's current workspace from stored placement facts. Ledger rows remain
+local; fleet spend reports exchange only the report and allowance figures above.
 Only reserved module principals may call
 `budget.verdict`, `budget.release` and `budget.withdraw`; apps and flows are refused
 `not_permitted`. Bad budget params are refused `malformed`, with the bad
