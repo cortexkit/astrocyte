@@ -174,7 +174,7 @@ Direct ledger writes have a daemon confirmation gate, off until release; enablin
 it refuses writes wherever the deployed daemon cannot confirm the person.
 A flow's route may call only the manifest's `flow_operations`, where run
 reads keep their principal checks; all other operations are refused
-`flow_scopes_unsupported` before dispatch. Declaring `scope-federated/v1`
+`flow_scopes_unsupported` before dispatch. Declaring scope-federated/v1
 gives relayed routes a peer class; another computer's route (class `computer`
 or a `fed-computer:` harness) may call only `spend.share.read`. Only
 `thalamus-harness` may call `watermark.get`. A write panic, stopped refresher
