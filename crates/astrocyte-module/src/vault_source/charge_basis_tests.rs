@@ -388,14 +388,14 @@ fn vault_charge_basis_fresh_listing_replaces_saved_answers() {
         saved_answers(&state),
         [
             (
-                OPENCODE_GO.into(),
-                "subscription_included".into(),
-                Some("override".into())
-            ),
-            (
                 KEY.into(),
                 "subscription_included".into(),
                 Some("plan".into())
+            ),
+            (
+                OPENCODE_GO.into(),
+                "subscription_included".into(),
+                Some("override".into())
             ),
         ]
     );
