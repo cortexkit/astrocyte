@@ -211,11 +211,43 @@ pub(crate) async fn fetch<T: DeserializeOwned>(
                 .await
             }
         };
+        note_computer(&id, &reply);
         (id, reply)
     }))
     .await
     .into_iter()
     .collect()
+}
+
+/// The last share-read failure logged per computer, so a computer that keeps
+/// failing logs once per distinct cause rather than on every fleet read.
+static LAST_COMPUTER_FAILURE: std::sync::Mutex<BTreeMap<String, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Log why a computer's figures were left out when the cause first appears or
+/// changes, and its recovery once. A reason such as `error` alone does not say
+/// whether the relay refused or the reply did not decode.
+fn note_computer<T>(computer: &str, reply: &Result<T, Failure>) {
+    let failure = match reply {
+        // A roster reason is already the whole story, and Connected Devices
+        // reports it.
+        Err(Failure::Roster(_)) => return,
+        Err(failure) => Some(failure.describe()),
+        Ok(_) => None,
+    };
+    let mut last = LAST_COMPUTER_FAILURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match failure {
+        Some(detail) if last.get(computer) != Some(&detail) => {
+            tracing::warn!(computer, %detail, "fleet share read failed");
+            last.insert(computer.to_owned(), detail);
+        }
+        None if last.remove(computer).is_some() => {
+            tracing::info!(computer, "fleet share read recovered");
+        }
+        _ => {}
+    }
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, Failure> {
