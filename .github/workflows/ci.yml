@@ -38,8 +38,10 @@ jobs:
     name: Test (ubuntu)
     runs-on: ubuntu-24.04
     # A wedged test must surface as a fast red run, not burn the runner for
-    # the 6-hour Actions default. Healthy runs finish well under 15 minutes.
-    timeout-minutes: 20
+    # the 6-hour Actions default. Healthy runs took 12 to 20 minutes in
+    # December 2026, so 20 cancelled passing runs; 30 leaves room for a
+    # slow runner and still stops a wedge.
+    timeout-minutes: 30
     env:
       ASTROCYTE_REQUIRE_NATS_SERVER: "1"
     steps:
