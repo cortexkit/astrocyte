@@ -17,8 +17,10 @@ use record::{EncodeError, Record};
 
 const STALE_AFTER_MS: i64 = 5 * 60_000;
 const SYNC_WINDOW_MS: i64 = 60_000;
-// Enable only after every computer runs a Tracker that decodes allowance_usage.
-const PUBLISH_ALLOWANCE_USAGE: bool = false;
+// Records carry allowance_usage now that every computer decodes it (the
+// decoder shipped one release before the publisher). A Tracker older than that
+// refuses the whole record, so its computer stops counting this one's spend.
+const PUBLISH_ALLOWANCE_USAGE: bool = true;
 
 #[derive(Default)]
 pub(super) struct FleetTotals {

@@ -2055,7 +2055,9 @@ in `stop` mode.
   `used` and `left` in that unit. A `unit_not_billed` entry has the allowance
   but no usage figures: the catalog confirms that the provider does not bill
   in that unit. Unknown keys and keys without a metered allowance return
-  `none`. Figures count only computers whose usage is known.
+  `none`. Figures count only computers whose usage is known. Each computer
+  publishes its own per-key daily usage for the month with its spend totals,
+  so other computers' usage is counted once their records have synced.
 
   `spend.limits.status` shows billed period totals and adds `{amount, unit,
   used, left}` as `allowance` on sign-in rows for those keys. Allowances apply

@@ -347,12 +347,13 @@ fn allowance_fleet_day_usage_round_trips_and_reallocates_monday_on_each_computer
                 .receive_fleet_totals(&MachineId::parse(id).unwrap(), bytes, now)
                 .unwrap());
         };
-        let old = peer.fleet_totals_record(now, None).unwrap().unwrap();
-        assert!(serde_json::from_slice::<Value>(&old)
-            .unwrap()
-            .get("allowance_usage")
-            .is_none());
-        give(&local, PEER, &old);
+        // The publisher carries daily usage. A record without it, as an older
+        // Tracker publishes, leaves that computer missing.
+        let mut old: Value =
+            serde_json::from_slice(&peer.fleet_totals_record(now, None).unwrap().unwrap()).unwrap();
+        assert!(old.get("allowance_usage").is_some());
+        old.as_object_mut().unwrap().remove("allowance_usage");
+        give(&local, PEER, &serde_json::to_vec(&old).unwrap());
         let request = json!({"credentials": [KEY]});
         let local_left = read(&local, OP_ALLOWANCE_LEFT, request.clone(), now);
         assert_eq!(local_left["keys"][0]["used"], "6");
