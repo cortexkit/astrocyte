@@ -659,7 +659,7 @@ fn alias_target_from_rates(facts: &BTreeMap<String, Value>) -> Option<CatalogMod
 }
 
 /// The token roles the catalog prices, each at `rate.<role>`.
-pub const RATE_ROLES: [&str; 11] = [
+pub const RATE_ROLES: [&str; 14] = [
     "input",
     "output",
     "cache_read",
@@ -669,6 +669,9 @@ pub const RATE_ROLES: [&str; 11] = [
     "output_audio",
     "cached_input_audio",
     "input_image",
+    "cached_input_image",
+    "input_video",
+    "cached_input_video",
     "output_image",
     "output_video",
 ];
@@ -1386,7 +1389,14 @@ mod tests {
     #[test]
     fn media_token_roles_parse_in_catalog_replies_with_token_conditions() {
         let mut facts = BTreeMap::new();
-        for role in ["input_image", "output_image", "output_video"] {
+        for role in [
+            "input_image",
+            "cached_input_image",
+            "input_video",
+            "cached_input_video",
+            "output_image",
+            "output_video",
+        ] {
             for suffix in [
                 "",
                 ".above_context.200000",

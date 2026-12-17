@@ -8,6 +8,9 @@ fn media_token_roles_price_only_from_their_own_per_million_keys() {
         Some(700),
         vec![
             measurement("input_image", Some(250_000)),
+            measurement("cached_input_image", Some(1_000_000)),
+            measurement("input_video", Some(3_000_000)),
+            measurement("cached_input_video", Some(2_000_000)),
             measurement("output_image", Some(500_000)),
             measurement("output_video", Some(2_000_000)),
         ],
@@ -15,7 +18,11 @@ fn media_token_roles_price_only_from_their_own_per_million_keys() {
     let catalog = client(FakeCatalog::new(BTreeMap::from([
         ("rate.input".into(), rate(1_000_000_000)),
         ("rate.output".into(), rate(2_000_000_000)),
+        ("rate.cache_read".into(), rate(500_000_000)),
         ("rate.input_image".into(), rate(7_000_000_000)),
+        ("rate.cached_input_image".into(), rate(3_000_000_000)),
+        ("rate.input_video".into(), rate(5_000_000_000)),
+        ("rate.cached_input_video".into(), rate(4_000_000_000)),
         ("rate.output_image".into(), rate(8_000_000_000)),
         ("rate.output_video".into(), rate(9_000_000_000)),
     ])));
@@ -42,11 +49,32 @@ fn media_token_roles_price_only_from_their_own_per_million_keys() {
         rows,
         vec![
             (
+                "cached_input_image".into(),
+                "token".into(),
+                "priced".into(),
+                3_000_000_000,
+                "rate.cached_input_image".into(),
+            ),
+            (
+                "cached_input_video".into(),
+                "token".into(),
+                "priced".into(),
+                8_000_000_000,
+                "rate.cached_input_video".into(),
+            ),
+            (
                 "input_image".into(),
                 "token".into(),
                 "priced".into(),
                 1_750_000_000,
                 "rate.input_image".into(),
+            ),
+            (
+                "input_video".into(),
+                "token".into(),
+                "priced".into(),
+                15_000_000_000,
+                "rate.input_video".into(),
             ),
             (
                 "output_image".into(),
@@ -75,14 +103,20 @@ fn media_token_roles_without_own_keys_stay_no_rate_despite_text_rates() {
         ChargeBasis::MeteredApi,
         Some(700),
         vec![
-            measurement("input_image", Some(1_000_000)),
+            measurement("cached_input_image", Some(1_000_000)),
+            measurement("input_video", Some(1_000_000)),
+            measurement("cached_input_video", Some(1_000_000)),
             measurement("output_image", Some(1_000_000)),
             measurement("output_video", Some(1_000_000)),
         ],
     );
+    // Neither image nor video borrows the text, cached-text or other media
+    // prices when its own key is absent.
     let catalog = client(FakeCatalog::new(BTreeMap::from([
         ("rate.input".into(), rate(1_000_000_000)),
         ("rate.output".into(), rate(2_000_000_000)),
+        ("rate.cache_read".into(), rate(500_000_000)),
+        ("rate.input_image".into(), rate(7_000_000_000)),
     ])));
     reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
     let rows = conn
@@ -108,11 +142,25 @@ fn media_token_roles_without_own_keys_stay_no_rate_despite_text_rates() {
         rows,
         vec![
             (
-                "input_image".into(),
+                "cached_input_image".into(),
                 "unpriced".into(),
                 None,
                 "no_rate".into(),
-                Some(json!({"fact_key":"rate.input_image", "state":"absent"})),
+                Some(json!({"fact_key":"rate.cached_input_image", "state":"absent"})),
+            ),
+            (
+                "cached_input_video".into(),
+                "unpriced".into(),
+                None,
+                "no_rate".into(),
+                Some(json!({"fact_key":"rate.cached_input_video", "state":"absent"})),
+            ),
+            (
+                "input_video".into(),
+                "unpriced".into(),
+                None,
+                "no_rate".into(),
+                Some(json!({"fact_key":"rate.input_video", "state":"absent"})),
             ),
             (
                 "output_image".into(),
@@ -248,6 +296,67 @@ fn media_transcribe_prices_90_seconds_to_6750000_nanodollars_end_to_end() {
         ))
         .unwrap(),
         "cancelled"
+    );
+}
+
+/// A live call billed by session time: audio-only seconds price at
+/// `rate.input_audio.per_second` and audio-with-video seconds at
+/// `rate.input_video.per_second`, each from its own key.
+#[test]
+fn media_session_seconds_price_audio_and_video_from_their_own_keys() {
+    let mut conn = conn();
+    let wire = json!({"record_id":"live-session","principal":"person-a","job_id":"job-1","provider":"provider","model":"model","charge_basis":"vendor","auth_method":"api_key","started_at_ms":700,"finished_at_ms":800,"status":"ended","selectors":{},"measurements":[
+        {"role":"input_audio","unit":"second","quantity":"120","measure":"billed","source":"vendor_reply"},
+        {"role":"input_video","unit":"second","quantity":"30.5","measure":"billed","source":"vendor_reply"}]});
+    let record = serde_json::from_value(wire).unwrap();
+    let (request, facts) = crate::media::map_record(&record).unwrap().unwrap();
+    let tx = conn.transaction().unwrap();
+    let id = crate::ingest::record_media_event_in_tx(&tx, &request, &facts, 900)
+        .unwrap()
+        .event_id;
+    tx.commit().unwrap();
+    // $0.09 and $0.105 a minute.
+    let per_minute = |units| {
+        let mut rate =
+            unit_billing_rate(Some(60), json!({"kind":"none"}), json!({"kind":"none"}));
+        rate["units"] = json!(units);
+        rate
+    };
+    let catalog = client(FakeCatalog::new(BTreeMap::from([
+        ("rate.input_audio.per_second".into(), per_minute(90_000_000)),
+        ("rate.input_video.per_second".into(), per_minute(105_000_000)),
+    ])));
+    reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
+    let rows = conn
+        .prepare(
+            "SELECT role,charge_nanos,json_extract(catalog_entry,'$.fact_key')
+             FROM priced_charge ORDER BY role",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "input_audio".into(),
+                180_000_000,
+                "rate.input_audio.per_second".into()
+            ),
+            (
+                "input_video".into(),
+                53_375_000,
+                "rate.input_video.per_second".into()
+            ),
+        ]
     );
 }
 
