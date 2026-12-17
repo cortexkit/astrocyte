@@ -79,6 +79,8 @@ impl From<&PeriodLimits> for EffectiveLimits {
 struct StatusRow {
     day: PeriodStatus,
     month: PeriodStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowance: Option<super::allowance::Summary>,
 }
 
 #[derive(PartialEq, Eq, Serialize)]
@@ -375,9 +377,15 @@ impl Published {
                         .insert(id.clone(), row(&key, settings.project.get(id), None));
                 }
                 Scope::SignIn(id) => {
-                    status
-                        .sign_in
-                        .insert(id.clone(), row(&key, settings.sign_in.get(id), None));
+                    let mut row = row(&key, settings.sign_in.get(id), None);
+                    if self
+                        .totals
+                        .as_ref()
+                        .is_some_and(|totals| totals.periods.month == periods.month)
+                    {
+                        row.allowance = self.allowances.summary(id);
+                    }
+                    status.sign_in.insert(id.clone(), row);
                 }
             }
         }
@@ -449,6 +457,7 @@ impl RowSpend<'_> {
             }
         };
         StatusRow {
+            allowance: None,
             day: period_status(
                 (Period::Day, periods.day.resets_at_ms),
                 self.local.day(key),

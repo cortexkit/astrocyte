@@ -7,9 +7,9 @@
 //! - Intermediate arithmetic is `i128` and CHECKED. Overflow is a data error
 //!   (`MoneyError::OutOfRange`), never a panic, wrap, or saturation: the caller
 //!   records the segment as UNPRICED(arithmetic_out_of_range) and moves on.
-//! - There is exactly ONE rounding site: [`round_nano_num`]. Callers build an
-//!   exact integer numerator at [`NUMERATOR_SCALE`], and the single division
-//!   rounds half-to-even once. No float ever touches a monetary value.
+//! - Rounding is half-to-even and happens once. Callers build an exact integer
+//!   numerator at [`NUMERATOR_SCALE`] or divide an exact ratio. No float ever
+//!   touches a monetary value.
 
 /// The fixed scale of the numerator [`round_nano_num`] accepts: the numerator
 /// counts millionths of a nanodollar, so dividing by this constant yields
@@ -23,53 +23,39 @@ pub enum MoneyError {
     OutOfRange,
 }
 
-/// THE single rounding site: divide a summed numerator by
+/// Divide a summed numerator by
 /// [`NUMERATOR_SCALE`], rounding half-to-even, and narrow to `i64` nanodollars.
 ///
 /// Half-to-even (banker's rounding) keeps long sums unbiased; a per-class
 /// rounding scheme would accumulate systematic drift across millions of facts.
 pub fn round_nano_num(numerator: i128) -> Result<i64, MoneyError> {
-    let scale = NUMERATOR_SCALE;
-    let quot = numerator.div_euclid(scale);
-    let rem = numerator.rem_euclid(scale); // always in [0, scale)
-    let double = rem.checked_mul(2).ok_or(MoneyError::OutOfRange)?;
-    let rounded = if double > scale {
-        quot + 1
-    } else if double < scale {
-        quot
-    } else {
-        // Exactly half: round to even.
-        if quot % 2 == 0 {
-            quot
-        } else {
-            quot + 1
-        }
-    };
-    i64::try_from(rounded).map_err(|_| MoneyError::OutOfRange)
+    round_nano_ratio(numerator, NUMERATOR_SCALE)
 }
 
-/// Rounds an exact fraction of nanodollars through [`round_nano_num`].
-///
-/// A month or a percentage need not divide the fixed numerator scale. Preserve
-/// the whole nanos and whether the remainder is below, at, or above half a nano
-/// instead of rounding to that scale first. Only those three remainder classes
-/// affect the final half-even result, including for negative fractions.
+/// Rounds an exact fraction of nanodollars half-to-even.
 pub fn round_nano_ratio(numerator: i128, denominator: i128) -> Result<i64, MoneyError> {
+    i64::try_from(round_nano_ratio_wide(numerator, denominator)?)
+        .map_err(|_| MoneyError::OutOfRange)
+}
+
+/// Budget totals can be wider than one recorded charge.
+pub(crate) fn round_nano_ratio_wide(
+    numerator: i128,
+    denominator: i128,
+) -> Result<i128, MoneyError> {
     if denominator <= 0 {
         return Err(MoneyError::OutOfRange);
     }
     let whole = numerator.div_euclid(denominator);
     let remainder = numerator.rem_euclid(denominator);
-    let marker = match remainder.cmp(&(denominator - remainder)) {
-        std::cmp::Ordering::Less => 0,
-        std::cmp::Ordering::Equal => NUMERATOR_SCALE / 2,
-        std::cmp::Ordering::Greater => NUMERATOR_SCALE / 2 + 1,
+    let up = match remainder.cmp(&(denominator - remainder)) {
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => whole % 2 != 0,
+        std::cmp::Ordering::Greater => true,
     };
-    let encoded = whole
-        .checked_mul(NUMERATOR_SCALE)
-        .and_then(|whole| whole.checked_add(marker))
-        .ok_or(MoneyError::OutOfRange)?;
-    round_nano_num(encoded)
+    whole
+        .checked_add(i128::from(up))
+        .ok_or(MoneyError::OutOfRange)
 }
 
 #[cfg(test)]

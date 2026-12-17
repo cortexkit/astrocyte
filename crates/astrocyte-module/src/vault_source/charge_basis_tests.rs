@@ -265,16 +265,19 @@ fn vault_charge_basis_published_listings_decode_without_rewriting_sample_bytes()
     let sample: Value = serde_json::from_slice(bytes).unwrap();
     let no_copy = decode_listing(sample["no_copy"].clone(), OCCURRED_AT).unwrap();
     let saved_copy = decode_listing(sample["saved_copy"].clone(), OCCURRED_AT).unwrap();
-    let answer = |basis, source| VaultBasis {
-        basis,
-        source: Some(source),
+    let answer = |basis, source| VaultAnswer {
+        decision: VaultBasis {
+            basis,
+            source: Some(source),
+        },
+        allowance: None,
     };
     let override_answer = answer(ChargeBasis::MeteredApi, VaultBasisSource::Override);
     assert_eq!(
         no_copy.charge_bases,
         [(
             "apikey:openai:charge-basis-override".to_owned(),
-            override_answer
+            override_answer.clone()
         ),]
         .into()
     );

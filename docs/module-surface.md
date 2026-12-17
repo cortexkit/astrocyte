@@ -44,7 +44,7 @@ see [operations](operations.md).
   GOODBYE, the module exits 0. On Unix, SIGTERM stops the module cleanly and
   then re-raises the signal.
 - A route opened by an approved flow (work that runs for its owner without
-  the owner present) may call exactly these reads: `spend.limits.status`, `spend.limits.media_check`,
+  the owner present) may call exactly these reads: `spend.limits.status`, `allowance.left`, `spend.limits.media_check`,
   `spend.report`, `spend.subscription.report`, `spend.workclass.report`,
   `spend.ledger.coverage`, `spend.charge.explain`, `spend.reconcile`,
   `spend.multiplier.report`, `spend.multiplier.pace`, `usage.cache.sessions`,
@@ -93,6 +93,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `budget.release` | admission | `hold_id` |
 | `budget.withdraw` | admission | `request_id` |
  | `spend.limits.status` | read | none |
+ | `allowance.left` | read | 1–64 `credentials` |
  | `spend.limits.media_check` | read | `agent_id`, `project_id?` |
 | `spend.limits.events` | read | `after?`, `limit?` |
 | `spend.limits.subscribe` | read, watch | none |
@@ -1968,7 +1969,7 @@ Both arrays are present, including when empty.
 
 Local apps, Callosum's paired app and phone routes, and reserved modules such
 as prefrontal may read spend limits. Of these operations, flows can call
-`spend.limits.status` and `spend.limits.media_check`.
+`spend.limits.status`, `allowance.left` and `spend.limits.media_check`.
 
 Media allowance totals count matched Fonso media usage and its reservations
 across computers. Stack use and calls without a matching hold only count toward
@@ -1992,8 +1993,10 @@ in `stop` mode.
    plus its settings `rule_id`, and is `[]` when no rules are configured. Allowance rows also include `priced_nanos`,
     `held_nanos`, `estimated_nanos` and `reached` for the fleet, and `by_computer`
     with the same amounts per computer as ordinary limits. One-off (`once`) allowance rows also include `since_ms`,
-   the saved counting start, so an editor can confirm a new start was applied; `day`, `month` and `ask`
-   rows omit it. Verdict rules and card scopes never carry `since_ms`.
+    the saved counting start, so an editor can confirm a new start was applied; `day`, `month` and `ask`
+    rows omit it. In a one-off window, a vault key's monthly credit applies to
+    current-month calls only; earlier calls count at list price. Verdict rules
+    and card scopes never carry `since_ms`.
   `synced_at_ms` is the last full sync time (the older of the last successful
   publish and read), or null when either has never succeeded. `computers` has
    entries with `computer`, `this`, `time_zone`, `written_at_ms`, `stale`, `limits_match`, and
@@ -2016,6 +2019,26 @@ in `stop` mode.
   `reached` means the amount counted meets the limit or a crossing event has
   already occurred for that period and limit value. `mirror_lag_ms` is the age
   of the oldest unflushed acknowledgement (zero if there is none).
+- `allowance.left` takes `credentials`, an array of 1–64 credential IDs. It
+  is available to the status audience and to Service Connections
+  (`reserved:plexus`). It returns `{month, time_zone, keys}` for the current
+  calendar month (`YYYY-MM`) in the shared spending-limits time zone. Each
+  entry has `credential`, `status` and `computers_missing` (box IDs). An
+  `active` entry has `allowance: {amount, unit}` and the decimal strings
+  `used` and `left` in that unit. A `unit_not_billed` entry has the allowance
+  but no usage figures: the catalog confirms that the provider does not bill
+  in that unit. Unknown keys and keys without a metered allowance return
+  `none`. Figures count only computers whose usage is known.
+
+  `spend.limits.status` shows billed period totals and adds `{amount, unit,
+  used, left}` as `allowance` on sign-in rows for those keys. Allowances apply
+  proportionally within each day, earliest days first. Charges in the ledger
+  stay at list price. `budget.verdict` tests the billed estimate and reserves
+  the free units until the hold ends. Without a local price from the last 30
+  days, the estimate counts in full. Holds prevent two requests to the Spending
+  Tracker on one computer from reserving the same free units; they do not reserve across
+  computers. While computers are syncing usage, simultaneous draws can exceed
+  the allowance by what is drawn before the next sync, as for fleet limits.
 - `spend.limits.media_check` takes `agent_id` and optional `project_id`.
   The reply includes `workspace_id` only if a placement resolves, and `media`
   entries keyed by `image`, `video`, `speech`, `transcription` and `music`.

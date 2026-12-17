@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::{params, Connection, Row, StatementStatus};
 
+use crate::allowance::{BilledFraction, Billing};
 use crate::attribution::Resolver;
 use crate::broca::ScopeStamp;
 use crate::budget_holds::ReservedSpend;
@@ -21,7 +22,8 @@ const HEADS_SQL: &str = "WITH metered(event_key,budget_date) AS (
 SELECT m.budget_date,c.charge_nanos,
        COALESCE(l.agent_id,s.agent_id,b.agent_id,v.agent_id),COALESCE(l.project_id,s.project_id),
        COALESCE(e.resolved_credential,l.credential_id),
-       e.runner,e.session,e.run_ref,e.flow_ref,b.agent_id,b.agent_run_id,b.flow_id,b.call_kind
+       e.runner,e.session,e.run_ref,e.flow_ref,b.agent_id,b.agent_run_id,b.flow_id,b.call_kind,
+       e.resolved_credential,e.auth_selection
 FROM metered m
 CROSS JOIN priced_charge c ON c.event_key=m.event_key
 CROSS JOIN usage_event e ON e.event_key=m.event_key
@@ -60,6 +62,22 @@ pub fn read_priced(conn: &Connection, periods: BudgetPeriods) -> Result<BudgetTo
 }
 
 fn scan(conn: &Connection, periods: BudgetPeriods) -> Result<(BudgetTotals, u64, i32), String> {
+    scan_billed(conn, periods, None)
+}
+
+pub fn read_billed(
+    conn: &Connection,
+    periods: BudgetPeriods,
+    billing: &Billing<'_>,
+) -> Result<BudgetTotals, String> {
+    scan_billed(conn, periods, Some(billing)).map(|(totals, _, _)| totals)
+}
+
+fn scan_billed(
+    conn: &Connection,
+    periods: BudgetPeriods,
+    billing: Option<&Billing<'_>>,
+) -> Result<(BudgetTotals, u64, i32), String> {
     let mut totals = BudgetTotals {
         periods,
         scopes: BTreeMap::from([(Scope::Overall, PricedSpend::default())]),
@@ -70,6 +88,7 @@ fn scan(conn: &Connection, periods: BudgetPeriods) -> Result<(BudgetTotals, u64,
     let mut rows =
         sql(statement.query(params![periods.month.start_ms, periods.month.resets_at_ms]))?;
     let mut returned = 0;
+    let mut list_by_key_day = BTreeMap::<(&str, u32, Scope), (i128, bool, BilledFraction)>::new();
     while let Some(row) = sql(rows.next())? {
         returned += 1;
         let at: i64 = sql(row.get(0))?;
@@ -83,6 +102,15 @@ fn scan(conn: &Connection, periods: BudgetPeriods) -> Result<(BudgetTotals, u64,
             project = project.or(fact_project);
         }
         let day = (periods.day.start_ms..periods.day.resets_at_ms).contains(&at);
+        let fraction = if let Some(billing) = billing.filter(|billing| !billing.keys.is_empty()) {
+            let resolved: Option<String> = sql(row.get(13))?;
+            let selected: Option<String> = sql(row.get(14))?;
+            billing
+                .fraction(at, resolved.as_deref(), selected.as_deref())
+                .filter(|(_, _, ratio)| ratio.billed != ratio.total)
+        } else {
+            None
+        };
         for scope in [
             Some(Scope::Overall),
             agent.map(Scope::Alfonso),
@@ -92,12 +120,18 @@ fn scan(conn: &Connection, periods: BudgetPeriods) -> Result<(BudgetTotals, u64,
         .into_iter()
         .flatten()
         {
-            let spend = totals.scopes.entry(scope).or_default();
-            spend.month_nanos = add(spend.month_nanos, nanos)?;
-            if day {
-                spend.day_nanos = add(spend.day_nanos, nanos)?;
+            if let Some((id, local_day, fraction)) = fraction {
+                let entry = list_by_key_day
+                    .entry((id, local_day, scope))
+                    .or_insert((0, day, fraction));
+                entry.0 = add(entry.0, nanos)?;
+            } else {
+                add_charge(&mut totals, scope, day, nanos)?;
             }
         }
+    }
+    for ((_, _, scope), (list, day, fraction)) in list_by_key_day {
+        add_charge(&mut totals, scope, day, fraction.apply(list)?)?;
     }
     drop(rows);
     Ok((
@@ -105,6 +139,20 @@ fn scan(conn: &Connection, periods: BudgetPeriods) -> Result<(BudgetTotals, u64,
         returned,
         statement.get_status(StatementStatus::VmStep),
     ))
+}
+
+fn add_charge(
+    totals: &mut BudgetTotals,
+    scope: Scope,
+    day: bool,
+    nanos: i128,
+) -> Result<(), String> {
+    let spend = totals.scopes.entry(scope).or_default();
+    spend.month_nanos = add(spend.month_nanos, nanos)?;
+    if day {
+        spend.day_nanos = add(spend.day_nanos, nanos)?;
+    }
+    Ok(())
 }
 
 fn attribution(

@@ -1478,6 +1478,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     {"surface": "management", "name": ops::OP_STEPS_READ, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_STEPS_SUBSCRIBE, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_LIMITS_STATUS, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_ALLOWANCE_LEFT, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_LIMITS_MEDIA_CHECK, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_LIMITS_EVENTS, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_LIMITS_SUBSCRIBE, "audience": ["app", "phone"]},
@@ -3758,6 +3759,23 @@ mod tests {
             );
             let status: Value = serde_json::from_slice(&reply.body).unwrap();
             assert_eq!(status["result"]["overall"]["day"]["priced_nanos"], 0);
+            send(
+                &mut stream,
+                request_frame(
+                    channel,
+                    24,
+                    ops::OP_ALLOWANCE_LEFT,
+                    json!({"credentials":["unknown"]}),
+                ),
+            )
+            .await;
+            let allowance = frame_for(&mut stream, channel, 24).await;
+            assert_eq!(allowance.header.ty, FrameType::Response);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&allowance.body).unwrap()["result"]["keys"][0]
+                    ["status"],
+                "none"
+            );
 
             let mut watch = request_frame(channel, 21, "spend.limits.subscribe", json!({}));
             watch.header.flags = Flags(watch.header.flags.0 | subc_protocol::FLAG_SUBSCRIPTION);
@@ -3830,6 +3848,36 @@ mod tests {
             refusal_code_of(&frame_for(&mut stream, 9, 23).await),
             "not_permitted"
         );
+        send(
+            &mut stream,
+            request_frame(
+                9,
+                24,
+                ops::OP_ALLOWANCE_LEFT,
+                json!({"credentials":["unknown"]}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            refusal_code_of(&frame_for(&mut stream, 9, 24).await),
+            "not_permitted"
+        );
+
+        bind_as(&mut stream, 11, 11, reserved("plexus"), "plexus").await;
+        send(
+            &mut stream,
+            request_frame(
+                11,
+                24,
+                ops::OP_ALLOWANCE_LEFT,
+                json!({"credentials":["unknown"]}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            frame_for(&mut stream, 11, 24).await.header.ty,
+            FrameType::Response
+        );
 
         send(
             &mut stream,
@@ -3842,6 +3890,11 @@ mod tests {
         );
         for (method, params, expected) in [
             ("spend.limits.status", json!({}), FrameType::Response),
+            (
+                ops::OP_ALLOWANCE_LEFT,
+                json!({"credentials":["unknown"]}),
+                FrameType::Response,
+            ),
             (
                 ops::OP_LIMITS_MEDIA_CHECK,
                 json!({"agent_id":"example-agent"}),
@@ -3899,6 +3952,7 @@ mod tests {
             .unwrap();
         for name in [
             ops::OP_LIMITS_STATUS,
+            ops::OP_ALLOWANCE_LEFT,
             ops::OP_LIMITS_MEDIA_CHECK,
             ops::OP_LIMITS_EVENTS,
             ops::OP_LIMITS_SUBSCRIBE,
@@ -3956,6 +4010,7 @@ mod tests {
             .any(|capability| capability == subc_protocol::scope::FLOW_SCOPES_CAPABILITY));
         let expected = [
             "spend.limits.status",
+            "allowance.left",
             "spend.limits.media_check",
             "spend.report",
             "spend.subscription.report",

@@ -58,3 +58,9 @@ CREATE TABLE vault_charge_basis_cache (
     charge_basis_source TEXT CHECK(charge_basis_source IN ('override','plan','method'))
 ) STRICT, WITHOUT ROWID;
 "#;
+
+pub(in crate::store) const V104: &str = r#"
+ALTER TABLE vault_charge_basis_cache ADD COLUMN charge_allowance TEXT;
+ALTER TABLE budget_increment ADD COLUMN allowance_grant TEXT;
+ALTER TABLE budget_hold ADD COLUMN allowance_epoch INTEGER;
+"#;

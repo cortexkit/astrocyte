@@ -27,6 +27,20 @@ pub struct Increment {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AllowanceGrant {
+    pub unit: String,
+    pub month_start_ms: i64,
+    pub free_quantity: i128,
+    pub original_estimate: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+struct HeldAllowanceGrant {
+    grant: AllowanceGrant,
+    epoch: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct MediaDetails {
     pub kind: String,
     #[serde(rename = "use")]
@@ -63,6 +77,8 @@ pub struct Hold {
     released_at_ms: Option<i64>,
     increments: BTreeMap<String, Increment>,
     request_terms: BTreeMap<String, RequestTerms>,
+    allowance_grants: BTreeMap<String, HeldAllowanceGrant>,
+    allowance_epoch: Option<i64>,
 }
 
 impl Hold {
@@ -87,6 +103,9 @@ impl Hold {
     }
 
     pub fn original_estimate(&self, request_id: &str) -> Option<u64> {
+        if let Some(grant) = self.allowance_grants.get(request_id) {
+            return Some(grant.grant.original_estimate);
+        }
         self.increments
             .get(request_id)
             .and_then(|grant| grant.estimated_nanos.try_into().ok())
@@ -193,6 +212,39 @@ pub struct HoldIndex {
 }
 
 impl HoldIndex {
+    pub fn set_allowance_grant(&mut self, request_id: &str, grant: AllowanceGrant) {
+        if let Some(hold) = self
+            .by_increment
+            .get(request_id)
+            .and_then(|id| self.holds.get_mut(id))
+        {
+            hold.allowance_grants.insert(
+                request_id.to_owned(),
+                HeldAllowanceGrant {
+                    grant,
+                    epoch: hold.allowance_epoch.unwrap_or_default(),
+                },
+            );
+        }
+    }
+
+    pub fn allowance_held(&self, id: &str, unit: &str, month_start_ms: i64, now: i64) -> i128 {
+        self.holds
+            .values()
+            .filter(|hold| hold.is_open(now) && !hold.is_released())
+            .flat_map(|hold| {
+                hold.allowance_grants.iter().filter_map(|(request, held)| {
+                    let grant = &held.grant;
+                    (held.epoch == hold.allowance_epoch.unwrap_or_default()
+                        && grant.unit == unit
+                        && grant.month_start_ms == month_start_ms
+                        && hold.increments[request].credential_id.as_deref() == Some(id))
+                    .then_some(grant.free_quantity)
+                })
+            })
+            .fold(0_i128, i128::saturating_add)
+    }
+
     pub fn by_request(&self, request_id: &str) -> Option<&Hold> {
         self.holds.get(request_id)
     }
@@ -230,6 +282,8 @@ impl HoldIndex {
                 latest_credential_id: increment.credential_id.clone(),
                 increments: BTreeMap::from([(request_id.clone(), increment)]),
                 request_terms: BTreeMap::new(),
+                allowance_grants: BTreeMap::new(),
+                allowance_epoch: None,
                 request_id,
                 hold_id,
                 owner,
@@ -248,6 +302,18 @@ impl HoldIndex {
         }
         let request_id = self.by_hold_id.get(hold_id).ok_or("unknown hold id")?;
         let hold = self.holds.get_mut(request_id).expect("indexed hold exists");
+        if !hold.allowance_grants.is_empty()
+            && (hold.is_released() || !hold.is_open(increment.granted_at_ms))
+        {
+            // Reopening retains the cash grants, but another request may have
+            // reserved those free units after the previous placement ended.
+            let epoch = hold
+                .allowance_epoch
+                .unwrap_or_default()
+                .checked_add(1)
+                .ok_or("allowance hold epoch out of range")?;
+            hold.allowance_epoch = Some(epoch);
+        }
         hold.last_granted_at_ms = increment.granted_at_ms;
         hold.released_at_ms = None;
         if increment.credential_id.is_some() {

@@ -7,7 +7,7 @@ use std::{
 };
 
 use astrocyte_core::{
-    capacity::CapacityFreshness, catalog_client::CatalogClient, charge_basis::VaultBasis,
+    capacity::CapacityFreshness, catalog_client::CatalogClient, charge_basis::VaultAnswer,
     store::StoreInitError,
 };
 use cortexkit_store::SqliteStore;
@@ -67,7 +67,7 @@ struct Inner {
     desired: RwLock<DesiredSnapshot>,
     catalog: RwLock<Option<CatalogClient>>,
     charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache,
-    vault_charge_bases: RwLock<BTreeMap<String, VaultBasis>>,
+    vault_charge_bases: RwLock<BTreeMap<String, VaultAnswer>>,
     producer_degraded: RwLock<BTreeMap<String, String>>,
     projection: RwLock<ProjectionSnapshot>,
     projection_degraded: RwLock<Option<String>>,
@@ -355,7 +355,7 @@ impl SharedState {
         // Decide new calls with the vault's last answers until its next
         // listing arrives, rather than with none.
         match state.with_conn(astrocyte_core::charge_basis::load_vault_answers) {
-            Ok(answers) => state.replace_vault_charge_bases(answers),
+            Ok(answers) => state.replace_vault_answers(answers),
             Err(error) => {
                 tracing::warn!(target: "charge_basis", %error, "could not load saved vault charge-basis answers");
             }

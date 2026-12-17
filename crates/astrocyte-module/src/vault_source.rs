@@ -1,13 +1,16 @@
 //! List-only vault access. Network work belongs to a separate reader, never
 //! startup or the ledger writer; the full refresher tick applies its snapshots.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use astrocyte_core::allowance::Setting;
+use astrocyte_core::budget_periods::BudgetTimezone;
 use astrocyte_core::charge_basis::{
-    load_vault_answers, replace_vault_answers, VaultBasis, VaultBasisSource,
+    load_vault_answers, replace_vault_answers, VaultAllowance, VaultAnswer, VaultBasis,
+    VaultBasisSource,
 };
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::multiplier::PlanPriceSource;
@@ -31,7 +34,8 @@ type Snapshot = Result<Listing, String>;
 #[derive(Debug)]
 pub(crate) struct Listing {
     plans: Vec<VaultPlan>,
-    charge_bases: BTreeMap<String, VaultBasis>,
+    charge_bases: BTreeMap<String, VaultAnswer>,
+    invalid_allowances: Vec<String>,
     invalid_plan_tier_since: Vec<InvalidPlanTierSince>,
     // Without an explicit start date, a new observation timestamp is not
     // evidence that an unchanged plan started at a different time.
@@ -44,7 +48,12 @@ struct InvalidPlanTierSince {
     reason: &'static str,
 }
 
+#[cfg(test)]
 fn decode_listing(value: Value, now: i64) -> Snapshot {
+    decode_listing_in_zone(value, now, BudgetTimezone::from_iana("UTC").unwrap())
+}
+
+fn decode_listing_in_zone(value: Value, now: i64, zone: BudgetTimezone) -> Snapshot {
     let listing =
         decode_list_scoped_reply(value.clone()).map_err(|error| error.code().to_string())?;
     if !listing.undecodable_credentials.is_empty() || !listing.undecodable_grants.is_empty() {
@@ -60,6 +69,12 @@ fn decode_listing(value: Value, now: i64) -> Snapshot {
     let raw = value["result"]["credentials"]
         .as_array()
         .ok_or("invalid_listing")?;
+    let month = chrono::DateTime::from_timestamp_millis(now)
+        .ok_or("invalid_listing_time")?
+        .with_timezone(&zone.zone())
+        .format("%Y-%m")
+        .to_string();
+    let mut invalid_allowances = Vec::new();
     let charge_bases = raw
         .iter()
         .filter_map(|row| {
@@ -71,7 +86,37 @@ fn decode_listing(value: Value, now: i64) -> Snapshot {
             let source = row["charge_basis_source"]
                 .as_str()
                 .and_then(VaultBasisSource::parse);
-            Some((id.to_owned(), VaultBasis { basis, source }))
+            let allowance = (basis == ChargeBasis::MeteredApi)
+                .then(|| row.get("charge_allowance"))
+                .flatten()
+                .and_then(|value| {
+                    let setting = serde_json::from_value::<Setting>(value.clone())
+                        .ok()
+                        .filter(|setting| setting.quantity().is_some());
+                    if setting.is_none() {
+                        invalid_allowances.push(id.to_owned());
+                    }
+                    setting.map(|setting| VaultAllowance {
+                        setting,
+                        provider: row["fusiform_provider_id"]
+                            .as_str()
+                            .or_else(|| {
+                                let ids = row["provider_ids"].as_array()?;
+                                let [id] = ids.as_slice() else { return None };
+                                id.as_str()
+                            })
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned),
+                        first_seen_month: month.clone(),
+                    })
+                });
+            Some((
+                id.to_owned(),
+                VaultAnswer {
+                    decision: VaultBasis { basis, source },
+                    allowance,
+                },
+            ))
         })
         .collect();
     let mut invalid_plan_tier_since = Vec::new();
@@ -144,6 +189,7 @@ fn decode_listing(value: Value, now: i64) -> Snapshot {
     Ok(Listing {
         plans,
         charge_bases,
+        invalid_allowances,
         invalid_plan_tier_since,
         start_date_unspecified,
     })
@@ -193,7 +239,7 @@ impl Route {
         Ok(Self { consumer, handle })
     }
 
-    async fn list(access: &Access) -> Snapshot {
+    async fn list(access: &Access, zone: BudgetTimezone) -> Snapshot {
         tokio::time::timeout(BUDGET, async {
             let route = Self::open(access).await?;
             let reply = route
@@ -206,7 +252,7 @@ impl Route {
                 .await
                 .map_err(sdk_refusal)?;
             let value = serde_json::from_slice(&reply).map_err(|_| "invalid_response")?;
-            decode_listing(value, crate::state::now_ms())
+            decode_listing_in_zone(value, crate::state::now_ms(), zone)
         })
         .await
         .unwrap_or_else(|_| Err("vault_timeout".into()))
@@ -273,7 +319,7 @@ fn safe_refusal(value: &Value) -> String {
 }
 
 pub(crate) struct Reader {
-    ticks: mpsc::UnboundedSender<Access>,
+    ticks: mpsc::UnboundedSender<(Access, BudgetTimezone)>,
     snapshots: Arc<Mutex<Vec<Snapshot>>>,
     #[cfg(test)]
     entered_polling: Arc<AtomicBool>,
@@ -282,7 +328,7 @@ pub(crate) struct Reader {
 
 impl Reader {
     pub(crate) fn start(stop: Arc<AtomicBool>) -> Self {
-        let (ticks, mut received) = mpsc::unbounded_channel::<Access>();
+        let (ticks, mut received) = mpsc::unbounded_channel::<(Access, BudgetTimezone)>();
         let snapshots = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::clone(&snapshots);
         #[cfg(test)]
@@ -310,7 +356,7 @@ impl Reader {
                             access = Some(tick);
                             reread = polling || last_list.is_none_or(|at| crate::state::now_ms() - at >= DAY_MS);
                             if watch.as_ref().is_none_or(|task| task.is_finished()) && !polling {
-                                watch = Some(tokio::spawn(Route::watch(access.as_ref().unwrap().clone(), notices.clone())));
+                                 watch = Some(tokio::spawn(Route::watch(access.as_ref().unwrap().0.clone(), notices.clone())));
                             }
                         }
                         notice = changed.recv() => {
@@ -331,8 +377,8 @@ impl Reader {
                         _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                     }
                     if reread {
-                        if let Some(access) = &access {
-                            let snapshot = Route::list(access).await;
+                         if let Some((access, zone)) = &access {
+                             let snapshot = Route::list(access, *zone).await;
                             last_list = snapshot.as_ref().ok().map(|_| crate::state::now_ms());
                             output.lock().unwrap().push(snapshot);
                         }
@@ -353,7 +399,7 @@ impl Reader {
     pub(crate) fn tick(&self, state: &SharedState) -> Vec<Snapshot> {
         if state.quota_bus().hello_acked() {
             if let Some(access) = state.quota_bus().access() {
-                let _ = self.ticks.send(access);
+                let _ = self.ticks.send((access, state.allowance_time_zone()));
             }
         }
         std::mem::take(&mut *self.snapshots.lock().unwrap())
@@ -382,6 +428,7 @@ pub(crate) struct Stage {
     diagnostics: vault_plan::Diagnostics,
     price_available: bool,
     invalid_plan_tier_since: Vec<InvalidPlanTierSince>,
+    warned_invalid_allowances: BTreeSet<String>,
     /// Credential id to the plan key the vault's latest listing states for it,
     /// for records whose tier the vault itself sourced (not config seeds).
     /// Reconciliation reads plan history, which keeps a config seed as the
@@ -401,6 +448,7 @@ impl Stage {
             diagnostics: vault_plan::Diagnostics::default(),
             price_available: false,
             invalid_plan_tier_since: Vec::new(),
+            warned_invalid_allowances: BTreeSet::new(),
             vault_tiers: BTreeMap::new(),
         }
     }
@@ -428,23 +476,30 @@ impl Stage {
                     self.available = false;
                     self.failure(state, code);
                 }
-                Ok(listing) => {
-                    let result = self.append_snapshot(state, &listing).and_then(|changes| {
-                        state.replace_vault_charge_bases(listing.charge_bases);
-                        self.invalid_plan_tier_since = listing.invalid_plan_tier_since;
-                        self.vault_tiers = listing
-                            .plans
-                            .iter()
-                            .filter(|plan| plan.source != "config")
-                            .filter_map(|plan| {
-                                Some((plan.credential_id.clone(), plan.plan_key.clone()?))
-                            })
-                            .collect();
-                        self.available = true;
-                        self.process(state, source, now, changes)?;
-                        self.publish(state);
-                        Ok(())
-                    });
+                Ok(mut listing) => {
+                    for id in &listing.invalid_allowances {
+                        if self.warned_invalid_allowances.insert(id.clone()) {
+                            tracing::warn!(credential_id = %id, "ignoring an invalid vault charge allowance");
+                        }
+                    }
+                    let result = self
+                        .append_snapshot(state, &mut listing)
+                        .and_then(|changes| {
+                            state.replace_vault_answers(listing.charge_bases);
+                            self.invalid_plan_tier_since = listing.invalid_plan_tier_since;
+                            self.vault_tiers = listing
+                                .plans
+                                .iter()
+                                .filter(|plan| plan.source != "config")
+                                .filter_map(|plan| {
+                                    Some((plan.credential_id.clone(), plan.plan_key.clone()?))
+                                })
+                                .collect();
+                            self.available = true;
+                            self.process(state, source, now, changes)?;
+                            self.publish(state);
+                            Ok(())
+                        });
                     if let Err(error) = result {
                         self.failure(state, error);
                         return;
@@ -464,7 +519,7 @@ impl Stage {
     fn append_snapshot(
         &self,
         state: &SharedState,
-        listing: &Listing,
+        listing: &mut Listing,
     ) -> Result<SnapshotChanges, String> {
         let mut plans = listing.plans.clone();
         let mut answers_changed = false;
@@ -473,7 +528,18 @@ impl Stage {
             // The saved answers are what a restart decides with until the
             // vault answers again; compare first so an unchanged listing
             // opens no write.
-            answers_changed = load_vault_answers(conn)? != listing.charge_bases;
+            let previous = load_vault_answers(conn)?;
+            for (id, answer) in &mut listing.charge_bases {
+                if let (Some(next), Some(old)) = (
+                    answer.allowance.as_mut(),
+                    previous
+                        .get(id)
+                        .and_then(|answer| answer.allowance.as_ref()),
+                ) {
+                    next.first_seen_month.clone_from(&old.first_seen_month);
+                }
+            }
+            answers_changed = previous != listing.charge_bases;
             for plan in &mut plans {
                 // With no start date from the vault, an unchanged plan keeps
                 // its recorded start, so a later listing does not restamp it;

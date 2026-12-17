@@ -1,8 +1,11 @@
 //! Durable grants and link facts. Reservations are never persisted.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{params, Connection, Transaction};
 
 use super::{checked_add, Hold, HoldIndex, HoldOwner, Increment, MatchedByRequest, RequestTerms};
+use crate::allowance::{BilledFraction, Billing};
 use serde::{de::DeserializeOwned, Serialize};
 
 mod mirror;
@@ -39,9 +42,10 @@ fn decode<T: DeserializeOwned>(
 pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO budget_hold(request_id,hold_id,agent_id,project_id,credential_id,
-              placed_at_ms,last_granted_at_ms,released_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+              placed_at_ms,last_granted_at_ms,released_at_ms,allowance_epoch) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(request_id) DO UPDATE SET last_granted_at_ms=excluded.last_granted_at_ms,
-              released_at_ms=excluded.released_at_ms, credential_id=excluded.credential_id",
+              released_at_ms=excluded.released_at_ms, credential_id=excluded.credential_id,
+              allowance_epoch=excluded.allowance_epoch",
         params![
             hold.request_id,
             hold.hold_id,
@@ -50,12 +54,13 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
             hold.latest_credential_id,
             hold.placed_at_ms,
             hold.last_granted_at_ms,
-            hold.released_at_ms
+            hold.released_at_ms,
+            hold.allowance_epoch,
         ],
     )?;
     let mut statement = tx.prepare_cached(
-        "INSERT INTO budget_increment(request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms,request_terms)
-         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(request_id) DO NOTHING",
+        "INSERT INTO budget_increment(request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms,request_terms,allowance_grant)
+         VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(request_id) DO NOTHING",
     )?;
     for increment in hold.increments.values() {
         statement.execute(params![
@@ -65,6 +70,7 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
             increment.credential_id,
             increment.granted_at_ms,
             encode(hold.terms(&increment.request_id))?,
+            encode(hold.allowance_grants.get(&increment.request_id))?,
         ])?;
     }
     Ok(())
@@ -75,7 +81,7 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
     let mut index = HoldIndex::default();
     let mut holds = tx.prepare(
         "SELECT request_id,hold_id,agent_id,project_id,credential_id,placed_at_ms,
-                last_granted_at_ms,released_at_ms FROM budget_hold",
+                last_granted_at_ms,released_at_ms,allowance_epoch FROM budget_hold",
     )?;
     let mut rows = holds.query([])?;
     while let Some(row) = rows.next()? {
@@ -93,6 +99,8 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
             released_at_ms: row.get(7)?,
             increments: Default::default(),
             request_terms: Default::default(),
+            allowance_grants: Default::default(),
+            allowance_epoch: row.get(8)?,
         };
         index
             .by_hold_id
@@ -100,7 +108,7 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
         index.holds.insert(hold.request_id.clone(), hold);
     }
     let mut increments = tx.prepare(
-        "SELECT request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms,request_terms FROM budget_increment",
+        "SELECT request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms,request_terms,allowance_grant FROM budget_increment",
     )?;
     let mut rows = increments.query([])?;
     while let Some(row) = rows.next()? {
@@ -128,6 +136,10 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
         if let Some(terms) = decode(row, 5)? {
             hold.request_terms
                 .insert(increment.request_id.clone(), terms);
+        }
+        if let Some(grant) = decode(row, 6)? {
+            hold.allowance_grants
+                .insert(increment.request_id.clone(), grant);
         }
         hold.increments
             .insert(increment.request_id.clone(), increment);
@@ -166,17 +178,20 @@ pub fn save_link_with_terms(
 
 pub struct MediaCharge {
     pub at_ms: i64,
-    pub nanos: i64,
+    pub nanos: i128,
     pub kind: String,
     pub agent_id: Option<String>,
     pub project_id: Option<String>,
     pub workspace_id: Option<String>,
 }
 
-pub fn read_media_charges(conn: &Connection) -> rusqlite::Result<Vec<MediaCharge>> {
+pub fn read_billed_media_charges(
+    conn: &Connection,
+    billing: Option<&Billing<'_>>,
+) -> Result<Vec<MediaCharge>, String> {
     let mut statement = conn.prepare_cached(&format!(
         "SELECT COALESCE(e.occurred_at_ms,e.recorded_at_ms),c.charge_nanos,
-                l.media_kind,l.agent_id,l.project_id,l.workspace_id
+                l.media_kind,l.agent_id,l.project_id,l.workspace_id,e.resolved_credential,e.auth_selection,e.event_key
          FROM budget_event_link l INDEXED BY budget_event_link_media
          CROSS JOIN usage_event e ON e.event_key=l.event_id
          CROSS JOIN measurement m ON m.event_key=e.event_key
@@ -184,18 +199,47 @@ pub fn read_media_charges(conn: &Connection) -> rusqlite::Result<Vec<MediaCharge
          WHERE l.media_kind IS NOT NULL AND e.charge_basis='metered_api'
            AND {PRICEABLE_MEASUREMENT} AND c.outcome='priced' AND c.currency='USD'
            AND c.charge_basis='metered_api' AND c.charge_nanos IS NOT NULL"
-    ))?;
-    let rows = statement.query_map([], |row| {
-        Ok(MediaCharge {
-            at_ms: row.get(0)?,
-            nanos: row.get(1)?,
-            kind: row.get(2)?,
-            agent_id: row.get(3)?,
-            project_id: row.get(4)?,
-            workspace_id: row.get(5)?,
+    )).map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                MediaCharge {
+                    at_ms: row.get(0)?,
+                    nanos: i128::from(row.get::<_, i64>(1)?),
+                    kind: row.get(2)?,
+                    agent_id: row.get(3)?,
+                    project_id: row.get(4)?,
+                    workspace_id: row.get(5)?,
+                },
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
         })
-    })?;
-    rows.collect()
+        .map_err(|error| error.to_string())?;
+    let mut charges = Vec::new();
+    let mut discounted = BTreeMap::<i64, (MediaCharge, BilledFraction)>::new();
+    for row in rows {
+        let (charge, resolved, selected, event) = row.map_err(|error| error.to_string())?;
+        if let Some((_, _, fraction)) =
+            billing.and_then(|b| b.fraction(charge.at_ms, resolved.as_deref(), selected.as_deref()))
+        {
+            // A media window can start mid-day, so keep each call's timestamp
+            // but round its billed spend only after summing the charge amounts for that call.
+            let nanos = charge.nanos;
+            let (total, _) = discounted
+                .entry(event)
+                .or_insert((MediaCharge { nanos: 0, ..charge }, fraction));
+            total.nanos = checked_add(total.nanos, nanos)?;
+        } else {
+            charges.push(charge);
+        }
+    }
+    for (mut charge, fraction) in discounted.into_values() {
+        charge.nanos = fraction.apply(charge.nanos)?;
+        charges.push(charge);
+    }
+    Ok(charges)
 }
 
 // Observations are never priced, so they cannot keep a metered call unresolved.
@@ -222,13 +266,20 @@ pub fn count_unresolved_unmatched(conn: &Connection) -> rusqlite::Result<i64> {
 /// Recompute reservation inputs for linked calls, including any without a durable hold yet.
 /// The caller reads priced totals on the same ledger snapshot.
 pub fn read_matched(conn: &Connection) -> Result<MatchedByRequest, String> {
+    read_billed_matched(conn, None)
+}
+
+pub fn read_billed_matched(
+    conn: &Connection,
+    billing: Option<&Billing<'_>>,
+) -> Result<MatchedByRequest, String> {
     // Starting from links avoids a ledger-wide scan. An inner measurement join
     // skips calls without priceable measurements: they are already resolved at zero.
     let mut statement = conn.prepare_cached(&format!(
             "SELECT l.request_id,COALESCE(e.occurred_at_ms,e.recorded_at_ms),
                     CASE WHEN c.outcome='priced' AND c.currency='USD' AND c.charge_basis='metered_api'
                          THEN c.charge_nanos END,
-                    ({UNRESOLVED})
+                     ({UNRESOLVED}),e.resolved_credential,e.auth_selection
              FROM budget_event_link l
              CROSS JOIN usage_event e ON e.event_key=l.event_id
              CROSS JOIN measurement m ON m.event_key=e.event_key
@@ -242,15 +293,28 @@ pub fn read_matched(conn: &Connection) -> Result<MatchedByRequest, String> {
                 row.get::<_, i64>(1)?,
                 row.get::<_, Option<i64>>(2)?,
                 row.get::<_, bool>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })
         .map_err(|error| error.to_string())?;
     let mut matched = MatchedByRequest::new();
+    let mut list_by_key_day = BTreeMap::<(String, &str, u32), (i128, BilledFraction)>::new();
     for row in rows {
-        let (request, at, nanos, unresolved) = row.map_err(|error| error.to_string())?;
-        let spend = matched.entry(request).or_default();
+        let (request, at, nanos, unresolved, resolved, selected) =
+            row.map_err(|error| error.to_string())?;
+        let spend = matched.entry(request.clone()).or_default();
         if let Some(nanos) = nanos {
-            spend.priced_nanos = checked_add(spend.priced_nanos, i128::from(nanos))?;
+            if let Some((key, day, fraction)) =
+                billing.and_then(|b| b.fraction(at, resolved.as_deref(), selected.as_deref()))
+            {
+                let entry = list_by_key_day
+                    .entry((request, key, day))
+                    .or_insert((0, fraction));
+                entry.0 = checked_add(entry.0, i128::from(nanos))?;
+            } else {
+                spend.priced_nanos = checked_add(spend.priced_nanos, i128::from(nanos))?;
+            }
         }
         if unresolved {
             spend.earliest_unresolved_ms = Some(
@@ -259,6 +323,10 @@ pub fn read_matched(conn: &Connection) -> Result<MatchedByRequest, String> {
                     .map_or(at, |earliest| earliest.min(at)),
             );
         }
+    }
+    for ((request, _, _), (list, fraction)) in list_by_key_day {
+        let spend = matched.entry(request).or_default();
+        spend.priced_nanos = checked_add(spend.priced_nanos, fraction.apply(list)?)?;
     }
     Ok(matched)
 }

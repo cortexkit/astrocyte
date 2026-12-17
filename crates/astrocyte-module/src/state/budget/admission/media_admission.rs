@@ -109,7 +109,14 @@ impl Published {
             .get(&request.request_id)
             .copied()
             .unwrap_or_default()
-            .reservation_for(i128::from(request.est_cost_nanos))
+            .reservation_for(i128::from(
+                self.allowance_estimate(
+                    request.credential_id.as_deref(),
+                    request.est_cost_nanos,
+                    now,
+                )
+                .0,
+            ))
             .map_err(internal)?;
         let mut crossed_media = Vec::new();
         for rule in matching

@@ -1,0 +1,385 @@
+use super::*;
+
+use crate::ops::{
+    dispatch_with_clock, OP_ALLOWANCE_LEFT, OP_BUDGET_RELEASE, OP_LIMITS_STATUS, OP_VERDICT,
+};
+use astrocyte_core::allowance::{Setting, UNIT_SCALE};
+use astrocyte_core::charge_basis::{VaultAllowance, VaultAnswer, VaultBasis};
+use astrocyte_core::fact::ChargeBasis;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use subc_protocol::MachineId;
+
+const KEY: &str = "apikey:tavily:search";
+const USD: &str = "apikey:openai:cash";
+const BAD_UNIT: &str = "apikey:openai:wrong-unit";
+const OWN: &str = "00000000000000000000000000000001";
+const PEER: &str = "00000000000000000000000000000002";
+const NANOS: i64 = 1_000_000_000;
+
+fn date(day: u32) -> i64 {
+    chrono::NaiveDate::from_ymd_opt(2026, 1, day)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis()
+}
+
+fn answer(amount: &str, unit: &str, provider: &str, first_seen_at_ms: i64) -> VaultAnswer {
+    VaultAnswer {
+        decision: VaultBasis {
+            basis: ChargeBasis::MeteredApi,
+            source: None,
+        },
+        allowance: Some(VaultAllowance {
+            setting: Setting {
+                amount: amount.into(),
+                unit: unit.into(),
+            },
+            provider: Some(provider.into()),
+            first_seen_month: chrono::DateTime::from_timestamp_millis(first_seen_at_ms)
+                .unwrap()
+                .format("%Y-%m")
+                .to_string(),
+        }),
+    }
+}
+
+fn seed_call(state: &SharedState, key: &str, at: i64, units: i64, nanos: i64) {
+    let mut event: astrocyte_core::ingest::EventRecordRequest = serde_json::from_value(json!({
+            "producer":"allowance-fixture", "producer_ref":format!("{key}-{at}-{units}"),
+            "provider":"tavily", "model":"search", "occurred_at_ms":at, "auth_selection":key,
+            "charge_basis":"metered_api", "measurements":[{
+                "role":"request", "unit":"request", "kind":"billed", "source":"fixture",
+                "quantity_units":units, "quantity_exponent":0
+            }]
+    }))
+    .unwrap();
+    event.resolved_credential = Some(key.into());
+    state
+        .ordered_write(|tx| {
+            let outcome = state
+                .record_read_event_in_tx(tx, &event, at)
+                .map_err(|error| format!("{error:?}"))?;
+            let id = &outcome.event_id;
+            let price = || -> rusqlite::Result<()> {
+                tx.execute(
+                    "UPDATE usage_event SET pricing_generation=1,currency='USD' WHERE event_id=?1",
+                    [id],
+                )?;
+                tx.execute(
+                    "INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,
+                charge_basis,basis_covered,currency,charge_nanos,rate_units,rate_exponent,
+                floor_state,catalog_source,resolved_at_ms,catalog_entry,origin,recorded_at_ms)
+                SELECT event_key,'request','request',1,'priced','metered_api',0,'USD',?2,1,9,
+                'none','fixture',?3,'{}','pricing_pass',?3 FROM usage_event WHERE event_id=?1",
+                    params![id, nanos, at],
+                )?;
+                Ok(())
+            };
+            price().map_err(|error| error.to_string())?;
+            Ok(((), true))
+        })
+        .unwrap();
+}
+
+fn read(state: &SharedState, method: &str, params: Value, now: i64) -> Value {
+    dispatch_with_clock(state, method, params, || now).unwrap()
+}
+
+fn cost(id: &str) -> Value {
+    json!({"request_id": id, "kind": "model", "credential_id": KEY, "est_cost_nanos": 2 * NANOS})
+}
+
+fn state_with_limit() -> SharedState {
+    let state = test_state();
+    state.0.desired.write().unwrap().config.spend_limits = serde_json::from_value(json!({
+        "time_zone": "UTC", "sign_in": {(KEY): {"month_usd": 1}}, "at_limit":"refuse"
+    }))
+    .unwrap();
+    state.replace_vault_answers(BTreeMap::from([(
+        KEY.into(),
+        answer("3", "request", "tavily", date(12)),
+    )]));
+    seed_call(&state, KEY, date(11), 1, NANOS);
+    state.reconcile_budget_at(date(12), zone("UTC"));
+    state
+}
+
+fn wire_sample(set: &str, body: &Value) {
+    let bytes = format!("{}\n", serde_json::to_string_pretty(body).unwrap());
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors")
+        .join(set);
+    let checksums = format!("{:x}  exchanges.json\n", Sha256::digest(bytes.as_bytes()));
+    if std::env::var_os("ASTROCYTE_WRITE_ALLOWANCE_VECTORS").is_some() {
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("exchanges.json"), bytes).unwrap();
+        std::fs::write(directory.join("SHA256SUMS"), checksums).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read(directory.join("exchanges.json")).unwrap(),
+            bytes.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap(),
+            checksums
+        );
+    }
+}
+
+fn exchange(method: &str, params: Value, result: Value) -> Value {
+    json!({"request": {"method": method, "params": params}, "reply": {"result": result}})
+}
+
+#[test]
+fn allowance_left_vectors_from_dispatch() {
+    let state = state_with_limit();
+    let now = date(12);
+    state.replace_vault_answers(BTreeMap::from([
+        (KEY.into(), answer("3", "request", "tavily", now)),
+        (USD.into(), answer("1.25", "usd", "openai", now)),
+        (BAD_UNIT.into(), answer("7", "result", "openai", now)),
+    ]));
+    state
+        .0
+        .budget
+        .allowance_catalog
+        .write()
+        .unwrap()
+        .insert("openai".into(), (1, ["token".into()].into()));
+    seed_call(&state, USD, date(11), 1, 650_000_001);
+    state.identify_budget_computer(Some(MachineId::parse(OWN).unwrap()));
+    state
+        .0
+        .budget
+        .published
+        .write()
+        .unwrap()
+        .fleet
+        .known_computers
+        .insert(PEER.into());
+    state.reconcile_budget_at(now, zone("UTC"));
+    let params = json!({"credentials": [KEY, "unknown-key", BAD_UNIT, USD]});
+    let reply = read(&state, OP_ALLOWANCE_LEFT, params.clone(), now);
+    assert_eq!(
+        reply,
+        json!({"month":"2026-01", "time_zone":"UTC", "keys":[
+            {"credential":KEY,"status":"active","allowance":{"amount":"3","unit":"request"},
+                "used":"1","left":"2","computers_missing":[PEER]},
+            {"credential":"unknown-key","status":"none","computers_missing":[]},
+            {"credential":BAD_UNIT,"status":"unit_not_billed","allowance":{"amount":"7","unit":"result"},"computers_missing":[PEER]},
+            {"credential":USD,"status":"active","allowance":{"amount":"1.25","unit":"usd"},
+                "used":"0.650000001","left":"0.599999999","computers_missing":[PEER]}
+        ]})
+    );
+    wire_sample(
+        "allowance-left-v1",
+        &exchange(OP_ALLOWANCE_LEFT, params, reply),
+    );
+}
+
+#[test]
+fn budget_allowance_vectors_from_dispatch() {
+    let state = state_with_limit();
+    let now = date(12);
+    let inside_params = cost("inside-allowance");
+    let mut inside = read(&state, OP_VERDICT, inside_params.clone(), now);
+    assert_eq!(inside["decision"], "allow");
+    let hold = inside["hold_id"].as_str().unwrap();
+    assert_eq!(
+        read(&state, OP_BUDGET_RELEASE, json!({"hold_id":hold}), now)["released"],
+        true
+    );
+    inside["hold_id"] = json!("example-hold");
+    seed_call(&state, KEY, date(11) + 1, 3, 3 * NANOS);
+    state.reconcile_budget_at(now, zone("UTC"));
+    let mut status = read(&state, OP_LIMITS_STATUS, json!({}), now);
+    assert_eq!(status["overall"]["month"]["priced_nanos"], NANOS);
+    assert_eq!(status["sign_in"][KEY]["month"]["priced_nanos"], NANOS);
+    assert_eq!(
+        status["sign_in"][KEY]["allowance"],
+        json!({"amount":"3","unit":"request","used":"4","left":"0"})
+    );
+    let list_price = state
+        .with_conn(|conn| {
+            conn.query_row("SELECT SUM(charge_nanos) FROM priced_charge", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        list_price,
+        4 * NANOS,
+        "credit must not change recorded charges"
+    );
+    let over_params = cost("past-allowance");
+    let over = read(&state, OP_VERDICT, over_params.clone(), now);
+    assert_eq!(over["decision"], "refuse");
+    assert_eq!(over["limit"]["spent_nanos"], NANOS);
+    assert!(status["status_revision"].is_u64());
+    status["status_revision"] = json!(now);
+    wire_sample(
+        "budget-allowance-v1",
+        &json!({
+            "inside": exchange(OP_VERDICT, inside_params, inside),
+            "status": exchange(OP_LIMITS_STATUS, json!({}), status),
+            "past": exchange(OP_VERDICT, over_params, over)
+        }),
+    );
+}
+
+#[test]
+fn allowance_parallel_holds_cannot_both_claim_the_last_free_units_even_after_reload() {
+    let state = state_with_limit();
+    let now = date(12);
+    let (a, b) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| read(&state, OP_VERDICT, cost("a"), now));
+        let second = scope.spawn(|| read(&state, OP_VERDICT, cost("b"), now));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let (allowed, denied) = if a["decision"] == "allow" {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    assert_eq!(denied["decision"], "refuse");
+    let hold = allowed["hold_id"].as_str().unwrap();
+    assert_eq!(
+        read(&state, OP_LIMITS_STATUS, json!({}), now)["sign_in"][KEY]["month"]["held_nanos"],
+        0
+    );
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    state.with_budget_ledger(|ledger, totals, _| {
+        let month = totals.unwrap().periods.month.start_ms;
+        assert_eq!(
+            ledger.holds.allowance_held(KEY, "request", month, now),
+            2 * UNIT_SCALE
+        );
+    });
+    assert_eq!(
+        read(&state, OP_VERDICT, cost("after-reload"), now)["decision"],
+        "refuse"
+    );
+    assert_eq!(
+        read(&state, OP_BUDGET_RELEASE, json!({"hold_id":hold}), now)["released"],
+        true
+    );
+    assert_eq!(
+        read(&state, OP_VERDICT, cost("after-release"), now)["decision"],
+        "allow"
+    );
+}
+
+#[test]
+fn allowance_reopened_hold_does_not_restore_released_or_expired_free_portions() {
+    for released in [true, false] {
+        let state = state_with_limit();
+        let start = date(12);
+        let original = read(&state, OP_VERDICT, cost("original"), start);
+        let old_hold = original["hold_id"].as_str().unwrap();
+        let now = if released {
+            assert_eq!(
+                read(
+                    &state,
+                    OP_BUDGET_RELEASE,
+                    json!({"hold_id":old_hold}),
+                    start
+                )["released"],
+                true
+            );
+            start
+        } else {
+            start + 31 * 60_000
+        };
+        let intervening = read(&state, OP_VERDICT, cost("intervening"), now);
+        let other_hold = intervening["hold_id"].as_str().unwrap();
+        let mut reopen = cost("reopen");
+        reopen["hold_id"] = json!(old_hold);
+        reopen["est_cost_nanos"] = json!(0);
+        assert_eq!(read(&state, OP_VERDICT, reopen, now)["hold_id"], old_hold);
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        state.with_budget_ledger(|ledger, totals, _| {
+            let month = totals.unwrap().periods.month.start_ms;
+            assert_eq!(
+                ledger.holds.allowance_held(KEY, "request", month, now),
+                2 * UNIT_SCALE
+            );
+        });
+        assert_eq!(
+            read(
+                &state,
+                OP_BUDGET_RELEASE,
+                json!({"hold_id":other_hold}),
+                now
+            )["released"],
+            true
+        );
+        let mut renewal = cost("new-grant");
+        renewal["hold_id"] = json!(old_hold);
+        assert_eq!(read(&state, OP_VERDICT, renewal, now)["hold_id"], old_hold);
+    }
+}
+
+#[test]
+fn allowance_fleet_day_usage_round_trips_and_reallocates_monday_on_each_computer() {
+    let now = date(14);
+    for (peer_day, billed_local) in [(11, 4), (13, 0)] {
+        let new_box = |computer, day, units| {
+            let state = test_state();
+            state.identify_budget_computer(Some(MachineId::parse(computer).unwrap()));
+            state.replace_vault_answers(BTreeMap::from([(
+                KEY.into(),
+                answer("10", "request", "tavily", date(12)),
+            )]));
+            seed_call(&state, KEY, date(day), units, units * NANOS);
+            state.reconcile_budget_at(now, zone("UTC"));
+            state
+        };
+        let local = new_box(OWN, 12, 6);
+        let peer = new_box(PEER, peer_day, 8);
+        let give = |target: &SharedState, id, bytes: &[u8]| {
+            assert!(target
+                .receive_fleet_totals(&MachineId::parse(id).unwrap(), bytes, now)
+                .unwrap());
+        };
+        let old = peer.fleet_totals_record(now, None).unwrap().unwrap();
+        assert!(serde_json::from_slice::<Value>(&old)
+            .unwrap()
+            .get("allowance_usage")
+            .is_none());
+        give(&local, PEER, &old);
+        let request = json!({"credentials": [KEY]});
+        let local_left = read(&local, OP_ALLOWANCE_LEFT, request.clone(), now);
+        assert_eq!(local_left["keys"][0]["used"], "6");
+        assert_eq!(local_left["keys"][0]["computers_missing"], json!([PEER]));
+
+        let peer_bytes = peer.fleet_totals_record_with_allowances(now);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&peer_bytes).unwrap()["allowance_usage"][KEY]["days"],
+            json!([[peer_day, "8"]])
+        );
+        give(&local, PEER, &peer_bytes);
+        give(&peer, OWN, &local.fleet_totals_record_with_allowances(now));
+        let merged = read(&local, OP_ALLOWANCE_LEFT, request.clone(), now);
+        assert_eq!(merged["keys"][0]["used"], "14");
+        assert_eq!(merged["keys"][0]["computers_missing"], json!([]));
+
+        local.reconcile_budget_at(now, zone("UTC"));
+        peer.reconcile_budget_at(now, zone("UTC"));
+        give(&local, PEER, &peer.fleet_totals_record_with_allowances(now));
+        let status = read(&local, OP_LIMITS_STATUS, json!({}), now);
+        assert_eq!(
+            status["overall"]["month"]["by_computer"][OWN]["priced_nanos"],
+            billed_local * NANOS
+        );
+        assert_eq!(status["overall"]["month"]["priced_nanos"], 4 * NANOS);
+        let stale = read(&local, OP_ALLOWANCE_LEFT, request, now + 301_000);
+        assert_eq!(stale["keys"][0]["used"], "6");
+        assert_eq!(stale["keys"][0]["computers_missing"], json!([PEER]));
+    }
+}

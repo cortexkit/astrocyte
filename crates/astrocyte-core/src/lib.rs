@@ -4,6 +4,7 @@
 //! Settlement, pricing, statements, subscriptions, reconciliation, reads, and
 //! serving are built on top of these producer-neutral records.
 
+pub mod allowance;
 pub mod attempt_usage;
 pub mod attribution;
 pub mod broca;

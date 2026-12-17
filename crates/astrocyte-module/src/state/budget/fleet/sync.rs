@@ -163,6 +163,7 @@ impl Publisher {
                 report_bucket_unavailable = true;
                 loop {
                     let started = Instant::now();
+                    state.refresh_allowance_computers(access).await;
                     if self
                         .publish(
                             state,
@@ -245,6 +246,35 @@ impl Publisher {
         state.note_fleet_totals_published(record.written_at_ms, now(), record.name.clone());
         self.last_record = Some((at, record));
         Ok(())
+    }
+}
+
+impl SharedState {
+    async fn refresh_allowance_computers(&self, access: &PeerAccess) {
+        use crate::fleet::client::Discovery;
+
+        if !self
+            .0
+            .vault_charge_bases
+            .read()
+            .unwrap()
+            .values()
+            .any(|answer| answer.allowance.is_some())
+        {
+            return;
+        }
+        let computers = match self.fleet_client().discover(access).await {
+            Discovery::Roster(roster) => roster.computers.keys().cloned().collect(),
+            Discovery::NoFleet => BTreeSet::new(),
+            Discovery::Transient => return,
+        };
+        self.0
+            .budget
+            .published
+            .write()
+            .unwrap()
+            .fleet
+            .known_computers = computers;
     }
 }
 

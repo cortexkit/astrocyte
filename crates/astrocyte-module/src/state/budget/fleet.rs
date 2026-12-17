@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use astrocyte_core::allowance::Days;
 use astrocyte_core::budget_holds::ReservedSpend;
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use cortexkit_role_budget::{Period, MAX_NANOS};
@@ -16,11 +17,14 @@ use record::{EncodeError, Record};
 
 const STALE_AFTER_MS: i64 = 5 * 60_000;
 const SYNC_WINDOW_MS: i64 = 60_000;
+// Enable only after every computer runs a Tracker that decodes allowance_usage.
+const PUBLISH_ALLOWANCE_USAGE: bool = false;
 
 #[derive(Default)]
 pub(super) struct FleetTotals {
     own: Option<MachineId>,
     remotes: BTreeMap<MachineId, Received>,
+    pub(super) known_computers: BTreeSet<String>,
     published: Option<Publication>,
     read_at_ms: Option<i64>,
     oversize: bool,
@@ -231,6 +235,41 @@ impl FleetTotals {
                 .map(|row| (computer, row.amounts()))
         })
     }
+
+    pub(super) fn allowance_usage(
+        &self,
+        id: &str,
+        unit: &str,
+        periods: BudgetPeriods,
+        time_zone: &str,
+        now: i64,
+        mut local: Days,
+    ) -> (Days, Vec<String>) {
+        let mut missing = self.known_computers.clone();
+        if let Some(own) = &self.own {
+            missing.remove(own.as_str());
+        }
+        for (id_of_peer, peer) in &self.remotes {
+            let record = &peer.record;
+            let usage = (record.month_start_ms == periods.month.start_ms
+                && record.time_zone == time_zone
+                && (now.saturating_sub(STALE_AFTER_MS)..=now).contains(&record.written_at_ms))
+            .then(|| record.allowance_usage.get(id))
+            .flatten()
+            .filter(|usage| usage.unit == unit)
+            .and_then(record::AllowanceUsage::decode_days);
+            if let Some(usage) = usage {
+                for (day, quantity) in usage {
+                    let total = local.entry(day).or_default();
+                    *total = total.saturating_add(quantity);
+                }
+                missing.remove(id_of_peer.as_str());
+            } else {
+                missing.insert(id_of_peer.as_str().to_owned());
+            }
+        }
+        (local, missing.into_iter().collect())
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,7 +476,25 @@ impl SharedState {
         now: i64,
         name: Option<String>,
     ) -> Result<Option<Record>, String> {
-        let (settings, totals, reservations, zone, computer, media) = {
+        self.prepare_fleet_totals_with_allowances(now, name, PUBLISH_ALLOWANCE_USAGE)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fleet_totals_record_with_allowances(&self, now: i64) -> Vec<u8> {
+        let record = self
+            .prepare_fleet_totals_with_allowances(now, None, true)
+            .unwrap()
+            .unwrap();
+        record.encode().unwrap()
+    }
+
+    fn prepare_fleet_totals_with_allowances(
+        &self,
+        now: i64,
+        name: Option<String>,
+        publish_allowances: bool,
+    ) -> Result<Option<Record>, String> {
+        let (settings, totals, reservations, zone, computer, media, usage) = {
             let desired = self
                 .0
                 .desired
@@ -474,6 +531,25 @@ impl SharedState {
                 published.zone,
                 computer,
                 media,
+                if publish_allowances {
+                    published
+                        .allowances
+                        .keys
+                        .iter()
+                        .take(record::MAX_ALLOWANCE_KEYS)
+                        .map(|(id, key)| {
+                            (
+                                id.clone(),
+                                record::AllowanceUsage::from_days(
+                                    &key.setting.unit,
+                                    &key.local_days,
+                                ),
+                            )
+                        })
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                },
             )
         };
         let local = LocalSpend {
@@ -482,6 +558,10 @@ impl SharedState {
             periods: totals.periods,
         };
         Record::build(computer, name, now, zone, &settings, &local, media)
+            .map(|mut record| {
+                record.allowance_usage = usage;
+                record
+            })
             .map(Some)
             .map_err(|error| match error {
                 EncodeError::Invalid(reason) => reason,
@@ -521,6 +601,7 @@ impl SharedState {
         if key != &record.computer {
             return Err("fleet totals computer does not match the bucket key".into());
         }
+        let carries_usage = !record.allowance_usage.is_empty();
         let accepted = self
             .0
             .budget
@@ -530,6 +611,9 @@ impl SharedState {
             .fleet
             .accept(record, now);
         if accepted {
+            if carries_usage {
+                self.0.budget.wake();
+            }
             self.sample_budget_watch(now);
         }
         Ok(accepted)

@@ -21,6 +21,12 @@ struct EmptyRequest {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AllowanceRequest {
+    credentials: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EventsRequest {
     after: Option<String>,
     limit: Option<u32>,
@@ -55,6 +61,26 @@ pub(crate) fn status(state: &SharedState, params: Value, clock: impl FnOnce() ->
     state
         .read_budget_status(clock())
         .map_err(|error| ("internal".into(), error))
+}
+
+pub(crate) fn allowance_left(
+    state: &SharedState,
+    params: Value,
+    clock: impl FnOnce() -> i64,
+) -> OpResult {
+    let request = decode::<AllowanceRequest>(params, "allowance left")?;
+    if !(1..=64).contains(&request.credentials.len())
+        || request.credentials.iter().any(String::is_empty)
+    {
+        return Err((
+            "malformed".into(),
+            "allowance left params: expected 1 to 64 credential ids".into(),
+        ));
+    }
+    let reply = state
+        .read_allowance_left(request.credentials, clock())
+        .map_err(|error| ("internal".into(), error))?;
+    serde_json::to_value(reply).map_err(|error| ("internal".into(), error.to_string()))
 }
 
 pub(crate) fn events(state: &SharedState, params: Value) -> OpResult {

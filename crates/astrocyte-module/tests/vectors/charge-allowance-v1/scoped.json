@@ -1,0 +1,40 @@
+{
+  "list_scoped_row": {
+    "auth_method": "apikey",
+    "categories": [
+      "llm-provider",
+      "media-provider"
+    ],
+    "charge_allowance": {
+      "amount": "1000",
+      "unit": "request"
+    },
+    "charge_basis": "metered_api",
+    "charge_basis_source": "override",
+    "fusiform_provider_id": "openai",
+    "hosts": [
+      "api.openai.com"
+    ],
+    "id": "apikey:openai:charge-allowance-sample",
+    "incarnation": "00000000000000000000000000000001",
+    "operations": [
+      "list"
+    ],
+    "plan_tier_observed_at_ms": null,
+    "provider": "openai",
+    "provider_ids": [],
+    "record_version": 1,
+    "serves": [
+      "openai"
+    ],
+    "state": "active",
+    "type": "apikey"
+  },
+  "watch_changed": {
+    "epoch": "00000000000000000000000000000000",
+    "keys": "gWYprQh+NPmmtg2ZrKBrOv9X/F9BYAiK+6rtaHR2xxA=",
+    "kind": "changed",
+    "seq": 2,
+    "view": "7CEzXr4k0dvlT/GDrcLs31LaH7uCPgqSa/hjabMgPb4="
+  }
+}

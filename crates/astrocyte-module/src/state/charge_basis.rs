@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use astrocyte_core::{
     charge_basis::{
         credential_sign_in_method, paying_credential, vault_sign_in_method, DecisionInputs,
-        VaultBasis,
+        VaultAnswer,
     },
     ingest::{
         record_event_with_facts_in_tx, DeliveryPath, EventRecordOutcome, EventRecordRequest,
@@ -23,8 +23,33 @@ struct SignInMethod<'a> {
 }
 
 impl SharedState {
-    pub(crate) fn replace_vault_charge_bases(&self, answers: BTreeMap<String, VaultBasis>) {
-        *self.0.vault_charge_bases.write().unwrap() = answers;
+    pub(crate) fn replace_vault_answers(&self, answers: BTreeMap<String, VaultAnswer>) {
+        let mut current = self.0.vault_charge_bases.write().unwrap();
+        if *current != answers {
+            *current = answers;
+            self.0.budget.wake();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_vault_charge_bases(
+        &self,
+        answers: BTreeMap<String, astrocyte_core::charge_basis::VaultBasis>,
+    ) {
+        self.replace_vault_answers(
+            answers
+                .into_iter()
+                .map(|(id, decision)| {
+                    (
+                        id,
+                        VaultAnswer {
+                            decision,
+                            allowance: None,
+                        },
+                    )
+                })
+                .collect(),
+        );
     }
 
     pub(crate) fn record_credential_event_in_tx(
@@ -75,8 +100,14 @@ impl SharedState {
         media: Option<&MediaEvidence>,
         method: Option<SignInMethod<'_>>,
     ) -> Result<EventRecordOutcome, IngestError> {
-        let vault = paying_credential(event)
-            .and_then(|id| self.0.vault_charge_bases.read().unwrap().get(id).copied());
+        let vault = paying_credential(event).and_then(|id| {
+            self.0
+                .vault_charge_bases
+                .read()
+                .unwrap()
+                .get(id)
+                .map(|answer| answer.decision)
+        });
         // A vault answer decides on its own, so it needs only a method to record.
         let method = method.or_else(|| {
             vault

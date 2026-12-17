@@ -188,6 +188,14 @@ impl Published {
         sign_ins.extend(request.credential_id.as_deref());
         let limits = configured_limits(settings, &owner, sign_ins);
         let Some(first) = limits.first() else {
+            if request
+                .credential_id
+                .as_ref()
+                .is_some_and(|id| self.allowances.keys.contains_key(id))
+            {
+                let hold_id = existing.map(|hold| hold.hold_id().to_owned());
+                return self.grant_increment(request, owner, hold_id, active, terms, now);
+            }
             if let Some(card) = active {
                 self.ledger.abandon_card(card, now);
             }
@@ -310,11 +318,15 @@ impl Published {
         terms: Option<RequestTerms>,
         now: i64,
     ) -> Result<Verdict, String> {
+        let (billed, allowance) = self.allowance_estimate(
+            request.credential_id.as_deref(),
+            request.est_cost_nanos,
+            now,
+        );
         let request_id = request.request_id;
         let increment = Increment {
             request_id: request_id.clone(),
-            estimated_nanos: i64::try_from(request.est_cost_nanos)
-                .map_err(|error| error.to_string())?,
+            estimated_nanos: i64::try_from(billed).map_err(|error| error.to_string())?,
             credential_id: request.credential_id,
             granted_at_ms: now,
         };
@@ -328,6 +340,9 @@ impl Published {
         let placement = hold.request_id().to_owned();
         if let Some(terms) = terms {
             self.ledger.holds.set_terms(&request_id, terms);
+        }
+        if let Some(grant) = allowance {
+            self.ledger.holds.set_allowance_grant(&request_id, grant);
         }
         self.ledger.stage_hold(&placement, now);
         if let Some(card) = active {
@@ -350,7 +365,14 @@ impl Published {
         };
         let match_key = existing.map_or(request.request_id.as_str(), Hold::request_id);
         let matched = self.matched.get(match_key).copied().unwrap_or_default();
-        let estimate = i128::from(request.est_cost_nanos);
+        let estimate = i128::from(
+            self.allowance_estimate(
+                request.credential_id.as_deref(),
+                request.est_cost_nanos,
+                now,
+            )
+            .0,
+        );
         let projection = || -> Option<_> {
             let reservations = self
                 .ledger

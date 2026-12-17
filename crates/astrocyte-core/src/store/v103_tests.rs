@@ -7,7 +7,13 @@ fn vault_charge_basis_cache_migration_103_adds_only_the_cache_table() {
         conn.query_row(
             "SELECT rates_version,read_at_ms,facts_json FROM charge_basis_cache WHERE id=1",
             [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
         )
     };
     let (before_rows, before_catalog, before_schema) = store
@@ -33,7 +39,8 @@ fn vault_charge_basis_cache_migration_103_adds_only_the_cache_table() {
         .iter()
         .any(|(name, _)| name == "vault_charge_basis_cache"));
 
-    let migrated = migrate_store(&store).unwrap();
+    let (through_103, _) = migration_parts(104);
+    let migrated = store.migrate("astrocyte", through_103).unwrap();
     assert_eq!((migrated.recorded, migrated.applied), (103, 1));
     store
         .with_conn(|conn| {
@@ -62,9 +69,62 @@ fn vault_charge_basis_cache_migration_103_adds_only_the_cache_table() {
 }
 
 #[test]
+fn allowance_migration_104_adds_nullable_columns_and_preserves_existing_rows() {
+    let (_directory, empty) = migration_store();
+    assert_eq!(migrate_store(&empty).unwrap().recorded, 104);
+    let (_directory, store) = migration_store();
+    let (through_103, _) = migration_parts(104);
+    store.migrate("astrocyte", through_103).unwrap();
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO vault_charge_basis_cache VALUES ('example','metered_api','override');
+            INSERT INTO budget_hold(request_id,hold_id,placed_at_ms,last_granted_at_ms)
+            VALUES ('request','hold',1,1);
+            INSERT INTO budget_increment(request_id,hold_request_id,estimated_nanos,granted_at_ms)
+            VALUES ('request','request',7,1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let migrated = migrate_store(&store).unwrap();
+    assert_eq!((migrated.recorded, migrated.applied), (104, 1));
+    store
+        .with_conn(|conn| {
+            let vault: (String, String, String, Option<String>) =
+                conn.query_row("SELECT * FROM vault_charge_basis_cache", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+            assert_eq!(
+                vault,
+                (
+                    "example".into(),
+                    "metered_api".into(),
+                    "override".into(),
+                    None
+                )
+            );
+            let grant = conn.query_row(
+                "SELECT estimated_nanos,allowance_grant FROM budget_increment",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+            )?;
+            assert_eq!(grant, (7, None));
+            let epoch: Option<i64> =
+                conn.query_row("SELECT allowance_epoch FROM budget_hold", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(epoch, None);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn vault_charge_basis_cache_accepts_only_known_answers_and_allows_replacement() {
     let conn = crate::test_support::conn();
-    let insert = "INSERT INTO vault_charge_basis_cache(credential_id,charge_basis,charge_basis_source)
+    let insert =
+        "INSERT INTO vault_charge_basis_cache(credential_id,charge_basis,charge_basis_source)
                   VALUES (?1,?2,?3)";
     for (id, basis, source) in [
         ("a", "metered_api", Some("override")),

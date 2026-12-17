@@ -346,6 +346,48 @@ impl CatalogClient {
         self.read_status(false).map(|(version, _)| version)
     }
 
+    /// Units priced by any current model from this provider. A failed page is
+    /// not evidence that the units absent from the preceding pages are unbilled.
+    pub fn provider_priced_units(
+        &self,
+        provider: &str,
+    ) -> Result<std::collections::BTreeSet<String>, CatalogClientError> {
+        let mut units = std::collections::BTreeSet::new();
+        let mut page_token = None;
+        loop {
+            let response = self
+                .connection
+                .catalog_get_with_timeout(
+                    CatalogGetRequest {
+                        paged: true,
+                        page_token,
+                        source: None,
+                        at_ms: None,
+                        fact_prefixes: Some(vec![RATE_FACT_PREFIX.into()]),
+                        include_retired: false,
+                        model_id: None,
+                        provider_id: Some(provider.to_owned()),
+                        auth_method: None,
+                    },
+                    self.remaining()?,
+                )
+                .map_err(CatalogClientError::Call)?;
+            for (key, value) in response.models.into_values().flatten() {
+                let rate = serde_json::from_value::<RateValue>(value)
+                    .map_err(|error| CatalogClientError::ProtocolEncoding(error.to_string()))?;
+                if matches!(rate, RateValue::Priced { .. }) {
+                    let parsed =
+                        parse_rate_key(&key).map_err(CatalogClientError::ProtocolEncoding)?;
+                    units.insert(parsed.unit.unwrap_or("token").to_owned());
+                }
+            }
+            page_token = response.next_page_token;
+            if page_token.is_none() {
+                return Ok(units);
+            }
+        }
+    }
+
     fn read_status(
         &self,
         remember_pricing_check: bool,
@@ -982,6 +1024,31 @@ mod tests {
             "currency": "USD",
             "unit_provenance": {"kind": "stated"}
         })
+    }
+
+    #[test]
+    fn allowance_catalog_reads_current_priced_units_for_the_provider() {
+        let fake = Arc::new(FakeConnection::new(
+            100,
+            BTreeMap::from([
+                ("rate.request.per_request".into(), priced_rate(9)),
+                ("rate.input".into(), priced_rate(9)),
+                (
+                    "rate.output_image.per_image".into(),
+                    json!({"state":"stated_zero"}),
+                ),
+            ]),
+        ));
+        let client = CatalogClient::connect(fake.clone()).unwrap();
+        assert_eq!(
+            client.provider_priced_units("provider").unwrap(),
+            ["request".to_owned(), "token".to_owned()].into()
+        );
+        let requests = fake.requests.lock().unwrap();
+        let request = requests.last().unwrap();
+        assert_eq!(request.provider_id.as_deref(), Some("provider"));
+        assert!(request.model_id.is_none());
+        assert!(request.at_ms.is_none());
     }
 
     #[test]

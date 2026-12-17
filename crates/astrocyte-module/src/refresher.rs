@@ -821,6 +821,7 @@ fn run_loop_full_with_clock(
     let mut next_fast = elapsed().saturating_add(FAST_LANE_INTERVAL);
     while !stop.load(Ordering::Relaxed) {
         vault.tick(&state, multiplier.plan_prices.as_deref(), current_time_ms());
+        state.refresh_allowance_catalog();
         run_tick(
             &state,
             &producers,

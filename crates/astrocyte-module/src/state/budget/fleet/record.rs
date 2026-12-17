@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use astrocyte_core::budget_totals::Scope;
+use astrocyte_core::{allowance, budget_totals::Scope};
 use cortexkit_role_budget::MAX_NANOS;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subc_protocol::MachineId;
@@ -32,6 +32,53 @@ pub(super) struct Record {
     pub(super) scopes: BTreeMap<Scope, PeriodSpend>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) media: Vec<MediaSpend>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) allowance_usage: BTreeMap<String, AllowanceUsage>,
+}
+
+pub(super) const MAX_ALLOWANCE_KEYS: usize = 32;
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AllowanceUsage {
+    pub(super) unit: String,
+    pub(super) days: Vec<(u32, String)>,
+}
+
+impl AllowanceUsage {
+    pub(super) fn from_days(unit: &str, days: &allowance::Days) -> Self {
+        Self {
+            unit: unit.to_owned(),
+            days: days
+                .iter()
+                .map(|(&day, &usage)| {
+                    let text = if unit == "usd" {
+                        usage.to_string()
+                    } else {
+                        allowance::format_quantity(usage)
+                    };
+                    (day, text)
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn decode_days(&self) -> Option<allowance::Days> {
+        let mut days = allowance::Days::new();
+        for (day, amount) in &self.days {
+            let quantity = if self.unit == "usd" {
+                (!amount.is_empty() && amount.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| amount.parse::<i128>().ok())
+                    .flatten()?
+            } else {
+                allowance::parse_quantity(amount, 9)?
+            };
+            if !(1..=31).contains(day) || quantity <= 0 || days.insert(*day, quantity).is_some() {
+                return None;
+            }
+        }
+        Some(days)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -202,6 +249,7 @@ impl Record {
             limits_fingerprint: settings.fingerprint(),
             scopes,
             media,
+            allowance_usage: BTreeMap::new(),
         };
         record
             .validate_metadata()
@@ -218,6 +266,7 @@ impl Record {
             && self.limits_fingerprint == other.limits_fingerprint
             && self.scopes == other.scopes
             && self.media == other.media
+            && self.allowance_usage == other.allowance_usage
     }
 
     pub(super) fn encode(&self) -> Result<Vec<u8>, EncodeError> {
@@ -262,6 +311,16 @@ impl Record {
                 || !row.amounts().within_wire_range()
         }) {
             return Err("invalid fleet media spend");
+        }
+        if self.allowance_usage.len() > MAX_ALLOWANCE_KEYS
+            || self.allowance_usage.iter().any(|(key, row)| {
+                key.is_empty()
+                    || row.unit.is_empty()
+                    || row.days.len() > 31
+                    || row.decode_days().is_none()
+            })
+        {
+            return Err("invalid fleet allowance usage");
         }
         Ok(())
     }

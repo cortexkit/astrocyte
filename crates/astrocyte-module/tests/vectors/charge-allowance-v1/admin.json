@@ -1,0 +1,287 @@
+{
+  "bad_unit": {
+    "frame_type": "Response",
+    "method": "operator.op",
+    "op": {
+      "allowance": {
+        "amount": "5",
+        "unit": "Bad-Unit"
+      },
+      "charge_basis": "metered_api",
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 3
+    },
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "invalid_params",
+          "message": "The allowance is invalid or not permitted for this charge basis and operation version."
+        }
+      }
+    }
+  },
+  "careful_confirmation": {
+    "confirmation": {
+      "op": "operator.confirm",
+      "route_channel": 7,
+      "route_epoch": 1,
+      "summary": "Set monthly free allowance to 5.00 USD for charge-basis-sample apikey:openai:charge-basis-sample"
+    },
+    "frame_type": "Response",
+    "method": "operator.op",
+    "op": {
+      "allowance": {
+        "amount": "5.00",
+        "unit": "usd"
+      },
+      "charge_basis": "metered_api",
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 3
+    },
+    "reply": {
+      "result": {
+        "allowance": {
+          "amount": "5.00",
+          "unit": "usd"
+        },
+        "charge_basis": "metered_api"
+      }
+    }
+  },
+  "clear": {
+    "frame_type": "Response",
+    "method": "operator.op",
+    "op": {
+      "charge_basis": null,
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 3
+    },
+    "reply": {
+      "result": {
+        "charge_basis": null
+      }
+    }
+  },
+  "connectors_list_row": {
+    "added_at_ms": 25,
+    "category": "ai_models",
+    "charge_allowance": {
+      "amount": "1000",
+      "unit": "request"
+    },
+    "charge_basis": "metered_api",
+    "charge_basis_source": "override",
+    "fusiform_provider_id": "openai",
+    "groups": [
+      "llm-provider",
+      "media-provider"
+    ],
+    "id": "apikey:openai:charge-basis-sample",
+    "incarnation": "00000000000000000000000000000001",
+    "kind": "api_key",
+    "label": "charge-basis-sample",
+    "name": "OpenAI",
+    "permissions": [],
+    "setup": [
+      {
+        "state": "done",
+        "step": "key",
+        "where": "computer"
+      }
+    ],
+    "status": {
+      "state": "ok"
+    }
+  },
+  "null_allowance": {
+    "frame_type": "Response",
+    "method": "operator.op",
+    "op": {
+      "allowance": null,
+      "charge_basis": "metered_api",
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 3
+    },
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "invalid_params",
+          "message": "The allowance is invalid or not permitted for this charge basis and operation version."
+        }
+      }
+    }
+  },
+  "set": {
+    "frame_type": "Response",
+    "method": "operator.op",
+    "op": {
+      "allowance": {
+        "amount": "1000",
+        "unit": "request"
+      },
+      "charge_basis": "metered_api",
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 3
+    },
+    "reply": {
+      "result": {
+        "allowance": {
+          "amount": "1000",
+          "unit": "request"
+        },
+        "charge_basis": "metered_api"
+      }
+    }
+  },
+  "signed_with_subscription": {
+    "frame_type": "Error",
+    "method": "admin.op",
+    "op": {
+      "allowance": {
+        "amount": "1000",
+        "unit": "request"
+      },
+      "charge_basis": "subscription_included",
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 3
+    },
+    "reply": {
+      "code": "admin_refused",
+      "message": "invalid_params/permanent: The allowance is invalid or not permitted for this charge basis and operation version."
+    }
+  },
+  "usd_precision": {
+    "frame_type": "Response",
+    "method": "operator.op",
+    "op": {
+      "allowance": {
+        "amount": "0.001",
+        "unit": "usd"
+      },
+      "charge_basis": "metered_api",
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 3
+    },
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "invalid_params",
+          "message": "The allowance is invalid or not permitted for this charge basis and operation version."
+        }
+      }
+    }
+  },
+  "with_clear": {
+    "frame_type": "Response",
+    "method": "operator.op",
+    "op": {
+      "allowance": {
+        "amount": "1000",
+        "unit": "request"
+      },
+      "charge_basis": null,
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 3
+    },
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "invalid_params",
+          "message": "The allowance is invalid or not permitted for this charge basis and operation version."
+        }
+      }
+    }
+  },
+  "with_subscription": {
+    "frame_type": "Response",
+    "method": "operator.op",
+    "op": {
+      "allowance": {
+        "amount": "1000",
+        "unit": "request"
+      },
+      "charge_basis": "subscription_included",
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 3
+    },
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "invalid_params",
+          "message": "The allowance is invalid or not permitted for this charge basis and operation version."
+        }
+      }
+    }
+  },
+  "with_v2": {
+    "frame_type": "Response",
+    "method": "operator.op",
+    "op": {
+      "allowance": {
+        "amount": "1000",
+        "unit": "request"
+      },
+      "charge_basis": "metered_api",
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 2
+    },
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "invalid_params",
+          "message": "The allowance is invalid or not permitted for this charge basis and operation version."
+        }
+      }
+    }
+  },
+  "zero": {
+    "frame_type": "Response",
+    "method": "operator.op",
+    "op": {
+      "allowance": {
+        "amount": "0",
+        "unit": "request"
+      },
+      "charge_basis": "metered_api",
+      "credential_id": "apikey:openai:charge-basis-sample",
+      "incarnation": "00000000000000000000000000000001",
+      "op": "admin.set_charge_basis",
+      "v": 3
+    },
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "invalid_params",
+          "message": "The allowance is invalid or not permitted for this charge basis and operation version."
+        }
+      }
+    }
+  }
+}

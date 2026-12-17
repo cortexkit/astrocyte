@@ -31,6 +31,7 @@ pub const OP_VERDICT: &str = "budget.verdict";
 pub const OP_BUDGET_RELEASE: &str = "budget.release";
 pub const OP_BUDGET_WITHDRAW: &str = "budget.withdraw";
 pub const OP_LIMITS_STATUS: &str = "spend.limits.status";
+pub const OP_ALLOWANCE_LEFT: &str = "allowance.left";
 pub const OP_LIMITS_MEDIA_CHECK: &str = "spend.limits.media_check";
 pub const OP_LIMITS_EVENTS: &str = "spend.limits.events";
 pub const OP_LIMITS_SUBSCRIBE: &str = "spend.limits.subscribe";
@@ -48,7 +49,11 @@ pub fn is_budget_operation(name: &str) -> bool {
 pub fn is_spend_limits_read(name: &str) -> bool {
     matches!(
         name,
-        OP_LIMITS_STATUS | OP_LIMITS_MEDIA_CHECK | OP_LIMITS_EVENTS | OP_LIMITS_SUBSCRIBE
+        OP_LIMITS_STATUS
+            | OP_ALLOWANCE_LEFT
+            | OP_LIMITS_MEDIA_CHECK
+            | OP_LIMITS_EVENTS
+            | OP_LIMITS_SUBSCRIBE
     )
 }
 
@@ -139,11 +144,12 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 36] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 37] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
     OP_BUDGET_WITHDRAW,
     OP_LIMITS_STATUS,
+    OP_ALLOWANCE_LEFT,
     OP_LIMITS_MEDIA_CHECK,
     OP_LIMITS_EVENTS,
     OP_LIMITS_SUBSCRIBE,
@@ -181,8 +187,9 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 36] = [
 /// Reads admitted on a flow's route, shared by the manifest and serving checks.
 /// The live step feed and log watermark remain unavailable to flows, and the
 /// run reads still require a principal allowed by `step_feed::may_read_feed`.
-pub const FLOW_OPERATION_NAMES: [&str; 15] = [
+pub const FLOW_OPERATION_NAMES: [&str; 16] = [
     OP_LIMITS_STATUS,
+    OP_ALLOWANCE_LEFT,
     OP_LIMITS_MEDIA_CHECK,
     OP_REPORT,
     OP_SUBSCRIPTION_REPORT,
@@ -489,6 +496,13 @@ fn operation_params_schema(name: &str) -> Value {
             }),
         ),
         OP_WATERMARK_GET | OP_LIMITS_STATUS | OP_LIMITS_SUBSCRIBE => closed_object(&[], json!({})),
+        OP_ALLOWANCE_LEFT => closed_object(
+            &["credentials"],
+            json!({
+                "credentials": {"type":"array", "minItems":1, "maxItems":64,
+                    "items":{"type":"string", "minLength":1}}
+            }),
+        ),
         other => unreachable!("operation {other} is served without a params schema"),
     }
 }
@@ -758,6 +772,7 @@ pub(crate) fn dispatch_with_clock(
             ))
         }
         OP_LIMITS_STATUS => crate::spend_limits_feed::status(state, params, clock),
+        OP_ALLOWANCE_LEFT => crate::spend_limits_feed::allowance_left(state, params, clock),
         OP_LIMITS_MEDIA_CHECK => op_media_check(state, params, clock),
         OP_LIMITS_EVENTS => crate::spend_limits_feed::events(state, params),
         OP_LIMITS_SUBSCRIBE => crate::spend_limits_feed::dispatch_subscribe(params),
@@ -2070,6 +2085,7 @@ mod tests {
             .map(|item| item["name"].as_str().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
         let expected = [
+            "allowance.left",
             "budget.release",
             "budget.verdict",
             "budget.withdraw",
@@ -2131,7 +2147,7 @@ mod tests {
     #[test]
     fn every_operation_name_reaches_its_own_handler() {
         // Each operation is paired with the marker its own handler writes.
-        const ROUTES: [(&str, &str); 33] = HANDLER_MARKERS;
+        const ROUTES: [(&str, &str); 34] = HANDLER_MARKERS;
 
         // The markers only discriminate while none of them is a prefix of
         // another: three of these begin with the word "subscription", and if
@@ -2202,8 +2218,9 @@ mod tests {
     /// request-decoding error. A refusal with code `malformed` and a message
     /// starting with that literal came from the decoder; any other answer
     /// means the decoder accepted the params.
-    const HANDLER_MARKERS: [(&str, &str); 33] = [
+    const HANDLER_MARKERS: [(&str, &str); 34] = [
         (OP_LIMITS_STATUS, "limits status params: "),
+        (OP_ALLOWANCE_LEFT, "allowance left params: "),
         (OP_LIMITS_MEDIA_CHECK, "media check params: "),
         (OP_LIMITS_EVENTS, "limits events params: "),
         (OP_LIMITS_SUBSCRIBE, "limits subscribe params: "),
@@ -2291,6 +2308,11 @@ mod tests {
                 json!({"request_id":"has spaces"}),
             ),
             sample(OP_LIMITS_STATUS, vec![json!({})], json!({"unknown":1})),
+            sample(
+                OP_ALLOWANCE_LEFT,
+                vec![json!({"credentials":["example-key"]})],
+                json!({"credentials":[42]}),
+            ),
             sample(
                 OP_LIMITS_MEDIA_CHECK,
                 vec![
@@ -2579,6 +2601,7 @@ mod tests {
                     "required",
                     "additionalProperties",
                     "items",
+                    "minItems",
                     "maxItems",
                     "description",
                     "oneOf",
@@ -2624,12 +2647,17 @@ mod tests {
                 return Err(format!("{value} is not one of {allowed}"));
             }
         }
-        if let (Some(items), Some(limit)) = (
-            value.as_array(),
-            schema.get("maxItems").and_then(Value::as_u64),
-        ) {
-            if u64::try_from(items.len()).unwrap() > limit {
-                return Err(format!("array exceeds {limit} items"));
+        if let Some(items) = value.as_array() {
+            let length = u64::try_from(items.len()).unwrap();
+            if let Some(minimum) = schema.get("minItems").and_then(Value::as_u64) {
+                if length < minimum {
+                    return Err(format!("array has fewer than {minimum} items"));
+                }
+            }
+            if let Some(maximum) = schema.get("maxItems").and_then(Value::as_u64) {
+                if length > maximum {
+                    return Err(format!("array exceeds {maximum} items"));
+                }
             }
         }
         let as_integer = |number: &Value| -> Option<i128> {
@@ -2744,6 +2772,20 @@ mod tests {
                 Some(message)
             }
             _ => None,
+        }
+    }
+
+    #[test]
+    fn allowance_left_schema_and_decoder_agree_on_credential_count() {
+        let state = test_state();
+        let schema = operation_params_schema(OP_ALLOWANCE_LEFT);
+        for (len, accepted) in [(0, false), (1, true), (64, true), (65, false)] {
+            let params = json!({"credentials": vec!["example-key"; len]});
+            assert_eq!(schema_accepts(&schema, &params).is_ok(), accepted);
+            assert_eq!(
+                decoder_refuses(&state, OP_ALLOWANCE_LEFT, &params).is_none(),
+                accepted
+            );
         }
     }
 

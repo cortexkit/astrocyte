@@ -1,0 +1,63 @@
+{
+  "reply": {
+    "result": {
+      "keys": [
+        {
+          "allowance": {
+            "amount": "3",
+            "unit": "request"
+          },
+          "computers_missing": [
+            "00000000000000000000000000000002"
+          ],
+          "credential": "apikey:tavily:search",
+          "left": "2",
+          "status": "active",
+          "used": "1"
+        },
+        {
+          "computers_missing": [],
+          "credential": "unknown-key",
+          "status": "none"
+        },
+        {
+          "allowance": {
+            "amount": "7",
+            "unit": "result"
+          },
+          "computers_missing": [
+            "00000000000000000000000000000002"
+          ],
+          "credential": "apikey:openai:wrong-unit",
+          "status": "unit_not_billed"
+        },
+        {
+          "allowance": {
+            "amount": "1.25",
+            "unit": "usd"
+          },
+          "computers_missing": [
+            "00000000000000000000000000000002"
+          ],
+          "credential": "apikey:openai:cash",
+          "left": "0.599999999",
+          "status": "active",
+          "used": "0.650000001"
+        }
+      ],
+      "month": "2026-01",
+      "time_zone": "UTC"
+    }
+  },
+  "request": {
+    "method": "allowance.left",
+    "params": {
+      "credentials": [
+        "apikey:tavily:search",
+        "unknown-key",
+        "apikey:openai:wrong-unit",
+        "apikey:openai:cash"
+      ]
+    }
+  }
+}

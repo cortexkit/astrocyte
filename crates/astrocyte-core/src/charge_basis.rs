@@ -250,6 +250,20 @@ pub struct VaultBasis {
     pub source: Option<VaultBasisSource>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultAnswer {
+    pub decision: VaultBasis,
+    pub allowance: Option<VaultAllowance>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultAllowance {
+    pub setting: crate::allowance::Setting,
+    pub provider: Option<String>,
+    pub first_seen_month: String,
+}
+
 /// Local inputs for deciding a new call. Vault answers and catalog facts are cached.
 pub struct DecisionInputs<'a> {
     pub method: &'a str,

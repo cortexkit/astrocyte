@@ -1,0 +1,121 @@
+use std::collections::BTreeMap;
+
+use rusqlite::{params, Connection};
+
+use super::{local_day, Days};
+use crate::budget_periods::BudgetPeriods;
+
+// Reuse the budget date indexes, then look up only the allowance keys' measurements
+// and current USD heads. An unpriced measurement still consumes units.
+const USAGE_SQL: &str = "WITH keys AS MATERIALIZED (SELECT key,value FROM json_each(?3)),
+metered(event_key,budget_date) AS (
+    SELECT event_key,occurred_at_ms FROM usage_event INDEXED BY usage_event_budget_occurred
+    WHERE charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
+    UNION ALL
+    SELECT event_key,recorded_at_ms FROM usage_event INDEXED BY usage_event_budget_undated_recorded
+    WHERE charge_basis='metered_api' AND occurred_at_ms IS NULL AND recorded_at_ms>=?1 AND recorded_at_ms<?2
+), calls AS (
+    SELECT m.event_key,m.budget_date,keys.value AS unit,keys.key AS credential
+    FROM metered m CROSS JOIN usage_event e ON e.event_key=m.event_key
+    CROSS JOIN keys ON keys.key=COALESCE(e.resolved_credential,e.auth_selection)
+)
+SELECT calls.credential,calls.budget_date,m.quantity_units,m.quantity_exponent,c.charge_nanos
+FROM calls CROSS JOIN measurement m ON m.event_key=calls.event_key
+LEFT JOIN priced_charge c ON c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
+    AND c.charge_basis='metered_api' AND c.currency='USD' AND c.outcome='priced'
+    AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)
+WHERE m.kind<>'observed' AND (calls.unit='usd' OR m.unit=calls.unit)";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecentPrice {
+    pub nanos: i128,
+    pub quantity: i128,
+}
+
+impl RecentPrice {
+    /// Round the credit down and the held units up so estimates cannot claim
+    /// more credit than the remaining quantity buys.
+    pub fn reserve(self, left: i128, estimate: u64) -> (u64, i128) {
+        if self.nanos <= 0 || self.quantity <= 0 || left <= 0 {
+            return (estimate, 0);
+        }
+        let Some(free) = left
+            .checked_mul(self.nanos)
+            .map(|total| total / self.quantity)
+        else {
+            return (estimate, 0);
+        };
+        let covered = free.min(i128::from(estimate));
+        let Some(product) = covered.checked_mul(self.quantity) else {
+            return (estimate, 0);
+        };
+        let units = product / self.nanos + i128::from(product % self.nanos != 0);
+        (estimate - u64::try_from(covered).unwrap_or_default(), units)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct KeyUsage {
+    pub days: Days,
+    pub recent_price: RecentPrice,
+}
+
+pub fn read_usage(
+    conn: &Connection,
+    periods: BudgetPeriods,
+    zone: chrono_tz::Tz,
+    now: i64,
+    units: &BTreeMap<String, &str>,
+) -> Result<BTreeMap<String, KeyUsage>, String> {
+    if units.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let since = now.saturating_sub(30 * 86_400_000);
+    let month = periods.month.start_ms..periods.month.resets_at_ms;
+    let json = serde_json::to_string(units).map_err(|error| error.to_string())?;
+    let mut statement = sql(conn.prepare_cached(USAGE_SQL))?;
+    let mut rows = sql(statement.query(params![since.min(month.start), month.end, json]))?;
+    let mut keys = BTreeMap::<String, KeyUsage>::new();
+    while let Some(row) = sql(rows.next())? {
+        let id: String = sql(row.get(0))?;
+        let at: i64 = sql(row.get(1))?;
+        let nanos = sql(row.get::<_, Option<i64>>(4))?.map(i128::from);
+        let quantity = if units[id.as_str()] == "usd" {
+            nanos.unwrap_or_default().max(0)
+        } else {
+            let Some((units, exponent)) =
+                sql(row.get::<_, Option<i64>>(2))?.zip(sql(row.get::<_, Option<i32>>(3))?)
+            else {
+                continue;
+            };
+            let power = u32::try_from(exponent + 9).map_err(|_| "invalid measurement scale")?;
+            i128::from(units) * 10_i128.pow(power)
+        };
+        if quantity == 0 {
+            continue;
+        }
+        let usage = keys.entry(id).or_default();
+        if month.contains(&at) {
+            let day = local_day(at, zone).ok_or("invalid local allowance day")?;
+            add(usage.days.entry(day).or_default(), quantity)?;
+        }
+        if (since..=now).contains(&at) {
+            if let Some(nanos) = nanos {
+                add(&mut usage.recent_price.nanos, nanos)?;
+                add(&mut usage.recent_price.quantity, quantity)?;
+            }
+        }
+    }
+    Ok(keys)
+}
+
+fn add(value: &mut i128, increment: i128) -> Result<(), String> {
+    *value = value
+        .checked_add(increment)
+        .ok_or("allowance usage overflow")?;
+    Ok(())
+}
+
+fn sql<T>(result: rusqlite::Result<T>) -> Result<T, String> {
+    result.map_err(|error| error.to_string())
+}

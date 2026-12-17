@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use astrocyte_core::budget_holds::{store, MatchedByRequest};
 use astrocyte_core::budget_periods::{previous_month_start_ms, BudgetPeriods, BudgetTimezone};
-use astrocyte_core::budget_totals::{read_priced, BudgetTotals};
+use astrocyte_core::budget_totals::{read_billed, read_priced, BudgetTotals};
 use astrocyte_core::ingest::{
     DeliveryPath, EventRecordOutcome, EventRecordRequest, IngestError, RecordDisposition,
 };
@@ -13,6 +13,7 @@ use rusqlite::{Connection, Transaction};
 use super::{now_ms, SharedState, StateStore, StoreFailure};
 
 mod admission;
+mod allowance;
 mod cards;
 mod fleet;
 mod media;
@@ -77,6 +78,7 @@ struct Published {
     ledger: BudgetLedger,
     fleet: fleet::FleetTotals,
     matched: MatchedByRequest,
+    allowances: allowance::Snapshot,
     media_prices: media::Prices,
     totals: Option<Arc<BudgetTotals>>,
     zone: BudgetTimezone,
@@ -93,6 +95,7 @@ impl Published {
             ledger: BudgetLedger::default(),
             fleet: fleet::FleetTotals::default(),
             matched: MatchedByRequest::default(),
+            allowances: allowance::Snapshot::default(),
             media_prices: media::Prices::default(),
             totals: None,
             zone,
@@ -116,6 +119,7 @@ pub(super) struct BudgetState {
     published: RwLock<Published>,
     card_gates: cards::Gates,
     status_watch: status::StatusWatch,
+    allowance_catalog: RwLock<allowance::CatalogUnits>,
     signal: Mutex<Signal>,
     ready: Condvar,
 }
@@ -128,6 +132,7 @@ impl BudgetState {
             )),
             card_gates: cards::Gates::default(),
             status_watch: status::StatusWatch::default(),
+            allowance_catalog: RwLock::default(),
             signal: Mutex::default(),
             ready: Condvar::new(),
         }
@@ -191,6 +196,10 @@ impl BudgetState {
 }
 
 impl SharedState {
+    pub(crate) fn allowance_time_zone(&self) -> BudgetTimezone {
+        self.0.budget.published.read().unwrap().zone
+    }
+
     pub(super) fn disable_budget_cards(&self, now: i64) {
         let mut published = self
             .0
@@ -354,17 +363,35 @@ impl SharedState {
             .ok_or_else(|| "could not resolve the current day and month".to_string())
             .and_then(|periods| {
                 self.with_budget_reader(|conn| {
+                    let allowances = self.read_allowances(conn, periods, zone, now, None)?;
+                    let keys = allowances.fractions();
+                    let billing =
+                        (!keys.is_empty()).then_some(astrocyte_core::allowance::Billing {
+                            zone: zone.zone(),
+                            month: periods.month,
+                            keys: &keys,
+                        });
                     Ok((
-                        read_priced(conn, periods)?,
-                        store::read_matched(conn)?,
-                        store::read_media_charges(conn).map_err(|error| error.to_string())?,
+                        match &billing {
+                            Some(billing) => read_billed(conn, periods, billing)?,
+                            None => read_priced(conn, periods)?,
+                        },
+                        store::read_billed_matched(conn, billing.as_ref())?,
+                        store::read_billed_media_charges(conn, billing.as_ref())?,
                         store::count_unresolved_unmatched(conn)
                             .map_err(|error| error.to_string())?,
+                        allowances,
                     ))
                 })
             });
-        let result = result.map(|(totals, matched, charges, unresolved)| {
-            (totals, matched, media::Prices::from(charges), unresolved)
+        let result = result.map(|(totals, matched, charges, unresolved, allowances)| {
+            (
+                totals,
+                matched,
+                media::Prices::from(charges),
+                unresolved,
+                allowances,
+            )
         });
         // A live edit can arrive during the store read. Do not publish periods from the old setting.
         let desired = self
@@ -381,7 +408,7 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = result.and_then(|(mut totals, matched, prices, unresolved)| {
+        let result = result.and_then(|(mut totals, matched, prices, unresolved, allowances)| {
             totals.reservations =
                 published
                     .ledger
@@ -401,12 +428,13 @@ impl SharedState {
                     now.saturating_sub(EVENT_RETENTION_MS),
                 );
             }
-            Ok((totals, matched, prices, unresolved))
+            Ok((totals, matched, prices, unresolved, allowances))
         });
         match result {
-            Ok((totals, matched, prices, unresolved)) => {
+            Ok((totals, matched, prices, unresolved, allowances)) => {
                 published.totals = Some(Arc::new(totals));
                 published.matched = matched;
+                published.allowances = allowances;
                 published.media_prices = prices;
                 published.zone = zone;
                 published.unresolved_unmatched_metered_calls = unresolved;

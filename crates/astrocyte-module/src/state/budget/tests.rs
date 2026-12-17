@@ -17,6 +17,7 @@ use crate::test_support::{wait_until, HANG_GUARD};
 const NOW: i64 = 1_767_340_800_000;
 const PRICE: i64 = 5_000_000_000;
 
+mod allowances;
 mod media_rules;
 mod mirror;
 mod verdict;

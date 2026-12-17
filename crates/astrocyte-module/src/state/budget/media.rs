@@ -203,7 +203,7 @@ impl From<Vec<MediaCharge>> for Prices {
             for scope in scopes.into_iter().flatten() {
                 let points = prices.0.entry((scope, kind)).or_default();
                 let prior = points.last().map_or(0, |(_, sum)| *sum);
-                points.push((charge.at_ms, prior.saturating_add(i128::from(charge.nanos))));
+                points.push((charge.at_ms, prior.saturating_add(charge.nanos)));
             }
         }
         prices

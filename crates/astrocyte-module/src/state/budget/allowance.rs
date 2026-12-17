@@ -1,0 +1,301 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use astrocyte_core::{
+    allowance::{
+        day_fractions, format_quantity, read_usage, DayFractions, Days, RecentPrice, Setting,
+    },
+    budget_holds::AllowanceGrant,
+    fact::ChargeBasis,
+};
+use chrono::DateTime;
+use rusqlite::Connection;
+use serde::Serialize;
+
+use super::{fleet::FleetTotals, BudgetPeriods, BudgetTimezone, Published, SharedState};
+
+pub(super) type CatalogUnits = BTreeMap<String, (i64, BTreeSet<String>)>;
+
+#[derive(Default)]
+pub(super) struct Snapshot {
+    pub(super) keys: BTreeMap<String, Key>,
+}
+
+pub(super) struct Key {
+    pub(super) setting: Setting,
+    pub(super) local_days: Days,
+    days: Days,
+    missing: Vec<String>,
+    amount: i128,
+    price: RecentPrice,
+    unbilled: bool,
+}
+
+impl Key {
+    fn used(&self) -> i128 {
+        self.days
+            .values()
+            .copied()
+            .fold(0_i128, i128::saturating_add)
+    }
+
+    fn left(&self) -> i128 {
+        self.amount.saturating_sub(self.used()).max(0)
+    }
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+pub(super) struct Summary {
+    #[serde(flatten)]
+    setting: Setting,
+    used: String,
+    left: String,
+}
+
+impl Snapshot {
+    pub(super) fn fractions(&self) -> BTreeMap<String, DayFractions> {
+        self.keys
+            .iter()
+            .filter(|(_, key)| !key.unbilled)
+            .map(|(id, key)| (id.clone(), day_fractions(key.amount, &key.days)))
+            .collect()
+    }
+
+    pub(super) fn summary(&self, id: &str) -> Option<Summary> {
+        let key = self.keys.get(id)?;
+        Some(Summary {
+            setting: key.setting.clone(),
+            used: format_quantity(key.used()),
+            left: format_quantity(key.left()),
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Reply {
+    month: String,
+    time_zone: &'static str,
+    keys: Vec<ReplyKey>,
+}
+
+#[derive(Serialize)]
+struct ReplyKey {
+    credential: String,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowance: Option<Setting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    used: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left: Option<String>,
+    computers_missing: Vec<String>,
+}
+
+impl SharedState {
+    pub(crate) fn read_allowance_left(&self, ids: Vec<String>, now: i64) -> Result<Reply, String> {
+        let zone = self.0.budget.published.read().unwrap().zone;
+        let current = DateTime::from_timestamp_millis(now).ok_or("invalid allowance read time")?;
+        let periods = BudgetPeriods::at(now, zone.zone()).ok_or("invalid allowance month")?;
+        let selected = ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        let snapshot = self.with_budget_reader(|conn| {
+            self.read_allowances(conn, periods, zone, now, Some(&selected))
+        })?;
+        let keys = ids
+            .into_iter()
+            .map(|credential| {
+                let key = snapshot.keys.get(&credential);
+                let active = key.filter(|key| !key.unbilled);
+                ReplyKey {
+                    status: match key {
+                        Some(key) if key.unbilled => "unit_not_billed",
+                        Some(_) => "active",
+                        None => "none",
+                    },
+                    allowance: key.map(|key| key.setting.clone()),
+                    used: active.map(|key| format_quantity(key.used())),
+                    left: active.map(|key| format_quantity(key.left())),
+                    computers_missing: key.map(|key| key.missing.clone()).unwrap_or_default(),
+                    credential,
+                }
+            })
+            .collect();
+        Ok(Reply {
+            month: current
+                .with_timezone(&zone.zone())
+                .format("%Y-%m")
+                .to_string(),
+            time_zone: zone.zone().name(),
+            keys,
+        })
+    }
+
+    pub(super) fn read_allowances(
+        &self,
+        conn: &Connection,
+        periods: BudgetPeriods,
+        zone: BudgetTimezone,
+        now: i64,
+        ids: Option<&BTreeSet<&str>>,
+    ) -> Result<Snapshot, String> {
+        let month = DateTime::from_timestamp_millis(periods.month.start_ms)
+            .ok_or("invalid allowance month")?
+            .with_timezone(&zone.zone())
+            .format("%Y-%m")
+            .to_string();
+        let settings: BTreeMap<_, _> = self
+            .0
+            .vault_charge_bases
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(id, answer)| {
+                answer.decision.basis == ChargeBasis::MeteredApi
+                    && ids.is_none_or(|ids| ids.contains(id.as_str()))
+            })
+            .filter_map(|(id, answer)| {
+                let entry = answer.allowance.as_ref()?;
+                (entry.first_seen_month <= month).then(|| (id.clone(), entry.clone()))
+            })
+            .collect();
+        if settings.is_empty() {
+            return Ok(Snapshot::default());
+        }
+        let units = settings
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.setting.unit.as_str()))
+            .collect();
+        let mut usage = read_usage(conn, periods, zone.zone(), now, &units)?;
+        let catalog = self.0.budget.allowance_catalog.read().unwrap();
+        let unbilled = |provider: Option<&str>, setting: &Setting| {
+            setting.unit != "usd"
+                && provider
+                    .and_then(|id| catalog.get(id))
+                    .is_some_and(|(_, units)| !units.contains(&setting.unit))
+        };
+        let published = self.0.budget.published.read().unwrap();
+        Ok(assemble(
+            settings,
+            &mut usage,
+            &published.fleet,
+            periods,
+            zone,
+            now,
+            unbilled,
+        ))
+    }
+
+    pub(crate) fn refresh_allowance_catalog(&self) {
+        let providers: BTreeSet<_> = self
+            .0
+            .vault_charge_bases
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|answer| answer.allowance.as_ref())
+            .filter(|entry| entry.setting.unit != "usd")
+            .filter_map(|entry| entry.provider.clone())
+            .collect();
+        let Some(client) = self.catalog_client().filter(|_| !providers.is_empty()) else {
+            return;
+        };
+        let client = client.with_budget(Duration::from_secs(2));
+        let Ok(version) = client.rates_version() else {
+            return;
+        };
+        for id in providers {
+            if self
+                .0
+                .budget
+                .allowance_catalog
+                .read()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|(v, _)| *v == version)
+            {
+                continue;
+            }
+            if let Ok(units) = client.provider_priced_units(&id) {
+                self.0
+                    .budget
+                    .allowance_catalog
+                    .write()
+                    .unwrap()
+                    .insert(id, (version, units));
+                self.0.budget.wake();
+            }
+        }
+    }
+}
+
+fn assemble(
+    settings: BTreeMap<String, astrocyte_core::charge_basis::VaultAllowance>,
+    usage: &mut BTreeMap<String, astrocyte_core::allowance::KeyUsage>,
+    fleet: &FleetTotals,
+    periods: BudgetPeriods,
+    zone: BudgetTimezone,
+    now: i64,
+    unbilled: impl Fn(Option<&str>, &Setting) -> bool,
+) -> Snapshot {
+    let keys = settings
+        .into_iter()
+        .filter_map(|(id, entry)| {
+            let amount = entry.setting.quantity()?;
+            let unbilled = unbilled(entry.provider.as_deref(), &entry.setting);
+            let local = usage.remove(&id).unwrap_or_default();
+            let (days, missing) = fleet.allowance_usage(
+                &id,
+                &entry.setting.unit,
+                periods,
+                zone.zone().name(),
+                now,
+                local.days.clone(),
+            );
+            Some((
+                id,
+                Key {
+                    setting: entry.setting,
+                    local_days: local.days,
+                    days,
+                    missing,
+                    amount,
+                    price: local.recent_price,
+                    unbilled,
+                },
+            ))
+        })
+        .collect();
+    Snapshot { keys }
+}
+
+impl Published {
+    pub(super) fn allowance_estimate(
+        &self,
+        credential: Option<&str>,
+        estimated: u64,
+        now: i64,
+    ) -> (u64, Option<AllowanceGrant>) {
+        let Some((id, key, periods)) = credential.and_then(|id| {
+            let key = self.allowances.keys.get(id).filter(|key| !key.unbilled)?;
+            let periods = self.totals.as_ref()?.periods;
+            (BudgetPeriods::at(now, self.zone.zone())? == periods).then_some((id, key, periods))
+        }) else {
+            return (estimated, None);
+        };
+        let unit = &key.setting.unit;
+        let month_start_ms = periods.month.start_ms;
+        let held = self
+            .ledger
+            .holds
+            .allowance_held(id, unit, month_start_ms, now);
+        let (billed, free_quantity) = key
+            .price
+            .reserve(key.left().saturating_sub(held), estimated);
+        let grant = (free_quantity > 0).then(|| AllowanceGrant {
+            unit: unit.clone(),
+            month_start_ms,
+            free_quantity,
+            original_estimate: estimated,
+        });
+        (billed, grant)
+    }
+}
