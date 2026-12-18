@@ -700,8 +700,11 @@ fn alias_target_from_rates(facts: &BTreeMap<String, Value>) -> Option<CatalogMod
     })
 }
 
-/// The token roles the catalog prices, each at `rate.<role>`.
-pub const RATE_ROLES: [&str; 14] = [
+/// Roles the catalog prices. Token rates are `rate.<role>`; unit rates are
+/// `rate.<role>.per_<unit>`. This is not only token roles: `input_audio` and
+/// `input_video` are also priced per second, and `standby` is priced only
+/// per second.
+pub const RATE_ROLES: [&str; 15] = [
     "input",
     "output",
     "cache_read",
@@ -716,6 +719,7 @@ pub const RATE_ROLES: [&str; 14] = [
     "cached_input_video",
     "output_image",
     "output_video",
+    "standby",
 ];
 
 /// Non-token units have explicit denominators rather than an implied million.
@@ -1420,6 +1424,7 @@ mod tests {
             "rate.output_audio",
             "rate.cached_input_audio",
             "rate.input_audio.per_second",
+            "rate.standby.per_second",
             "rate.input.per_character",
             "rate.input.per_utf8_byte",
             "rate.input.per_utf16_unit",

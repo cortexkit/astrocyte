@@ -299,9 +299,11 @@ fn media_transcribe_prices_90_seconds_to_6750000_nanodollars_end_to_end() {
     );
 }
 
-/// A live call billed by session time: audio-only seconds price at
-/// `rate.input_audio.per_second` and audio-with-video seconds at
-/// `rate.input_video.per_second`, each from its own key.
+/// A live call billed by session time. Every call second prices at
+/// `rate.input_audio.per_second`. Seconds with the camera on also price at
+/// `rate.input_video.per_second`, a camera add-on on top of the audio rate,
+/// not a replacement for it. The two charges add, and each comes from its
+/// own key.
 #[test]
 fn media_session_seconds_price_audio_and_video_from_their_own_keys() {
     let mut conn = conn();
@@ -315,7 +317,7 @@ fn media_session_seconds_price_audio_and_video_from_their_own_keys() {
         .unwrap()
         .event_id;
     tx.commit().unwrap();
-    // $0.09 and $0.105 a minute.
+    // $0.09 a minute for every call second, and $0.015 a minute for the camera.
     let per_minute = |units| {
         let mut rate =
             unit_billing_rate(Some(60), json!({"kind":"none"}), json!({"kind":"none"}));
@@ -324,7 +326,7 @@ fn media_session_seconds_price_audio_and_video_from_their_own_keys() {
     };
     let catalog = client(FakeCatalog::new(BTreeMap::from([
         ("rate.input_audio.per_second".into(), per_minute(90_000_000)),
-        ("rate.input_video.per_second".into(), per_minute(105_000_000)),
+        ("rate.input_video.per_second".into(), per_minute(15_000_000)),
     ])));
     reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
     let rows = conn
@@ -353,11 +355,207 @@ fn media_session_seconds_price_audio_and_video_from_their_own_keys() {
             ),
             (
                 "input_video".into(),
-                53_375_000,
+                7_625_000,
                 "rate.input_video.per_second".into()
             ),
         ]
     );
+    assert_eq!(
+        rows.iter().map(|(_, nanos, _)| *nanos).sum::<i64>(),
+        180_000_000 + 7_625_000
+    );
+}
+
+/// `rate.standby.per_second` is a known unit rate. A catalog reply that
+/// prices it at $0.02 per 60 seconds is accepted, not refused as an unknown role.
+#[test]
+fn standby_per_second_parses_with_per_60_in_a_catalog_reply() {
+    let parsed = crate::catalog_client::parse_rate_key("rate.standby.per_second").unwrap();
+    assert_eq!(parsed.role, "standby");
+    assert_eq!(parsed.unit, Some("second"));
+    assert!(parsed.selectors.is_empty());
+    let mut entry = unit_billing_rate(Some(60), json!({"kind":"none"}), json!({"kind":"none"}));
+    entry["units"] = json!(20_000_000);
+    let facts = BTreeMap::from([("rate.standby.per_second".into(), entry)]);
+    let lookup = client(FakeCatalog::new(facts.clone()))
+        .get("provider", "model", 700)
+        .unwrap();
+    let CatalogLookup::Resolved(snapshot) = lookup else {
+        panic!("standby catalog reply did not resolve: {lookup:?}");
+    };
+    assert_eq!(snapshot.facts, facts);
+    let decoded = serde_json::from_value::<RateValue>(
+        snapshot.facts["rate.standby.per_second"].clone(),
+    )
+    .unwrap();
+    assert!(matches!(decoded, RateValue::Priced { per: Some(60), .. }));
+}
+
+/// Paused seconds on a live call price at `rate.standby.per_second`. Audio
+/// seconds and camera seconds on the same call keep their own rates.
+#[test]
+fn media_standby_seconds_price_from_their_own_key() {
+    let mut conn = conn();
+    let wire = json!({"record_id":"live-standby","principal":"person-a","job_id":"job-1","provider":"provider","model":"model","charge_basis":"vendor","auth_method":"api_key","started_at_ms":700,"finished_at_ms":800,"status":"ended","selectors":{},"measurements":[
+        {"role":"input_audio","unit":"second","quantity":"120","measure":"billed","source":"vendor_reply"},
+        {"role":"input_video","unit":"second","quantity":"30","measure":"billed","source":"vendor_reply"},
+        {"role":"standby","unit":"second","quantity":"30","measure":"billed","source":"vendor_reply"}]});
+    let record = serde_json::from_value(wire).unwrap();
+    let (request, facts) = crate::media::map_record(&record).unwrap().unwrap();
+    let tx = conn.transaction().unwrap();
+    let id = crate::ingest::record_media_event_in_tx(&tx, &request, &facts, 900)
+        .unwrap()
+        .event_id;
+    tx.commit().unwrap();
+    // $0.06, $0.015 and $0.02 a minute. 30 standby seconds at $0.02 per 60s
+    // is 10,000,000 nanos.
+    let per_minute = |units| {
+        let mut rate =
+            unit_billing_rate(Some(60), json!({"kind":"none"}), json!({"kind":"none"}));
+        rate["units"] = json!(units);
+        rate
+    };
+    let catalog = client(FakeCatalog::new(BTreeMap::from([
+        ("rate.input_audio.per_second".into(), per_minute(60_000_000)),
+        ("rate.input_video.per_second".into(), per_minute(15_000_000)),
+        ("rate.standby.per_second".into(), per_minute(20_000_000)),
+    ])));
+    reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
+    let rows = conn
+        .prepare(
+            "SELECT role,charge_nanos,json_extract(catalog_entry,'$.fact_key'),json_extract(catalog_entry,'$.per')
+             FROM priced_charge ORDER BY role",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "input_audio".into(),
+                120_000_000,
+                "rate.input_audio.per_second".into(),
+                60,
+            ),
+            (
+                "input_video".into(),
+                7_500_000,
+                "rate.input_video.per_second".into(),
+                60,
+            ),
+            (
+                "standby".into(),
+                10_000_000,
+                "rate.standby.per_second".into(),
+                60,
+            ),
+        ]
+    );
+}
+
+/// A standby measurement with no `rate.standby.per_second` stays unpriced.
+/// It does not borrow the audio or camera rate served on the same call.
+#[test]
+fn media_standby_without_its_rate_stays_unpriced() {
+    let mut conn = conn();
+    let wire = json!({"record_id":"live-standby-missing","principal":"person-a","job_id":"job-1","provider":"provider","model":"model","charge_basis":"vendor","auth_method":"api_key","started_at_ms":700,"finished_at_ms":800,"status":"ended","selectors":{},"measurements":[
+        {"role":"input_audio","unit":"second","quantity":"60","measure":"billed","source":"vendor_reply"},
+        {"role":"input_video","unit":"second","quantity":"30","measure":"billed","source":"vendor_reply"},
+        {"role":"standby","unit":"second","quantity":"30","measure":"billed","source":"vendor_reply"}]});
+    let record = serde_json::from_value(wire).unwrap();
+    let (request, facts) = crate::media::map_record(&record).unwrap().unwrap();
+    let tx = conn.transaction().unwrap();
+    let id = crate::ingest::record_media_event_in_tx(&tx, &request, &facts, 900)
+        .unwrap()
+        .event_id;
+    tx.commit().unwrap();
+    let per_minute = |units| {
+        let mut rate =
+            unit_billing_rate(Some(60), json!({"kind":"none"}), json!({"kind":"none"}));
+        rate["units"] = json!(units);
+        rate
+    };
+    let catalog = client(FakeCatalog::new(BTreeMap::from([
+        ("rate.input_audio.per_second".into(), per_minute(60_000_000)),
+        ("rate.input_video.per_second".into(), per_minute(15_000_000)),
+    ])));
+    reprice_event(&mut conn, &id, &catalog, 1_000, PricingOrigin::PricingPass).unwrap();
+    let rows = conn
+        .prepare(
+            "SELECT role,outcome,charge_nanos,unpriced_reason,
+                    json_extract(catalog_entry,'$.fact_key'),
+                    json_extract(catalog_entry,'$.state')
+             FROM priced_charge ORDER BY role",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "input_audio".into(),
+                "priced".into(),
+                Some(60_000_000),
+                None,
+                Some("rate.input_audio.per_second".into()),
+                None,
+            ),
+            (
+                "input_video".into(),
+                "priced".into(),
+                Some(7_500_000),
+                None,
+                Some("rate.input_video.per_second".into()),
+                None,
+            ),
+            (
+                "standby".into(),
+                "unpriced".into(),
+                None,
+                Some("no_rate".into()),
+                Some("rate.standby.per_second".into()),
+                Some("absent".into()),
+            ),
+        ]
+    );
+}
+
+/// An unknown per-second role is still refused at the catalog boundary.
+#[test]
+fn unknown_sleep_per_second_role_is_still_refused() {
+    assert!(crate::catalog_client::parse_rate_key("rate.sleep.per_second").is_err());
+    let facts = BTreeMap::from([(
+        "rate.sleep.per_second".into(),
+        unit_billing_rate(Some(60), json!({"kind":"none"}), json!({"kind":"none"})),
+    )]);
+    let lookup = client(FakeCatalog::new(facts)).get("provider", "model", 700);
+    assert!(matches!(
+        lookup,
+        Err(crate::catalog_client::CatalogClientError::UnrecognizedRateFact { ref fact_key, .. })
+            if fact_key == "rate.sleep.per_second"
+    ));
 }
 
 /// A text-to-speech job whose vendor bills input characters but reports no

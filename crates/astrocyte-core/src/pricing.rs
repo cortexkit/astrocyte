@@ -1832,6 +1832,8 @@ fn rate_fact_key(role: &str, unit: &str) -> Option<&'static str> {
         "cached_input_video" => Some("rate.cached_input_video"),
         "output_image" => Some("rate.output_image"),
         "output_video" => Some("rate.output_video"),
+        // `standby` is priced only as `rate.standby.per_second`, so it has no
+        // per-million-token key here.
         _ => None,
     }
 }
