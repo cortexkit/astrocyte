@@ -1,0 +1,1 @@
+{"method":"spend.event.ingest","params":{"auth_selection":"apikey:exa","measurements":[{"kind":"billed","quantity_exponent":0,"quantity_units":1,"role":"request","source":"plexus","unit":"request"}],"model":"find-similar","occurred_at_ms":1750000000000,"producer":"plexus","producer_ref":"search-usage-exa-find-similar","provider":"exa"}}

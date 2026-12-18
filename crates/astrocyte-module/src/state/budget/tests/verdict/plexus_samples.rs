@@ -1,6 +1,7 @@
 use super::*;
 use crate::ops::OP_LIMITS_STATUS;
 
+mod search_usage_reports;
 mod session_search;
 mod usage_reports;
 
