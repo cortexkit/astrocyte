@@ -62,8 +62,8 @@ fn plexus_search_usage_report_samples_match_the_published_checksums() {
     assert_eq!(present, expected, "no unlisted file in the sample folder");
 }
 
-/// The vault's answers on the machine the samples mirror. Exa, Brave and
-/// Tavily keys have no vault answer.
+/// The vault's answers as a real Mac's vault published them when these
+/// samples were recorded. Exa, Brave and Tavily keys have no vault answer.
 fn install_vault_answers(state: &SharedState) {
     let answer = |basis, source| VaultBasis {
         basis,
@@ -353,8 +353,9 @@ fn expected(
         charges,
         counted_overall_nanos: counted,
         // Limit totals take a call's sign-in from its resolved credential or
-        // a matched hold, never from `auth_selection` alone. These unheld
-        // frames name only `auth_selection`, so no sign-in limit counts them.
+        // from a budget hold the call was linked to, never from
+        // `auth_selection` alone. These frames carry no budget request id and
+        // name only `auth_selection`, so no sign-in limit counts them.
         counted_sign_in_nanos: 0,
     }
 }

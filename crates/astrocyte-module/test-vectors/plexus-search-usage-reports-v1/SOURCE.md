@@ -1,7 +1,8 @@
 # Service Connections search usage reports
 
-Copied byte for byte from the Plexus pre-tag contract reference
-`plexus-search-usage-reports-v1-pretag`. Upstream regenerates them with the
+Copied byte for byte from a pre-tag set that the Plexus (Service Connections)
+maintainers handed over as `plexus-search-usage-reports-v1-pretag`; it has no
+published location yet. Upstream regenerates them with the
 `search_budget::usage_reports::` conformance test in `crates/plexus-module`
 (see `README.md`). The samples have no upstream tag or commit yet; when Plexus
 tags the set, record the tag and commit here and confirm the bytes still match.
