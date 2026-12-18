@@ -37,9 +37,10 @@ ck upgrade                         # upgrades managed CortexKit components
 No settings file or OS permissions are required. Change usage sources in
 **Spending Tracker** in CortexKit Settings. Fusiform
 is the only peer needed for pricing. Insula, the vault, Colliculus and the
-attribution publishers are optional. To import subscription plan tiers, give
-astrocyte's vault identity (`reserved:astrocyte`) a `list` grant on the
-`llm-provider` category. It does not need permission to read secrets.
+attribution publishers are optional. The module declares `list` access to the
+vault's `llm-provider` and `web-search` categories in its manifest, and the vault
+grants it on registration. That access lets it import subscription plan tiers,
+cost settings and monthly allowances. It never reads secrets.
 
 For a source build, use a current stable Rust toolchain:
 

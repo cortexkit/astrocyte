@@ -55,9 +55,9 @@ label when the Vault knows one and `credential_ref` when it does not. The fee
 share counts the login once even when several streams contributed readings.
 
 The vault reader uses only `credential.list_scoped` and `auth.watch_scoped`
-under the reserved module's `list` grants on the `llm-provider` category or on
-exact credential IDs. It uses only `llm-provider` records and never fetches
-secrets. It lists at startup, after every notice and daily as a backstop.
+under the reserved module's `list` grants on the `llm-provider` and `web-search`
+categories or on exact credential IDs. Plan tiers come only from `llm-provider`
+records, and it never fetches secrets. It lists at startup, after every notice and daily as a backstop.
 `unknown_method` on the watch switches to polling on full ticks only. Network
 work runs outside startup and recording transactions, and a notice's new plan
 applies on the next full tick. The key is exactly `<provider_ids[0]>/<plan_tier>`
