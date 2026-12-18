@@ -6,3 +6,7 @@ crates/*/test-vectors/** -text
 
 # Keep the recorded THALAMUS Pi folder byte-exact even if the generic rules change.
 crates/astrocyte-module/tests/vectors/thalamus-pi-session-folder-v1/** -text
+
+# The doctor helper embeds this file with include_str! and refuses it unless its
+# bytes are canonical, so a CRLF checkout on Windows would break every doctor run.
+crates/astrocyte-module/doctor-manifest.json -text
