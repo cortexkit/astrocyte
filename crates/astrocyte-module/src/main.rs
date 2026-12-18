@@ -49,9 +49,14 @@ use subc_protocol::{
 
 use config::DEFAULT_MODULE_ID;
 
+mod doctor;
 mod fleet_admission;
 
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "doctor") {
+        return Ok(doctor::run(&args.collect::<Vec<_>>()));
+    }
     let process_started_at_ms = now_ms();
     // `--version` answers before logging, the launch nonce or any config is
     // touched. SubC's placement script runs it to warm a freshly placed binary,
@@ -1552,6 +1557,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
         .capabilities(Some(CapabilityDeclarations {
             provides: vec![
                 LOG_READ_WATERMARK_V1.to_string(),
+                "doctor/v1".to_string(),
                 cortexkit_role_budget::CONTRACT.to_string(),
                 cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_CARD_WAIT_CAPABILITY.to_string(),
@@ -3990,6 +3996,7 @@ mod tests {
             wire["capabilities"]["provides"],
             json!([
                 "log-read-watermark/v1",
+                "doctor/v1",
                 "budget/v1",
                 "budget-media/v1",
                 "budget-card-wait/v1",

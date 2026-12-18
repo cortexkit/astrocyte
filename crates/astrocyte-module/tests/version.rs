@@ -122,6 +122,10 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
     assert_eq!(manifest["display_name"], "Spending Tracker");
     assert_eq!(manifest["module_name"], "Astrocyte");
     assert_eq!(manifest["hosts_third_party_code"], false);
+    assert!(manifest["capabilities"]["provides"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("doctor/v1")));
     subc_protocol::manifest::validate_hello_provider_declarations(
         &serde_json::json!({"manifest":&manifest}),
     )

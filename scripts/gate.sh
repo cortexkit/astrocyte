@@ -37,6 +37,13 @@ python3 scripts/check-file-sizes.py --self-test
 python3 scripts/check-file-sizes.py
 step "format"
 scripts/fmt-check.sh
+step "doctor log manifest"
+doctor_manifest_tool=target/astrocyte-tools/bin/cortexkit-log-manifest
+if [ ! -x "$doctor_manifest_tool" ]; then
+  echo 'Install the generator: CARGO_HOME="$PWD/target/scratch/doctor-cargo" cargo install --locked --version "=0.3.1" --root target/astrocyte-tools cortexkit-log-manifest' >&2
+  exit 1
+fi
+"$doctor_manifest_tool" --crate crates/astrocyte-module --check
 step "Linux release glibc floor fixtures"
 python3 scripts/release/test_glibc_floor.py
 

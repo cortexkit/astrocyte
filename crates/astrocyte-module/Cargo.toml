@@ -39,6 +39,7 @@ sha2 = { workspace = true }
 astrocyte-core = { path = "../astrocyte-core" }
 astrocyte-readers = { workspace = true }
 chrono = { workspace = true }
+cortexkit-doctor = { workspace = true }
 cortexkit-log = { workspace = true }
 cortexkit-paths = { workspace = true }
 tracing = { workspace = true }
@@ -89,6 +90,7 @@ libc = "0.2"
 signal-hook = { version = "0.4", default-features = false }
 
 [dev-dependencies]
+cortexkit-doctor-conformance = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 cortexkit-role-media = { workspace = true, features = ["test-vectors"] }
 astrocyte-readers = { workspace = true, features = ["test-support"] }

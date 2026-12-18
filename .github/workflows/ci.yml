@@ -116,6 +116,11 @@ jobs:
       - name: Format check
         run: scripts/fmt-check.sh
 
+      - name: Doctor log manifest is current
+        run: |
+          cargo install --locked --version '=0.3.1' --root target/astrocyte-tools cortexkit-log-manifest
+          target/astrocyte-tools/bin/cortexkit-log-manifest --crate crates/astrocyte-module --check
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

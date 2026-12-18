@@ -34,7 +34,9 @@ subc-client-rs = "=0.49.3"
 subc-config = "=0.2.8"
 subc-jsonc = "=0.1.5"
 
-cortexkit-log = "=0.3.5"
+cortexkit-doctor = "=0.4.2"
+cortexkit-doctor-conformance = "=0.4.2"
+cortexkit-log = "=0.3.7"
 cortexkit-paths = "=0.1.2"
 tracing = "0.1"
 

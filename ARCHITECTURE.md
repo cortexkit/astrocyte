@@ -185,8 +185,8 @@ or handler panic exits 1 so the supervisor restarts the module.
 The daemon owns [Spending Tracker settings](docs/configuration.md). Astrocyte
 starts from the stored generation or defaults without waiting for the daemon
 to deliver settings. It commits changed views live; a refused view leaves the
-current settings intact and degrades health. `ck-astrocyte --check-config <path>`
-validates a settings file offline. The multiplier reads no settings.
+current settings intact and degrades health. The multiplier reads no settings.
+Offline commands include `--check-config` and `doctor`.
 
 ## Served operations
 

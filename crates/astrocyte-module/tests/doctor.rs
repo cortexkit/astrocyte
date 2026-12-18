@@ -1,0 +1,373 @@
+//! Run the real CLI with the same empty environment and XDG roots as `ck doctor`.
+
+mod common;
+
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use astrocyte_core::store::MIGRATIONS;
+use common::{ckdev_binary, entries_under, output_within_guard};
+use cortexkit_doctor::{CheckOutput, EvidenceValue, Finding, FixClass, PathCategory, Severity};
+use cortexkit_doctor_conformance::{Adapter, Outcome};
+use rusqlite::{ffi, Connection};
+
+struct Homes {
+    _root: tempfile::TempDir,
+    data: PathBuf,
+    config: PathBuf,
+}
+
+impl Homes {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        // URI query and fragment characters must stay part of the filename.
+        let data = root.path().join("data # %");
+        let config = root.path().join("config");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&config).unwrap();
+        Self {
+            _root: root,
+            data,
+            config,
+        }
+    }
+
+    fn store(&self) -> PathBuf {
+        store_path(&self.data)
+    }
+
+    fn check(&self, full: bool) -> Vec<Finding> {
+        let mut command = Command::new(ckdev_binary());
+        command
+            .args(["doctor", "check"])
+            .env_clear()
+            .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_CONFIG_HOME", &self.config);
+        if full {
+            command.arg("--full");
+        }
+        command.arg("--json");
+        let output = output_within_guard(&mut command, "ckdev-astrocyte doctor check");
+        assert!(output.status.success(), "{output:?}");
+        CheckOutput::decode(&output.stdout)
+            .unwrap()
+            .findings()
+            .to_vec()
+    }
+}
+
+fn store_path(root: &Path) -> PathBuf {
+    root.join("cortexkit").join("astrocyte").join("store.db")
+}
+
+fn build_version() -> u32 {
+    MIGRATIONS.last().unwrap().version
+}
+
+fn idle_store(path: &Path, version: u32) -> Connection {
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent).unwrap();
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA user_version=9999;
+         CREATE TABLE cortexkit_schema_version (
+           namespace TEXT NOT NULL, version INTEGER NOT NULL, applied_at_unix INTEGER NOT NULL,
+           PRIMARY KEY(namespace, version)
+         );
+         INSERT INTO cortexkit_schema_version VALUES ('other-module', 9999, 0);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cortexkit_schema_version VALUES ('astrocyte', ?1, 0)",
+        [version],
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    conn
+}
+
+fn expect_one<'a>(findings: &'a [Finding], id: &str, severity: Severity) -> &'a Finding {
+    let [finding] = findings else {
+        panic!("expected only {id}; got {findings:?}")
+    };
+    assert_eq!(finding.id().as_str(), id);
+    assert_eq!(finding.severity(), severity);
+    assert_eq!(finding.fix().class(), FixClass::None);
+    assert!(!finding.fix().needs_stop());
+    assert!(finding.fix().plan().is_none());
+    finding
+}
+
+fn evidence<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
+    finding
+        .evidence()
+        .iter()
+        .find(|item| item.name() == name)
+        .unwrap()
+        .value()
+}
+
+fn assert_path(finding: &Finding, name: &str, path: &Path) {
+    let EvidenceValue::Path {
+        category,
+        path: recorded,
+    } = evidence(finding, name)
+    else {
+        panic!("{name} isn't path evidence");
+    };
+    assert_eq!(*category, PathCategory::Data);
+    assert_eq!(Path::new(recorded), path);
+}
+
+#[test]
+fn doctor_missing_store() {
+    let homes = Homes::new();
+    expect_one(&homes.check(false), "state.not_initialized", Severity::Info);
+    assert!(entries_under(&homes.data).is_empty());
+    assert!(entries_under(&homes.config).is_empty());
+}
+
+fn in_use(suffix: &str) {
+    let homes = Homes::new();
+    let path = homes.store();
+    // Neither check may open the store, even though it would be unreadable.
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "not SQLite").unwrap();
+    fs::write(path.with_file_name(format!("store.db{suffix}")), []).unwrap();
+    for full in [false, true] {
+        let findings = homes.check(full);
+        assert_path(
+            expect_one(&findings, "store.in_use", Severity::Info),
+            "path",
+            &path,
+        );
+    }
+}
+
+#[test]
+fn doctor_in_use_with_wal_only() {
+    in_use("-wal");
+}
+
+#[test]
+fn doctor_in_use_with_shm_only() {
+    in_use("-shm");
+}
+
+#[test]
+fn doctor_unreadable_store_without_namespace_row() {
+    let homes = Homes::new();
+    let path = homes.store();
+    let conn = idle_store(&path, build_version());
+    conn.execute(
+        "DELETE FROM cortexkit_schema_version WHERE namespace='astrocyte'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let findings = homes.check(false);
+    let finding = expect_one(&findings, "store.unreadable", Severity::Error);
+    assert_path(finding, "path", &path);
+    assert_eq!(
+        evidence(finding, "sqlite_code"),
+        &EvidenceValue::Code(ffi::SQLITE_DONE.to_string())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_does_not_open_a_store_linked_outside_data_home() {
+    let homes = Homes::new();
+    let outside = homes.config.join("outside.db");
+    drop(idle_store(&outside, build_version() + 1));
+    let path = homes.store();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(outside, &path).unwrap();
+
+    let findings = homes.check(false);
+    let finding = expect_one(&findings, "store.unreadable", Severity::Error);
+    assert_path(finding, "path", &path);
+}
+
+#[test]
+fn doctor_unreadable_invalid_sqlite_store() {
+    let homes = Homes::new();
+    let path = homes.store();
+    drop(idle_store(&path, build_version()));
+    fs::write(&path, [0; 512]).unwrap();
+    let findings = homes.check(false);
+    let finding = expect_one(&findings, "store.unreadable", Severity::Error);
+    assert_path(finding, "path", &path);
+    assert_eq!(
+        evidence(finding, "sqlite_code"),
+        &EvidenceValue::Code(ffi::SQLITE_NOTADB.to_string())
+    );
+}
+
+#[test]
+fn doctor_newer_store() {
+    let homes = Homes::new();
+    let version = build_version() + 1;
+    drop(idle_store(&homes.store(), version));
+    for full in [false, true] {
+        let findings = homes.check(full);
+        let finding = expect_one(&findings, "store.newer_than_program", Severity::Error);
+        assert_eq!(
+            evidence(finding, "store_version"),
+            &EvidenceValue::Version(version.to_string())
+        );
+        assert_eq!(
+            evidence(finding, "program_version"),
+            &EvidenceValue::Version(build_version().to_string())
+        );
+        assert!(finding.summary().contains("ck upgrade"));
+    }
+}
+
+#[test]
+fn doctor_older_store_has_no_findings() {
+    let homes = Homes::new();
+    drop(idle_store(&homes.store(), build_version() - 1));
+    assert!(homes.check(false).is_empty());
+    assert!(homes.check(true).is_empty());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn doctor_wide_permissions_on_store_or_data_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let homes = Homes::new();
+    let store = homes.store();
+    drop(idle_store(&store, build_version()));
+    for (path, wide, tight) in [
+        (&*store, 0o644, 0o600),
+        (store.parent().unwrap(), 0o750, 0o700),
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(wide)).unwrap();
+        let findings = homes.check(false);
+        let finding = expect_one(&findings, "permissions.not_owner_only", Severity::Warning);
+        assert_path(finding, "path", path);
+        assert_eq!(
+            evidence(finding, "mode"),
+            &EvidenceValue::Code(format!("{wide:04o}"))
+        );
+        assert!(finding.summary().contains("ck module restart astrocyte"));
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            wide
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(tight)).unwrap();
+    }
+}
+
+#[test]
+fn doctor_integrity_is_full_only() {
+    let homes = Homes::new();
+    let path = homes.store();
+    let conn = idle_store(&path, build_version());
+    // Mark an existing table strict so quick_check finds its invalid stored type.
+    conn.execute_batch(
+        "CREATE TABLE damaged(n INTEGER);
+         INSERT INTO damaged VALUES ('not an integer');
+         PRAGMA writable_schema=ON;
+         UPDATE sqlite_schema SET sql='CREATE TABLE damaged(n INTEGER) STRICT' WHERE name='damaged';
+         PRAGMA writable_schema=OFF;",
+    )
+    .unwrap();
+    drop(conn);
+
+    assert!(homes.check(false).is_empty());
+    let findings = homes.check(true);
+    let finding = expect_one(&findings, "store.corrupt", Severity::Error);
+    assert_path(finding, "path", &path);
+    assert_eq!(evidence(finding, "problem_count"), &EvidenceValue::Count(1));
+}
+
+fn snapshot(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    entries_under(root)
+        .into_iter()
+        .map(|name| {
+            let path = Path::new(&name);
+            let bytes = path.is_file().then(|| fs::read(path).unwrap());
+            (name, bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn doctor_current_idle_store_is_read_only() {
+    let homes = Homes::new();
+    drop(idle_store(&homes.store(), build_version()));
+    fs::write(homes.config.join("sentinel"), "keep config intact").unwrap();
+    let data = snapshot(&homes.data);
+    let config = snapshot(&homes.config);
+    for full in [false, true] {
+        let findings = homes.check(full);
+        let after = snapshot(&homes.data);
+        assert!(
+            data.keys().eq(after.keys()),
+            "data entries changed: {:?} -> {:?}",
+            data.keys(),
+            after.keys()
+        );
+        for (path, bytes) in after {
+            assert!(data[&path] == bytes, "changed {path}");
+        }
+        assert_eq!(snapshot(&homes.config), config);
+        assert!(findings.is_empty(), "current idle store: {findings:?}");
+    }
+}
+
+struct DoctorAdapter(PathBuf);
+
+impl Adapter for DoctorAdapter {
+    fn program(&self) -> &Path {
+        &self.0
+    }
+
+    fn seed(&mut self, data: &Path, config: &Path) -> io::Result<()> {
+        drop(idle_store(&store_path(data), build_version() + 1));
+        fs::write(config.join("sentinel"), "keep config intact")
+    }
+
+    fn non_prompting(&self) -> bool {
+        cfg!(all(feature = "test-support", debug_assertions))
+    }
+}
+
+#[test]
+fn doctor_conformance() {
+    let rules = cortexkit_doctor_conformance::run(&mut DoctorAdapter(ckdev_binary()));
+    for name in [
+        "output.valid",
+        "check.read_only",
+        "check.full",
+        "manifest.valid",
+        "manifest.digest",
+        "cli.help",
+    ] {
+        assert!(
+            rules.iter().any(|rule| rule.name == name),
+            "missing rule {name}"
+        );
+    }
+    for rule in rules {
+        let expected = if rule.name.starts_with("fix.") {
+            matches!(rule.outcome, Outcome::Skipped { .. })
+        } else {
+            matches!(rule.outcome, Outcome::Passed)
+        };
+        assert!(expected, "{}: {:?}", rule.name, rule.outcome);
+    }
+}
