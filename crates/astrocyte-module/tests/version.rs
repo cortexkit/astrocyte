@@ -132,7 +132,15 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
     .unwrap();
     assert_eq!(
         manifest["provider_declarations"],
-        serde_json::json!({"callosum": {
+        serde_json::json!({
+            "claustrum": {
+                "v": 1,
+                "grants": [
+                    {"category": "llm-provider", "operation": "list"},
+                    {"category": "web-search", "operation": "list"}
+                ]
+            },
+            "callosum": {
             "version": 1,
             "phone_operations": [
                 {"surface": "management", "name": "usage.cache.sessions", "audience": ["app"]},

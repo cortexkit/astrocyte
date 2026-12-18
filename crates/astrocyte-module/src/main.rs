@@ -1474,8 +1474,22 @@ fn manifest(module_id: &str) -> ModuleManifest {
         .expect("chart-line is a valid Lucide icon name")
         // Astrocyte reads the logs and databases of the tools it tracks without loading their code.
         .hosts_third_party_code(false)
+        // The `claustrum` entry asks the vault for `list` grants on the model and
+        // search sign-in categories, which it applies when this first-party
+        // module registers, so no one has to grant them by hand. The Tracker
+        // reads those sign-ins' metadata (plans, cost settings, allowances, never
+        // key material) to price usage and apply monthly allowances. The vault
+        // skips a grant with any field besides `category` and `operation`.
         .provider_declarations(Some(
-            serde_json::from_value(json!({"callosum": {
+            serde_json::from_value(json!({
+            "claustrum": {
+                "v": 1,
+                "grants": [
+                    {"category": "llm-provider", "operation": "list"},
+                    {"category": "web-search", "operation": "list"}
+                ]
+            },
+            "callosum": {
                 "version": 1,
                 "phone_operations": [
                     {"surface": "management", "name": ops::OP_CACHE_SESSIONS, "audience": ["app"]},
@@ -1503,7 +1517,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                      "title": "Run updates", "description": "Watch for changes to runs and their costs."}
                 ]
             }}))
-            .expect("Callosum provider declarations are an object of objects"),
+            .expect("provider declarations are an object of objects"),
         ))
         .role_declarations(fleet_admission::peer_sharing_declaration())
         .trust_tier(Some(TrustTier::FirstParty))
@@ -3983,6 +3997,23 @@ mod tests {
             *concurrency,
             Concurrency::ModuleManaged,
             "a serial surface cannot have its watch relayed to phones"
+        );
+    }
+
+    /// The vault applies a first-party module's declared grants when it
+    /// registers. It skips a grant carrying any field besides `category` and
+    /// `operation`, and rejects the whole entry unless `v` is 1, so the entry
+    /// must have exactly these members: list access to model and search
+    /// sign-ins.
+    #[test]
+    fn manifest_declares_exactly_the_vault_list_grants() {
+        let wire = serde_json::to_value(manifest("astrocyte")).unwrap();
+        assert_eq!(
+            wire["provider_declarations"]["claustrum"],
+            json!({"v":1,"grants":[
+                {"category":"llm-provider","operation":"list"},
+                {"category":"web-search","operation":"list"}
+            ]})
         );
     }
 

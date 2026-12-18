@@ -2135,8 +2135,13 @@ module's daemon-validated identity after HELLO. If Fusiform is not reachable,
 events wait for pricing; if insula is not reachable, capacity remains advisory.
 
 Claustrum uses the module's daemon connection and launch identity, as colliculus
-does, under `reserved:astrocyte`'s `list` grants on the `llm-provider` category or
-on exact credential IDs. Astrocyte uses only `llm-provider` records. No `read`
+does, under `reserved:astrocyte`'s `list` grants on the `llm-provider` and
+`web-search` categories or on exact credential IDs. The manifest declares both
+category grants to the vault as `provider_declarations.claustrum`, exactly
+`{"v":1,"grants":[{"category":"llm-provider","operation":"list"},{"category":"web-search","operation":"list"}]}`,
+and the vault applies them when the module registers, so a new install needs
+no hand-made grant. Subscription plan tiers come only from `llm-provider`
+records; charge bases and allowances come from every listed record. No `read`
 grant or `credential.get_scoped` call is needed. The published
 `cortexkit-claustrum-client` 0.9.0 decoder and watch types validate replies;
 Astrocyte's SDK consumer connections use the serving connection's claim when
