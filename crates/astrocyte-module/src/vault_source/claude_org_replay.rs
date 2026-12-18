@@ -251,7 +251,7 @@ fn publish_list_rate(state: &SharedState, value: Value) {
         .unwrap();
 }
 
-fn refresh_report_valuation(state: &SharedState) {
+pub(super) fn refresh_report_valuation(state: &SharedState) {
     use astrocyte_core::report::{valuation::ValuationMaintenance, SummaryMaintenance};
 
     let mut summaries = SummaryMaintenance::default();

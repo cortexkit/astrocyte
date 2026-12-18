@@ -1502,15 +1502,17 @@ mod tests {
     fn report_fleet_part_keeps_unfiltered_readiness_shadowed_records_and_hand_history() {
         let mut conn = conn();
         conn.execute("INSERT INTO account_subscription(account_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms,effective_to_ms) VALUES('login','vendor','plan',20,'USD',0,'month',?1,NULL),('old','other','plan',20,'USD',0,'month',0,1)", [DAY_MS]).unwrap();
-        conn.execute("INSERT INTO credential_subscription(credential_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms,effective_to_ms,operator,account_alias_at_open) VALUES('login-key','vendor','plan',20,'USD',0,'month',?1,?2,'vault','login'),('login-key','vendor','future',50,'USD',0,'month',?2,NULL,'vault','login')", params![DAY_MS, 3 * DAY_MS]).unwrap();
+        conn.execute("INSERT INTO credential_subscription(credential_ref,provider,plan_name,recurring_cost_minor,currency,amount_exponent,period,effective_from_ms,effective_to_ms,operator,account_alias_at_open) VALUES('login-key','vendor','plan',20,'USD',0,'month',?1,?2,'vault','login:org'),('login-key','vendor','future',50,'USD',0,'month',?2,NULL,'vault','login:org')", params![DAY_MS, 3 * DAY_MS]).unwrap();
+        // A Claude-shaped sign-in: the account `login:org` has the person
+        // alias `login`, which carries the hand plan.
         let tx = conn.transaction().unwrap();
         crate::vault_plan::append_in_tx(
             &tx,
             &crate::vault_plan::VaultPlan {
                 credential_id: "login-key".into(),
                 provider: Some("vendor".into()),
-                account_id: Some("login".into()),
-                person_id: Some("alias".into()),
+                account_id: Some("login:org".into()),
+                person_id: Some("login".into()),
                 plan_tier: Some("plan".into()),
                 plan_key: Some("vendor/plan".into()),
                 source: "operator".into(),
@@ -1548,8 +1550,8 @@ mod tests {
             .find(|r| matches!(r.source, PlanSource::Vault))
             .unwrap();
         assert_eq!(vault.effective_from_ms, DAY_MS);
-        assert_eq!(vault.key.plan_account.as_deref(), Some("login"));
-        assert_eq!(vault.aliases.as_deref(), Some(&[String::from("alias")][..]));
+        assert_eq!(vault.key.plan_account.as_deref(), Some("login:org"));
+        assert_eq!(vault.aliases.as_deref(), Some(&[String::from("login")][..]));
 
         req.from_ms = None;
         req.to_ms = None;

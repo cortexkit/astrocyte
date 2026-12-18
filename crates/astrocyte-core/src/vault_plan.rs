@@ -12,7 +12,7 @@ use crate::subscription::{
 pub const VAULT_OPERATOR: &str = "vault";
 
 mod aliases;
-pub(crate) use aliases::VaultAliases;
+pub(crate) use aliases::{person_alias_sql, VaultAliases};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Diagnostics {

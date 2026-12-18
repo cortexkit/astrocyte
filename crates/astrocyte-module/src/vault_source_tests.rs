@@ -9,6 +9,8 @@ use subc_transport::{connection_file, read_frame, write_frame};
 mod allowance_tests;
 #[path = "vault_source/charge_basis_tests.rs"]
 mod charge_basis_tests;
+#[path = "vault_source/chatgpt_workspace_replay.rs"]
+mod chatgpt_workspace_replay;
 #[path = "vault_source/claude_org_replay.rs"]
 mod claude_org_replay;
 

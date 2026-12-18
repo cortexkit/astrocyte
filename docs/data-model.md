@@ -571,7 +571,12 @@ choose which plan covers a call. A hand plan in force on the event's account win
 If there is no exact account
 plan, a hand plan on another account wins over a Vault plan when a history row
 for the event's paying credential names one ID as its `account_id` and the other
-as its `person_id`. Successive accounts on a credential do not establish this
+as its `person_id`, and the account ID is exactly the person ID followed by a
+colon and a non-empty rest. A Claude account ID has that shape because it names
+the person within an organization. A ChatGPT account ID names a shared workspace
+that several people can sign in to, so its `person_id` is recorded but never
+makes the workspace and a seat aliases of each other. Successive accounts on a
+credential do not establish this
 link on their own. Of multiple matching alias hand plans, the latest start wins,
 then the smallest account ID. The paying credential is `resolved_credential`
 when recorded and `auth_selection` otherwise.

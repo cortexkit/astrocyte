@@ -231,11 +231,15 @@ impl<'a> SqlPlanLookup<'a> {
     }
 }
 
-const HAND_ALIASES: &str = "SELECT person_id FROM vault_plan_history
-    WHERE credential_id=?1 AND account_id=?2 AND person_id IS NOT NULL AND person_id<>'' AND person_id<>?2
-    UNION
-    SELECT account_id FROM vault_plan_history
-    WHERE credential_id=?1 AND person_id=?2 AND account_id IS NOT NULL AND account_id<>'' AND account_id<>?2";
+/// Accounts the payer's history names as the same sign-in as `?2`, under the
+/// shape rule `person_alias_sql!` explains (a Claude person and its account,
+/// never a ChatGPT workspace and one of its seats).
+const HAND_ALIASES: &str = concat!(
+    "SELECT person_id FROM vault_plan_history WHERE credential_id=?1 AND account_id=?2 AND ",
+    crate::vault_plan::person_alias_sql!(),
+    " UNION SELECT account_id FROM vault_plan_history WHERE credential_id=?1 AND person_id=?2 AND ",
+    crate::vault_plan::person_alias_sql!()
+);
 
 pub(crate) fn hand_plan_for_credential(
     conn: &Connection,

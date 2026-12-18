@@ -2435,18 +2435,22 @@ mod tests {
 
     #[test]
     fn alias_hand_plan_matches_the_payer_and_agrees_with_coverage_backfill() {
+        // Aliases follow the Claude ID shape: an account ID is its person ID,
+        // a colon and an organization. `p:new` has the person alias `p` and is
+        // itself the person of `p:new:alpha` and `p:new:beta`, so both query
+        // directions and the tie between equal starts are exercised.
         let mut conn = conn();
         conn.execute_batch(
             "INSERT INTO account_subscription VALUES
-            ('old','provider-a','early',20000,'USD',2,'month',5,NULL,NULL),
-            ('alpha','provider-a','winner',20000,'USD',2,'month',10,NULL,NULL),
-            ('beta','provider-a','tie',20000,'USD',2,'month',10,NULL,NULL);",
+            ('p','provider-a','early',20000,'USD',2,'month',5,NULL,NULL),
+            ('p:new:alpha','provider-a','winner',20000,'USD',2,'month',10,NULL,NULL),
+            ('p:new:beta','provider-a','tie',20000,'USD',2,'month',10,NULL,NULL);",
         )
         .unwrap();
         for (event, account, auth, resolved) in [
-            ("alias-only", "new", "other", Some("login")),
-            ("different-login", "different-new", "other", None),
-            ("wrong-payer", "new", "login", Some("other")),
+            ("alias-only", "p:new", "other", Some("login")),
+            ("different-login", "different:new", "other", None),
+            ("wrong-payer", "p:new", "login", Some("other")),
         ] {
             record_credential_event(&conn, event, 150, Some(account), Some(auth), resolved);
             assert_eq!(
@@ -2458,30 +2462,30 @@ mod tests {
             "INSERT INTO vault_plan_history (
             credential_id,provider,account_id,person_id,source,effective_from_ms,observed_at_ms
           ) VALUES
-            ('login','provider-a','new','old','vault',50,50),
-            ('login','provider-a','new','beta','vault',60,60),
-            ('login','provider-a','alpha','new','vault',70,70),
-            ('other','provider-a','different-new','different-old','vault',50,50);",
+            ('login','provider-a','p:new','p','vault',50,50),
+            ('login','provider-a','p:new:beta','p:new','vault',60,60),
+            ('login','provider-a','p:new:alpha','p:new','vault',70,70),
+            ('other','provider-a','different:new','different','vault',50,50);",
         )
         .unwrap();
-        let hand = covering_plan(&conn, "provider-a", Some("new"), Some("login"), 150)
+        let hand = covering_plan(&conn, "provider-a", Some("p:new"), Some("login"), 150)
             .unwrap()
             .unwrap();
         assert_eq!(
             (hand.0, hand.1.account_ref.as_str()),
-            (PlanLedger::Account, "alpha")
+            (PlanLedger::Account, "p:new:alpha")
         );
         assert!(covering_plan(
             &conn,
             "provider-a",
-            Some("different-new"),
+            Some("different:new"),
             Some("other"),
             150
         )
         .unwrap()
         .is_none());
         assert!(
-            covering_plan(&conn, "provider-a", Some("new"), Some("other"), 150)
+            covering_plan(&conn, "provider-a", Some("p:new"), Some("other"), 150)
                 .unwrap()
                 .is_none()
         );
@@ -2495,7 +2499,7 @@ mod tests {
         );
         set_credential_plan(&mut conn, "login", 100);
         assert_eq!(
-            covering_plan(&conn, "provider-a", Some("new"), Some("login"), 150).unwrap(),
+            covering_plan(&conn, "provider-a", Some("p:new"), Some("login"), 150).unwrap(),
             Some(hand)
         );
     }
