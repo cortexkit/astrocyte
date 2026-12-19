@@ -606,6 +606,43 @@ fn media_ill_typed_record_is_set_aside_with_siblings_and_ack() {
     assert_eq!(peer.calls("usage.ack")[0]["params"]["through_seq"], 3);
 }
 
+/// A GPT-Live call's record carries camera seconds as `caller_reported`, a
+/// source added in media contract 0.2.2. The reader must decode and record
+/// it: setting it aside would move the cursor past the call and lose it.
+#[test]
+fn media_gpt_live_caller_reported_record_is_recorded_not_set_aside() {
+    let state = test_state();
+    let gpt_live = json!({"seq":1,"record":{"record_id":"gpt-live","principal":"person-a","call_id":"call-1","provider":"openai","model":"gpt-live-1.2","charge_basis":"vendor","auth_method":"api_key","started_at_ms":1,"finished_at_ms":2,"status":"ended","selectors":{},"measurements":[
+        {"role":"input_audio","unit":"second","quantity":"60","measure":"billed","source":"vendor_reply"},
+        {"role":"input_video","unit":"second","quantity":"30","measure":"billed","source":"caller_reported"},
+        {"role":"standby","unit":"second","quantity":"30","measure":"billed","source":"vendor_reply"}]}});
+    let peer = Peer::start(fixed_page(vec![gpt_live, vendor_entry(2)]));
+    tick(&state, &peer.source());
+    assert_eq!(count(&state, "set_aside_record"), 0);
+    assert_eq!(count(&state, "usage_event"), 2);
+    assert_eq!(
+        count(
+            &state,
+            "measurement m JOIN usage_event e USING(event_key)
+             WHERE e.producer_ref='gpt-live'"
+        ),
+        3
+    );
+    assert_eq!(
+        count(
+            &state,
+            "measurement m JOIN usage_event e USING(event_key)
+             WHERE e.producer_ref='gpt-live' AND m.role='input_video'
+               AND m.kind='billed' AND m.source='caller_reported'
+               AND m.quantity_units=30 AND m.quantity_exponent=0"
+        ),
+        1
+    );
+    assert_eq!(cursor(&state).as_deref(), Some("2"));
+    assert_eq!(peer.calls("usage.ack")[0]["params"]["through_seq"], 2);
+    assert_eq!(state.producer_degraded_reason(SOURCE_KEY), None);
+}
+
 #[test]
 fn media_failed_commit_acks_nothing_and_retries_the_page() {
     let state = test_state();
@@ -1127,7 +1164,8 @@ fn media_incomplete_is_immutable_and_prices_only_reported_counts() {
     use serde_json::value::RawValue;
     use std::collections::BTreeMap;
 
-    // Pin the bytes bundled in cortexkit-role-media 0.2.1 to its published SHA256SUMS.
+    // Pin the bytes bundled in cortexkit-role-media 0.2.1 to its published
+    // SHA256SUMS; 0.2.2 ships both files unchanged.
     let vector = |name, digest| {
         let text = cortexkit_role_media::vectors::file(name).unwrap();
         assert_eq!(format!("{:x}", Sha256::digest(text)), digest, "{name}");

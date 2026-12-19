@@ -1089,3 +1089,237 @@ fn character_record_never_prices_at_utf8_byte_rate() {
     assert_eq!(entry["fact_key"], "rate.input.per_character");
     assert_eq!(entry["state"], "absent");
 }
+
+/// A GPT-Live call record as Voice and Media writes it: vendor-reported audio
+/// and standby seconds, plus the camera seconds the phone measured, which the
+/// vendor never reports and so arrive as `caller_reported`.
+fn gpt_live_record(id: &str, measurements: Value, incomplete: bool) -> Value {
+    let mut wire = json!({"record_id":id,"principal":"person-a","call_id":"call-1","provider":"openai","model":"gpt-live-1.2","charge_basis":"vendor","auth_method":"api_key","started_at_ms":700,"finished_at_ms":800,"status":"ended","selectors":{},"measurements":measurements});
+    if incomplete {
+        wire["incomplete"] = json!(true);
+    }
+    wire
+}
+
+/// Model Catalog's served GPT-Live rates: $0.05 a minute of audio, $0.02 a
+/// minute of camera on top of the audio, and $0.02 a minute of standby.
+fn gpt_live_catalog() -> CatalogClient {
+    let per_minute = |units| {
+        let mut rate =
+            unit_billing_rate(Some(60), json!({"kind":"none"}), json!({"kind":"none"}));
+        rate["units"] = json!(units);
+        rate
+    };
+    // The fake serves its facts under one model key; serve them as Model
+    // Catalog does, under the record's provider and model.
+    let catalog = FakeCatalog::new(BTreeMap::new());
+    catalog.response.lock().unwrap().models = BTreeMap::from([(
+        "openai/gpt-live-1.2".into(),
+        BTreeMap::from([
+            ("rate.input_audio.per_second".into(), per_minute(50_000_000)),
+            ("rate.input_video.per_second".into(), per_minute(20_000_000)),
+            ("rate.standby.per_second".into(), per_minute(20_000_000)),
+        ]),
+    )]);
+    client(catalog)
+}
+
+fn record_gpt_live(conn: &mut Connection, wire: Value) -> String {
+    let record = serde_json::from_value(wire).unwrap();
+    let (request, facts) = crate::media::map_record(&record).unwrap().unwrap();
+    let tx = conn.transaction().unwrap();
+    let outcome = crate::ingest::record_media_event_in_tx(&tx, &request, &facts, 900).unwrap();
+    assert_eq!(
+        outcome.disposition,
+        crate::ingest::RecordDisposition::Recorded
+    );
+    tx.commit().unwrap();
+    outcome.event_id
+}
+
+/// `(role, kind, source)` of every stored measurement, by role.
+fn stored_sources(conn: &Connection) -> Vec<(String, String, String)> {
+    conn.prepare("SELECT role,kind,source FROM measurement ORDER BY role")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// `(role, charge_nanos, fact_key)` of every priced charge, by role.
+fn priced_by_key(conn: &Connection) -> Vec<(String, Option<i64>, String)> {
+    conn.prepare(
+        "SELECT role,charge_nanos,json_extract(catalog_entry,'$.fact_key')
+         FROM priced_charge ORDER BY role",
+    )
+    .unwrap()
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+/// Camera seconds measured by the phone (`caller_reported`, added in media
+/// contract 0.2.2) are stored with that source unchanged and price from
+/// `rate.input_video.per_second`, beside the audio and standby charges from
+/// their own keys.
+#[test]
+fn media_gpt_live_caller_reported_camera_seconds_record_and_price() {
+    let mut conn = conn();
+    let id = record_gpt_live(
+        &mut conn,
+        gpt_live_record(
+            "gpt-live",
+            json!([
+                {"role":"input_audio","unit":"second","quantity":"60","measure":"billed","source":"vendor_reply"},
+                {"role":"input_video","unit":"second","quantity":"30","measure":"billed","source":"caller_reported"},
+                {"role":"standby","unit":"second","quantity":"30","measure":"billed","source":"vendor_reply"}
+            ]),
+            false,
+        ),
+    );
+    assert_eq!(
+        stored_sources(&conn),
+        vec![
+            ("input_audio".into(), "billed".into(), "vendor_reply".into()),
+            ("input_video".into(), "billed".into(), "caller_reported".into()),
+            ("standby".into(), "billed".into(), "vendor_reply".into()),
+        ]
+    );
+    reprice_event(
+        &mut conn,
+        &id,
+        &gpt_live_catalog(),
+        1_000,
+        PricingOrigin::PricingPass,
+    )
+    .unwrap();
+    assert_eq!(
+        priced_by_key(&conn),
+        vec![
+            (
+                "input_audio".into(),
+                Some(50_000_000),
+                "rate.input_audio.per_second".into()
+            ),
+            (
+                "input_video".into(),
+                Some(10_000_000),
+                "rate.input_video.per_second".into()
+            ),
+            (
+                "standby".into(),
+                Some(10_000_000),
+                "rate.standby.per_second".into()
+            ),
+        ]
+    );
+    let explained = crate::report::explain_charge(
+        &conn,
+        &crate::report::ChargeExplainRequest { event_id: id },
+    )
+    .unwrap();
+    assert!(!explained.event.incomplete);
+    let video = explained
+        .measurements
+        .iter()
+        .find(|explained| explained.measurement.role == "input_video")
+        .unwrap();
+    assert_eq!(video.measurement.source, "caller_reported");
+    assert_eq!(video.charges[0].charge_nanos, Some(10_000_000));
+}
+
+/// Without the phone's camera time the call's record has no `input_video`
+/// and says `incomplete: true`. It still records, its audio and standby
+/// price, and the incomplete mark stays in the stored media facts and the
+/// charge explanation.
+#[test]
+fn media_gpt_live_without_camera_time_records_incomplete_and_prices_audio() {
+    let mut conn = conn();
+    let id = record_gpt_live(
+        &mut conn,
+        gpt_live_record(
+            "gpt-live-no-video",
+            json!([
+                {"role":"input_audio","unit":"second","quantity":"60","measure":"billed","source":"vendor_reply"},
+                {"role":"standby","unit":"second","quantity":"30","measure":"billed","source":"vendor_reply"}
+            ]),
+            true,
+        ),
+    );
+    reprice_event(
+        &mut conn,
+        &id,
+        &gpt_live_catalog(),
+        1_000,
+        PricingOrigin::PricingPass,
+    )
+    .unwrap();
+    assert_eq!(
+        priced_by_key(&conn),
+        vec![
+            (
+                "input_audio".into(),
+                Some(50_000_000),
+                "rate.input_audio.per_second".into()
+            ),
+            (
+                "standby".into(),
+                Some(10_000_000),
+                "rate.standby.per_second".into()
+            ),
+        ]
+    );
+    let facts: String = conn
+        .query_row("SELECT media_facts FROM usage_event", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&facts).unwrap()["incomplete"], true);
+    let explained = crate::report::explain_charge(
+        &conn,
+        &crate::report::ChargeExplainRequest { event_id: id },
+    )
+    .unwrap();
+    assert!(explained.event.incomplete);
+}
+
+/// The contract also allows `caller_reported` as an observed reading. It is
+/// stored as observed with its source and is never charged.
+#[test]
+fn media_observed_caller_reported_seconds_are_stored_and_never_charged() {
+    let mut conn = conn();
+    let id = record_gpt_live(
+        &mut conn,
+        gpt_live_record(
+            "gpt-live-observed",
+            json!([
+                {"role":"input_video","unit":"second","quantity":"30","measure":"observed","source":"caller_reported"}
+            ]),
+            false,
+        ),
+    );
+    assert_eq!(
+        stored_sources(&conn),
+        vec![(
+            "input_video".into(),
+            "observed".into(),
+            "caller_reported".into()
+        )]
+    );
+    assert!(matches!(
+        reprice_event(
+            &mut conn,
+            &id,
+            &gpt_live_catalog(),
+            1_000,
+            PricingOrigin::PricingPass
+        ),
+        Err(PricingError::Refused(PricingRefusal::NoMeasurementsToPrice))
+    ));
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM priced_charge", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
