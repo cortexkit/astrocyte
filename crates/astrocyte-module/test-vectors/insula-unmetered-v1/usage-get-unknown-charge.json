@@ -1,0 +1,1 @@
+{"completeProviders":["antigravity"],"result":[{"provider":"antigravity","apiProvider":"google","account":"member@example.com","credentialRef":"antigravity:google:example","source":"vault","fetchedAt":"2026-12-19T16:00:00.000000000+00:00","usage":{"unmeteredPools":[{"id":"gemini","title":"Gemini Models","charge":"future_kind"}]}}]}

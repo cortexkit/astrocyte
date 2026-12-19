@@ -136,7 +136,7 @@ impl QtaClient {
     }
 }
 
-fn decode_usage_response(body: &[u8]) -> Result<CapacitySnapshot, String> {
+pub(crate) fn decode_usage_response(body: &[u8]) -> Result<CapacitySnapshot, String> {
     let envelope: Value =
         serde_json::from_slice(body).map_err(|error| format!("undecodable response: {error}"))?;
     let object = envelope

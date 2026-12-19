@@ -127,6 +127,17 @@ pub struct CapacityProviderReading {
     pub fetched_at: Option<String>,
 }
 
+/// A serving entry that reported no usage window at all, for example an
+/// account whose provider does not meter usage. It stores no reading and no
+/// observation, but it shows that the read worked and that the response listed
+/// the entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowlessEntry {
+    pub provider: String,
+    /// `None` for an entry without account identity.
+    pub account_ref: Option<String>,
+}
+
 /// One well-formed response. The `complete_providers` set applies only to this
 /// snapshot transaction and is not persisted for use by later responses.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +145,10 @@ pub struct CapacitySnapshot {
     pub windows: Vec<CapacityWindow>,
     pub observations: Vec<CapacityObservation>,
     pub provider_readings: Vec<CapacityProviderReading>,
+    /// Serving entries without windows. They never survive window retirement,
+    /// because they carry no observation, so an account that stops reporting
+    /// windows loses its old ones when its provider is complete.
+    pub windowless_entries: Vec<WindowlessEntry>,
     pub complete_providers: Option<std::collections::BTreeSet<String>>,
     pub degraded_entries: u64,
 }
@@ -434,14 +449,29 @@ fn apply_readings_in_tx(
         }
     }
 
+    // A serving entry without windows stores nothing, yet the read worked. In a
+    // full response it therefore counts as a success, so a response in which
+    // every account is unmetered keeps capacity fresh.
+    let windowless = !snapshot.windowless_entries.is_empty();
+    let succeeded = has_usable || (retire_accounts && windowless);
+    // An event for one windowless account says nothing about any other account,
+    // so it records only the attempt and keeps the success time, degraded count
+    // and detail left by earlier reads.
+    let attempt_only = !succeeded && windowless && degraded_entries == 0;
     let detail = if degraded_entries > 0 {
         Some(format!("{degraded_entries} degraded capacity entries"))
-    } else if has_usable {
+    } else if succeeded {
         None
     } else {
         Some("capacity response contained no usable windows".to_string())
     };
-    match (runtime_variant.as_str(), has_usable) {
+    match (runtime_variant.as_str(), succeeded) {
+        ("configured_unavailable" | "active", false) if attempt_only => {
+            tx.execute(
+                "UPDATE capacity_runtime SET last_attempt_ms=?1 WHERE id=1",
+                params![now_ms],
+            )?;
+        }
         ("configured_unavailable", true) | ("active", true) => {
             tx.execute(
                 "UPDATE capacity_runtime SET runtime_variant='active', last_attempt_ms=?1,
@@ -760,6 +790,7 @@ mod tests {
             windows,
             observations,
             provider_readings: Vec::new(),
+            windowless_entries: Vec::new(),
             complete_providers: complete_providers.map(|providers| {
                 providers
                     .iter()
@@ -897,6 +928,7 @@ mod tests {
                     fetched_at: None,
                 }],
                 provider_readings: Vec::new(),
+                windowless_entries: Vec::new(),
                 complete_providers: Some(BTreeSet::from(["codex".to_string()])),
                 degraded_entries: 1,
             },
@@ -952,6 +984,7 @@ mod tests {
                 windows: Vec::new(),
                 observations: vec![degraded],
                 provider_readings: Vec::new(),
+                windowless_entries: Vec::new(),
                 complete_providers: Some(BTreeSet::from(["codex".to_string()])),
                 degraded_entries: 1,
             },
@@ -1003,6 +1036,7 @@ mod tests {
                 windows: Vec::new(),
                 observations: Vec::new(),
                 provider_readings: vec![reading],
+                windowless_entries: Vec::new(),
                 complete_providers: None,
                 degraded_entries: 0,
             },
@@ -1015,6 +1049,7 @@ mod tests {
                 windows: Vec::new(),
                 observations: Vec::new(),
                 provider_readings: Vec::new(),
+                windowless_entries: Vec::new(),
                 complete_providers: Some(BTreeSet::from(["codex".to_string()])),
                 degraded_entries: 0,
             },
@@ -1071,6 +1106,7 @@ mod tests {
                     fetched_at: None,
                 }],
                 provider_readings: Vec::new(),
+                windowless_entries: Vec::new(),
                 complete_providers: None,
                 degraded_entries: 1,
             },
@@ -1360,6 +1396,7 @@ mod tests {
                 windows: Vec::new(),
                 observations: Vec::new(),
                 provider_readings: vec![reading],
+                windowless_entries: Vec::new(),
                 complete_providers: None,
                 degraded_entries: 0,
             },

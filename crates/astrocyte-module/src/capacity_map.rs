@@ -26,7 +26,7 @@ pub fn map_usage_array(
     entries: &[ProviderUsage],
     complete_providers: Option<std::collections::BTreeSet<String>>,
 ) -> Result<CapacitySnapshot, String> {
-    use astrocyte_core::capacity::{CapacityObservation, CapacityProviderReading};
+    use astrocyte_core::capacity::{CapacityObservation, CapacityProviderReading, WindowlessEntry};
     use std::collections::{BTreeMap, BTreeSet};
 
     // The checks below prove each accepted value fits SQLite's signed integer.
@@ -54,6 +54,7 @@ pub fn map_usage_array(
     let mut windows = Vec::new();
     let mut observations = Vec::new();
     let mut provider_readings = Vec::new();
+    let mut windowless_entries = Vec::new();
     let mut account_pool_counts = BTreeMap::<(String, String, String), usize>::new();
     let mut invalid_account_pools = BTreeMap::<(String, String, String), &str>::new();
     // This is the number of degraded labeled accounts, not failed credentials. Degraded entries
@@ -117,6 +118,15 @@ pub fn map_usage_array(
             return Err("capacity entry has empty credential identity".into());
         }
         let entry_window_start = windows.len();
+        // Whether the entry reported any window at all, valid or not. An entry
+        // whose windows all fail validation is unusable, not windowless.
+        let reports_window = usage.primary.is_some()
+            || usage.secondary.is_some()
+            || usage.tertiary.is_some()
+            || usage
+                .extra_rate_windows
+                .as_ref()
+                .is_some_and(|extras| extras.iter().any(|extra| extra.window.is_some()));
 
         let mut push = |pool_key: String,
                         slot_kind: &str,
@@ -275,6 +285,12 @@ pub fn map_usage_array(
                 });
             }
         }
+        if !reports_window {
+            windowless_entries.push(WindowlessEntry {
+                provider: entry.provider.clone(),
+                account_ref: account_ref.map(str::to_owned),
+            });
+        }
     }
 
     let mut duplicate_accounts = BTreeMap::<(String, String), BTreeMap<String, usize>>::new();
@@ -368,6 +384,7 @@ pub fn map_usage_array(
         windows,
         observations,
         provider_readings,
+        windowless_entries,
         complete_providers,
         degraded_entries,
     })

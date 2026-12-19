@@ -428,11 +428,18 @@ impl Cursors {
         let Some(complete) = &snapshot.complete_providers else {
             return;
         };
-        let retained: std::collections::HashSet<_> = snapshot
-            .observations
-            .iter()
-            .map(|row| (row.provider.as_str(), row.account_ref.as_str()))
-            .collect();
+        // An account the response listed without windows (for example one whose
+        // provider does not meter usage) is still current, so its cursor stays
+        // and its next in-sequence event does not force another full read.
+        let retained: std::collections::HashSet<_> =
+            snapshot
+                .observations
+                .iter()
+                .map(|row| (row.provider.as_str(), row.account_ref.as_str()))
+                .chain(snapshot.windowless_entries.iter().filter_map(|entry| {
+                    Some((entry.provider.as_str(), entry.account_ref.as_deref()?))
+                }))
+                .collect();
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -757,6 +764,10 @@ async fn run_session(
 pub(crate) mod tests;
 
 #[cfg(test)]
+#[path = "quota_unmetered_tests.rs"]
+mod unmetered_tests;
+
+#[cfg(test)]
 #[test]
 fn a_slow_quota_batch_does_not_make_an_attached_reader_fall_back_to_polling() {
     use astrocyte_core::capacity::CapacityFreshness;
@@ -769,6 +780,7 @@ fn a_slow_quota_batch_does_not_make_an_attached_reader_fall_back_to_polling() {
         windows: Vec::new(),
         observations: Vec::new(),
         provider_readings: Vec::new(),
+        windowless_entries: Vec::new(),
         complete_providers: None,
         degraded_entries: 0,
     };

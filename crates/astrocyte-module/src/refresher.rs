@@ -2210,6 +2210,7 @@ mod loop_tests {
                 }],
                 observations: Vec::new(),
                 provider_readings: Vec::new(),
+                windowless_entries: Vec::new(),
                 complete_providers: None,
                 degraded_entries: 0,
             })
