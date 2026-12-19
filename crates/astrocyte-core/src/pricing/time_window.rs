@@ -179,6 +179,14 @@ pub(super) fn is_exact_multiple(base: &Amount, window: &Amount, multiplier: Rati
 /// is never refused `rate_time_banded` again (see `CATALOG_COVERAGE_GAPS`), so
 /// once repriced it no longer matches. Events already queued, undated events
 /// and events of unknown charge basis are left alone.
+///
+/// Plan-covered events are left alone too. Excluding them lets the
+/// provider-first partial index `usage_event_statement_match` (whose filter is
+/// `charge_basis <> 'subscription_included'`) drive the scan: without it the
+/// query reads every call in the store under the writer lock (about 5 s on a
+/// 6-million-call store, against 0.1 s with the index). A plan-covered call
+/// carries no money, and no such call held a time-band refusal when the
+/// windows were first served.
 pub fn enqueue_rescheduled_in_tx(
     conn: &Connection,
     provider: &str,
@@ -198,6 +206,7 @@ pub fn enqueue_rescheduled_in_tx(
          SELECT event.event_key FROM usage_event event
          WHERE event.provider = ?1
            AND event.charge_basis <> 'unknown'
+           AND event.charge_basis <> 'subscription_included'
            AND event.occurred_at_ms IS NOT NULL
            AND EXISTS (
                SELECT 1 FROM json_each(?2) era
