@@ -230,3 +230,70 @@ pub fn enqueue_rescheduled_in_tx(
         params![provider, ranges, limit],
     )
 }
+
+/// Put back in the pricing queue, for each provider whose calls can be refused
+/// `rate_time_banded`, the newest of its events whose current charge head on
+/// some measurement is still that refusal. Returns how many were queued.
+///
+/// This starts the catch-up that [`enqueue_rescheduled_in_tx`] carries on.
+/// That catch-up runs only after a pricing read of the provider serves its
+/// window definitions, and only a queued event of the provider causes such a
+/// read. Without this seed, refused calls wait for the provider's next new
+/// call, which never comes on a computer that no longer uses the provider.
+/// Queueing one refused event makes the next pass read the catalog at its
+/// instant. The newest is chosen so that the read falls inside the latest
+/// definition's period of force. If the reply serves the provider's
+/// definitions, the catch-up queues the other refused calls they cover. If it
+/// serves none, the event is refused again and nothing else happens.
+///
+/// The candidate providers come from `CATALOG_COVERAGE_GAPS`, not from the
+/// stored refusals: that list is the only place that refuses a call
+/// `rate_time_banded`, and no index finds the providers holding such
+/// refusals without reading every charge. A future second producer of the
+/// refusal must add its provider to that list too.
+///
+/// Each pick reads only the provider's own calls, through the provider-first
+/// partial index `usage_event_statement_match`, which needs the
+/// `charge_basis <> 'subscription_included'` condition to apply (see
+/// [`enqueue_rescheduled_in_tx`]). An event already queued is left as it is:
+/// the queue prices it anyway.
+pub fn enqueue_time_band_seed_in_tx(conn: &Connection) -> rusqlite::Result<usize> {
+    let mut statement = conn.prepare_cached(TIME_BAND_SEED_SQL)?;
+    let mut queued = 0;
+    for (provider, _, _, effective_from_ms) in super::CATALOG_COVERAGE_GAPS
+        .iter()
+        .filter(|(_, reason, _, _)| matches!(reason, super::UnpricedReason::RateTimeBanded))
+    {
+        queued += statement.execute(params![provider, effective_from_ms])?;
+    }
+    Ok(queued)
+}
+
+/// The pick of [`enqueue_time_band_seed_in_tx`] for one provider (`?1`), from
+/// the instant its gap takes effect (`?2`).
+///
+/// `INDEXED BY` holds the plan on the provider index. The time indexes
+/// (`usage_event_summary_time` on `occurred_at_ms, event_key`, say) match the
+/// `ORDER BY` and would spare the sort, so the planner may prefer one of them.
+/// That plan walks every call in the store from the newest down until it meets
+/// a refused call of the provider: nearly all of them on a computer where the
+/// provider was last used long ago. Pinned to the provider index, the pick
+/// reads only the provider's calls, and if the index is ever dropped or
+/// renamed the statement fails rather than silently reading every call.
+pub(super) const TIME_BAND_SEED_SQL: &str = "INSERT OR IGNORE INTO pricing_pending (event_key)
+     SELECT event.event_key FROM usage_event event INDEXED BY usage_event_statement_match
+     WHERE event.provider = ?1
+       AND event.charge_basis <> 'unknown'
+       AND event.charge_basis <> 'subscription_included'
+       AND event.occurred_at_ms >= ?2
+       AND EXISTS (
+           SELECT 1 FROM priced_charge charge
+           WHERE charge.event_key = event.event_key
+             AND charge.outcome = 'unpriced'
+             AND charge.unpriced_reason = 'rate_time_banded'
+             AND NOT EXISTS (
+                 SELECT 1 FROM priced_charge child WHERE child.supersedes = charge.charge_key
+             )
+       )
+     ORDER BY event.occurred_at_ms DESC, event.event_key DESC
+     LIMIT 1";

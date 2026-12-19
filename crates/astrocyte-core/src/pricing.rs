@@ -26,7 +26,7 @@ use crate::money::{round_nano_num, MoneyError, NUMERATOR_SCALE};
 
 mod time_window;
 
-pub use time_window::{enqueue_rescheduled_in_tx, ScheduledEra};
+pub use time_window::{enqueue_rescheduled_in_tx, enqueue_time_band_seed_in_tx, ScheduledEra};
 use time_window::{ActiveWindow, WindowAt};
 
 /// Token rates quote nanodollars per million (10^6) tokens. This

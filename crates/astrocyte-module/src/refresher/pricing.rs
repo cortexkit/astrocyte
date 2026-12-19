@@ -145,6 +145,10 @@ pub(crate) struct PricingWalk {
     /// starts it over.
     rescheduled_drained:
         std::collections::HashMap<String, Vec<astrocyte_core::pricing::ScheduledEra>>,
+    /// The rates version (`rate_cache_state.catalog_version`) at which the
+    /// `rate_time_banded` catch-up was last seeded; `None` until the first
+    /// seed after start. See [`seed_time_band_catch_up`].
+    time_band_seeded_version: Option<i64>,
 }
 
 /// The coverage backfill's position, carried across refresher ticks.
@@ -192,6 +196,7 @@ impl PricingWalk {
             backfill: BackfillSweep::default(),
             backfill_first_next: false,
             rescheduled_drained: std::collections::HashMap::new(),
+            time_band_seeded_version: None,
         }
     }
 
@@ -257,6 +262,9 @@ pub(crate) struct PricingPass {
     /// Calls refused `rate_time_banded` that this pass put back in the queue
     /// because a served window definition now covers them.
     pub(crate) rescheduled: usize,
+    /// Calls refused `rate_time_banded` that this pass queued to start the
+    /// catch-up after start or a change of the rates version.
+    pub(crate) time_band_seeded: usize,
 }
 
 /// An event's reprice plan and its resolution, both produced with no
@@ -552,6 +560,9 @@ fn run_pricing_walk_with_clock(
     let mut failures = Vec::new();
     let mut failed = HashSet::new();
     let mut attempted = HashSet::new();
+    if catalog.is_some() && !stop.load(Ordering::Relaxed) {
+        seed_time_band_catch_up(state, walk, &mut pass, &mut failures);
+    }
 
     // Keyset pagination: each group starts after the last id of the one
     // before, so an event that stays queued because it failed is not read
@@ -686,6 +697,50 @@ fn run_pricing_walk_with_clock(
         requeue_rescheduled(state, walk, &scheduled_eras, &mut pass, &mut failures);
     }
     finish_pricing_pass(pass, failures)
+}
+
+/// Once after start, and again whenever the rates version the rate cache is
+/// keyed on moves, queue the newest call of each provider still refused
+/// `rate_time_banded` (see `enqueue_time_band_seed_in_tx`). Its pricing read
+/// brings the provider's window definitions to the pass, and
+/// [`requeue_rescheduled`] then queues the other refused calls they cover, so
+/// the catch-up does not wait for a new call of the provider. If the catalog
+/// still serves no definition, that one call is refused again, once per
+/// version. A failed seed is retried on the next pass.
+fn seed_time_band_catch_up(
+    state: &SharedState,
+    walk: &mut PricingWalk,
+    pass: &mut PricingPass,
+    failures: &mut Vec<String>,
+) {
+    let version = match state.with_conn(|conn| {
+        conn.query_row(
+            "SELECT catalog_version FROM rate_cache_state WHERE id=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|error| format!("read the rates version: {error}"))
+    }) {
+        Ok(version) => version,
+        Err(error) => {
+            failures.push(error);
+            return;
+        }
+    };
+    if walk.time_band_seeded_version == Some(version) {
+        return;
+    }
+    match state.ordered_write(|tx| {
+        let queued = astrocyte_core::pricing::enqueue_time_band_seed_in_tx(tx)
+            .map_err(|error| format!("queue a call refused rate_time_banded: {error}"))?;
+        Ok((queued, queued != 0))
+    }) {
+        Ok(queued) => {
+            pass.time_band_seeded += queued;
+            walk.time_band_seeded_version = Some(version);
+        }
+        Err(error) => failures.push(error),
+    }
 }
 
 /// Put back in the queue, up to the walk's bound, calls refused

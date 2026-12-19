@@ -535,6 +535,58 @@ fn the_rescheduled_catch_up_queues_at_most_its_bound() {
     assert_eq!(queued_event_ids(&conn).len(), 3);
 }
 
+/// The time-band seed queues only the newest DeepSeek call still refused
+/// `rate_time_banded`, none once that call is queued, and none once no
+/// refusal is left; it reads the provider's calls through the provider-first
+/// index, never every call or charge in the store.
+#[test]
+fn the_time_band_seed_queues_the_newest_refused_call_through_the_provider_index() {
+    let mut conn = conn();
+    assert_eq!(enqueue_time_band_seed_in_tx(&conn).unwrap(), 0);
+    let mut refused = Vec::new();
+    for (index, day) in [1, 3, 2].into_iter().enumerate() {
+        let (event_id, _) = price_window_call(
+            &mut conn,
+            &format!("old-{index}"),
+            DEEPSEEK_FLASH,
+            september(day, 2),
+            served_reply("deepseek-before-first-schedule.json"),
+        );
+        refused.push(event_id);
+    }
+    // A call before the gap keeps its base-rate head and is never a pick.
+    price_window_call(
+        &mut conn,
+        "before",
+        DEEPSEEK_FLASH,
+        CATALOG_COVERAGE_GAPS[0].3 - 1,
+        served_reply("deepseek-before-first-schedule.json"),
+    );
+    assert!(queued_event_ids(&conn).is_empty());
+
+    assert_eq!(enqueue_time_band_seed_in_tx(&conn).unwrap(), 1);
+    assert_eq!(queued_event_ids(&conn), vec![refused[1].clone()]);
+    // The newest refused call is already queued: nothing more is added.
+    assert_eq!(enqueue_time_band_seed_in_tx(&conn).unwrap(), 0);
+    assert_eq!(queued_event_ids(&conn), vec![refused[1].clone()]);
+
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", time_window::TIME_BAND_SEED_SQL))
+        .unwrap()
+        .query_map(params!["deepseek", CATALOG_COVERAGE_GAPS[0].3], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    println!("time-band seed plan:\n{}", plan.join("\n"));
+    assert!(
+        plan.iter().any(|step| step.starts_with("SEARCH event USING INDEX usage_event_statement_match (provider=?)")),
+        "{plan:#?}"
+    );
+    assert!(!plan.iter().any(|step| step.starts_with("SCAN")), "{plan:#?}");
+}
+
 /// An edit to a served `deepseek/deepseek-flash` row.
 type RowEdit = fn(&mut BTreeMap<String, Value>);
 
