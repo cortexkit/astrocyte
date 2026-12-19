@@ -18,11 +18,12 @@ pub(crate) struct TestBus {
 
 impl TestBus {
     pub(crate) async fn start(state: &SharedState) -> Option<Self> {
-        let server = NatsServer::start()?;
+        let mut server = NatsServer::start()?;
         let names = AccountNames::derive("astrocyte_test").unwrap();
         // Only a hang bound: nats-server with JetStream has taken over 5 s to
         // accept connections under the full Windows suite. A ready server
         // connects at once, so this costs nothing when it starts quickly.
+        // A server that has exited fails the start at once with its log.
         let connection = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Ok(connection) = NatsConnection::connect(
@@ -34,6 +35,7 @@ impl TestBus {
                 {
                     break connection;
                 }
+                server.panic_if_exited("while the test bus was connecting");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

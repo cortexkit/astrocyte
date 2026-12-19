@@ -575,9 +575,14 @@ fn quota_refused_consumer_identity_keeps_polling_and_does_not_fail_the_module() 
 
 pub(crate) struct NatsServer {
     child: std::process::Child,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
     pub(crate) url: String,
 }
+
+/// How long a started nats-server may take to write its ports file. Only a
+/// hang bound: nats-server with JetStream has taken over 5 s to start under the
+/// full Windows suite, and a server that starts quickly costs nothing extra.
+const NATS_READY_DEADLINE: Duration = Duration::from_secs(30);
 
 impl NatsServer {
     pub(crate) fn stop(&mut self) {
@@ -588,6 +593,15 @@ impl NatsServer {
         Self::start_with_config("")
     }
 
+    /// Starts nats-server on a client port the server picks itself (`-p -1`)
+    /// and reads the real client URL from the ports file it writes once its
+    /// listener is bound. Choosing a free port in the test and handing it over
+    /// would leave a gap in which another test's server, or any process, could
+    /// take that port first.
+    ///
+    /// Command-line flags override the config file in nats-server, so a
+    /// `port` or `listen` set in `config` is ignored: the client always binds
+    /// a random port on 127.0.0.1, and `url` is whatever the server reports.
     pub(crate) fn start_with_config(config: &str) -> Option<Self> {
         let version = match std::process::Command::new("nats-server")
             .arg("--version")
@@ -606,17 +620,14 @@ impl NatsServer {
         };
         assert!(version.status.success());
         eprintln!("{}", String::from_utf8_lossy(&version.stdout).trim());
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let directory = tempfile::tempdir().unwrap();
         let config_path = directory.path().join("server.conf");
         std::fs::write(&config_path, config).unwrap();
         let stderr = std::fs::File::create(directory.path().join("server.log")).unwrap();
         let child = std::process::Command::new("nats-server")
-            .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
+            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+            .arg(directory.path())
+            .arg("--ports_file_dir")
             .arg(directory.path())
             .arg("-c")
             .arg(config_path)
@@ -624,11 +635,74 @@ impl NatsServer {
             .stderr(stderr)
             .spawn()
             .unwrap();
-        Some(Self {
+        let mut server = Self {
             child,
-            _directory: directory,
-            url: format!("nats://127.0.0.1:{port}"),
-        })
+            directory,
+            url: String::new(),
+        };
+        // A panic below drops `server`, which kills the child.
+        server.url = server.wait_for_client_url();
+        Some(server)
+    }
+
+    fn wait_for_client_url(&mut self) -> String {
+        let deadline = std::time::Instant::now() + NATS_READY_DEADLINE;
+        loop {
+            self.panic_if_exited("before writing its ports file");
+            if let Some(url) = self.ports_file_url() {
+                return url;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nats-server wrote no ports file within {NATS_READY_DEADLINE:?}; server.log tail:\n{}",
+                self.log_tail()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Reads the client URL from `<executable name>_<pid>.ports`, a JSON
+    /// object whose `nats` member lists client URLs. Matching on the pid alone
+    /// keeps this independent of the executable name, which carries `.exe` on
+    /// some Windows launches. Returns `None` until the file exists and parses:
+    /// nats-server writes it in place, so an early read can see half of it.
+    fn ports_file_url(&self) -> Option<String> {
+        let suffix = format!("_{}.ports", self.child.id());
+        let path = std::fs::read_dir(self.directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(&suffix))
+            })?;
+        let ports: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        ports["nats"]
+            .as_array()?
+            .iter()
+            .find_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+    }
+
+    /// Panics with the server's log tail if nats-server has already exited, so
+    /// a server that failed to start is reported at once with its own reason
+    /// instead of as a connect loop running out of time.
+    pub(crate) fn panic_if_exited(&mut self, context: &str) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            panic!(
+                "nats-server exited ({status}) {context}; server.log tail:\n{}",
+                self.log_tail()
+            );
+        }
+    }
+
+    fn log_tail(&self) -> String {
+        let log = std::fs::read(self.directory.path().join("server.log")).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(20)..].join("\n")
     }
 }
 
@@ -637,6 +711,45 @@ impl Drop for NatsServer {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn quota_nats_concurrent_servers_get_distinct_connectable_urls() {
+    const SERVERS: usize = 16;
+    // Every server stays up until all are checked, so two servers sharing a
+    // port would show as a duplicate URL or as a failed start.
+    let servers: Vec<NatsServer> = std::thread::scope(|scope| {
+        let starts: Vec<_> = (0..SERVERS)
+            .map(|_| scope.spawn(NatsServer::start))
+            .collect();
+        starts
+            .into_iter()
+            .filter_map(|start| start.join().unwrap())
+            .collect()
+    });
+    if servers.is_empty() {
+        return;
+    }
+    assert_eq!(servers.len(), SERVERS);
+    let urls: std::collections::HashSet<&str> =
+        servers.iter().map(|server| server.url.as_str()).collect();
+    assert_eq!(urls.len(), SERVERS, "duplicate client URLs: {urls:?}");
+    let server_ids: std::collections::HashSet<String> = runtime().block_on(async {
+        let mut server_ids = std::collections::HashSet::new();
+        for server in &servers {
+            // The ports file is written once the listener is bound, so the
+            // first attempt must succeed; no retry loop.
+            let client = tokio::time::timeout(Duration::from_secs(10), async_nats::connect(&server.url))
+                .await
+                .unwrap_or_else(|_| panic!("connect to {} timed out", server.url))
+                .unwrap_or_else(|error| panic!("connect to {}: {error}", server.url));
+            server_ids.insert(client.server_info().server_id);
+        }
+        server_ids
+    });
+    // Distinct server ids show that every URL reaches a separate running
+    // server rather than one that another start already owns.
+    assert_eq!(server_ids.len(), SERVERS, "URLs reached shared servers");
 }
 
 #[test]
