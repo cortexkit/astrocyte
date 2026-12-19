@@ -677,8 +677,7 @@ impl NatsServer {
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.ends_with(&suffix))
             })?;
-        let ports: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let ports: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         ports["nats"]
             .as_array()?
             .iter()
@@ -739,10 +738,11 @@ fn quota_nats_concurrent_servers_get_distinct_connectable_urls() {
         for server in &servers {
             // The ports file is written once the listener is bound, so the
             // first attempt must succeed; no retry loop.
-            let client = tokio::time::timeout(Duration::from_secs(10), async_nats::connect(&server.url))
-                .await
-                .unwrap_or_else(|_| panic!("connect to {} timed out", server.url))
-                .unwrap_or_else(|error| panic!("connect to {}: {error}", server.url));
+            let client =
+                tokio::time::timeout(Duration::from_secs(10), async_nats::connect(&server.url))
+                    .await
+                    .unwrap_or_else(|_| panic!("connect to {} timed out", server.url))
+                    .unwrap_or_else(|error| panic!("connect to {}: {error}", server.url));
             server_ids.insert(client.server_info().server_id);
         }
         server_ids
