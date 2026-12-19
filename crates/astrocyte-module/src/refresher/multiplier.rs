@@ -2079,6 +2079,7 @@ mod multiplier_stage_tests {
                 billing_rules: vec![],
                 login_methods: vec![],
                 speed_twins: vec![],
+                time_windows: vec![],
             })
         }
     }

@@ -4015,6 +4015,7 @@ mod tests {
                     billing_rules: vec![],
                     login_methods: vec![],
                     speed_twins: vec![],
+                    time_windows: vec![],
                 })
             }
         }
@@ -4236,6 +4237,7 @@ mod tests {
                     billing_rules: vec![],
                     login_methods: vec![],
                     speed_twins: vec![],
+                    time_windows: vec![],
                 })
             }
         }
@@ -4348,6 +4350,7 @@ mod tests {
                 billing_rules: vec![],
                 login_methods: vec![],
                 speed_twins: vec![],
+                time_windows: vec![],
             })
         }
     }
@@ -4407,6 +4410,7 @@ mod tests {
             billing_rules: vec![],
             login_methods: vec![],
             speed_twins: vec![],
+            time_windows: vec![],
         }
     }
 
@@ -4655,6 +4659,7 @@ mod tests {
                 billing_rules: vec![],
                 login_methods: vec![],
                 speed_twins: vec![],
+                time_windows: vec![],
             })
         }
     }

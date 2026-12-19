@@ -97,6 +97,7 @@ impl CatalogConnection for VectorCatalog {
             billing_rules: vec![],
             login_methods: vec![],
             speed_twins: vec![],
+            time_windows: vec![],
         })
     }
 }

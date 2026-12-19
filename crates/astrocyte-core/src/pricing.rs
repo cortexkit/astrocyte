@@ -24,6 +24,11 @@ use crate::fact::ChargeBasis;
 use crate::ingest::INCLUSIVE_OUTPUT_SOURCE;
 use crate::money::{round_nano_num, MoneyError, NUMERATOR_SCALE};
 
+mod time_window;
+
+pub use time_window::{enqueue_rescheduled_in_tx, ScheduledEra};
+use time_window::{ActiveWindow, WindowAt};
+
 /// Token rates quote nanodollars per million (10^6) tokens. This
 /// exponent is distinct from NUMERATOR_SCALE, the millionths-of-a-nanodollar
 /// scale `money` uses to round stored amounts.
@@ -71,9 +76,15 @@ pub enum UnpricedReason {
 /// The first version of this guard stored "fusiform does not serve the
 /// time-band selector" — a sentence about another module frozen in my source,
 /// which goes stale silently the day they serve it and which I am not
-/// positioned to re-check. What is checkable here is what the payload carries:
-/// models.dev publishes no band, validity or effective-window field anywhere,
-/// so no reader of that catalog can attribute a rate to a band.
+/// positioned to re-check. What is checkable here is what the payload carries,
+/// so the gap is decided from the reply to the call's own dated read: a reply
+/// whose `time_windows` hold a definition of the provider's windows in force
+/// at the call's instant states the band, and the call is priced by it (see
+/// `time_window`). Only a call that no served definition covers is refused,
+/// which needs the catalog reply before the gap is decided. The entry is
+/// obsolete once the catalog serves a definition covering every instant from
+/// its effective date on; until then a reply without one (a producer older
+/// than fusiform-protocol 0.107, say) still leaves the band unknown.
 ///
 /// The reason travels WITH the provider rather than being assumed from the
 /// list's existence: a second entry whose gap is a different axis must not be
@@ -91,9 +102,9 @@ pub enum UnpricedReason {
 const CATALOG_COVERAGE_GAPS: &[(&str, UnpricedReason, &str, i64)] = &[(
     "deepseek",
     UnpricedReason::RateTimeBanded,
-    "no band, validity or effective-window field in the catalog payload, so a \
-     served per-million-token rate cannot be attributed to the UTC band that \
-     selects it",
+    "no `time_windows` definition in the catalog reply in force at the call's \
+     instant, so a served per-million-token rate cannot be attributed to the \
+     UTC band that selects it",
     // DeepSeek's peak/off-peak rates take effect at 2026-08-16 16:00 UTC:
     // https://api-docs.deepseek.com/news/news260813
     1_786_896_000_000,
@@ -403,6 +414,9 @@ pub struct ResolvedReprice {
     pricing_generation: u64,
     charge_basis: ChargeBasis,
     measurements: Vec<ResolvedMeasurement>,
+    /// The price window definitions the pricing read served, as periods of
+    /// force; empty when no catalog read was made.
+    scheduled_eras: Vec<ScheduledEra>,
 }
 
 impl ResolvedReprice {
@@ -412,7 +426,16 @@ impl ResolvedReprice {
             pricing_generation: plan.pricing_generation,
             charge_basis: plan.charge_basis,
             measurements,
+            scheduled_eras: Vec::new(),
         }
+    }
+
+    /// The periods of force of every price window definition the event's
+    /// catalog read served. The pricing pass uses them to put back in the
+    /// queue older calls refused before a definition covered them; see
+    /// [`enqueue_rescheduled_in_tx`].
+    pub fn scheduled_eras(&self) -> &[ScheduledEra] {
+        &self.scheduled_eras
     }
 }
 
@@ -664,87 +687,33 @@ fn resolve_reprice_with_catalog(
             ));
         }
     };
-    if let Some((_, reason, _missing_axis, _effective_from_ms)) =
-        CATALOG_COVERAGE_GAPS
-            .iter()
-            .find(|(gap_provider, _, _, effective_from_ms)| {
-                *gap_provider == provider && occurred_at_ms >= *effective_from_ms
-            })
-    {
-        // No catalog_entry: nothing was served. This refusal precedes the
-        // lookup entirely, so there are no bytes to record, and the column
-        // holds what a catalog sent. The first version wrote a synthesised
-        // object there and it is the only unpriced reason in production that
-        // does — 80 rows against 197,000 that correctly hold NULL — which made
-        // a local opinion indistinguishable from a producer's payload for
-        // anyone reading the column. The reason enum carries what the row
-        // needs; the missing axis is for the reader of this file.
-        //
-        // The gap covers only token-priced measurements. An event with none
-        // falls through to the ordinary lookup below; an event with only
-        // token measurements is refused whole, without catalog IO.
-        if plan
-            .targets
-            .iter()
-            .all(|measurement| billed_per_million_tokens(&measurement.unit))
-        {
-            return Ok(unpriced_all(plan, *reason, None, None, None));
-        }
-        if plan
-            .targets
-            .iter()
-            .any(|measurement| billed_per_million_tokens(&measurement.unit))
-        {
-            // A mixed event: price the other measurements as a plan of their
-            // own. That plan holds no token measurement, so this gap no
-            // longer applies to it and it passes every check above again;
-            // it keeps `all_measurements`, so a context tier still sees the
-            // whole prompt.
-            let mut unbanded = plan.clone();
-            unbanded
-                .targets
-                .retain(|measurement| !billed_per_million_tokens(&measurement.unit));
-            let mut looked_up = resolve_reprice_with_catalog(&unbanded, catalog)?
-                .measurements
-                .into_iter();
-            // Reassemble in the plan's order, which the commit checks.
-            let measurements = plan
-                .targets
-                .iter()
-                .map(|measurement| {
-                    if billed_per_million_tokens(&measurement.unit) {
-                        Some(ResolvedMeasurement {
-                            role: measurement.role.clone(),
-                            unit: measurement.unit.clone(),
-                            supersedes: head_id(measurement),
-                            decision: ChargeDecision::Unpriced {
-                                reason: *reason,
-                                catalog_source: None,
-                                resolved_at_ms: None,
-                                catalog_entry: None,
-                            },
-                        })
-                    } else {
-                        looked_up.next()
-                    }
-                })
-                .collect::<Option<Vec<_>>>()
-                .ok_or(PricingError::Refused(PricingRefusal::Malformed))?;
-            return Ok(ResolvedReprice::for_plan(plan, measurements));
-        }
-    }
+    let gap = CATALOG_COVERAGE_GAPS
+        .iter()
+        .find(|(gap_provider, _, _, effective_from_ms)| {
+            *gap_provider == provider && occurred_at_ms >= *effective_from_ms
+        })
+        .map(|(_, reason, _missing_axis, _)| *reason);
     let Some(catalog) = catalog else {
-        return Ok(unpriced_all(
-            plan,
-            UnpricedReason::CatalogUnconfigured,
-            None,
-            None,
-            None,
-        ));
+        // With no catalog there is no reply that could state the band, so a
+        // gap's token measurements keep its refusal.
+        let unconfigured = |rest: &RepricePlan| {
+            Ok(unpriced_all(
+                rest,
+                UnpricedReason::CatalogUnconfigured,
+                None,
+                None,
+                None,
+            ))
+        };
+        return match gap {
+            Some(reason) => refuse_banded_tokens(plan, reason, unconfigured),
+            None => unconfigured(plan),
+        };
     };
-    match catalog.get_for_pricing(provider, model, occurred_at_ms)? {
+    let read = catalog.get_for_pricing(provider, model, occurred_at_ms)?;
+    let lookup = |rest: &RepricePlan, window: &WindowAt| match &read.lookup {
         CatalogLookup::PreHistory { .. } => Ok(unpriced_all(
-            plan,
+            rest,
             UnpricedReason::CatalogPreHistory,
             None,
             None,
@@ -753,14 +722,95 @@ fn resolve_reprice_with_catalog(
         // The catalog looked and has no row for the model. Nothing was served,
         // so no source, instant or entry is recorded, as for pre-history.
         CatalogLookup::NoCoverage => Ok(unpriced_all(
-            plan,
+            rest,
             UnpricedReason::NoCatalogCoverage,
             None,
             None,
             None,
         )),
-        CatalogLookup::Resolved(snapshot) => resolve_catalog_snapshot(plan, &snapshot),
+        CatalogLookup::Resolved(snapshot) => resolve_catalog_snapshot(rest, snapshot, window),
+    };
+    let mut resolved = match gap
+        .filter(|_| !time_window::provider_scheduled(&read.time_windows, provider, occurred_at_ms))
+    {
+        Some(reason) => {
+            refuse_banded_tokens(plan, reason, |rest| lookup(rest, &WindowAt::Unscheduled))?
+        }
+        None => lookup(
+            plan,
+            &time_window::window_at(&read.time_windows, provider, model, occurred_at_ms),
+        )?,
+    };
+    resolved.scheduled_eras = time_window::scheduled_eras(&read.time_windows);
+    Ok(resolved)
+}
+
+/// Refuse a coverage gap's token measurements with its `reason`, and resolve
+/// the event's other measurements with `rest` as a plan of their own.
+///
+/// No catalog_entry on the refused rows: the reply served nothing that prices
+/// them, and the column holds what a catalog sent. The first version wrote a
+/// synthesised object there and it is the only unpriced reason in production
+/// that does — 80 rows against 197,000 that correctly hold NULL — which made a
+/// local opinion indistinguishable from a producer's payload for anyone
+/// reading the column. The reason enum carries what the row needs; the missing
+/// axis is for the reader of `CATALOG_COVERAGE_GAPS`. The refused rows carry
+/// no catalog source or instant either, as before the refusal followed a read.
+///
+/// The gap covers only token-priced measurements. An event with none is
+/// resolved whole by `rest`; an event with only token measurements is refused
+/// whole.
+fn refuse_banded_tokens(
+    plan: &RepricePlan,
+    reason: UnpricedReason,
+    rest: impl FnOnce(&RepricePlan) -> Result<ResolvedReprice, PricingError>,
+) -> Result<ResolvedReprice, PricingError> {
+    let banded = |measurement: &MeasurementPlan| billed_per_million_tokens(&measurement.unit);
+    if plan.targets.iter().all(banded) {
+        return Ok(unpriced_all(plan, reason, None, None, None));
     }
+    if !plan.targets.iter().any(banded) {
+        return rest(plan);
+    }
+    // A mixed event: resolve the other measurements as a plan of their own.
+    // It keeps `all_measurements`, so a context tier still sees the whole
+    // prompt, and it is checked for quantities as a whole plan would be.
+    let mut unbanded = plan.clone();
+    unbanded.targets.retain(|measurement| !banded(measurement));
+    let looked_up = if unbanded
+        .targets
+        .iter()
+        .all(|measurement| measurement.quantity_units.is_none())
+    {
+        unpriced_all(&unbanded, UnpricedReason::MissingQuantity, None, None, None)
+    } else {
+        rest(&unbanded)?
+    };
+    let mut looked_up = looked_up.measurements.into_iter();
+    // Reassemble in the plan's order, which the commit checks.
+    let measurements = plan
+        .targets
+        .iter()
+        .map(|measurement| {
+            if banded(measurement) {
+                Some(ResolvedMeasurement {
+                    role: measurement.role.clone(),
+                    unit: measurement.unit.clone(),
+                    supersedes: head_id(measurement),
+                    decision: ChargeDecision::Unpriced {
+                        reason,
+                        catalog_source: None,
+                        resolved_at_ms: None,
+                        catalog_entry: None,
+                    },
+                })
+            } else {
+                looked_up.next()
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(PricingError::Refused(PricingRefusal::Malformed))?;
+    Ok(ResolvedReprice::for_plan(plan, measurements))
 }
 
 /// Subscription coverage resolves its effective plan in a separate read phase,
@@ -1181,6 +1231,7 @@ pub fn reconcile_pending_range_in_tx(
 fn resolve_catalog_snapshot(
     plan: &RepricePlan,
     snapshot: &CatalogSnapshot,
+    window: &WindowAt,
 ) -> Result<ResolvedReprice, PricingError> {
     // Tier refusals leave `catalog_entry` NULL. That column holds
     // only what the catalog sent, as on a priced row; an object built here
@@ -1239,11 +1290,19 @@ fn resolve_catalog_snapshot(
     let mut measurements = Vec::with_capacity(plan.targets.len());
     for measurement in &plan.targets {
         let mode = plan.mode.as_deref();
+        // Only token rates have windows; a rate per request, second or other
+        // unit prices the same at every hour.
+        let token_rate = billed_per_million_tokens(&measurement.unit);
+        let active = match window {
+            WindowAt::Inside(active) if token_rate => Some(active),
+            _ => None,
+        };
+        let window_name = active.map(|active| active.name.as_str());
         let rate_role = match measurement.role.as_str() {
             "reasoning"
                 if reasoning_rule
                     && measurement.unit == "token"
-                    && !has_selected_variant(snapshot, measurement, mode) =>
+                    && !has_selected_variant(snapshot, measurement, mode, window_name) =>
             {
                 "output"
             }
@@ -1251,7 +1310,7 @@ fn resolve_catalog_snapshot(
             "cache_write"
                 if cache_write_rule
                     && measurement.unit == "token"
-                    && !has_selected_variant(snapshot, measurement, mode) =>
+                    && !has_selected_variant(snapshot, measurement, mode, window_name) =>
             {
                 "input"
             }
@@ -1264,11 +1323,20 @@ fn resolve_catalog_snapshot(
                 resolved_at_ms: Some(snapshot.resolved_at_ms),
                 catalog_entry: None,
             },
+            // The served definitions do not say whether the base or a window
+            // rate applies, so neither is picked.
+            Some(_) if token_rate && *window == WindowAt::Undecidable => ChargeDecision::Unpriced {
+                reason: UnpricedReason::RateUncertain,
+                catalog_source: Some(snapshot.source.clone()),
+                resolved_at_ms: Some(snapshot.resolved_at_ms),
+                catalog_entry: None,
+            },
             Some((quantity_units, quantity_exponent)) => resolve_measurement(
                 snapshot,
                 measurement,
                 rate_role,
                 mode,
+                active,
                 quantity_units,
                 quantity_exponent,
             )?,
@@ -1288,8 +1356,10 @@ fn has_selected_variant(
     snapshot: &CatalogSnapshot,
     measurement: &MeasurementPlan,
     mode: Option<&str>,
+    window: Option<&str>,
 ) -> bool {
-    let Some(key) = measurement_rate_key(snapshot, measurement, &measurement.role, mode) else {
+    let Some(key) = measurement_rate_key(snapshot, measurement, &measurement.role, mode, window)
+    else {
         // An ambiguous selection is a refusal, not an absent price.
         return true;
     };
@@ -1354,13 +1424,23 @@ pub(crate) fn measurement_list_numerator(
         Some(target)
             if unit == "token"
                 && snapshot.has_base_billing_rule(role)
-                && !has_selected_variant(snapshot, &measurement, mode) =>
+                && !has_selected_variant(snapshot, &measurement, mode, None) =>
         {
             target
         }
         _ => role,
     };
-    match resolve_measurement(snapshot, &measurement, rate_role, mode, units, exponent) {
+    // Valuation does not place calls in price windows; it values every call
+    // at the base rate, as before windows were served.
+    match resolve_measurement(
+        snapshot,
+        &measurement,
+        rate_role,
+        mode,
+        None,
+        units,
+        exponent,
+    ) {
         Ok(ChargeDecision::Priced {
             amount,
             charge_nanos,
@@ -1397,6 +1477,7 @@ fn resolve_measurement(
     measurement: &MeasurementPlan,
     rate_role: &str,
     recorded_mode: Option<&str>,
+    window: Option<&ActiveWindow>,
     quantity_units: i64,
     quantity_exponent: i32,
 ) -> Result<ChargeDecision, PricingError> {
@@ -1419,8 +1500,11 @@ fn resolve_measurement(
     // A request recorded in a non-standard mode prices only at that mode's
     // rate; a model that serves none leaves it unpriced (`no_rate`) rather
     // than pricing it at the standard rate. A request recorded as standard,
-    // or with no recorded mode, prices at the unconditional rate.
-    let fact_key = measurement_rate_key(snapshot, measurement, rate_role, recorded_mode);
+    // or with no recorded mode, prices at the unconditional rate. A call
+    // inside a price window likewise prices only at the window's rate.
+    let window_name = window.map(|window| window.name.as_str());
+    let fact_key =
+        measurement_rate_key(snapshot, measurement, rate_role, recorded_mode, window_name);
     let Some(fact_key) = fact_key.as_deref() else {
         return Ok(ChargeDecision::Unpriced {
             reason: UnpricedReason::NoRate,
@@ -1492,6 +1576,28 @@ fn resolve_measurement(
                 reason: "token rates must omit per; unit rates require a positive per and positive quantity rules".into(),
                 entry: entry.clone(),
             }.into());
+        }
+    }
+    if let (Some(window), RateValue::Priced { amount, .. }) = (window, &rate) {
+        if let Some(base) = window_base_mismatch(
+            snapshot,
+            measurement,
+            rate_role,
+            recorded_mode,
+            window,
+            amount,
+        ) {
+            // The window rate is not exactly the base rate times the
+            // window's multiplier, so the reply contradicts itself and
+            // neither price is taken.
+            provenance["base"] = base;
+            provenance["multiplier"] = json!(window.multiplier);
+            return Ok(ChargeDecision::Unpriced {
+                reason: UnpricedReason::RateUncertain,
+                catalog_source: Some(snapshot.source.clone()),
+                resolved_at_ms: Some(snapshot.resolved_at_ms),
+                catalog_entry: Some(provenance),
+            });
         }
     }
     match rate {
@@ -1743,6 +1849,7 @@ fn measurement_rate_key(
     measurement: &MeasurementPlan,
     role: &str,
     recorded_mode: Option<&str>,
+    window: Option<&str>,
 ) -> Option<String> {
     let ttl = (role == "cache_write")
         .then(|| cache_write_ttl(&measurement.unit))
@@ -1775,6 +1882,14 @@ fn measurement_rate_key(
     // such as "fast", selects a conditional price.
     if let Some(mode) = stated_mode_condition(recorded_mode) {
         selectors.insert("mode".into(), mode.into());
+    }
+    // A call inside a price window prices from the token rate's
+    // `.window.<name>` key. The catalog serves it after any context and mode
+    // selector (`rate.input.above_context.<n>.mode.fast.window.peak`), and
+    // the absent key below is spelled the same way because the selectors are
+    // kept in name order.
+    if let Some(window) = window.filter(|_| token) {
+        selectors.insert("window".into(), window.into());
     }
     if selectors.is_empty() {
         return Some(base);
@@ -1810,6 +1925,36 @@ fn measurement_rate_key(
         }
         absent
     }))
+}
+
+/// `None` when the served window rate `amount` is exactly the base rate times
+/// the window's multiplier, compared as exact rationals. Otherwise the base
+/// rate it was checked against, as served (`value` is null when the reply
+/// served no readable base rate for the key), for the refused row's
+/// catalog_entry.
+fn window_base_mismatch(
+    snapshot: &CatalogSnapshot,
+    measurement: &MeasurementPlan,
+    rate_role: &str,
+    recorded_mode: Option<&str>,
+    window: &ActiveWindow,
+    amount: &Amount,
+) -> Option<Value> {
+    let base_key = measurement_rate_key(snapshot, measurement, rate_role, recorded_mode, None);
+    let base_entry = base_key
+        .as_deref()
+        .filter(|key| {
+            !snapshot.withheld_facts.contains_key(*key)
+                && !snapshot.uncertain_facts.contains_key(*key)
+        })
+        .and_then(|key| snapshot.facts.get(key));
+    let exact = base_entry
+        .and_then(|entry| serde_json::from_value::<RateValue>(entry.clone()).ok())
+        .is_some_and(|base| {
+            matches!(base, RateValue::Priced { amount: ref base_amount, .. }
+                if time_window::is_exact_multiple(base_amount, amount, window.multiplier))
+        });
+    (!exact).then(|| json!({"fact_key": base_key, "value": base_entry}))
 }
 
 /// Keeps decimal quantities exact until money reaches its single rounding site.
@@ -2061,6 +2206,7 @@ mod tests {
     include!("media_pricing_tests.rs");
     include!("pricing_reasoning_billed_as_tests.rs");
     include!("pricing_cache_write_billed_as_tests.rs");
+    include!("pricing/time_window_tests.rs");
 
     #[test]
     fn corrupt_head_outcome_names_the_stored_value() {
@@ -2646,6 +2792,7 @@ mod tests {
                     billing_rules: vec![],
                     login_methods: vec![],
                     speed_twins: vec![],
+                    time_windows: vec![],
                 }),
                 calls: AtomicUsize::new(0),
                 history_begins_at_ms: AtomicI64::new(500),
@@ -3203,7 +3350,9 @@ mod tests {
             PricingOrigin::PricingPass,
         )
         .unwrap();
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+        // The gap is decided from the reply to the call's own read, which
+        // serves no window definition here.
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
         let stored: (String, Option<i64>, Option<String>) = conn
             .query_row(
                 "SELECT unpriced_reason,resolved_at_ms,catalog_entry FROM priced_charge WHERE event_key=(SELECT event_key FROM usage_event WHERE event_id=?1)",
@@ -3211,8 +3360,8 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        // catalog_entry must be NULL, not a synthesised object: the refusal
-        // runs before any lookup, so nothing was served, and that column is
+        // catalog_entry must be NULL, not a synthesised object: nothing the
+        // catalog served prices the call, and that column is
         // where a catalog's own bytes go. Asserting the effect rather than the
         // verdict is what makes this a fence — the previous version of this
         // test checked only the reason, which is why 80 production rows carry
@@ -3320,7 +3469,8 @@ mod tests {
     }
 
     /// Token measurements, including a cache-write lifetime unit, keep the
-    /// event-wide refusal: no lookup and no catalog columns.
+    /// event-wide refusal when the reply serves no window definition: one
+    /// lookup, and no catalog columns on the refused rows.
     #[test]
     fn deepseek_token_measurements_after_band_date_stay_time_banded() {
         let mut conn = conn();
@@ -3356,7 +3506,7 @@ mod tests {
             PricingOrigin::PricingPass,
         )
         .unwrap();
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
         let banded = |role: &str, unit: &str| {
             (
                 role.into(),
@@ -4181,7 +4331,7 @@ mod tests {
             uncertain_facts: BTreeMap::new(),
             fact_overrides: BTreeMap::new(),
         };
-        let resolved = resolve_catalog_snapshot(&plan, &snapshot).unwrap();
+        let resolved = resolve_catalog_snapshot(&plan, &snapshot, &WindowAt::Unscheduled).unwrap();
         let tx = conn.transaction().unwrap();
         commit_reprice_in_tx(&tx, &plan, &resolved, 1_000, PricingOrigin::PricingPass).unwrap();
         tx.commit().unwrap();

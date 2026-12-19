@@ -816,6 +816,13 @@ pub struct ResolvedSubscriptionReprice {
     pricing: ResolvedReprice,
 }
 
+impl ResolvedSubscriptionReprice {
+    /// See [`ResolvedReprice::scheduled_eras`].
+    pub fn scheduled_eras(&self) -> &[pricing::ScheduledEra] {
+        self.pricing.scheduled_eras()
+    }
+}
+
 pub fn read_reprice(
     conn: &Connection,
     event_id: &str,

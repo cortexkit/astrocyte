@@ -70,6 +70,9 @@ mod queue;
 mod source_drain;
 #[path = "refresher/summaries.rs"]
 mod summaries;
+#[cfg(test)]
+#[path = "refresher/time_window_requeue_tests.rs"]
+mod time_window_requeue_tests;
 
 pub use catalog::*;
 pub(crate) use multiplier_stage::*;

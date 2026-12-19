@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use fusiform_protocol::{
     CatalogGetRequest, CatalogGetResponse, HistoryRequest, HistoryResponse, RateValue, RefusalKind,
-    StatusRequest, StatusResponse,
+    StatusRequest, StatusResponse, TimeWindowWire,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -195,6 +195,15 @@ pub enum CatalogLookup {
     NoCoverage,
 }
 
+/// A dated pricing read: the model's lookup and the price window definitions
+/// the reply served beside it (`time_windows`, empty when it served no window
+/// rate or when no reply was decoded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PricingRead {
+    pub(crate) lookup: CatalogLookup,
+    pub(crate) time_windows: Vec<TimeWindowWire>,
+}
+
 #[derive(Clone)]
 pub struct CatalogClient {
     connection: Arc<dyn CatalogConnection>,
@@ -283,7 +292,7 @@ impl CatalogClient {
         provider_id: &str,
         model_id: &str,
         at_ms: i64,
-    ) -> Result<CatalogLookup, CatalogClientError> {
+    ) -> Result<PricingRead, CatalogClientError> {
         if at_ms < self.history_start_ms() {
             let checked_boundary = match &self.pricing_history_check {
                 Some(check) => {
@@ -308,10 +317,13 @@ impl CatalogClient {
                 None => self.read_status(false)?.1,
             };
             if let Some(history_start_ms) = checked_boundary.filter(|&start| at_ms < start) {
-                return Ok(CatalogLookup::PreHistory { history_start_ms });
+                return Ok(PricingRead {
+                    lookup: CatalogLookup::PreHistory { history_start_ms },
+                    time_windows: Vec::new(),
+                });
             }
         }
-        self.get_at(provider_id, model_id, Some(at_ms), None, true)
+        self.read_at(provider_id, model_id, Some(at_ms), None, true)
     }
 
     /// All calls through this clone share one deadline, including retries.
@@ -570,6 +582,24 @@ impl CatalogClient {
         auth_method: Option<&str>,
         confirm_pre_history: bool,
     ) -> Result<CatalogLookup, CatalogClientError> {
+        self.read_at(
+            provider_id,
+            model_id,
+            at_ms,
+            auth_method,
+            confirm_pre_history,
+        )
+        .map(|read| read.lookup)
+    }
+
+    fn read_at(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        at_ms: Option<i64>,
+        auth_method: Option<&str>,
+        confirm_pre_history: bool,
+    ) -> Result<PricingRead, CatalogClientError> {
         let response = match self.connection.catalog_get_with_timeout(
             CatalogGetRequest {
                 paged: false,
@@ -601,11 +631,17 @@ impl CatalogClient {
                 if let Some(history_start_ms) =
                     boundary.filter(|&start| at_ms.is_some_and(|at| at < start))
                 {
-                    return Ok(CatalogLookup::PreHistory { history_start_ms });
+                    return Ok(PricingRead {
+                        lookup: CatalogLookup::PreHistory { history_start_ms },
+                        time_windows: Vec::new(),
+                    });
                 }
                 // A generic dated coverage refusal says nothing about the history start.
                 if at_ms.is_some() && kind == RefusalKind::OutsideCoverage {
-                    return Ok(CatalogLookup::NoCoverage);
+                    return Ok(PricingRead {
+                        lookup: CatalogLookup::NoCoverage,
+                        time_windows: Vec::new(),
+                    });
                 }
                 return Err(CatalogClientError::Call(error));
             }
@@ -665,16 +701,19 @@ impl CatalogClient {
                     .map_err(|error| CatalogClientError::ProtocolEncoding(error.to_string()))
             })
             .collect::<Result<_, _>>()?;
-        Ok(CatalogLookup::Resolved(CatalogSnapshot {
-            source: response.source,
-            resolved_at_ms: response.resolved_at_ms,
-            model_key,
-            facts,
-            withheld_facts,
-            uncertain_facts,
-            fact_overrides,
-            alias_target,
-        }))
+        Ok(PricingRead {
+            lookup: CatalogLookup::Resolved(CatalogSnapshot {
+                source: response.source,
+                resolved_at_ms: response.resolved_at_ms,
+                model_key,
+                facts,
+                withheld_facts,
+                uncertain_facts,
+                fact_overrides,
+                alias_target,
+            }),
+            time_windows: response.time_windows,
+        })
     }
 }
 
@@ -965,6 +1004,7 @@ mod tests {
                     billing_rules: vec![],
                     login_methods: vec![],
                     speed_twins: vec![],
+                    time_windows: vec![],
                 },
                 requests: Mutex::new(Vec::new()),
             }
@@ -1168,7 +1208,9 @@ mod tests {
         let boundary = Arc::new(FakeConnection::new(64, BTreeMap::new()));
         let client = CatalogClient::connect(boundary.clone()).unwrap();
         assert_eq!(
-            client.get_for_pricing("provider", "model", 10),
+            client
+                .get_for_pricing("provider", "model", 10)
+                .map(|read| read.lookup),
             Ok(CatalogLookup::PreHistory {
                 history_start_ms: 64
             })
@@ -1182,7 +1224,9 @@ mod tests {
         let client = CatalogClient::connect(legacy.clone()).unwrap();
         let requests_before = legacy.request_count();
         assert!(matches!(
-            client.get_for_pricing("provider", "model", 10),
+            client
+                .get_for_pricing("provider", "model", 10)
+                .map(|read| read.lookup),
             Err(CatalogClientError::Call(CatalogCallError { code, .. })) if code == "bad_request"
         ));
         assert_eq!(legacy.request_count(), requests_before + 1);
@@ -1195,7 +1239,9 @@ mod tests {
         );
         let client = CatalogClient::connect(earlier_text).unwrap();
         assert_eq!(
-            client.get_for_pricing("provider", "model", 10),
+            client
+                .get_for_pricing("provider", "model", 10)
+                .map(|read| read.lookup),
             Ok(CatalogLookup::NoCoverage)
         );
     }

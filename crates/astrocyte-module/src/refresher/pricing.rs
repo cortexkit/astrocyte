@@ -22,6 +22,17 @@ use std::collections::HashSet;
 /// by a single tick.
 const COVERAGE_BACKFILL_PER_PASS: usize = 512;
 
+/// How many calls refused `rate_time_banded` one pass may put back in the
+/// queue once a catalog read serves a window definition covering them.
+///
+/// Like the coverage backfill above, this bounds catch-up work per tick so a
+/// backlog (about 3,600 DeepSeek calls when windows were first served) is
+/// repriced over several ticks rather than holding one. The queued calls are
+/// priced on later ticks within the ordinary per-tick budget, and their own
+/// catalog reads serve the definitions again, so the catch-up keeps going
+/// until none is left.
+const RESCHEDULED_REQUEUE_PER_PASS: usize = 512;
+
 /// How many priced events one write transaction commits.
 ///
 /// Each commit is one fsync of the write-ahead log (the store runs WAL with
@@ -81,6 +92,9 @@ pub(crate) struct PricingBudget {
     /// Most coverage-backfill events one call reads; each one read is
     /// repriced unless the stop flag or the time budget ends the call first.
     pub(crate) backfill_events: usize,
+    /// Most calls refused `rate_time_banded` one call puts back in the queue;
+    /// see [`RESCHEDULED_REQUEUE_PER_PASS`].
+    pub(crate) rescheduled_events: usize,
 }
 
 impl PricingBudget {
@@ -90,6 +104,7 @@ impl PricingBudget {
         tick_events: PRICING_TICK_EVENTS,
         tick_time: PRICING_TICK_BUDGET,
         backfill_events: COVERAGE_BACKFILL_PER_PASS,
+        rescheduled_events: RESCHEDULED_REQUEUE_PER_PASS,
     };
 
     /// The whole queue in one call, in the loop's commit groups: what the
@@ -100,6 +115,7 @@ impl PricingBudget {
         tick_events: usize::MAX,
         tick_time: Duration::MAX,
         backfill_events: COVERAGE_BACKFILL_PER_PASS,
+        rescheduled_events: RESCHEDULED_REQUEUE_PER_PASS,
     };
 }
 
@@ -122,6 +138,13 @@ pub(crate) struct PricingWalk {
     /// Where the coverage backfill resumes; see [`BackfillSweep`].
     backfill: BackfillSweep,
     backfill_first_next: bool,
+    /// Per provider, the served window definitions whose `rate_time_banded`
+    /// catch-up found fewer calls than its bound, so no call those
+    /// definitions cover is left to put back in the queue. A pass skips the
+    /// catch-up while a read serves the same definitions again; a changed set
+    /// starts it over.
+    rescheduled_drained:
+        std::collections::HashMap<String, Vec<astrocyte_core::pricing::ScheduledEra>>,
 }
 
 /// The coverage backfill's position, carried across refresher ticks.
@@ -168,6 +191,7 @@ impl PricingWalk {
             backlog_logged: false,
             backfill: BackfillSweep::default(),
             backfill_first_next: false,
+            rescheduled_drained: std::collections::HashMap::new(),
         }
     }
 
@@ -230,6 +254,9 @@ pub(crate) struct PricingPass {
     /// The pass stopped on its per-tick budget before reaching all selected
     /// queue or coverage-backfill events.
     pub(crate) paused: bool,
+    /// Calls refused `rate_time_banded` that this pass put back in the queue
+    /// because a served window definition now covers them.
+    pub(crate) rescheduled: usize,
 }
 
 /// An event's reprice plan and its resolution, both produced with no
@@ -349,6 +376,8 @@ enum PricingOutcome {
 struct PricedGroup {
     attempted: usize,
     outcomes: Vec<(String, Result<PricingOutcome, String>)>,
+    /// The window definitions the group's catalog reads served.
+    scheduled_eras: Vec<astrocyte_core::pricing::ScheduledEra>,
 }
 
 /// Price a group of events with one write transaction, and return each
@@ -403,10 +432,15 @@ fn price_event_group(
         return None;
     }
     let attempted = outcomes.len() + resolved.len() + nothing_to_price.len();
+    let scheduled_eras = resolved
+        .iter()
+        .flat_map(|event| event.resolved.scheduled_eras().iter().cloned())
+        .collect();
     if resolved.is_empty() && nothing_to_price.is_empty() {
         return Some(PricedGroup {
             attempted,
             outcomes,
+            scheduled_eras,
         });
     }
     let committed = state.ordered_write(|tx| {
@@ -446,6 +480,7 @@ fn price_event_group(
     Some(PricedGroup {
         attempted,
         outcomes,
+        scheduled_eras,
     })
 }
 
@@ -556,6 +591,7 @@ fn run_pricing_walk_with_clock(
     let mut slowest_group = Duration::ZERO;
     let mut taken = 0_usize;
     let mut reached_end = false;
+    let mut scheduled_eras = std::collections::BTreeSet::new();
     loop {
         let remaining = budget.tick_events.saturating_sub(taken);
         if remaining == 0 {
@@ -582,12 +618,14 @@ fn run_pricing_walk_with_clock(
         let Some(PricedGroup {
             attempted: processed,
             outcomes,
+            scheduled_eras: group_eras,
         }) = price_group(&group)
         else {
             // The cursor stays before this group, so the next pass starts
             // with it.
             return finish_pricing_pass(pass, failures);
         };
+        scheduled_eras.extend(group_eras);
         for (event_id, outcome) in outcomes {
             match outcome {
                 Ok(PricingOutcome::Priced) => pass.priced += 1,
@@ -644,7 +682,61 @@ fn run_pricing_walk_with_clock(
         }
         walk.backfill_first_next = expired();
     }
+    if !stop.load(Ordering::Relaxed) {
+        requeue_rescheduled(state, walk, &scheduled_eras, &mut pass, &mut failures);
+    }
     finish_pricing_pass(pass, failures)
+}
+
+/// Put back in the queue, up to the walk's bound, calls refused
+/// `rate_time_banded` that a window definition served during this pass now
+/// covers, provider by provider. They are priced on a later pass, and their
+/// new heads supersede the refusals. A provider whose served definitions
+/// already found fewer calls than the bound is skipped until a read serves a
+/// different set of definitions for it.
+fn requeue_rescheduled(
+    state: &SharedState,
+    walk: &mut PricingWalk,
+    scheduled_eras: &std::collections::BTreeSet<astrocyte_core::pricing::ScheduledEra>,
+    pass: &mut PricingPass,
+    failures: &mut Vec<String>,
+) {
+    let mut by_provider: std::collections::BTreeMap<&str, Vec<_>> =
+        std::collections::BTreeMap::new();
+    for era in scheduled_eras {
+        by_provider
+            .entry(era.provider.as_str())
+            .or_default()
+            .push(era.clone());
+    }
+    for (provider, eras) in by_provider {
+        let remaining = walk
+            .budget
+            .rescheduled_events
+            .saturating_sub(pass.rescheduled);
+        if remaining == 0 {
+            return;
+        }
+        if walk.rescheduled_drained.get(provider) == Some(&eras) {
+            continue;
+        }
+        match state.ordered_write(|tx| {
+            let queued =
+                astrocyte_core::pricing::enqueue_rescheduled_in_tx(tx, provider, &eras, remaining)
+                    .map_err(|error| format!("requeue calls refused rate_time_banded: {error}"))?;
+            Ok((queued, queued != 0))
+        }) {
+            Ok(queued) => {
+                pass.rescheduled += queued;
+                if queued < remaining {
+                    walk.rescheduled_drained.insert(provider.to_owned(), eras);
+                } else {
+                    walk.rescheduled_drained.remove(provider);
+                }
+            }
+            Err(error) => failures.push(error),
+        }
+    }
 }
 
 /// After a subscription plan is written, reprice charges that it now covers
@@ -717,6 +809,7 @@ fn run_coverage_backfill(
             let Some(PricedGroup {
                 attempted: processed,
                 outcomes,
+                ..
             }) = price_group(group)
             else {
                 // Nothing in this group was written, so the sweep resumes
@@ -1589,6 +1682,7 @@ pub(super) mod tests {
             tick_events: 10,
             tick_time: Duration::from_secs(30),
             backfill_events: COVERAGE_BACKFILL_PER_PASS,
+            rescheduled_events: RESCHEDULED_REQUEUE_PER_PASS,
         });
         let error = run_pricing_walk(&state, 1, &NEVER_STOP, &mut walk).unwrap_err();
         state.install_catalog(None).unwrap();
@@ -2239,6 +2333,7 @@ pub(super) mod tests {
             tick_events: usize::MAX,
             tick_time: Duration::from_millis(200),
             backfill_events: COVERAGE_BACKFILL_PER_PASS,
+            rescheduled_events: RESCHEDULED_REQUEUE_PER_PASS,
         });
 
         let pass = run_pricing_walk_with_clock(&state, 1, &NEVER_STOP, &mut walk, &now).unwrap();
@@ -2309,6 +2404,7 @@ pub(super) mod tests {
             tick_events: usize::MAX,
             tick_time: Duration::from_millis(200),
             backfill_events: COVERAGE_BACKFILL_PER_PASS,
+            rescheduled_events: RESCHEDULED_REQUEUE_PER_PASS,
         });
         slow_metered_call(instant + 1);
         run_pricing_walk_with_clock(&state, 2, &NEVER_STOP, &mut walk, &now).unwrap();
@@ -2362,6 +2458,7 @@ pub(super) mod tests {
             tick_events: usize::MAX,
             tick_time: Duration::from_millis(200),
             backfill_events: COVERAGE_BACKFILL_PER_PASS,
+            rescheduled_events: RESCHEDULED_REQUEUE_PER_PASS,
         });
         let pass = run_pricing_walk_with_clock(&state, 2, &NEVER_STOP, &mut walk, &now).unwrap();
         assert_eq!(now().duration_since(origin), walk.budget.tick_time);
@@ -2495,6 +2592,7 @@ pub(super) mod tests {
                 tick_events: usize::MAX,
                 tick_time: Duration::MAX,
                 backfill_events: COVERAGE_BACKFILL_PER_PASS,
+                rescheduled_events: RESCHEDULED_REQUEUE_PER_PASS,
             }),
         );
         let elapsed = started.elapsed();
@@ -2631,6 +2729,7 @@ pub(super) mod tests {
             tick_events: 3,
             tick_time: Duration::MAX,
             backfill_events: COVERAGE_BACKFILL_PER_PASS,
+            rescheduled_events: RESCHEDULED_REQUEUE_PER_PASS,
         };
         assert_eq!(queue_left_after_each_tick(10, capped), vec![7, 4, 1, 0]);
     }
@@ -2644,6 +2743,7 @@ pub(super) mod tests {
             tick_events: usize::MAX,
             tick_time: Duration::ZERO,
             backfill_events: COVERAGE_BACKFILL_PER_PASS,
+            rescheduled_events: RESCHEDULED_REQUEUE_PER_PASS,
         });
         let pass = run_pricing_walk(&state, 1, &NEVER_STOP, &mut walk).unwrap();
         assert_eq!(pass.priced, 0);
@@ -2897,6 +2997,7 @@ pub(super) mod tests {
             tick_events: usize::MAX,
             tick_time: Duration::MAX,
             backfill_events: 1,
+            rescheduled_events: RESCHEDULED_REQUEUE_PER_PASS,
         });
         let mut tick = |at: i64| run_pricing_walk(&state, at, &NEVER_STOP, &mut walk);
 

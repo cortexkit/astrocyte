@@ -1,0 +1,146 @@
+{
+    "request": {
+      "arguments": {
+        "at_ms": 1788573600000,
+        "fact_prefixes": [
+          "rate."
+        ],
+        "model_id": "deepseek-flash",
+        "provider_id": "deepseek"
+      },
+      "name": "catalog.get"
+    },
+    "response": {
+      "catalog_version": 0,
+      "models": {
+        "deepseek/deepseek-flash": {
+          "rate.cache_read": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 3000000
+          },
+          "rate.cache_read.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 6000000
+          },
+          "rate.input": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 150000000
+          },
+          "rate.input.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 300000000
+          },
+          "rate.output": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 600000000
+          },
+          "rate.output.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 1200000000
+          },
+          "rate.reasoning": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 600000000
+          },
+          "rate.reasoning.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 1200000000
+          }
+        }
+      },
+      "resolved_at_ms": 1788573600000,
+      "source": "models.dev",
+      "time_windows": [
+        {
+          "established_at_ms": 1786896000000,
+          "exceptions": [],
+          "multiplier": {
+            "denominator": 1,
+            "numerator": 2
+          },
+          "provider": "deepseek",
+          "quote": "News, 13 Aug 2026: \"With the V4 lineup release, we're updating our API pricing and introducing peak and off-peak rates. Off-peak rates are 50% lower than peak\" and \"New pricing takes effect at 16:00 UTC, Aug 16, 2026\". Pricing image: \"Peak Hours: 01:00–04:00 and 06:00–10:00 UTC (all other hours are off-peak)\" and \"Effective from: 16:00, August 16, 2026 (UTC)\". Pricing page archived 2026-08-17: \"Off-peak rates are half of the peak rates. Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC (all other hours are off-peak).\" This first schedule names no weekdays and no holidays, so it applies every day.",
+          "review_by_ms": 1802822400000,
+          "source_ref": "https://api-docs.deepseek.com/news/news260813 (read 2026-12-19), its pricing image https://api-docs.deepseek.com/img/v4_260813_price_en.png, and the pricing page as archived at https://web.archive.org/web/20260817102957/https://api-docs.deepseek.com/quick_start/pricing/",
+          "spans": [
+            {
+              "end_minute": 240,
+              "start_minute": 60,
+              "weekdays": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7
+              ]
+            },
+            {
+              "end_minute": 600,
+              "start_minute": 360,
+              "weekdays": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7
+              ]
+            }
+          ],
+          "timezone": "UTC",
+          "window": "peak"
+        }
+      ]
+    }
+  }

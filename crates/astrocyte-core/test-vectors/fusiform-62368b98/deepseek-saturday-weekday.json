@@ -1,0 +1,231 @@
+{
+    "request": {
+      "arguments": {
+        "at_ms": 1789178400000,
+        "fact_prefixes": [
+          "rate."
+        ],
+        "model_id": "deepseek-flash",
+        "provider_id": "deepseek"
+      },
+      "name": "catalog.get"
+    },
+    "response": {
+      "catalog_version": 0,
+      "models": {
+        "deepseek/deepseek-flash": {
+          "rate.cache_read": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 3000000
+          },
+          "rate.cache_read.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 6000000
+          },
+          "rate.input": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 150000000
+          },
+          "rate.input.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 300000000
+          },
+          "rate.output": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 600000000
+          },
+          "rate.output.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 1200000000
+          },
+          "rate.reasoning": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 600000000
+          },
+          "rate.reasoning.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 1200000000
+          }
+        }
+      },
+      "resolved_at_ms": 1789178400000,
+      "source": "models.dev",
+      "time_windows": [
+        {
+          "established_at_ms": 1786896000000,
+          "exceptions": [],
+          "multiplier": {
+            "denominator": 1,
+            "numerator": 2
+          },
+          "provider": "deepseek",
+          "quote": "News, 13 Aug 2026: \"With the V4 lineup release, we're updating our API pricing and introducing peak and off-peak rates. Off-peak rates are 50% lower than peak\" and \"New pricing takes effect at 16:00 UTC, Aug 16, 2026\". Pricing image: \"Peak Hours: 01:00–04:00 and 06:00–10:00 UTC (all other hours are off-peak)\" and \"Effective from: 16:00, August 16, 2026 (UTC)\". Pricing page archived 2026-08-17: \"Off-peak rates are half of the peak rates. Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC (all other hours are off-peak).\" This first schedule names no weekdays and no holidays, so it applies every day.",
+          "review_by_ms": 1802822400000,
+          "source_ref": "https://api-docs.deepseek.com/news/news260813 (read 2026-12-19), its pricing image https://api-docs.deepseek.com/img/v4_260813_price_en.png, and the pricing page as archived at https://web.archive.org/web/20260817102957/https://api-docs.deepseek.com/quick_start/pricing/",
+          "spans": [
+            {
+              "end_minute": 240,
+              "start_minute": 60,
+              "weekdays": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7
+              ]
+            },
+            {
+              "end_minute": 600,
+              "start_minute": 360,
+              "weekdays": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7
+              ]
+            }
+          ],
+          "timezone": "UTC",
+          "until_ms": 1789012800000,
+          "window": "peak"
+        },
+        {
+          "established_at_ms": 1789012800000,
+          "exceptions": [
+            {
+              "from_ms": 1790265600000,
+              "note": "Mid-Autumn Festival, 25-27 Sep 2026 China time. State Council notice 国办发明电〔2025〕7号 (https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm): \"中秋节：9月25日（周五）至27日（周日）放假，共3天。\"",
+              "until_ms": 1790524800000
+            },
+            {
+              "from_ms": 1790784000000,
+              "note": "National Day, 1-7 Oct 2026 China time. Same notice: \"国庆节：10月1日（周四）至7日（周三）放假调休，共7天。9月20日（周日）、10月10日（周六）上班。\" The adjusted working days are ordinary working days, not exceptions; both fall on a weekend, outside the Monday-to-Friday spans.",
+              "until_ms": 1791388800000
+            },
+            {
+              "from_ms": 1798732800000,
+              "note": "New Year's Day, 1-3 Jan 2027 China time. State Council notice 国办发明电〔2026〕10号 (https://www.gov.cn/zhengce/content/202611/content_7085101.htm): \"元旦：1月1日（周五）至3日（周日）放假，共3天。\"",
+              "until_ms": 1798992000000
+            },
+            {
+              "from_ms": 1801756800000,
+              "note": "Spring Festival, 5-13 Feb 2027 China time. Same notice: \"春节：2月5日（农历除夕、周五）至13日（农历正月初八、周六）放假调休，共9天。1月31日（周日）、2月14日（周日）上班。\" The adjusted working days are ordinary working days, not exceptions; both are Sundays, outside the spans.",
+              "until_ms": 1802534400000
+            },
+            {
+              "from_ms": 1806681600000,
+              "note": "Qingming Festival, 3-5 Apr 2027 China time. Same notice: \"清明节：4月3日（周六）至5日（周一）放假，共3天。\"",
+              "until_ms": 1806940800000
+            },
+            {
+              "from_ms": 1809100800000,
+              "note": "Labour Day, 1-5 May 2027 China time. Same notice: \"劳动节：5月1日（周六）至5日（周三）放假调休，共5天。5月8日（周六）上班。\" The adjusted working day is an ordinary working day, not an exception; it is a Saturday, outside the spans.",
+              "until_ms": 1809532800000
+            },
+            {
+              "from_ms": 1812470400000,
+              "note": "Dragon Boat Festival, 9 Jun 2027 China time. Same notice: \"端午节：6月9日（周三）放假，共1天。\"",
+              "until_ms": 1812556800000
+            },
+            {
+              "from_ms": 1820937600000,
+              "note": "Mid-Autumn Festival, 15 Sep 2027 China time. Same notice: \"中秋节：9月15日（周三）放假，共1天。\"",
+              "until_ms": 1821024000000
+            },
+            {
+              "from_ms": 1822320000000,
+              "note": "National Day, 1-7 Oct 2027 China time. Same notice: \"国庆节：10月1日（周五）至7日（周四）放假调休，共7天。9月26日（周日）、10月9日（周六）上班。\" The adjusted working days are ordinary working days, not exceptions; both fall on a weekend, outside the spans.",
+              "until_ms": 1822924800000
+            }
+          ],
+          "multiplier": {
+            "denominator": 1,
+            "numerator": 2
+          },
+          "provider": "deepseek",
+          "quote": "Pricing page: \"Off-peak rates are half of the peak rates. Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding Chinese public holidays. All other hours are off-peak, including weekends and Chinese public holidays in full.\" News, 10 Sep 2026: \"Off-peak rates are 50% of peak rates.\" and \"New pricing takes effect at 04:00 UTC on Sept 10, 2026.\" Its pricing image: \"Peak hours: 01:00–04:00 and 06:00–10:00 UTC on weekdays (all other times are off-peak, including weekends and public holidays)\" and \"Effective from: 04:00 UTC, September 10, 2026\". Note: the exceptions are every whole day off in the State Council holiday notices for 2026 and 2027, as China-time days (16:00 UTC the day before to 16:00 UTC). Adjusted working days (调休上班) are left out: the pricing page excludes only holidays from Monday through Friday. The Chinese image of the same news says \"工作日\" (working days), which would also make those weekend working days peak; the pricing page's Monday-to-Friday wording is followed. No notice for 2028 exists yet.",
+          "review_by_ms": 1802822400000,
+          "source_ref": "https://api-docs.deepseek.com/quick_start/pricing (read 2026-12-19); https://api-docs.deepseek.com/news/news260910 and its pricing image https://api-docs.deepseek.com/img/v4.1_260910_price_en.jpeg",
+          "spans": [
+            {
+              "end_minute": 240,
+              "start_minute": 60,
+              "weekdays": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ]
+            },
+            {
+              "end_minute": 600,
+              "start_minute": 360,
+              "weekdays": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ]
+            }
+          ],
+          "timezone": "UTC",
+          "window": "peak"
+        }
+      ]
+    }
+  }

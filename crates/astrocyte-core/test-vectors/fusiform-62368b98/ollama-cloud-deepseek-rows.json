@@ -1,0 +1,148 @@
+{
+    "request": {
+      "arguments": {
+        "fact_prefixes": [
+          "rate."
+        ],
+        "provider_id": "ollama-cloud"
+      },
+      "name": "catalog.get"
+    },
+    "response": {
+      "catalog_version": 0,
+      "models": {
+        "ollama-cloud/deepseek-v4.1-flash": {
+          "rate.cache_read": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 3000000
+          },
+          "rate.cache_read.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 6000000
+          },
+          "rate.input": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 150000000
+          },
+          "rate.input.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 300000000
+          },
+          "rate.output": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 600000000
+          },
+          "rate.output.window.peak": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 1200000000
+          }
+        },
+        "ollama-cloud/kimi-k3": {
+          "rate.cache_read": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 300000000
+          },
+          "rate.input": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 3000000000
+          },
+          "rate.output": {
+            "currency": "USD",
+            "exponent": 9,
+            "state": "priced",
+            "unit_provenance": {
+              "kind": "assumed_by_policy",
+              "policy": "models-dev-usd-v1"
+            },
+            "units": 15000000000
+          }
+        }
+      },
+      "resolved_at_ms": -1,
+      "source": "models.dev",
+      "time_windows": [
+        {
+          "established_at_ms": 1790157206000,
+          "exceptions": [],
+          "models": [
+            "deepseek-v4-pro",
+            "deepseek-v4-pro:0813",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash:1017",
+            "deepseek-v4.1-flash:1214"
+          ],
+          "multiplier": {
+            "denominator": 1,
+            "numerator": 2
+          },
+          "provider": "ollama-cloud",
+          "quote": "Pricing page: \"Off-peak pricing apply outside 12:00 and 18:00 UTC on weekdays and all day on weekends.\" Rows: \"deepseek-v4.1-flash $0.30 $0.006 $1.20\", \"deepseek-v4.1-flash (Off-Peak) $0.15 $0.003 $0.60\", \"deepseek-v4-pro $1.32 $0.044 $3.96\", \"deepseek-v4-pro (Off-Peak) $0.66 $0.022 $1.98\"; no other model has an Off-Peak row. Note: Ollama announced no start date; the 31 Aug 2026 pricing post does not mention off-peak prices. The capture of 2026-09-22 18:02:07 UTC lists deepseek-v4.1-flash at one price ($0.15 $0.003 $0.60) and has no off-peak sentence; the capture of 2026-09-23 09:53:26 UTC is the first with the sentence above, and this definition starts there. The start lies between the two captures, from Tuesday after 18:00 UTC to Wednesday before 12:00 UTC, which contains no peak minute, so the choice changes no price. The window covers the dated and undated ids of these two models in the catalog.",
+          "review_by_ms": 1802822400000,
+          "source_ref": "https://ollama.com/pricing (read 2026-12-19); archived at https://web.archive.org/web/20260923095326/https://ollama.com/pricing and, before the window, https://web.archive.org/web/20260922180207/https://ollama.com/pricing",
+          "spans": [
+            {
+              "end_minute": 1080,
+              "start_minute": 720,
+              "weekdays": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ]
+            }
+          ],
+          "timezone": "UTC",
+          "window": "peak"
+        }
+      ]
+    }
+  }

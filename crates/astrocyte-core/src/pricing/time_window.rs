@@ -1,0 +1,223 @@
+//! Time-of-day price windows: whether a call falls in a provider's named
+//! window (DeepSeek's and Ollama Cloud's `peak`), so that its token
+//! measurements price from `rate.<role>.window.<name>` instead of the base
+//! rate.
+//!
+//! Fusiform serves each provider's dated window definitions in the
+//! `time_windows` list of a `catalog.get` reply, beside the window rates. A
+//! call is in a window when a definition of the call's provider was in force
+//! at the call's instant (`established_at_ms <= t < until_ms`, or with no end),
+//! the definition lists no models or lists the call's catalog model id
+//! exactly, one of its weekly spans holds the instant's UTC weekday and minute
+//! (start inclusive, end exclusive), and none of its exceptions holds the
+//! instant (`from_ms <= t < until_ms`).
+
+use std::collections::BTreeSet;
+
+use fusiform_protocol::{Amount, RatioWire, TimeWindowSpanWire, TimeWindowWire};
+use rusqlite::{params, Connection};
+
+const DAY_MS: i64 = 86_400_000;
+const MINUTE_MS: i64 = 60_000;
+
+/// The window a call falls in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ActiveWindow {
+    /// The `<name>` of the `rate.<role>.window.<name>` key that prices the call.
+    pub(super) name: String,
+    /// The exact ratio of the window rate to the base rate.
+    pub(super) multiplier: RatioWire,
+}
+
+/// Where one call stands against the windows a catalog reply served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WindowAt {
+    /// No served definition for the call's provider was in force at the call's
+    /// instant, so the reply says nothing about a window for it.
+    Unscheduled,
+    /// A definition was in force, and the call is outside every window: the
+    /// base rate prices it.
+    Base,
+    /// The call is inside this window.
+    Inside(ActiveWindow),
+    /// The call cannot be placed: definitions in force put it in two different
+    /// windows at once, or state spans in a timezone other than UTC, which this
+    /// reader does not evaluate. Neither the base nor a window rate is known to
+    /// apply.
+    Undecidable,
+}
+
+/// One served definition's period of force for a provider: the instants
+/// `[established_at_ms, until_ms)`, with no end when `until_ms` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScheduledEra {
+    pub provider: String,
+    pub established_at_ms: i64,
+    pub until_ms: Option<i64>,
+}
+
+fn era_covers(window: &TimeWindowWire, at_ms: i64) -> bool {
+    window.established_at_ms <= at_ms && window.until_ms.is_none_or(|until| at_ms < until)
+}
+
+/// Whether any served definition of `provider`'s windows, for any model, was
+/// in force at `at_ms`.
+pub(super) fn provider_scheduled(windows: &[TimeWindowWire], provider: &str, at_ms: i64) -> bool {
+    windows
+        .iter()
+        .any(|window| window.provider == provider && era_covers(window, at_ms))
+}
+
+/// Whether the instant's UTC weekday (ISO: Monday is 1) and minute of the day
+/// fall inside the span.
+fn span_contains(span: &TimeWindowSpanWire, at_ms: i64) -> bool {
+    let day = at_ms.div_euclid(DAY_MS);
+    // Day zero, 1970-01-01, was a Thursday: ISO weekday 4.
+    let weekday = (day + 3).rem_euclid(7) + 1;
+    let minute = at_ms.rem_euclid(DAY_MS) / MINUTE_MS;
+    span.weekdays.iter().any(|day| i64::from(*day) == weekday)
+        && i64::from(span.start_minute) <= minute
+        && minute < i64::from(span.end_minute)
+}
+
+/// Place a call of `provider`'s `model` at `at_ms` against the served window
+/// definitions.
+pub(super) fn window_at(
+    windows: &[TimeWindowWire],
+    provider: &str,
+    model: &str,
+    at_ms: i64,
+) -> WindowAt {
+    let mut scheduled = false;
+    let mut active: Option<ActiveWindow> = None;
+    for window in windows
+        .iter()
+        .filter(|window| window.provider == provider && era_covers(window, at_ms))
+    {
+        scheduled = true;
+        if window
+            .models
+            .as_ref()
+            .is_some_and(|models| !models.iter().any(|listed| listed == model))
+        {
+            continue;
+        }
+        if window.timezone != "UTC" {
+            return WindowAt::Undecidable;
+        }
+        let in_span = window.spans.iter().any(|span| span_contains(span, at_ms));
+        let excepted = window
+            .exceptions
+            .iter()
+            .any(|exception| exception.from_ms <= at_ms && at_ms < exception.until_ms);
+        if !in_span || excepted {
+            continue;
+        }
+        let candidate = ActiveWindow {
+            name: window.window.clone(),
+            multiplier: window.multiplier,
+        };
+        match &active {
+            Some(existing) if *existing != candidate => return WindowAt::Undecidable,
+            _ => active = Some(candidate),
+        }
+    }
+    match (scheduled, active) {
+        (_, Some(window)) => WindowAt::Inside(window),
+        (true, None) => WindowAt::Base,
+        (false, None) => WindowAt::Unscheduled,
+    }
+}
+
+/// Every served definition's period of force, one entry per definition.
+pub(super) fn scheduled_eras(windows: &[TimeWindowWire]) -> Vec<ScheduledEra> {
+    windows
+        .iter()
+        .map(|window| ScheduledEra {
+            provider: window.provider.clone(),
+            established_at_ms: window.established_at_ms,
+            until_ms: window.until_ms,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Whether `window` is exactly `base` times `multiplier`, compared as exact
+/// rationals: `window.units / 10^window.exponent` must equal
+/// `base.units / 10^base.exponent * numerator / denominator`. A different
+/// currency, a zero denominator or a product too large to compare is not a
+/// match.
+pub(super) fn is_exact_multiple(base: &Amount, window: &Amount, multiplier: RatioWire) -> bool {
+    if base.currency != window.currency || multiplier.denominator == 0 {
+        return false;
+    }
+    let scale = |exponent: u8| 10_i128.checked_pow(u32::from(exponent));
+    // Cross-multiplied: window.units * 10^base.exponent * denominator
+    //                == base.units * numerator * 10^window.exponent.
+    let left = scale(base.exponent).and_then(|scale| {
+        i128::from(window.units)
+            .checked_mul(scale)?
+            .checked_mul(i128::from(multiplier.denominator))
+    });
+    let right = scale(window.exponent).and_then(|scale| {
+        i128::from(base.units)
+            .checked_mul(i128::from(multiplier.numerator))?
+            .checked_mul(scale)
+    });
+    matches!((left, right), (Some(left), Some(right)) if left == right)
+}
+
+/// Put back in the pricing queue up to `limit` of `provider`'s events that one
+/// of `eras` now covers but whose current charge head on some measurement is
+/// still unpriced `rate_time_banded`: they were refused before fusiform served
+/// the provider's window schedule for their instant. Returns how many were
+/// queued.
+///
+/// Repricing appends heads that supersede the refused ones; nothing is
+/// rewritten. It cannot loop: a call whose instant a served definition covers
+/// is never refused `rate_time_banded` again (see `CATALOG_COVERAGE_GAPS`), so
+/// once repriced it no longer matches. Events already queued, undated events
+/// and events of unknown charge basis are left alone.
+pub fn enqueue_rescheduled_in_tx(
+    conn: &Connection,
+    provider: &str,
+    eras: &[ScheduledEra],
+    limit: usize,
+) -> rusqlite::Result<usize> {
+    let ranges = serde_json::Value::Array(
+        eras.iter()
+            .filter(|era| era.provider == provider)
+            .map(|era| serde_json::json!([era.established_at_ms, era.until_ms]))
+            .collect(),
+    )
+    .to_string();
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT OR IGNORE INTO pricing_pending (event_key)
+         SELECT event.event_key FROM usage_event event
+         WHERE event.provider = ?1
+           AND event.charge_basis <> 'unknown'
+           AND event.occurred_at_ms IS NOT NULL
+           AND EXISTS (
+               SELECT 1 FROM json_each(?2) era
+               WHERE event.occurred_at_ms >= json_extract(era.value, '$[0]')
+                 AND (json_extract(era.value, '$[1]') IS NULL
+                      OR event.occurred_at_ms < json_extract(era.value, '$[1]'))
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM pricing_pending queued WHERE queued.event_key = event.event_key
+           )
+           AND EXISTS (
+               SELECT 1 FROM priced_charge charge
+               WHERE charge.event_key = event.event_key
+                 AND charge.outcome = 'unpriced'
+                 AND charge.unpriced_reason = 'rate_time_banded'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM priced_charge child WHERE child.supersedes = charge.charge_key
+                 )
+           )
+         LIMIT ?3",
+        params![provider, ranges, limit],
+    )
+}
