@@ -535,13 +535,16 @@ fn the_rescheduled_catch_up_queues_at_most_its_bound() {
     assert_eq!(queued_event_ids(&conn).len(), 3);
 }
 
+/// An edit to a served `deepseek/deepseek-flash` row.
+type RowEdit = fn(&mut BTreeMap<String, Value>);
+
 /// The catch-up cannot loop: whatever a reply serves beside a definition
 /// covering the call (window rates, none, or ones off their multiplier), the
 /// call is never refused `rate_time_banded`, so it never matches the catch-up
 /// again.
 #[test]
 fn a_call_a_served_schedule_covers_is_never_refused_time_banded() {
-    let variants: [(&str, fn(&mut BTreeMap<String, Value>)); 3] = [
+    let variants: [(&str, RowEdit); 3] = [
         ("as served", |_| {}),
         ("without window keys", |row| {
             row.retain(|key, _| !key.contains(".window."));
