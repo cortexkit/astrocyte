@@ -79,15 +79,33 @@ pub enum UnpricedReason {
 /// list's existence: a second entry whose gap is a different axis must not be
 /// filed under this one's reason, which would put one refusal's name on
 /// another's cause.
+///
+/// A gap is the missing axis of the provider's per-million-token rates, so it
+/// covers only measurements priced at those rates: unit `token` and the
+/// cache-write lifetime units (see [`billed_per_million_tokens`]). DeepSeek's
+/// peak/off-peak bands select among its token rates; a rate stated per
+/// request, second or character has no band axis to be missing. The catalog
+/// serves `deepseek/search`, for example, as the single key
+/// `rate.request.per_request`. Those measurements are looked up like any
+/// other provider's, even on an event whose token measurements are refused.
 const CATALOG_COVERAGE_GAPS: &[(&str, UnpricedReason, &str, i64)] = &[(
     "deepseek",
     UnpricedReason::RateTimeBanded,
     "no band, validity or effective-window field in the catalog payload, so a \
-     served rate cannot be attributed to the UTC band that selects it",
+     served per-million-token rate cannot be attributed to the UTC band that \
+     selects it",
     // DeepSeek's peak/off-peak rates take effect at 2026-08-16 16:00 UTC:
     // https://api-docs.deepseek.com/news/news260813
     1_786_896_000_000,
 )];
+
+/// True for the units the catalog prices per million tokens: plain `token`
+/// and the cache-write lifetime units such as `token_cache_5m`. These are the
+/// only measurements a coverage gap covers; every other unit has a key of its
+/// own (`rate.<role>.per_<unit>`).
+fn billed_per_million_tokens(unit: &str) -> bool {
+    unit == "token" || cache_write_ttl(unit).is_some()
+}
 
 impl UnpricedReason {
     pub const fn as_str(self) -> &'static str {
@@ -661,7 +679,59 @@ fn resolve_reprice_with_catalog(
         // a local opinion indistinguishable from a producer's payload for
         // anyone reading the column. The reason enum carries what the row
         // needs; the missing axis is for the reader of this file.
-        return Ok(unpriced_all(plan, *reason, None, None, None));
+        //
+        // The gap covers only token-priced measurements. An event with none
+        // falls through to the ordinary lookup below; an event with only
+        // token measurements is refused whole, without catalog IO.
+        if plan
+            .targets
+            .iter()
+            .all(|measurement| billed_per_million_tokens(&measurement.unit))
+        {
+            return Ok(unpriced_all(plan, *reason, None, None, None));
+        }
+        if plan
+            .targets
+            .iter()
+            .any(|measurement| billed_per_million_tokens(&measurement.unit))
+        {
+            // A mixed event: price the other measurements as a plan of their
+            // own. That plan holds no token measurement, so this gap no
+            // longer applies to it and it passes every check above again;
+            // it keeps `all_measurements`, so a context tier still sees the
+            // whole prompt.
+            let mut unbanded = plan.clone();
+            unbanded
+                .targets
+                .retain(|measurement| !billed_per_million_tokens(&measurement.unit));
+            let mut looked_up = resolve_reprice_with_catalog(&unbanded, catalog)?
+                .measurements
+                .into_iter();
+            // Reassemble in the plan's order, which the commit checks.
+            let measurements = plan
+                .targets
+                .iter()
+                .map(|measurement| {
+                    if billed_per_million_tokens(&measurement.unit) {
+                        Some(ResolvedMeasurement {
+                            role: measurement.role.clone(),
+                            unit: measurement.unit.clone(),
+                            supersedes: head_id(measurement),
+                            decision: ChargeDecision::Unpriced {
+                                reason: *reason,
+                                catalog_source: None,
+                                resolved_at_ms: None,
+                                catalog_entry: None,
+                            },
+                        })
+                    } else {
+                        looked_up.next()
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or(PricingError::Refused(PricingRefusal::Malformed))?;
+            return Ok(ResolvedReprice::for_plan(plan, measurements));
+        }
     }
     let Some(catalog) = catalog else {
         return Ok(unpriced_all(
@@ -2868,6 +2938,24 @@ mod tests {
         occurred_at_ms: Option<i64>,
         measurements: Vec<MeasurementInput>,
     ) -> String {
+        record_for_model(
+            conn,
+            producer_ref,
+            (provider, "model"),
+            basis,
+            occurred_at_ms,
+            measurements,
+        )
+    }
+
+    fn record_for_model(
+        conn: &mut Connection,
+        producer_ref: &str,
+        (provider, model): (&str, &str),
+        basis: ChargeBasis,
+        occurred_at_ms: Option<i64>,
+        measurements: Vec<MeasurementInput>,
+    ) -> String {
         record_event(
             conn,
             &EventRecordRequest {
@@ -2888,7 +2976,7 @@ mod tests {
                 attempt_ordinal: None,
                 vendor_request_id: None,
                 provider: Some(provider.into()),
-                model: Some("model".into()),
+                model: Some(model.into()),
                 account_ref: Some("account".into()),
                 auth_selection: None,
                 resolved_credential: None,
@@ -3130,6 +3218,237 @@ mod tests {
         // test checked only the reason, which is why 80 production rows carry
         // a local sentence in a producer's column.
         assert_eq!(stored, ("rate_time_banded".into(), None, None));
+    }
+
+    /// The catalog's `deepseek/search` key: 75 × 10⁻² USD per 1,000 requests.
+    fn deepseek_search_rate() -> Value {
+        let mut value = rate(75);
+        value["exponent"] = json!(2);
+        value["per"] = json!(1000);
+        value["increment"] = json!({"kind":"unknown"});
+        value["minimum_quantity"] = json!({"kind":"unknown"});
+        value
+    }
+
+    fn search_request(quantity: i64) -> MeasurementInput {
+        MeasurementInput {
+            unit: "request".into(),
+            ..measurement("request", Some(quantity))
+        }
+    }
+
+    /// Every stored row of the event, by role:
+    /// (role, unit, outcome, charge_nanos, unpriced_reason, resolved_at_ms,
+    /// catalog_entry fact key).
+    #[allow(clippy::type_complexity)]
+    fn banded_rows(
+        conn: &Connection,
+        event_id: &str,
+    ) -> Vec<(
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    )> {
+        conn.prepare(
+            "SELECT role,unit,outcome,charge_nanos,unpriced_reason,resolved_at_ms,
+                    json_extract(catalog_entry,'$.fact_key')
+             FROM priced_charge
+             WHERE event_key=(SELECT event_key FROM usage_event WHERE event_id=?1)
+             ORDER BY role,unit",
+        )
+        .unwrap()
+        .query_map([event_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// A per-request rate has no band axis, so a DeepSeek web search after
+    /// the band date prices from its own catalog key.
+    #[test]
+    fn deepseek_search_request_after_band_date_prices_at_its_flat_request_rate() {
+        let mut conn = conn();
+        let banded = CATALOG_COVERAGE_GAPS[0].3;
+        let event_id = record_for_model(
+            &mut conn,
+            "web-search",
+            ("deepseek", "search"),
+            ChargeBasis::MeteredApi,
+            Some(banded),
+            vec![search_request(1)],
+        );
+        let fake = FakeCatalog::new(BTreeMap::new());
+        fake.response.lock().unwrap().models = BTreeMap::from([(
+            "deepseek/search".into(),
+            BTreeMap::from([("rate.request.per_request".into(), deepseek_search_rate())]),
+        )]);
+        reprice_event(
+            &mut conn,
+            &event_id,
+            &client(fake.clone()),
+            banded,
+            PricingOrigin::PricingPass,
+        )
+        .unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            banded_rows(&conn, &event_id),
+            vec![(
+                "request".into(),
+                "request".into(),
+                "priced".into(),
+                Some(750_000),
+                None,
+                Some(banded),
+                Some("rate.request.per_request".into()),
+            )]
+        );
+    }
+
+    /// Token measurements, including a cache-write lifetime unit, keep the
+    /// event-wide refusal: no lookup and no catalog columns.
+    #[test]
+    fn deepseek_token_measurements_after_band_date_stay_time_banded() {
+        let mut conn = conn();
+        let event_id = record_for_provider(
+            &mut conn,
+            "chat",
+            "deepseek",
+            ChargeBasis::MeteredApi,
+            Some(CATALOG_COVERAGE_GAPS[0].3),
+            vec![
+                measurement("input", Some(1_000)),
+                measurement("output", Some(500)),
+                MeasurementInput {
+                    unit: "token_cache_5m".into(),
+                    ..measurement("cache_write", Some(200))
+                },
+            ],
+        );
+        let fake = FakeCatalog::new(BTreeMap::new());
+        fake.response.lock().unwrap().models = BTreeMap::from([(
+            "deepseek/model".into(),
+            BTreeMap::from([
+                ("rate.input".into(), rate(3_000)),
+                ("rate.output".into(), rate(3_000)),
+                ("rate.cache_write.ttl.5m".into(), rate(3_000)),
+            ]),
+        )]);
+        reprice_event(
+            &mut conn,
+            &event_id,
+            &client(fake.clone()),
+            1_000,
+            PricingOrigin::PricingPass,
+        )
+        .unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+        let banded = |role: &str, unit: &str| {
+            (
+                role.into(),
+                unit.into(),
+                "unpriced".into(),
+                None,
+                Some("rate_time_banded".into()),
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            banded_rows(&conn, &event_id),
+            vec![
+                banded("cache_write", "token_cache_5m"),
+                banded("input", "token"),
+                banded("output", "token"),
+            ]
+        );
+    }
+
+    /// A mixed event refuses its token measurements and prices the request
+    /// from the catalog, in one pricing pass that heads every measurement.
+    #[test]
+    fn deepseek_mixed_event_after_band_date_refuses_tokens_and_prices_the_request() {
+        let mut conn = conn();
+        let banded = CATALOG_COVERAGE_GAPS[0].3;
+        let event_id = record_for_model(
+            &mut conn,
+            "chat-with-search",
+            ("deepseek", "search"),
+            ChargeBasis::MeteredApi,
+            Some(banded),
+            vec![
+                measurement("input", Some(1_000)),
+                search_request(1),
+                MeasurementInput {
+                    unit: "token_cache_5m".into(),
+                    ..measurement("cache_write", Some(200))
+                },
+            ],
+        );
+        let fake = FakeCatalog::new(BTreeMap::new());
+        fake.response.lock().unwrap().models = BTreeMap::from([(
+            "deepseek/search".into(),
+            BTreeMap::from([
+                ("rate.input".into(), rate(3_000)),
+                ("rate.cache_write.ttl.5m".into(), rate(3_000)),
+                ("rate.request.per_request".into(), deepseek_search_rate()),
+            ]),
+        )]);
+        reprice_event(
+            &mut conn,
+            &event_id,
+            &client(fake.clone()),
+            banded,
+            PricingOrigin::PricingPass,
+        )
+        .unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        let refused = |role: &str, unit: &str| {
+            (
+                role.into(),
+                unit.into(),
+                "unpriced".into(),
+                None,
+                Some("rate_time_banded".into()),
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            banded_rows(&conn, &event_id),
+            vec![
+                refused("cache_write", "token_cache_5m"),
+                refused("input", "token"),
+                (
+                    "request".into(),
+                    "request".into(),
+                    "priced".into(),
+                    Some(750_000),
+                    None,
+                    Some(banded),
+                    Some("rate.request.per_request".into()),
+                ),
+            ]
+        );
+        // Every measurement now has a head, so the event leaves the queue.
+        let queued: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pricing_pending", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(queued, 0);
     }
 
     /// The coverage-gap list is the ONLY source of this refusal. Emptying it
