@@ -1159,6 +1159,250 @@ fn media_voice_call_v1_pinned_reply_prices_each_record_at_its_model_rates() {
     }).unwrap();
 }
 
+/// The `usage.read` reply bodies Voice and Media's real handler served for
+/// three GPT-Live calls, each read from its own fresh store, checked against
+/// the folder's pinned SHA256SUMS. Returns `(file name, body bytes)`.
+fn gpt_live_v1_replies() -> Vec<(&'static str, Vec<u8>)> {
+    use sha2::{Digest, Sha256};
+
+    let directory =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/colliculus-gpt-live-v1");
+    let manifest = std::fs::read(directory.join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&manifest)),
+        "f248413e8a09b511891d1167e939e3e806b6b9ad184695f57afd8a5b816ae963"
+    );
+    let mut listed = Vec::new();
+    for line in std::str::from_utf8(&manifest).unwrap().lines() {
+        let (expected, file) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(directory.join(file)).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            expected,
+            "{file} differs from the upstream sample"
+        );
+        listed.push(file.to_owned());
+    }
+    assert_eq!(
+        listed,
+        [
+            "README.md",
+            "call_with_camera.json",
+            "call_with_standby.json",
+            "call_without_camera.json"
+        ]
+    );
+    [
+        "call_with_camera.json",
+        "call_with_standby.json",
+        "call_without_camera.json",
+    ]
+    .into_iter()
+    .map(|file| (file, std::fs::read(directory.join(file)).unwrap()))
+    .collect()
+}
+
+/// A peer that serves `body` verbatim as the first `usage.read` reply, so the
+/// reader decodes the producer's bytes rather than a page rebuilt from
+/// Astrocyte's own types, and an empty page after it.
+fn single_page_peer(body: Vec<u8>) -> Peer {
+    Peer::start_bytes(Arc::new(move |value| {
+        let (kind, reply) = if value["op"] == "route.open" {
+            opened()
+        } else if value["method"] == "usage.ack" {
+            assert_eq!(value["params"]["through_seq"], 1);
+            result(json!({"acked_through_seq":1}))
+        } else if value["method"] == "usage.read" && value["params"]["after_seq"] == 0 {
+            return (FrameType::Response, body.clone());
+        } else if value["method"] == "usage.read" {
+            result(page(vec![]))
+        } else {
+            // The full tick also asks attribution publishers for facts on the
+            // same connection; this peer plays only Colliculus.
+            (
+                FrameType::Error,
+                json!({"code":"unknown_operation","message":"not served here"}),
+            )
+        };
+        (kind, serde_json::to_vec(&reply).unwrap())
+    }))
+}
+
+/// `[role, kind, source, quantity_units, quantity_exponent]` of every stored
+/// measurement, by role.
+fn stored_measurements(state: &SharedState) -> Value {
+    state
+        .with_conn(|conn| {
+            let rows = conn
+                .prepare(
+                    "SELECT role,kind,source,quantity_units,quantity_exponent
+                     FROM measurement ORDER BY role",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok(json!([
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i32>(4)?
+                    ]))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            Ok(json!(rows))
+        })
+        .unwrap()
+}
+
+#[test]
+fn media_gpt_live_v1_served_pages_record_without_set_aside() {
+    let expected = [
+        json!([
+            ["input_audio", "billed", "vendor_reply", 2, 0],
+            ["input_video", "billed", "caller_reported", 125, -2]
+        ]),
+        json!([
+            ["input_audio", "billed", "vendor_reply", 175, -2],
+            ["input_video", "billed", "caller_reported", 15, -1],
+            ["standby", "billed", "vendor_reply", 125, -2]
+        ]),
+        json!([["input_audio", "billed", "vendor_reply", 1, 0]]),
+    ];
+    for ((file, body), measurements) in gpt_live_v1_replies().into_iter().zip(expected) {
+        let peer = single_page_peer(body);
+        let state = test_state();
+        tick(&state, &peer.source());
+        assert_eq!(count(&state, "usage_event"), 1, "{file}");
+        assert_eq!(count(&state, "set_aside_record"), 0, "{file}");
+        assert_eq!(count(&state, "rejected_delivery"), 0, "{file}");
+        assert_eq!(cursor(&state).as_deref(), Some("1"), "{file}");
+        assert_eq!(peer.calls("usage.ack").len(), 1, "{file}");
+        assert_eq!(state.producer_degraded_reason(SOURCE_KEY), None, "{file}");
+        assert_eq!(stored_measurements(&state), measurements, "{file}");
+        let incomplete = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT json_extract(media_facts,'$.incomplete') FROM usage_event",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(
+            incomplete,
+            (file == "call_without_camera.json").then_some(1),
+            "{file}"
+        );
+    }
+}
+
+/// Model Catalog's live GPT-Live facts: $0.05 a minute of audio, $0.02 a
+/// minute of camera on top of the audio, and $0.02 a minute of standby.
+struct GptLiveCatalog;
+
+impl CatalogConnection for GptLiveCatalog {
+    fn catalog_status(
+        &self,
+        _: fusiform_protocol::StatusRequest,
+    ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
+        // The sampled calls start at 0 ms (the producer's test clock), so the
+        // catalog's history must cover 0 ms for them to price at all.
+        Ok(serde_json::from_value(json!({
+            "source":"gpt-live-fixture", "catalog_version":1,
+            "model_count":1, "era_count":1, "recent_polls":[],
+            "history_begins_at_ms":0
+        }))
+        .unwrap())
+    }
+
+    fn catalog_get(
+        &self,
+        request: fusiform_protocol::CatalogGetRequest,
+    ) -> Result<fusiform_protocol::CatalogGetResponse, CatalogCallError> {
+        let per_minute = |units: i64| {
+            json!({"state":"priced", "units":units, "exponent":9, "per":60,
+                "currency":"USD", "unit_provenance":{"kind":"stated"},
+                "increment":{"kind":"none"}, "minimum_quantity":{"kind":"none"}})
+        };
+        Ok(serde_json::from_value(json!({
+            "source":"gpt-live-fixture", "resolved_at_ms":request.at_ms,
+            "catalog_version":1,
+            "models":{"openai/gpt-live-1.2":{
+                "rate.input_audio.per_second":per_minute(50_000_000),
+                "rate.input_video.per_second":per_minute(20_000_000),
+                "rate.standby.per_second":per_minute(20_000_000)
+            }},
+            "withheld":[], "uncertain":[], "overridden":[]
+        }))
+        .unwrap())
+    }
+}
+
+#[test]
+fn media_gpt_live_v1_served_pages_price_each_role_from_its_own_key() {
+    let expected = [
+        json!([
+            ["input_audio", 1_666_667, "rate.input_audio.per_second"],
+            ["input_video", 416_667, "rate.input_video.per_second"]
+        ]),
+        json!([
+            ["input_audio", 1_458_333, "rate.input_audio.per_second"],
+            ["input_video", 500_000, "rate.input_video.per_second"],
+            ["standby", 416_667, "rate.standby.per_second"]
+        ]),
+        json!([["input_audio", 833_333, "rate.input_audio.per_second"]]),
+    ];
+    for ((file, body), charges) in gpt_live_v1_replies().into_iter().zip(expected) {
+        // The samples come from Voice and Media's test harness, which names
+        // its fake routing peer `fixture`; live GPT-Live records say
+        // `openai`. Only that field is rewritten so the catalog lookup sees
+        // the live provider; everything else is served as recorded.
+        let mut reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            reply["result"]["entries"][0]["record"]["provider"], "fixture",
+            "{file}"
+        );
+        reply["result"]["entries"][0]["record"]["provider"] = json!("openai");
+        let peer = single_page_peer(serde_json::to_vec(&reply).unwrap());
+        let state = test_state();
+        tick(&state, &peer.source());
+        assert_eq!(count(&state, "usage_event"), 1, "{file}");
+        state
+            .install_catalog(Some(
+                CatalogClient::connect(Arc::new(GptLiveCatalog)).unwrap(),
+            ))
+            .unwrap();
+        let pass =
+            crate::refresher::run_pricing_pass(&state, 5_000, &AtomicBool::new(false)).unwrap();
+        assert_eq!(pass.priced, 1, "{file}");
+        let stored = state
+            .with_conn(|conn| {
+                let rows = conn
+                    .prepare(
+                        "SELECT role,charge_nanos,json_extract(catalog_entry,'$.fact_key')
+                         FROM priced_charge ORDER BY role",
+                    )
+                    .unwrap()
+                    .query_map([], |row| {
+                        Ok(json!([
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<String>>(2)?
+                        ]))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                Ok(json!(rows))
+            })
+            .unwrap();
+        assert_eq!(stored, charges, "{file}");
+    }
+}
+
 #[test]
 fn media_incomplete_is_immutable_and_prices_only_reported_counts() {
     use serde_json::value::RawValue;
