@@ -1,7 +1,8 @@
 //! Bounded pricing walks and coverage backfills live here so their transaction rules stay together.
 
 use super::*;
-use std::collections::HashSet;
+use astrocyte_core::pricing::ScheduledEra;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// How many events that already carry an uncovered charge head one pass may
 /// re-resolve against newly declared subscription coverage.
@@ -28,9 +29,8 @@ const COVERAGE_BACKFILL_PER_PASS: usize = 512;
 /// Like the coverage backfill above, this bounds catch-up work per tick so a
 /// backlog (about 3,600 DeepSeek calls when windows were first served) is
 /// repriced over several ticks rather than holding one. The queued calls are
-/// priced on later ticks within the ordinary per-tick budget, and their own
-/// catalog reads serve the definitions again, so the catch-up keeps going
-/// until none is left.
+/// priced on later ticks within the ordinary per-tick budget. Kept window
+/// definitions let the catch-up continue even when those reads serve none.
 const RESCHEDULED_REQUEUE_PER_PASS: usize = 512;
 
 /// How many priced events one write transaction commits.
@@ -138,17 +138,20 @@ pub(crate) struct PricingWalk {
     /// Where the coverage backfill resumes; see [`BackfillSweep`].
     backfill: BackfillSweep,
     backfill_first_next: bool,
-    /// Per provider, the served window definitions whose `rate_time_banded`
-    /// catch-up found fewer calls than its bound, so no call those
-    /// definitions cover is left to put back in the queue. A pass skips the
-    /// catch-up while a read serves the same definitions again; a changed set
-    /// starts it over.
-    rescheduled_drained:
-        std::collections::HashMap<String, Vec<astrocyte_core::pricing::ScheduledEra>>,
-    /// The rates version (`rate_cache_state.catalog_version`) at which the
-    /// `rate_time_banded` catch-up was last seeded; `None` until the first
-    /// seed after start. See [`seed_time_band_catch_up`].
-    time_band_seeded_version: Option<i64>,
+    /// Latest served window definitions for each provider in this rates version.
+    rescheduled: BTreeMap<String, RescheduledProvider>,
+    /// The version (`rate_cache_state.catalog_version`) of the kept definitions.
+    time_band_version: Option<i64>,
+    /// Whether the catch-up seed succeeded at that version.
+    time_band_seeded: bool,
+}
+
+#[derive(Debug, Default)]
+struct RescheduledProvider {
+    eras: Vec<ScheduledEra>,
+    /// A scan found fewer calls than its bound, so none covered by these eras
+    /// is left to queue. A different set of eras starts the scan again.
+    drained: bool,
 }
 
 /// The coverage backfill's position, carried across refresher ticks.
@@ -195,8 +198,30 @@ impl PricingWalk {
             backlog_logged: false,
             backfill: BackfillSweep::default(),
             backfill_first_next: false,
-            rescheduled_drained: std::collections::HashMap::new(),
-            time_band_seeded_version: None,
+            rescheduled: BTreeMap::new(),
+            time_band_version: None,
+            time_band_seeded: false,
+        }
+    }
+
+    fn remember_scheduled_eras(&mut self, served: BTreeSet<ScheduledEra>) {
+        let mut by_provider: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        for era in served {
+            by_provider
+                .entry(era.provider.clone())
+                .or_default()
+                .push(era);
+        }
+        // A missing provider means no read served its windows this pass, not
+        // that its windows were withdrawn.
+        for (provider, eras) in by_provider {
+            let kept = self.rescheduled.entry(provider).or_default();
+            if kept.eras != eras {
+                *kept = RescheduledProvider {
+                    eras,
+                    drained: false,
+                };
+            }
         }
     }
 
@@ -385,7 +410,7 @@ struct PricedGroup {
     attempted: usize,
     outcomes: Vec<(String, Result<PricingOutcome, String>)>,
     /// The window definitions the group's catalog reads served.
-    scheduled_eras: Vec<astrocyte_core::pricing::ScheduledEra>,
+    scheduled_eras: Vec<ScheduledEra>,
 }
 
 /// Price a group of events with one write transaction, and return each
@@ -560,17 +585,18 @@ fn run_pricing_walk_with_clock(
     let mut failures = Vec::new();
     let mut failed = HashSet::new();
     let mut attempted = HashSet::new();
-    if catalog.is_some() && !stop.load(Ordering::Relaxed) {
-        seed_time_band_catch_up(state, walk, &mut pass, &mut failures);
-    }
+    let time_band_ready = catalog.is_some()
+        && !stop.load(Ordering::Relaxed)
+        && seed_time_band_catch_up(state, walk, &mut pass, &mut failures);
 
     // Keyset pagination: each group starts after the last id of the one
     // before, so an event that stays queued because it failed is not read
     // again in this pass and cannot hold the pass on one group.
     let tick_started = now();
     let deadline = tick_started.checked_add(budget.tick_time);
-    let price_group = |group: &[String]| {
-        price_event_group(
+    let mut scheduled_eras = BTreeSet::new();
+    let mut price_group = |group: &[String]| {
+        let mut priced = price_event_group(
             state,
             catalog.as_ref(),
             group,
@@ -578,7 +604,11 @@ fn run_pricing_walk_with_clock(
             stop,
             deadline,
             now,
-        )
+        )?;
+        if time_band_ready {
+            scheduled_eras.extend(std::mem::take(&mut priced.scheduled_eras));
+        }
+        Some(priced)
     };
     let expired = || deadline.is_some_and(|deadline| now() >= deadline);
     // If fresh queue work used the whole budget, give repair the first turn
@@ -589,20 +619,20 @@ fn run_pricing_walk_with_clock(
         run_coverage_backfill(
             state,
             walk,
-            &price_group,
+            &mut price_group,
             &mut pass,
             &mut failures,
             &mut attempted,
             &failed,
         );
         if stop.load(Ordering::Relaxed) || expired() {
+            walk.remember_scheduled_eras(scheduled_eras);
             return finish_pricing_pass(pass, failures);
         }
     }
     let mut slowest_group = Duration::ZERO;
     let mut taken = 0_usize;
     let mut reached_end = false;
-    let mut scheduled_eras = std::collections::BTreeSet::new();
     loop {
         let remaining = budget.tick_events.saturating_sub(taken);
         if remaining == 0 {
@@ -617,6 +647,7 @@ fn run_pricing_walk_with_clock(
             Ok(group) => group,
             Err(error) => {
                 failures.push(error);
+                walk.remember_scheduled_eras(scheduled_eras);
                 return finish_pricing_pass(pass, failures);
             }
         };
@@ -629,14 +660,14 @@ fn run_pricing_walk_with_clock(
         let Some(PricedGroup {
             attempted: processed,
             outcomes,
-            scheduled_eras: group_eras,
+            ..
         }) = price_group(&group)
         else {
             // The cursor stays before this group, so the next pass starts
             // with it.
+            walk.remember_scheduled_eras(scheduled_eras);
             return finish_pricing_pass(pass, failures);
         };
-        scheduled_eras.extend(group_eras);
         for (event_id, outcome) in outcomes {
             match outcome {
                 Ok(PricingOutcome::Priced) => pass.priced += 1,
@@ -684,7 +715,7 @@ fn run_pricing_walk_with_clock(
             run_coverage_backfill(
                 state,
                 walk,
-                &price_group,
+                &mut price_group,
                 &mut pass,
                 &mut failures,
                 &mut attempted,
@@ -693,26 +724,25 @@ fn run_pricing_walk_with_clock(
         }
         walk.backfill_first_next = expired();
     }
-    if !stop.load(Ordering::Relaxed) {
-        requeue_rescheduled(state, walk, &scheduled_eras, &mut pass, &mut failures);
+    walk.remember_scheduled_eras(scheduled_eras);
+    if time_band_ready && !stop.load(Ordering::Relaxed) {
+        requeue_rescheduled(state, walk, &mut pass, &mut failures);
     }
     finish_pricing_pass(pass, failures)
 }
 
-/// Once after start, and again whenever the rates version the rate cache is
-/// keyed on moves, queue the newest call of each provider still refused
-/// `rate_time_banded` (see `enqueue_time_band_seed_in_tx`). Its pricing read
-/// brings the provider's window definitions to the pass, and
-/// [`requeue_rescheduled`] then queues the other refused calls they cover, so
-/// the catch-up does not wait for a new call of the provider. If the catalog
-/// still serves no definition, that one call is refused again, once per
-/// version. A failed seed is retried on the next pass.
+/// With each new rates version (including at start), discard the old window
+/// definitions and seed the catch-up with one refused call per provider,
+/// preferring token calls. Its pricing read can supply windows without waiting
+/// for a new call of the provider. A failed seed is retried on the next pass.
+/// Returns false if the version could not be read, so the pass cannot use
+/// potentially stale definitions.
 fn seed_time_band_catch_up(
     state: &SharedState,
     walk: &mut PricingWalk,
     pass: &mut PricingPass,
     failures: &mut Vec<String>,
-) {
+) -> bool {
     let version = match state.with_conn(|conn| {
         conn.query_row(
             "SELECT catalog_version FROM rate_cache_state WHERE id=1",
@@ -724,11 +754,16 @@ fn seed_time_band_catch_up(
         Ok(version) => version,
         Err(error) => {
             failures.push(error);
-            return;
+            return false;
         }
     };
-    if walk.time_band_seeded_version == Some(version) {
-        return;
+    if walk.time_band_version != Some(version) {
+        walk.rescheduled.clear();
+        walk.time_band_version = Some(version);
+        walk.time_band_seeded = false;
+    }
+    if walk.time_band_seeded {
+        return true;
     }
     match state.ordered_write(|tx| {
         let queued = astrocyte_core::pricing::enqueue_time_band_seed_in_tx(tx)
@@ -737,34 +772,23 @@ fn seed_time_band_catch_up(
     }) {
         Ok(queued) => {
             pass.time_band_seeded += queued;
-            walk.time_band_seeded_version = Some(version);
+            walk.time_band_seeded = true;
         }
         Err(error) => failures.push(error),
     }
+    true
 }
 
 /// Put back in the queue, up to the walk's bound, calls refused
-/// `rate_time_banded` that a window definition served during this pass now
-/// covers, provider by provider. They are priced on a later pass, and their
-/// new heads supersede the refusals. A provider whose served definitions
-/// already found fewer calls than the bound is skipped until a read serves a
-/// different set of definitions for it.
+/// `rate_time_banded` that the kept window definitions cover. They are priced
+/// on a later pass, and their new heads supersede the refusals.
 fn requeue_rescheduled(
     state: &SharedState,
     walk: &mut PricingWalk,
-    scheduled_eras: &std::collections::BTreeSet<astrocyte_core::pricing::ScheduledEra>,
     pass: &mut PricingPass,
     failures: &mut Vec<String>,
 ) {
-    let mut by_provider: std::collections::BTreeMap<&str, Vec<_>> =
-        std::collections::BTreeMap::new();
-    for era in scheduled_eras {
-        by_provider
-            .entry(era.provider.as_str())
-            .or_default()
-            .push(era.clone());
-    }
-    for (provider, eras) in by_provider {
+    for (provider, kept) in &mut walk.rescheduled {
         let remaining = walk
             .budget
             .rescheduled_events
@@ -772,22 +796,19 @@ fn requeue_rescheduled(
         if remaining == 0 {
             return;
         }
-        if walk.rescheduled_drained.get(provider) == Some(&eras) {
+        if kept.drained {
             continue;
         }
         match state.ordered_write(|tx| {
-            let queued =
-                astrocyte_core::pricing::enqueue_rescheduled_in_tx(tx, provider, &eras, remaining)
-                    .map_err(|error| format!("requeue calls refused rate_time_banded: {error}"))?;
+            let queued = astrocyte_core::pricing::enqueue_rescheduled_in_tx(
+                tx, provider, &kept.eras, remaining,
+            )
+            .map_err(|error| format!("requeue calls refused rate_time_banded: {error}"))?;
             Ok((queued, queued != 0))
         }) {
             Ok(queued) => {
                 pass.rescheduled += queued;
-                if queued < remaining {
-                    walk.rescheduled_drained.insert(provider.to_owned(), eras);
-                } else {
-                    walk.rescheduled_drained.remove(provider);
-                }
+                kept.drained = queued < remaining;
             }
             Err(error) => failures.push(error),
         }
@@ -800,7 +821,7 @@ fn requeue_rescheduled(
 fn run_coverage_backfill(
     state: &SharedState,
     walk: &mut PricingWalk,
-    price_group: &impl Fn(&[String]) -> Option<PricedGroup>,
+    price_group: &mut impl FnMut(&[String]) -> Option<PricedGroup>,
     pass: &mut PricingPass,
     failures: &mut Vec<String>,
     attempted: &mut HashSet<String>,

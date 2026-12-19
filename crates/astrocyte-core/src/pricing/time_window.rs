@@ -232,8 +232,9 @@ pub fn enqueue_rescheduled_in_tx(
 }
 
 /// Put back in the pricing queue, for each provider whose calls can be refused
-/// `rate_time_banded`, the newest of its events whose current charge head on
-/// some measurement is still that refusal. Returns how many were queued.
+/// `rate_time_banded`, its newest still-refused event with a token measurement,
+/// or its newest still-refused event if none has a token measurement. Returns
+/// how many were queued.
 ///
 /// This starts the catch-up that [`enqueue_rescheduled_in_tx`] carries on.
 /// That catch-up runs only after a pricing read of the provider serves its
@@ -241,10 +242,11 @@ pub fn enqueue_rescheduled_in_tx(
 /// read. Without this seed, refused calls wait for the provider's next new
 /// call, which never comes on a computer that no longer uses the provider.
 /// Queueing one refused event makes the next pass read the catalog at its
-/// instant. The newest is chosen so that the read falls inside the latest
-/// definition's period of force. If the reply serves the provider's
-/// definitions, the catch-up queues the other refused calls they cover. If it
-/// serves none, the event is refused again and nothing else happens.
+/// instant. Token calls come first because the catalog serves windows on
+/// pages with window-rate keys, not on pages for flat rates such as search.
+/// Among the preferred calls, the newest is most likely to fall inside the
+/// latest definition's period of force. The catch-up then queues the other
+/// refused calls the served definitions cover.
 ///
 /// The candidate providers come from `CATALOG_COVERAGE_GAPS`, not from the
 /// stored refusals: that list is the only place that refuses a call
@@ -259,18 +261,26 @@ pub fn enqueue_rescheduled_in_tx(
 /// the queue prices it anyway.
 pub fn enqueue_time_band_seed_in_tx(conn: &Connection) -> rusqlite::Result<usize> {
     let mut statement = conn.prepare_cached(TIME_BAND_SEED_SQL)?;
+    let token_units = time_band_seed_token_units();
     let mut queued = 0;
     for (provider, _, _, effective_from_ms) in super::CATALOG_COVERAGE_GAPS
         .iter()
         .filter(|(_, reason, _, _)| matches!(reason, super::UnpricedReason::RateTimeBanded))
     {
-        queued += statement.execute(params![provider, effective_from_ms])?;
+        queued += statement.execute(params![provider, effective_from_ms, token_units])?;
     }
     Ok(queued)
 }
 
+pub(super) fn time_band_seed_token_units() -> String {
+    let units: Vec<_> = std::iter::once("token")
+        .chain(crate::catalog_client::CACHE_WRITE_TTLS.map(|(unit, _)| unit))
+        .collect();
+    serde_json::json!(units).to_string()
+}
+
 /// The pick of [`enqueue_time_band_seed_in_tx`] for one provider (`?1`), from
-/// the instant its gap takes effect (`?2`).
+/// the instant its gap takes effect (`?2`). `?3` lists the per-million-token units.
 ///
 /// `INDEXED BY` holds the plan on the provider index. The time indexes
 /// (`usage_event_summary_time` on `occurred_at_ms, event_key`, say) match the
@@ -295,5 +305,9 @@ pub(super) const TIME_BAND_SEED_SQL: &str = "INSERT OR IGNORE INTO pricing_pendi
                  SELECT 1 FROM priced_charge child WHERE child.supersedes = charge.charge_key
              )
        )
-     ORDER BY event.occurred_at_ms DESC, event.event_key DESC
+     ORDER BY EXISTS (
+         SELECT 1 FROM measurement
+         WHERE measurement.event_key = event.event_key
+           AND measurement.unit IN (SELECT value FROM json_each(?3))
+     ) DESC, event.occurred_at_ms DESC, event.event_key DESC
      LIMIT 1";

@@ -785,7 +785,7 @@ pub(crate) fn cache_write_ttl(unit: &str) -> Option<&'static str> {
         .find_map(|(known, ttl)| (*known == unit).then_some(*ttl))
 }
 
-const CACHE_WRITE_TTLS: [(&str, &str); 5] = [
+pub(crate) const CACHE_WRITE_TTLS: [(&str, &str); 5] = [
     ("token_cache_5m", "5m"),
     ("token_cache_30m", "30m"),
     ("token_cache_1h", "1h"),

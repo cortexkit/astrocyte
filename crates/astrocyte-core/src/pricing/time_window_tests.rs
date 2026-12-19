@@ -573,9 +573,10 @@ fn the_time_band_seed_queues_the_newest_refused_call_through_the_provider_index(
     let plan = conn
         .prepare(&format!("EXPLAIN QUERY PLAN {}", time_window::TIME_BAND_SEED_SQL))
         .unwrap()
-        .query_map(params!["deepseek", CATALOG_COVERAGE_GAPS[0].3], |row| {
-            row.get::<_, String>(3)
-        })
+        .query_map(
+            params!["deepseek", CATALOG_COVERAGE_GAPS[0].3, time_window::time_band_seed_token_units()],
+            |row| row.get::<_, String>(3),
+        )
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
@@ -584,7 +585,12 @@ fn the_time_band_seed_queues_the_newest_refused_call_through_the_provider_index(
         plan.iter().any(|step| step.starts_with("SEARCH event USING INDEX usage_event_statement_match (provider=?)")),
         "{plan:#?}"
     );
-    assert!(!plan.iter().any(|step| step.starts_with("SCAN")), "{plan:#?}");
+    // The only scan should be of the short list of token units, not a table
+    // of stored facts.
+    assert!(
+        !plan.iter().any(|step| step.starts_with("SCAN") && !step.starts_with("SCAN json_each VIRTUAL TABLE")),
+        "{plan:#?}"
+    );
 }
 
 /// An edit to a served `deepseek/deepseek-flash` row.
