@@ -38,10 +38,17 @@ impl References {
                 start_mid: text("start_mid"),
                 first_reply_mid: None,
             },
+            // Only hosts whose chats an app can open by (harness, session) get
+            // a chat reference. Antigravity's `session` is the session the app
+            // opens (`alfonso:bg_…`), not Google's own conversation id, which
+            // the payer row carries as `host_session`.
             RunnerKind::Thalamus => Self {
                 chat: text("harness")
                     .filter(|harness| {
-                        matches!(harness.as_str(), "opencode2" | "pi" | "claude-code")
+                        matches!(
+                            harness.as_str(),
+                            "opencode2" | "pi" | "claude-code" | "antigravity"
+                        )
                     })
                     .zip(text("session"))
                     .map(|(harness, session)| Chat { harness, session }),

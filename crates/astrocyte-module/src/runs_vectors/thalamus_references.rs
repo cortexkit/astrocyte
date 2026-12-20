@@ -156,3 +156,43 @@ fn thalamus_run_reference_samples_match_checksums_and_replay_through_live_reader
         replay_case(case);
     }
 }
+
+/// Antigravity turn-end events name the bound session (`alfonso:bg_…`), which
+/// is the chat an app opens, beside the host's own id on the payer row. The
+/// body below has the shape of a live Thalamus 0.x Antigravity turn end, with
+/// synthetic ids.
+#[test]
+fn an_antigravity_turn_end_names_its_chat() {
+    let bytes = serde_json::to_vec(&json!({
+        "session_ref": "00000000000000000000000000000a91",
+        "scope": {"owner": "reserved:prefrontal", "ref": "00000000000000000000000000000b02", "epoch": 2},
+        "harness": "antigravity",
+        "seq": 28672,
+        "at_ms": 1_797_623_463_214_i64,
+        "turn_id": "00000000000000000000000000000c03",
+        "quality": "strong",
+        "source": "protocol_event",
+        "outcome": "completed",
+        "ended_at_ms": 1_797_623_463_214_i64,
+        "session": "alfonso:bg_0000000000000001",
+        "start_message": "step-0",
+        "first_reply": "step-1"
+    }))
+    .unwrap();
+    let (state, body) = record_turn(&bytes);
+    let turn_key = key("run", json!({"runner":"thalamus","turn_id":body.turn_id}));
+    let reply = read_at(
+        &state,
+        ops::OP_RUNS_DETAIL,
+        json!({"v":2,"key":turn_key}),
+        body.at_ms + 1,
+    );
+    let transcript = &reply["result"]["row"]["transcript"];
+    assert_eq!(
+        transcript["chat"],
+        json!({"harness":"antigravity","session":"alfonso:bg_0000000000000001"}),
+        "{reply}"
+    );
+    assert_eq!(transcript["start_mid"], "step-0", "{reply}");
+    assert_eq!(transcript["first_reply_mid"], "step-1", "{reply}");
+}
