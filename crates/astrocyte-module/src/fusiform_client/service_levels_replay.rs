@@ -10,28 +10,38 @@ const CASES: &[u8] = include_bytes!("../../test-vectors/fusiform-service-levels-
 const SERVED: &[u8] =
     include_bytes!("../../test-vectors/fusiform-service-levels-v1/served-payloads.json");
 const SUMS: &str = include_str!("../../test-vectors/fusiform-service-levels-v1/SHA256SUMS");
+const VARIANT_CASES: &[u8] =
+    include_bytes!("../../test-vectors/fusiform-service-levels-v2/cases.json");
+const VARIANT_README: &[u8] =
+    include_bytes!("../../test-vectors/fusiform-service-levels-v2/README.md");
+const VARIANT_SUMS: &str = include_str!("../../test-vectors/fusiform-service-levels-v2/SHA256SUMS");
 const PROVIDER: &str = "fireworks-ai";
 const BASE: &str = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
 const SPOT_TWIN: &str = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot";
 
-fn checked_vectors(name: &str, bytes: &[u8]) -> BTreeMap<String, Value> {
-    assert!(SUMS
-        .lines()
-        .any(|line| line == format!("{:x}  {name}", Sha256::digest(bytes))));
+fn check_sha256(name: &str, bytes: &[u8], sums: &str) {
+    let expected_line = format!("{:x}  {name}", Sha256::digest(bytes));
+    assert!(sums.lines().any(|line| line == expected_line), "{name}");
+}
+
+fn checked_vectors(name: &str, bytes: &[u8], sums: &str) -> BTreeMap<String, Value> {
+    check_sha256(name, bytes, sums);
     serde_json::from_slice(bytes).unwrap()
 }
 
-fn fireworks_peer() -> CatalogPeer {
-    let vectors = checked_vectors("cases.json", CASES);
+fn fireworks_peer(vectors: &BTreeMap<String, Value>, status: Option<Value>) -> CatalogPeer {
     let replies: BTreeMap<_, _> = vectors
-        .into_values()
+        .values()
         .map(|case| {
             let model = case["request"]["arguments"]["model_id"].as_str().unwrap();
             (model.to_owned(), case["response"].clone())
         })
         .collect();
-    assert_eq!(replies.len(), 2);
+    assert_eq!(replies.len(), vectors.len());
     CatalogPeer::start_replay(Box::new(move |call| {
+        if call["name"] == OP_CATALOG_STATUS {
+            return status.clone().map(|reply| (FrameType::Response, reply));
+        }
         if call["name"] != OP_CATALOG_GET {
             return None;
         }
@@ -43,7 +53,9 @@ fn fireworks_peer() -> CatalogPeer {
 
 #[test]
 fn service_levels_replay_decodes_fireworks_base_and_spot_twin() {
-    let peer = fireworks_peer();
+    let vectors = checked_vectors("cases.json", CASES, SUMS);
+    assert_eq!(vectors.len(), 2);
+    let peer = fireworks_peer(&vectors, None);
     let client = FusiformClient::for_test(&peer.path).unwrap();
     let read = |model: &str| {
         client
@@ -83,7 +95,7 @@ fn service_levels_replay_decodes_full_served_corpus() {
     let client = FusiformClient::for_test(&peer.path).unwrap();
     let mut decoded = BTreeMap::new();
     let mut expected_refusals = 0;
-    for (label, case) in checked_vectors("served-payloads.json", SERVED) {
+    for (label, case) in checked_vectors("served-payloads.json", SERVED, SUMS) {
         let requests = &case["request"];
         let (frame, replies) = if let Some(reply) = case.get("response") {
             (FrameType::Response, reply)
@@ -139,4 +151,44 @@ fn service_levels_replay_decodes_full_served_corpus() {
             (OP_PLAN_PRICES.to_owned(), 11),
         ])
     );
+}
+
+#[test]
+fn service_levels_replay_preserves_variant_facts() {
+    check_sha256("README.md", VARIANT_README, VARIANT_SUMS);
+    let cases = checked_vectors("cases.json", VARIANT_CASES, VARIANT_SUMS);
+    assert_eq!(cases.len(), 5);
+    let peer = fireworks_peer(
+        &cases,
+        Some(json!({
+            "source": "models.dev", "catalog_version": 0,
+            "model_count": 5, "era_count": 0, "recent_polls": [],
+            "served_facts": ["model.mode_of", "model.variant_of"]
+        })),
+    );
+    let client = FusiformClient::for_test(&peer.path).unwrap();
+    let status = client.catalog_status(decode_arguments(&json!({}))).unwrap();
+    assert!(status
+        .served_facts
+        .iter()
+        .any(|key| key == "model.variant_of"));
+    for (label, case) in cases {
+        let args = &case["request"]["arguments"];
+        let model = args["model_id"].as_str().unwrap();
+        let key = format!("{PROVIDER}/{model}");
+        let response = client
+            .catalog_get(decode_arguments(args))
+            .unwrap_or_else(|error| panic!("{label}: {}: {}", error.code, error.message));
+        let expected = case["response"]["models"][&key].as_object().unwrap();
+        let row = &response.models[&key];
+        for fact in [
+            "model.variant_of",
+            "model.mode_of",
+            "route.mode_labels",
+            "route.mode_wire_ids",
+        ] {
+            assert_eq!(row.get(fact), expected.get(fact), "{label}: {fact}");
+        }
+        println!("PASS {label}");
+    }
 }
