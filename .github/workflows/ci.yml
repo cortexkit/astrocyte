@@ -113,6 +113,11 @@ jobs:
           python3 scripts/check-file-sizes.py --self-test
           python3 scripts/check-file-sizes.py
 
+      - name: Release binary check fixtures
+        run: |
+          python3 scripts/release/test_glibc_floor.py
+          python3 scripts/release/test_windows_crt.py
+
       - name: Format check
         run: scripts/fmt-check.sh
 

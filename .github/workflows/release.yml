@@ -271,6 +271,7 @@ jobs:
           set -euo pipefail
           cd "target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            python ../../../scripts/release/check_windows_crt.py ck-astrocyte.exe
             7z a -tzip "../../../${{ matrix.asset }}.zip" ck-astrocyte.exe
           else
             if [ "${{ runner.os }}" = "macOS" ]; then

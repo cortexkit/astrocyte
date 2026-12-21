@@ -44,8 +44,9 @@ if [ ! -x "$doctor_manifest_tool" ]; then
   exit 1
 fi
 "$doctor_manifest_tool" --crate crates/astrocyte-module --check
-step "Linux release glibc floor fixtures"
+step "Release binary check fixtures"
 python3 scripts/release/test_glibc_floor.py
+python3 scripts/release/test_windows_crt.py
 
 if [ "$fast_only" = 1 ]; then
   echo "ASTROCYTE_GATE_FAST_OK $(git rev-parse HEAD)"

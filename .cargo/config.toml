@@ -1,3 +1,11 @@
 [env]
 # Memory statistics take a global mutex on every SQLite allocation; no memory-statistics API is used here.
 LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+# ring uses plain Clang here. Its objects do not specify a CRT, so they use the
+# static CRT selected by the final link.
+rustflags = ["-C", "target-feature=+crt-static"]
