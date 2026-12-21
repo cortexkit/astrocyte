@@ -2154,10 +2154,11 @@ module's daemon-validated identity after HELLO. If Fusiform is not reachable,
 events wait for pricing; if insula is not reachable, capacity remains advisory.
 
 Claustrum uses the module's daemon connection and launch identity, as colliculus
-does, under `reserved:astrocyte`'s `list` grants on the `llm-provider` and
-`web-search` categories or on exact credential IDs. The manifest declares both
-category grants to the vault as `provider_declarations.claustrum`, exactly
-`{"v":1,"grants":[{"category":"llm-provider","operation":"list"},{"category":"web-search","operation":"list"}]}`,
+does, under `reserved:astrocyte`'s `list` grants on the `llm-provider`,
+`web-search`, `media-provider` and `embedding-provider` categories or on exact
+credential IDs. The manifest declares these category grants to the vault as
+`provider_declarations.claustrum`, exactly
+`{"v":1,"grants":[{"category":"llm-provider","operation":"list"},{"category":"web-search","operation":"list"},{"category":"media-provider","operation":"list"},{"category":"embedding-provider","operation":"list"}]}`,
 and the vault applies them when the module registers, so a new install needs
 no hand-made grant. Subscription plan tiers come only from `llm-provider`
 records; charge bases and allowances come from every listed record. No `read`

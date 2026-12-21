@@ -137,7 +137,9 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
                 "v": 1,
                 "grants": [
                     {"category": "llm-provider", "operation": "list"},
-                    {"category": "web-search", "operation": "list"}
+                    {"category": "web-search", "operation": "list"},
+                    {"category": "media-provider", "operation": "list"},
+                    {"category": "embedding-provider", "operation": "list"}
                 ]
             },
             "callosum": {
