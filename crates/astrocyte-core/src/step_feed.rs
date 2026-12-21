@@ -691,6 +691,85 @@ const NEWEST_ESTIMATES_SQL: &str = "SELECT
     FROM step_feed WHERE harness=?1 AND step_ref=?2
     ORDER BY feed_cursor DESC LIMIT 1";
 
+fn file_run_id(conn: &Connection, row: &Map<String, Value>) -> rusqlite::Result<Option<String>> {
+    crate::step_turn::for_file(
+        conn,
+        row["harness"].as_str().unwrap(),
+        row["step_ref"].as_str().unwrap(),
+        row["session"].as_str().unwrap(),
+        row["occurred_at_ms"].as_i64().unwrap(),
+    )
+}
+
+fn warn_if_run_disagrees(conn: &Connection, row: &Value, run_id: &str) -> rusqlite::Result<()> {
+    let ref_params = params![row["harness"].as_str(), row["step_ref"].as_str(), run_id];
+    // Once a file row carries the durable key, later appends need not compare
+    // it with a runner row they already superseded.
+    let announced: Option<String> = conn
+        .prepare_cached(
+            "SELECT json_extract(row_json,'$.run_id') FROM step_feed
+             WHERE harness=?1 AND step_ref=?2 AND source='runner'
+               AND (SELECT json_extract(row_json,'$.run_id') FROM step_feed
+                    WHERE harness=?1 AND step_ref=?2 ORDER BY feed_cursor DESC LIMIT 1) IS NOT ?3
+             ORDER BY feed_cursor DESC LIMIT 1",
+        )?
+        .query_row(ref_params, |row| row.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten();
+    if let Some(announced) = announced.filter(|announced| announced != run_id) {
+        tracing::warn!(target: "astrocyte", harness = %row["harness"], step_ref = %row["step_ref"],
+            runner_run_id = %announced, stored_run_id = %run_id,
+            "step's stored turn disagrees with the runner's turn; serving the stored turn on the file row");
+    }
+    Ok(())
+}
+
+/// Revise only the turn key of retained file rows, in the same transaction
+/// that records the payer link. A step without a file row will see the link
+/// when its file row first reaches the feed.
+pub fn revise_payer_run_link(
+    conn: &Connection,
+    now_ms: i64,
+    attempt_id: &str,
+) -> rusqlite::Result<()> {
+    let bodies = conn
+        .prepare_cached(
+            "SELECT f.row_json FROM thalamus_payer_call_identity i
+             CROSS JOIN usage_event e ON e.event_id=i.event_id
+             CROSS JOIN step_feed f ON f.feed_cursor=(
+                 SELECT feed_cursor FROM step_feed WHERE harness=e.producer AND step_ref=e.producer_ref
+                 ORDER BY feed_cursor DESC LIMIT 1)
+             WHERE i.attempt_id=?1 AND f.source='file'",
+        )?
+        .query_map([attempt_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for body in bodies {
+        let mut row: Map<String, Value> = serde_json::from_str(&body)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let run_id = file_run_id(conn, &row)?;
+        if row.get("run_id").and_then(Value::as_str) == run_id.as_deref() {
+            continue;
+        }
+        row.remove("run_id");
+        if let Some(run_id) = &run_id {
+            row.insert("run_id".into(), Value::from(run_id.as_str()));
+        }
+        let row = Value::Object(row);
+        if let Some(run_id) = &run_id {
+            warn_if_run_disagrees(conn, &row, run_id)?;
+        }
+        insert_body(
+            conn,
+            now_ms,
+            row["harness"].as_str().unwrap(),
+            row["step_ref"].as_str().unwrap(),
+            &row,
+            &row.to_string(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Bring the feed up to date with what has been committed. Must run after
 /// the commit that recorded the steps, on the writer's connection, inside
 /// one transaction or savepoint of its own: it reads the cache cursor the
@@ -728,10 +807,11 @@ pub fn append_changes(
         } else {
             changed.earliest_ms.max(window_start)
         };
-        cache::visit_session_steps_since(conn, producer, session, since, |step| {
+        cache::visit_session_steps_since(conn, producer, session, since, |mut step| {
             let message_id: Option<String> = conn
                 .prepare_cached(MESSAGE_ID_SQL)?
                 .query_row([step.cursor], |row| row.get(0))?;
+            step.run_id = crate::step_turn::for_cursor(conn, step.cursor)?;
             let mut row = row_body(
                 producer,
                 session,
@@ -756,6 +836,9 @@ pub fn append_changes(
             if let Some(body) = previous.flatten() {
                 let previous = serde_json::from_str(&body).map_err(to_sql)?;
                 carry_estimates(&mut row, stored_estimates(&previous));
+            }
+            if let Some(run_id) = step.run_id.as_deref() {
+                warn_if_run_disagrees(conn, &row, run_id)?;
             }
             if append_body(conn, now_ms, &row.to_string(), false, None)? {
                 appended += 1;
@@ -904,6 +987,15 @@ pub fn read(conn: &Connection, request: FeedReadRequest) -> Result<FeedPage, Fee
                 )
             })?;
             row.insert("cursor".into(), Value::from(encode_cursor(cursor)));
+            // Only the file harnesses use ledger identities for their feed rows.
+            if row["source"] == FeedSource::File.wire_name()
+                && cache::CACHE_HARNESSES.contains(&row["harness"].as_str().unwrap())
+            {
+                row.remove("run_id");
+                if let Some(run_id) = file_run_id(conn, &row)? {
+                    row.insert("run_id".into(), Value::from(run_id));
+                }
+            }
             evidence::hydrate(conn, &mut row)?;
             row.remove("cause");
             if let Some(cause) = evidence::cause(

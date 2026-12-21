@@ -1,0 +1,89 @@
+{
+  "result": {
+    "earlier_steps": false,
+    "harness": "pi",
+    "session": "ses_synthetic_turn_samples",
+    "steps": [
+      {
+        "cache_read": 100,
+        "cursor": 1,
+        "finished_at_ms": 4000000000001,
+        "input": 10,
+        "model": "model",
+        "occurred_at_ms": 4000000000000,
+        "output": 3,
+        "prompt": 110,
+        "prompt_dropped": false,
+        "provider": "anthropic",
+        "run_id": "run_synthetic_turn_a",
+        "started_at_ms": 4000000000000,
+        "step_ref": "first",
+        "verdict": "cold_start"
+      },
+      {
+        "cache_read": 100,
+        "cause": "unexplained",
+        "cursor": 2,
+        "input": 10,
+        "model": "model",
+        "occurred_at_ms": 4000000000001,
+        "output": 3,
+        "prompt": 110,
+        "prompt_dropped": false,
+        "provider": "anthropic",
+        "retention": 0.9090909090909091,
+        "run_id": "run_synthetic_turn_a",
+        "step_ref": "second",
+        "verdict": "warning"
+      },
+      {
+        "cache_read": 100,
+        "cause": "unexplained",
+        "cursor": 3,
+        "input": 10,
+        "model": "model",
+        "occurred_at_ms": 4000000000002,
+        "output": 3,
+        "prompt": 110,
+        "prompt_dropped": false,
+        "provider": "anthropic",
+        "retention": 0.9090909090909091,
+        "run_id": "run_synthetic_turn_b",
+        "step_ref": "third",
+        "verdict": "warning"
+      },
+      {
+        "cache_read": 100,
+        "cause": "unexplained",
+        "cursor": 4,
+        "input": 10,
+        "model": "model",
+        "occurred_at_ms": 4000000000003,
+        "output": 3,
+        "prompt": 110,
+        "prompt_dropped": false,
+        "provider": "anthropic",
+        "retention": 0.9090909090909091,
+        "run_id": "run_synthetic_turn_b",
+        "step_ref": "late",
+        "verdict": "warning"
+      },
+      {
+        "cache_read": 100,
+        "cause": "unexplained",
+        "cursor": 5,
+        "input": 10,
+        "model": "model",
+        "occurred_at_ms": 4000000000004,
+        "output": 3,
+        "prompt": 110,
+        "prompt_dropped": false,
+        "provider": "anthropic",
+        "retention": 0.9090909090909091,
+        "step_ref": "local",
+        "verdict": "warning"
+      }
+    ],
+    "undated_steps": 0
+  }
+}

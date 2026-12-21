@@ -882,6 +882,8 @@ pub struct CacheStep {
     pub evidence: crate::rewrite_evidence::Evidence,
     pub cursor: i64,
     pub step_ref: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub occurred_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<u64>,
@@ -974,6 +976,7 @@ fn served_step(row: StepRow, model: CacheModel, reads_cache: bool, lead: &mut Le
         evidence: crate::rewrite_evidence::Evidence::default(),
         cursor: row.cursor,
         step_ref: row.step_ref,
+        run_id: None,
         occurred_at_ms: row.occurred_at_ms,
         input: row.input,
         cache_read: row.cache_read,
@@ -1198,14 +1201,17 @@ fn hydrate_step_estimates(conn: &Connection, steps: &mut [CacheStep]) -> rusqlit
     Ok(())
 }
 
-/// Attach facts and estimate marks to the final page, whether its counters came
-/// from the recent window in memory or the stored session.
+/// Attach facts, estimate marks and turn links to the final page, whether its
+/// counters came from the recent window in memory or the stored session.
 pub fn hydrate_steps(
     conn: &Connection,
     harness: &str,
     steps: &mut [CacheStep],
     now_ms: i64,
 ) -> rusqlite::Result<()> {
+    for step in steps.iter_mut() {
+        step.run_id = crate::step_turn::for_cursor(conn, step.cursor)?;
+    }
     crate::rewrite_evidence::hydrate_cache_steps(conn, harness, steps, now_ms)?;
     hydrate_step_estimates(conn, steps)
 }

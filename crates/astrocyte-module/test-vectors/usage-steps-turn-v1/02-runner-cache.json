@@ -1,0 +1,9 @@
+{
+  "result": {
+    "earlier_steps": false,
+    "harness": "pi",
+    "session": "ses_synthetic_turn_samples",
+    "steps": [],
+    "undated_steps": 0
+  }
+}

@@ -206,7 +206,8 @@ impl FeedHub {
         now_ms: i64,
         late: &[i64],
     ) -> rusqlite::Result<()> {
-        self.append_and_notify(conn, || feed::append_changes(conn, now_ms, late))
+        self.append_and_notify(conn, || feed::append_changes(conn, now_ms, late))?;
+        Ok(())
     }
 
     /// Correct retained aggregate-producer runner verdicts, using the same
@@ -221,18 +222,24 @@ impl FeedHub {
         conn: &Connection,
         now_ms: i64,
     ) -> rusqlite::Result<()> {
-        self.append_and_notify(conn, || feed::rejudge_runner_steps(conn, now_ms))
+        self.append_and_notify(conn, || feed::rejudge_runner_steps(conn, now_ms))?;
+        Ok(())
     }
 
-    fn append_and_notify(
+    fn append_and_notify<T>(
         &self,
         conn: &Connection,
-        append: impl FnOnce() -> rusqlite::Result<usize>,
-    ) -> rusqlite::Result<()> {
+        append: impl FnOnce() -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
         conn.execute_batch("SAVEPOINT step_feed")?;
         let appended = (|| {
-            let before = feed::through(conn)?;
-            append()?;
+            // Payer links can commit feed revisions before this savepoint. Look
+            // back to the last published cursor so those rows get notices too.
+            let before = match self.through() {
+                Some(through) => through,
+                None => feed::through(conn)?,
+            };
+            let outcome = append()?;
             let through = feed::through(conn)?;
             // Read only the appended cursor range, not the retained feed, to
             // decide which session subscriptions need a notice.
@@ -245,9 +252,9 @@ impl FeedHub {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, rusqlite::Error>((through, changed))
+            Ok::<_, rusqlite::Error>((outcome, through, changed))
         })();
-        let (through, changed) = match appended {
+        let (outcome, through, changed) = match appended {
             Ok(appended) => {
                 conn.execute_batch("RELEASE step_feed")?;
                 appended
@@ -258,7 +265,7 @@ impl FeedHub {
             }
         };
         self.notify(through, &changed);
-        Ok(())
+        Ok(outcome)
     }
 
     /// Append one runner-announced step to the feed and tell subscribers.
@@ -271,30 +278,7 @@ impl FeedHub {
         now_ms: i64,
         step: &RunnerStep,
     ) -> rusqlite::Result<RunnerAppend> {
-        conn.execute_batch("SAVEPOINT step_feed_runner")?;
-        let appended = (|| {
-            let outcome = feed::append_runner_step(conn, now_ms, step)?;
-            Ok::<_, rusqlite::Error>((outcome, feed::through(conn)?))
-        })();
-        let (outcome, through) = match appended {
-            Ok(appended) => {
-                conn.execute_batch("RELEASE step_feed_runner")?;
-                appended
-            }
-            Err(error) => {
-                let _ =
-                    conn.execute_batch("ROLLBACK TO step_feed_runner; RELEASE step_feed_runner");
-                return Err(error);
-            }
-        };
-        if outcome == RunnerAppend::Appended {
-            let changed = FeedFilter {
-                harness: step.harness.clone(),
-                session: step.session.clone(),
-            };
-            self.notify(through, std::slice::from_ref(&changed));
-        }
-        Ok(outcome)
+        self.append_and_notify(conn, || feed::append_runner_step(conn, now_ms, step))
     }
 
     /// Count one received `step.finished.v1` event.
@@ -1740,8 +1724,12 @@ contain no captured account, session or provider data.\n"
                     "INSERT INTO step_feed(harness,step_ref,source,session,committed_at_ms,row_json)
                      VALUES ('goose',?1,'runner',?2,?3,?4)",
                     rusqlite::params![step_ref, session, committed, body.to_string()],
-                ).map_err(|error| error.to_string())?;
+                 ).map_err(|error| error.to_string())?;
                 }
+                // The seeded rows stand in for history published before either subscription.
+                state
+                    .step_feed()
+                    .notify(feed::through(conn).map_err(|error| error.to_string())?, &[]);
                 Ok(())
             })
             .unwrap();

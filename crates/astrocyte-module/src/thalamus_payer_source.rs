@@ -531,6 +531,12 @@ fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> 
         params![record.attempt_id, link.turn_id, link.run_id],
     )
     .map_err(sql)?;
+    astrocyte_core::step_feed::revise_payer_run_link(
+        tx,
+        crate::state::now_ms(),
+        &record.attempt_id,
+    )
+    .map_err(sql)?;
     Ok(())
 }
 

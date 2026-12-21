@@ -960,6 +960,11 @@ not placed on the timeline). Each step has these fields:
 - `step_ref`, the harness's own id for the step, and `occurred_at_ms`.
   BROCA's step-log reader will use the event's `attempt_id`, a random id per
   provider attempt, as described in section 4.2.
+- `run_id`, the step's recorded turn, not its job or billing group. It is
+  resolved from the ledger on each read and omitted when no turn link exists,
+  including for steps read only from local harness files outside a runner.
+  Cache history covers only file harnesses. Model Runner and Antigravity
+  turns come from runner rows in the live feed, not from cache history.
 - `input`, `cache_read`, `cache_write`, `output` and `reasoning`, each omitted
   when the reader did not store it. `cache_write` sums every cache lifetime
   Claude Code reports.
@@ -1205,12 +1210,18 @@ step with no durable record stays a live-only row with `source: "runner"`.
   `occurred_at_ms`, `prompt`, `verdict`, `prompt_dropped`. Steps without a time
   are not in the feed.
 - Optional, omitted when unknown and never zero for unknown: `message_id`,
-  `run_id` (runner steps), `provider`, `model`, `input`, `cache_read`, `cache_write`,
+  `run_id`, `provider`, `model`, `input`, `cache_read`, `cache_write`,
   `cache_write_5m`, `cache_write_1h`, `output`, `reasoning`, `estimated`, `finish`,
   `context_limit`, `request_body_len`, `retention`, `request_size`,
   `started_at_ms`, `finished_at_ms`, `account_ref`, `cache_ttl_ms`,
   `cache_implicit`, `cache_chain`, `warm_up`, `view_version`, `tools_digest`, `system_digest`,
   `signed_floor`, `cause`.
+- `run_id` identifies the recorded turn, not its job or billing group. Runner
+  rows keep the runner's key (a `run-sid-…` on Model Runner, a `run_…` on
+  Thalamus hosts). File rows resolve their key from the ledger at read time,
+  including rows already in the feed. A file row without a recorded link
+  omits the member. If the file's stored link and an earlier runner row
+  disagree, the file row uses the stored link.
 - On a stopped step, `estimated` lists the counters the runner estimated; it is
   omitted when none are estimated, and unknown counters (including hidden
   reasoning the provider did not report) remain absent. A file row in the feed keeps
@@ -1319,6 +1330,11 @@ detail `{"through": "<newest cursor>"}`: reload per-session history with
   transaction, run after the commit that recorded the steps; subscribers are
   told only once it has committed. A cursor is `c` followed by the row's
   feed position.
+- A payer link recorded after its file row reached the feed can change the
+  row's `run_id`. Astrocyte commits the link and a revision for the same
+  `(harness, step_ref)` together, then notifies subscribers of the new feed
+  cursor. This does not change the step's cache cursor. Synthetic examples are in
+  `crates/astrocyte-module/test-vectors/usage-steps-turn-v1/`.
 - A step that happened more than 24 hours before it is committed (a first
   read of old history) is not added to the feed; `usage.cache.steps` serves
   it. Rows become eligible for deletion 24 hours after they were committed;
@@ -1345,7 +1361,7 @@ detail `{"through": "<newest cursor>"}`: reload per-session history with
   (`cause: "round"`) leaves the counters unchanged. A runner's first positive
   cache read in a session can append corrected verdicts for earlier retained
   runner rows.
-  `run_id`, `cache_write_5m` and `cache_write_1h` are sent only on runner rows.
+  `cache_write_5m` and `cache_write_1h` are sent only on runner rows.
   `output` includes `reasoning` unless the event says reasoning is outside it.
 - When the feed's newest row for the identity is a file row, astrocyte drops
   the runner event, because the durable read is the step's record. When it is

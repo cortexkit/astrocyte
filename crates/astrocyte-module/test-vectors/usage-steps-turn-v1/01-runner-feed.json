@@ -1,0 +1,25 @@
+{
+  "result": {
+    "next": null,
+    "rows": [
+      {
+        "cursor": "c1",
+        "finish": "completed",
+        "finished_at_ms": 4000000000001,
+        "harness": "pi",
+        "model": "model_a",
+        "occurred_at_ms": 4000000000000,
+        "prompt": 0,
+        "prompt_dropped": false,
+        "provider": "provider_a",
+        "run_id": "run_synthetic_turn_a",
+        "session": "ses_synthetic_turn_samples",
+        "source": "runner",
+        "started_at_ms": 4000000000000,
+        "step_ref": "first",
+        "verdict": "unknown"
+      }
+    ],
+    "through": "c1"
+  }
+}

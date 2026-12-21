@@ -39,6 +39,8 @@ mod runs_vectors;
 pub mod spend_limits_feed;
 pub mod state;
 pub mod step_feed;
+#[cfg(test)]
+mod step_turn_vectors;
 mod wire_map;
 
 pub use refresher::{hydrate_startup, start_refresher, start_refresher_with_media};
