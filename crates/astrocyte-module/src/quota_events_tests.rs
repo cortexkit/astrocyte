@@ -65,6 +65,7 @@ fn notice(seq: u64, epoch: &str) -> Notice {
     Notice {
         provider: "codex".into(),
         account: Some("a".into()),
+        person: None,
         epoch: epoch.into(),
         seq,
         key: "a".repeat(64),
@@ -79,8 +80,13 @@ fn body(notice: &mut Notice) -> Vec<u8> {
         .as_ref()
         .map(|account| format!(",\"account\":{}", serde_json::to_string(account).unwrap()))
         .unwrap_or_default();
+    let person = notice
+        .person
+        .as_ref()
+        .map(|person| format!(",\"personId\":{}", serde_json::to_string(person).unwrap()))
+        .unwrap_or_default();
     let body = format!(
-        r#"{{"provider":"codex"{account},"epoch":"{}","seq":{},"source":"oauth","fetchedAt":"2026-10-18T10:01:00Z","usage":{{"primary":{{"usedPercent":42.0}}}}}}"#,
+        r#"{{"provider":"codex"{account}{person},"epoch":"{}","seq":{},"source":"oauth","fetchedAt":"2026-10-18T10:01:00Z","usage":{{"primary":{{"usedPercent":42.0}}}}}}"#,
         notice.epoch, notice.seq
     );
     notice.digest = format!("{:x}", Sha256::digest(body.as_bytes()));
@@ -90,8 +96,172 @@ fn body(notice: &mut Notice) -> Vec<u8> {
 
 fn cursors() -> Cursors {
     Cursors(Mutex::new(
-        [(("codex".into(), Some("a".into())), ("run1".into(), 1))].into(),
+        [(
+            (("codex".into(), Some("a".into())), None),
+            ("run1".into(), 1),
+        )]
+        .into(),
     ))
+}
+
+#[test]
+fn quota_interleaved_person_sequences_fetch_in_order_without_owing_a_snapshot() {
+    let (state, capacity) = seeded();
+    let control = state.quota_bus();
+    control.pulled(chrono::Utc::now().timestamp() + 900, now_ms());
+    let mut fetched = Vec::new();
+    runtime().block_on(async {
+        // The first notice from each person establishes a cursor and requires a full read.
+        for person in ["alice", "bob"] {
+            let mut first = notice(1, "run1");
+            first.person = Some(person.into());
+            control
+                .1
+                .admit(control, first, async {
+                    panic!("first notice fetched a body")
+                })
+                .await
+                .unwrap();
+        }
+        tick(&state, Some(&capacity));
+        assert_eq!(capacity.0.load(Ordering::SeqCst), 2);
+
+        for (person, seq) in [("alice", 2), ("bob", 2), ("alice", 3), ("bob", 3)] {
+            let mut next = notice(seq, "run1");
+            next.person = Some(person.into());
+            let bytes = body(&mut next);
+            let mut admitted = Box::pin(control.1.admit(control, next, async {
+                fetched.push((person, seq));
+                Ok(bytes)
+            }));
+            assert!(
+                futures_util::poll!(admitted.as_mut()).is_pending(),
+                "{person} seq {seq} did not queue a write"
+            );
+            tick(&state, Some(&capacity));
+            admitted.await.unwrap();
+        }
+    });
+    assert_eq!(
+        fetched,
+        [("alice", 2), ("bob", 2), ("alice", 3), ("bob", 3)]
+    );
+    assert_eq!(rows(&state)[0].1.to_bits(), 42_f64.to_bits());
+    assert_eq!(capacity.0.load(Ordering::SeqCst), 2);
+    assert!(state.capacity_poll_ticket(now_ms()).is_none());
+}
+
+#[test]
+fn quota_new_person_sequence_restart_is_not_skipped() {
+    let (state, capacity) = seeded();
+    let control = state.quota_bus();
+    control.pulled(chrono::Utc::now().timestamp() + 900, now_ms());
+    runtime().block_on(async {
+        control
+            .1
+            .admit(control, notice(80, "run1"), async {
+                panic!("first notice fetched a body")
+            })
+            .await
+            .unwrap();
+        tick(&state, Some(&capacity));
+        assert_eq!(capacity.0.load(Ordering::SeqCst), 2);
+
+        let mut first_person = notice(1, "run1");
+        first_person.person = Some("alice".into());
+        control
+            .1
+            .admit(control, first_person, async {
+                panic!("first person notice fetched a body")
+            })
+            .await
+            .unwrap();
+        tick(&state, Some(&capacity));
+        assert_eq!(capacity.0.load(Ordering::SeqCst), 3);
+
+        let mut next = notice(2, "run1");
+        next.person = Some("alice".into());
+        let bytes = body(&mut next);
+        let mut admitted = Box::pin(control.1.admit(control, next, async { Ok(bytes) }));
+        assert!(futures_util::poll!(admitted.as_mut()).is_pending());
+        tick(&state, Some(&capacity));
+        admitted.await.unwrap();
+    });
+    assert_eq!(rows(&state)[0].1.to_bits(), 42_f64.to_bits());
+    assert_eq!(capacity.0.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn quota_decodes_an_optional_nonempty_person_header() {
+    for (header, expected) in [
+        (None, Ok(None)),
+        (Some("alice"), Ok(Some("alice"))),
+        (Some(""), Err("quota notice identity invalid")),
+    ] {
+        let mut headers = async_nats::HeaderMap::new();
+        let key = "a".repeat(64);
+        for (name, value) in [
+            ("kind", "quota_sampled"),
+            ("provider", "codex"),
+            ("account", "a"),
+            ("epoch", "run1"),
+            ("seq", "2"),
+            ("Nats-Msg-Id", key.as_str()),
+            ("Ck-Content-Digest", key.as_str()),
+        ] {
+            headers.insert(name, value);
+        }
+        if let Some(person) = header {
+            headers.insert("person", person);
+        }
+        let message = async_nats::Message {
+            subject: "quota".into(),
+            reply: None,
+            payload: Default::default(),
+            headers: Some(headers),
+            status: None,
+            description: None,
+            length: 0,
+        };
+        let decoded = Notice::decode(&message);
+        assert_eq!(
+            decoded
+                .as_ref()
+                .map(|notice| notice.person.as_deref())
+                .map_err(|error| *error),
+            expected
+        );
+    }
+}
+
+#[test]
+fn quota_body_person_mismatch_is_refused() {
+    let (state, _) = seeded();
+    let before = rows(&state);
+    let control = state.quota_bus();
+    control.pulled(chrono::Utc::now().timestamp() + 900, now_ms());
+    let mut next = notice(2, "run1");
+    next.person = Some("alice".into());
+    let cursors = Cursors(Mutex::new(
+        [((next.account(), next.person.clone()), ("run1".into(), 1))].into(),
+    ));
+    let mut other = next.clone();
+    other.person = Some("bob".into());
+    let bytes = body(&mut other);
+    next.digest = other.digest;
+    let mut fetched = false;
+    runtime().block_on(async {
+        let mut admitted = Box::pin(cursors.admit(control, next, async {
+            fetched = true;
+            Ok(bytes)
+        }));
+        assert!(futures_util::poll!(admitted.as_mut()).is_ready());
+    });
+    assert!(fetched);
+    assert!(state.capacity_poll_ticket(now_ms()).is_some());
+    tick(&state, None);
+    assert_eq!(rows(&state), before);
+    assert_eq!(sample_count(&state), 2);
 }
 
 #[test]
@@ -285,7 +455,7 @@ fn quota_unlabeled_event_updates_provider_readings_without_touching_labeled_acco
     notice.account = None;
     let bytes = body(&mut notice);
     let cursors = Cursors(Mutex::new(
-        [(("codex".into(), None), ("run1".into(), 1))].into(),
+        [((("codex".into(), None), None), ("run1".into(), 1))].into(),
     ));
     runtime().block_on(async {
         let mut admitted = Box::pin(cursors.admit(state.quota_bus(), notice, async { Ok(bytes) }));
@@ -385,11 +555,13 @@ fn regression_quota_complete_snapshot_retires_only_missing_labeled_cursors() {
     }
     let (state, _) = seeded();
     let cursors = &state.quota_bus().1;
-    let active = ("codex".into(), Some("a".into()));
-    let retired = ("codex".into(), Some("b".into()));
-    let unlabeled = ("codex".into(), None);
-    let other_provider = ("claude".into(), Some("c".into()));
-    for key in [&active, &retired, &unlabeled, &other_provider] {
+    let active: CursorKey = (("codex".into(), Some("a".into())), None);
+    let alice = (active.0.clone(), Some("alice".into()));
+    let bob = (active.0.clone(), Some("bob".into()));
+    let retired = (("codex".into(), Some("b".into())), Some("alice".into()));
+    let unlabeled = (("codex".into(), None), None);
+    let other_provider = (("claude".into(), Some("c".into())), None);
+    for key in [&active, &alice, &bob, &retired, &unlabeled, &other_provider] {
         cursors
             .0
             .lock()
@@ -405,9 +577,9 @@ fn regression_quota_complete_snapshot_retires_only_missing_labeled_cursors() {
         ["a"]
     );
     let kept = cursors.0.lock().unwrap();
-    assert_eq!(kept.len(), 3);
+    assert_eq!(kept.len(), 5);
     assert!(!kept.contains_key(&retired));
-    for key in [&active, &unlabeled, &other_provider] {
+    for key in [&active, &alice, &bob, &unlabeled, &other_provider] {
         assert_eq!(kept.get(key).unwrap().1, 100);
     }
 }

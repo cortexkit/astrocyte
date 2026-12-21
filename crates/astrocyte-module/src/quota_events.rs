@@ -23,6 +23,7 @@ const BACKSTOP_MS: i64 = 600_000;
 const PULL_FRESH_MS: i64 = 5_000;
 const QUOTA_DURABLE: &str = "m_astrocyte";
 type Account = (String, Option<String>);
+type CursorKey = (Account, Option<String>);
 
 struct Pending {
     snapshot: CapacitySnapshot,
@@ -308,6 +309,7 @@ pub(crate) fn drain(state: &SharedState, stop: &AtomicBool) {
 struct Notice {
     provider: String,
     account: Option<String>,
+    person: Option<String>,
     epoch: String,
     seq: u64,
     key: String,
@@ -319,7 +321,7 @@ impl Notice {
         (self.provider.clone(), self.account.clone())
     }
 
-    fn decode(message: &jetstream::Message) -> Result<Self, &'static str> {
+    fn decode(message: &async_nats::Message) -> Result<Self, &'static str> {
         if !message.payload.is_empty() {
             return Err("quota notice has a body");
         }
@@ -338,6 +340,7 @@ impl Notice {
         let notice = Self {
             provider: get("provider").ok_or("quota notice provider absent")?,
             account: get("account"),
+            person: get("person"),
             epoch: get("epoch").ok_or("quota notice epoch absent")?,
             seq: get("seq")
                 .and_then(|value| value.parse().ok())
@@ -348,6 +351,7 @@ impl Notice {
         if notice.provider.is_empty()
             || notice.epoch.is_empty()
             || notice.account.as_deref() == Some("")
+            || notice.person.as_deref() == Some("")
             || notice.seq == 0
             || !hex_digest(&notice.key)
             || digest_hex(&notice.digest).is_none()
@@ -401,6 +405,8 @@ fn reading(notice: &Notice, bytes: &[u8]) -> Result<(CapacitySnapshot, i64), &'s
     struct Identity {
         provider: String,
         account: Option<String>,
+        #[serde(rename = "personId")]
+        person: Option<String>,
         epoch: String,
         seq: u64,
     }
@@ -408,6 +414,7 @@ fn reading(notice: &Notice, bytes: &[u8]) -> Result<(CapacitySnapshot, i64), &'s
         serde_json::from_str(fetched.body.get()).map_err(|_| "quota body identity invalid")?;
     if identity.provider != notice.provider
         || identity.account != notice.account
+        || identity.person != notice.person
         || identity.epoch != notice.epoch
         || identity.seq != notice.seq
     {
@@ -421,7 +428,7 @@ fn reading(notice: &Notice, bytes: &[u8]) -> Result<(CapacitySnapshot, i64), &'s
 }
 
 #[derive(Default)]
-struct Cursors(Mutex<HashMap<Account, (String, u64)>>);
+struct Cursors(Mutex<HashMap<CursorKey, (String, u64)>>);
 
 impl Cursors {
     fn retire(&self, snapshot: &CapacitySnapshot) {
@@ -429,8 +436,8 @@ impl Cursors {
             return;
         };
         // An account the response listed without windows (for example one whose
-        // provider does not meter usage) is still current, so its cursor stays
-        // and its next in-sequence event does not force another full read.
+        // provider does not meter usage) is still current. Keep all its cursors
+        // so the next in-sequence event for any person does not force a full read.
         let retained: std::collections::HashSet<_> =
             snapshot
                 .observations
@@ -443,7 +450,7 @@ impl Cursors {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|(provider, account), _| {
+            .retain(|((provider, account), _), _| {
                 account.as_deref().is_none_or(|account| {
                     !complete.contains(provider) || retained.contains(&(provider.as_str(), account))
                 })
@@ -456,7 +463,7 @@ impl Cursors {
         notice: Notice,
         fetch: impl std::future::Future<Output = Result<Vec<u8>, crate::refresher::PullError>>,
     ) -> Result<(), &'static str> {
-        let key = notice.account();
+        let key = (notice.account(), notice.person.clone());
         {
             let mut cursors = self.0.lock().unwrap_or_else(|p| p.into_inner());
             let last = cursors.get(&key);

@@ -129,6 +129,7 @@ fn member_event(seq: u64) -> (Notice, Vec<u8>) {
     let notice = Notice {
         provider: "antigravity".into(),
         account: Some(MEMBER.into()),
+        person: None,
         epoch: "run1".into(),
         seq,
         key: "b".repeat(64),
@@ -225,7 +226,7 @@ fn event_for_unmetered_account_keeps_the_freshness_detail() {
 
     let cursors = Cursors(Mutex::new(
         [(
-            ("antigravity".into(), Some(MEMBER.into())),
+            (("antigravity".into(), Some(MEMBER.into())), None),
             ("run1".into(), 1),
         )]
         .into(),
@@ -249,7 +250,7 @@ fn event_for_unmetered_account_keeps_the_freshness_detail() {
 fn complete_reply_keeps_cursors_of_listed_unmetered_accounts() {
     let state = configured();
     let cursors = &state.quota_bus().1;
-    let key = |account: &str| ("antigravity".to_string(), Some(account.to_string()));
+    let key = |account: &str| (("antigravity".to_string(), Some(account.to_string())), None);
     for account in [MEMBER, PERSONAL, "unlisted@example.com"] {
         cursors
             .0
@@ -262,7 +263,7 @@ fn complete_reply_keeps_cursors_of_listed_unmetered_accounts() {
         let kept = cursors.0.lock().unwrap();
         let mut accounts = kept
             .keys()
-            .map(|(_, account)| account.clone().unwrap())
+            .map(|((_, account), _)| account.clone().unwrap())
             .collect::<Vec<_>>();
         accounts.sort();
         assert_eq!(accounts, [MEMBER, PERSONAL]);
