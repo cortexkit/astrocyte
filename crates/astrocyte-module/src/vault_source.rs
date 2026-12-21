@@ -199,6 +199,9 @@ fn decode_listing_in_zone(value: Value, now: i64, zone: BudgetTimezone) -> Snaps
     })
 }
 
+/// The watch never opened, unlike one that opened and was closed later.
+const WATCH_UNAVAILABLE: &str = "vault_watch_unavailable";
+
 struct Route {
     consumer: SubcConsumer,
     handle: RouteHandle,
@@ -284,7 +287,7 @@ impl Route {
         let (_route, mut subscription) = match opened {
             Ok(Ok(opened)) => opened,
             _ => {
-                let _ = notices.send(Err("vault_watch_unavailable".into()));
+                let _ = notices.send(Err(WATCH_UNAVAILABLE.into()));
                 return;
             }
         };
@@ -352,12 +355,14 @@ impl Reader {
                 let (notices, mut changed) = mpsc::unbounded_channel();
                 let mut polling = false;
                 let mut last_list = None;
+                let mut may_reopen = false;
                 while !stop.load(Ordering::Relaxed) {
                     let mut reread = false;
                     tokio::select! {
                         tick = received.recv() => {
                             let Some(tick) = tick else { break; };
                             access = Some(tick);
+                            may_reopen = true;
                             reread = polling || last_list.is_none_or(|at| crate::state::now_ms() - at >= DAY_MS);
                             if watch.as_ref().is_none_or(|task| task.is_finished()) && !polling {
                                  watch = Some(tokio::spawn(Route::watch(access.as_ref().unwrap().0.clone(), notices.clone())));
@@ -372,8 +377,21 @@ impl Reader {
                                     announce_polling.store(true, Ordering::Release);
                                 }
                                 Some(Err(code)) => {
-                                    output.lock().unwrap().push(Err(code));
                                     last_list = None;
+                                    // The daemon closes routes opened before it verified this
+                                    // process, about 30 seconds after a start, and a vault
+                                    // restart closes them too. A new route usually works at
+                                    // once, so reopen without waiting for the next tick. Do
+                                    // it once per tick, so a vault that keeps closing routes
+                                    // isn't called in a loop.
+                                    match &access {
+                                        Some((access, _)) if may_reopen && code != WATCH_UNAVAILABLE => {
+                                            may_reopen = false;
+                                            reread = true;
+                                            watch = Some(tokio::spawn(Route::watch(access.clone(), notices.clone())));
+                                        }
+                                        _ => output.lock().unwrap().push(Err(code)),
+                                    }
                                 }
                                 None => break,
                             }
@@ -700,7 +718,9 @@ impl Stage {
             value["invalid_plan_tier_since"] = json!(self.invalid_plan_tier_since);
         }
         state.set_vault_report(value);
-        self.last_failure = None;
+        if self.last_failure.take().is_some() {
+            tracing::info!(target: "astrocyte", "subscription vault reads work again");
+        }
     }
 
     fn failure(&mut self, state: &SharedState, code: String) {

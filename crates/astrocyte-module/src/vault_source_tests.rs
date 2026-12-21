@@ -834,6 +834,47 @@ fn regression_vault_failed_watch_reread_retries_on_full_tick() {
 }
 
 #[test]
+fn vault_closed_watch_reopens_and_lists_once_before_the_next_full_tick() {
+    let peer = Peer::start(false);
+    let state = test_state();
+    state.install_quota_bus_access(
+        peer.access.path.clone(),
+        peer.access.module_id.clone(),
+        peer.access.nonce.clone(),
+    );
+    state.acknowledge_module_hello();
+    let reader = Reader::start(Arc::new(AtomicBool::new(false)));
+    // The only tick in this test: everything after it happens between ticks.
+    let mut snapshots = reader.tick(&state);
+    let mut wait_for = |what, done: &dyn Fn(&[Snapshot]) -> bool| {
+        crate::test_support::wait_until(what, || {
+            snapshots.extend(std::mem::take(&mut *reader.snapshots.lock().unwrap()));
+            done(&snapshots)
+        });
+    };
+    // One list from the tick, one from the notice that opens the watch.
+    wait_for("initial lists", &|snapshots| snapshots.len() == 2);
+
+    // Dropping the sender makes the peer close the watch's connection.
+    peer.watchers.lock().unwrap().remove(0);
+    wait_for("lists after the watch reopened", &|snapshots| {
+        snapshots.len() == 4
+    });
+    assert_eq!(peer.count("auth.watch_scoped"), 2);
+
+    peer.watchers.lock().unwrap().remove(0);
+    wait_for("second close reported", &|snapshots| snapshots.len() == 5);
+    assert_eq!(
+        peer.count("auth.watch_scoped"),
+        2,
+        "reopened again before a tick"
+    );
+    assert!(snapshots[..4].iter().all(Result::is_ok));
+    assert!(snapshots[4].is_err());
+    reader.join();
+}
+
+#[test]
 fn vault_unknown_watch_method_polls_only_on_full_ticks() {
     let peer = Peer::start(true);
     let state = test_state();
