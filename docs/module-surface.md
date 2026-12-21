@@ -805,9 +805,12 @@ dropping a successful computer.
   `payer_coverage_counts_exceptions_once_and_reports_live_waits`,
   `thalamus_payer_coverage_is_live_on_base_and_hourly_paths`.
 - `spend.charge.explain`: `event`, `measurements`, `adjustments`,
-  `transition`. BROCA calls also carry `mode_source` when a non-standard mode
-  was selected for pricing: `served` if the attempt stated a served speed or
-  tier, or `requested` if neither was reported and the requested tier was used.
+  `transition`. For Model Runner and Thalamus calls with a recorded non-standard
+  mode, `mode_source` is `served` when a served speed or tier was reported and
+  `requested` otherwise. The additive `mode` member names that recorded level.
+  For example, an unreported `flex` request shows `mode_source: "requested"`
+  and `mode: "flex"` even though its charges use standard rates. If there is no
+  non-standard mode, both members are omitted.
   A Voice and Media call whose vendor did not deliver end-of-call totals shows
   `event.incomplete: true`. That member is otherwise absent. Reported counts
   are priced as given and may understate the total; missing counts are not estimated.

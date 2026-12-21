@@ -261,6 +261,7 @@ fn replace_fast_tier(payer: &ThalamusPayerSource, tier: &str) {
 fn assert_replay(
     name: &str,
     mode: Option<&str>,
+    rate_mode: Option<&str>,
     fast_rate: bool,
     nanos: i64,
     tier_override: Option<&str>,
@@ -318,12 +319,7 @@ fn assert_replay(
     );
 
     let list = list_value(&state, &catalog);
-    assert_eq!(list["nanos"], nanos, "{name}: {list}");
     let priced = nanos > 0;
-    assert_eq!(list["unvalued"]["tokens"], if priced { 0 } else { 2144 });
-    if !priced {
-        assert_eq!(list["unvalued"]["by_reason"]["no_rate"], 3);
-    }
 
     // The subscription-included call is valued at list rates. Correcting its
     // basis to metered in the test also lets us check the exact rate keys.
@@ -351,7 +347,7 @@ fn assert_replay(
     );
     assert_eq!(charges.len(), 3);
     for (role, outcome, charge, reason, key) in charges {
-        let suffix = mode.map_or_else(String::new, |mode| format!(".mode.{mode}"));
+        let suffix = rate_mode.map_or_else(String::new, |mode| format!(".mode.{mode}"));
         assert_eq!(
             key.as_deref(),
             Some(format!("rate.{role}{suffix}").as_str())
@@ -363,7 +359,7 @@ fn assert_replay(
                 "output" => 192_000,
                 _ => panic!("unexpected role: {role}"),
             };
-            let factor = match mode {
+            let factor = match rate_mode {
                 None => 1,
                 Some("fast") => 4,
                 Some("ultrafast") => 8,
@@ -376,6 +372,12 @@ fn assert_replay(
             assert_eq!(reason.as_deref(), Some("no_rate"));
         }
     }
+    assert_eq!(list["nanos"], nanos, "{name}: {list}");
+    assert_eq!(list["unvalued"]["tokens"], if priced { 0 } else { 2144 });
+    if !priced {
+        assert_eq!(list["unvalued"]["by_reason"]["no_rate"], 3);
+    }
+    assert_eq!(explain.get("mode"), mode.map(|mode| json!(mode)).as_ref());
 
     let before = snapshot(&state);
     reread(&state, &home, name, AT + 1);
@@ -388,29 +390,47 @@ fn assert_replay(
 
 #[test]
 fn thalamus_speed_opencode_fast_uses_requested_rate() {
-    assert_replay(FAST, Some("fast"), true, 13_056_000, None);
+    assert_replay(FAST, Some("fast"), Some("fast"), true, 13_056_000, None);
 }
 
 #[test]
 fn thalamus_speed_pi_ultrafast_uses_requested_rate_in_the_payer_namespace() {
-    assert_replay(ULTRAFAST, Some("ultrafast"), true, 26_112_000, None);
+    assert_replay(
+        ULTRAFAST,
+        Some("ultrafast"),
+        Some("ultrafast"),
+        true,
+        26_112_000,
+        None,
+    );
 }
 
 #[test]
 fn thalamus_speed_opencode_standard_uses_base_rate() {
-    assert_replay(STANDARD, None, true, 3_264_000, None);
+    assert_replay(STANDARD, None, None, true, 3_264_000, None);
 }
 
 #[test]
 fn thalamus_speed_fast_with_no_fast_rate_never_uses_base_rate() {
-    assert_replay(FAST, Some("fast"), false, 0, None);
+    assert_replay(FAST, Some("fast"), Some("fast"), false, 0, None);
+}
+
+#[test]
+fn thalamus_speed_requested_discount_flex_uses_standard() {
+    assert_replay(FAST, Some("flex"), None, true, 3_264_000, Some("flex"));
 }
 
 #[test]
 fn thalamus_speed_unknown_mode_keeps_payer_and_does_not_use_base_rate() {
-    assert_replay(FAST, Some("flex"), true, 0, Some("flex"));
     let max_tier = "x".repeat(64);
-    assert_replay(FAST, Some(&max_tier), true, 0, Some(&max_tier));
+    assert_replay(
+        FAST,
+        Some(&max_tier),
+        Some(&max_tier),
+        true,
+        0,
+        Some(&max_tier),
+    );
 }
 
 #[test]

@@ -2837,6 +2837,8 @@ pub struct ExplainedTransition {
 pub struct ChargeExplanation {
     pub event: UsageEvent,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode_source: Option<ModeSource>,
     pub measurements: Vec<ExplainedMeasurement>,
     pub adjustments: Vec<ExplainedAdjustment>,
@@ -2854,17 +2856,21 @@ pub fn explain_charge(
     let event = load_event(conn, &request.event_id)?.ok_or_else(|| {
         ReportError::Refused(ReportRefusal::EventNotFound(request.event_id.clone()))
     })?;
-    let mode_source = if event.producer == "broca" {
-        broca::read_mode_source(conn, &request.event_id)?
+    let mode_with_source = if event.producer == "broca" {
+        broca::read_mode_with_source(conn, &request.event_id)?
     } else {
-        let requested: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM event_requested_mode
-             WHERE event_key=(SELECT event_key FROM usage_event WHERE event_id=?1))",
+        conn.query_row(
+            "SELECT mode FROM event_requested_mode JOIN usage_event USING(event_key)
+             WHERE event_id=?1",
             [&request.event_id],
             |row| row.get(0),
-        )?;
-        requested.then_some(ModeSource::Requested)
+        )
+        .optional()?
+        .map(|mode| (mode, ModeSource::Requested))
     };
+    let (mode, mode_source) = mode_with_source
+        .map(|(mode, source)| (Some(mode), Some(source)))
+        .unwrap_or_default();
     let measurements = load_explained_measurements(conn, &request.event_id, event.charge_basis)?;
     let adjustments = load_explained_adjustments(conn, &request.event_id)?;
     let transition = conn
@@ -2885,6 +2891,7 @@ pub fn explain_charge(
         .optional()?;
     Ok(ChargeExplanation {
         event,
+        mode,
         mode_source,
         measurements,
         adjustments,

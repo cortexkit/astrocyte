@@ -80,8 +80,9 @@ struct RateCatalog {
 impl RateCatalog {
     fn facts(&self) -> serde_json::Map<String, Value> {
         let mut facts = serde_json::Map::new();
-        let rate = |multiplier: i64| {
-            json!({"state":"priced", "units":multiplier * 1_000_000_000_i64,
+        let dollar = 1_000_000_000;
+        let rate = |units: i64| {
+            json!({"state":"priced", "units":units,
             "exponent":9, "currency":"USD", "unit_provenance":{"kind":"stated"}})
         };
         for (role, selectors, multiplier) in [
@@ -92,22 +93,26 @@ impl RateCatalog {
             ("cache_write", ".ttl.5m", 2),
             ("cache_write", ".ttl.1h", 3),
         ] {
-            facts.insert(format!("rate.{role}{selectors}"), rate(multiplier));
-            if self.fast {
+            let units = multiplier * dollar;
+            facts.insert(format!("rate.{role}{selectors}"), rate(units));
+            for mode in ["flex", "spot"] {
                 facts.insert(
-                    format!("rate.{role}.mode.fast{selectors}"),
-                    rate(4 * multiplier),
+                    format!("rate.{role}.mode.{mode}{selectors}"),
+                    rate(units / 2),
                 );
+            }
+            if self.fast {
+                facts.insert(format!("rate.{role}.mode.fast{selectors}"), rate(4 * units));
             }
             if self.ultrafast {
                 facts.insert(
                     format!("rate.{role}.mode.ultrafast{selectors}"),
-                    rate(8 * multiplier),
+                    rate(8 * units),
                 );
             }
         }
         if self.tiered {
-            facts.insert("rate.input.above_context.100".into(), rate(2));
+            facts.insert("rate.input.above_context.100".into(), rate(2 * dollar));
         }
         facts
     }
@@ -304,7 +309,9 @@ fn broca_attempt_reported_default_keeps_standard_list_value() {
     );
     assert_eq!(list["nanos"], 3_000);
     assert_eq!(list["unvalued"]["tokens"], 0);
-    assert!(charge_explanation(&state).get("mode_source").is_none());
+    let explain = charge_explanation(&state);
+    assert!(explain.get("mode_source").is_none());
+    assert!(explain.get("mode").is_none());
 }
 
 fn metered_chatgpt_attempt() -> Value {
@@ -320,6 +327,118 @@ fn recorded_charge_nanos(state: &SharedState) -> Vec<i64> {
         "SELECT charge_nanos FROM priced_charge ORDER BY role",
         |row| row.get(0),
     )
+}
+
+fn drain_chatgpt_mode_attempt(state: &SharedState, requested: &str, served: Option<&str>) -> i64 {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "pricing-mode-attempt", 1);
+    let mut attempt = metered_chatgpt_attempt();
+    attempt["requested_service_tier"] = json!(requested);
+    if let Some(tier) = served {
+        attempt["usage_by_model"][0]["served_service_tier"] = json!(tier);
+    }
+    let at = attempt["sent_at_ms"].as_i64().unwrap();
+    append_values(&path, &[attempt]);
+    assert_eq!(drain(state, &path).events_recorded, 1);
+    at
+}
+
+fn assert_chatgpt_mode_charge(
+    state: &SharedState,
+    rate_suffix: &str,
+    input: Option<i64>,
+    output: Option<i64>,
+) {
+    let rows = read_rows(
+        state,
+        "SELECT role,json_extract(catalog_entry,'$.fact_key'),charge_nanos,unpriced_reason
+         FROM priced_charge ORDER BY role",
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        },
+    );
+    assert_eq!(
+        rows,
+        [
+            (
+                "input".into(),
+                format!("rate.input{rate_suffix}"),
+                input,
+                input.is_none().then(|| "no_rate".into())
+            ),
+            (
+                "output".into(),
+                format!("rate.output{rate_suffix}"),
+                output,
+                output.is_none().then(|| "no_rate".into())
+            ),
+        ]
+    );
+}
+
+fn assert_requested_discount_charges_at_standard(mode: &str) {
+    let state = test_state();
+    drain_chatgpt_mode_attempt(&state, mode, None);
+    price(&state, false, false);
+    assert_chatgpt_mode_charge(&state, "", Some(2_000), Some(1_000));
+    let explain = charge_explanation(&state);
+    assert_eq!(explain["mode_source"], "requested");
+    assert_eq!(explain["mode"], mode);
+}
+
+#[test]
+fn broca_attempt_requested_discount_flex_charges_at_standard() {
+    assert_requested_discount_charges_at_standard("flex");
+}
+
+#[test]
+fn broca_attempt_requested_discount_spot_charges_at_standard() {
+    assert_requested_discount_charges_at_standard("spot");
+}
+
+#[test]
+fn broca_attempt_requested_discount_flex_list_value_uses_standard() {
+    let state = test_state();
+    let at = drain_chatgpt_mode_attempt(&state, "flex", None);
+    let list = chatgpt_list_value(
+        &state,
+        &RateCatalog {
+            fast: false,
+            ultrafast: false,
+            tiered: false,
+        },
+        at,
+    );
+    assert_eq!(list["nanos"], 3_000);
+    assert_eq!(list["unvalued"]["tokens"], 0);
+}
+
+#[test]
+fn broca_attempt_served_flex_charges_at_flex_even_when_requested_flex() {
+    let state = test_state();
+    drain_chatgpt_mode_attempt(&state, "flex", Some("flex"));
+    price(&state, false, false);
+    assert_chatgpt_mode_charge(&state, ".mode.flex", Some(1_000), Some(500));
+    let explain = charge_explanation(&state);
+    assert_eq!(explain["mode_source"], "served");
+    assert_eq!(explain["mode"], "flex");
+}
+
+#[test]
+fn broca_attempt_unreported_priority_stays_unpriced_without_a_priority_rate() {
+    let state = test_state();
+    drain_chatgpt_mode_attempt(&state, "priority", None);
+    price(&state, false, false);
+    assert_chatgpt_mode_charge(&state, ".mode.priority", None, None);
+    let explain = charge_explanation(&state);
+    assert_eq!(explain["mode_source"], "requested");
+    assert_eq!(explain["mode"], "priority");
 }
 
 #[test]

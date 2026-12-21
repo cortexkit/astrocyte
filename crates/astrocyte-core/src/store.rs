@@ -3397,10 +3397,6 @@ mod tests {
             include_str!("subscription.rs"),
             "WITH candidates AS MATERIALIZED",
         );
-        let tokens = real_query(
-            include_str!("multiplier.rs"),
-            "SELECT e.event_key, e.producer, COALESCE(e.provider,''), e.model, m.role, m.unit, m.source,",
-        );
         let mut cases = vec![(
             "backfill",
             subscription,
@@ -3434,7 +3430,7 @@ mod tests {
         ));
         cases.push((
             "time_tokens",
-            tokens.replace("{predicate}", "((e.producer = ? AND e.provider = ?))"),
+            crate::multiplier::for_events_sql("((e.producer = ? AND e.provider = ?))"),
             vec![
                 Text("codex".into()),
                 Text("openai".into()),
@@ -3443,8 +3439,9 @@ mod tests {
             ],
             "usage_event_multiplier_scope_time",
         ));
-        let multi_scope = tokens
-            .replace("{predicate}", "((e.producer = ? AND e.provider = ? AND e.charge_basis = ?) OR (e.producer = ? AND e.provider = ?))");
+        let multi_scope = crate::multiplier::for_events_sql(
+            "((e.producer = ? AND e.provider = ? AND e.charge_basis = ?) OR (e.producer = ? AND e.provider = ?))",
+        );
         cases.push((
             "multi_scope_tokens",
             multi_scope,

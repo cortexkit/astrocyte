@@ -35,6 +35,16 @@ use time_window::{ActiveWindow, WindowAt};
 const RATE_UNIT_EXPONENT: i32 = 6;
 const TOKEN_RATE_PER: u64 = 1_000_000;
 
+// Select the pricing mode from broca_attempt_detail (b) and event_requested_mode (r).
+// An unconfirmed discount cannot be counted on: price it at standard rates.
+// Keep 'standard' distinct from NULL so valuation knows a mode was recorded.
+pub(crate) const EVENT_PRICING_MODE_SQL: &str = "CASE
+    WHEN COALESCE(b.mode,r.mode) IN ('flex','spot')
+         AND (b.mode IS NULL OR (b.served_speed IS NULL AND b.served_service_tier IS NULL))
+    THEN 'standard'
+    ELSE COALESCE(b.mode,r.mode)
+END";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnpricedReason {
@@ -345,11 +355,8 @@ pub struct RepricePlan {
     charge_basis: ChargeBasis,
     currency: Option<String>,
     pricing_generation: u64,
-    /// The mode the request's own record states it ran in (`fast`,
-    /// `standard`, ...), or `None` when the record states none. It selects a
-    /// `rate.<role>.mode.<mode>` rate; see [`stated_mode_condition`]. The
-    /// ledger learns this from BROCA attempt details or the `speed_mode`
-    /// selector on a Colliculus media usage fact.
+    /// The effective catalog mode, or `None` when no mode was recorded.
+    /// A media fact's `speed_mode` takes precedence over the call mode.
     mode: Option<String>,
     targets: Vec<MeasurementPlan>,
     all_measurements: Vec<MeasurementPlan>,
@@ -466,12 +473,12 @@ fn read_plan_in_tx(
     }
     let event = tx
         .query_row(
-            "SELECT e.provider,e.model,e.account_ref,e.occurred_at_ms,e.charge_basis,e.currency,
+            &format!("SELECT e.provider,e.model,e.account_ref,e.occurred_at_ms,e.charge_basis,e.currency,
                     e.pricing_generation,e.producer,e.event_key,e.media_facts,
-                    COALESCE(e.resolved_credential,e.auth_selection),COALESCE(broca.mode,r.mode)
-             FROM usage_event e LEFT JOIN broca_attempt_detail broca USING(event_key)
+                    COALESCE(e.resolved_credential,e.auth_selection),{EVENT_PRICING_MODE_SQL}
+             FROM usage_event e LEFT JOIN broca_attempt_detail b USING(event_key)
              LEFT JOIN event_requested_mode r USING(event_key)
-             WHERE e.event_id=?1",
+             WHERE e.event_id=?1"),
             [event_id],
             |row| {
                 let basis = row.get::<_, String>(4)?;

@@ -19,7 +19,7 @@ use crate::catalog_client::{
     CatalogClientError, CatalogLookup, CatalogModel, CatalogSnapshot, RATE_FACT_PREFIX,
 };
 use crate::money::{round_nano_num, round_nano_ratio, MoneyError};
-use crate::pricing::PromptSize;
+use crate::pricing::{PromptSize, EVENT_PRICING_MODE_SQL};
 use crate::valuation::{event_quantities, EventTokens, MeasuredRole};
 
 mod calibration;
@@ -1123,12 +1123,12 @@ thread_local! {
     static DECODED_ROLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn for_events_sql(predicate: &str) -> String {
+pub(crate) fn for_events_sql(predicate: &str) -> String {
     // Match the time index for the bounded scan, and keep each event's measurements together.
     format!(
         "SELECT e.event_key, e.producer, COALESCE(e.provider,''), e.model, m.role, m.unit, m.source,
                 m.quantity_units,m.quantity_exponent,e.occurred_at_ms,e.work_class,e.account_ref,
-                b.event_key IS NOT NULL,COALESCE(b.mode,r.mode),COALESCE(e.resolved_credential,e.auth_selection)
+                b.event_key IS NOT NULL,{EVENT_PRICING_MODE_SQL},COALESCE(e.resolved_credential,e.auth_selection)
          FROM usage_event e
          LEFT JOIN broca_attempt_detail b ON b.event_key=e.event_key
          LEFT JOIN event_requested_mode r ON r.event_key=e.event_key
@@ -2982,6 +2982,46 @@ mod tests {
                 ("rate_tiered", "input", 50),
             ]
         );
+    }
+
+    #[test]
+    fn multiplier_requested_discount_flex_uses_standard_value() {
+        let conn = conn();
+        reading(&conn, "acct", 0, 0.0, None);
+        reading(&conn, "acct", 100, 10.0, None);
+        event(
+            &conn,
+            "e",
+            "broca",
+            "openai",
+            "m",
+            "subscription_included",
+            10,
+            &[("input", "usage.input_tokens", 100)],
+        );
+        conn.execute(
+            "INSERT INTO broca_attempt_detail(event_key,fact_id,share_index,attempt_id,step_id,
+                attempt,outcome,content_received,response_bytes,recorded_at_ms,requested_service_tier,mode)
+             SELECT event_key,'f',0,'a',1,0,'complete',1,10,10,'flex','flex'
+             FROM usage_event WHERE event_id='e'",
+            [],
+        )
+        .unwrap();
+        let mut rates = rates_for(&[("openai", "m")], TEN_PER_M, None);
+        let Some(ModelResolution::Rates(model)) =
+            rates.models.get_mut(&("openai".into(), "m".into()))
+        else {
+            panic!("missing fixture model");
+        };
+        model.modes.insert(
+            "flex".into(),
+            BTreeMap::from([("input".into(), priced(TEN_PER_M / 2))]),
+        );
+
+        let observation = storeable_usage(&conn, (0, 100), &rates, 100);
+        assert_eq!(observation.api_nanos, 1_000_000);
+        assert_eq!(observation.api_nanos_by_model[0].mode_unrecorded_tokens, 0);
+        assert!(observation.unpriced_tokens.is_empty());
     }
 
     /// Base rates at `TEN_PER_M` with `rate.<role>.mode.fast` at twice that,

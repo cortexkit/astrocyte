@@ -90,10 +90,10 @@ pub enum ModeSource {
     Requested,
 }
 
-pub(crate) fn read_mode_source(
+pub(crate) fn read_mode_with_source(
     conn: &Connection,
     event_id: &str,
-) -> rusqlite::Result<Option<ModeSource>> {
+) -> rusqlite::Result<Option<(String, ModeSource)>> {
     let source = conn
         .query_row(
             "SELECT a.mode, a.served_speed IS NOT NULL OR a.served_service_tier IS NOT NULL
@@ -103,13 +103,14 @@ pub(crate) fn read_mode_source(
             |row| {
                 let mode: Option<String> = row.get(0)?;
                 let has_served: bool = row.get(1)?;
-                Ok(stated_mode_condition(mode.as_deref()).map(|_| {
-                    if has_served {
-                        ModeSource::Served
-                    } else {
-                        ModeSource::Requested
-                    }
-                }))
+                let source = if has_served {
+                    ModeSource::Served
+                } else {
+                    ModeSource::Requested
+                };
+                Ok(mode
+                    .filter(|mode| stated_mode_condition(Some(mode)).is_some())
+                    .map(|mode| (mode, source)))
             },
         )
         .optional()?;

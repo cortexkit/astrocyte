@@ -26,8 +26,8 @@ pub struct EventTokens {
     pub producer: String,
     pub provider: String,
     pub model: Option<String>,
-    /// The pricing mode recorded for this request, such as a fast service tier;
-    /// it selects mode-specific catalog rates. None when not reported.
+    /// The effective catalog mode, including `standard` for requested-only
+    /// discounts. `None` means no mode was recorded.
     pub mode: Option<String>,
     pub broca_attempt: bool,
     pub roles: Vec<MeasuredRole>,
@@ -373,10 +373,8 @@ pub fn value_event(
             .checked_add(event_total)
             .ok_or(MoneyError::OutOfRange)?;
     }
-    // Mode: a request recorded in a non-standard mode prices at that mode's
-    // rates only. One recorded as standard, or with no recorded mode, prices
-    // at the base; the unrecorded ones are counted where a mode rate existed
-    // that they might have owed.
+    // A non-standard effective mode uses only that mode's rates. Count calls
+    // with no recorded mode separately when a mode-specific rate exists.
     let stated_mode = stated_mode_condition(event.mode.as_deref());
     if event.mode.is_none() && !model_rates.modes.is_empty() {
         value.mode_unrecorded_tokens = value

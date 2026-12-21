@@ -587,11 +587,15 @@ paying credential to a single unambiguous credential plan for the account.
 Transcripts alone leave the basis `unknown`, because they do not say how the
 call was paid for. A matching payer fact can identify the paying login before
 the first write. For a Thalamus call with a non-standard applied tier, the payer
-also names the catalog provider, model and requested mode. Pricing and list
-valuation use `rate.<role>.mode.<mode>` without falling back to the base rate.
-The charge explanation marks the mode as `requested`, not `served`. Standard
-calls have no mode and use the base rate. A pricing act with no `occurred_at_ms`
-records `undated_event`. The automatic pass skips calls whose basis is unknown.
+also names the catalog provider, model and requested mode. Like Model Runner
+calls with no reported level, these calls use the requested mode for pricing
+and list value, except that requested-only `flex` and `spot` use standard rates.
+This avoids counting on a discount the provider may not have applied. Other
+non-standard modes use `rate.<role>.mode.<mode>` and remain unpriced if the
+matching rate is missing. The charge explanation still names the recorded mode
+as `requested`, not `served`. Standard calls use the base rate. A pricing act
+with no `occurred_at_ms` records `undated_event`. The automatic pass skips
+calls whose basis is unknown.
 A metered event whose model the catalog does not cover is stored `unpriced` with
 `no_catalog_coverage`, including when the catalog refuses the dated read
 without identifying a history boundary. Fusiform can extend its history
@@ -735,13 +739,14 @@ order. Repeated selectors and empty segments are refused. Token roles are `input
 token roles price only at their own keys; an absent key is `no_rate`, never
 another role's price. A token rate must not state `per`.
 The token `above_context.<threshold>` selector tests prompt size;
-its threshold must be a whole number. `mode.<name>` requires a stated non-standard
-mode and never falls back. `ttl` accepts only `5m`, `30m`, `1h`, `12h`, or `24h`.
+its threshold must be a whole number. `mode.<name>` matches the effective
+non-standard pricing mode and never falls back when that rate is missing.
+`ttl` accepts only `5m`, `30m`, `1h`, `12h`, or `24h`.
 Each `cache_write` measurement with unit `token_cache_<lifetime>` selects its own
 `ttl.<lifetime>` row, combined with any applicable mode or context tier. Selection
 matches the complete condition set regardless of pair order. A missing lifetime
 row is `no_rate`, never a fallback to another lifetime or plain `rate.cache_write`.
-A plain `token` write still uses the plain rate (or its stated mode). Other
+A plain `token` write still uses the plain rate (or its effective mode). Other
 token-rate selectors must match the selectors recorded by the media producer;
 an unmatched selector never falls back to the base rate.
 Without a stored mode, multiplier rows count `mode_unrecorded_tokens` and

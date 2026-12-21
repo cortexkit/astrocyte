@@ -588,9 +588,10 @@ Rules that affect what is recorded:
   shares use the same credential and cache-write mapping as session facts.
   The served speed, or the share's served tier if speed is absent, selects
   the rate mode. An explicit `standard` or `default` selects standard rates.
-  If neither served field is reported, pricing and list value use the requested tier.
-  A nonstandard mode with no matching rate stays unpriced (`no_rate`); it
-  never uses the standard rate instead.
+  If neither served field is reported, pricing and list value use the requested
+  tier, except that requested-only `flex` and `spot` use standard rates so that
+  spending does not assume an unconfirmed discount. Any other non-standard
+  pricing mode with no matching rate stays unpriced (`no_rate`).
 - A session segment with `usage_in_attempts: true` records only evidence, not a
   call. Unmarked segments, including warm segments, still record calls. BROCA
   does not mark or emit attempts for segments it previously exported unmarked.

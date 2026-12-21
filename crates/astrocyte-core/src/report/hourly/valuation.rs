@@ -1,10 +1,11 @@
 //! Independent list-value partitions. Recorded spend uses the summary reducer unchanged.
 use super::*;
+use crate::pricing::EVENT_PRICING_MODE_SQL;
 use crate::valuation::{list_value_event, EventTokens, ListValue, Unvalued};
 
-// Older cache keys encoded pricing settings. Never decode those keys or serve
-// their cached values, even before the refresher has started the rebuild.
-const VALUATION_FORMAT: &str = "served-rates-v1";
+// Never serve cached values under a superseded pricing rule, even before the
+// refresher has started the rebuild.
+const VALUATION_FORMAT: &str = "served-rates-v2";
 
 pub(crate) mod execution;
 pub mod fees;
@@ -179,7 +180,7 @@ fn reduce_both(
     let mut payers = BTreeMap::new();
     let mut stmt = conn.prepare(&format!(
         "SELECT e.event_key,COALESCE(e.resolved_credential,e.auth_selection),
-                b.event_key IS NOT NULL,COALESCE(b.mode,r.mode),e.media_facts
+                b.event_key IS NOT NULL,{EVENT_PRICING_MODE_SQL},e.media_facts
          FROM usage_event e LEFT JOIN broca_attempt_detail b ON b.event_key=e.event_key
          LEFT JOIN event_requested_mode r ON r.event_key=e.event_key
          WHERE e.event_key IN (SELECT event_key FROM usage_event WHERE {filter})"
