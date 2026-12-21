@@ -4,8 +4,10 @@ use crate::pricing::EVENT_PRICING_MODE_SQL;
 use crate::valuation::{list_value_event, EventTokens, ListValue, Unvalued};
 
 // Never serve cached values under a superseded pricing rule, even before the
-// refresher has started the rebuild.
-const VALUATION_FORMAT: &str = "served-rates-v2";
+// refresher has started the rebuild. The rule that prices unreported flex and
+// spot at standard kept "served-rates-v1": no flex or spot call had been
+// recorded when it shipped, so no cached value changed.
+const VALUATION_FORMAT: &str = "served-rates-v1";
 
 pub(crate) mod execution;
 pub mod fees;
