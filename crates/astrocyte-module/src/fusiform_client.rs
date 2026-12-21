@@ -274,7 +274,9 @@ impl CatalogConnection for FusiformClient {
                 "fact_prefix": request.fact_prefix,
                 "served": request.served,
             }),
-            "served_by_key",
+            // Both single-key and prefix replies carry eras, but only a
+            // prefix reply can carry served_by_key.
+            "eras",
             timeout,
         )?;
         serde_json::from_value(payload).map_err(|error| CatalogCallError {
@@ -292,6 +294,9 @@ impl PlanPriceSource for FusiformClient {
         self.call_plan_prices(request)
     }
 }
+
+#[cfg(test)]
+mod service_levels_replay;
 
 // Test ledger totals are nonnegative, and the clock fixture is within i64 milliseconds.
 #[allow(clippy::cast_possible_truncation)]
@@ -1112,6 +1117,9 @@ pub(crate) mod fixtures {
     use std::sync::Arc;
     use subc_transport::auth::authenticate_server;
     use subc_transport::connection_file::ConnectionInfo;
+
+    type ReplayReply = Box<dyn Fn(&Value) -> Option<(FrameType, Value)> + Send>;
+
     pub fn event(occurred_at_ms: i64) -> EventRecordRequest {
         let mut wire = crate::wire_map::wire_fixture();
         wire["occurred_at_ms"] = occurred_at_ms.into();
@@ -1158,6 +1166,21 @@ pub(crate) mod fixtures {
             resolved_at_ms: i64,
             status_mode: StatusMode,
         ) -> Self {
+            Self::start_session(boundary, exponent, resolved_at_ms, status_mode, None)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn start_replay(reply: ReplayReply) -> Self {
+            Self::start_session(0, 9, 0, StatusMode::Present, Some(reply))
+        }
+
+        fn start_session(
+            boundary: i64,
+            exponent: i64,
+            resolved_at_ms: i64,
+            status_mode: StatusMode,
+            replay_reply: Option<ReplayReply>,
+        ) -> Self {
             let (listener, path, connection) = crate::test_support::fake_daemon("fusiform", 7, 9);
             let route_opens = Arc::new(std::sync::Mutex::new(Vec::new()));
             let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1170,6 +1193,7 @@ pub(crate) mod fixtures {
                 status_calls: std::sync::atomic::AtomicUsize::new(0),
                 route_opens: Arc::clone(&route_opens),
                 requests: Arc::clone(&requests),
+                replay_reply,
             };
             let (release, mut released) = tokio::sync::oneshot::channel::<()>();
             let task = std::thread::spawn(move || {
@@ -1270,6 +1294,7 @@ pub(crate) mod fixtures {
         status_calls: std::sync::atomic::AtomicUsize,
         route_opens: Arc<std::sync::Mutex<Vec<Value>>>,
         requests: Arc<std::sync::Mutex<Vec<Value>>>,
+        replay_reply: Option<ReplayReply>,
     }
 
     impl CatalogSession {
@@ -1334,6 +1359,9 @@ pub(crate) mod fixtures {
         }
 
         fn answer(&self, body: &Value) -> (FrameType, Value) {
+            if let Some(reply) = self.replay_reply.as_ref().and_then(|replay| replay(body)) {
+                return reply;
+            }
             let boundary = self.boundary;
             if body["name"] == OP_PLAN_PRICES {
                 // The fixture event pays with an Anthropic API key and states
