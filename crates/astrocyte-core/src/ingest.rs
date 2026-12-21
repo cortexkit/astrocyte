@@ -1183,18 +1183,17 @@ fn load_event_payload(
     let Some((event_id, event_key, mut payload)) = stored else {
         return Ok(None);
     };
-    // Calls without a provider never get a decision row. For other calls, the
-    // producer's basis can differ from the one the event stores for pricing.
-    if payload.provider.as_deref().is_some_and(|id| !id.is_empty()) {
-        let producer_basis = tx
-            .prepare_cached("SELECT producer_basis FROM charge_basis_decision WHERE event_key=?1")?
-            .query_row([event_key], |row| row.get::<_, String>(0))
-            .optional()?;
-        if let Some(basis) = producer_basis {
-            payload.charge_basis = ChargeBasis::parse(&basis).ok_or_else(|| {
-                stored_value_error(0, "charge_basis_decision.producer_basis", &basis)
-            })?;
-        }
+    // Intake can store a different basis for pricing than the producer sent. The
+    // decision row keeps the producer's, and its presence is the only sign of a
+    // decision: Vault can decide a call that names no provider.
+    let producer_basis = tx
+        .prepare_cached("SELECT producer_basis FROM charge_basis_decision WHERE event_key=?1")?
+        .query_row([event_key], |row| row.get::<_, String>(0))
+        .optional()?;
+    if let Some(basis) = producer_basis {
+        payload.charge_basis = ChargeBasis::parse(&basis).ok_or_else(|| {
+            stored_value_error(0, "charge_basis_decision.producer_basis", &basis)
+        })?;
     }
     if let Some(media) = payload.media.as_mut().filter(|_| include_media_caller) {
         media.caller = crate::media::read_caller(tx, event_key)?;

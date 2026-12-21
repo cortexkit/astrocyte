@@ -1106,6 +1106,12 @@ mod tests {
                 }
                 conn.execute_batch(migration.statements).unwrap();
             };
+            // Today's recorder reads the charge-basis decision of every repeated
+            // call. A later migration adds that table, so stand in for it here.
+            conn.execute_batch(
+                "CREATE TABLE charge_basis_decision(event_key INTEGER PRIMARY KEY, producer_basis TEXT)",
+            )
+            .unwrap();
             let event = |name| {
                 let event: EventRecordRequest = serde_json::from_value(serde_json::json!({
                     "producer":"pi", "producer_ref":name, "session":"s",

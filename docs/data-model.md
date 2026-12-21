@@ -506,7 +506,8 @@ written to `rejected_delivery` and the stored event stays. Tests:
 `schema_v25_keeps_lineage_absent_keys_unique_through_the_derived_event_id`,
 `lineage_absent_and_empty_string_lineage_are_distinct_stored_events`,
 `same_identity_different_payload_is_quarantined_without_overwrite`,
-`read_exact_redelivery_writes_no_redelivery_log_row`.
+`read_exact_redelivery_writes_no_redelivery_log_row`,
+`identical_retry_without_a_provider_is_an_exact_redelivery`.
 
 `prior_event_ref` names an earlier event of the same producer and lineage.
 When the referring event's quantities agree with its target, the pair settles

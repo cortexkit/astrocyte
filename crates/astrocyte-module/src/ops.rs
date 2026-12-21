@@ -2985,6 +2985,53 @@ mod tests {
         );
     }
 
+    fn row_count(state: &SharedState, table: &str) -> i64 {
+        state
+            .with_conn(|conn| {
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn identical_retry_without_a_provider_is_an_exact_redelivery() {
+        use astrocyte_core::{
+            charge_basis::{VaultBasis, VaultBasisSource},
+            fact::ChargeBasis,
+        };
+        let state = test_state();
+        state.replace_vault_charge_bases(
+            [(
+                "apikey:tavily:fixture".into(),
+                VaultBasis {
+                    basis: ChargeBasis::MeteredApi,
+                    source: Some(VaultBasisSource::Method),
+                },
+            )]
+            .into(),
+        );
+        let event = json!({
+            "producer":"fixture", "producer_ref":"call-1",
+            "auth_selection":"apikey:tavily:fixture", "occurred_at_ms":1000,
+            "measurements":[{"role":"request", "unit":"request", "kind":"billed", "source":"usage",
+                "quantity_units":1, "quantity_exponent":0}]
+        });
+        dispatch(&state, OP_EVENT_INGEST, event.clone()).unwrap();
+        let retry = dispatch(&state, OP_EVENT_INGEST, event.clone()).unwrap();
+        assert_eq!(retry["disposition"], "exact_redelivery");
+        assert_eq!(row_count(&state, "rejected_delivery"), 0);
+
+        // The producer sent no basis, so naming the one Vault decided is a change.
+        let mut changed = event;
+        changed["charge_basis"] = json!("metered_api");
+        let changed = dispatch(&state, OP_EVENT_INGEST, changed).unwrap();
+        assert_eq!(changed["disposition"], "quarantined_redelivery");
+        assert_eq!(row_count(&state, "usage_event"), 1);
+    }
+
     #[test]
     fn op_event_reprice_routes_subscription_included_through_coverage() {
         let state = test_state();

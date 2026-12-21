@@ -1240,16 +1240,6 @@ mod tests {
         let outcome = store.migrate("astrocyte", through_v82).unwrap();
         assert_eq!((outcome.applied, outcome.recorded), (1, v82.version));
         store.with_conn(|conn| {
-            let mut payload = serde_json::to_value(&dated).unwrap();
-            payload["budget_request_id"] = serde_json::json!("req-1");
-            payload["owner"] = serde_json::json!({"agent_id":"agent-1"});
-            let stamped = serde_json::from_value(payload).unwrap();
-            let tx = conn.unchecked_transaction()?;
-            assert_eq!(
-                record_event_in_tx(&tx, &stamped, 30, DeliveryPath::Pushed).unwrap(),
-                EventRecordOutcome { disposition: RecordDisposition::ExactRedelivery, ..recorded }
-            );
-            tx.commit()?;
             assert_eq!(facts(conn), before_facts);
 
             let scan = |sql: &str| -> rusqlite::Result<Vec<String>> {
@@ -1266,6 +1256,31 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(store.migrate("astrocyte", through_v82).unwrap().applied, 0);
+
+        // Redelivery always reads the charge-basis decision, a table added after
+        // this version, so the retry needs a current store as in production.
+        store.migrate("astrocyte", MIGRATIONS).unwrap();
+        store
+            .with_conn(|conn| {
+                let before_retry = facts(conn);
+                let mut payload = serde_json::to_value(&dated).unwrap();
+                payload["budget_request_id"] = serde_json::json!("req-1");
+                payload["owner"] = serde_json::json!({"agent_id":"agent-1"});
+                let stamped = serde_json::from_value(payload).unwrap();
+                let tx = conn.unchecked_transaction()?;
+                assert_eq!(
+                    record_event_in_tx(&tx, &stamped, 30, DeliveryPath::Pushed).unwrap(),
+                    EventRecordOutcome {
+                        disposition: RecordDisposition::ExactRedelivery,
+                        ..recorded
+                    }
+                );
+                tx.commit()?;
+                assert_eq!(facts(conn), before_retry);
+                assert!(table_rows(conn, "budget_event_stamp").is_empty());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
