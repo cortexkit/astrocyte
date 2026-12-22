@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::allowance::{LinkedCall, LinkedUsage};
 use crate::budget_periods::{BudgetPeriods, PeriodBounds};
 use crate::budget_totals::Scope;
 
@@ -162,6 +163,40 @@ impl Hold {
         matched.reservation_for(grants)
     }
 
+    /// Free units granted to one key, less what the hold's calls have used of them.
+    /// Those units are already in the key's usage, so holding them too would
+    /// count them twice.
+    fn free_units_held(
+        &self,
+        id: &str,
+        unit: &str,
+        month_start_ms: i64,
+        calls: &[LinkedCall],
+    ) -> i128 {
+        let epoch = self.allowance_epoch.unwrap_or_default();
+        let mut granted = 0_i128;
+        let mut first_granted_at_ms = i64::MAX;
+        for (request, held) in &self.allowance_grants {
+            let grant = &held.grant;
+            let increment = &self.increments[request];
+            if held.epoch == epoch
+                && grant.unit == unit
+                && grant.month_start_ms == month_start_ms
+                && increment.credential_id.as_deref() == Some(id)
+            {
+                granted = granted.saturating_add(grant.free_quantity);
+                first_granted_at_ms = first_granted_at_ms.min(increment.granted_at_ms);
+            }
+        }
+        // Reopening a hold drops its earlier free units, so the calls that used
+        // them must not reduce the units granted since.
+        let used = calls
+            .iter()
+            .filter(|call| epoch == 0 || call.at_ms >= first_granted_at_ms)
+            .fold(0_i128, |sum, call| sum.saturating_add(call.quantity));
+        granted.saturating_sub(used).max(0)
+    }
+
     pub fn counted(
         &self,
         matched: MatchedSpend,
@@ -228,19 +263,22 @@ impl HoldIndex {
         }
     }
 
-    pub fn allowance_held(&self, id: &str, unit: &str, month_start_ms: i64, now: i64) -> i128 {
+    /// Free units still reserved for one key by open holds. `linked` is the usage
+    /// by linked calls on the same key, in the same unit and month.
+    pub fn allowance_held(
+        &self,
+        id: &str,
+        unit: &str,
+        month_start_ms: i64,
+        linked: &LinkedUsage,
+        now: i64,
+    ) -> i128 {
         self.holds
             .values()
             .filter(|hold| hold.is_open(now) && !hold.is_released())
-            .flat_map(|hold| {
-                hold.allowance_grants.iter().filter_map(|(request, held)| {
-                    let grant = &held.grant;
-                    (held.epoch == hold.allowance_epoch.unwrap_or_default()
-                        && grant.unit == unit
-                        && grant.month_start_ms == month_start_ms
-                        && hold.increments[request].credential_id.as_deref() == Some(id))
-                    .then_some(grant.free_quantity)
-                })
+            .map(|hold| {
+                let calls = linked.get(&hold.request_id).map_or(&[][..], Vec::as_slice);
+                hold.free_units_held(id, unit, month_start_ms, calls)
             })
             .fold(0_i128, i128::saturating_add)
     }

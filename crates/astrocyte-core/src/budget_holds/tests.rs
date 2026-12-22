@@ -485,3 +485,52 @@ fn budget_holds_prune_old_uncounted_rows_and_idempotency_survives_only_for_retai
         i128::from(DOLLAR)
     );
 }
+
+#[test]
+fn free_units_held_shrink_by_linked_usage_since_the_hold_last_opened() {
+    use crate::allowance::LinkedCall;
+
+    let grant = |holds: &mut HoldIndex, request: &str, free_quantity| {
+        holds.set_allowance_grant(
+            request,
+            AllowanceGrant {
+                unit: "request".into(),
+                month_start_ms: 0,
+                free_quantity,
+                original_estimate: 0,
+            },
+        );
+    };
+    let increment = |request: &str, at| Increment {
+        request_id: request.into(),
+        estimated_nanos: 0,
+        credential_id: Some("key".into()),
+        granted_at_ms: at,
+    };
+    let call = |at_ms, quantity| LinkedCall { at_ms, quantity };
+    let mut holds = HoldIndex::default();
+    holds
+        .place("hold".into(), HoldOwner::default(), increment("run", 100))
+        .unwrap();
+    grant(&mut holds, "run", 5);
+    let held = |holds: &HoldIndex, request: &str, calls: Vec<LinkedCall>, now| {
+        let linked = LinkedUsage::from([(request.into(), calls)]);
+        holds.allowance_held("key", "request", 0, &linked, now)
+    };
+    assert_eq!(held(&holds, "run", vec![], 200), 5);
+    assert_eq!(held(&holds, "another-run", vec![call(150, 2)], 200), 5);
+    assert_eq!(held(&holds, "run", vec![call(150, 2)], 200), 3);
+    assert_eq!(
+        held(&holds, "run", vec![call(150, 2), call(160, 4)], 200),
+        0
+    );
+
+    holds.release("hold", 200);
+    holds.extend("hold", increment("run-again", 300)).unwrap();
+    grant(&mut holds, "run-again", 4);
+    assert_eq!(held(&holds, "run", vec![call(150, 5)], 400), 4);
+    assert_eq!(
+        held(&holds, "run", vec![call(150, 5), call(350, 1)], 400),
+        3
+    );
+}

@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use astrocyte_core::{
     allowance::{
-        day_fractions, format_quantity, read_usage, DayFractions, Days, RecentPrice, Setting,
+        day_fractions, format_quantity, read_usage, DayFractions, Days, LinkedUsage, RecentPrice,
+        Setting,
     },
     budget_holds::AllowanceGrant,
     fact::ChargeBasis,
@@ -25,6 +26,7 @@ pub(super) struct Key {
     pub(super) setting: Setting,
     pub(super) local_days: Days,
     days: Days,
+    linked: LinkedUsage,
     missing: Vec<String>,
     amount: i128,
     price: RecentPrice,
@@ -256,6 +258,7 @@ fn assemble(
                     setting: entry.setting,
                     local_days: local.days,
                     days,
+                    linked: local.linked,
                     missing,
                     amount,
                     price: local.recent_price,
@@ -286,7 +289,7 @@ impl Published {
         let held = self
             .ledger
             .holds
-            .allowance_held(id, unit, month_start_ms, now);
+            .allowance_held(id, unit, month_start_ms, &key.linked, now);
         let (billed, free_quantity) = key
             .price
             .reserve(key.left().saturating_sub(held), estimated);

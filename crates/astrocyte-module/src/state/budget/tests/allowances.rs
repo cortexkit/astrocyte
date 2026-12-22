@@ -256,7 +256,9 @@ fn allowance_parallel_holds_cannot_both_claim_the_last_free_units_even_after_rel
     state.with_budget_ledger(|ledger, totals, _| {
         let month = totals.unwrap().periods.month.start_ms;
         assert_eq!(
-            ledger.holds.allowance_held(KEY, "request", month, now),
+            ledger
+                .holds
+                .allowance_held(KEY, "request", month, &Default::default(), now),
             2 * UNIT_SCALE
         );
     });
@@ -306,7 +308,9 @@ fn allowance_reopened_hold_does_not_restore_released_or_expired_free_portions() 
         state.with_budget_ledger(|ledger, totals, _| {
             let month = totals.unwrap().periods.month.start_ms;
             assert_eq!(
-                ledger.holds.allowance_held(KEY, "request", month, now),
+                ledger
+                    .holds
+                    .allowance_held(KEY, "request", month, &Default::default(), now),
                 2 * UNIT_SCALE
             );
         });
@@ -467,5 +471,75 @@ fn allowance_usage_from_another_month_or_time_zone_does_not_count() {
         assert_eq!(left["keys"][0]["computers_missing"], json!([PEER]));
         let status = read(&local, OP_LIMITS_STATUS, json!({}), now);
         assert_eq!(status["overall"]["month"]["priced_nanos"], 0);
+    }
+}
+
+/// Link the newest call to `request` as `budget_request_id` does at ingest.
+fn link_newest_call(state: &SharedState, request: &str, at: i64) {
+    state
+        .ordered_write(|tx| {
+            let owner = state.with_budget_ledger(|ledger, _, _| {
+                ledger.holds.by_request(request).unwrap().link_owner()
+            });
+            let key = tx
+                .query_row("SELECT max(event_key) FROM usage_event", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            astrocyte_core::budget_holds::store::save_link(tx, key, request, &owner, at).unwrap();
+            Ok(((), true))
+        })
+        .unwrap();
+}
+
+#[test]
+fn allowance_units_used_by_a_holds_calls_are_no_longer_reserved() {
+    // Two of the five free units are left after the hold's call. An unpriced call
+    // has already drawn from the allowance, so it frees its reservation too.
+    for priced in [true, false] {
+        let state = state_with_limit();
+        let now = date(12);
+        state.replace_vault_answers(BTreeMap::from([(
+            KEY.into(),
+            answer("5", "request", "tavily", now),
+        )]));
+        state.reconcile_budget_at(now, zone("UTC"));
+        let first = read(&state, OP_VERDICT, cost("run"), now);
+        assert_eq!(first["decision"], "allow");
+        seed_call(&state, KEY, now, 2, 2 * NANOS);
+        if !priced {
+            state
+                .ordered_write(|tx| {
+                    tx.execute(
+                        "UPDATE usage_event SET pricing_generation=2
+                         WHERE event_key=(SELECT max(event_key) FROM usage_event)",
+                        [],
+                    )
+                    .unwrap();
+                    tx.execute(
+                        "INSERT INTO priced_charge(event_key,role,unit,pricing_generation,outcome,
+                             charge_basis,basis_covered,unpriced_reason,supersedes,origin,recorded_at_ms)
+                         SELECT event_key,role,unit,2,'unpriced','metered_api',0,'no_rate',charge_key,
+                             'operator_reprice',?1 FROM priced_charge ORDER BY charge_key DESC LIMIT 1",
+                        [now],
+                    )
+                    .unwrap();
+                    Ok(((), true))
+                })
+                .unwrap();
+        }
+        link_newest_call(&state, "run", now);
+        state.reconcile_budget_at(now, zone("UTC"));
+        let left = read(&state, OP_ALLOWANCE_LEFT, json!({"credentials":[KEY]}), now);
+        assert_eq!(left["keys"][0]["left"], "2");
+
+        let mut next = cost("run-step-2");
+        next["hold_id"] = first["hold_id"].clone();
+        assert_eq!(read(&state, OP_VERDICT, next, now)["decision"], "allow");
+        // The step reserved the last two free units, so another run must pay.
+        assert_eq!(
+            read(&state, OP_VERDICT, cost("other-run"), now)["decision"],
+            "refuse"
+        );
     }
 }

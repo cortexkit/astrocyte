@@ -7,7 +7,8 @@ use crate::budget_periods::BudgetPeriods;
 
 // Reuse the budget date indexes, then look up only the allowance keys' measurements
 // and current USD heads. An unpriced measurement still consumes units.
-const USAGE_SQL: &str = "WITH keys AS MATERIALIZED (SELECT key,value FROM json_each(?3)),
+// The hold link is one primary-key lookup per call.
+pub(super) const USAGE_SQL: &str = "WITH keys AS MATERIALIZED (SELECT key,value FROM json_each(?3)),
 metered(event_key,budget_date) AS (
     SELECT event_key,occurred_at_ms FROM usage_event INDEXED BY usage_event_budget_occurred
     WHERE charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
@@ -19,11 +20,12 @@ metered(event_key,budget_date) AS (
     FROM metered m CROSS JOIN usage_event e ON e.event_key=m.event_key
     CROSS JOIN keys ON keys.key=COALESCE(e.resolved_credential,e.auth_selection)
 )
-SELECT calls.credential,calls.budget_date,m.quantity_units,m.quantity_exponent,c.charge_nanos
+SELECT calls.credential,calls.budget_date,m.quantity_units,m.quantity_exponent,c.charge_nanos,l.request_id
 FROM calls CROSS JOIN measurement m ON m.event_key=calls.event_key
 LEFT JOIN priced_charge c ON c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
     AND c.charge_basis='metered_api' AND c.currency='USD' AND c.outcome='priced'
     AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)
+LEFT JOIN budget_event_link l ON l.event_id=calls.event_key
 WHERE m.kind<>'observed' AND (calls.unit='usd' OR m.unit=calls.unit)";
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -58,6 +60,17 @@ impl RecentPrice {
 pub struct KeyUsage {
     pub days: Days,
     pub recent_price: RecentPrice,
+    pub linked: LinkedUsage,
+}
+
+/// The part of this month's usage by calls linked to a hold, keyed by the
+/// hold's placement request.
+pub type LinkedUsage = BTreeMap<String, Vec<LinkedCall>>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct LinkedCall {
+    pub at_ms: i64,
+    pub quantity: i128,
 }
 
 pub fn read_usage(
@@ -88,6 +101,12 @@ pub fn read_usage(
         if month.contains(&at) {
             let day = local_day(at, zone).ok_or("invalid local allowance day")?;
             add(usage.days.entry(day).or_default(), quantity)?;
+            if let Some(request) = sql(row.get::<_, Option<String>>(5))? {
+                usage.linked.entry(request).or_default().push(LinkedCall {
+                    at_ms: at,
+                    quantity,
+                });
+            }
         }
         if (since..=now).contains(&at) {
             if let Some(nanos) = nanos {
