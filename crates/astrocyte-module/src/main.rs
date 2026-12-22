@@ -4859,17 +4859,78 @@ mod tests {
         (has_started, was_interrupted)
     }
 
+    /// Ends every read held by `hold_next_read` when the test ends or fails.
+    struct FinishOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for FinishOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A statement import reads through the pool before it writes. Its caller's
+    /// cancellation arrives during that read and must not stop it, or a client
+    /// timeout would decide whether a ledger write happens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn a_cancelled_ledger_write_still_completes() {
+        let finish = FinishOnDrop(Arc::default());
+        let directory = tempfile::TempDir::new().unwrap();
+        let folder = directory.path().join("statements");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("statement.csv"),
+            "line_id,occurred_at,description,quantity,unit,amount_minor,currency,correlation_ref\n\
+             line-1,50,charge,1,request,2,USD,\n",
+        )
+        .unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        let daemon = FakeDaemon::start().await;
+        let refresher = IdleRefresher::new();
+        let serving = serve_idle(&daemon, Arc::clone(&state), &refresher);
+        let mut stream = daemon.accept_and_ack().await;
+        bind(&mut stream, 5, 1, 1).await;
+
+        let (started, stopped) = hold_next_read(&state, &finish.0);
+        let import = json!({"path": "statement.csv", "provider": "openai", "account_ref": "a",
+            "period_start": 0, "period_end": 100, "amount_exponent": 2, "currency": "USD"});
+        let import = request_frame(5, 10, ops::OP_STATEMENT_IMPORT, import);
+        send(&mut stream, import).await;
+        tokio::time::timeout(HANG_GUARD, started)
+            .await
+            .expect("the import never started its read")
+            .unwrap();
+        let cancel = route_frame(FrameType::Cancel, 5, 1, 10, Vec::new());
+        send(&mut stream, cancel).await;
+        // Frames are handled in order, so an answer to a later request proves
+        // that the cancellation has been delivered.
+        let later = request_frame(5, 11, ops::OP_SUBSCRIPTION_REPORT, json!({}));
+        send(&mut stream, later).await;
+        answer_of(&frame_for(&mut stream, 5, 11).await);
+        finish.0.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let interrupted = tokio::time::timeout(HANG_GUARD, stopped)
+            .await
+            .expect("the import's read never ended")
+            .unwrap();
+        assert!(!interrupted, "the cancellation interrupted a ledger write");
+        answer_of(&frame_for(&mut stream, 5, 10).await);
+        let imported = state
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM statement_import", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(imported, 1);
+        drop(stream);
+        let _ = served(serving, "serving did not end at EOF").await;
+    }
+
     /// Two reports nobody waits for hold both pooled readers. Their callers'
     /// cancellations free the readers for the next report, and one cancelled
     /// before it got a reader is answered while both are still in use.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn an_abandoned_report_frees_its_read_connection() {
-        struct FinishOnDrop(Arc<std::sync::atomic::AtomicBool>);
-        impl Drop for FinishOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
         let finish = FinishOnDrop(Arc::default());
         let directory = tempfile::TempDir::new().unwrap();
         let state = Arc::new(state::leased_test_state(&directory));

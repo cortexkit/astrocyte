@@ -57,7 +57,8 @@ see [operations](operations.md).
   and still listens gets `cancelled`. Ledger writes and budget operations are
   never stopped this way. A caller that stops waiting without cancelling or
   closing its route is not noticed, because a request carries no deadline.
-  Test: `an_abandoned_report_frees_its_read_connection`.
+  Tests: `an_abandoned_report_frees_its_read_connection` and
+  `a_cancelled_ledger_write_still_completes`.
 - A request whose handler panics is refused `internal`, and the module then
   stops with a non-zero exit, because a panic may have left shared state
   broken. Test: `handler_panic_replies_before_serving_ends_with_nonzero_exit`.
