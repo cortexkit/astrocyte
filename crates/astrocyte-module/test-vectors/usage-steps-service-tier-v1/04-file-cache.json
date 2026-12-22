@@ -1,0 +1,69 @@
+{
+  "result": {
+    "earlier_steps": false,
+    "harness": "pi",
+    "session": "ses_synthetic_pi_levels",
+    "steps": [
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "cursor": 10,
+        "finish": "stop",
+        "input": 100,
+        "model": "example-model",
+        "occurred_at_ms": 4000000000001,
+        "output": 10,
+        "prompt": 100,
+        "prompt_dropped": false,
+        "provider": "openai",
+        "service_tier_applied": "flex",
+        "step_ref": "pi:response:flex",
+        "verdict": "cold_start"
+      },
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "cursor": 11,
+        "finish": "stop",
+        "input": 100,
+        "model": "example-model",
+        "occurred_at_ms": 4000000000002,
+        "output": 10,
+        "prompt": 100,
+        "prompt_dropped": false,
+        "provider": "kit-codex",
+        "step_ref": "pi:response:standard",
+        "verdict": "stable"
+      },
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "cursor": 12,
+        "finish": "stop",
+        "input": 100,
+        "model": "example-model",
+        "occurred_at_ms": 4000000000003,
+        "output": 10,
+        "prompt": 100,
+        "prompt_dropped": false,
+        "provider": "openai",
+        "step_ref": "pi:response:unlisted",
+        "verdict": "stable"
+      },
+      {
+        "cache_read": 100,
+        "cursor": 13,
+        "input": 10,
+        "model": "model",
+        "occurred_at_ms": 4000000000004,
+        "output": 3,
+        "prompt": 110,
+        "prompt_dropped": false,
+        "provider": "anthropic",
+        "step_ref": "pi:response:old",
+        "verdict": "stable"
+      }
+    ],
+    "undated_steps": 0
+  }
+}

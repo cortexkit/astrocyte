@@ -954,6 +954,10 @@ mod stopped_steps;
 mod speed_tests;
 
 #[cfg(test)]
+#[path = "tests/step_service_levels.rs"]
+mod service_level_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::test_state;

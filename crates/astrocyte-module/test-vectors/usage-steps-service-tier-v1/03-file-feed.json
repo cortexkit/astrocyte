@@ -1,0 +1,82 @@
+{
+  "result": {
+    "next": null,
+    "rows": [
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "cursor": "c15",
+        "finish": "stop",
+        "harness": "pi",
+        "input": 100,
+        "message_id": "flex",
+        "model": "example-model",
+        "occurred_at_ms": 4000000000001,
+        "output": 10,
+        "prompt": 100,
+        "prompt_dropped": false,
+        "provider": "openai",
+        "service_tier_applied": "flex",
+        "session": "ses_synthetic_pi_levels",
+        "source": "file",
+        "step_ref": "pi:response:flex",
+        "verdict": "cold_start"
+      },
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "cursor": "c16",
+        "finish": "stop",
+        "harness": "pi",
+        "input": 100,
+        "message_id": "standard",
+        "model": "example-model",
+        "occurred_at_ms": 4000000000002,
+        "output": 10,
+        "prompt": 100,
+        "prompt_dropped": false,
+        "provider": "kit-codex",
+        "session": "ses_synthetic_pi_levels",
+        "source": "file",
+        "step_ref": "pi:response:standard",
+        "verdict": "stable"
+      },
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "cursor": "c17",
+        "finish": "stop",
+        "harness": "pi",
+        "input": 100,
+        "message_id": "unlisted",
+        "model": "example-model",
+        "occurred_at_ms": 4000000000003,
+        "output": 10,
+        "prompt": 100,
+        "prompt_dropped": false,
+        "provider": "openai",
+        "session": "ses_synthetic_pi_levels",
+        "source": "file",
+        "step_ref": "pi:response:unlisted",
+        "verdict": "stable"
+      },
+      {
+        "cache_read": 100,
+        "cursor": "c18",
+        "harness": "pi",
+        "input": 10,
+        "model": "model",
+        "occurred_at_ms": 4000000000004,
+        "output": 3,
+        "prompt": 110,
+        "prompt_dropped": false,
+        "provider": "anthropic",
+        "session": "ses_synthetic_pi_levels",
+        "source": "file",
+        "step_ref": "pi:response:old",
+        "verdict": "stable"
+      }
+    ],
+    "through": "c18"
+  }
+}

@@ -1,22 +1,27 @@
-//! Resolve a served step's turn from its durable ledger call.
+//! Resolve a served step's turn and requested service level from its durable
+//! ledger call.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+use crate::step_tier::applied_level;
 
 // For a call with several payer attempts, the claims must agree on the turn
 // and on any run IDs they report. Read just the claims for the call at hand.
-macro_rules! run_id_sql {
+// The requested mode was fixed with the call, from the payer attempt chosen then.
+macro_rules! recorded_sql {
     () => {
         "SELECT COALESCE(NULLIF(e.run_ref,''), (
             SELECT CASE WHEN min(l.run_id)=max(l.run_id) THEN NULLIF(min(l.run_id),'') END
             FROM thalamus_payer_call_identity i
             CROSS JOIN thalamus_payer_run_link l ON l.attempt_id=i.attempt_id
             WHERE i.event_id=e.event_id
-            HAVING min(l.turn_id)=max(l.turn_id)))"
+            HAVING min(l.turn_id)=max(l.turn_id))),
+            (SELECT mode FROM event_requested_mode WHERE event_key=e.event_key)"
     };
 }
 
-const CACHE_RUN_SQL: &str = concat!(
-    run_id_sql!(),
+const CACHE_STEP_SQL: &str = concat!(
+    recorded_sql!(),
     " FROM cache_step_sequence s CROSS JOIN usage_event e ON e.event_key=s.event_key
       WHERE s.cursor=?1"
 );
@@ -24,8 +29,8 @@ const CACHE_RUN_SQL: &str = concat!(
 // A file row's step_ref is producer_ref. File readers either omit lineage
 // or use their session as lineage. Each branch seeks the whole natural key;
 // session and time keep a reused reference from resolving to another call.
-const FEED_RUN_SQL: &str = concat!(
-    run_id_sql!(),
+const FEED_STEP_SQL: &str = concat!(
+    recorded_sql!(),
     " FROM usage_event e WHERE e.event_key=(
         SELECT max(event_key) FROM (
             SELECT event_key FROM usage_event
@@ -38,12 +43,27 @@ const FEED_RUN_SQL: &str = concat!(
         ))"
 );
 
-pub(crate) fn for_cursor(conn: &Connection, cursor: i64) -> rusqlite::Result<Option<String>> {
+#[derive(Default)]
+pub(crate) struct Recorded {
+    pub run_id: Option<String>,
+    pub service_tier_applied: Option<String>,
+}
+
+impl Recorded {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            run_id: row.get(0)?,
+            service_tier_applied: row.get::<_, Option<String>>(1)?.and_then(applied_level),
+        })
+    }
+}
+
+pub(crate) fn for_cursor(conn: &Connection, cursor: i64) -> rusqlite::Result<Recorded> {
     Ok(conn
-        .prepare_cached(CACHE_RUN_SQL)?
-        .query_row([cursor], |row| row.get(0))
+        .prepare_cached(CACHE_STEP_SQL)?
+        .query_row([cursor], Recorded::read)
         .optional()?
-        .flatten())
+        .unwrap_or_default())
 }
 
 pub(crate) fn for_file(
@@ -52,12 +72,12 @@ pub(crate) fn for_file(
     step_ref: &str,
     session: &str,
     at: i64,
-) -> rusqlite::Result<Option<String>> {
+) -> rusqlite::Result<Recorded> {
     Ok(conn
-        .prepare_cached(FEED_RUN_SQL)?
-        .query_row(params![harness, step_ref, session, at], |row| row.get(0))
+        .prepare_cached(FEED_STEP_SQL)?
+        .query_row(params![harness, step_ref, session, at], Recorded::read)
         .optional()?
-        .flatten())
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -86,11 +106,14 @@ mod tests {
                 "SEARCH i USING COVERING INDEX thalamus_payer_call_identity_event (event_id=?)"
             ));
             assert!(plan.contains("SEARCH l USING PRIMARY KEY (attempt_id=?)"));
+            assert!(
+                plan.contains("SEARCH event_requested_mode USING INTEGER PRIMARY KEY (rowid=?)")
+            );
             plan
         }
-        let history = explain(&conn, CACHE_RUN_SQL, [1]);
+        let history = explain(&conn, CACHE_STEP_SQL, [1]);
         assert!(history.contains("SEARCH s USING INTEGER PRIMARY KEY (rowid=?)"));
-        let feed = explain(&conn, FEED_RUN_SQL, params!["pi", "step", "session", 1]);
+        let feed = explain(&conn, FEED_STEP_SQL, params!["pi", "step", "session", 1]);
         let natural_key_seeks = feed.lines().filter(|line| {
             (line.starts_with("SEARCH usage_event USING INDEX sqlite_autoindex_usage_event_")
                 && line.ends_with("(producer=? AND producer_lineage=? AND producer_ref=?)"))

@@ -21,6 +21,8 @@ use serde_json::{Map, Value};
 
 use crate::cache_diagnostics::{self as cache, CacheStep};
 use crate::rewrite_evidence::{self as evidence, Evidence};
+use crate::step_tier;
+use crate::step_turn::{self, Recorded};
 
 /// How long the feed keeps a row after it was committed, and how old a step
 /// may be when it is committed and still enter the feed.
@@ -474,6 +476,11 @@ pub fn append_runner_step(
     served.estimated = step.estimates().map(|(name, _)| name.to_owned()).collect();
     let mut row = row_body(harness, session, FeedSource::Runner, &served, None).map_err(to_sql)?;
     row["run_id"] = Value::from(step.run_id.as_str());
+    if harness == step_tier::MODEL_RUNNER {
+        // The attempt's durable record can arrive before its announcement.
+        let row = row.as_object_mut().expect("a feed row is an object");
+        step_tier::set_from_run(conn, row, &step.run_id)?;
+    }
     if let Some(message_id) = &step.message_id {
         row["message_id"] = Value::from(message_id.as_str());
     }
@@ -691,8 +698,8 @@ const NEWEST_ESTIMATES_SQL: &str = "SELECT
     FROM step_feed WHERE harness=?1 AND step_ref=?2
     ORDER BY feed_cursor DESC LIMIT 1";
 
-fn file_run_id(conn: &Connection, row: &Map<String, Value>) -> rusqlite::Result<Option<String>> {
-    crate::step_turn::for_file(
+fn recorded_for_file(conn: &Connection, row: &Map<String, Value>) -> rusqlite::Result<Recorded> {
+    step_turn::for_file(
         conn,
         row["harness"].as_str().unwrap(),
         row["step_ref"].as_str().unwrap(),
@@ -746,7 +753,7 @@ pub fn revise_payer_run_link(
     for body in bodies {
         let mut row: Map<String, Value> = serde_json::from_str(&body)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        let run_id = file_run_id(conn, &row)?;
+        let run_id = recorded_for_file(conn, &row)?.run_id;
         if row.get("run_id").and_then(Value::as_str) == run_id.as_deref() {
             continue;
         }
@@ -765,6 +772,35 @@ pub fn revise_payer_run_link(
             row["step_ref"].as_str().unwrap(),
             &row,
             &row.to_string(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Add the service levels of a just-recorded Model Runner attempt to its
+/// announced row, in the transaction that records the attempt. An attempt not
+/// announced yet gets its levels when its row is appended.
+pub(crate) fn revise_attempt_levels(
+    conn: &Connection,
+    now_ms: i64,
+    attempt_id: &str,
+    fact_id: &str,
+) -> rusqlite::Result<()> {
+    let Some((_, body)) = newest_row(conn, step_tier::MODEL_RUNNER, attempt_id)? else {
+        return Ok(());
+    };
+    let mut row: Map<String, Value> = serde_json::from_str(&body)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    if step_tier::set_from_fact(conn, &mut row, fact_id)? {
+        let row = Value::Object(row);
+        let body = row.to_string();
+        insert_body(
+            conn,
+            now_ms,
+            step_tier::MODEL_RUNNER,
+            attempt_id,
+            &row,
+            &body,
         )?;
     }
     Ok(())
@@ -811,7 +847,7 @@ pub fn append_changes(
             let message_id: Option<String> = conn
                 .prepare_cached(MESSAGE_ID_SQL)?
                 .query_row([step.cursor], |row| row.get(0))?;
-            step.run_id = crate::step_turn::for_cursor(conn, step.cursor)?;
+            step.set_recorded(step_turn::for_cursor(conn, step.cursor)?);
             let mut row = row_body(
                 producer,
                 session,
@@ -991,9 +1027,15 @@ pub fn read(conn: &Connection, request: FeedReadRequest) -> Result<FeedPage, Fee
             if row["source"] == FeedSource::File.wire_name()
                 && cache::CACHE_HARNESSES.contains(&row["harness"].as_str().unwrap())
             {
-                row.remove("run_id");
-                if let Some(run_id) = file_run_id(conn, &row)? {
-                    row.insert("run_id".into(), Value::from(run_id));
+                let recorded = recorded_for_file(conn, &row)?;
+                for (name, value) in [
+                    ("run_id", recorded.run_id),
+                    ("service_tier_applied", recorded.service_tier_applied),
+                ] {
+                    row.remove(name);
+                    if let Some(value) = value {
+                        row.insert(name.into(), Value::from(value));
+                    }
                 }
             }
             evidence::hydrate(conn, &mut row)?;

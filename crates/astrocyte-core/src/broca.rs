@@ -432,6 +432,12 @@ pub fn record_attempt_with_in_tx<'a>(
             segment_check::requeue_checked_segment(tx, segment)?;
         }
     }
+    crate::step_feed::revise_attempt_levels(
+        tx,
+        recorded_at_ms,
+        &detail.attempt_id,
+        &attempt.fact_id,
+    )?;
     Ok(AttemptRecordOutcome {
         disposition: RecordDisposition::Recorded,
         skipped_shares,

@@ -672,7 +672,8 @@ Rules that affect what is recorded:
   in `crates/astrocyte-module/tests/vectors/broca-attempt-facts-1119/`.
 - Neither BROCA segments nor attempt calls supply the prior cache reads used
   to judge cache changes, or enter the live step feed. BROCA's live runner
-  announcements are separate.
+  announcements are separate; an attempt only adds its service levels to the
+  announced row with the same attempt id.
 - A BROCA row is set aside, with the reason, when its segment has any unknown
   `kind`, including `model_step`, or is a
   `system_one` fact that is missing a required member or

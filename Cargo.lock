@@ -684,9 +684,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-usage-steps"
-version = "0.2.11"
+version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fd322363ec39eea52e5f1d8e4932549090d8bd2e3d5750296d9e6291669e793"
+checksum = "0844091e3a2303a7d703f396021e499f48a85f940c1a257908875e8af0a88988"
 dependencies = [
  "chrono",
  "serde",

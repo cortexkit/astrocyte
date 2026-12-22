@@ -884,6 +884,9 @@ pub struct CacheStep {
     pub step_ref: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// The level requested for the step, when it isn't standard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier_applied: Option<String>,
     pub occurred_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<u64>,
@@ -914,6 +917,13 @@ pub struct CacheStep {
     pub retention: Option<f64>,
     pub verdict: Verdict,
     pub prompt_dropped: bool,
+}
+
+impl CacheStep {
+    pub(crate) fn set_recorded(&mut self, recorded: crate::step_turn::Recorded) {
+        self.run_id = recorded.run_id;
+        self.service_tier_applied = recorded.service_tier_applied;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -977,6 +987,7 @@ fn served_step(row: StepRow, model: CacheModel, reads_cache: bool, lead: &mut Le
         cursor: row.cursor,
         step_ref: row.step_ref,
         run_id: None,
+        service_tier_applied: None,
         occurred_at_ms: row.occurred_at_ms,
         input: row.input,
         cache_read: row.cache_read,
@@ -1201,7 +1212,7 @@ fn hydrate_step_estimates(conn: &Connection, steps: &mut [CacheStep]) -> rusqlit
     Ok(())
 }
 
-/// Attach facts, estimate marks and turn links to the final page, whether its
+/// Attach facts, estimate marks, turn links and requested levels to the final page, whether its
 /// counters came from the recent window in memory or the stored session.
 pub fn hydrate_steps(
     conn: &Connection,
@@ -1210,7 +1221,7 @@ pub fn hydrate_steps(
     now_ms: i64,
 ) -> rusqlite::Result<()> {
     for step in steps.iter_mut() {
-        step.run_id = crate::step_turn::for_cursor(conn, step.cursor)?;
+        step.set_recorded(crate::step_turn::for_cursor(conn, step.cursor)?);
     }
     crate::rewrite_evidence::hydrate_cache_steps(conn, harness, steps, now_ms)?;
     hydrate_step_estimates(conn, steps)

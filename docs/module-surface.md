@@ -979,6 +979,10 @@ not placed on the timeline). Each step has these fields:
   including for steps read only from local harness files outside a runner.
   Cache history covers only file harnesses. Model Runner and Antigravity
   turns come from runner rows in the live feed, not from cache history.
+- `service_tier_applied`, the service level requested for the step, resolved from
+  the ledger on each read. The same rules as in section 4.2 apply.
+  `service_tier_served` is never present here, because third-party harnesses do
+  not report it.
 - `input`, `cache_read`, `cache_write`, `output` and `reasoning`, each omitted
   when the reader did not store it. `cache_write` sums every cache lifetime
   Claude Code reports.
@@ -1224,7 +1228,8 @@ step with no durable record stays a live-only row with `source: "runner"`.
   `occurred_at_ms`, `prompt`, `verdict`, `prompt_dropped`. Steps without a time
   are not in the feed.
 - Optional, omitted when unknown and never zero for unknown: `message_id`,
-  `run_id`, `provider`, `model`, `input`, `cache_read`, `cache_write`,
+  `run_id`, `service_tier_applied`, `service_tier_served`, `provider`, `model`, `input`,
+  `cache_read`, `cache_write`,
   `cache_write_5m`, `cache_write_1h`, `output`, `reasoning`, `estimated`, `finish`,
   `context_limit`, `request_body_len`, `retention`, `request_size`,
   `started_at_ms`, `finished_at_ms`, `account_ref`, `cache_ttl_ms`,
@@ -1236,6 +1241,21 @@ step with no durable record stays a live-only row with `source: "runner"`.
   including rows already in the feed. A file row without a recorded link
   omits the member. If the file's stored link and an earlier runner row
   disagree, the file row uses the stored link.
+- `service_tier_applied` is the level put on the request: `fast`, `ultrafast`,
+  `priority`, `flex` or `spot`. It is left out for `standard`, for a recorded name
+  outside that list, and when no level was recorded. `service_tier_served` is the
+  level the provider stated in its reply, `standard` included. A provider's
+  `default` is served as `standard`, and a name the contract doesn't list is kept
+  as it is. It is left out when the provider stated none, and never filled from
+  the applied level.
+  On a Model Runner row both come from the recorded attempt whose id is the row's
+  `step_ref`, so an earlier try or a refused attempt never supplies them. If the
+  provider handed one request to several models, the served level is the one stated
+  for the row's provider and model, and is left out if those shares disagree. The
+  attempt's `served_speed` is not a served level. A file row's applied level is the mode recorded
+  with its call from the Thalamus payer record; file rows have no served level.
+  Synthetic examples are in
+  `crates/astrocyte-module/test-vectors/usage-steps-service-tier-v1/`.
 - On a stopped step, `estimated` lists the counters the runner estimated; it is
   omitted when none are estimated, and unknown counters (including hidden
   reasoning the provider did not report) remain absent. A file row in the feed keeps
@@ -1349,6 +1369,12 @@ detail `{"through": "<newest cursor>"}`: reload per-session history with
   `(harness, step_ref)` together, then notifies subscribers of the new feed
   cursor. This does not change the step's cache cursor. Synthetic examples are in
   `crates/astrocyte-module/test-vectors/usage-steps-turn-v1/`.
+- A Model Runner attempt is usually recorded after its step was announced. The
+  transaction that records it also appends a revision of the announced row with
+  the attempt's service levels, and subscribers are told of the new feed cursor.
+  Cache cursors don't change. If the attempt was recorded first, the row has its
+  levels when it is announced. Rows announced before Astrocyte served levels are
+  not revised for attempts already recorded; they age out of the feed.
 - A step that happened more than 24 hours before it is committed (a first
   read of old history) is not added to the feed; `usage.cache.steps` serves
   it. Rows become eligible for deletion 24 hours after they were committed;
