@@ -195,6 +195,17 @@ impl AtomMaintenance {
     }
 
     pub fn read_chunk(&mut self, conn: &Connection) -> Result<bool, ReportError> {
+        self.read_chunk_deferring_current_hour(conn, None)
+    }
+
+    /// Between full ticks, finish in-progress work and pick up closed or
+    /// undated hours, but don't start another build of the hour still taking calls.
+    pub fn read_chunk_deferring_current_hour(
+        &mut self,
+        conn: &Connection,
+        defer_current_at_ms: Option<i64>,
+    ) -> Result<bool, ReportError> {
+        let defer_hour = defer_current_at_ms.map(|now| now.div_euclid(HOUR_MS));
         let mut build = if let Some(build) = self.pending.take() {
             build
         } else {
@@ -202,9 +213,10 @@ impl AtomMaintenance {
                 conn.query_row(
                     "SELECT d.kind,d.hour_number,h.revision FROM summary_atom_dirty_hour d
                      CROSS JOIN summary_atom_hour h USING(kind,hour_number)
-                     WHERE ?1 IS NULL OR (d.kind,d.hour_number)>(?1,?2)
+                     WHERE (?1 IS NULL OR (d.kind,d.hour_number)>(?1,?2))
+                       AND (?3 IS NULL OR (d.kind,d.hour_number)<>(0,?3))
                      ORDER BY d.kind,d.hour_number LIMIT 1",
-                    params![after.map(|h| h.kind), after.map(|h| h.number)],
+                    params![after.map(|h| h.kind), after.map(|h| h.number), defer_hour],
                     |row| {
                         Ok((
                             Hour {

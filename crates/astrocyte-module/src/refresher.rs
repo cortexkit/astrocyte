@@ -849,7 +849,13 @@ fn run_loop_full_with_clock(
         let mut executions_behind =
             !stop.load(Ordering::Relaxed) && crate::run_status::backfill_tick(&state);
         let mut summaries_behind = summary_tick(&state, &mut summaries, &stop);
-        atom_tick(&state, &mut atoms, &stop, Duration::from_millis(1_500));
+        atom_tick(
+            &state,
+            &mut atoms,
+            &stop,
+            Duration::from_millis(1_500),
+            None,
+        );
         valuation_tick(&state, &mut valuations, &stop, Duration::from_millis(1_500));
         if !stop.load(Ordering::Relaxed) {
             multiplier.tick_days(&state, pending_catalog.is_some(), current_time_ms(), &stop);
@@ -896,7 +902,15 @@ fn run_loop_full_with_clock(
             if multiplier.rates_behind() && !stop.load(Ordering::Relaxed) {
                 multiplier.fill_rates(&state);
             }
-            atom_tick(&state, &mut atoms, &stop, Duration::from_millis(1_500));
+            // Frequent appends make another current-hour rebuild obsolete
+            // quickly. Runs reads dirty hours from the ledger until the full tick.
+            atom_tick(
+                &state,
+                &mut atoms,
+                &stop,
+                Duration::from_millis(1_500),
+                Some(current_time_ms()),
+            );
             valuation_tick(&state, &mut valuations, &stop, Duration::from_millis(1_500));
             pause(Duration::from_millis(250).min(full_due.saturating_sub(elapsed())));
         }

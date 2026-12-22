@@ -7,13 +7,16 @@ pub(super) fn atom_tick(
     atoms: &mut astrocyte_core::report::AtomMaintenance,
     stop: &AtomicBool,
     budget: Duration,
+    defer_current_at_ms: Option<i64>,
 ) {
     let started = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) && started.elapsed() < budget {
         let result = state.with_read_op(|conn| {
-            interrupt_on_stop(conn, stop, || Ok(atoms.read_chunk(conn)))
-                .map_err(|error| ("internal".into(), error.to_string()))?
-                .map_err(|error| ("internal".into(), format!("atom read: {error:?}")))
+            interrupt_on_stop(conn, stop, || {
+                Ok(atoms.read_chunk_deferring_current_hour(conn, defer_current_at_ms))
+            })
+            .map_err(|error| ("internal".into(), error.to_string()))?
+            .map_err(|error| ("internal".into(), format!("atom read: {error:?}")))
         });
         let ready = match result {
             Ok(ready) => ready,

@@ -147,6 +147,10 @@ copies that timeout without running the table-creating probes.
 | `runs_extra_weight` | Each row holds a nonzero exact fee allocation numerator and an interned plan member for a Runs cell or rollup with multiple members. | Deleted with the detail group. |
 | `runs_figure_state` | The singleton tracks changes to ledger summaries, attribution, rates and plans that invalidate cached Runs totals. | Triggers advance its watermark. |
 
+Runs atom builds start for the current hour on full refresher ticks (30 seconds
+apart). Closed and undated backlog keeps rebuilding between ticks. Runs reads
+dirty hours from the ledger, and commit notices do not wait for atom publication.
+
 Migration 78 marks built valuation hours for rebuild if they contain a
 Colliculus call with media selectors and a cache-write or reasoning token
 measurement. The rebuild applies the corrected list valuation for those tokens.

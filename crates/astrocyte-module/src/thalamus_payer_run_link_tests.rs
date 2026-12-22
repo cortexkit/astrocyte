@@ -233,6 +233,7 @@ fn thalamus_payer_run_links_fill_already_mirrored_rows_and_dirty_only_linked_hou
         &mut atoms,
         &STOP,
         std::time::Duration::from_secs(1),
+        None,
     );
 
     const MIRROR: &str = "SELECT * FROM thalamus_payer_record ORDER BY seq";
