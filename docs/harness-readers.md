@@ -447,6 +447,15 @@ Rules that affect what is recorded:
   `an_opencode_fork_of_a_deleted_session_is_skipped_only_while_its_own_session_remains`,
   `opencode_copies_already_recorded_stay_exact_redeliveries`,
   `the_copy_lookup_is_one_index_seek`.
+- Forking or branching an Oh My Pi session copies its entries, with their ids,
+  timestamps and response ids, into a new file under a new session id. Before a
+  call is recorded for the first time, it is skipped if this producer already
+  recorded the same provider response id at the same time under another session.
+  If either copy has no response id, the entry id and every token count must be
+  equal instead. Skipped copies are logged, and recorded copies are kept, as for
+  OpenCode. Tests: `a_forked_omp_session_counts_each_response_once`,
+  `omp_calls_at_the_same_time_with_different_ids_are_both_counted`,
+  `omp_copies_already_recorded_stay_exact_redeliveries`.
 - A Codex subagent fork replays its parent's turns; replayed turns are
   skipped, and a moved rollout re-reads as exact redeliveries.
 - A Codex archive uses the same parser and event identities as its plain twin;

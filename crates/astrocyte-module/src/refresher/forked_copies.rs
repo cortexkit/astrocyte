@@ -1,8 +1,8 @@
 //! Recognise a call that a harness copied into another session, so that one
 //! provider response is recorded once.
 //!
-//! When a user forks a session, OpenCode writes the earlier calls again under a
-//! new session, with their original times and token counts. Each copy has its own
+//! When a user forks a session, OpenCode and Oh My Pi write the earlier
+//! calls again under a new session, with their original times and token counts. Each copy has its own
 //! ledger identity, so the ordinary redelivery check cannot match it. Whichever
 //! copy is read first is recorded; the later ones are skipped before they
 //! become events, so they leave no measurement, step detail or live-feed step.
@@ -24,7 +24,8 @@ use super::thalamus_payer_join::WaitingCall;
 /// Calls of the same producer, provider and model that started at the same
 /// millisecond in another session. The index is named so that this stays one
 /// seek per new call: another plan could read the producer's whole history.
-const SAME_START_SQL: &str = "SELECT e.event_key,e.session,d.finish
+const SAME_START_SQL: &str =
+    "SELECT e.event_key,e.session,d.finish,e.producer_ref,e.vendor_request_id
      FROM usage_event e INDEXED BY usage_event_multiplier_scope_time
      LEFT JOIN step_detail d ON d.event_key=e.event_key
      WHERE e.producer=?1 AND e.provider IS ?2 AND e.occurred_at_ms=?3 AND e.model IS ?4
@@ -34,6 +35,8 @@ struct RecordedCall {
     event_key: i64,
     session: String,
     finish: Option<String>,
+    producer_ref: String,
+    vendor_request_id: Option<String>,
 }
 
 /// Recorded calls that could be the original of `request`. A call without a
@@ -62,6 +65,8 @@ fn recorded_at_same_start(
                         event_key: row.get(0)?,
                         session: row.get(1)?,
                         finish: row.get(2)?,
+                        producer_ref: row.get(3)?,
+                        vendor_request_id: row.get(4)?,
                     })
                 },
             )?
@@ -121,6 +126,47 @@ fn already_recorded(tx: &Transaction<'_>, request: &EventRecordRequest) -> Resul
         .and_then(|mut statement| statement.query_row([&id], |_| Ok(())).optional())
         .map(|found| found.is_some())
         .map_err(|error| format!("look up a copied call's identity: {error}"))
+}
+
+/// How a JSONL harness shows that two calls in different sessions are one
+/// provider response. Every such harness copies the lines as they are, so a copy
+/// also keeps its timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyRule {
+    /// Oh My Pi: the provider's response id. When either copy lacks one, the
+    /// entry id and every token count must be equal; forks keep entry ids.
+    ResponseId,
+}
+
+impl CopyRule {
+    /// Whether `request` is a copy of a call already recorded from another
+    /// session, and is not recorded itself.
+    pub(crate) fn is_copy(
+        self,
+        tx: &Transaction<'_>,
+        request: &EventRecordRequest,
+    ) -> Result<bool, String> {
+        for recorded in recorded_at_same_start(tx, request)? {
+            let same_reference = recorded.producer_ref == request.producer_ref;
+            let same_response = match self {
+                Self::ResponseId => match (
+                    known_id(&recorded.vendor_request_id),
+                    known_id(&request.vendor_request_id),
+                ) {
+                    (Some(recorded), Some(incoming)) => recorded == incoming,
+                    _ => same_reference && same_token_counts(tx, &recorded, request)?,
+                },
+            };
+            if same_response {
+                return Ok(!already_recorded(tx, request)?);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn known_id(id: &Option<String>) -> Option<&str> {
+    id.as_deref().filter(|id| !id.is_empty())
 }
 
 /// Report skipped copies in the drain log. They are ordinary after a fork, so

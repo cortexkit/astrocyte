@@ -690,6 +690,9 @@ fn record_requests(
             tx,
             "Codex",
             requests,
+            // A fork's copies keep the parent's conversation id and references,
+            // so they already share one identity.
+            None,
             recorded_at_ms,
             stop_requested,
             &mut stopped,

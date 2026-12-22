@@ -153,6 +153,7 @@ use astrocyte_readers::sessions::jsonl_resume::PrefixCheck;
 use astrocyte_readers::sessions::roles::DerivedRole;
 use rusqlite::params;
 
+use super::forked_copies::{log_skipped, CopyRule};
 use super::SourceDrainError;
 use crate::state::SharedState;
 
@@ -680,6 +681,8 @@ pub(crate) struct RecordTally {
     pub recorded: usize,
     pub exact_redeliveries: usize,
     pub quarantined_redeliveries: usize,
+    /// Requests not recorded because another session's copy already is.
+    pub copies_skipped: usize,
 }
 
 impl RecordTally {
@@ -738,11 +741,15 @@ pub(crate) fn mark_progress_in_tx(
     }
 }
 
+/// Record each request, returning one disposition per request that is not
+/// skipped as another session's copy under `copies`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_events_in_tx(
     state: &SharedState,
     tx: &rusqlite::Transaction<'_>,
     label: &str,
     requests: &[EventRecordRequest],
+    copies: Option<CopyRule>,
     recorded_at_ms: i64,
     stop_requested: &dyn Fn() -> bool,
     stopped: &mut bool,
@@ -752,6 +759,11 @@ pub(crate) fn record_events_in_tx(
         if stop_requested() {
             *stopped = true;
             return Err(format!("{label} ingest stopped"));
+        }
+        if let Some(rule) = copies {
+            if rule.is_copy(tx, request)? {
+                continue;
+            }
         }
         let result = state
             .record_read_event_in_tx(tx, request, recorded_at_ms)
@@ -816,6 +828,7 @@ pub(crate) fn record_requests_and_evidence_in_lane(
         key,
         requests,
         evidence,
+        None,
         recorded_at_ms,
         stop_requested,
         mode,
@@ -829,6 +842,7 @@ fn record_requests_and_progress(
     key: &str,
     requests: &[EventRecordRequest],
     evidence: &[super::SetAsideRecord],
+    copies: Option<CopyRule>,
     recorded_at_ms: i64,
     stop_requested: &dyn Fn() -> bool,
     mode: DrainMode,
@@ -848,6 +862,7 @@ fn record_requests_and_progress(
             tx,
             key,
             requests,
+            copies,
             recorded_at_ms,
             stop_requested,
             &mut stopped,
@@ -864,7 +879,12 @@ fn record_requests_and_progress(
         Err(reason) => return Err(SourceDrainError::Failed(reason)),
     };
     warn_set_aside(key, &newly_seen);
-    Ok(RecordTally::from_dispositions(dispositions))
+    let copies_skipped = requests.len() - dispositions.len();
+    log_skipped(key, copies_skipped);
+    Ok(RecordTally {
+        copies_skipped,
+        ..RecordTally::from_dispositions(dispositions)
+    })
 }
 
 /// Mark a harness source degraded with `reason` and its pending work
@@ -948,6 +968,8 @@ pub(crate) struct JsonlDrainOutcome<C> {
     pub rows_recorded: usize,
     pub exact_redeliveries: usize,
     pub quarantined_redeliveries: usize,
+    /// Calls not recorded because another session's copy already is.
+    pub copies_skipped: usize,
     pub hashed_bytes: u64,
 }
 
@@ -976,6 +998,7 @@ pub(crate) fn drain_jsonl<P, C: Default, Call>(
     map: impl Fn(Call) -> Result<EventRecordRequest, String>,
     add_counts: impl Fn(&mut C, &C) -> u64,
     offset: impl Fn(&P) -> u64,
+    copies: Option<CopyRule>,
     mode: DrainMode,
 ) -> Result<JsonlDrainOutcome<C>, SourceDrainError> {
     let root_label = format!("{label} sessions");
@@ -1118,6 +1141,7 @@ pub(crate) fn drain_jsonl<P, C: Default, Call>(
         key,
         &requests,
         &evidence,
+        copies,
         recorded_at_ms,
         &|| stop.load(std::sync::atomic::Ordering::Relaxed),
         mode,
@@ -1126,6 +1150,7 @@ pub(crate) fn drain_jsonl<P, C: Default, Call>(
     outcome.rows_recorded = tally.recorded;
     outcome.exact_redeliveries = tally.exact_redeliveries;
     outcome.quarantined_redeliveries = tally.quarantined_redeliveries;
+    outcome.copies_skipped = tally.copies_skipped;
     let mut cache = cache
         .lock()
         .map_err(|_| format!("{label} cache lock poisoned"))?;
@@ -1188,6 +1213,7 @@ mod tests {
             },
             |_, _| 0,
             |offset| *offset,
+            None,
             DrainMode::Full,
         )
         .unwrap();

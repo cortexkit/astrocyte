@@ -7,6 +7,7 @@
 //! not taken from `PI_CODING_AGENT_DIR`: Pi reads that same variable, so
 //! honouring it here could point both sources at one tree.
 
+use super::forked_copies::CopyRule;
 use super::harness_drain::DrainMode;
 #[cfg(test)]
 use crate::refresher::harness_drain::files_below;
@@ -147,6 +148,7 @@ impl OmpSource {
                 counts.skipped_lines
             },
             astrocyte_readers::sessions::omp::OmpResumePoint::offset,
+            Some(CopyRule::ResponseId),
             mode,
         )
     }
@@ -215,7 +217,8 @@ fn map_call(call: OmpCall) -> Result<EventRecordRequest, String> {
     Ok(EventRecordRequest {
         producer: OMP_SOURCE_KEY.to_string(),
         // The session header's id; the entry id is unique within it
-        // (measured: 14 distinct entry ids over 14 usage records).
+        // (measured: 14 distinct entry ids over 14 usage records). A fork copies
+        // entries under a new session id; `CopyRule::ResponseId` skips those.
         producer_lineage: Some(call.session_id.clone()),
         producer_ref: call.entry_id,
         prior_event_ref: None,
@@ -338,6 +341,140 @@ mod tests {
                 rows
             })
             .unwrap()
+    }
+
+    const FORK: &str = "019f6989-7600-7000-a3a3-00000000f04c";
+    const FORK_FILE: &str = "-work-p/2026-07-16T07-00-00-000Z_fork.jsonl";
+
+    /// Events, their total output, and the diagnostic rows beside them.
+    fn recorded(state: &SharedState) -> [i64; 3] {
+        [
+            "SELECT count(*) FROM usage_event",
+            "SELECT COALESCE(sum(quantity_units),0) FROM measurement WHERE role='output'",
+            "SELECT (SELECT count(*) FROM step_detail)+(SELECT count(*) FROM step_message)",
+        ]
+        .map(|sql| count(state, sql))
+    }
+
+    /// A fork writes the same entries to a new file under a new session id.
+    /// Each response counts once, whichever file is read first, with or without
+    /// a provider response id.
+    #[test]
+    fn a_forked_omp_session_counts_each_response_once() {
+        let without_ids = |text: String| {
+            text.replace(r#","responseId":"resp_a1""#, "")
+                .replace(r#","responseId":"resp_a2""#, "")
+        };
+        for with_ids in [true, false] {
+            for fork_first in [true, false] {
+                let temp = TempDir::new().unwrap();
+                let original = if with_ids {
+                    session()
+                } else {
+                    without_ids(session())
+                };
+                let fork = original.replace(SESSION, FORK);
+                let files = [(FILE, &original), (FORK_FILE, &fork)];
+                let order = if fork_first { [1, 0] } else { [0, 1] };
+                let state = test_state();
+                let source = OmpSource::at(temp.path());
+                let mut skipped = 0;
+                for (at, index) in (1..).zip(order) {
+                    let (path, contents) = files[index];
+                    write_file(temp.path(), path, contents);
+                    skipped += drain(&source, &state, at).copies_skipped;
+                }
+                assert_eq!(skipped, 2, "ids {with_ids}, fork first {fork_first}");
+                assert_eq!(recorded(&state), [2, 64, 0]);
+
+                let again = drain(&OmpSource::at(temp.path()), &state, 3);
+                assert_eq!(
+                    (
+                        again.rows_recorded,
+                        again.exact_redeliveries,
+                        again.quarantined_redeliveries,
+                        again.copies_skipped
+                    ),
+                    (0, 2, 0, 2)
+                );
+                assert_eq!(recorded(&state), [2, 64, 0]);
+            }
+        }
+    }
+
+    /// Two sessions can hold real calls with one timestamp and equal counts.
+    /// Different response ids, or different entry ids when there is no response
+    /// id, keep them apart.
+    #[test]
+    fn omp_calls_at_the_same_time_with_different_ids_are_both_counted() {
+        let other = session()
+            .replace(SESSION, FORK)
+            .replace(r#""id":"a1""#, r#""id":"b1""#)
+            .replace(r#""id":"a2""#, r#""id":"b2""#);
+        for other in [
+            other.replace("resp_a", "resp_b"),
+            other
+                .replace(r#","responseId":"resp_a1""#, "")
+                .replace(r#","responseId":"resp_a2""#, ""),
+        ] {
+            let temp = TempDir::new().unwrap();
+            write_file(temp.path(), FILE, &session());
+            write_file(temp.path(), FORK_FILE, &other);
+            let state = test_state();
+            let outcome = drain(&OmpSource::at(temp.path()), &state, 1);
+            assert_eq!((outcome.rows_recorded, outcome.copies_skipped), (4, 0));
+        }
+    }
+
+    /// Copies recorded before copies were skipped come back unchanged, and a
+    /// skipped copy leaves health alone.
+    #[test]
+    fn omp_copies_already_recorded_stay_exact_redeliveries() {
+        let temp = TempDir::new().unwrap();
+        write_file(temp.path(), FILE, &session());
+        let fork = write_file(temp.path(), FORK_FILE, &session().replace(SESSION, FORK));
+        let healthy = test_state();
+        let source = OmpSource::at(temp.path());
+        assert_eq!(
+            source.drain_for_health(&healthy, 1, &NEVER_STOP).unwrap(),
+            None
+        );
+        assert_eq!(recorded(&healthy), [2, 64, 0]);
+
+        let state = test_state();
+        crate::refresher::harness_drain::ensure_runtime_row(&state, OMP_SOURCE_KEY).unwrap();
+        for path in [temp.path().join(FILE), fork] {
+            let requests = astrocyte_readers::sessions::omp::parse_omp_file_resumable(
+                &path,
+                None,
+                PrefixCheck::Full,
+            )
+            .calls
+            .into_iter()
+            .map(map_call)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+            // Records without the copy check, as older versions did.
+            crate::refresher::harness_drain::record_requests(
+                &state,
+                OMP_SOURCE_KEY,
+                &requests,
+                1,
+                &|| false,
+            )
+            .unwrap();
+        }
+        assert_eq!(recorded(&state), [4, 128, 0]);
+        let again = drain(&OmpSource::at(temp.path()), &state, 2);
+        assert_eq!(
+            (
+                again.exact_redeliveries,
+                again.quarantined_redeliveries,
+                again.copies_skipped
+            ),
+            (4, 0, 0)
+        );
+        assert_eq!(recorded(&state), [4, 128, 0]);
     }
 
     /// One event per assistant message: visible output and reasoning
