@@ -104,8 +104,17 @@ impl Peer {
 
     /// Answer status with the trust a vendored status sample carries.
     fn answer_status(&self, sample: &str) {
-        *self.status.lock().unwrap() =
-            Some(Self::status_reply(trust_json(sample)["trust"].clone()));
+        let trust = trust_json(sample)["trust"].clone();
+        let first_release_pending = trust["state"] == "first_release_pending";
+        let mut reply = Self::status_reply(trust);
+        if first_release_pending {
+            // Without a release there is no history either.
+            reply
+                .as_object_mut()
+                .unwrap()
+                .remove("history_begins_at_ms");
+        }
+        *self.status.lock().unwrap() = Some(reply);
     }
 
     fn answer_status_as_older_catalog(&self) {
@@ -992,6 +1001,48 @@ fn catalog_first_release_pending_drops_and_waits_without_claiming_a_withdrawal()
         "catalog:pair",
         &[("priced", Some(3_000_000_000), "pricing_pass")],
     );
+}
+
+/// Collects the log lines that tell a reader something is wrong.
+struct Problems(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Problems {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.0.lock().unwrap().push(format!("{event:?}"));
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// On a new computer both modules start together, and the Model Catalog needs
+/// a while to load its first release. Nothing is wrong then, so nothing in the
+/// log may say so.
+#[test]
+fn a_new_installation_waits_for_the_first_catalog_release_without_a_warning() {
+    let directory = tempfile::tempdir().unwrap();
+    let peer = Peer::new();
+    write_trust(&directory, bytes("first-release-pending-file.json"));
+    peer.answer_status("first-release-pending-status.json");
+    let problems = Arc::new(Mutex::new(Vec::new()));
+    let listener = crate::test_support::listen_to_logs(Problems(Arc::clone(&problems)));
+    let mut tracker = Tracker::start(&directory, &peer);
+    for _ in 0..3 {
+        tracker.tick();
+        assert!(tracker.pending.is_some());
+    }
+    recover(&directory, &peer);
+    tracker.tick();
+    drop(listener);
+    assert!(tracker.pending.is_none());
+    assert_eq!(*problems.lock().unwrap(), Vec::<String>::new());
 }
 
 /// The bus wake reads the file between ticks, but no sooner than a second

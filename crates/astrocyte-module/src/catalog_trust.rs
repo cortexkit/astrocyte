@@ -195,6 +195,9 @@ impl Gate {
         self.current().logged = next;
         if logged != next {
             match next {
+                // Every new installation starts like this.
+                Some(Waiting::FirstReleasePending) => tracing::info!(target: "pricing",
+                    "Model Catalog is loading its first release; pricing and charge-basis decisions wait"),
                 Some(waiting) => tracing::warn!(target: "pricing", reason = waiting.reason(),
                     "Model Catalog data is not used; pricing and charge-basis decisions wait"),
                 None => tracing::info!(target: "pricing", "Model Catalog data is usable again"),

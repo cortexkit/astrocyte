@@ -39,8 +39,7 @@ impl PendingCatalog {
     /// non-retryable refusal, which killed the refresher thread at startup
     /// and used up the supervisor's three restarts in seconds -- against a
     /// healthy producer one protocol version behind, whose boundary refusal
-    /// carried a code the classifier did not expect.
-    /// classifier did not expect. A catalog that cannot be discovered costs
+    /// carried a code the classifier did not expect. A catalog that cannot be discovered costs
     /// pricing; it must not cost ingest or capacity, which do not depend on
     /// it. The distinction the kind still buys is the log line: a retryable
     /// refusal is the peer warming, anything else is a contract question and
@@ -57,6 +56,18 @@ impl PendingCatalog {
                 Ok(true)
             }
             Ok(None) => Ok(false),
+            // Refused before it reached the peer, because catalog data may not
+            // be used now. The trust gate has logged why.
+            Err(astrocyte_core::catalog_client::CatalogClientError::BoundaryRefusal {
+                error,
+                ..
+            }) if state
+                .catalog_trust()
+                .waiting()
+                .is_some_and(|waiting| waiting.reason() == error.code) =>
+            {
+                Ok(false)
+            }
             Err(error) if error.is_retryable() => {
                 tracing::warn!(target: "pricing", ?error, "catalog not yet reachable, pricing deferred");
                 Ok(false)
