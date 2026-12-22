@@ -555,6 +555,34 @@ fn a_recorded_antigravity_request_replaces_its_live_row() {
     assert_eq!(row(&chat.steps(), "steps", "ag-cut")["verdict"], "stable");
 }
 
+/// The event the harness publishes at the end of a request names its payer
+/// record by attempt id. So the live row has the identity that the recorded one
+/// gets, and it is one step, not two.
+#[test]
+fn a_published_antigravity_step_and_its_record_are_one_step() {
+    let chat = Chat::new();
+    let names = cortexkit_bus_naming::AccountNames::derive("box_feed").unwrap();
+    let (subject, body) =
+        crate::runner_steps::test_event(&names, "minimal", "thalamus-harness", |body| {
+            body["harness"] = json!(HARNESS);
+            body["harness_step_ref"] = json!("ag-1");
+            body["session"] = json!(SESSION);
+            body["started_at_ms"] = json!(AT - 5_000);
+            body["finished_at_ms"] = json!(AT);
+        });
+    crate::runner_steps::admit(&chat.state, &subject, &body);
+    let feed = chat.feed(json!({}));
+    assert_eq!(column(&feed, "rows", "step_ref"), ["ag-1"]);
+    assert_eq!(column(&feed, "rows", "harness"), [HARNESS]);
+    assert_eq!(column(&feed, "rows", "source"), ["runner"]);
+
+    chat.record(&[main_request("ag-1", AT, 2_000, 40_000)]);
+    let feed = chat.feed(json!({}));
+    assert_eq!(column(&feed, "rows", "step_ref"), ["ag-1"]);
+    assert_eq!(column(&feed, "rows", "source"), ["file"]);
+    assert_eq!(column(&feed, "rows", "started_at_ms"), [AT - 5_000]);
+}
+
 /// The recorded row can also be first. A later event for it adds what only the
 /// runner knows, never other counts: here the estimates for a cut request whose
 /// record has none. The ledger and the history stay as recorded.
