@@ -364,6 +364,8 @@ impl AllowanceCredit {
 pub struct SpendReport {
     pub totals: Vec<SpendTotal>,
     pub rows: Vec<SpendRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_recorded_ms: Option<i64>,
     pub undated: UndatedCoverage,
     pub ingest_freshness: IngestFreshness,
     pub rate_staleness: RateStaleness,
@@ -1291,6 +1293,14 @@ pub fn spend_report(
     spend_report_in_zone(conn, request, now_ms, chrono_tz::UTC)
 }
 
+const FIRST_RECORDED_SQL: &str = "SELECT occurred_at_ms FROM usage_event
+     WHERE occurred_at_ms IS NOT NULL ORDER BY occurred_at_ms LIMIT 1";
+
+fn first_recorded_ms(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(FIRST_RECORDED_SQL, [], |row| row.get(0))
+        .optional()
+}
+
 pub fn spend_report_in_zone(
     conn: &Connection,
     request: &ReportRequest,
@@ -1521,6 +1531,7 @@ fn spend_report_from_ledger(
         attribution_coverage: None,
         totals: headline.into_values().collect(),
         rows,
+        first_recorded_ms: first_recorded_ms(conn)?,
         undated: UndatedCoverage {
             events_undated: undated,
             events_report_total: to_u64(ledger.events.len())?,
@@ -3100,6 +3111,37 @@ mod tests {
     mod analytics {
         use super::*;
         include!("report/analytics_tests.rs");
+    }
+
+    #[test]
+    fn spend_report_first_recorded_ms_seeks_past_undated_calls() {
+        let conn = conn();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {FIRST_RECORDED_SQL}"))
+            .unwrap()
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(plan, ["SEARCH usage_event USING COVERING INDEX usage_event_summary_time (occurred_at_ms>?)"]);
+        conn.execute_batch("INSERT INTO usage_event(event_id,producer,producer_ref,charge_basis,occurred_at_ms,recorded_at_ms)
+            VALUES ('undated','fixture','undated','unknown',NULL,0);").unwrap();
+        let request = ReportRequest {
+            grain: "day".into(),
+            timezone: "UTC".into(),
+            from_ms: Some(0),
+            to_ms: Some(3_600_000),
+            ..Default::default()
+        };
+        let read =
+            || serde_json::to_value(spend_report(&conn, &request, 3_600_000).unwrap()).unwrap();
+        assert!(read().get("first_recorded_ms").is_none());
+        conn.execute_batch("INSERT INTO usage_event(event_id,producer,producer_ref,charge_basis,occurred_at_ms,recorded_at_ms) VALUES
+            ('in-range','fixture','inside','unknown',10,10),
+            ('older-call','fixture','outside','unknown',-1000,20);").unwrap();
+        let report = read();
+        assert_eq!(report["first_recorded_ms"], -1000);
+        assert_eq!(report["rows"][0]["events_total"], 1);
     }
 
     #[test]

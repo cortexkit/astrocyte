@@ -419,6 +419,8 @@ struct Coverage(#[serde(with = "CoverageWire")] AttributionCoverage);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Disclosures {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_recorded_ms: Option<i64>,
     #[serde(with = "UndatedWire")]
     undated: UndatedCoverage,
     ingest_freshness: ShareFreshness,
@@ -433,6 +435,7 @@ struct Disclosures {
 impl From<SpendReport> for Disclosures {
     fn from(report: SpendReport) -> Self {
         Self {
+            first_recorded_ms: report.first_recorded_ms,
             undated: report.undated,
             ingest_freshness: ShareFreshness {
                 status: report.ingest_freshness.status,
@@ -780,6 +783,11 @@ impl<'a> RowSum<'a> {
 
 impl Disclosures {
     fn add(&mut self, other: &Self) -> Result<(), ReportError> {
+        self.first_recorded_ms = self
+            .first_recorded_ms
+            .into_iter()
+            .chain(other.first_recorded_ms)
+            .min();
         add_count(
             &mut self.undated.events_undated,
             other.undated.events_undated,
@@ -1034,6 +1042,7 @@ mod tests {
         let report = SpendReport {
             rows: vec![],
             totals: vec![],
+            first_recorded_ms: None,
             undated: UndatedCoverage {
                 events_undated: 0,
                 events_report_total: 0,
@@ -1067,6 +1076,63 @@ mod tests {
 
     fn round_trip(part: &ReportPart) -> ReportPart {
         serde_json::from_slice(&serde_json::to_vec(part).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn spend_report_share_date_is_compatible_in_both_directions() {
+        // The pre-date share shape flattens disclosures and ignores unknown
+        // fields. Decode and re-encode it rather than just removing the field.
+        #[derive(Serialize, Deserialize)]
+        struct OlderReportPart {
+            totals: Vec<ShareTotal>,
+            rows: Vec<ShareRow>,
+            #[serde(flatten)]
+            disclosures: OlderDisclosures,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            fee_span: Option<FeeSpan>,
+            records: Vec<Record>,
+            weights: Vec<Weight>,
+            not_current: Vec<NotCurrent>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            data_through_ms: Option<i64>,
+        }
+        #[derive(Serialize, Deserialize)]
+        struct OlderDisclosures {
+            #[serde(with = "UndatedWire")]
+            undated: UndatedCoverage,
+            ingest_freshness: ShareFreshness,
+            #[serde(with = "StalenessWire")]
+            rate_staleness: RateStaleness,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            hierarchy_resolution: Option<Hierarchy>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            attribution_coverage: Option<Coverage>,
+        }
+
+        let mut peer = empty_part(None);
+        let without_date = serde_json::to_value(&peer).unwrap();
+        peer.disclosures.first_recorded_ms = Some(2);
+        let with_date = serde_json::to_value(&peer).unwrap();
+        let older: OlderReportPart = serde_json::from_value(with_date.clone()).unwrap();
+        assert_eq!(serde_json::to_value(older).unwrap(), without_date);
+        let from_old_peer: ReportPart = serde_json::from_value(without_date).unwrap();
+        let from_new_peer: ReportPart = serde_json::from_value(with_date).unwrap();
+        assert_eq!(from_old_peer.disclosures.first_recorded_ms, None);
+
+        let mut local = empty_part(None);
+        local.disclosures.first_recorded_ms = Some(20);
+        let merged = merge(
+            &request("day", &[]),
+            30,
+            "local",
+            BTreeMap::from([
+                ("local".into(), local),
+                ("older-peer".into(), from_old_peer),
+                ("newer-peer".into(), from_new_peer),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(merged.report.disclosures.first_recorded_ms, Some(2));
     }
 
     fn totals_from_rows(part: &mut ReportPart) {

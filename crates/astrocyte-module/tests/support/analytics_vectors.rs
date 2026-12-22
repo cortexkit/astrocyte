@@ -260,7 +260,14 @@ fn vectors() -> Vec<(String, Value)> {
 fn analytics_vectors_match_real_dispatch_and_sha256sums() {
     let export = std::env::var_os("ASTROCYTE_EXPORT_ANALYTICS_VECTORS").is_some();
     let mut hashes = String::new();
-    for (name, value) in vectors().into_iter().chain(fixed_clock_vectors()) {
+    for (name, mut value) in vectors().into_iter().chain(fixed_clock_vectors()) {
+        if let Some(result) = value.get_mut("result") {
+            // Compare with the published sample after removing the new field.
+            assert_eq!(
+                result.as_object_mut().unwrap().remove("first_recorded_ms"),
+                Some(json!(1))
+            );
+        }
         let mut bytes = serde_json::to_vec(&value).unwrap();
         bytes.push(b'\n');
         hashes.push_str(&format!("{:x}  {name}\n", Sha256::digest(&bytes)));
@@ -338,7 +345,19 @@ fn fixed_clock_vectors() -> Vec<(String, Value)> {
     let mut vectors = Vec::with_capacity(cases.len());
     for (name, state, force_limit, params) in cases {
         let method = ops::OP_REPORT;
-        let dispatched = super::dispatch_with_clock(state, method, params, || today + 3600);
+        let mut dispatched = super::dispatch_with_clock(state, method, params, || today + 3600);
+        if force_limit {
+            // The published refusal reports the byte size without first_recorded_ms.
+            assert_eq!(
+                dispatched
+                    .as_mut()
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("first_recorded_ms"),
+                Some(json!(1))
+            );
+        }
         let reply = route_reply::from_dispatch(method, dispatched);
         let value = if force_limit {
             let HandlerOutcome::Response(body) = &reply else {

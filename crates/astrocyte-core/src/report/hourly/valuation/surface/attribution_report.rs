@@ -490,6 +490,7 @@ pub(in crate::report) fn read(
     let mut report = SpendReport {
         totals,
         rows,
+        first_recorded_ms: first_recorded_ms(conn)?,
         undated,
         ingest_freshness: load_ingest_freshness(conn)?,
         rate_staleness: output.staleness.staleness(now),

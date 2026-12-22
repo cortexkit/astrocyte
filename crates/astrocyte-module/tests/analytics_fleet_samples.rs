@@ -971,6 +971,21 @@ fn analytics_fleet_samples_match_served_handlers_and_sha256sums() {
             }),
     );
 
+    // Keep the published fleet vectors on their original report shape.
+    for case in &mut cases {
+        for exchange in case["exchanges"].as_array_mut().unwrap() {
+            if exchange["request"]["method"] != ops::OP_REPORT {
+                continue;
+            }
+            if let Some(result) = exchange["reply"].get_mut("result") {
+                assert!(result
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("first_recorded_ms")
+                    .is_some_and(|date| date.is_i64()));
+            }
+        }
+    }
     let vector = json!({"cases":cases});
     let mut bytes = serde_json::to_vec_pretty(&vector).unwrap();
     bytes.push(b'\n');
@@ -999,6 +1014,64 @@ fn analytics_fleet_samples_match_served_handlers_and_sha256sums() {
             saved == bytes,
             "cases.json differs from the canonical JSON encoding"
         );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+            hashes
+        );
+    }
+}
+
+#[test]
+fn analytics_reads_v8_samples_match_served_handlers_and_sha256sums() {
+    let local = tracker(LOCAL);
+    let peer = tracker(PEER);
+    let book = || Book {
+        plan: Plan::Vault,
+        start: 0,
+        end: 2 * DAY,
+        cents: 3_100,
+    };
+    seed_report(
+        &local,
+        book(),
+        "local",
+        &[(6 * HOUR, 1), (DAY + HOUR, 2)],
+        true,
+    );
+    seed_report(&peer, book(), "peer", &[(2 * HOUR, 1)], true);
+    let _daemon = connect(&local, peer, Reach::Offline);
+    let mut params = report_params(2 * DAY);
+    params["from_ms"] = json!(DAY);
+    params["computers"] = json!("this");
+    let this = exchange(&local, ops::OP_REPORT, params.clone());
+    assert_eq!(report_result(&this)["first_recorded_ms"], 6 * HOUR);
+    assert_eq!(report_result(&this)["totals"][0]["events_total"], 1);
+    params["computers"] = json!("fleet");
+    let fleet = exchange(&local, ops::OP_REPORT, params);
+    assert_eq!(report_result(&fleet)["first_recorded_ms"], 6 * HOUR);
+    assert_eq!(report_result(&fleet)["computers"][1]["reason"], "offline");
+
+    let mut bytes = serde_json::to_vec_pretty(
+        &json!({"cases":[sample("this", [this]), sample("fleet-one-offline", [fleet])]}),
+    )
+    .unwrap();
+    bytes.push(b'\n');
+    let dir = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/analytics-reads-v8"
+    ));
+    let hashes = format!(
+        "{:x}  cases.json\n{:x}  README.md\n",
+        Sha256::digest(&bytes),
+        Sha256::digest(std::fs::read(dir.join("README.md")).unwrap())
+    );
+    if let Some(output) = std::env::var_os("ASTROCYTE_EXPORT_ANALYTICS_V8_SAMPLES") {
+        let output = Path::new(&output);
+        std::fs::create_dir_all(output).unwrap();
+        std::fs::write(output.join("cases.json"), bytes).unwrap();
+        std::fs::write(output.join("SHA256SUMS"), hashes).unwrap();
+    } else {
+        assert_eq!(std::fs::read(dir.join("cases.json")).unwrap(), bytes);
         assert_eq!(
             std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
             hashes

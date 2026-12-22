@@ -561,6 +561,30 @@ mod tests {
     }
 
     #[test]
+    fn spend_report_date_is_optional_on_the_pinned_share_read_request() {
+        let request = serde_json::from_str::<Vec<Case>>(CASES)
+            .unwrap()
+            .into_iter()
+            .find(|case| case.name == "report")
+            .unwrap()
+            .params;
+        let state = fixture();
+        let old = dispatch_share_read(&state, request.clone()).unwrap();
+        assert!(old.get("first_recorded_ms").is_none());
+        let part: fleet::ReportPart = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(part).unwrap(), old);
+        state.with_conn(|conn| {
+            conn.execute("INSERT INTO usage_event(event_id,producer,producer_ref,charge_basis,occurred_at_ms,recorded_at_ms)
+                VALUES ('early','fixture','early','unknown',-1,300)", []).unwrap();
+            Ok(())
+        }).unwrap();
+        let new = dispatch_share_read(&state, request).unwrap();
+        assert_eq!(new["first_recorded_ms"], -1);
+        let part: fleet::ReportPart = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(serde_json::to_value(part).unwrap(), new);
+    }
+
+    #[test]
     fn allowance_share_schema_and_handler_enforce_bounds() {
         let schema = published_schema();
         let state = fixture();

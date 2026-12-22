@@ -227,7 +227,13 @@ fn run_key(computer: &str, run: &str) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn analytics_phone_samples_match_served_handlers_and_sha256sums() {
     let mut fleet = RelayedFleet::start("phone", FederatedPeerClass::Phone).await;
-    let report = fleet.merged_report().await;
+    let mut report = fleet.merged_report().await;
+    // Keep the published phone fixture on its original report shape.
+    assert!(report["reply"]["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("first_recorded_ms")
+        .is_some_and(|date| date.is_i64()));
     assert_runs_v1_refuses_fleet(&mut fleet.local, CHANNEL).await;
     let quota = fleet
         .query(

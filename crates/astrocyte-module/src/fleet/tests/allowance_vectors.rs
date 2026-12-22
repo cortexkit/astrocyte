@@ -125,7 +125,12 @@ fn samples() -> [(&'static str, String); 2] {
         ("local-report.json", params, local_report),
         ("fleet-report.json", fleet_params, fleet_report),
     ]
-    .map(|(name, params, result)| {
+    .map(|(name, params, mut result)| {
+        // Keep the published allowance fixture on its original report shape.
+        assert_eq!(
+            result.as_object_mut().unwrap().remove("first_recorded_ms"),
+            Some(json!(AT))
+        );
         (
             name,
             format!(

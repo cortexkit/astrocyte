@@ -1,0 +1,312 @@
+{
+  "cases": [
+    {
+      "exchanges": [
+        {
+          "reply": {
+            "result": {
+              "first_recorded_ms": 21600000,
+              "ingest_freshness": {
+                "producers": [
+                  {
+                    "consumed_ordinal": null,
+                    "high_water_ordinal": null,
+                    "lag": null,
+                    "last_success_ms": null,
+                    "lineage": null,
+                    "pending_known": 0,
+                    "pending_unknown": true,
+                    "source_key": "broca",
+                    "source_module": "broca"
+                  }
+                ],
+                "reason": "producer_relationship_state_unavailable",
+                "status": "unavailable"
+              },
+              "rate_staleness": {
+                "age_ms": null,
+                "as_of_ms": 259200000,
+                "measurements_total": 1,
+                "oldest_resolved_at_ms": null,
+                "priced_measurements": 0
+              },
+              "rows": [
+                {
+                  "bucket_end_ms": 172800000,
+                  "bucket_start_ms": 86400000,
+                  "cost_sample_n": 1,
+                  "currency": "USD",
+                  "deduced": {
+                    "currency": "USD",
+                    "nanos": 1000000000,
+                    "pending_days": 0
+                  },
+                  "events_priced": 1,
+                  "events_total": 1,
+                  "events_unpriced": 0,
+                  "list_value": {
+                    "currency": "USD",
+                    "nanos": 2000,
+                    "not_yet_valued_hours": 0,
+                    "unvalued": {
+                      "by_reason": {},
+                      "measurements": 0,
+                      "tokens": 0
+                    }
+                  },
+                  "measurements_total": 1,
+                  "metered_nanos": 0,
+                  "model": "local",
+                  "tokens": {
+                    "input": 2
+                  },
+                  "total_nanos": 0,
+                  "units": [],
+                  "unpriced_events_by_reason": {},
+                  "unpriced_measurements_by_reason": {},
+                  "zero_measurement_events": 0
+                }
+              ],
+              "totals": [
+                {
+                  "cost_sample_n": 1,
+                  "currency": "USD",
+                  "deduced": {
+                    "currency": "USD",
+                    "nanos": 1000000000,
+                    "pending_days": 0
+                  },
+                  "deduced_conflict_plans": 0,
+                  "deduced_non_usd_plans": 0,
+                  "deduced_unspread_nanos": 0,
+                  "events_priced": 1,
+                  "events_total": 1,
+                  "events_unpriced": 0,
+                  "list_value": {
+                    "currency": "USD",
+                    "nanos": 2000,
+                    "not_yet_valued_hours": 0,
+                    "unvalued": {
+                      "by_reason": {},
+                      "measurements": 0,
+                      "tokens": 0
+                    }
+                  },
+                  "metered_nanos": 0,
+                  "tokens": {
+                    "input": 2
+                  },
+                  "total_nanos": 0,
+                  "units": [],
+                  "zero_measurement_events": 0
+                }
+              ],
+              "undated": {
+                "events_report_total": 1,
+                "events_undated": 0,
+                "reasons": {}
+              }
+            }
+          },
+          "request": {
+            "method": "spend.report",
+            "params": {
+              "computers": "this",
+              "from_ms": 86400000,
+              "grain": "day",
+              "grouping": [
+                "model"
+              ],
+              "timezone": "UTC",
+              "to_ms": 172800000
+            }
+          }
+        }
+      ],
+      "name": "this"
+    },
+    {
+      "exchanges": [
+        {
+          "reply": {
+            "result": {
+              "computers": [
+                {
+                  "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "data_through_ms": 93600000,
+                  "included": true,
+                  "ingest_freshness": {
+                    "producers": [
+                      {
+                        "consumed_ordinal": null,
+                        "high_water_ordinal": null,
+                        "lag": null,
+                        "last_success_ms": null,
+                        "lineage": null,
+                        "pending_known": 0,
+                        "pending_unknown": true,
+                        "source_key": "broca",
+                        "source_module": "broca"
+                      }
+                    ],
+                    "reason": "producer_relationship_state_unavailable",
+                    "status": "unavailable"
+                  },
+                  "name": null,
+                  "totals": [
+                    {
+                      "cost_sample_n": 1,
+                      "currency": "USD",
+                      "events_priced": 1,
+                      "events_total": 1,
+                      "events_unpriced": 0,
+                      "list_value": {
+                        "currency": "USD",
+                        "nanos": 2000,
+                        "not_yet_valued_hours": 0,
+                        "unvalued": {
+                          "by_reason": {},
+                          "measurements": 0,
+                          "tokens": 0
+                        }
+                      },
+                      "metered_nanos": 0,
+                      "tokens": {
+                        "input": 2
+                      },
+                      "total_nanos": 0,
+                      "units": [],
+                      "zero_measurement_events": 0
+                    }
+                  ]
+                },
+                {
+                  "away_since_ms": 172800000,
+                  "computer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "included": false,
+                  "name": "Desktop",
+                  "reason": "offline"
+                }
+              ],
+              "first_recorded_ms": 21600000,
+              "ingest_freshness": {
+                "producers": [
+                  {
+                    "consumed_ordinal": null,
+                    "high_water_ordinal": null,
+                    "lag": null,
+                    "last_success_ms": null,
+                    "lineage": null,
+                    "pending_known": 0,
+                    "pending_unknown": true,
+                    "source_key": "broca",
+                    "source_module": "broca"
+                  }
+                ],
+                "reason": "producer_relationship_state_unavailable",
+                "status": "unavailable"
+              },
+              "rate_staleness": {
+                "age_ms": null,
+                "as_of_ms": 259200000,
+                "measurements_total": 1,
+                "oldest_resolved_at_ms": null,
+                "priced_measurements": 0
+              },
+              "rows": [
+                {
+                  "bucket_end_ms": 172800000,
+                  "bucket_start_ms": 86400000,
+                  "cost_sample_n": 1,
+                  "currency": "USD",
+                  "deduced": {
+                    "currency": "USD",
+                    "nanos": 1000000000,
+                    "pending_days": 0
+                  },
+                  "events_priced": 1,
+                  "events_total": 1,
+                  "events_unpriced": 0,
+                  "list_value": {
+                    "currency": "USD",
+                    "nanos": 2000,
+                    "not_yet_valued_hours": 0,
+                    "unvalued": {
+                      "by_reason": {},
+                      "measurements": 0,
+                      "tokens": 0
+                    }
+                  },
+                  "measurements_total": 1,
+                  "metered_nanos": 0,
+                  "model": "local",
+                  "tokens": {
+                    "input": 2
+                  },
+                  "total_nanos": 0,
+                  "units": [],
+                  "unpriced_events_by_reason": {},
+                  "unpriced_measurements_by_reason": {},
+                  "zero_measurement_events": 0
+                }
+              ],
+              "totals": [
+                {
+                  "cost_sample_n": 1,
+                  "currency": "USD",
+                  "deduced": {
+                    "currency": "USD",
+                    "nanos": 1000000000,
+                    "pending_days": 0
+                  },
+                  "deduced_conflict_plans": 0,
+                  "deduced_non_usd_plans": 0,
+                  "deduced_unspread_nanos": 0,
+                  "events_priced": 1,
+                  "events_total": 1,
+                  "events_unpriced": 0,
+                  "list_value": {
+                    "currency": "USD",
+                    "nanos": 2000,
+                    "not_yet_valued_hours": 0,
+                    "unvalued": {
+                      "by_reason": {},
+                      "measurements": 0,
+                      "tokens": 0
+                    }
+                  },
+                  "metered_nanos": 0,
+                  "tokens": {
+                    "input": 2
+                  },
+                  "total_nanos": 0,
+                  "units": [],
+                  "zero_measurement_events": 0
+                }
+              ],
+              "undated": {
+                "events_report_total": 1,
+                "events_undated": 0,
+                "reasons": {}
+              }
+            }
+          },
+          "request": {
+            "method": "spend.report",
+            "params": {
+              "computers": "fleet",
+              "from_ms": 86400000,
+              "grain": "day",
+              "grouping": [
+                "model"
+              ],
+              "timezone": "UTC",
+              "to_ms": 172800000
+            }
+          }
+        }
+      ],
+      "name": "fleet-one-offline"
+    }
+  ]
+}

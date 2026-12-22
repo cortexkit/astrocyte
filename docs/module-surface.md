@@ -512,6 +512,13 @@ dropping a successful computer.
   `invalid_filter`. The recognized per-run `task` dimension still refuses
   `dimension_unavailable` in grouping and where. Unknown request members remain
   `malformed`.
+
+  `first_recorded_ms` is the earliest call occurrence in the ledger as an integer
+  UTC millisecond timestamp, independent of the requested range and filters. It
+  is omitted if there is no dated call. A fleet reply takes the earliest date
+  reported by any included computer; missing computers and older peers that
+  omit the field do not contribute a date.
+
   `undated` and `rate_staleness` describe the selected population, so a ranged
   report's zero undated count does not claim the ledger has no undated events;
   `ingest_freshness` remains global because it describes the sources.
@@ -1810,7 +1817,7 @@ See the [share-read-v1 schema and request vectors](../crates/astrocyte-module/te
 
 | Part | Request fields besides `v` and `part` | Local reply |
 |---|---|---|
-| `report` | Public `spend.report` fields except `computers`, plus `now_ms` and optional `allowance`. | Report figures before plan fees, with exact list-value numerators, the fee span, plan records with applicable hand-account aliases, whole-day and row weights, non-current pool-days and fetch status. Includes `data_through_ms` when known. |
+| `report` | Public `spend.report` fields except `computers`, plus `now_ms` and optional `allowance`. | Report figures before plan fees, with exact list-value numerators, the fee span, plan records with applicable hand-account aliases, whole-day and row weights, non-current pool-days and fetch status. Includes `data_through_ms` and `first_recorded_ms` when known. Older peers may omit `first_recorded_ms`. |
 | `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows with their last accepted sample times, `earliest_sample_ms` and `data_through_ms` when known. |
 | `runs_list` | V2 list fields except `v`, `computers` and `after`, plus `now_ms`, optional `position`, `first_revision` and `figures_only`. | Page after the optional fleet order tuple `{sort_start_ms, kind, id, computer}`, with revision, retirements and exact totals. `figures_only: true` requests figures but no rows; omission means false. `first_revision` is the baseline from the first reply. |
 | `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms`. | Local detail; a key owned by another computer is `not_found`. |

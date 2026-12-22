@@ -1762,6 +1762,7 @@ pub(super) fn spend(
         attribution_coverage: None,
         totals: headline.into_values().collect(),
         rows,
+        first_recorded_ms: base.first_recorded_ms,
         undated: UndatedCoverage {
             events_undated: undated,
             events_report_total: events,
