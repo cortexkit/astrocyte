@@ -174,6 +174,50 @@ fn vault_since_invalid_values_fall_back_and_are_reported_without_hiding_plans() 
     );
 }
 
+/// The vault client also decodes members of a row that this module either
+/// ignores or reads leniently itself. An unexpected value in one of them must
+/// not cost the whole listing, because every login's plan and charge basis
+/// comes from it.
+#[test]
+fn vault_unexpected_values_in_members_we_do_not_need_keep_the_listing() {
+    for (member, unexpected) in [
+        ("provider", json!(5)),
+        ("fusiform_provider_id", json!(5)),
+        ("hosts", json!("api.example.invalid")),
+        ("resource", json!([])),
+        ("scopes", json!("read write")),
+        ("incarnation", json!(7)),
+        ("plan_tier_observed_at_ms", json!("200")),
+        ("token_ends_at_ms", Value::Null),
+        ("org_id", json!("")),
+        ("person_id", json!("")),
+        ("charge_basis", json!(5)),
+        ("charge_basis_source", json!(5)),
+        ("condition", json!("needs_login")),
+        ("github_app", json!({"slug": "example"})),
+        ("member_of_a_later_vault", json!({"nested": [1]})),
+    ] {
+        let mut reply = listing(&["openai"], Some("pro_200"), Some(200));
+        let row = &mut reply["result"]["credentials"][0];
+        row["charge_basis"] = json!("subscription_included");
+        row["charge_basis_source"] = json!("plan");
+        row[member] = unexpected;
+        let listing = decode_listing(reply, 300)
+            .unwrap_or_else(|code| panic!("{member} cost the listing: {code}"));
+        assert_eq!(listing.plans.len(), 1, "{member}");
+        assert_eq!(
+            listing.plans[0].plan_key.as_deref(),
+            Some("openai/pro_200"),
+            "{member}"
+        );
+        assert_eq!(
+            listing.charge_bases.contains_key("oauth:login"),
+            member != "charge_basis",
+            "{member}"
+        );
+    }
+}
+
 #[test]
 fn vault_since_accepts_zero_equal_observed_and_missing_observed() {
     for (since, observed) in [(0, Some(200)), (200, Some(200)), (50, None)] {

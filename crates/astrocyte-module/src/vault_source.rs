@@ -58,9 +58,42 @@ fn decode_listing(value: Value, now: i64) -> Snapshot {
     decode_listing_in_zone(value, now, BudgetTimezone::from_iana("UTC").unwrap())
 }
 
+/// The members of a credential row that the vault client's decoder may judge.
+/// It checks the type of every member it knows, and one bad row makes this
+/// module refuse the whole listing. All other members are either ignored here
+/// or read leniently from the raw row below.
+const CHECKED_ROW_MEMBERS: [&str; 15] = [
+    "id",
+    "categories",
+    "type",
+    "serves",
+    "provider_ids",
+    "auth_method",
+    "refresh_adapter",
+    "state",
+    "record_version",
+    "operations",
+    "account_id",
+    "email",
+    "org_name",
+    "plan_tier",
+    "plan_tier_source",
+];
+
+/// `reply` with only the row members named in [`CHECKED_ROW_MEMBERS`].
+fn checked_members(mut reply: Value) -> Value {
+    let rows = reply
+        .pointer_mut("/result/credentials")
+        .and_then(Value::as_array_mut);
+    for row in rows.into_iter().flatten().filter_map(Value::as_object_mut) {
+        row.retain(|member, _| CHECKED_ROW_MEMBERS.contains(&member.as_str()));
+    }
+    reply
+}
+
 fn decode_listing_in_zone(value: Value, now: i64, zone: BudgetTimezone) -> Snapshot {
-    let listing =
-        decode_list_scoped_reply(value.clone()).map_err(|error| error.code().to_string())?;
+    let listing = decode_list_scoped_reply(checked_members(value.clone()))
+        .map_err(|error| error.code().to_string())?;
     if !listing.undecodable_credentials.is_empty() || !listing.undecodable_grants.is_empty() {
         return Err("invalid_listing".into());
     }

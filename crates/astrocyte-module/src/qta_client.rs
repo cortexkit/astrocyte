@@ -136,16 +136,31 @@ impl QtaClient {
     }
 }
 
+/// Remove the members the shared type decodes but this module ignores, so an
+/// unexpected value in one of them can't cost every account its reading.
+fn remove_ignored_members(entries: &mut Value) {
+    for entry in entries.as_array_mut().into_iter().flatten() {
+        if let Some(entry) = entry.as_object_mut() {
+            entry.remove("personId");
+        }
+        if let Some(usage) = entry.get_mut("usage").and_then(Value::as_object_mut) {
+            usage.remove("unmeteredPools");
+        }
+    }
+}
+
 pub(crate) fn decode_usage_response(body: &[u8]) -> Result<CapacitySnapshot, String> {
     let envelope: Value =
         serde_json::from_slice(body).map_err(|error| format!("undecodable response: {error}"))?;
     let object = envelope
         .as_object()
         .ok_or_else(|| "usage.get response is not an object".to_string())?;
-    let result = object
+    let mut result = object
         .get("result")
+        .cloned()
         .ok_or_else(|| "response missing result".to_string())?;
-    let entries: Vec<ProviderUsage> = serde_json::from_value(result.clone())
+    remove_ignored_members(&mut result);
+    let entries: Vec<ProviderUsage> = serde_json::from_value(result)
         .map_err(|error| format!("unexpected usage shape: {error}"))?;
     let complete_providers = match object.get("completeProviders") {
         None => None,
@@ -771,6 +786,40 @@ mod tests {
         };
         assert_eq!(scope("secondary"), None);
         assert_eq!(scope("primary"), Some(WindowModelScope::Subset));
+    }
+
+    #[test]
+    fn usage_get_unexpected_values_in_ignored_members_keep_every_reading() {
+        let reply = |person: Value, pools: Value| {
+            let body = json!({"result": [
+                {"provider": "codex", "account": "a", "personId": person, "source": "oauth",
+                 "usage": {"primary": {"usedPercent": 10.0}, "unmeteredPools": pools}},
+                {"provider": "codex", "account": "b", "source": "oauth",
+                 "usage": {"primary": {"usedPercent": 20.0}}}
+            ]});
+            decode_usage_response(&serde_json::to_vec(&body).unwrap())
+        };
+        for (person, pools) in [
+            (
+                json!("person"),
+                json!([{"id": "pool", "charge": "included"}]),
+            ),
+            (json!({"id": "person"}), json!([])),
+            (
+                Value::Null,
+                json!([{"id": "pool", "charge": {"kind": "included"}}]),
+            ),
+            (json!(5), json!("none")),
+        ] {
+            let case = format!("personId {person}, unmeteredPools {pools}");
+            let snapshot = reply(person, pools).unwrap_or_else(|error| panic!("{case}: {error}"));
+            let read: Vec<_> = snapshot
+                .windows
+                .iter()
+                .map(|window| (window.account_ref.as_str(), window.used_percent))
+                .collect();
+            assert_eq!(read, [("a", 10.0), ("b", 20.0)], "{case}");
+        }
     }
 
     #[test]
