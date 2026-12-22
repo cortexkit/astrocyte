@@ -1029,6 +1029,30 @@ listing supplies the account link so Astrocyte can check again which recorded
 calls a plan covers and reprice those calls as covered. From then on the
 shadowed repair interval has no fee.
 
+Migration 107 adds the payer to the summary cells of plan-covered calls that
+name an account: `COALESCE(resolved_credential, auth_selection)`, as cells
+without an account already had. Without it, the subscription report can't tell
+which plan such a cell belongs to while several of the provider's Vault logins
+have one, and reads those calls from the ledger in every such hour.
+
+The summary format stays the same, because a cell with an account and no payer is
+still correct. It means that the payer wasn't recorded, and the report applies the
+rule for that case. The migration marks an hour dirty only if at least two Vault
+credentials of a provider have a plan in force in it and it has a cell for an
+account of that provider without a payer. It doesn't advance the hour's revision:
+the calls are unchanged, so valuations, attribution, Runs and spend-limit totals
+aren't rebuilt. Served answers other than the subscription report are the same as
+before once the marked hours are rebuilt. Until then, `spend.report` shows those
+days' plan fees as pending, never wrong.
+
+Only `summary_cell` and the subscription report see this payer. `summary_cell_key`
+includes it and `valuation_key` leaves it out; the second is derived from the
+first, so a new key member reaches both. Stored valuation keys contain the whole
+key, and pending plan fees are inferred from it, so both would change if they saw
+the payer. Tests:
+`the_upgrade_rebuilds_only_hours_where_several_vault_logins_may_have_paid`,
+`valuation_and_pending_fees_do_not_see_the_payer_of_an_accounts_calls`.
+
 Migration 50 advances the shared spend/Run summary format to 6 and adds
 `runner` and the derived host `harness` to the spend summary cell key. Host
 harness is the event's harness for `thalamus-harness` rows and its producer
@@ -1055,7 +1079,8 @@ Migration 48 advances summaries to format 4 and adds the hidden
 `summary_cell.paying_credential` dimension to the cell's unique key. It interns
 `COALESCE(resolved_credential, auth_selection)` only for subscription-included
 events whose `account_ref` is NULL; every other event uses the dictionary's
-NULL value (id 0). Spend-report groupings do not change. Clean subscription
+NULL value (id 0). Metered events and, since migration 107, plan-covered events
+with an account name their payer too. Spend-report groupings do not change. Clean subscription
 cells can match credential plans exactly without reading their calls from
 the ledger, unless a matching plan or billing-period boundary cuts the hour.
 The migration discards only `summary_cell`, `summary_quantity` and
@@ -1079,7 +1104,8 @@ the original rows.
 ### Grain and exact values
 
 A summary cell is keyed by its UTC hour, producer, provider, model, account,
-auth selection, charge basis, work class, project and event currency. Hours use
+auth selection, charge basis, work class, project, runner, harness, event currency
+and, for metered and plan-covered calls, the credential that paid. Hours use
 floor division, including for timestamps before the Unix epoch. Undated events
 have a separate partition rather than being assigned to the epoch or to their
 recording time. The string dictionary preserves stored values without trimming,
@@ -1191,12 +1217,18 @@ A plan can start or end at any millisecond, and so can a billing period. When
 one does so inside a clean hour, `spend.subscription.report` leaves out only the
 summary cells of the logins it affects and reads those logins' calls in that
 hour from the ledger. Every other login's cells in the hour stay in use. A login
-here is what a cell can tell apart: provider and account, or provider and paying
-credential for calls without an account. Cells with an account don't record the
-paying credential, so an account whose calls might be paid by several
-credentials with different plans is also read from the ledger, for every hour
-in which that is possible. Reading a login's calls costs time in proportion to
-their number, and no summary can avoid it. Tests:
+here is what a cell can tell apart: provider, account and paying credential. The
+number of calls read from the ledger therefore follows the number of plan and
+billing boundaries, not the number of days. The report still reads every hour's
+cells.
+
+Some cells name an account but no payer: their hour was built before migration
+107, or their calls name none. If several credentials with different plans might
+have paid, the report reads all of that account's calls in the hour, whoever paid,
+and uses none of the account's cells there. Reading a login's calls costs time in
+proportion to their number, and no summary can avoid it. Tests:
+`overlapping_logins_read_only_their_boundary_hours_from_the_ledger`,
+`two_payers_of_one_account_get_a_cell_and_a_plan_each`,
 `split_logins_match_the_full_ledger_over_random_plans_and_calls`,
 `a_boundary_hour_reads_only_the_calls_of_the_login_it_splits`,
 `split_login_calls_seek_their_hour_in_the_time_index`.
@@ -1217,6 +1249,12 @@ counts, money, quantities, exact frequencies and metadata, treating malformed
 derived data as a rebuild request rather than as zero money. A mismatch in a
 clean hour is marked dirty before a warning is logged, allowing later reports
 to use base rows while the refresher repairs it.
+
+An hour whose account cells name no payer is compared with the fresh cells merged
+over their payers, so the audit doesn't rebuild every hour from before migration
+107. An hour that names payers is compared with them, so a wrong payer is
+repaired. Test:
+`the_audit_accepts_hours_without_payers_and_repairs_damaged_ones`.
 
 The audit persists its cursor and progress statistics, and its next pass starts
 a day after the previous pass completes. A pass re-reads the whole ledger, so

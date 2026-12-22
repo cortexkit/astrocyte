@@ -342,12 +342,18 @@ fn the_upgrade_rebuilds_only_hours_where_several_vault_logins_may_have_paid() {
 
 /// Runs one whole audit pass and returns the mismatches it found.
 fn audit(conn: &Connection) -> u64 {
-    conn.execute("UPDATE summary_audit_state SET next_due_ms=0", [])
-        .unwrap();
+    // Building the hours may have left a pass half done.
+    conn.execute(
+        "UPDATE summary_audit_state SET next_due_ms=0,after_kind=NULL,after_hour=NULL,
+             hours=0,mismatches=0",
+        [],
+    )
+    .unwrap();
     let mut maintenance = SummaryMaintenance::default();
     for _ in 0..100 {
         let outcome = step_with_shared_connection(conn, &mut maintenance);
         if outcome.audit_completed {
+            assert_eq!(outcome.hours, 6);
             return outcome.mismatches;
         }
     }

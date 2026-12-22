@@ -972,8 +972,9 @@ fn valuation_and_pending_fees_do_not_see_the_payer_of_an_accounts_calls() {
     };
     let pending = reports(&conn);
     let cells = pending_hours(&conn);
-    // Any vault plan of the provider may have paid, also the idle one, so no
-    // fee is served as unspread before the hours are valued.
+    // Any vault plan of the provider may have paid, also the idle one, so its
+    // fee is pending too. If only the two real payers were considered, the idle
+    // fee would already be reported as belonging to no call.
     assert_eq!(pending[0]["totals"][0]["deduced_unspread_nanos"], 0);
 
     crate::report::hourly::tests::payer_tests::build_without_account_payers(&conn, "1");
