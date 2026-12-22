@@ -978,8 +978,7 @@ fn compare_stored(stored: &Data, fresh: &Data) -> Result<Stored, ReportError> {
 ///
 /// The plans are loaded for each such hour, in the transaction that queues it, so
 /// a plan or an account link recorded during an audit pass counts from the next
-/// hour on. Calls that name no payer are left out: a rebuild can't add one, and
-/// their hour would be queued by every pass.
+/// hour on. Calls that name no payer are left out, because a rebuild can't add one.
 fn needs_payers(conn: &Connection, hour: Hour, fresh: &Data) -> Result<bool, ReportError> {
     if hour.kind == 1 {
         return Ok(false);

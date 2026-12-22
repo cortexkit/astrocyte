@@ -364,11 +364,14 @@ fn the_audit_queues_only_hours_whose_plan_depends_on_the_payer() {
     vault_plan(&conn, ("west", "west-a"), h(140), Some(h(142)));
     account_calls(&mut conn, "east", &["east-a"], 140..142);
     account_calls(&mut conn, "west", &["west-a"], 140..142);
-    // Overlapping plans, and calls that name no payer: alone in hour 160, beside
-    // one that does in hour 161.
+    // Overlapping plans, and calls that name no payer. In hour 161 another call of
+    // the account does. In hour 160 only another provider's call does, and that one
+    // is matched without it, so a rebuild would change nothing for the report.
     vault_plan(&conn, ("silent", "silent-a"), h(160), Some(h(162)));
     vault_plan(&conn, ("silent", "silent-b"), h(160), Some(h(162)));
     account_calls(&mut conn, "silent", &["silent-a"], 161..162);
+    vault_plan(&conn, ("lone", "lone-a"), h(160), Some(h(161)));
+    account_calls(&mut conn, "lone", &["lone-a"], 160..161);
     // Overlapping plans, but no cell of an account's plan-covered calls.
     for credential in ["bare-a", "bare-b"] {
         vault_plan(&conn, ("bare", credential), h(130), Some(h(132)));
