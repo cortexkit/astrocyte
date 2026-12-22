@@ -2260,6 +2260,45 @@ mod tests {
             .all(|id| cache.identities.contains_key(id)));
     }
 
+    /// A replaced file that is read in parts keeps the calls of its first parts,
+    /// and loses the ones that only the old file had, once it was read to its end.
+    #[test]
+    fn pi_replacement_read_in_parts_replaces_the_inventory_at_the_end() {
+        let temp = TempDir::new().unwrap();
+        let text = |ids: [&str; 4]| {
+            let first = fixture("parent", "/source", Some(ids[0]));
+            let rest = ids[1..].iter().enumerate();
+            rest.fold(first, |text, (index, id)| {
+                text + &message_line(&format!("entry-{}", index + 2), id, 11) + "\n"
+            })
+        };
+        let path = write_fixture(temp.path(), "a", &text(["a", "b", "c", "d"]));
+        let mut source = PiSource::at(temp.path());
+        let state = test_state();
+        source.drain(&state, 100, &NEVER_STOP).unwrap();
+        source.pass.limits.records = 1;
+        source.pass.limits.work = std::time::Duration::ZERO;
+        fs::write(&path, text(["new-1", "new-2", "new-3", "d"])).unwrap();
+        for part in 1..=4 {
+            source.drain(&state, 100 + part, &NEVER_STOP).unwrap();
+            let cache = source.cache.lock().unwrap();
+            assert_eq!(cache.rereads.contains_key(&path), part < 4, "part {part}");
+            let known = |id: &str| {
+                let key = call_key(&format!("pi:response:{id}"));
+                cache.identities_by_file[&path].contains(&key)
+            };
+            let read = [known("new-1"), known("new-2"), known("new-3"), known("d")];
+            let old = [known("a"), known("b"), known("c")];
+            if part < 4 {
+                assert_eq!((read, old), ([false, false, false, true], [true; 3]));
+            } else {
+                assert_eq!((read, old), ([true; 4], [false; 3]));
+                assert_eq!(cache.identities.len(), 4);
+            }
+        }
+        assert!(!source.has_unread_history());
+    }
+
     #[test]
     fn pi_late_fork_copy_after_replacement_is_not_quarantined() {
         let temp = TempDir::new().unwrap();

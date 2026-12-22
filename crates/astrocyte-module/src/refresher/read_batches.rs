@@ -278,6 +278,9 @@ fn read_pass<R: BatchReader>(
     let mut outcome = progress.outcome.clone();
     let mut batch = R::Batch::default();
     let mut batch_files = Vec::new();
+    // How long the last batch took, and when the one under way began.
+    let mut last_batch = Duration::ZERO;
+    let mut batch_started = started;
     for (index, path) in open.iter().enumerate() {
         unread -= usize::from(reader.never_read(path));
         loop {
@@ -302,11 +305,15 @@ fn read_pass<R: BatchReader>(
             // Checking files that were read before is routine work. It runs to
             // the end of the list: stopping there each time would starve the
             // last files. A file read in part does go on where it stopped.
-            let pause = (unread > 0 || !finished) && started.elapsed() >= limits.work;
+            // The pass also stops if a batch like the last one no longer fits.
+            let pause = (unread > 0 || !finished)
+                && started.elapsed().saturating_add(last_batch) >= limits.work;
             if pause || !finished || R::records(&batch) >= limits.records {
                 commit(reader, std::mem::take(&mut batch), &mut outcome, true)?;
                 progress.settled.extend(batch_files.drain(..));
                 progress.outcome.clone_from(&outcome);
+                last_batch = batch_started.elapsed();
+                batch_started = Instant::now();
             }
             if pause {
                 progress.unread_history = true;
