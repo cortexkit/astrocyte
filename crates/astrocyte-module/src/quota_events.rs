@@ -479,6 +479,19 @@ impl Cursors {
                 control.owe_snapshot();
                 return Ok(());
             }
+            // Two people in one workspace share the account, but each has an
+            // allowance of their own. Stored readings have no person, so both
+            // would become one series that jumps between two values. A full
+            // read drops both people's readings for the same reason
+            // (`map_usage_array`), so nothing is lost by not fetching this one.
+            let shared = notice.person.is_some()
+                && cursors.keys().any(|(account, person)| {
+                    *account == key.0 && person.is_some() && *person != key.1
+                });
+            if shared {
+                cursors.insert(key, (notice.epoch, notice.seq));
+                return Ok(());
+            }
         }
         match fetch
             .await

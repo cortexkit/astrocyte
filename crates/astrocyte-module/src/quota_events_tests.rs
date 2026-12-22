@@ -105,7 +105,7 @@ fn cursors() -> Cursors {
 }
 
 #[test]
-fn quota_interleaved_person_sequences_fetch_in_order_without_owing_a_snapshot() {
+fn quota_readings_of_two_people_in_one_account_are_never_mixed() {
     let (state, capacity) = seeded();
     let control = state.quota_bus();
     control.pulled(chrono::Utc::now().timestamp() + 900, now_ms());
@@ -125,28 +125,27 @@ fn quota_interleaved_person_sequences_fetch_in_order_without_owing_a_snapshot() 
         }
         tick(&state, Some(&capacity));
         assert_eq!(capacity.0.load(Ordering::SeqCst), 2);
+        let before = rows(&state);
 
         for (person, seq) in [("alice", 2), ("bob", 2), ("alice", 3), ("bob", 3)] {
             let mut next = notice(seq, "run1");
             next.person = Some(person.into());
             let bytes = body(&mut next);
-            let mut admitted = Box::pin(control.1.admit(control, next, async {
+            // A recorded reading would wait here for the write of the next tick.
+            let admitted = control.1.admit(control, next, async {
                 fetched.push((person, seq));
                 Ok(bytes)
-            }));
-            assert!(
-                futures_util::poll!(admitted.as_mut()).is_pending(),
-                "{person} seq {seq} did not queue a write"
-            );
+            });
+            tokio::time::timeout(Duration::from_secs(5), admitted)
+                .await
+                .expect("a second person's reading was queued for writing")
+                .unwrap();
             tick(&state, Some(&capacity));
-            admitted.await.unwrap();
         }
+        assert_eq!(rows(&state), before);
     });
-    assert_eq!(
-        fetched,
-        [("alice", 2), ("bob", 2), ("alice", 3), ("bob", 3)]
-    );
-    assert_eq!(rows(&state)[0].1.to_bits(), 42_f64.to_bits());
+    assert!(fetched.is_empty(), "{fetched:?}");
+    // Their sequences are followed all the same: no gap, so no extra full read.
     assert_eq!(capacity.0.load(Ordering::SeqCst), 2);
     assert!(state.capacity_poll_ticket(now_ms()).is_none());
 }

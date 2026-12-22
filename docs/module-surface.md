@@ -2432,6 +2432,8 @@ provider, optional account, epoch and sequence against the notice. In-sequence
 readings update only that account (or unlabeled provider-current readings); they
 have no complete-provider retirement authority. First notices, new epochs, gaps,
 missing bodies or failed validation record a snapshot obligation before ack.
+When notices name two people in one account, their readings are not recorded,
+because stored readings have no person; a full read drops them, too.
 Duplicates do not write again. Progress acks protect pending writes; final acks
 follow commit or recorded recovery. A restart begins with a snapshot owed.
 Queued events published at or before the start of a committed `usage.get`
