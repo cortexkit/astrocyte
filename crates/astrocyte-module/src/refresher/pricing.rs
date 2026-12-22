@@ -57,9 +57,9 @@ const PRICING_COMMIT_GROUP: usize = 100;
 /// With the time budget below, this bounds how long pricing holds up a tick,
 /// so a large backlog is spread over ticks and every tick still drains the
 /// producers first. A first boot of about 530,000 queued events on a small
-/// store, where pricing is cheap and this cap binds, takes 106 ticks: about
-/// an hour at the production 30-second poll and two hours at the 60-second
-/// default, with 50 commits a tick where the old pass made one per event.
+/// store, where pricing is cheap and this cap binds, takes 106 passes, with 50
+/// commits each where the old pass made one per event. While a pass ends at a
+/// limit, the loop runs further ones between ticks (`continue_pricing`).
 const PRICING_TICK_EVENTS: usize = 5_000;
 
 /// Wall time one tick may spend pricing queued events before it returns to
@@ -72,12 +72,13 @@ const PRICING_TICK_EVENTS: usize = 5_000;
 /// On a large store this budget binds before the event cap. On the 7.3 GB
 /// production copy (see `PRICING_COMMIT_GROUP`) pricing cost about 2.5 to 3.5
 /// ms an event with a warm page cache, catalog lookups included, and up to 8.5
-/// ms cold: 1,400 to 2,000 events a tick warm, about 600 cold. A tick runs
-/// for its poll interval plus up to this budget, so 530,000 events take
-/// 265 to 380 ticks warm, under seven hours at the 60-second default and
-/// under four at the 30-second production poll; cold, about 900 ticks, under
-/// seventeen hours at the default and under nine at the production poll.
+/// ms cold: 1,400 to 2,000 events a tick warm, about 600 cold.
 const PRICING_TICK_BUDGET: Duration = Duration::from_secs(5);
+
+/// Wall time one piece of pricing may take between ticks. Shorter than two
+/// seconds, so that while history is still being read, each of its much
+/// shorter pages does not wait long for its turn.
+const PRICING_PIECE_BUDGET: Duration = Duration::from_secs(1);
 
 /// How much of the pricing queue one call to the pass may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +149,9 @@ pub(crate) struct PricingWalk {
     trust_epoch: u64,
     /// Where the decisions postponed for the catalog's trust resume.
     pub(super) deferred_basis: deferred_basis::DeferredWalk,
+    /// The last pass ended at one of its limits and got something done, so
+    /// another pass now would get further.
+    more: bool,
 }
 
 #[derive(Debug, Default)]
@@ -207,6 +211,23 @@ impl PricingWalk {
             time_band_seeded: false,
             trust_epoch: 0,
             deferred_basis: deferred_basis::DeferredWalk::default(),
+            more: false,
+        }
+    }
+
+    pub(super) fn has_more(&self) -> bool {
+        self.more
+    }
+
+    /// Record whether another pass now would get further, and turn failures
+    /// into the pass's error. A pass in which every event failed waits for the
+    /// next tick: what it needs is most likely unavailable.
+    fn finish(&mut self, pass: PricingPass, failures: Vec<String>) -> Result<PricingPass, String> {
+        self.more = pass.at_limit && (pass.priced > 0 || failures.is_empty());
+        if failures.is_empty() {
+            Ok(pass)
+        } else {
+            Err(failures.join("; "))
         }
     }
 
@@ -267,7 +288,7 @@ impl PricingWalk {
                 queued,
                 tick_events = self.budget.tick_events,
                 tick_budget_ms = u64::try_from(self.budget.tick_time.as_millis()).unwrap_or(u64::MAX),
-                "pricing pass stopped on its tick budget with events still queued; it continues on the next tick"
+                "pricing pass stopped on its tick budget with events still queued; it continues between ticks"
             );
         } else {
             self.backlog_logged = false;
@@ -298,6 +319,9 @@ pub(crate) struct PricingPass {
     /// The pass stopped on its per-tick budget before reaching all selected
     /// queue or coverage-backfill events.
     pub(crate) paused: bool,
+    /// The pass ended at any of its limits, including those of the coverage
+    /// backfill and of the calls put back in the queue.
+    pub(crate) at_limit: bool,
     /// Calls refused `rate_time_banded` that this pass put back in the queue
     /// because a served window definition now covers them.
     pub(crate) rescheduled: usize,
@@ -590,6 +614,18 @@ pub(crate) fn run_pricing_walk(
     run_pricing_walk_with_clock(state, recorded_at_ms, stop, walk, &std::time::Instant::now)
 }
 
+/// Continue a pass that ended at one of its limits, between two ticks and
+/// with a shorter time limit.
+pub(super) fn continue_pricing(state: &SharedState, stop: &AtomicBool, walk: &mut PricingWalk) {
+    let tick_time = walk.budget.tick_time;
+    walk.budget.tick_time = tick_time.min(PRICING_PIECE_BUDGET);
+    let result = run_pricing_walk(state, current_time_ms(), stop, walk);
+    walk.budget.tick_time = tick_time;
+    if let Err(error) = result {
+        log_pricing_failed(&error);
+    }
+}
+
 fn run_pricing_walk_with_clock(
     state: &SharedState,
     recorded_at_ms: i64,
@@ -597,6 +633,7 @@ fn run_pricing_walk_with_clock(
     walk: &mut PricingWalk,
     now: &dyn Fn() -> std::time::Instant,
 ) -> Result<PricingPass, String> {
+    walk.more = false;
     if state.check_catalog_trust().is_some() {
         return Ok(PricingPass::default());
     }
@@ -652,7 +689,8 @@ fn run_pricing_walk_with_clock(
         );
         if stop.load(Ordering::Relaxed) || expired() {
             walk.remember_scheduled_eras(scheduled_eras);
-            return finish_pricing_pass(pass, failures);
+            pass.at_limit = !stop.load(Ordering::Relaxed);
+            return walk.finish(pass, failures);
         }
     }
     let mut slowest_group = Duration::ZERO;
@@ -673,7 +711,7 @@ fn run_pricing_walk_with_clock(
             Err(error) => {
                 failures.push(error);
                 walk.remember_scheduled_eras(scheduled_eras);
-                return finish_pricing_pass(pass, failures);
+                return walk.finish(pass, failures);
             }
         };
         pass.queue_selection_steps += steps;
@@ -691,7 +729,7 @@ fn run_pricing_walk_with_clock(
             // The cursor stays before this group, so the next pass starts
             // with it.
             walk.remember_scheduled_eras(scheduled_eras);
-            return finish_pricing_pass(pass, failures);
+            return walk.finish(pass, failures);
         };
         for (event_id, outcome) in outcomes {
             match outcome {
@@ -753,7 +791,8 @@ fn run_pricing_walk_with_clock(
     if time_band_ready && !stop.load(Ordering::Relaxed) {
         requeue_rescheduled(state, walk, &mut pass, &mut failures);
     }
-    finish_pricing_pass(pass, failures)
+    pass.at_limit |= pass.paused || walk.backfill_first_next;
+    walk.finish(pass, failures)
 }
 
 /// With each new rates version (including at start), discard the old window
@@ -834,6 +873,7 @@ fn requeue_rescheduled(
             Ok(queued) => {
                 pass.rescheduled += queued;
                 kept.drained = queued < remaining;
+                pass.at_limit |= !kept.drained;
             }
             Err(error) => failures.push(error),
         }
@@ -946,6 +986,7 @@ fn run_coverage_backfill(
                 sweep.after = last_attempted;
             }
         } else if !reaches_end {
+            pass.at_limit = true;
             sweep.after = batch_last;
         } else {
             // The sweep has read the whole set from its start. An event that
@@ -968,14 +1009,6 @@ fn run_coverage_backfill(
                 }
             }
         }
-    }
-}
-
-fn finish_pricing_pass(pass: PricingPass, failures: Vec<String>) -> Result<PricingPass, String> {
-    if failures.is_empty() {
-        Ok(pass)
-    } else {
-        Err(failures.join("; "))
     }
 }
 
@@ -2851,6 +2884,43 @@ pub(super) mod tests {
         assert!(pass.paused);
         assert_eq!(queued_event_ids(&state), vec!["ev-a"]);
         assert!(charge_rows_by_origin(&state, "ev-a").is_empty());
+    }
+
+    /// Pricing goes on between ticks after a pass that ended at a limit, but
+    /// not after one in which every event failed.
+    #[test]
+    fn a_pass_that_ended_at_a_limit_has_more_unless_every_event_failed() {
+        let state = test_state();
+        for event_id in ["ev-a", "ev-b", "ev-c"] {
+            seed_account_event(&state, event_id, 1_800_000_000_000, "metered_api", "claude");
+        }
+        let two_events = PricingBudget {
+            group_events: 1,
+            tick_events: 2,
+            ..PricingBudget::WHOLE_QUEUE
+        };
+        let mut walk = PricingWalk::new(two_events);
+        state
+            .install_catalog(Some(
+                CatalogClient::connect(Arc::new(RefusesPricing {
+                    inner: LateCatalog::warming(0),
+                    refusals: AtomicUsize::new(usize::MAX),
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        run_pricing_walk(&state, 1, &NEVER_STOP, &mut walk).unwrap_err();
+        assert!(!walk.has_more(), "every event failed");
+
+        state.install_catalog(None).unwrap();
+        let mut walk = PricingWalk::new(two_events);
+        assert!(!walk.has_more());
+        run_pricing_walk(&state, 1, &NEVER_STOP, &mut walk).unwrap();
+        assert!(walk.has_more());
+        continue_pricing(&state, &NEVER_STOP, &mut walk);
+        assert!(!walk.has_more());
+        assert_eq!(walk.budget, two_events, "a tick keeps its own limits");
+        assert!(queued_event_ids(&state).is_empty());
     }
 
     /// The coverage backfill query runs only while a plan write is undrained.

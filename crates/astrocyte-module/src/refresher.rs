@@ -63,6 +63,14 @@ mod catalog;
 mod catalog_trust_tests;
 #[path = "refresher/deferred_basis.rs"]
 mod deferred_basis;
+#[path = "refresher/first_read.rs"]
+mod first_read;
+#[cfg(test)]
+#[path = "refresher/first_read_measure.rs"]
+mod first_read_measure;
+#[cfg(test)]
+#[path = "refresher/first_read_tests.rs"]
+mod first_read_tests;
 #[path = "refresher/forked_copies.rs"]
 mod forked_copies;
 #[path = "refresher/harness_drain.rs"]
@@ -93,6 +101,7 @@ use summaries::*;
 
 #[cfg(test)]
 pub use pricing::price_unpriced_events;
+#[cfg(test)]
 pub use source_drain::drain_once;
 
 use std::num::NonZeroUsize;
@@ -154,6 +163,11 @@ pub trait SourceClient: Send + Sync {
 
     fn pull_fast(&self, since: Option<SourceCursor>, limit: u32) -> Result<ExportPage, PullError> {
         self.pull(since, limit)
+    }
+
+    /// Recorded facts this producer holds that were not read once yet.
+    fn has_unread_history(&self) -> bool {
+        false
     }
 
     fn backfill_scope_stamps(&self, _state: &SharedState) -> Result<(), PullError> {
@@ -372,6 +386,21 @@ struct FileSources {
     codex: Option<Arc<codex_source::CodexSource>>,
     /// Additional harness readers, including the declared THALAMUS sessions.
     harnesses: Vec<Arc<dyn harness_drain::HarnessSource>>,
+}
+
+impl FileSources {
+    fn all(&self) -> impl Iterator<Item = &dyn harness_drain::HarnessSource> {
+        let older: [Option<&dyn harness_drain::HarnessSource>; 4] = [
+            self.opencode.as_deref().map(|source| source as _),
+            self.pi.as_deref().map(|source| source as _),
+            self.claude_code.as_deref().map(|source| source as _),
+            self.codex.as_deref().map(|source| source as _),
+        ];
+        older
+            .into_iter()
+            .flatten()
+            .chain(self.harnesses.iter().map(AsRef::as_ref))
+    }
 }
 
 fn refresher_opencode_source() -> opencode_source::OpenCodeSource {
@@ -828,13 +857,14 @@ fn run_loop_full_with_clock(
     let mut atoms = astrocyte_core::report::AtomMaintenance::default();
     let mut valuations = astrocyte_core::report::valuation::ValuationMaintenance::default();
     let mut vault = crate::vault_source::Stage::new(Arc::clone(&stop));
+    let mut first_read = first_read::FirstRead::default();
     let mut next_fast = elapsed().saturating_add(FAST_LANE_INTERVAL);
     while !stop.load(Ordering::Relaxed) {
         // First, because the vault stage reads plan prices.
         state.check_catalog_trust();
         vault.tick(&state, multiplier.plan_prices.as_deref(), current_time_ms());
         state.refresh_allowance_catalog();
-        run_tick(
+        let failed = run_tick(
             &state,
             &producers,
             &file_sources,
@@ -845,6 +875,7 @@ fn run_loop_full_with_clock(
             &mut reconciler,
             &stop,
         );
+        first_read.after_tick(failed);
         quota_retention_tick(&state, &mut quota_retention, &stop);
         let mut executions_behind =
             !stop.load(Ordering::Relaxed) && crate::run_status::backfill_tick(&state);
@@ -912,6 +943,28 @@ fn run_loop_full_with_clock(
                 Some(current_time_ms()),
             );
             valuation_tick(&state, &mut valuations, &stop, Duration::from_millis(1_500));
+            if elapsed() < full_due {
+                // The work above can take seconds, and so can a piece. Give
+                // the fast lane its turn between the two.
+                fast_lane_if_due(
+                    &state,
+                    &producers,
+                    &file_sources,
+                    &stop,
+                    elapsed(),
+                    full_due,
+                    &mut next_fast,
+                );
+                first_read.step(
+                    &state,
+                    &producers,
+                    &file_sources,
+                    &mut pricing,
+                    pending_catalog.is_some(),
+                    &stop,
+                    &elapsed,
+                );
+            }
             pause(Duration::from_millis(250).min(full_due.saturating_sub(elapsed())));
         }
     }
@@ -961,36 +1014,11 @@ fn run_fast_lane(
             }
         }
     }
-    let older: [Option<&dyn harness_drain::HarnessSource>; 4] = [
-        sources
-            .opencode
-            .as_deref()
-            .map(|source| source as &dyn harness_drain::HarnessSource),
-        sources
-            .pi
-            .as_deref()
-            .map(|source| source as &dyn harness_drain::HarnessSource),
-        sources
-            .claude_code
-            .as_deref()
-            .map(|source| source as &dyn harness_drain::HarnessSource),
-        sources
-            .codex
-            .as_deref()
-            .map(|source| source as &dyn harness_drain::HarnessSource),
-    ];
-    for source in older
-        .into_iter()
-        .flatten()
-        .chain(sources.harnesses.iter().map(AsRef::as_ref))
-    {
+    for source in sources.all() {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let ingest_key = match source.source_key() {
-            opencode_v2_source::SOURCE_KEY => opencode_source::OPENCODE_SOURCE_KEY,
-            key => key,
-        };
+        let ingest_key = ingest_key(source.source_key());
         if ingest_key == thalamus_payer_source::SOURCE_KEY {
             continue;
         }
@@ -1028,7 +1056,8 @@ fn run_fast_lane(
     }
 }
 
-/// One pass of the refresher loop, without the sleep that follows it.
+/// One pass of the refresher loop, without the sleep that follows it. Returns
+/// the keys of the sources whose drain failed.
 #[allow(clippy::too_many_arguments)]
 fn run_tick(
     state: &SharedState,
@@ -1040,11 +1069,11 @@ fn run_tick(
     pricing: &mut PricingWalk,
     reconciler: &mut QueueReconciler,
     stop: &AtomicBool,
-) {
+) -> Vec<String> {
     #[cfg(all(test, target_os = "linux"))]
     let _measurement = fast_lane_measure::cycle(false);
     catalog_wake_tick(state, pending_catalog, multiplier, stop, true);
-    run_iteration_all(
+    let failed = run_iteration_all(
         state,
         producers,
         file_sources.opencode.as_deref(),
@@ -1071,6 +1100,7 @@ fn run_tick(
             tracing::warn!(%error, "BROCA segment coverage check failed");
         }
     }
+    failed
 }
 
 fn quota_retention_tick(
@@ -1280,7 +1310,13 @@ fn run_iteration_all(
     catalog_pending: bool,
     pricing: &mut PricingWalk,
     stop: &AtomicBool,
-) {
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    let mut drain = |source: &dyn harness_drain::HarnessSource| {
+        if !drain_harness(state, source, stop) {
+            failed.push(source.source_key().to_owned());
+        }
+    };
     crate::quota_events::drain(state, stop);
     // Read once per tick from the committed desired configuration, so the
     // producers skipped here always match the generation in force.
@@ -1292,7 +1328,7 @@ fn run_iteration_all(
             && ingesting(state, &ingest, thalamus_payer_source::SOURCE_KEY)
             && !stop.load(Ordering::Relaxed)
         {
-            drain_harness(state, *source, stop);
+            drain(*source);
         }
     }
     let opencode_source =
@@ -1311,7 +1347,7 @@ fn run_iteration_all(
     ];
     for source in older.into_iter().flatten() {
         if !stop.load(Ordering::Relaxed) {
-            drain_harness(state, source, stop);
+            drain(source);
         }
     }
 
@@ -1329,7 +1365,7 @@ fn run_iteration_all(
         if key == colliculus_source::SOURCE_KEY {
             drain_media_if_due(state, *harness, stop, true);
         } else {
-            drain_harness(state, *harness, stop);
+            drain(*harness);
         }
     }
 
@@ -1342,57 +1378,13 @@ fn run_iteration_all(
         if !ingesting(state, &ingest, &producer.source_key) {
             continue;
         }
-        match drain_once(
-            state,
-            producer.client.as_ref(),
-            &producer.source_key,
-            broca_source::PAGE_LIMIT,
-            current_time_ms(),
-        ) {
-            Ok(outcome) if outcome.quarantined_redeliveries == 0 => {
-                state.clear_producer_degraded(&producer.source_key);
-                match producer.client.backfill_scope_stamps(state) {
-                    Ok(()) | Err(PullError::Stopped | PullError::SourceAbsent) => {}
-                    Err(error) => tracing::warn!(?error, "BROCA scope stamp backfill failed"),
-                }
-            }
-            // The page committed, but a stored event came back with a
-            // different payload; that is surfaced like any reader's quarantine.
-            Ok(outcome) => harness_drain::mark_drain_failed(
-                state,
-                &producer.source_key,
-                format!(
-                    "{} {} deliveries were quarantined",
-                    outcome.quarantined_redeliveries, producer.source_key
-                ),
-            ),
-            // Shutdown interrupted the read: nothing was committed, and a stop
-            // is neither success nor failure, so health is left as it was.
-            Err(PullError::Stopped) => {}
-            Err(error) => {
-                let reason = format!("{error:?}");
-                state.mark_producer_degraded(&producer.source_key, reason.clone());
-                // A lineage-regression refusal must leave the durable producer row
-                // byte-for-byte unchanged. Other failures retain the cursor but
-                // expose unknown pending work durably, in a row created if the
-                // source had none, so a store that exists but cannot be read
-                // shows as a failed source rather than an absent one.
-                let degraded = if matches!(error, PullError::LineageRegressed { .. }) {
-                    Ok(())
-                } else {
-                    state.ordered_write(|tx| {
-                        harness_drain::ensure_runtime_row_in_tx(tx, &producer.source_key)
-                            .map_err(|error| error.to_string())?;
-                        tx.execute(
-                            "UPDATE source_runtime SET pending_unknown=1 WHERE source_key=?1",
-                            [&producer.source_key],
-                        )
-                        .map_err(|error| error.to_string())?;
-                        Ok(((), true))
-                    })
-                };
-                log_producer_drain_failed(&producer.source_key, &reason, &degraded);
-            }
+        match drain_producer(state, producer, broca_source::PAGE_LIMIT) {
+            ProducerDrain::Healthy => match producer.client.backfill_scope_stamps(state) {
+                Ok(()) | Err(PullError::Stopped | PullError::SourceAbsent) => {}
+                Err(error) => tracing::warn!(?error, "BROCA scope stamp backfill failed"),
+            },
+            ProducerDrain::Quarantined => {}
+            ProducerDrain::Failed => failed.push(producer.source_key.clone()),
         }
     }
     if !stop.load(Ordering::Relaxed) {
@@ -1404,7 +1396,7 @@ fn run_iteration_all(
             let result = capacity.poll_until_stopped(stop);
             if stop.load(Ordering::Relaxed) || matches!(result, Err(PullError::Stopped)) {
                 state.quota_bus().finish_poll(ticket, None);
-                return;
+                return failed;
             }
             let now_ms = current_time_ms();
             let persisted = match &result {
@@ -1428,11 +1420,11 @@ fn run_iteration_all(
         }
     }
     if catalog_pending || stop.load(Ordering::Relaxed) {
-        return;
+        return failed;
     }
     #[cfg(any(test, feature = "test-support"))]
     if state.pricing_pass_held() {
-        return;
+        return failed;
     }
     // Before pricing, so a call decided now is not left for the next tick.
     if let Err(error) = deferred_basis::decide_deferred(
@@ -1447,6 +1439,7 @@ fn run_iteration_all(
     if let Err(error) = run_pricing_walk(state, current_time_ms(), stop, pricing) {
         log_pricing_failed(&error);
     }
+    failed
 }
 
 // The backfill and timestamp fixtures in these tests stay within i64.

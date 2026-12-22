@@ -28,6 +28,10 @@ use crate::state::SharedState;
 
 pub(crate) const OPENCODE_SOURCE_KEY: &str = "opencode";
 pub(crate) const PAGE_LIMIT: usize = super::harness_drain::PAGE_LIMIT as usize;
+/// Rows per page while the store holds history that was never read. Those
+/// pages also run between ticks, so each must stay near two seconds and let
+/// the fast lane and the other sources in between.
+pub(crate) const UNREAD_PAGE_LIMIT: usize = 2_000;
 
 /// Where a reader of one OpenCode store keeps its durable cursor and records
 /// its set-aside evidence. Shared by the OpenCode 1 and OpenCode 2 readers.
@@ -490,6 +494,15 @@ struct OpenCodeCache {
     last_full_pass_ms: Option<i64>,
     /// The last full pass stopped at its page limit below high water.
     full_backlog: bool,
+    /// A full pass has reached high water since the cursor last started over.
+    /// Later passes re-read rows the tail has read.
+    read_through: bool,
+    /// Another full page would read on from the last one. It would not while
+    /// a call waits for its billing record, because the durable cursor then
+    /// stays put, or while the store is absent.
+    reads_on: bool,
+    /// The last tail read stopped at its limit below the newest rowid.
+    tail_behind: bool,
     /// Every new row up to this rowid has been examined by a tail read.
     /// `None` until the first tail read in this process.
     tail_after_rowid: Option<i64>,
@@ -534,8 +547,26 @@ impl OpenCodeCache {
             || page.max_rowid < page.start_rowid
     }
 
+    fn has_unread_history(&self) -> bool {
+        // While a full pass has a backlog, every drain reads one of its pages.
+        if self.full_backlog {
+            self.reads_on && (self.tail_behind || !self.read_through)
+        } else {
+            self.tail_behind
+        }
+    }
+
+    fn page_limit(&self) -> usize {
+        if self.read_through && !self.tail_behind {
+            PAGE_LIMIT
+        } else {
+            UNREAD_PAGE_LIMIT
+        }
+    }
+
     fn forget_tail(&mut self) {
         self.tail_after_rowid = None;
+        self.tail_behind = false;
         self.open_rows.clear();
     }
 
@@ -559,6 +590,7 @@ impl OpenCodeCache {
         self.full_backlog = consumed_ordinal < high_water_ordinal;
         if !self.full_backlog {
             self.last_full_pass_ms = Some(now_ms);
+            self.read_through = true;
         }
         self.signature = Some(signature);
     }
@@ -573,6 +605,7 @@ impl OpenCodeCache {
     ) {
         self.signature = Some(signature);
         self.tail_after_rowid = Some(page.scanned_through_rowid);
+        self.tail_behind = page.scanned_through_rowid < page.max_rowid;
         for rowid in reread {
             self.open_rows.remove(rowid);
         }
@@ -696,9 +729,10 @@ impl OpenCodeSource {
     }
 
     /// A reader of a store another module declared, at `database`, keeping
-    /// its cursor at `home`. Its source drains it on full refresher ticks only,
-    /// never in the fast lane. Within those ticks it chooses between tail reads
-    /// and full passes by the same rules as the user's store.
+    /// its cursor at `home`. Its source drains it on full refresher ticks, and
+    /// between them while history is unread, but never in the fast lane. It
+    /// chooses between tail reads and full passes by the same rules as the
+    /// user's store.
     pub(crate) fn declared(database: PathBuf, home: CursorHome) -> Self {
         Self {
             home,
@@ -797,7 +831,14 @@ impl OpenCodeSource {
         recorded_at_ms: i64,
         stop: &AtomicBool,
     ) -> Result<OpenCodeDrainOutcome, SourceDrainError> {
-        self.drain_with_limit(state, recorded_at_ms, PAGE_LIMIT, stop)
+        self.drain_with_limit(state, recorded_at_ms, self.page_limit(), stop)
+    }
+
+    fn page_limit(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .page_limit()
     }
 
     fn drain_with_limit(
@@ -839,7 +880,7 @@ impl OpenCodeSource {
         self.drain_with_options(
             state,
             recorded_at_ms,
-            PAGE_LIMIT,
+            self.page_limit(),
             stop,
             DrainMode::Full,
             options,
@@ -903,6 +944,8 @@ impl OpenCodeSource {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     cache.reader = None;
+                    cache.reads_on = false;
+                    cache.tail_behind = false;
                     if let Some(key) = runtime_key {
                         crate::refresher::harness_drain::record_source_discovery(
                             state,
@@ -1129,6 +1172,15 @@ impl OpenCodeSource {
             &mut self.waiting.lock().unwrap_or_else(|p| p.into_inner()),
         )?;
 
+        // The reader starts over when the front message changed or a remounted
+        // file no longer holds the cursor's message.
+        if stored.as_ref().is_none_or(|position| {
+            position.cursor.lineage != page.lineage
+                || page.consumed_ordinal < position.cursor.ordinal
+        }) {
+            cache.read_through = false;
+        }
+        cache.reads_on = self.payer_waiting() == 0;
         cache.after_full_pass(
             signature,
             front_row_id,
@@ -1190,6 +1242,13 @@ impl crate::refresher::harness_drain::HarnessSource for OpenCodeSource {
 
     fn source_key(&self) -> &'static str {
         OPENCODE_SOURCE_KEY
+    }
+
+    fn has_unread_history(&self) -> bool {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .has_unread_history()
     }
 
     fn drain_for_health(
@@ -3059,10 +3118,13 @@ mod tests {
         let state = test_state();
         let source = OpenCodeSource::at(&path);
 
-        assert_eq!(
-            source.drain(&state, 100, &NEVER_STOP).unwrap().pass,
-            Some(OpenCodePass::Full)
-        );
+        // A first read takes several pages at 5,000 rows.
+        while !source.full_pass_reached_high_water() {
+            assert_eq!(
+                source.drain(&state, 100, &NEVER_STOP).unwrap().pass,
+                Some(OpenCodePass::Full)
+            );
+        }
         // The first tail read in a process reads the seed window.
         assert_eq!(
             source.drain(&state, 200, &NEVER_STOP).unwrap().pass,

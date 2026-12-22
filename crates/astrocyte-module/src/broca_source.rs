@@ -80,6 +80,8 @@ pub(crate) struct BrocaSource {
 
 #[derive(Default)]
 struct BrocaCache {
+    /// The last page ended below BROCA's newest fact.
+    behind: bool,
     connection: Option<Connection>,
     signature: Option<(Option<(u64, u64)>, u64)>,
 }
@@ -142,6 +144,7 @@ impl BrocaSource {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     cache.connection = None;
+                    cache.behind = false;
                     return Err(PullError::SourceAbsent);
                 }
                 Err(error) => {
@@ -191,6 +194,11 @@ impl BrocaSource {
         if result.is_err() || !read_io::retain_harness_connections() {
             cache.connection = None;
         }
+        // A read never goes back over consumed facts, so every fact beyond
+        // the page is one that was not read yet.
+        cache.behind = result
+            .as_ref()
+            .is_ok_and(|page: &ExportPage| page.cursor != page.high_water);
         result
     }
 }
@@ -202,6 +210,13 @@ impl SourceClient for BrocaSource {
 
     fn pull_fast(&self, since: Option<SourceCursor>, limit: u32) -> Result<ExportPage, PullError> {
         self.pull_in_lane(since, limit, false)
+    }
+
+    fn has_unread_history(&self) -> bool {
+        self.cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .behind
     }
 
     fn backfill_scope_stamps(&self, state: &super::SharedState) -> Result<(), PullError> {
@@ -894,9 +909,16 @@ pub(crate) mod tests {
         let mut seen = Vec::new();
         for now in [10, 20, 30] {
             let outcome = drain_once(&state, &broca, BROCA_SOURCE_KEY, 2, now).unwrap();
-            seen.push((outcome.events_recorded, outcome.consumed_ordinal));
+            seen.push((
+                outcome.events_recorded,
+                outcome.consumed_ordinal,
+                broca.has_unread_history(),
+            ));
         }
-        assert_eq!(seen, [(2, Some(2)), (2, Some(5)), (1, Some(9))]);
+        assert_eq!(
+            seen,
+            [(2, Some(2), true), (2, Some(5), true), (1, Some(9), false)]
+        );
         assert_eq!(count(&state, "usage_event"), 5);
         assert_eq!(
             runtime(&state),

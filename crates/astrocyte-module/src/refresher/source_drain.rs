@@ -315,12 +315,7 @@ pub(super) fn ingesting(
     ingest: &config::HarnessIngest,
     source_key: &str,
 ) -> bool {
-    let config_key = if source_key == opencode_v2_source::SOURCE_KEY {
-        opencode_source::OPENCODE_SOURCE_KEY
-    } else {
-        source_key
-    };
-    if ingest.ingests(config_key) {
+    if ingest.ingests(ingest_key(source_key)) {
         return true;
     }
     if let Err(error) = harness_drain::remove_runtime_row(state, source_key) {
@@ -330,18 +325,99 @@ pub(super) fn ingesting(
     false
 }
 
+/// The `harness_ingest` key that governs a source. One key covers both
+/// OpenCode generations.
+pub(super) fn ingest_key(source_key: &str) -> &str {
+    match source_key {
+        opencode_v2_source::SOURCE_KEY => opencode_source::OPENCODE_SOURCE_KEY,
+        key => key,
+    }
+}
+
+/// Drain one harness and record its health. Returns whether the drain
+/// committed what it read.
 pub(super) fn drain_harness(
     state: &SharedState,
     harness: &dyn harness_drain::HarnessSource,
     stop: &AtomicBool,
-) {
+) -> bool {
     let now_ms = current_time_ms();
     state.note_spend_drain_attempt(now_ms);
     finish_harness_drain(
         state,
         harness.source_key(),
         harness.drain_health_report(state, now_ms, stop),
-    );
+    )
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum ProducerDrain {
+    Healthy,
+    /// The page committed, but some of its deliveries were quarantined.
+    Quarantined,
+    /// Nothing was committed.
+    Failed,
+}
+
+/// Drain one page of a producer and record its health.
+pub(super) fn drain_producer(
+    state: &SharedState,
+    producer: &Producer,
+    limit: u32,
+) -> ProducerDrain {
+    match drain_once(
+        state,
+        producer.client.as_ref(),
+        &producer.source_key,
+        limit,
+        current_time_ms(),
+    ) {
+        Ok(outcome) if outcome.quarantined_redeliveries == 0 => {
+            state.clear_producer_degraded(&producer.source_key);
+            ProducerDrain::Healthy
+        }
+        // The page committed, but a stored event came back with a
+        // different payload; that is surfaced like any reader's quarantine.
+        Ok(outcome) => {
+            harness_drain::mark_drain_failed(
+                state,
+                &producer.source_key,
+                format!(
+                    "{} {} deliveries were quarantined",
+                    outcome.quarantined_redeliveries, producer.source_key
+                ),
+            );
+            ProducerDrain::Quarantined
+        }
+        // Shutdown interrupted the read: nothing was committed, and a stop
+        // is neither success nor failure, so health is left as it was.
+        Err(PullError::Stopped) => ProducerDrain::Failed,
+        Err(error) => {
+            let reason = format!("{error:?}");
+            state.mark_producer_degraded(&producer.source_key, reason.clone());
+            // A lineage-regression refusal must leave the durable producer row
+            // byte-for-byte unchanged. Other failures retain the cursor but
+            // expose unknown pending work durably, in a row created if the
+            // source had none, so a store that exists but cannot be read
+            // shows as a failed source rather than an absent one.
+            let degraded = if matches!(error, PullError::LineageRegressed { .. }) {
+                Ok(())
+            } else {
+                state.ordered_write(|tx| {
+                    harness_drain::ensure_runtime_row_in_tx(tx, &producer.source_key)
+                        .map_err(|error| error.to_string())?;
+                    tx.execute(
+                        "UPDATE source_runtime SET pending_unknown=1 WHERE source_key=?1",
+                        [&producer.source_key],
+                    )
+                    .map_err(|error| error.to_string())?;
+                    Ok(((), true))
+                })
+            };
+            log_producer_drain_failed(&producer.source_key, &reason, &degraded);
+            ProducerDrain::Failed
+        }
+    }
 }
 
 pub(super) fn drain_media_if_due(
@@ -378,7 +454,8 @@ fn finish_harness_drain(
     state: &SharedState,
     key: &str,
     result: Result<harness_drain::DrainHealth, SourceDrainError>,
-) {
+) -> bool {
+    let committed = result.is_ok();
     match result {
         Ok(report) => {
             let warn_reason = report.unreported.clone();
@@ -394,6 +471,7 @@ fn finish_harness_drain(
             harness_drain::mark_drain_failed(state, key, reason)
         }
     }
+    committed
 }
 
 #[cfg(test)]

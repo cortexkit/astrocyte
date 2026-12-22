@@ -18,7 +18,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 - **One bad record never stops a source.** It is set aside as evidence with its
   location and reason, and reading continues.
 - **No peer blocks startup or ends the process.** Work that needs a peer waits.
-- **Per-tick cost follows new work.** Readers tail what changed; whole-history
+- **Cost follows new work.** Readers tail what changed; whole-history
   checks run daily.
 
 ## Terms
@@ -89,16 +89,17 @@ transaction as the good calls and the cursor, and coverage counts them.
    `catalog.status`. Until then, pricing waits and calls stay queued.
 2. Drain every source that `harness_ingest` allows. An excluded source is not read
    and loses its `source_runtime` row, like an absent one.
-3. Read insula quota: commit queued quota events, and call `usage.get` when the
-   event stream cannot be trusted or the freshness horizon is near.
+3. Read insula quota: commit queued events, and call `usage.get` when the event
+   stream cannot be trusted or the freshness horizon is near.
 4. Price queued calls (`run_pricing_walk`), bounded per tick by time and count.
 5. Spend up to two seconds on the daily pricing-queue check.
 
-Then the loop rebuilds dirty summary hours for up to 1.5 seconds and runs the
-multiplier stage. Between full ticks it applies quota events every 250 ms and,
-every two seconds (`FAST_LANE_INTERVAL`), a fast lane: BROCA and the harness
-readers except Goose tail only what changed. Fast cycles commit nothing when
-idle and never count as a drain. A summary backlog keeps rebuilding between ticks.
+Then it rebuilds dirty summary hours for up to 1.5 seconds and runs the
+multiplier stage. Between ticks it applies quota events every 250 ms and runs a
+fast lane every two seconds: BROCA and the harness readers except Goose tail only
+what changed. Idle fast cycles commit nothing; none count as a drain. Summary
+backlogs, unread history and pricing that hit a limit continue between ticks,
+in short pieces with rests.
 
 The bus reader thread holds a local ckbus credential, opened with the launch secret
 already given to the daemon. It reads insula's per-account quota notices from

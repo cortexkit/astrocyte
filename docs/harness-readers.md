@@ -74,6 +74,27 @@ that thalamus-harness declared. Tests:
 or rolled back drains do not consume scheduled checks. Gemini JSON documents
 retain their separate hourly verification policy. Goose stays on full ticks.
 
+A full tick reads one page per SQLite store. A new store with a million calls
+needs hundreds of pages, so while a source knows of history it has not read once
+(`HarnessSource::has_unread_history`), the loop also drains it between ticks, one
+page at a time, through the same drain path as a tick (`refresher/first_read.rs`).
+After each piece it rests at least as long as the piece took, so reading uses at
+most half of one core, and the fast lane and quota events keep their turn. Sources
+with unread history take turns. A source whose drain failed waits for the next
+full tick. When nothing is unread, the loop only checks flags in memory. A piece is meant
+to last two seconds at most: OpenCode 1 reads 2,000 rows per page instead of
+10,000 while history is unread, and BROCA 2,000 facts per piece. Pricing takes
+turns with the sources while its last pass ended at a limit, one second at a time.
+
+Routine re-reads do not count as unread. For OpenCode 1 that is the hourly full
+pass once an earlier pass has reached the newest row in this process. For
+OpenCode 2 it is a sweep whose range the verified mark covers, or whose rows above
+the mark the tail has read. Without a mark a sweep always counts, because the
+stored cursor and open-row floor look the same in the middle of a sweep as at its
+end. So a store last read by a version without marks is swept between ticks once.
+Tests: `only_sweeps_that_reach_new_rows_count_as_unread_history`,
+`a_restart_in_the_middle_of_a_first_read_finishes_the_history_once`.
+
 Between full ticks, the refresher's single writer runs a fast lane every two
 seconds (`FAST_LANE_INTERVAL`). It reads OpenCode 1 and 2 rowid tails and BROCA's
 `export_facts` tail. Pi, Oh My Pi, Claude Code, Codex,
@@ -542,7 +563,8 @@ Rules that affect what is recorded:
 - Each folder's `opencode.db` is read with the OpenCode 1 and OpenCode 2
   readers described above and under the same event rules, so a call keeps
   producer `opencode` and OpenCode's message id. The folders are read on full
-  refresher ticks only, never in the fast lane; within those ticks each reader
+  refresher ticks and, while one holds unread history, between them, but never in
+  the fast lane; each reader
   chooses between tail reads and full passes by the same rules as for the
   user's store. Only
   `work_class` differs: it is the entry's `owner_principal`, verbatim, in

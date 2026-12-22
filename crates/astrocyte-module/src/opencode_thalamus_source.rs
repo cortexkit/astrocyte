@@ -5,8 +5,9 @@
 //!
 //! Each declared folder's `opencode.db` is read with the same OpenCode 1 and
 //! OpenCode 2 readers as the user's own store, each with its own durable
-//! cursor per folder. The folders are read on full refresher ticks only; the
-//! fast lane only rechecks queued payer joins. Calls keep producer `opencode` and OpenCode's message id,
+//! cursor per folder. The folders are read on full refresher ticks, and between
+//! them while one holds unread history; the fast lane only rechecks queued payer
+//! joins. Calls keep producer `opencode` and OpenCode's message id,
 //! and carry the listed session's declaring module as `work_class`.
 
 use std::collections::{HashMap, HashSet};
@@ -175,6 +176,9 @@ struct Cache {
     entries: Vec<Entry>,
     /// Readers by canonical folder path.
     folders: HashMap<PathBuf, Folder>,
+    /// The last pass read a store that holds more unread history. A store it
+    /// could not read, or no longer found, waits for the next full tick.
+    unread_history: bool,
     warned: HashSet<String>,
 }
 
@@ -248,6 +252,7 @@ impl OpenCodeThalamusSource {
             .as_ref()
             .map_err(|reason| SourceDrainError::Failed(reason.clone()))?;
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.unread_history = false;
         // Queued payloads survive a missing store or declaration until they
         // resolve. Neither an idle tail nor a missing file may drop a call.
         let mut payer_waiting = cache.drain_payer_waits(state, at, stop, DrainMode::Full)?;
@@ -387,6 +392,8 @@ impl OpenCodeThalamusSource {
                     multiplier_covered_through_ms: covered_through,
                     quarantined: count,
                 }) => {
+                    cache.unread_history |=
+                        reader.v1.has_unread_history() || reader.v2.has_unread_history();
                     complete &= recorded_all;
                     if unread {
                         multiplier_pending = true;
@@ -490,6 +497,13 @@ impl OpenCodeThalamusSource {
 impl HarnessSource for OpenCodeThalamusSource {
     fn source_key(&self) -> &'static str {
         SOURCE_KEY
+    }
+
+    fn has_unread_history(&self) -> bool {
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unread_history
     }
 
     // Fast ticks resolve only cached payloads, without reading roots or stores.

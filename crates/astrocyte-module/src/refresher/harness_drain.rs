@@ -186,6 +186,12 @@ pub(crate) trait HarnessSource: Send + Sync {
     /// The `source_runtime` key and the ledger's `producer`.
     fn source_key(&self) -> &'static str;
 
+    /// Recorded history this source knows of but has not read once. Routine
+    /// re-checks of history that was already read don't count.
+    fn has_unread_history(&self) -> bool {
+        false
+    }
+
     /// Drain the store and commit what was read. `Ok(None)` is a healthy
     /// drain; `Ok(Some(reason))` committed but saw something that must
     /// be surfaced (a quarantine, usage it could not ingest).

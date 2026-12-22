@@ -96,6 +96,9 @@ struct Cache {
     /// A tail read saw a different first message; only a sweep can revalidate positions.
     front_unverified: bool,
     tail: Option<i64>,
+    /// The last read saw rowids above everything the sweep and the tail have
+    /// read.
+    tail_behind: bool,
     tail_replay_target: Option<i64>,
     tail_start: Option<i64>,
     tail_anchors: Vec<SweepMark<String>>,
@@ -116,6 +119,7 @@ impl Cache {
     fn clear_tail(&mut self) {
         self.reader = None;
         self.tail = None;
+        self.tail_behind = false;
         self.tail_replay_target = None;
         self.tail_start = None;
         self.tail_anchors.clear();
@@ -137,6 +141,31 @@ impl Cache {
             }
             self.tail_anchors.push(anchor.clone());
         }
+    }
+
+    /// Whether the store holds rows no read has reached yet.
+    ///
+    /// A completed sweep stores a verified mark, and every later sweep walks
+    /// the history below that mark again. That walk is routine, however many
+    /// pages it takes. Rows above the mark are new, unless the tail has already
+    /// read on from the mark to the end of the sweep's range.
+    ///
+    /// Without a mark no sweep is known to have finished. The stored cursor
+    /// and open-row floor cannot replace it: both are also written in the
+    /// middle of a sweep, so they look the same when later rows are unread.
+    /// Such a store counts as unread until its next completed sweep stores a
+    /// mark. This also covers a store last read by a version without marks.
+    fn has_unread_history(&self) -> bool {
+        let Some(sweep) = &self.full_progress else {
+            return self.tail_behind;
+        };
+        let Some(verified) = self.verified_rowid() else {
+            return true;
+        };
+        let end = sweep.sweeps_through_rowid();
+        let tail_read_on = self.tail_start.is_some_and(|start| start <= verified)
+            && self.tail.is_some_and(|tail| tail >= end);
+        self.tail_behind || (end > verified && !tail_read_on)
     }
 
     fn evicted_since(&self, sweep_start: Option<i64>) -> bool {
@@ -234,9 +263,10 @@ impl OpenCodeV2Source {
     }
 
     /// A reader of a store another module declared, at `database`, keeping
-    /// its cursor at `home`. Its source drains it on full refresher ticks only,
-    /// never in the fast lane. Within those ticks it chooses between tail reads
-    /// and full passes by the same rules as the user's store.
+    /// its cursor at `home`. Its source drains it on full refresher ticks, and
+    /// between them while history is unread, but never in the fast lane. It
+    /// chooses between tail reads and full passes by the same rules as the
+    /// user's store.
     pub(crate) fn declared(database: PathBuf, home: CursorHome) -> Self {
         Self {
             root: Ok(database),
@@ -719,6 +749,11 @@ impl OpenCodeV2Source {
             if cache.front != page.front_id && !page.front_pruned {
                 cache.clear_tail();
             }
+            // A sweep reads up to the newest rowid at its start. Only a tail
+            // can say whether it has read the rows added since.
+            if page.continuation.is_none() && cache.tail.is_none() {
+                cache.tail_behind = page.through_rowid < page.max_rowid;
+            }
             cache.front.clone_from(&page.front_id);
             cache.front_unverified = false;
             cache.full_progress = page.continuation;
@@ -733,6 +768,7 @@ impl OpenCodeV2Source {
                 cache.last_sweep_start = page.swept_from_ms;
             }
         } else {
+            cache.tail_behind = page.through_rowid < page.max_rowid;
             cache.advance_tail(page.start_rowid, page.through_rowid, page.tail_recent);
             cache.tail_replay_target = page.tail_replay_target;
             // The tail checked every pending message id even if the bounded
@@ -806,6 +842,12 @@ impl OpenCodeV2Source {
 impl HarnessSource for OpenCodeV2Source {
     fn source_key(&self) -> &'static str {
         SOURCE_KEY
+    }
+    fn has_unread_history(&self) -> bool {
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_unread_history()
     }
     fn drain_fast(
         &self,

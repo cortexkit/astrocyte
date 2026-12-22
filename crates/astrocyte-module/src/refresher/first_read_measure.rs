@@ -1,0 +1,140 @@
+//! Measures how long the refresher loop needs to read two large new OpenCode
+//! stores. OpenCode names no sign-in, so its calls have no known charge basis
+//! and leave the pricing queue without a price. Run on request:
+//! `cargo test --release --workspace first_read_measurement -- --ignored --nocapture`.
+
+use super::*;
+use rusqlite::Connection;
+use std::cell::Cell;
+
+const ROWS: i64 = 300_000;
+/// Three calls a minute: 300,000 calls span about ten weeks.
+const STEP_MS: i64 = 20_000;
+
+fn opencode_1(path: &std::path::Path, first_ms: i64) {
+    let store = Connection::open(path).unwrap();
+    store
+        .execute_batch(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL,
+                 tokens_output INTEGER NOT NULL, time_created INTEGER);",
+        )
+        .unwrap();
+    store
+        .execute(
+            "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x+1<?1)
+             INSERT INTO message SELECT 'one-'||x,'session-'||(x/200),?2+x*?3,?2+x*?3+1,
+               json_object('role','assistant','agent','build','modelID','claude-sonnet-4',
+                 'providerID','anthropic','path',json_object('root','/work'),
+                 'time',json_object('created',?2+x*?3,'completed',?2+x*?3+1),'finish','stop',
+                 'tokens',json_object('input',3,'output',13+x%7,'reasoning',17,
+                   'cache',json_object('read',5,'write',7))) FROM n",
+            params![ROWS, first_ms, STEP_MS],
+        )
+        .unwrap();
+}
+
+fn opencode_2(path: &std::path::Path, first_ms: i64) {
+    let store = Connection::open(path).unwrap();
+    store
+        .execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, path TEXT);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                 type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+                 time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+    store
+        .execute(
+            "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x+1<?1)
+             INSERT INTO session_message SELECT 'two-'||x,'session-'||(x/200),'assistant',x,
+               ?2+x*?3,?2+x*?3+1,
+               json_object('type','assistant','agent','build',
+                 'model',json_object('providerID','anthropic','id','claude-sonnet-4'),
+                 'time',json_object('created',?2+x*?3,'completed',?2+x*?3+1),'finish','stop',
+                 'tokens',json_object('input',3,'output',13+x%7,'reasoning',17,
+                   'cache',json_object('read',5,'write',7))) FROM n",
+            params![ROWS, first_ms, STEP_MS],
+        )
+        .unwrap();
+}
+
+#[test]
+#[ignore = "measures the first read of two 300,000-row stores; run in release mode"]
+fn first_read_measurement() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = Arc::new(crate::state::leased_test_state(&temp));
+    let first_ms = current_time_ms() - (ROWS + 1_000) * STEP_MS;
+    let (one, two) = (temp.path().join("one.db"), temp.path().join("two.db"));
+    opencode_1(&one, first_ms);
+    opencode_2(&two, first_ms);
+    let last_ms = first_ms + (ROWS - 1) * STEP_MS + 1;
+
+    // Work is charged its real time. A pause only moves the clock.
+    let started = std::time::Instant::now();
+    let paused = Cell::new(Duration::ZERO);
+    let elapsed = || started.elapsed() + paused.get();
+    let stop = Arc::new(AtomicBool::new(false));
+    let read_at = Cell::new(None);
+    run_loop_full_with_clock(
+        Arc::clone(&state),
+        Vec::new(),
+        FileSources {
+            opencode: Some(Arc::new(opencode_source::OpenCodeSource::at(&one))),
+            harnesses: vec![Arc::new(opencode_v2_source::OpenCodeV2Source::at(&two))],
+            ..FileSources::default()
+        },
+        None,
+        None,
+        MultiplierStage::new(None),
+        30,
+        Arc::clone(&stop),
+        elapsed,
+        |rest| {
+            paused.set(paused.get() + rest);
+            let (read, queued) = state
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT (SELECT COUNT(*) FROM source_runtime
+                                 WHERE (source_key='opencode' AND consumed_ordinal>=?1)
+                                    OR (source_key='opencode-v2' AND sweep_mark_rowid>=?2))=2,
+                                EXISTS(SELECT 1 FROM pricing_pending)",
+                        params![last_ms, ROWS],
+                        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            if read && read_at.get().is_none() {
+                read_at.set(Some((state.interval_waits_for_test(), elapsed())));
+            }
+            if read && !queued {
+                stop.store(true, Ordering::Relaxed);
+            }
+            assert!(
+                paused.get() < Duration::from_secs(48 * 60 * 60),
+                "the first read did not finish"
+            );
+        },
+    );
+    let (read_ticks, read_time) = read_at.get().unwrap();
+    println!(
+        "{} rows: read after {read_ticks} ticks and {read_time:.1?}; pricing queue empty after {} ticks and {:.1?} ({:.1?} of work)",
+        2 * ROWS,
+        state.interval_waits_for_test(),
+        elapsed(),
+        started.elapsed(),
+    );
+    let (recorded, distinct): (i64, i64) = state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*),COUNT(DISTINCT producer_ref) FROM usage_event",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!((recorded, distinct), (2 * ROWS, 2 * ROWS));
+}

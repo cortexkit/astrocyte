@@ -1277,3 +1277,49 @@ fn opencode_payer_join_empty_fast_pass_never_starts_transaction_or_opens_files()
         assert_eq!(crate::state::transaction_commits_for_test(), before);
     }
 }
+
+/// A declared store's unread history is read on between ticks only while a
+/// drain can get further: not while a call holds the cursor for its billing
+/// record, and not once the store is gone.
+#[test]
+fn declared_stores_report_unread_history_only_while_they_can_read_on() {
+    // Three pages of a first read in either layout.
+    const ROWS: usize = 6_000;
+    for layout in LAYOUTS {
+        let f = Fixture::new();
+        fill(&f.database(ONE), layout, ROWS, T0);
+        f.call(TWO, layout, "small", true, T0);
+        f.declare(vec![f.entry(ONE, false), f.entry(TWO, false)]);
+        f.tick(T0);
+        assert!(f.source.has_unread_history(), "{layout:?}");
+        let mut ticks = 1;
+        while f.source.has_unread_history() {
+            f.tick(T0 + ticks);
+            ticks += 1;
+            assert!(ticks < 20, "{layout:?} never finished");
+        }
+        assert!(ticks > 2, "{layout:?}");
+
+        let f = Fixture::new();
+        fill(&f.database(ONE), layout, ROWS, T0);
+        f.declare(vec![f.entry(ONE, false)]);
+        f.tick(T0);
+        assert!(f.source.has_unread_history(), "{layout:?}");
+        fs::remove_file(f.database(ONE)).unwrap();
+        f.tick(T0 + 1);
+        assert!(!f.source.has_unread_history(), "{layout:?}");
+    }
+
+    // OpenCode 1 repeats a page while its cursor is held. OpenCode 2 keeps its
+    // place in memory and reads on.
+    let f = Fixture::new();
+    f.manage_payer_session();
+    f.payer_call(Layout::V1, "waiting", true, CREATED);
+    fill(&f.database(ONE), Layout::V1, ROWS, T0);
+    f.declare(vec![f.entry(ONE, false)]);
+    f.tick(T0);
+    assert!(!f.source.has_unread_history());
+    f.payer_row("waiting", "metered_api");
+    f.tick(T0 + 1);
+    assert!(f.source.has_unread_history());
+}
