@@ -463,7 +463,7 @@
    "provider_id": "openai",
    "provider_name": "OpenAI",
    "quota_value": {
-    "refusal_reason": "No account on this plan in the measurement window, per astrocyte spend.multiplier.report read 2026-12-06.",
+    "refusal_reason": "Not measured yet.",
     "review_by_ms": 1799107200000,
     "state": "not_established"
    },
@@ -516,7 +516,7 @@
    "provider_id": "openai",
    "provider_name": "OpenAI",
    "quota_value": {
-    "refusal_reason": "Since 2026-11-26 the Codex reading has no stated model scope, so astrocyte measures no pool for this plan. The earlier 20.7x reading was saturated and unstable. Source: astrocyte spend.multiplier.report, read 2026-12-06.",
+    "refusal_reason": "Not measured yet.",
     "review_by_ms": 1799107200000,
     "state": "not_established"
    },
@@ -559,8 +559,8 @@
    "provider_name": "OpenAI",
    "quota_value": {
     "as_of_ms": 1797552000000,
-    "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. Two Pro 200 accounts, Codex weekly ('primary') window, pool scope all. Each daily row covers the trailing 7 days. The routing-eligible days 2026-12-13, 14, 16, 17 and 18 read 22.7, 29.2, 44.0, 44.3 and 51.2. Excluded: 12-15 (unstable estimate) and 12-19 (saturation). From 2026-12-14 most usage moved to gpt-6.3-astra (catalog list price $8/$40/$0.40 per M), about four times gpt-6.2-sol's list price, so the figure follows the week's model mix: a Sol-heavy week read about 22-25.",
-    "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+    "basis": "List-price value of the tokens used, divided by the fee share of the weekly allowance they consumed (monthly price x 7/30). Measured by CortexKit's spending tracker over trailing 7-day periods, leaving out days when the allowance ran out or the estimate was unstable. The value depends on the mix of models.",
+    "established_by": "CortexKit spending tracker",
     "high": {
      "exponent": 1,
      "units": 512
@@ -570,9 +570,9 @@
      "units": 227
     },
     "review_by_ms": 1798329600000,
-    "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-12-20",
+    "source_ref": "CortexKit spending tracker, plan value report",
     "state": "measured",
-    "token_mix": "Agentic coding through Codex, mostly gpt-6.3-astra from 2026-12-14."
+    "token_mix": "Agentic coding."
    },
    "review_by_ms": 1804291200000,
    "service_tiers": {
@@ -613,8 +613,8 @@
    "provider_name": "OpenAI",
    "quota_value": {
     "as_of_ms": 1797638400000,
-    "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. Two Pro 500 accounts, all-models pool. Each daily row covers the trailing 7 days. The routing-eligible days 2026-12-15 through 12-19 read 52.1, 54.0, 59.9, 60.1 and 59.7. Excluded: 12-13 and 12-14 (unstable estimate). From 2026-12-14 most usage moved to gpt-6.3-astra (catalog list price $8/$40/$0.40 per M), about four times gpt-6.2-sol's list price, so the figure follows the week's model mix: a Sol-heavy week read about 22-25.",
-    "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+    "basis": "List-price value of the tokens used, divided by the fee share of the weekly allowance they consumed (monthly price x 7/30). Measured by CortexKit's spending tracker over trailing 7-day periods, leaving out days when the allowance ran out or the estimate was unstable. The value depends on the mix of models.",
+    "established_by": "CortexKit spending tracker",
     "high": {
      "exponent": 1,
      "units": 601
@@ -624,9 +624,9 @@
      "units": 521
     },
     "review_by_ms": 1798329600000,
-    "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-12-20",
+    "source_ref": "CortexKit spending tracker, plan value report",
     "state": "measured",
-    "token_mix": "Codex usage in the all-models pool, mostly gpt-6.3-astra from 2026-12-14."
+    "token_mix": "Agentic coding."
    },
    "review_by_ms": 1804291200000,
    "service_tiers": {

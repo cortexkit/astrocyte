@@ -137,3 +137,7 @@ are retried hourly. The vault-reconcile consequences are established by
 reading these existing branches, not by changing or bypassing the decoder.
 The restage removed the incompatible Allegro `service_tiers` entry upstream;
 no astrocyte production code or decoding policy was changed.
+
+On 22 December 2026 the evidence texts of the measured plan values were
+shortened with the Model Catalog's own script. Values, keys, dates and
+formatting are as captured; `SHA256SUMS` pins the shortened files.

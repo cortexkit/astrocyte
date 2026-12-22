@@ -8,3 +8,7 @@ These are complete response objects rendered by the actual route against a fixtu
 - `synthetic-before-transition.json`: the same request one millisecond earlier. ChatGPT Plus is `metered_api` in this synthetic era. Neither timeline shows the successor or gives the older entry an `until_ms` yet.
 
 From the repository root, regenerate with `CHARGE_BASIS_SAMPLE_DIR="$PWD/.cortexkit/internal-docs/research/charge-basis-samples" cargo test --locked -p fusiform-module --test it golden_payload::write_charge_basis_samples -- --ignored`, then hash the four JSON files as listed in `SHA256SUMS`.
+
+On 22 December 2026 the evidence texts of the measured plan values were
+shortened with the Model Catalog's own script. Values, keys, dates and
+formatting are as captured; `SHA256SUMS` pins the shortened files.

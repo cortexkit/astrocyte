@@ -51,7 +51,7 @@
       "provider_id": "openai",
       "provider_name": "OpenAI",
       "quota_value": {
-        "refusal_reason": "No account on this plan in the measurement window, per astrocyte spend.multiplier.report read 2026-12-06.",
+        "refusal_reason": "Not measured yet.",
         "review_by_ms": 1799107200000,
         "state": "not_established"
       },
@@ -103,7 +103,7 @@
       "provider_id": "openai",
       "provider_name": "OpenAI",
       "quota_value": {
-        "refusal_reason": "Since 2026-11-26 the Codex reading has no stated model scope, so astrocyte measures no pool for this plan. The earlier 20.7x reading was saturated and unstable. Source: astrocyte spend.multiplier.report, read 2026-12-06.",
+        "refusal_reason": "Not measured yet.",
         "review_by_ms": 1799107200000,
         "state": "not_established"
       },
@@ -145,8 +145,8 @@
       "provider_name": "OpenAI",
       "quota_value": {
         "as_of_ms": 1797120000000,
-        "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. One Pro 200 account, Codex weekly ('primary') window, pool scope all. Each daily row covers the trailing 7 days. The routing-eligible days 2026-12-08 through 12-13 read 25.5, 25.6, 24.3, 21.8, 22.4 and 22.7 (clean-hours share 0.49-0.60). Excluded: 12-02 through 12-07 were saturated 36-45% of the time. The earlier 30.1-33.5x came from 11-29 to 12-01; the multiplier has drifted down.",
-        "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+        "basis": "List-price value of the tokens used, divided by the fee share of the weekly allowance they consumed (monthly price x 7/30). Measured by CortexKit's spending tracker over trailing 7-day periods, leaving out days when the allowance ran out or the estimate was unstable. The value depends on the mix of models.",
+        "established_by": "CortexKit spending tracker",
         "high": {
           "exponent": 1,
           "units": 256
@@ -156,7 +156,7 @@
           "units": 218
         },
         "review_by_ms": 1797724800000,
-        "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-12-13",
+        "source_ref": "CortexKit spending tracker, plan value report",
         "state": "measured",
         "token_mix": "Agentic coding through Codex; the mix was not restated in this read."
       },
@@ -198,8 +198,8 @@
       "provider_name": "OpenAI",
       "quota_value": {
         "as_of_ms": 1797120000000,
-        "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. One Pro 500 account, all-models pool. Each daily row covers the trailing 7 days. The routing-eligible days 2026-11-30 through 2026-12-12 ranged from 23.9 to 26.2 (clean share 0.14-0.24, saturated share 0-0.07). The partial day 12-13 is excluded.",
-        "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+        "basis": "List-price value of the tokens used, divided by the fee share of the weekly allowance they consumed (monthly price x 7/30). Measured by CortexKit's spending tracker over trailing 7-day periods, leaving out days when the allowance ran out or the estimate was unstable. The value depends on the mix of models.",
+        "established_by": "CortexKit spending tracker",
         "high": {
           "exponent": 1,
           "units": 262
@@ -209,9 +209,9 @@
           "units": 239
         },
         "review_by_ms": 1797724800000,
-        "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-12-13",
+        "source_ref": "CortexKit spending tracker, plan value report",
         "state": "measured",
-        "token_mix": "Codex usage in the all-models pool; the mix was not restated in this read."
+        "token_mix": "Agentic coding."
       },
       "review_by_ms": 1804291200000,
       "service_tiers": {

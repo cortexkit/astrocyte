@@ -85,7 +85,7 @@ fn vault_since_vector_records_subscription_start_not_observation() {
     assert_eq!(
         recorded,
         vec![
-            ("antigravity:google:ufuk".into(), 1_789_084_800_000),
+            ("antigravity:google:example".into(), 1_789_084_800_000),
             ("chatgpt:openai:gmail".into(), 1_794_096_000_000),
         ]
     );

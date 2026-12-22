@@ -98,7 +98,7 @@ fn plan_prices_from_fusiform_90a0531_decode_and_price_every_plan() {
         include_bytes!("../../test-vectors/fusiform-90a0531/plan-prices-every-curated-row.json");
     assert_eq!(
         hex::encode(Sha256::digest(bytes)),
-        "f18fc68554a0a98a4be2104938cdd15795081ecb1f463831f982b75d62b9dc5c"
+        "259c197a4fe2f0240da407aa65c737a2b6a0af90e8a7b72bb3ad9fdc64850a1c"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let response: PlanPricesResponse = serde_json::from_value(fixture["response"].clone()).unwrap();

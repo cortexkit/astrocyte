@@ -12,3 +12,7 @@ byte from Model Catalog's reader samples. Rows carry two new optional members:
 
 Astrocyte prices plans by key and never reads these names. The test only
 proves that its pinned `fusiform-protocol` still decodes the whole reply.
+
+On 22 December 2026 the evidence texts of the measured plan values were
+shortened with the Model Catalog's own script. Values, keys, dates and
+formatting are as captured; `SHA256SUMS` pins the shortened files.

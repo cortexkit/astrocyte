@@ -12,7 +12,7 @@
       },
       "provider_id": "openai",
       "quota_value": {
-        "refusal_reason": "No Plus account is measured.",
+        "refusal_reason": "Not measured yet.",
         "review_by_ms": 1797552000000,
         "state": "not_established"
       },
@@ -62,7 +62,7 @@
       },
       "provider_id": "openai",
       "quota_value": {
-        "refusal_reason": "Pro 100 is unmeasured: the one account possibly on it is not configured in astrocyte and its tier is unconfirmed.",
+        "refusal_reason": "Not measured yet.",
         "review_by_ms": 1797552000000,
         "state": "not_established"
       },
@@ -103,8 +103,8 @@
       "provider_id": "openai",
       "quota_value": {
         "as_of_ms": 1795996800000,
-        "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. One Pro 200 account, Codex weekly ('primary') window, pool scope all. Newest daily row per day, each covering the trailing 7 days. The routing-eligible days 2026-11-27, 11-29 and 11-30 (partial) read 33.5, 30.4 and 30.1. Excluded: 11-25 and 11-26 (source backlog) and 11-28 (too few clean hours). The value rose from about 22x a week earlier, so the review date is short.",
-        "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+        "basis": "List-price value of the tokens used, divided by the fee share of the weekly allowance they consumed (monthly price x 7/30). Measured by CortexKit's spending tracker over trailing 7-day periods, leaving out days when the allowance ran out or the estimate was unstable. The value depends on the mix of models.",
+        "established_by": "CortexKit spending tracker",
         "high": {
           "exponent": 1,
           "units": 335
@@ -114,7 +114,7 @@
           "units": 301
         },
         "review_by_ms": 1796601600000,
-        "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-11-30",
+        "source_ref": "CortexKit spending tracker, plan value report",
         "state": "measured",
         "token_mix": "Agentic coding through Codex; the mix was not restated in this read."
       },
@@ -154,7 +154,7 @@
       },
       "provider_id": "openai",
       "quota_value": {
-        "refusal_reason": "No Pro 500 account is measured.",
+        "refusal_reason": "Not measured yet.",
         "review_by_ms": 1797552000000,
         "state": "not_established"
       },

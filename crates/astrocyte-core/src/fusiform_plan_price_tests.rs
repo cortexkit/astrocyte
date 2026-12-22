@@ -27,7 +27,7 @@ fn fusiform_071_curated_plan_prices_keep_allegro_fee_without_credit_rate() {
         include_bytes!("../test-vectors/fusiform-protocol-0.71.0/plan-prices.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(PAYLOAD)),
-        "01279f714bdb3c5cd934719c6bfc31fd40aeece0326923da43b945f524e32dbc"
+        "6e46f10cdf2953dedd8ca192e7fdb6cb72b1be9ac40148e56d04d985195f7c70"
     );
 
     struct CapturedPlanPrices;
@@ -131,7 +131,7 @@ fn fusiform_090_plan_prices_decode_with_and_without_model_speed_tiers() {
             include_bytes!(
                 "../test-vectors/fusiform-protocol-0.90.0/plan-prices-before-model-speed-tiers.json"
             ),
-            "bd52ba9b25920ecfd3c7a4585405015f0e6c525f8c934a2c7644750348595ceb",
+            "92906b75dd0a3ff2597c51b7d0183fae0d64f0ce4850aca35f79567c60138cb4",
             5,
             0,
         ),
@@ -139,7 +139,7 @@ fn fusiform_090_plan_prices_decode_with_and_without_model_speed_tiers() {
             include_bytes!(
                 "../test-vectors/fusiform-protocol-0.90.0/plan-prices-current-model-speed-tiers.json"
             ),
-            "a70d57185fe452dcf5e7a952078a01f1648dc6dcf608ff3125244f0bc098841d",
+            "ddfebfcd66f593d1a63fd40ca35c659389ce2d63fae72840360b64833cbd35b6",
             5,
             0,
         ),
@@ -147,7 +147,7 @@ fn fusiform_090_plan_prices_decode_with_and_without_model_speed_tiers() {
             include_bytes!(
                 "../test-vectors/fusiform-protocol-0.90.0/plan-prices-pro-200-sol-ultrafast.json"
             ),
-            "6b842ed4b2fa1a7d55eed52fb1879b879ab18bd6be7395cdfc19e0f2f70368fc",
+            "ed7a217cb3897c3336d12ce8ba6a5da55cbbac77e77f6174f765c51ac1158dc6",
             5,
             0,
         ),
@@ -155,7 +155,7 @@ fn fusiform_090_plan_prices_decode_with_and_without_model_speed_tiers() {
             include_bytes!(
                 "../test-vectors/fusiform-protocol-0.90.0/plan-prices-every-curated-row.json"
             ),
-            "8d0d05e2ef6159a599e09d6f0268a3db1ee87e7a68cab5e97b0221d7d5e738fc",
+            "9276e58ccf9ebbaeb157f05941c76714294930f35d42d09b78321dde00420932",
             14,
             8,
         ),
@@ -179,13 +179,13 @@ fn fusiform_plan_prices_with_plan_names_decode() {
     const CASES: [(&[u8], &str, usize, usize); 2] = [
         (
             include_bytes!("../test-vectors/fusiform-plan-names-1203/all-providers.json"),
-            "6c31b37a15d7e2bff4be40449ee494f305d7b75d7ece4f474b45bb76c790be88",
+            "340791dff7bf898670b089fbce7e70601a7ef26ad9b360b9b0e7445d73f3e007",
             14,
             7,
         ),
         (
             include_bytes!("../test-vectors/fusiform-plan-names-1203/anthropic.json"),
-            "c66fbb9d26739f31e773fec6172be4d08a3e7e1bdec3392d47ebcf3f63c7fd4b",
+            "6167ec2685389604f48da56c7fbe98f29489e32a885d6ebc45cc72bd4fa96f7b",
             3,
             1,
         ),
@@ -241,7 +241,7 @@ fn fusiform_charge_basis_replies_preserve_multiplier_and_vault_plan_reads() {
     const CHECKSUMS: &str = include_str!("../test-vectors/fusiform-charge-basis-v1/SHA256SUMS");
     assert_eq!(
         format!("{:x}", Sha256::digest(CHECKSUMS)),
-        "86d1f9f2c9b3519626204a1c3e380e5ca4574d22898411156d8c7cdbab917ff2"
+        "e904b14ddf41f3ad96c022d9a530552396bc9c5c7fd0acf11c567611a71db465"
     );
     let checksums: BTreeMap<_, _> = CHECKSUMS
         .lines()
@@ -441,7 +441,7 @@ fn fusiform_charge_basis_v2_samples_preserve_plan_timelines() {
     ];
     assert_eq!(
         format!("{:x}", Sha256::digest(CHECKSUMS)),
-        "cc3a4fcb5fd5ad60ba505fd91150d27e5cb33f102c984dd41f58235cf406f42f"
+        "7b62401e70ae12cf26f269a9ed5f4f28727b69b107e6b7c769aceab4ad7ed847"
     );
     assert_eq!(CHECKSUMS.lines().count(), CASES.len());
     for (name, payload, expected_basis) in CASES {

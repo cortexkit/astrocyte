@@ -12,7 +12,7 @@
           },
           "provider_id": "anthropic",
           "quota_value": {
-            "refusal_reason": "Not measurable since 2026-10-27. Most Claude calls are recorded without their account, so a call can be valued only in hours when every pooled account's quota counter is unsaturated, and no day since then has passed that check. The earlier 57.4-60.8x reading came from a method that also counted saturated hours and could read up to 2x low, so it is withdrawn rather than kept.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1796774400000,
             "state": "not_established"
           },
@@ -32,7 +32,7 @@
           },
           "provider_id": "anthropic",
           "quota_value": {
-            "refusal_reason": "No Max 5x account is held, so astrocyte has measured none; the operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -52,7 +52,7 @@
           },
           "provider_id": "anthropic",
           "quota_value": {
-            "refusal_reason": "No Pro account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -72,7 +72,7 @@
           },
           "provider_id": "google",
           "quota_value": {
-            "refusal_reason": "No AI Ultra 5x account is measured yet; astrocyte has no Antigravity multiplier readings. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1798070400000,
             "state": "not_established"
           },
@@ -92,7 +92,7 @@
           },
           "provider_id": "kimi-code-plan-global",
           "quota_value": {
-            "refusal_reason": "No Kimi Code account is measured yet; astrocyte has no Kimi readings. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1798329600000,
             "state": "not_established"
           },
@@ -128,7 +128,7 @@
           },
           "provider_id": "meta",
           "quota_value": {
-            "refusal_reason": "No Muse Code account is measured yet; the operator's login is new and astrocyte has no Meta readings. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797033600000,
             "state": "not_established"
           },
@@ -148,7 +148,7 @@
           },
           "provider_id": "ollama-cloud",
           "quota_value": {
-            "refusal_reason": "A free plan has no fee to value usage against, and no Ollama Cloud account is measured. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1799798400000,
             "state": "not_established"
           },
@@ -168,7 +168,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "No Plus account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -218,7 +218,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "Pro 100 is unmeasured: the one account possibly on it is not configured in astrocyte and its tier is unconfirmed.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -259,8 +259,8 @@
           "provider_id": "openai",
           "quota_value": {
             "as_of_ms": 1793491200000,
-            "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. Codex weekly ('primary') window, two Pro 200 accounts pooled; the Pro 100 account is measured separately and is not included. Daily rows 2026-10-27..11-01, each covering the trailing 7 days: the six days that pass astrocyte's routing-eligibility checks. Rows from 11-02 on are excluded, because both quota counters sat at 100% for 36-69% of the time, and a saturated counter hides real usage. Reads 1-2% high, because usage between the last reading and a reset is lost.",
-            "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+            "basis": "List-price value of the tokens used, divided by the fee share of the weekly allowance they consumed (monthly price x 7/30). Measured by CortexKit's spending tracker over trailing 7-day periods, leaving out days when the allowance ran out or the estimate was unstable. The value depends on the mix of models.",
+            "established_by": "CortexKit spending tracker",
             "high": {
               "exponent": 1,
               "units": 220
@@ -270,9 +270,9 @@
               "units": 215
             },
             "review_by_ms": 1796083200000,
-            "source_ref": "astrocyte daily multiplier rows marked routing_eligible, read 2026-11-09",
+            "source_ref": "CortexKit spending tracker, plan value report",
             "state": "measured",
-            "token_mix": "Agentic coding, 95.3-95.9% cache read, 3.5-4.3% input, 0.5-0.6% output including reasoning."
+            "token_mix": "Agentic coding."
           },
           "review_by_ms": 1797552000000,
           "service_tiers": {
@@ -310,7 +310,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "No Pro 500 account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -361,7 +361,7 @@
           },
           "provider_id": "opencode-go",
           "quota_value": {
-            "refusal_reason": "No OpenCode Go account is measured yet; astrocyte has no Go readings. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797811200000,
             "state": "not_established"
           },

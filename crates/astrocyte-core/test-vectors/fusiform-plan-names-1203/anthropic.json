@@ -13,7 +13,7 @@
       },
       "quota_value": {
         "state": "not_established",
-        "refusal_reason": "Not measurable since 2026-10-27. Most Claude calls are recorded without their account, so a call can be valued only in hours when every pooled account's quota counter is unsaturated, and no day since then has passed that check. The earlier 57.4-60.8x reading came from a method that also counted saturated hours and could read up to 2x low, so it is withdrawn rather than kept.",
+        "refusal_reason": "Not measured yet.",
         "review_by_ms": 1796774400000
       },
       "boundary_at_ms": 1789689600000,
@@ -35,7 +35,7 @@
       },
       "quota_value": {
         "state": "not_established",
-        "refusal_reason": "No Max 5x account is held, so astrocyte has measured none; the operator can state a figure.",
+        "refusal_reason": "Not measured yet.",
         "review_by_ms": 1797552000000
       },
       "boundary_at_ms": 1789689600000,
@@ -57,7 +57,7 @@
       },
       "quota_value": {
         "state": "not_established",
-        "refusal_reason": "No Pro account is measured.",
+        "refusal_reason": "Not measured yet.",
         "review_by_ms": 1797552000000
       },
       "boundary_at_ms": 1789689600000,
