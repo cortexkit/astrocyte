@@ -253,6 +253,124 @@ mod tests {
     }
 
     #[test]
+    fn v2_remount_restarts_a_paginated_sweep_only_if_it_used_the_rejected_cursor() {
+        use crate::sessions::opencode_v2::{
+            read_page_with_lineage, FullPageRequest, FullProgress, SessionPolicy, SweepLineage,
+        };
+
+        let (_temp, path, connection) = database();
+        connection
+            .execute_batch(
+                "CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+                 CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                     type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+                     time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+            )
+            .unwrap();
+        for (rowid, id, updated) in [
+            (1, "older-first", 10),
+            (2, "older-second", 20),
+            (3, "saved-floor", 30),
+            (4, "newer-first", 40),
+            (5, "newer-second", 50),
+        ] {
+            let data = serde_json::json!({
+                "time": {"created": updated, "completed": updated},
+                "model": {"providerID": "anthropic", "id": "claude-sonnet-4"},
+                "tokens": {"output": 1},
+            });
+            connection
+                .execute(
+                    "INSERT INTO session_message(rowid,id,session_id,type,seq,time_created,time_updated,data)
+                     VALUES (?1,?2,'session','assistant',?1,?3,?3,?4)",
+                    rusqlite::params![rowid, id, updated, data.to_string()],
+                )
+                .unwrap();
+        }
+
+        let cursor = OpenCodeCursor {
+            lineage: "older-first".into(),
+            ordinal: 30,
+        };
+        // Simulate a delayed cursor commit by sending the same on-disk position
+        // on every page. Only the continuation and the read time change.
+        let read = |progress: Option<&FullProgress>, now| {
+            read_page_with_lineage(
+                &path,
+                &FullPageRequest {
+                    cursor: Some(&cursor),
+                    open_row_floor: Some(3),
+                    open_row_floor_id: Some("saved-floor"),
+                    cold_start: true,
+                    maintenance_through_rowid: None,
+                    progress,
+                    limit: 1,
+                },
+                SweepLineage {
+                    check_remount: true,
+                    ..SweepLineage::default()
+                },
+                now,
+                &NEVER_STOP,
+                &|_| SessionPolicy::default(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let first = read(None, 100);
+        assert_eq!(first.consumed, cursor.ordinal);
+        assert_eq!(first.messages[0].id, "saved-floor");
+        assert!(!first.rowids_invalidated);
+        let progress = first
+            .continuation
+            .expect("saved position starts a paginated sweep");
+
+        // Lose the floor anchor without changing the front message. A lineage
+        // change would discard the continuation even if the floor were ignored.
+        assert_eq!(
+            connection
+                .execute("DELETE FROM session_message WHERE id='saved-floor'", [])
+                .unwrap(),
+            1
+        );
+        let restarted = read(Some(&progress), 200);
+        assert_eq!(restarted.lineage, cursor.lineage);
+        assert_eq!(restarted.messages[0].id, "older-first");
+        assert!(restarted.rowids_invalidated);
+        assert!(restarted.continuation.is_some());
+
+        let mut replayed = restarted
+            .messages
+            .into_iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>();
+        let mut progress = restarted.continuation;
+        let mut swept_from = None;
+        for now in 201..=208 {
+            let Some(previous) = progress.as_ref() else {
+                break;
+            };
+            let page = read(Some(previous), now);
+            assert!(
+                !page.rowids_invalidated,
+                "replayed rowids are already fresh"
+            );
+            replayed.extend(page.messages.into_iter().map(|m| m.id));
+            swept_from = page.swept_from_ms;
+            progress = page.continuation;
+        }
+        assert!(
+            progress.is_none(),
+            "replay must finish even while the old cursor is still supplied"
+        );
+        assert_eq!(swept_from, Some(200));
+        assert_eq!(
+            replayed,
+            ["older-first", "older-second", "newer-first", "newer-second"]
+        );
+    }
+
+    #[test]
     fn v2_full_sweep_reads_a_call_finished_before_the_first_current_page() {
         use crate::sessions::opencode_v2::{
             read_page_continuing, FullPageRequest, FullProgress, SessionPolicy,
