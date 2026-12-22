@@ -29,6 +29,7 @@ use astrocyte_readers::sessions::omp::{
     try_parse_omp_file_resumable, OmpCall, OmpOutput, OmpParseCounts, OmpResumePoint,
 };
 
+use crate::refresher::harness_drain::read_batches::ReadPass;
 use crate::refresher::harness_drain::{
     derived_measurement, drain_jsonl, health_reason, verbatim_measurement, HarnessSource,
     JsonlDrainOutcome, JsonlRead, ResumeCache, SourceRoot as OmpRoot,
@@ -44,6 +45,7 @@ pub(crate) type OmpDrainOutcome = JsonlDrainOutcome<OmpParseCounts>;
 pub(crate) struct OmpSource {
     root: OmpRoot,
     cache: Mutex<ResumeCache<OmpResumePoint>>,
+    pub(crate) pass: ReadPass<OmpDrainOutcome>,
 }
 
 impl OmpSource {
@@ -66,6 +68,7 @@ impl OmpSource {
         Self {
             root,
             cache: Mutex::new(ResumeCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -90,6 +93,7 @@ impl OmpSource {
         Self {
             root,
             cache: Mutex::new(ResumeCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -99,10 +103,12 @@ impl OmpSource {
         Self {
             root: OmpRoot::Path(sessions_root.into()),
             cache: Mutex::new(ResumeCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
-    /// Read and commit the session files; a stop rolls back the whole drain.
+    /// Read and commit the session files; a stop or a failed write rolls back
+    /// only the batch it hits.
     pub(crate) fn drain(
         &self,
         state: &SharedState,
@@ -125,6 +131,7 @@ impl OmpSource {
             "Oh My Pi",
             &self.root,
             &self.cache,
+            &self.pass,
             recorded_at_ms,
             stop,
             &|path| {
@@ -155,6 +162,10 @@ impl OmpSource {
 }
 
 impl HarnessSource for OmpSource {
+    fn has_unread_history(&self) -> bool {
+        self.pass.has_unread_history()
+    }
+
     fn drain_fast(
         &self,
         state: &SharedState,

@@ -1,6 +1,7 @@
 //! Pi's on-disk session producer and `UnifiedMessage` ingest mapping.
 
-use super::harness_drain::DrainMode;
+use super::harness_drain::{DrainMode, ResumeCache};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(test, feature = "test-support"))]
 use std::ffi::OsString;
@@ -9,7 +10,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, StepDetail};
@@ -18,8 +19,8 @@ use astrocyte_readers::sessions::pi::{
     parse_pi_file, parse_pi_file_resumable, PI_PREFIX_WINDOW_BYTES,
 };
 use astrocyte_readers::sessions::pi::{
-    parse_pi_file_resumable_with_restart, PiPrefixCheck, PiResumableParse, PiResumePoint,
-    PiUsageRecord,
+    parse_pi_file_resumable_with_restart, read_pi_session_origin, PiPrefixCheck, PiResumableParse,
+    PiResumePoint, PiUsageRecord,
 };
 use astrocyte_readers::sessions::UnifiedMessage;
 use chrono::DateTime;
@@ -27,9 +28,12 @@ use chrono::DateTime;
 use rusqlite::params;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-use crate::refresher::harness_drain::select_files;
-use crate::refresher::jsonl_schedule::{full_due, FileStat, WindowSchedule, WindowSchedules};
+use crate::refresher::harness_drain::read_batches::{
+    read_in_batches, retain_paths, with_cache, BatchReader, ReadPass, StagedFiles,
+};
+use crate::refresher::jsonl_schedule::{full_due, FileStat, WindowSchedule};
 use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
 
@@ -110,6 +114,29 @@ struct SessionRank {
     project_root: Option<String>,
 }
 
+impl SessionRank {
+    fn new(header_timestamp_ms: i64, message: &UnifiedMessage) -> Self {
+        Self {
+            header_timestamp_ms,
+            session_id: message.session_id.clone(),
+            project_root: message.workspace_key.clone(),
+        }
+    }
+
+    fn is_of(&self, header_timestamp_ms: i64, message: &UnifiedMessage) -> bool {
+        self.header_timestamp_ms == header_timestamp_ms
+            && self.session_id == message.session_id
+            && self.project_root == message.workspace_key
+    }
+}
+
+/// A session header's time, or `i64::MAX` when it has none that can be read.
+fn header_time(timestamp: Option<&str>) -> i64 {
+    timestamp
+        .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
+        .map_or(i64::MAX, |timestamp| timestamp.timestamp_millis())
+}
+
 /// What earlier drains learned about where one file's session header is.
 ///
 /// It describes the complete lines in `[0, scanned_to)`, and `scanned_to` is
@@ -126,10 +153,23 @@ struct HeaderScan {
     header_timestamp_ms: Option<i64>,
 }
 
+/// Stands for a call's `producer_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CallKey([u8; 16]);
+
+/// Stands for everything that must agree between two copies of one call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CallDigest([u8; 16]);
+
+/// What recognises further copies of a call that was already read. One stays
+/// in memory for every call of the whole history, so it holds no text of its
+/// own: the rank is shared by all calls of a file.
 #[derive(Debug, Clone)]
 struct CachedIdentity {
-    owner: SessionRank,
-    request: EventRecordRequest,
+    owner: Arc<SessionRank>,
+    call: CallDigest,
+    /// The last pass that handed the owner's copy to ingest.
+    submitted_in: u32,
 }
 
 /// How often a file's whole consumed prefix is re-hashed instead of just the
@@ -251,19 +291,24 @@ struct PiCache {
     /// Where each file's next read may resume. It is committed together with
     /// `identities`, which pins an owner for every record in the consumed
     /// prefix; that is what lets a tail-only read still dedup fork copies.
-    resume: HashMap<PathBuf, PiResumePoint>,
-    /// When each file's consumed prefix was last verified end to end, on the
-    /// drain's `recorded_at_ms` clock. Committed together with `resume`.
-    prefix_verified_ms: HashMap<PathBuf, i64>,
-    windows: WindowSchedules,
+    files: ResumeCache<PiResumePoint>,
     /// For each file, how far its session-header search has read and whether
     /// it found the header (see `HeaderScan`). Committed together with
-    /// `resume`, and trusted only for a file whose resume verified.
+    /// `files`, and trusted only for a file whose resume verified.
     header_scans: HashMap<PathBuf, HeaderScan>,
-    identities: HashMap<String, CachedIdentity>,
-    /// Every observed copy keeps its canonical request live, even after the
-    /// file where that request was first seen has been removed.
-    identities_by_file: HashMap<PathBuf, HashSet<String>>,
+    /// The rank each file's calls had when it was last read, or that its header
+    /// gives a file not read yet. It orders the files of a pass; the owner of a
+    /// call is decided by the header found with the call itself.
+    ranks: HashMap<PathBuf, Arc<SessionRank>>,
+    identities: HashMap<CallKey, CachedIdentity>,
+    /// Every observed copy keeps its call's identity live, even after the
+    /// file where that call was first seen has been removed.
+    identities_by_file: HashMap<PathBuf, HashSet<CallKey>>,
+    /// Some file lost calls, so `identities` can hold calls no file has.
+    identities_stale: bool,
+    /// Numbers of the newest pass and of the newest full pass.
+    last_pass: u32,
+    full_pass: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -279,6 +324,7 @@ enum PiRoot {
 pub(crate) struct PiSource {
     root: PiRoot,
     cache: Mutex<PiCache>,
+    pub(crate) pass: ReadPass<PiDrainOutcome>,
 }
 
 impl PiSource {
@@ -301,6 +347,7 @@ impl PiSource {
         Self {
             root,
             cache: Mutex::new(PiCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -322,6 +369,7 @@ impl PiSource {
         Self {
             root,
             cache: Mutex::new(PiCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -330,14 +378,14 @@ impl PiSource {
         Self {
             root: PiRoot::Path(root.into()),
             cache: Mutex::new(PiCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
     /// Read every session file from where the last drain stopped and commit
-    /// what it holds. Setting
-    /// `stop` abandons the drain between files or between events and returns
-    /// `SourceDrainError::Stopped` having committed nothing and updated no
-    /// cache.
+    /// what it holds. Setting `stop` abandons the drain between files or
+    /// between events and returns `SourceDrainError::Stopped`; the batch it
+    /// hits is neither committed nor remembered.
     pub(crate) fn drain(
         &self,
         state: &SharedState,
@@ -388,6 +436,8 @@ impl PiSource {
                         .map_err(|_| "Pi cache lock poisoned".to_string())?;
                     cache.identities.clear();
                     cache.identities_by_file.clear();
+                    cache.ranks.clear();
+                    self.pass.reset();
                     return Ok(PiDrainOutcome {
                         root_absent: true,
                         ..PiDrainOutcome::default()
@@ -401,267 +451,45 @@ impl PiSource {
                 }
             }
         }
-        let (
-            cached_resume,
-            cached_verified,
-            cached_header_scans,
-            cached_windows,
-            payer_wait,
-            files,
-        ) = {
-            let cache = self
-                .cache
-                .lock()
-                .map_err(|_| "Pi file cache lock poisoned".to_string())?;
-            let files = mode
-                .files(&cache.windows, recorded_at_ms, || jsonl_files(root))
-                .map_err(|error| format!("read Pi session root {}: {error}", root.display()))?;
-            (
-                select_files(&cache.resume, &files),
-                select_files(&cache.prefix_verified_ms, &files),
-                select_files(&cache.header_scans, &files),
-                cache.windows.select(&files),
-                cache.payer_wait.clone(),
-                files,
-            )
-        };
         // A windowed drain skips records outside the requested time range.
         // Saving its offset would make later drains resume past those skipped
         // records and never ingest them, so a windowed drain neither resumes
         // nor saves resume points.
         let resumable = occurred_window.is_none();
-
-        let mut outcome = PiDrainOutcome::default();
-        let mut resume_points = HashMap::with_capacity(files.len());
-        let mut verified_ms = HashMap::with_capacity(files.len());
-        let mut header_scans = HashMap::with_capacity(files.len());
-        let mut windows = WindowSchedules::default();
-        if !mode.is_full() {
-            resume_points.clone_from(&cached_resume);
-            verified_ms.clone_from(&cached_verified);
-            header_scans.clone_from(&cached_header_scans);
-            windows.clone_from(&cached_windows);
-        }
-        let mut observations = Vec::new();
-        let mut observed_identities: HashMap<PathBuf, HashSet<String>> = HashMap::new();
-        let mut reread_files = Vec::new();
-        let mut set_aside = Vec::new();
-        for path in files.iter().cloned() {
-            // Nothing has been written yet and the caches below are replaced
-            // only after the commit, so abandoning the pass here leaves the
-            // store and the caches as they were. A restart rereads every file
-            // and content-derived identity absorbs what was already recorded.
-            if stop.load(Ordering::Relaxed) {
-                return Err(SourceDrainError::Stopped);
-            }
-            let previous = PiFileState {
-                resume: cached_resume.get(&path).cloned(),
-                prefix_verified_ms: cached_verified.get(&path).copied(),
-                window: cached_windows.get(&path).cloned(),
-            };
-            let read = previous.read(&path, recorded_at_ms, mode, resumable, || true)?;
-            let Some(parse) = read.parsed else {
-                if let Some(point) = read.state.resume {
-                    resume_points.insert(path.clone(), point);
-                }
-                if let Some(verified) = read.state.prefix_verified_ms {
-                    verified_ms.insert(path.clone(), verified);
-                }
-                if let Some(&scan) = cached_header_scans.get(&path) {
-                    header_scans.insert(path.clone(), scan);
-                }
-                if let Some(window) = read.state.window {
-                    windows.insert(path, window);
-                }
-                continue;
-            };
-            resume_points.remove(&path);
-            header_scans.remove(&path);
-            if resumable {
-                if let Some(window) = read.state.window {
-                    windows.insert(path.clone(), window);
-                }
-            }
-            set_aside.extend(parse.set_aside.into_iter().map(|(offset, reason)| {
-                crate::refresher::SetAsideRecord {
-                    locator: format!("{path:?}:byte:{offset}"),
-                    reason,
-                }
-            }));
-            // The next drain re-hashes the bytes before this file's new resume
-            // offset before it resumes. A header-search result is cached only
-            // for lines before that offset, so it is never trusted for bytes
-            // that check does not cover; without a resume point nothing is
-            // cached.
-            let header_cacheable_to = resumable
-                .then(|| parse.resume.as_ref().map(PiResumePoint::offset))
-                .flatten();
-            // A header-search result from an earlier drain covers lines before
-            // the previous resume offset. It is trusted only when this file
-            // resumed, which means those bytes verified unchanged.
-            let previous_header_scan = parse
-                .resumed
-                .then(|| cached_header_scans.get(&path).copied())
-                .flatten();
-            if resumable {
-                if let Some(point) = read.state.resume {
-                    resume_points.insert(path.clone(), point);
-                }
-                if let Some(verified) = read.state.prefix_verified_ms {
-                    verified_ms.insert(path.clone(), verified);
-                }
-            }
-            if parse.resumed {
-                outcome.files_resumed += 1;
-            }
-            outcome.hashed_bytes += parse.hashed_bytes;
-            outcome.read_bytes += parse.read_bytes;
-            if parse.skipped_lines > 0 {
-                outcome
-                    .skipped_lines_by_file
-                    .insert(path.clone(), parse.skipped_lines);
-            }
-            outcome.files_read += 1;
-            if resumable && !parse.resumed && parse.resume.is_some() && !read.has_unread_tail {
-                reread_files.push(path.clone());
-            }
-            if parse.messages.is_empty() {
-                // The verified prefix only grew, so the earlier header-search
-                // result still holds under the new resume point.
-                if let (Some(scan), Some(_)) = (previous_header_scan, header_cacheable_to) {
-                    header_scans.insert(path.clone(), scan);
-                }
-                continue;
-            }
-            // The header is looked up only when there are records to rank, so
-            // a file that did not grow costs no read beyond the resume check.
-            let header =
-                session_header_timestamp(&path, previous_header_scan, header_cacheable_to)?;
-            outcome.header_scan_bytes += header.scanned_bytes;
-            if let Some(scan) = header.scan {
-                header_scans.insert(path.clone(), scan);
-            }
-
-            for record in parse.messages {
-                // An undated record lies in no time window.
-                if occurred_window.is_some_and(|(start, end)| {
-                    record
-                        .occurred_at_ms
-                        .is_none_or(|occurred| occurred < start || occurred > end)
-                }) {
-                    continue;
-                }
-                outcome.parsed.add_message(&record.message);
-                let rank = SessionRank {
-                    header_timestamp_ms: header.header_timestamp_ms,
-                    session_id: record.message.session_id.clone(),
-                    project_root: record.message.workspace_key.clone(),
-                };
-                let locator = format!("{path:?}:byte:{}", record.source_offset);
-                match map_message(record) {
-                    Ok(request) => {
-                        observed_identities
-                            .entry(path.clone())
-                            .or_default()
-                            .insert(request.producer_ref.clone());
-                        observations.push(Observation { request, rank });
-                    }
-                    Err(reason) => {
-                        set_aside.push(crate::refresher::SetAsideRecord { locator, reason })
-                    }
-                }
-            }
-        }
-
-        // select_requests only reads the identity cache, so the lock is held
-        // across the selection instead of cloning the whole map every drain.
-        // The lock is released before record_requests, and the new identities
-        // are merged after the commit exactly as before.
-        let Selection {
-            requests,
-            additions,
-            observations_deduplicated,
-        } = {
-            let cache = self
-                .cache
-                .lock()
-                .map_err(|_| "Pi identity cache lock poisoned".to_string())?;
-            select_requests(observations, &cache.identities)
-        };
-        outcome.observations_deduplicated = observations_deduplicated;
-        let next_payer_wait = if mode.has_work(requests.len() + payer_wait.len(), set_aside.len()) {
-            record_requests(
-                state,
-                &requests,
-                &set_aside,
-                recorded_at_ms,
-                mode.is_full(),
-                &mut outcome,
-                &|| stop.load(Ordering::Relaxed),
-                &payer_wait,
-            )?
-        } else {
-            payer_wait
-        };
-
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| "Pi cache lock poisoned".to_string())?;
-        if resumable {
-            if mode.is_full() {
-                cache.resume = resume_points;
-                cache.prefix_verified_ms = verified_ms;
-                cache.header_scans = header_scans;
-                cache.windows = windows;
+        let pass = (mode.is_full() && resumable).then_some(&self.pass);
+        with_cache(&self.cache, "Pi", |cache| {
+            let files = mode
+                .files(&cache.files.windows, recorded_at_ms, || jsonl_files(root))
+                .map_err(|error| format!("read Pi session root {}: {error}", root.display()))?;
+            // The fast lane only follows files that grow and writes once, so it
+            // needs no order between files and opens none to find one.
+            let files = if pass.is_some() {
+                rank_order(files, &mut cache.ranks, stop)?
             } else {
-                for path in &files {
-                    cache.resume.remove(path);
-                    cache.header_scans.remove(path);
-                }
-                cache.resume.extend(resume_points);
-                cache.prefix_verified_ms.extend(verified_ms);
-                cache.header_scans.extend(header_scans);
-                cache.windows.extend(windows);
+                files
+            };
+            // A fast drain between two drains of one full pass is a pass of its
+            // own, so the full pass keeps the number it started with.
+            let number = if pass.is_some_and(ReadPass::is_under_way) {
+                cache.full_pass
+            } else {
+                cache.last_pass = cache.last_pass.wrapping_add(1);
+                cache.last_pass
+            };
+            if pass.is_some() {
+                cache.full_pass = number;
             }
-        }
-        cache.identities.extend(additions);
-        // A complete reread replaces this path's inventory. Include files
-        // that no longer contain any requests, but leave partial reads alone.
-        let mut prune = false;
-        for path in reread_files {
-            prune |= cache.identities_by_file.remove(&path).is_some();
-        }
-        for (path, ids) in observed_identities {
-            cache
-                .identities_by_file
-                .entry(path)
-                .or_default()
-                .extend(ids);
-        }
-        if mode.is_full() {
-            let files: HashSet<_> = files.iter().collect();
-            let before = cache.identities_by_file.len();
-            cache
-                .identities_by_file
-                .retain(|path, _| files.contains(path));
-            prune |= cache.identities_by_file.len() != before;
-        }
-        if prune {
-            let cache = &mut *cache;
-            let live_ids: HashSet<_> = cache.identities_by_file.values().flatten().collect();
-            cache.identities.retain(|id, _| live_ids.contains(id));
-        }
-        cache.payer_wait = next_payer_wait;
-        state.set_payer_waiting(PI_SOURCE_KEY, cache.payer_wait.len());
-        if !cache.payer_wait.is_empty() {
-            tracing::trace!(
-                waiting_calls = cache.payer_wait.len(),
-                waiting_sessions = cache.payer_wait.pending_sessions().len(),
-                "Pi payer waits committed"
-            );
-        }
-        Ok(outcome)
+            let mut reader = PiFiles {
+                state,
+                cache,
+                recorded_at_ms,
+                occurred_window,
+                stop,
+                mode,
+                pass: number,
+            };
+            read_in_batches(&mut reader, pass, &files, stop)
+        })
     }
 
     #[cfg(test)]
@@ -683,6 +511,10 @@ impl PiSource {
 }
 
 impl crate::refresher::harness_drain::HarnessSource for PiSource {
+    fn has_unread_history(&self) -> bool {
+        self.pass.has_unread_history()
+    }
+
     fn drain_fast(
         &self,
         state: &SharedState,
@@ -710,6 +542,325 @@ impl crate::refresher::harness_drain::HarnessSource for PiSource {
                 outcome.quarantined_redeliveries
             )
         }))
+    }
+}
+
+/// `files` with the best owner of a shared call first: by header time, then
+/// session id, then project root, as `SessionRank` compares them.
+///
+/// A fork copies its parent's calls, and a call belongs to its best-ranked
+/// session. Read in this order, the first copy to arrive already is the best
+/// one, so a batch can be saved without knowing the files after it. Files of
+/// equal rank keep their path order. A file without a header holds no records
+/// yet and goes last.
+fn rank_order(
+    files: Vec<PathBuf>,
+    ranks: &mut HashMap<PathBuf, Arc<SessionRank>>,
+    stop: &AtomicBool,
+) -> Result<Vec<PathBuf>, SourceDrainError> {
+    let mut ranked = Vec::with_capacity(files.len());
+    for path in files {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SourceDrainError::Stopped);
+        }
+        let rank = match ranks.get(&path) {
+            Some(rank) => Some(Arc::clone(rank)),
+            None => {
+                let origin = read_pi_session_origin(&path)
+                    .map_err(|error| format!("open Pi session file {}: {error}", path.display()))?;
+                origin.map(|origin| {
+                    let rank = Arc::new(SessionRank {
+                        header_timestamp_ms: header_time(origin.timestamp.as_deref()),
+                        session_id: origin.session_id,
+                        project_root: origin.workspace_key,
+                    });
+                    if origin.complete {
+                        ranks.insert(path.clone(), Arc::clone(&rank));
+                    }
+                    rank
+                })
+            }
+        };
+        ranked.push((rank.is_none(), rank, path));
+    }
+    ranked.sort();
+    Ok(ranked.into_iter().map(|(_, _, path)| path).collect())
+}
+
+struct PiFiles<'a> {
+    state: &'a SharedState,
+    cache: &'a mut PiCache,
+    recorded_at_ms: i64,
+    /// Read only calls in this range, without saving a resume point.
+    occurred_window: Option<(i64, i64)>,
+    stop: &'a AtomicBool,
+    mode: DrainMode,
+    pass: u32,
+}
+
+#[derive(Default)]
+struct PiBatch {
+    files: StagedFiles<PiResumePoint>,
+    header_scans: HashMap<PathBuf, HeaderScan>,
+    ranks: HashMap<PathBuf, Arc<SessionRank>>,
+    observations: Vec<Observation>,
+    observed_identities: HashMap<PathBuf, HashSet<CallKey>>,
+    /// Files read from the start to their end: what they hold replaces their
+    /// earlier inventory.
+    reread_files: Vec<PathBuf>,
+    set_aside: Vec<crate::refresher::SetAsideRecord>,
+    additions: HashMap<CallKey, CachedIdentity>,
+    resubmitted: Vec<CallKey>,
+}
+
+impl PiFiles<'_> {
+    fn resumable(&self) -> bool {
+        self.occurred_window.is_none()
+    }
+}
+
+impl BatchReader for PiFiles<'_> {
+    type Batch = PiBatch;
+    type Outcome = PiDrainOutcome;
+    type Written = super::thalamus_payer_join::WaitQueue;
+
+    fn never_read(&self, path: &Path) -> bool {
+        self.cache.files.windows.get(path).is_none()
+    }
+
+    fn read_file(
+        &mut self,
+        path: &Path,
+        batch: &mut PiBatch,
+        outcome: &mut PiDrainOutcome,
+    ) -> Result<(), SourceDrainError> {
+        let resumable = self.resumable();
+        let previous = PiFileState {
+            resume: self.cache.files.resume.get(path).cloned(),
+            prefix_verified_ms: self.cache.files.prefix_verified_ms.get(path).copied(),
+            window: self.cache.files.windows.get(path).cloned(),
+        };
+        let read = previous.read(path, self.recorded_at_ms, self.mode, resumable, || true)?;
+        let Some(parse) = read.parsed else {
+            return Ok(());
+        };
+        if resumable {
+            batch.files.paths.push(path.to_path_buf());
+            let next = &mut batch.files.next;
+            if let Some(window) = read.state.window {
+                next.windows.insert(path.to_path_buf(), window);
+            }
+            if let Some(point) = read.state.resume {
+                next.resume.insert(path.to_path_buf(), point);
+            }
+            if let Some(verified) = read.state.prefix_verified_ms {
+                next.prefix_verified_ms.insert(path.to_path_buf(), verified);
+            }
+        }
+        batch
+            .set_aside
+            .extend(parse.set_aside.into_iter().map(|(offset, reason)| {
+                crate::refresher::SetAsideRecord {
+                    locator: format!("{path:?}:byte:{offset}"),
+                    reason,
+                }
+            }));
+        // The next drain re-hashes the bytes before this file's new resume
+        // offset before it resumes. A header-search result is cached only
+        // for lines before that offset, so it is never trusted for bytes
+        // that check does not cover; without a resume point nothing is
+        // cached.
+        let header_cacheable_to = resumable
+            .then(|| parse.resume.as_ref().map(PiResumePoint::offset))
+            .flatten();
+        // A header-search result from an earlier drain covers lines before
+        // the previous resume offset. It is trusted only when this file
+        // resumed, which means those bytes verified unchanged.
+        let previous_header_scan = parse
+            .resumed
+            .then(|| self.cache.header_scans.get(path).copied())
+            .flatten();
+        if parse.resumed {
+            outcome.files_resumed += 1;
+        }
+        outcome.hashed_bytes += parse.hashed_bytes;
+        outcome.read_bytes += parse.read_bytes;
+        if parse.skipped_lines > 0 {
+            outcome
+                .skipped_lines_by_file
+                .insert(path.to_path_buf(), parse.skipped_lines);
+        }
+        outcome.files_read += 1;
+        if resumable && !parse.resumed && parse.resume.is_some() && !read.has_unread_tail {
+            batch.reread_files.push(path.to_path_buf());
+        }
+        if parse.messages.is_empty() {
+            // The verified prefix only grew, so the earlier header-search
+            // result still holds under the new resume point.
+            if let (Some(scan), Some(_)) = (previous_header_scan, header_cacheable_to) {
+                batch.header_scans.insert(path.to_path_buf(), scan);
+            }
+            return Ok(());
+        }
+        // The header is looked up only when there are records to rank, so
+        // a file that did not grow costs no read beyond the resume check.
+        let header = session_header_timestamp(path, previous_header_scan, header_cacheable_to)?;
+        outcome.header_scan_bytes += header.scanned_bytes;
+        if let Some(scan) = header.scan {
+            batch.header_scans.insert(path.to_path_buf(), scan);
+        }
+
+        // One rank per file, shared by all its calls.
+        let mut rank = self.cache.ranks.get(path).cloned();
+        let observed = batch
+            .observed_identities
+            .entry(path.to_path_buf())
+            .or_default();
+        for record in parse.messages {
+            // An undated record lies in no time window.
+            if self.occurred_window.is_some_and(|(start, end)| {
+                record
+                    .occurred_at_ms
+                    .is_none_or(|occurred| occurred < start || occurred > end)
+            }) {
+                continue;
+            }
+            outcome.parsed.add_message(&record.message);
+            let rank = match &rank {
+                Some(rank) if rank.is_of(header.header_timestamp_ms, &record.message) => {
+                    Arc::clone(rank)
+                }
+                _ => Arc::clone(rank.insert(Arc::new(SessionRank::new(
+                    header.header_timestamp_ms,
+                    &record.message,
+                )))),
+            };
+            let locator = format!("{path:?}:byte:{}", record.source_offset);
+            match map_message(record) {
+                Ok(request) => {
+                    let key = call_key(&request.producer_ref);
+                    observed.insert(key);
+                    batch.observations.push(Observation { request, rank });
+                }
+                Err(reason) => batch
+                    .set_aside
+                    .push(crate::refresher::SetAsideRecord { locator, reason }),
+            }
+        }
+        if let Some(rank) = rank {
+            batch.ranks.insert(path.to_path_buf(), rank);
+        }
+        Ok(())
+    }
+
+    fn records(batch: &PiBatch) -> usize {
+        batch.observations.len() + batch.set_aside.len()
+    }
+
+    fn write(
+        &mut self,
+        batch: &mut PiBatch,
+        outcome: &mut PiDrainOutcome,
+        more_to_read: bool,
+    ) -> Result<super::thalamus_payer_join::WaitQueue, SourceDrainError> {
+        let Selection {
+            requests,
+            additions,
+            resubmitted,
+            observations_deduplicated,
+        } = select_requests(
+            std::mem::take(&mut batch.observations),
+            &self.cache.identities,
+            self.pass,
+        );
+        batch.additions = additions;
+        batch.resubmitted = resubmitted;
+        outcome.observations_deduplicated += observations_deduplicated;
+        let waiting = &self.cache.payer_wait;
+        if !self
+            .mode
+            .has_work(requests.len() + waiting.len(), batch.set_aside.len())
+        {
+            return Ok(waiting.clone());
+        }
+        record_requests(
+            self.state,
+            requests,
+            &batch.set_aside,
+            self.recorded_at_ms,
+            self.mode.is_full(),
+            more_to_read,
+            outcome,
+            &|| self.stop.load(Ordering::Relaxed),
+            waiting,
+        )
+    }
+
+    fn adopt(&mut self, batch: PiBatch, payer_wait: super::thalamus_payer_join::WaitQueue) {
+        let cache = &mut *self.cache;
+        for path in &batch.files.paths {
+            cache.header_scans.remove(path);
+        }
+        cache.files.adopt(batch.files, self.mode);
+        cache.header_scans.extend(batch.header_scans);
+        cache.ranks.extend(batch.ranks);
+        for key in batch.resubmitted {
+            if let Some(identity) = cache.identities.get_mut(&key) {
+                identity.submitted_in = self.pass;
+            }
+        }
+        cache.identities.extend(batch.additions);
+        // A complete reread replaces this path's inventory. Include files
+        // that no longer contain any requests, but leave partial reads alone.
+        for path in batch.reread_files {
+            cache.identities_stale |= cache.identities_by_file.remove(&path).is_some();
+        }
+        for (path, mut keys) in batch.observed_identities {
+            // Kept for as long as the file exists, so give back spare room.
+            keys.shrink_to_fit();
+            match cache.identities_by_file.entry(path) {
+                Entry::Occupied(mut entry) => entry.get_mut().extend(keys),
+                Entry::Vacant(entry) => {
+                    entry.insert(keys);
+                }
+            }
+        }
+        cache.payer_wait = payer_wait;
+        self.state
+            .set_payer_waiting(PI_SOURCE_KEY, cache.payer_wait.len());
+        if !cache.payer_wait.is_empty() {
+            tracing::trace!(
+                waiting_calls = cache.payer_wait.len(),
+                waiting_sessions = cache.payer_wait.pending_sessions().len(),
+                "Pi payer waits committed"
+            );
+        }
+    }
+
+    fn roll_back(&mut self, _batch: PiBatch) {
+        // Reading changes nothing outside the batch.
+    }
+
+    fn complete(&mut self, files: &[PathBuf]) {
+        let resumable = self.resumable();
+        let cache = &mut *self.cache;
+        if self.mode.is_full() {
+            let files: HashSet<_> = files.iter().collect();
+            if resumable {
+                cache.files.retain_files(&files);
+                retain_paths(&mut cache.header_scans, &files);
+                retain_paths(&mut cache.ranks, &files);
+            }
+            let before = cache.identities_by_file.len();
+            retain_paths(&mut cache.identities_by_file, &files);
+            cache.identities_stale |= cache.identities_by_file.len() != before;
+        }
+        // Only now: until the last file is read, a call that left one file can
+        // still turn up in another.
+        if std::mem::take(&mut cache.identities_stale) {
+            let live: HashSet<_> = cache.identities_by_file.values().flatten().collect();
+            cache.identities.retain(|key, _| live.contains(key));
+        }
     }
 }
 
@@ -814,11 +965,7 @@ fn session_header_timestamp(
             }
             continue;
         };
-        let header_timestamp_ms = probe
-            .timestamp
-            .as_deref()
-            .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
-            .map_or(i64::MAX, |timestamp| timestamp.timestamp_millis());
+        let header_timestamp_ms = header_time(probe.timestamp.as_deref());
         let scan = cacheable_to.map(|limit| {
             if complete && line_end <= limit {
                 HeaderScan {
@@ -931,18 +1078,23 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
 #[derive(Debug)]
 struct Observation {
     request: EventRecordRequest,
-    rank: SessionRank,
+    rank: Arc<SessionRank>,
 }
 
 struct Selection {
     requests: Vec<EventRecordRequest>,
-    additions: HashMap<String, CachedIdentity>,
+    additions: HashMap<CallKey, CachedIdentity>,
+    /// Known calls whose owner's copy is in `requests` again.
+    resubmitted: Vec<CallKey>,
     observations_deduplicated: usize,
 }
 
+/// Choose what one batch hands to ingest. `pass` numbers the pass the batch
+/// belongs to: within one pass the owner's copy of a call is submitted once.
 fn select_requests(
     observations: Vec<Observation>,
-    cached: &HashMap<String, CachedIdentity>,
+    cached: &HashMap<CallKey, CachedIdentity>,
+    pass: u32,
 ) -> Selection {
     let mut groups: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
     for observation in observations {
@@ -954,18 +1106,21 @@ fn select_requests(
 
     let mut requests = Vec::new();
     let mut additions = HashMap::new();
+    let mut resubmitted = Vec::new();
     let mut selected_benign = 0usize;
     for (producer_ref, mut group) in groups {
         group.sort_by(|left, right| left.rank.cmp(&right.rank));
-        if let Some(existing) = cached.get(&producer_ref) {
-            let mut owner_submitted = false;
+        let key = call_key(&producer_ref);
+        if let Some(existing) = cached.get(&key) {
+            let mut owner_submitted = existing.submitted_in == pass;
             for observation in group {
                 if !owner_submitted && observation.rank == existing.owner {
                     requests.push(observation.request);
+                    resubmitted.push(key);
                     owner_submitted = true;
                     continue;
                 }
-                if same_call(&existing.request, &observation.request) {
+                if call_digest(&observation.request) == existing.call {
                     selected_benign += 1;
                 } else {
                     // A shared producer key with different call content is not
@@ -978,17 +1133,18 @@ fn select_requests(
 
         let mut iter = group.into_iter();
         let canonical = iter.next().expect("group is non-empty");
-        let canonical_index = requests.len();
+        let call = call_digest(&canonical.request);
         requests.push(canonical.request);
         additions.insert(
-            producer_ref,
+            key,
             CachedIdentity {
                 owner: canonical.rank,
-                request: requests[canonical_index].clone(),
+                call,
+                submitted_in: pass,
             },
         );
         for observation in iter {
-            if same_call(&requests[canonical_index], &observation.request) {
+            if call_digest(&observation.request) == call {
                 selected_benign += 1;
             } else {
                 requests.push(observation.request);
@@ -1000,16 +1156,31 @@ fn select_requests(
         observations_deduplicated: selected_benign,
         requests,
         additions,
+        resubmitted,
     }
 }
 
+/// The first half of a SHA-256: enough to tell any two calls apart, and half
+/// the memory for every call of the history.
+fn short_digest(bytes: &[u8]) -> [u8; 16] {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let (first, _) = digest.split_at(16);
+    first.try_into().expect("half of a SHA-256 is 16 bytes")
+}
+
+fn call_key(producer_ref: &str) -> CallKey {
+    CallKey(short_digest(producer_ref.as_bytes()))
+}
+
+/// Equal for two copies of one call and different for a contradiction.
+///
 /// Session and project are observation coordinates in Pi files: forks copy one
 /// call under a later session, and the live corpus also contains the same
 /// session copied under two cwd directories. The drain keeps the occurrence
 /// with the earliest header timestamp, then session id and project root, losing
 /// the fact that one call appeared in N transcripts rather than asserting that
 /// the call happened N times. Every fact coordinate must still agree.
-fn same_call(left: &EventRecordRequest, right: &EventRecordRequest) -> bool {
+fn call_digest(request: &EventRecordRequest) -> CallDigest {
     // Destructure exhaustively so a new fact coordinate cannot be silently
     // omitted from this comparison. Observation coordinates and the reader's
     // runner label can differ without making a copied call a different fact.
@@ -1044,29 +1215,40 @@ fn same_call(left: &EventRecordRequest, right: &EventRecordRequest) -> bool {
         // Diagnostic detail is not a fact coordinate: two copies of one call
         // are the same call whatever their finish reason says.
         step_detail: _,
-    } = left;
-    producer == &right.producer
-        && producer_lineage == &right.producer_lineage
-        && producer_ref == &right.producer_ref
-        && prior_event_ref == &right.prior_event_ref
-        && harness == &right.harness
-        && run_ref == &right.run_ref
-        && flow_ref == &right.flow_ref
-        && work_class == &right.work_class
-        && occurred_at_ms == &right.occurred_at_ms
-        && emitted_at_ms == &right.emitted_at_ms
-        && terminal_status == &right.terminal_status
-        && attempt_ordinal == &right.attempt_ordinal
-        && vendor_request_id == &right.vendor_request_id
-        && provider == &right.provider
-        && model == &right.model
-        && account_ref == &right.account_ref
-        && auth_selection == &right.auth_selection
-        && resolved_credential == &right.resolved_credential
-        && charge_basis_mapping_version == &right.charge_basis_mapping_version
-        && charge_basis_overrides == &right.charge_basis_overrides
-        && charge_basis == &right.charge_basis
-        && measurements == &right.measurements
+    } = request;
+    // JSON keeps absent and empty values, and the borders between them, apart.
+    let facts = serde_json::to_vec(&(
+        (
+            producer,
+            producer_lineage,
+            producer_ref,
+            prior_event_ref,
+            harness,
+            run_ref,
+            flow_ref,
+            work_class,
+        ),
+        (
+            occurred_at_ms,
+            emitted_at_ms,
+            terminal_status,
+            attempt_ordinal,
+            vendor_request_id,
+            provider,
+            model,
+            account_ref,
+        ),
+        (
+            auth_selection,
+            resolved_credential,
+            charge_basis_mapping_version,
+            charge_basis_overrides,
+            charge_basis,
+            measurements,
+        ),
+    ))
+    .expect("call facts are plain values");
+    CallDigest(short_digest(&facts))
 }
 
 /// Commit good records, payer waits and set-aside evidence together. With
@@ -1079,31 +1261,33 @@ fn same_call(left: &EventRecordRequest, right: &EventRecordRequest) -> bool {
 )]
 fn record_requests(
     state: &SharedState,
-    requests: &[EventRecordRequest],
+    requests: Vec<EventRecordRequest>,
     set_aside: &[crate::refresher::SetAsideRecord],
     recorded_at_ms: i64,
     update_runtime: bool,
+    more_to_read: bool,
     outcome: &mut PiDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     payer_wait: &super::thalamus_payer_join::WaitQueue,
 ) -> Result<super::thalamus_payer_join::WaitQueue, SourceDrainError> {
     let calls = requests
-        .iter()
+        .into_iter()
         .map(|request| super::thalamus_payer_join::WaitingCall {
-            request: request.clone(),
             // Pi writes each assistant entry with the completed response.
             completed_at_ms: request.occurred_at_ms,
+            request,
             native_session: None,
             pi_location: None,
         })
         .collect::<Vec<_>>();
-    record_calls(
+    record_calls_of_pass(
         state,
         PI_SOURCE_KEY,
         &calls,
         set_aside,
         recorded_at_ms,
         update_runtime,
+        more_to_read,
         outcome,
         stop_requested,
         payer_wait,
@@ -1123,6 +1307,38 @@ pub(crate) fn record_calls(
     set_aside: &[crate::refresher::SetAsideRecord],
     recorded_at_ms: i64,
     update_runtime: bool,
+    outcome: &mut PiDrainOutcome,
+    stop_requested: &dyn Fn() -> bool,
+    payer_wait: &super::thalamus_payer_join::WaitQueue,
+) -> Result<super::thalamus_payer_join::WaitQueue, SourceDrainError> {
+    record_calls_of_pass(
+        state,
+        source_key,
+        calls,
+        set_aside,
+        recorded_at_ms,
+        update_runtime,
+        false,
+        outcome,
+        stop_requested,
+        payer_wait,
+    )
+}
+
+/// `record_calls` for one batch. `more_to_read` keeps the source pending until
+/// the batch that completes the pass.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the transaction records the read and its proposed payer waits together"
+)]
+fn record_calls_of_pass(
+    state: &SharedState,
+    source_key: &str,
+    calls: &[super::thalamus_payer_join::WaitingCall],
+    set_aside: &[crate::refresher::SetAsideRecord],
+    recorded_at_ms: i64,
+    update_runtime: bool,
+    more_to_read: bool,
     outcome: &mut PiDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     payer_wait: &super::thalamus_payer_join::WaitQueue,
@@ -1227,7 +1443,10 @@ pub(crate) fn record_calls(
             mark_current_in_tx(tx, source_key, "Pi", recorded_at_ms)?;
             tx.execute(
                 "UPDATE source_runtime SET pending_unknown=?2 WHERE source_key=?1",
-                rusqlite::params![source_key, i64::from(!payer.next.is_empty())],
+                rusqlite::params![
+                    source_key,
+                    i64::from(more_to_read || !payer.next.is_empty())
+                ],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1251,17 +1470,17 @@ pub(crate) fn record_calls(
     };
     crate::refresher::harness_drain::warn_set_aside(source_key, &newly_seen);
     let tally = RecordTally::from_dispositions(dispositions);
-    outcome.rows_recorded = tally.recorded;
-    outcome.exact_redeliveries = tally.exact_redeliveries + payer.already_recorded + copied;
-    outcome.quarantined_redeliveries = tally.quarantined_redeliveries;
+    outcome.rows_recorded += tally.recorded;
+    outcome.exact_redeliveries += tally.exact_redeliveries + payer.already_recorded + copied;
+    outcome.quarantined_redeliveries += tally.quarantined_redeliveries;
     outcome.observations_deduplicated += fork_copies;
-    outcome.conflicting_copies = conflicting_copies;
+    outcome.conflicting_copies.extend(conflicting_copies);
     super::thalamus_payer_join::warn_overflow(source_key, payer.overflow_started);
     Ok(payer.next)
 }
 
 /// Whether `request` is a copy of an already recorded call that differs only
-/// in its observation coordinates (session and project root, see `same_call`).
+/// in its observation coordinates (session and project root, see `call_digest`).
 ///
 /// The identity cache settles fork copies only while it still remembers the
 /// first copy. After a restart, or after the transcript that held the first
@@ -1423,18 +1642,14 @@ fn drain_file_without_cache(
         .into_iter()
         .map(|record| {
             parsed.add_message(&record.message);
-            let rank = SessionRank {
-                header_timestamp_ms: header.header_timestamp_ms,
-                session_id: record.message.session_id.clone(),
-                project_root: record.message.workspace_key.clone(),
-            };
+            let rank = SessionRank::new(header.header_timestamp_ms, &record.message);
             Ok(Observation {
                 request: map_message(record)?,
-                rank,
+                rank: Arc::new(rank),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let selection = select_requests(observations, &HashMap::new());
+    let selection = select_requests(observations, &HashMap::new(), 1);
     let mut outcome = PiDrainOutcome {
         files_read: 1,
         parsed,
@@ -1443,9 +1658,10 @@ fn drain_file_without_cache(
     };
     record_requests(
         state,
-        &selection.requests,
+        selection.requests,
         &[],
         recorded_at_ms,
+        false,
         false,
         &mut outcome,
         &|| false,
@@ -1558,7 +1774,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(count, 2);
                 assert_eq!(
-                    source.cache.lock().unwrap().resume[&path].offset(),
+                    source.cache.lock().unwrap().files.resume[&path].offset(),
                     fs::metadata(&path).unwrap().len()
                 );
                 crate::refresher::harness_drain::assert_set_aside(&state, "pi", 1);
@@ -2851,11 +3067,14 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
         for (index, (deadline, path)) in deadlines.iter().take(8).enumerate() {
             write_fixture(temp.path(), &format!("added-{index}"), &contents);
             source.drain(&state, deadline - 1, &NEVER_STOP).unwrap();
-            assert_eq!(source.cache.lock().unwrap().prefix_verified_ms[path], 0);
+            assert_eq!(
+                source.cache.lock().unwrap().files.prefix_verified_ms[path],
+                0
+            );
             let due = source.drain(&state, *deadline, &NEVER_STOP).unwrap();
             assert!(due.hashed_bytes >= u64::try_from(contents.len()).unwrap());
             assert_eq!(
-                source.cache.lock().unwrap().prefix_verified_ms[path],
+                source.cache.lock().unwrap().files.prefix_verified_ms[path],
                 *deadline
             );
         }
@@ -3248,9 +3467,9 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
         let mut copy = request.clone();
         copy.session = Some("fork".into());
         copy.project_root = Some("/copy".into());
-        assert!(same_call(&request, &copy));
+        assert_eq!(call_digest(&request), call_digest(&copy));
         copy.measurements[0].quantity_units = Some(999_999);
-        assert!(!same_call(&request, &copy));
+        assert_ne!(call_digest(&request), call_digest(&copy));
     }
 
     /// A stop that arrives partway through recording a Pi drain rolls back
@@ -3281,9 +3500,10 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
 
         let result = record_requests(
             &state,
-            &requests,
+            requests,
             &[],
             100,
+            false,
             false,
             &mut PiDrainOutcome::default(),
             &|| {

@@ -256,14 +256,25 @@ impl WindowSchedules {
             .collect()
     }
 
-    pub(crate) fn select(&self, paths: &[PathBuf]) -> Self {
-        let mut selected = Self::default();
-        for path in paths {
-            if let Some(window) = self.get(path) {
-                selected.insert(path.clone(), window.clone());
+    pub(crate) fn remove(&mut self, path: &Path) {
+        if let Some(old) = self.windows.remove(path) {
+            remove_from_index(&mut self.changed, old.changed_ms, path);
+            if let Some(modified) = old.stat.modified_ms() {
+                remove_from_index(&mut self.modified, modified, path);
             }
         }
-        selected
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl Fn(&PathBuf) -> bool) {
+        let gone: Vec<PathBuf> = self
+            .windows
+            .keys()
+            .filter(|path| !keep(path))
+            .cloned()
+            .collect();
+        for path in gone {
+            self.remove(&path);
+        }
     }
 
     pub(crate) fn extend(&mut self, other: Self) {

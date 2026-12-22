@@ -144,6 +144,9 @@ pub(crate) fn step_details(
         })
         .unwrap()
 }
+#[path = "read_batches.rs"]
+pub(crate) mod read_batches;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -156,6 +159,7 @@ use rusqlite::params;
 use super::forked_copies::{log_skipped, CopyRule};
 use super::SourceDrainError;
 use crate::state::SharedState;
+use read_batches::{read_in_batches, with_cache, BatchReader, ReadPass, StagedFiles};
 
 #[derive(Default)]
 pub(crate) struct WakeDrainOutcome {
@@ -182,6 +186,8 @@ impl DrainHealth {
 }
 
 /// A harness store drained once per refresher tick.
+// The refresher's loop is what asks a source for `has_unread_history`.
+#[allow(dead_code)]
 pub(crate) trait HarnessSource: Send + Sync {
     /// The `source_runtime` key and the ledger's `producer`.
     fn source_key(&self) -> &'static str;
@@ -241,6 +247,12 @@ pub(crate) trait HarnessSource: Send + Sync {
             health_reason,
             more: false,
         })
+    }
+
+    /// Recorded history this source knows of but has not read once. Routine
+    /// re-checks of history that was already read don't count.
+    fn has_unread_history(&self) -> bool {
+        false
     }
 
     /// Read only cheap tails. Sources without an incremental path stay on full ticks.
@@ -353,23 +365,12 @@ pub(crate) const PAGE_LIMIT: u32 = 10_000;
 pub(crate) const FULL_PREFIX_VERIFY_INTERVAL_MS: i64 = super::jsonl_schedule::DAILY_VERIFY_MS;
 pub(crate) use super::jsonl_schedule::{FileStat, WindowSchedule, WindowSchedules};
 
-pub(crate) fn select_files<T: Clone>(
-    map: &HashMap<PathBuf, T>,
-    paths: &[PathBuf],
-) -> HashMap<PathBuf, T> {
-    paths
-        .iter()
-        .filter_map(|path| map.get(path).map(|value| (path.clone(), value.clone())))
-        .collect()
-}
-
 /// Resume points and full-verification times for one source's files.
 ///
-/// Resume points are moved into a read and published after commit. A failed
-/// or stopped drain drops the points it took, so those files are reread;
-/// each call's identity is a hash of its producer, session and message id, so
-/// rereading records nothing twice.
-#[derive(Debug)]
+/// New points are published only after the ledger write that holds the calls
+/// before them commits. Rereading a file from an older point records nothing
+/// twice, because each call's identity comes from its content.
+#[derive(Debug, Clone)]
 pub(crate) struct ResumeCache<P> {
     pub resume: HashMap<PathBuf, P>,
     pub prefix_verified_ms: HashMap<PathBuf, i64>,
@@ -383,25 +384,6 @@ impl<P> Default for ResumeCache<P> {
             prefix_verified_ms: HashMap::new(),
             windows: WindowSchedules::default(),
         }
-    }
-}
-
-impl<P> ResumeCache<P> {
-    pub(crate) fn take_hot(&mut self, paths: &[PathBuf]) -> Self {
-        Self {
-            resume: paths
-                .iter()
-                .filter_map(|path| self.resume.remove(path).map(|point| (path.clone(), point)))
-                .collect(),
-            prefix_verified_ms: select_files(&self.prefix_verified_ms, paths),
-            windows: self.windows.select(paths),
-        }
-    }
-
-    pub(crate) fn extend(&mut self, next: Self) {
-        self.resume.extend(next.resume);
-        self.prefix_verified_ms.extend(next.prefix_verified_ms);
-        self.windows.extend(next.windows);
     }
 }
 
@@ -730,20 +712,47 @@ pub(crate) fn mark_current_in_tx(
     Ok(())
 }
 
-/// Record a full drain's result with the events it committed. A drain that
-/// left some file unread keeps the last success time and stays pending, so the
-/// source never looks current while calls may be missing.
+/// What the ledger holds of a source once one write of a full drain commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Coverage {
+    /// Everything the source has.
+    Complete,
+    /// The files read so far. The pass goes on after this write.
+    MoreToRead,
+    /// Not everything: some file could not be read.
+    FilesUnreadable,
+}
+
+impl Coverage {
+    pub(crate) fn of(more_to_read: bool, files_unreadable: bool) -> Self {
+        if files_unreadable {
+            Self::FilesUnreadable
+        } else if more_to_read {
+            Self::MoreToRead
+        } else {
+            Self::Complete
+        }
+    }
+}
+
+/// Record a full drain's progress with the events it committed. A drain that
+/// could not read some file keeps the last success time and stays pending, so
+/// the source never looks current while calls may be missing. A pass with more
+/// files to read did succeed so far, and stays pending for the rest.
 pub(crate) fn mark_progress_in_tx(
     tx: &rusqlite::Transaction<'_>,
     key: &str,
     label: &str,
     recorded_at_ms: i64,
-    incomplete: bool,
+    coverage: Coverage,
 ) -> Result<(), String> {
-    if incomplete {
-        mark_pending_unknown_in_tx(tx, key)
-    } else {
-        mark_current_in_tx(tx, key, label, recorded_at_ms)
+    match coverage {
+        Coverage::Complete => mark_current_in_tx(tx, key, label, recorded_at_ms),
+        Coverage::MoreToRead => {
+            mark_current_in_tx(tx, key, label, recorded_at_ms)?;
+            mark_pending_unknown_in_tx(tx, key)
+        }
+        Coverage::FilesUnreadable => mark_pending_unknown_in_tx(tx, key),
     }
 }
 
@@ -809,41 +818,22 @@ pub(crate) fn record_requests_in_lane(
     stop_requested: &dyn Fn() -> bool,
     mode: DrainMode,
 ) -> Result<RecordTally, SourceDrainError> {
-    record_requests_and_evidence_in_lane(
-        state,
-        key,
-        requests,
-        &[],
-        recorded_at_ms,
-        stop_requested,
-        mode,
-    )
-}
-
-pub(crate) fn record_requests_and_evidence_in_lane(
-    state: &SharedState,
-    key: &str,
-    requests: &[EventRecordRequest],
-    evidence: &[super::SetAsideRecord],
-    recorded_at_ms: i64,
-    stop_requested: &dyn Fn() -> bool,
-    mode: DrainMode,
-) -> Result<RecordTally, SourceDrainError> {
     record_requests_and_progress(
         state,
         key,
         requests,
-        evidence,
+        &[],
         None,
         recorded_at_ms,
         stop_requested,
         mode,
-        false,
+        Coverage::Complete,
     )
 }
 
+/// Record requests, set-aside evidence and progress in one transaction.
 #[allow(clippy::too_many_arguments)]
-fn record_requests_and_progress(
+pub(crate) fn record_requests_and_progress(
     state: &SharedState,
     key: &str,
     requests: &[EventRecordRequest],
@@ -852,7 +842,7 @@ fn record_requests_and_progress(
     recorded_at_ms: i64,
     stop_requested: &dyn Fn() -> bool,
     mode: DrainMode,
-    incomplete: bool,
+    coverage: Coverage,
 ) -> Result<RecordTally, SourceDrainError> {
     if !mode.has_work(requests.len(), evidence.len()) {
         return Ok(RecordTally::default());
@@ -874,7 +864,7 @@ fn record_requests_and_progress(
             &mut stopped,
         )?;
         if mode.is_full() {
-            mark_progress_in_tx(tx, key, key, recorded_at_ms, incomplete)?;
+            mark_progress_in_tx(tx, key, key, recorded_at_ms, coverage)?;
         }
         let newly_seen = record_set_aside_in_tx(tx, key, evidence, recorded_at_ms)?;
         Ok(((dispositions, newly_seen), true))
@@ -987,15 +977,201 @@ pub(crate) struct JsonlRead<P, C, Call> {
     pub resume: Option<P>,
 }
 
+/// Read one file after its resume point.
+type ParseJsonl<'a, P, C, Call> =
+    &'a dyn Fn(&Path, Option<P>, PrefixCheck) -> std::io::Result<JsonlRead<P, C, Call>>;
+
 /// OMP and Kimi share commit and resume ordering, not their record formats.
 /// Their readers consume resume points; failed drains conservatively reread.
+struct JsonlFiles<'a, P, C, Call> {
+    state: &'a SharedState,
+    key: &'a str,
+    label: &'a str,
+    cache: &'a mut ResumeCache<P>,
+    recorded_at_ms: i64,
+    stop: &'a AtomicBool,
+    parse: ParseJsonl<'a, P, C, Call>,
+    reference: &'a dyn Fn(&Call) -> &str,
+    map: &'a dyn Fn(Call) -> Result<EventRecordRequest, String>,
+    add_counts: &'a dyn Fn(&mut C, &C) -> u64,
+    offset: &'a dyn Fn(&P) -> u64,
+    copies: Option<CopyRule>,
+    mode: DrainMode,
+}
+
+struct JsonlBatch<P> {
+    files: StagedFiles<P>,
+    requests: Vec<EventRecordRequest>,
+    evidence: Vec<super::SetAsideRecord>,
+}
+
+impl<P> Default for JsonlBatch<P> {
+    fn default() -> Self {
+        Self {
+            files: StagedFiles::default(),
+            requests: Vec::new(),
+            evidence: Vec::new(),
+        }
+    }
+}
+
+impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
+    type Batch = JsonlBatch<P>;
+    type Outcome = JsonlDrainOutcome<C>;
+    type Written = ();
+
+    fn never_read(&self, path: &Path) -> bool {
+        self.cache.windows.get(path).is_none()
+    }
+
+    fn read_file(
+        &mut self,
+        path: &Path,
+        batch: &mut Self::Batch,
+        outcome: &mut Self::Outcome,
+    ) -> Result<(), SourceDrainError> {
+        let (mode, now, label) = (self.mode, self.recorded_at_ms, self.label);
+        let stat = match FileStat::read_in_lane(path, mode) {
+            Ok(stat) => stat,
+            Err(error) => {
+                outcome
+                    .read_errors
+                    .push(format!("stat {label} session {}: {error}", path.display()));
+                batch.files.paths.push(path.to_path_buf());
+                return Ok(());
+            }
+        };
+        let window = self.cache.windows.get(path);
+        if !mode.is_full() && !stat.fast_changed(window, now) {
+            return Ok(());
+        }
+        let resumable = self.cache.resume.contains_key(path);
+        let verified = self.cache.prefix_verified_ms.get(path).copied();
+        let check = mode.prefix_check(path, resumable, verified, now);
+        if resumable
+            && window.is_some_and(|window| window.defer(&stat, now, check == PrefixCheck::Full))
+        {
+            return Ok(());
+        }
+        batch.files.paths.push(path.to_path_buf());
+        let point = self.cache.resume.remove(path);
+        let previous_offset = point.as_ref().map(self.offset);
+        let parsed = match (self.parse)(path, point, check) {
+            Ok(parsed) => parsed,
+            Err(_) if self.stop.load(std::sync::atomic::Ordering::Relaxed) => {
+                return Err(SourceDrainError::Stopped)
+            }
+            Err(error) => {
+                outcome
+                    .read_errors
+                    .push(format!("read {label} session {}: {error}", path.display()));
+                // The parser consumed the old resume state. Retry from the
+                // start rather than accepting partial output or an offset.
+                batch.files.next.windows.insert(
+                    path.to_path_buf(),
+                    WindowSchedule::after_read(window, stat, now, false, false),
+                );
+                return Ok(());
+            }
+        };
+        let next_offset = parsed.resume.as_ref().map(self.offset);
+        batch.files.next.windows.insert(
+            path.to_path_buf(),
+            WindowSchedule::after_read(
+                window,
+                stat.clone(),
+                now,
+                parsed.resumed && next_offset == previous_offset,
+                next_offset == Some(stat.len),
+            ),
+        );
+        if let Some(verified) = mode.verified_after(check, parsed.resumed, verified, now) {
+            batch
+                .files
+                .next
+                .prefix_verified_ms
+                .insert(path.to_path_buf(), verified);
+        }
+        outcome.files_read += 1;
+        outcome.files_resumed += usize::from(parsed.resumed);
+        outcome.hashed_bytes += parsed.hashed_bytes;
+        let skipped = (self.add_counts)(&mut outcome.counts, &parsed.counts);
+        if skipped > 0 {
+            outcome
+                .skipped_lines_by_file
+                .insert(path.to_path_buf(), skipped);
+        }
+        outcome.calls_emitted += parsed.calls.len();
+        if let Some(point) = parsed.resume {
+            batch.files.next.resume.insert(path.to_path_buf(), point);
+        }
+        for call in parsed.calls {
+            let reference = (self.reference)(&call).to_owned();
+            match (self.map)(call) {
+                Ok(request) => batch.requests.push(request),
+                Err(reason) => {
+                    let locator = format!("{path:?}:{reference}");
+                    batch
+                        .evidence
+                        .push(super::SetAsideRecord { locator, reason });
+                    outcome.calls_set_aside += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn records(batch: &Self::Batch) -> usize {
+        batch.requests.len() + batch.evidence.len()
+    }
+
+    fn write(
+        &mut self,
+        batch: &mut Self::Batch,
+        outcome: &mut Self::Outcome,
+        more_to_read: bool,
+    ) -> Result<(), SourceDrainError> {
+        let tally = record_requests_and_progress(
+            self.state,
+            self.key,
+            &batch.requests,
+            &batch.evidence,
+            self.copies,
+            self.recorded_at_ms,
+            &|| self.stop.load(std::sync::atomic::Ordering::Relaxed),
+            self.mode,
+            Coverage::of(more_to_read, !outcome.read_errors.is_empty()),
+        )?;
+        outcome.rows_recorded += tally.recorded;
+        outcome.exact_redeliveries += tally.exact_redeliveries;
+        outcome.quarantined_redeliveries += tally.quarantined_redeliveries;
+        outcome.copies_skipped += tally.copies_skipped;
+        Ok(())
+    }
+
+    fn adopt(&mut self, batch: Self::Batch, (): ()) {
+        self.cache.adopt(batch.files, self.mode);
+    }
+
+    fn roll_back(&mut self, batch: Self::Batch) {
+        self.cache.forget_consumed(&batch.files.paths, self.mode);
+    }
+
+    fn complete(&mut self, files: &[PathBuf]) {
+        if self.mode.is_full() {
+            self.cache.retain_files(&files.iter().collect());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn drain_jsonl<P, C: Default, Call>(
+pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
     state: &SharedState,
     key: &str,
     label: &str,
     root: &SourceRoot,
     cache: &std::sync::Mutex<ResumeCache<P>>,
+    pass: &ReadPass<JsonlDrainOutcome<C>>,
     recorded_at_ms: i64,
     stop: &AtomicBool,
     keep: &dyn Fn(&Path) -> bool,
@@ -1009,163 +1185,33 @@ pub(crate) fn drain_jsonl<P, C: Default, Call>(
 ) -> Result<JsonlDrainOutcome<C>, SourceDrainError> {
     let root_label = format!("{label} sessions");
     let Some(root) = present_root_in_lane(state, key, root, &root_label, mode)? else {
+        pass.reset();
         return Ok(JsonlDrainOutcome {
             root_absent: true,
             ..JsonlDrainOutcome::default()
         });
     };
-    let (previous, files) = {
-        let mut previous = cache
-            .lock()
-            .map_err(|_| format!("{label} cache lock poisoned"))?;
+    with_cache(cache, label, |cache| {
         let files = mode
-            .files(&previous.windows, recorded_at_ms, || {
-                files_below(root, keep)
-            })
+            .files(&cache.windows, recorded_at_ms, || files_below(root, keep))
             .map_err(|error| format!("read {root_label} root {}: {error}", root.display()))?;
-        let staged = if mode.is_full() {
-            std::mem::take(&mut *previous)
-        } else {
-            previous.take_hot(&files)
+        let mut reader = JsonlFiles {
+            state,
+            key,
+            label,
+            cache,
+            recorded_at_ms,
+            stop,
+            parse: &parse,
+            reference: &reference,
+            map: &map,
+            add_counts: &add_counts,
+            offset: &offset,
+            copies,
+            mode,
         };
-        (staged, files)
-    };
-    let ResumeCache {
-        resume: mut previous_points,
-        prefix_verified_ms: previous_verified,
-        windows: previous_windows,
-    } = previous;
-    let mut outcome = JsonlDrainOutcome::default();
-    let mut next = ResumeCache::default();
-    let mut requests = Vec::new();
-    let mut evidence = Vec::new();
-    for path in files {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(SourceDrainError::Stopped);
-        }
-        let stat = match FileStat::read_in_lane(&path, mode) {
-            Ok(stat) => stat,
-            Err(error) => {
-                outcome
-                    .read_errors
-                    .push(format!("stat {label} session {}: {error}", path.display()));
-                continue;
-            }
-        };
-        if !mode.is_full() && !stat.fast_changed(previous_windows.get(&path), recorded_at_ms) {
-            let point = previous_points.remove(&path);
-            let verified = previous_verified.get(&path).copied();
-            let window = previous_windows.get(&path);
-            keep_file_state(
-                path,
-                point,
-                verified,
-                window,
-                &mut next.resume,
-                &mut next.prefix_verified_ms,
-                &mut next.windows,
-            );
-            continue;
-        }
-        let point = previous_points.remove(&path);
-        let verified = previous_verified.get(&path).copied();
-        let check = mode.prefix_check(&path, point.is_some(), verified, recorded_at_ms);
-        let window = previous_windows.get(&path);
-        if let Some(window) = window.filter(|window| {
-            point.is_some() && window.defer(&stat, recorded_at_ms, check == PrefixCheck::Full)
-        }) {
-            keep_file_state(
-                path,
-                point,
-                verified,
-                Some(window),
-                &mut next.resume,
-                &mut next.prefix_verified_ms,
-                &mut next.windows,
-            );
-            continue;
-        }
-        let previous_offset = point.as_ref().map(&offset);
-        let parsed = match parse(&path, point, check) {
-            Ok(parsed) => parsed,
-            Err(_) if stop.load(std::sync::atomic::Ordering::Relaxed) => {
-                return Err(SourceDrainError::Stopped)
-            }
-            Err(error) => {
-                outcome
-                    .read_errors
-                    .push(format!("read {label} session {}: {error}", path.display()));
-                // The parser consumed the old resume state. Retry from the
-                // start rather than accepting partial output or an offset.
-                next.windows.insert(
-                    path,
-                    WindowSchedule::after_read(window, stat, recorded_at_ms, false, false),
-                );
-                continue;
-            }
-        };
-        let next_offset = parsed.resume.as_ref().map(&offset);
-        next.windows.insert(
-            path.clone(),
-            WindowSchedule::after_read(
-                window,
-                stat.clone(),
-                recorded_at_ms,
-                parsed.resumed && next_offset == previous_offset,
-                next_offset == Some(stat.len),
-            ),
-        );
-        if let Some(verified) = mode.verified_after(check, parsed.resumed, verified, recorded_at_ms)
-        {
-            next.prefix_verified_ms.insert(path.clone(), verified);
-        }
-        outcome.files_read += 1;
-        outcome.files_resumed += usize::from(parsed.resumed);
-        outcome.hashed_bytes += parsed.hashed_bytes;
-        let skipped = add_counts(&mut outcome.counts, &parsed.counts);
-        if skipped > 0 {
-            outcome.skipped_lines_by_file.insert(path.clone(), skipped);
-        }
-        outcome.calls_emitted += parsed.calls.len();
-        if let Some(point) = parsed.resume {
-            next.resume.insert(path.clone(), point);
-        }
-        for call in parsed.calls {
-            let reference = reference(&call).to_owned();
-            match map(call) {
-                Ok(request) => requests.push(request),
-                Err(reason) => {
-                    let locator = format!("{path:?}:{reference}");
-                    evidence.push(super::SetAsideRecord { locator, reason });
-                    outcome.calls_set_aside += 1;
-                }
-            }
-        }
-    }
-    let tally = record_requests_and_progress(
-        state,
-        key,
-        &requests,
-        &evidence,
-        copies,
-        recorded_at_ms,
-        &|| stop.load(std::sync::atomic::Ordering::Relaxed),
-        mode,
-        !outcome.read_errors.is_empty(),
-    )?;
-    outcome.rows_recorded = tally.recorded;
-    outcome.exact_redeliveries = tally.exact_redeliveries;
-    outcome.quarantined_redeliveries = tally.quarantined_redeliveries;
-    outcome.copies_skipped = tally.copies_skipped;
-    let mut cache = cache
-        .lock()
-        .map_err(|_| format!("{label} cache lock poisoned"))?;
-    if mode.is_full() {
-        *cache = next;
-    } else {
-        cache.extend(next);
-    }
-    Ok(outcome)
+        read_in_batches(&mut reader, mode.is_full().then_some(pass), &files, stop)
+    })
 }
 
 #[cfg(test)]
@@ -1193,6 +1239,7 @@ mod tests {
             "Oh My Pi",
             &SourceRoot::Path(root.path().to_path_buf()),
             &std::sync::Mutex::new(ResumeCache::<u64>::default()),
+            &ReadPass::default(),
             200,
             &AtomicBool::new(false),
             &|_| true,

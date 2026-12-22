@@ -1209,6 +1209,71 @@ pub struct PiResumableParse {
     pub skipped_lines: u64,
 }
 
+/// The session a Pi transcript belongs to, from its header alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PiSessionOrigin {
+    /// The header's id, as the parser puts it on every record of the file.
+    pub session_id: String,
+    /// The header's directory in the form the parser puts on every record.
+    pub workspace_key: Option<String>,
+    /// The header's own timestamp, verbatim.
+    pub timestamp: Option<String>,
+    /// False when the header line has no newline yet and may still change.
+    pub complete: bool,
+}
+
+/// Reads only as far as a transcript's session header. `None` means the parser
+/// would find no record in the file as it is now: it is empty, or its first
+/// record is not one that may stand before a header.
+pub fn read_pi_session_origin(path: &Path) -> std::io::Result<Option<PiSessionOrigin>> {
+    use std::io::{BufRead, BufReader};
+
+    let mut reader = BufReader::new(crate::read_io::open(path)?);
+    let mut raw = Vec::new();
+    let mut buffer = Vec::with_capacity(4096);
+    let mut start_of_file = true;
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw)? == 0 {
+            return Ok(None);
+        }
+        let complete = raw.last() == Some(&b'\n');
+        let mut payload: &[u8] = &raw;
+        if std::mem::take(&mut start_of_file) {
+            payload = payload
+                .strip_prefix("\u{feff}".as_bytes())
+                .unwrap_or(payload);
+        }
+        // The parser skips a line that is not UTF-8, also before the header.
+        let Ok(text) = std::str::from_utf8(payload) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(probe) = parse_json_line::<PiEntryTypeProbe>(trimmed, &mut buffer) else {
+            return Ok(None);
+        };
+        if PRE_SESSION_METADATA_TYPES.contains(&probe.entry_type.as_str()) {
+            continue;
+        }
+        if probe.entry_type != "session" {
+            return Ok(None);
+        }
+        return Ok(
+            parse_json_line::<PiSessionHeader>(trimmed, &mut buffer).map(|header| {
+                PiSessionOrigin {
+                    workspace_key: header.cwd.as_deref().and_then(normalize_workspace_key),
+                    session_id: header.id,
+                    timestamp: header.timestamp,
+                    complete,
+                }
+            }),
+        );
+    }
+}
+
 /// Parses a Pi session file, continuing from `previous` when the file has only
 /// grown since that point.
 ///

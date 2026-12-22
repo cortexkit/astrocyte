@@ -28,10 +28,13 @@ use astrocyte_readers::sessions::gemini::{
     GeminiCall, GeminiParseCounts, GeminiResumePoint,
 };
 
+use crate::refresher::harness_drain::read_batches::{
+    read_in_batches, retain_paths, with_cache, BatchReader, ReadPass, StagedFiles,
+};
 use crate::refresher::harness_drain::{
     derived_measurement, files_below, health_reason, present_root_in_lane,
-    record_requests_and_evidence_in_lane, verbatim_measurement, DrainMode, FileStat, HarnessSource,
-    ResumeCache, SourceRoot as GeminiRoot, WindowSchedule,
+    record_requests_and_progress, verbatim_measurement, Coverage, DrainMode, FileStat,
+    HarnessSource, ResumeCache, SourceRoot as GeminiRoot, WindowSchedule,
 };
 use crate::refresher::{SetAsideRecord, SourceDrainError};
 use crate::state::SharedState;
@@ -86,6 +89,7 @@ struct GeminiCache {
 pub(crate) struct GeminiSource {
     root: GeminiRoot,
     cache: Mutex<GeminiCache>,
+    pub(crate) pass: ReadPass<GeminiDrainOutcome>,
 }
 
 impl GeminiSource {
@@ -108,6 +112,7 @@ impl GeminiSource {
         Self {
             root,
             cache: Mutex::new(GeminiCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -137,6 +142,7 @@ impl GeminiSource {
         Self {
             root,
             cache: Mutex::new(GeminiCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -146,12 +152,13 @@ impl GeminiSource {
         Self {
             root: GeminiRoot::Path(tmp_root.into()),
             cache: Mutex::new(GeminiCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
     /// Read every chat recording that is new or changed and commit the calls
-    /// read. Setting `stop` abandons the drain and returns
-    /// `SourceDrainError::Stopped` having committed nothing.
+    /// read. Setting `stop` returns `SourceDrainError::Stopped` and rolls back
+    /// the batch it hits; earlier batches stay recorded.
     pub(crate) fn drain(
         &self,
         state: &SharedState,
@@ -171,199 +178,229 @@ impl GeminiSource {
         let Some(root) =
             present_root_in_lane(state, GEMINI_SOURCE_KEY, &self.root, "Gemini CLI", mode)?
         else {
+            self.pass.reset();
             return Ok(GeminiDrainOutcome {
                 root_absent: true,
                 ..GeminiDrainOutcome::default()
             });
         };
-        let (previous, files) = {
-            let mut cache = self
-                .cache
-                .lock()
-                .map_err(|_| "Gemini CLI cache lock poisoned".to_string())?;
+        with_cache(&self.cache, "Gemini CLI", |cache| {
             let files = mode
                 .files(&cache.jsonl.windows, recorded_at_ms, || {
                     files_below(root, &is_gemini_chat_recording)
                 })
                 .map_err(|error| format!("read Gemini CLI root {}: {error}", root.display()))?;
-            let previous = if mode.is_full() {
-                std::mem::take(&mut *cache)
-            } else {
-                GeminiCache {
-                    jsonl: cache.jsonl.take_hot(&files),
-                    ..GeminiCache::default()
-                }
+            let mut reader = GeminiFiles {
+                state,
+                cache,
+                recorded_at_ms,
+                stop,
+                mode,
             };
-            (previous, files)
-        };
-        let (mut previous_points, previous_verified, previous_windows) = (
-            previous.jsonl.resume,
-            previous.jsonl.prefix_verified_ms,
-            previous.jsonl.windows,
-        );
-        let previous_documents = previous.documents;
+            let pass = mode.is_full().then_some(&self.pass);
+            let mut outcome = read_in_batches(&mut reader, pass, &files, stop)?;
+            outcome.files_found = files.len();
+            Ok(outcome)
+        })
+    }
+}
 
-        let mut outcome = GeminiDrainOutcome {
-            files_found: files.len(),
-            ..GeminiDrainOutcome::default()
-        };
-        let mut next = GeminiCache::default();
-        let mut requests = Vec::new();
-        let mut evidence = Vec::new();
-        for path in files {
-            if stop.load(Ordering::Relaxed) {
-                return Err(SourceDrainError::Stopped);
-            }
-            let (calls, counts) = if path
-                .extension()
-                .is_some_and(|extension| extension == "jsonl")
-            {
-                let previous = previous_points.remove(&path);
-                let verified = previous_verified.get(&path).copied();
-                let stat = match FileStat::read_in_lane(&path, mode) {
-                    Ok(stat) => stat,
-                    Err(error) => {
-                        outcome
-                            .read_errors
-                            .push(format!("stat Gemini JSONL {}: {error}", path.display()));
-                        continue;
-                    }
-                };
-                if !mode.is_full()
-                    && !stat.fast_changed(previous_windows.get(&path), recorded_at_ms)
-                {
-                    if let Some(window) = previous_windows.get(&path) {
-                        next.jsonl.windows.insert(path.clone(), window.clone());
-                    }
-                    if let Some(previous) = previous {
-                        next.jsonl.resume.insert(path, previous);
-                    }
-                    continue;
-                }
-                next.jsonl.resume.remove(&path);
-                let check = mode.prefix_check(&path, previous.is_some(), verified, recorded_at_ms);
-                let window = previous_windows.get(&path);
-                if let Some(window) = window.filter(|window| {
-                    previous.is_some()
-                        && window.defer(
-                            &stat,
-                            recorded_at_ms,
-                            check == astrocyte_readers::sessions::jsonl_resume::PrefixCheck::Full,
-                        )
-                }) {
-                    next.jsonl
-                        .resume
-                        .insert(path.clone(), previous.expect("checked resume point"));
-                    if let Some(verified) = verified {
-                        next.jsonl.prefix_verified_ms.insert(path.clone(), verified);
-                    }
-                    next.jsonl.windows.insert(path, window.clone());
-                    continue;
-                }
-                let previous_offset = previous
-                    .as_ref()
-                    .map(astrocyte_readers::sessions::gemini::GeminiResumePoint::offset);
-                let parse = match try_parse_gemini_jsonl_resumable(&path, previous, check, stop) {
-                    Ok(parse) => parse,
-                    Err(_) if stop.load(Ordering::Relaxed) => {
-                        return Err(SourceDrainError::Stopped)
-                    }
-                    Err(error) => {
-                        outcome
-                            .read_errors
-                            .push(format!("read Gemini JSONL {}: {error}", path.display()));
-                        next.jsonl.windows.insert(
-                            path,
-                            WindowSchedule::after_read(window, stat, recorded_at_ms, false, false),
-                        );
-                        continue;
-                    }
-                };
-                let offset = parse
-                    .resume
-                    .as_ref()
-                    .map(astrocyte_readers::sessions::gemini::GeminiResumePoint::offset);
-                next.jsonl.windows.insert(
-                    path.clone(),
-                    WindowSchedule::after_read(
-                        window,
-                        stat.clone(),
-                        recorded_at_ms,
-                        parse.resumed && offset == previous_offset,
-                        offset == Some(stat.len),
-                    ),
-                );
-                if let Some(verified) =
-                    mode.verified_after(check, parse.resumed, verified, recorded_at_ms)
-                {
-                    next.jsonl.prefix_verified_ms.insert(path.clone(), verified);
-                }
-                outcome.jsonl_read += 1;
-                outcome.jsonl_resumed += usize::from(parse.resumed);
-                outcome.hashed_bytes += parse.hashed_bytes;
-                if let Some(point) = parse.resume {
-                    next.jsonl.resume.insert(path.clone(), point);
-                }
-                (parse.calls, parse.counts)
-            } else {
-                if !mode.is_full() {
-                    continue;
-                }
-                match read_document(
-                    &path,
-                    previous_documents.get(&path),
-                    recorded_at_ms,
-                    &mut outcome,
-                ) {
-                    Some((mark, parsed)) => {
-                        next.documents.insert(path.clone(), mark);
-                        parsed.unwrap_or_default()
-                    }
-                    None => DocumentCalls::default(),
-                }
-            };
-            outcome.counts.add(&counts);
-            if counts.skipped_lines > 0 {
+struct GeminiFiles<'a> {
+    state: &'a SharedState,
+    cache: &'a mut GeminiCache,
+    recorded_at_ms: i64,
+    stop: &'a AtomicBool,
+    mode: DrainMode,
+}
+
+#[derive(Default)]
+struct GeminiBatch {
+    jsonl: StagedFiles<GeminiResumePoint>,
+    /// JSON documents read or found unchanged; `None` for one that could not
+    /// be read, so that the next drain reads it whatever its metadata says.
+    documents: Vec<(PathBuf, Option<DocumentMark>)>,
+    requests: Vec<EventRecordRequest>,
+    evidence: Vec<SetAsideRecord>,
+}
+
+impl GeminiFiles<'_> {
+    /// Read an appended recording after its resume point. `None` when it was
+    /// not due or could not be read.
+    fn read_jsonl(
+        &mut self,
+        path: &Path,
+        staged: &mut StagedFiles<GeminiResumePoint>,
+        outcome: &mut GeminiDrainOutcome,
+    ) -> Result<Option<DocumentCalls>, SourceDrainError> {
+        let (mode, now) = (self.mode, self.recorded_at_ms);
+        let cache = &mut self.cache.jsonl;
+        let stat = match FileStat::read_in_lane(path, mode) {
+            Ok(stat) => stat,
+            Err(error) => {
                 outcome
-                    .skipped_lines_by_file
-                    .insert(path.clone(), counts.skipped_lines);
+                    .read_errors
+                    .push(format!("stat Gemini JSONL {}: {error}", path.display()));
+                staged.paths.push(path.to_path_buf());
+                return Ok(None);
             }
-            outcome.calls_emitted += calls.len();
-            for call in calls {
-                let locator = format!("{path:?}:message:{:?}", call.message_id);
-                match map_call(call) {
-                    Ok(request) => requests.push(request),
-                    Err(reason) => {
-                        evidence.push(SetAsideRecord { locator, reason });
-                        outcome.calls_set_aside += 1;
-                    }
+        };
+        let window = cache.windows.get(path);
+        if !mode.is_full() && !stat.fast_changed(window, now) {
+            return Ok(None);
+        }
+        let resumable = cache.resume.contains_key(path);
+        let verified = cache.prefix_verified_ms.get(path).copied();
+        let check = mode.prefix_check(path, resumable, verified, now);
+        let full_check = check == astrocyte_readers::sessions::jsonl_resume::PrefixCheck::Full;
+        if resumable && window.is_some_and(|window| window.defer(&stat, now, full_check)) {
+            return Ok(None);
+        }
+        staged.paths.push(path.to_path_buf());
+        let previous = cache.resume.remove(path);
+        let previous_offset = previous.as_ref().map(GeminiResumePoint::offset);
+        let parse = match try_parse_gemini_jsonl_resumable(path, previous, check, self.stop) {
+            Ok(parse) => parse,
+            Err(_) if self.stop.load(Ordering::Relaxed) => return Err(SourceDrainError::Stopped),
+            Err(error) => {
+                outcome
+                    .read_errors
+                    .push(format!("read Gemini JSONL {}: {error}", path.display()));
+                staged.next.windows.insert(
+                    path.to_path_buf(),
+                    WindowSchedule::after_read(window, stat, now, false, false),
+                );
+                return Ok(None);
+            }
+        };
+        let offset = parse.resume.as_ref().map(GeminiResumePoint::offset);
+        staged.next.windows.insert(
+            path.to_path_buf(),
+            WindowSchedule::after_read(
+                window,
+                stat.clone(),
+                now,
+                parse.resumed && offset == previous_offset,
+                offset == Some(stat.len),
+            ),
+        );
+        if let Some(verified) = mode.verified_after(check, parse.resumed, verified, now) {
+            staged
+                .next
+                .prefix_verified_ms
+                .insert(path.to_path_buf(), verified);
+        }
+        outcome.jsonl_read += 1;
+        outcome.jsonl_resumed += usize::from(parse.resumed);
+        outcome.hashed_bytes += parse.hashed_bytes;
+        if let Some(point) = parse.resume {
+            staged.next.resume.insert(path.to_path_buf(), point);
+        }
+        Ok(Some((parse.calls, parse.counts)))
+    }
+}
+
+impl BatchReader for GeminiFiles<'_> {
+    type Batch = GeminiBatch;
+    type Outcome = GeminiDrainOutcome;
+    type Written = ();
+
+    fn never_read(&self, path: &Path) -> bool {
+        self.cache.jsonl.windows.get(path).is_none() && !self.cache.documents.contains_key(path)
+    }
+
+    fn read_file(
+        &mut self,
+        path: &Path,
+        batch: &mut GeminiBatch,
+        outcome: &mut GeminiDrainOutcome,
+    ) -> Result<(), SourceDrainError> {
+        let read = if path
+            .extension()
+            .is_some_and(|extension| extension == "jsonl")
+        {
+            self.read_jsonl(path, &mut batch.jsonl, outcome)?
+        } else if self.mode.is_full() {
+            let previous = self.cache.documents.get(path);
+            let read = read_document(path, previous, self.recorded_at_ms, outcome);
+            let (mark, parsed) = read.map_or((None, None), |(mark, parsed)| (Some(mark), parsed));
+            batch.documents.push((path.to_path_buf(), mark));
+            parsed
+        } else {
+            None
+        };
+        let Some((calls, counts)) = read else {
+            return Ok(());
+        };
+        outcome.counts.add(&counts);
+        if counts.skipped_lines > 0 {
+            outcome
+                .skipped_lines_by_file
+                .insert(path.to_path_buf(), counts.skipped_lines);
+        }
+        outcome.calls_emitted += calls.len();
+        for call in calls {
+            let locator = format!("{path:?}:message:{:?}", call.message_id);
+            match map_call(call) {
+                Ok(request) => batch.requests.push(request),
+                Err(reason) => {
+                    batch.evidence.push(SetAsideRecord { locator, reason });
+                    outcome.calls_set_aside += 1;
                 }
             }
         }
+        Ok(())
+    }
 
-        let tally = record_requests_and_evidence_in_lane(
-            state,
+    fn records(batch: &GeminiBatch) -> usize {
+        batch.requests.len() + batch.evidence.len()
+    }
+
+    fn write(
+        &mut self,
+        batch: &mut GeminiBatch,
+        outcome: &mut GeminiDrainOutcome,
+        more_to_read: bool,
+    ) -> Result<(), SourceDrainError> {
+        let tally = record_requests_and_progress(
+            self.state,
             GEMINI_SOURCE_KEY,
-            &requests,
-            &evidence,
-            recorded_at_ms,
-            &|| stop.load(Ordering::Relaxed),
-            mode,
+            &batch.requests,
+            &batch.evidence,
+            None,
+            self.recorded_at_ms,
+            &|| self.stop.load(Ordering::Relaxed),
+            self.mode,
+            // Unreadable recordings show in this source's health only.
+            Coverage::of(more_to_read, false),
         )?;
-        outcome.rows_recorded = tally.recorded;
-        outcome.exact_redeliveries = tally.exact_redeliveries;
-        outcome.quarantined_redeliveries = tally.quarantined_redeliveries;
+        outcome.rows_recorded += tally.recorded;
+        outcome.exact_redeliveries += tally.exact_redeliveries;
+        outcome.quarantined_redeliveries += tally.quarantined_redeliveries;
+        Ok(())
+    }
 
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| "Gemini CLI cache lock poisoned".to_string())?;
-        if mode.is_full() {
-            *cache = next;
-        } else {
-            cache.jsonl.extend(next.jsonl);
+    fn adopt(&mut self, batch: GeminiBatch, (): ()) {
+        self.cache.jsonl.adopt(batch.jsonl, self.mode);
+        for (path, mark) in batch.documents {
+            match mark {
+                Some(mark) => self.cache.documents.insert(path, mark),
+                None => self.cache.documents.remove(&path),
+            };
         }
-        Ok(outcome)
+    }
+
+    fn roll_back(&mut self, batch: GeminiBatch) {
+        self.cache
+            .jsonl
+            .forget_consumed(&batch.jsonl.paths, self.mode);
+    }
+
+    fn complete(&mut self, files: &[PathBuf]) {
+        if self.mode.is_full() {
+            let files = files.iter().collect();
+            self.cache.jsonl.retain_files(&files);
+            retain_paths(&mut self.cache.documents, &files);
+        }
     }
 }
 
@@ -427,6 +464,10 @@ fn read_document(
 }
 
 impl HarnessSource for GeminiSource {
+    fn has_unread_history(&self) -> bool {
+        self.pass.has_unread_history()
+    }
+
     fn drain_fast(
         &self,
         state: &SharedState,

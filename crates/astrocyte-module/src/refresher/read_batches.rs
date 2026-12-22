@@ -1,0 +1,327 @@
+//! Saves what a transcript reader reads in batches.
+//!
+//! A harness can hold years of transcripts. Collecting all their calls before
+//! one ledger write needs memory for the whole history, locks the store for the
+//! whole write, and shows nothing until the end. So a full pass over a source's
+//! files is cut into batches: the files are read in the source's own order, and
+//! after enough calls the batch is written. Only after that write commits does
+//! the reader remember how far it read those files. A failed write therefore
+//! loses one batch, and its files are read again.
+//!
+//! A pass that reaches its time limit while some file was never read stops
+//! there, and the next drain continues it. [`ReadPass`] holds which files the
+//! pass already settled, so a continued pass neither checks them again nor
+//! forgets what they reported.
+//!
+//! Cutting a pass changes no ledger row. Every reader compares a call with the
+//! rows already in the ledger, inside the transaction that writes it, and calls
+//! arrive in the same order as in one large transaction. A reader that also
+//! compares files with each other must read them in an order that already gives
+//! the answer; the Pi reader does.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::{DrainMode, ResumeCache};
+use crate::refresher::SourceDrainError;
+
+/// When a full pass writes what it collected, and when it stops for now.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BatchLimits {
+    /// Write a batch once it holds this many calls and set-aside records. One
+    /// file is never split, so a batch can hold more.
+    pub records: usize,
+    /// End the pass after this much work if a file that was never read remains.
+    pub work: Duration,
+}
+
+impl BatchLimits {
+    const RECORDS: usize = 2_000;
+    /// The refresher thread also prices calls, polls quotas and answers bus
+    /// events, so one piece of a long history must stay short.
+    pub(crate) const WORK: Duration = Duration::from_secs(2);
+
+    /// Everything in one batch.
+    pub(crate) const UNLIMITED: Self = Self {
+        records: usize::MAX,
+        work: Duration::MAX,
+    };
+}
+
+impl Default for BatchLimits {
+    fn default() -> Self {
+        Self {
+            records: Self::RECORDS,
+            // A test decides itself where a pass ends; the speed of the machine
+            // that runs it must not.
+            work: if cfg!(test) {
+                Duration::MAX
+            } else {
+                Self::WORK
+            },
+        }
+    }
+}
+
+/// A full pass over one source's files, which can take several drains.
+#[derive(Debug, Default)]
+pub(crate) struct ReadPass<O> {
+    pub(crate) limits: BatchLimits,
+    progress: Mutex<Progress<O>>,
+}
+
+#[derive(Debug, Default)]
+struct Progress<O> {
+    /// Files whose batch is committed, or that could not be read in this pass.
+    settled: HashSet<PathBuf>,
+    /// What the committed batches counted. A continued pass goes on from here,
+    /// so its unreadable files and quarantined calls stay in the health reason
+    /// until the pass is complete, as they would in one long pass.
+    outcome: O,
+    unread_history: bool,
+}
+
+impl<O: Default> ReadPass<O> {
+    /// The last drain stopped before files that were never read. False after a
+    /// failed drain: the next ordinary tick retries it, and a store that keeps
+    /// refusing writes is not retried without a pause.
+    pub(crate) fn has_unread_history(&self) -> bool {
+        self.lock().unread_history
+    }
+
+    /// An earlier drain committed part of a pass that is not complete.
+    pub(crate) fn is_under_way(&self) -> bool {
+        !self.lock().settled.is_empty()
+    }
+
+    /// Forget the pass, when the source's files are gone.
+    pub(crate) fn reset(&self) {
+        *self.lock() = Progress::default();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Progress<O>> {
+        // Losing the progress of a pass only repeats work, so the state left by
+        // a panic is safe to use.
+        self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// How one reader reads a file, writes a batch and remembers how far it read.
+pub(crate) trait BatchReader {
+    /// What was read and not yet written, with the resume state of its files.
+    type Batch: Default;
+    /// Counters and problems of the pass.
+    type Outcome: Clone + Default;
+    /// What only the committed write knows and [`Self::adopt`] needs.
+    type Written;
+
+    /// Whether this process never read the file, so that it can hold history
+    /// the ledger does not have yet.
+    fn never_read(&self, path: &Path) -> bool;
+
+    /// Read one file into the batch. An error abandons the batch and the drain.
+    fn read_file(
+        &mut self,
+        path: &Path,
+        batch: &mut Self::Batch,
+        outcome: &mut Self::Outcome,
+    ) -> Result<(), SourceDrainError>;
+
+    /// Calls and set-aside records waiting in the batch.
+    fn records(batch: &Self::Batch) -> usize;
+
+    /// Commit the batch's calls, set-aside records and progress in one ledger
+    /// transaction. `more_to_read` says that the pass goes on after this batch.
+    /// Must not change what the reader remembers about its files.
+    fn write(
+        &mut self,
+        batch: &mut Self::Batch,
+        outcome: &mut Self::Outcome,
+        more_to_read: bool,
+    ) -> Result<Self::Written, SourceDrainError>;
+
+    /// Remember how far the batch's files were read. Called only after
+    /// [`Self::write`] committed.
+    fn adopt(&mut self, batch: Self::Batch, written: Self::Written);
+
+    /// Undo what reading the batch changed in the reader's own state.
+    fn roll_back(&mut self, batch: Self::Batch);
+
+    /// The pass read every one of `files`. Forget files that are gone.
+    fn complete(&mut self, files: &[PathBuf]);
+}
+
+/// Read `files` in the given order. `pass` is `None` for a drain that must be
+/// one transaction, such as the fast lane's short tails.
+///
+/// The outcome counts the whole pass so far, including earlier drains of it.
+pub(crate) fn read_in_batches<R: BatchReader>(
+    reader: &mut R,
+    pass: Option<&ReadPass<R::Outcome>>,
+    files: &[PathBuf],
+    stop: &AtomicBool,
+) -> Result<R::Outcome, SourceDrainError> {
+    let mut progress =
+        pass.map_or_else(Progress::default, |pass| std::mem::take(&mut *pass.lock()));
+    progress.unread_history = false;
+    let limits = pass.map_or(BatchLimits::UNLIMITED, |pass| pass.limits);
+    let result = read_pass(reader, &mut progress, limits, files, stop);
+    if let Some(pass) = pass {
+        // Also after a failure: the batches before it are committed.
+        *pass.lock() = progress;
+    }
+    result
+}
+
+fn read_pass<R: BatchReader>(
+    reader: &mut R,
+    progress: &mut Progress<R::Outcome>,
+    limits: BatchLimits,
+    files: &[PathBuf],
+    stop: &AtomicBool,
+) -> Result<R::Outcome, SourceDrainError> {
+    let started = Instant::now();
+    let open: Vec<&PathBuf> = files
+        .iter()
+        .filter(|path| !progress.settled.contains(*path))
+        .collect();
+    let mut unread = open.iter().filter(|path| reader.never_read(path)).count();
+    let mut outcome = progress.outcome.clone();
+    let mut batch = R::Batch::default();
+    let mut batch_files = Vec::new();
+    for (index, path) in open.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            reader.roll_back(batch);
+            return Err(SourceDrainError::Stopped);
+        }
+        unread -= usize::from(reader.never_read(path));
+        if let Err(error) = reader.read_file(path, &mut batch, &mut outcome) {
+            reader.roll_back(batch);
+            return Err(error);
+        }
+        batch_files.push((*path).clone());
+        if index + 1 == open.len() {
+            break;
+        }
+        // Checking files that were read before is routine work. It runs to the
+        // end of the list: stopping there each time would starve the last files.
+        let pause = unread > 0 && started.elapsed() >= limits.work;
+        if pause || R::records(&batch) >= limits.records {
+            commit(reader, std::mem::take(&mut batch), &mut outcome, true)?;
+            progress.settled.extend(batch_files.drain(..));
+            progress.outcome.clone_from(&outcome);
+        }
+        if pause {
+            progress.unread_history = true;
+            return Ok(outcome);
+        }
+    }
+    commit(reader, batch, &mut outcome, false)?;
+    reader.complete(files);
+    *progress = Progress::default();
+    Ok(outcome)
+}
+
+/// The one place that decides the order of a write and its resume state. If the
+/// resume state came first, a failed write would lose the batch's calls: the
+/// next drain would continue behind them.
+fn commit<R: BatchReader>(
+    reader: &mut R,
+    mut batch: R::Batch,
+    outcome: &mut R::Outcome,
+    more_to_read: bool,
+) -> Result<(), SourceDrainError> {
+    match reader.write(&mut batch, outcome, more_to_read) {
+        Ok(written) => {
+            reader.adopt(batch, written);
+            Ok(())
+        }
+        Err(error) => {
+            reader.roll_back(batch);
+            Err(error)
+        }
+    }
+}
+
+/// Lend a source's cache to a drain and take it back afterwards, also when the
+/// drain failed. A drain that panics leaves an empty cache, so every file is
+/// read again rather than resumed from a half-changed state.
+pub(crate) fn with_cache<T: Default, R>(
+    cache: &Mutex<T>,
+    label: &str,
+    drain: impl FnOnce(&mut T) -> Result<R, SourceDrainError>,
+) -> Result<R, SourceDrainError> {
+    let lock = || {
+        cache
+            .lock()
+            .map_err(|_| format!("{label} cache lock poisoned"))
+    };
+    let mut lent = std::mem::take(&mut *lock()?);
+    let result = drain(&mut lent);
+    *lock()? = lent;
+    result
+}
+
+/// The resume state read by one batch, waiting for its write.
+#[derive(Debug)]
+pub(crate) struct StagedFiles<P> {
+    /// Files whose state changes: `next` replaces it, or it is dropped if
+    /// `next` has none, so that the file is read from the start.
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) next: ResumeCache<P>,
+}
+
+impl<P> Default for StagedFiles<P> {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            next: ResumeCache::default(),
+        }
+    }
+}
+
+impl<P> ResumeCache<P> {
+    pub(crate) fn adopt(&mut self, staged: StagedFiles<P>, mode: DrainMode) {
+        for path in &staged.paths {
+            self.resume.remove(path);
+            // The fast lane verifies nothing, so what it does not replace stands.
+            if mode.is_full() {
+                self.prefix_verified_ms.remove(path);
+                self.windows.remove(path);
+            }
+        }
+        self.resume.extend(staged.next.resume);
+        self.prefix_verified_ms
+            .extend(staged.next.prefix_verified_ms);
+        self.windows.extend(staged.next.windows);
+    }
+
+    /// A failed batch whose parser took its resume points out of this cache:
+    /// forget those files, so the next drain reads them from the start.
+    pub(crate) fn forget_consumed(&mut self, paths: &[PathBuf], mode: DrainMode) {
+        for path in paths {
+            self.resume.remove(path);
+            if mode.is_full() {
+                self.prefix_verified_ms.remove(path);
+                self.windows.remove(path);
+            }
+        }
+    }
+
+    pub(crate) fn retain_files(&mut self, files: &HashSet<&PathBuf>) {
+        retain_paths(&mut self.resume, files);
+        retain_paths(&mut self.prefix_verified_ms, files);
+        self.windows.retain(|path| files.contains(path));
+    }
+}
+
+pub(crate) fn retain_paths<T>(map: &mut HashMap<PathBuf, T>, files: &HashSet<&PathBuf>) {
+    map.retain(|path, _| files.contains(path));
+}
+
+#[cfg(test)]
+#[path = "read_batches_tests.rs"]
+mod tests;

@@ -21,7 +21,10 @@ use astrocyte_readers::sessions::claudecode::{
 };
 use rusqlite::params;
 
-use crate::refresher::harness_drain::{keep_file_state, DrainMode};
+use crate::refresher::harness_drain::read_batches::{
+    read_in_batches, with_cache, BatchReader, ReadPass, StagedFiles,
+};
+use crate::refresher::harness_drain::{keep_file_state, Coverage, DrainMode, ResumeCache};
 use crate::refresher::thalamus_payer_join::{self, WaitQueue, WaitingCall};
 use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
@@ -78,17 +81,11 @@ pub(crate) enum UnreadableFile {
     FailRead,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ClaudeCodeCache {
-    /// Where each file's next read may resume, with the call state its
-    /// consumed bytes produced. Snapshots share retained call history; staged
-    /// reads journal changed keys and roll them back if the ledger write fails.
-    /// Offsets and scheduling metadata publish only after that write commits.
-    resume: HashMap<PathBuf, Arc<ClaudeResumePoint>>,
-    /// When each file's consumed prefix was last verified end to end.
-    prefix_verified_ms: HashMap<PathBuf, i64>,
-    windows: crate::refresher::harness_drain::WindowSchedules,
-}
+/// Where each file's next read may resume, with the call state its
+/// consumed bytes produced. Snapshots share retained call history; staged
+/// reads journal changed keys and roll them back if the ledger write fails.
+/// Offsets and scheduling metadata publish only after that write commits.
+pub(crate) type ClaudeCodeCache = ResumeCache<Arc<ClaudeResumePoint>>;
 
 #[cfg(test)]
 impl ClaudeCodeCache {
@@ -111,6 +108,7 @@ pub(crate) struct ClaudeCodeSource {
     root: ClaudeCodeRoot,
     quiet_window_ms: i64,
     cache: Mutex<ClaudeCodeCache>,
+    pub(crate) pass: ReadPass<ClaudeCodeDrainOutcome>,
 }
 
 impl ClaudeCodeSource {
@@ -134,6 +132,7 @@ impl ClaudeCodeSource {
             root,
             quiet_window_ms: CLAUDE_CODE_QUIET_WINDOW_MS,
             cache: Mutex::new(ClaudeCodeCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -156,6 +155,7 @@ impl ClaudeCodeSource {
             root,
             quiet_window_ms: CLAUDE_CODE_QUIET_WINDOW_MS,
             cache: Mutex::new(ClaudeCodeCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -165,14 +165,15 @@ impl ClaudeCodeSource {
             root: ClaudeCodeRoot::Path(root.into()),
             quiet_window_ms: CLAUDE_CODE_QUIET_WINDOW_MS,
             cache: Mutex::new(ClaudeCodeCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
     /// Read every session file from where the last drain stopped and commit
     /// the calls that completed. A file that cannot be read keeps its old resume
     /// point and does not hold back the others. Setting `stop` abandons the drain between
-    /// files or between events and returns `SourceDrainError::Stopped` having
-    /// committed nothing.
+    /// files or between events and returns `SourceDrainError::Stopped`; only the
+    /// batch it hits is rolled back.
     pub(crate) fn drain(
         &self,
         state: &SharedState,
@@ -216,6 +217,7 @@ impl ClaudeCodeSource {
                         false,
                     );
                     mode.remove_runtime(state, CLAUDE_CODE_SOURCE_KEY)?;
+                    self.pass.reset();
                     return Ok(ClaudeCodeDrainOutcome {
                         root_absent: true,
                         ..ClaudeCodeDrainOutcome::default()
@@ -231,81 +233,114 @@ impl ClaudeCodeSource {
                 }
             }
         }
-        let (previous, hot) = {
-            use crate::refresher::harness_drain::select_files;
-            let cache = self
-                .cache
-                .lock()
-                .map_err(|_| "Claude Code cache lock poisoned".to_string())?;
-            if mode.is_full() {
-                (cache.clone(), Vec::new())
+        with_cache(&self.cache, "Claude Code", |cache| {
+            let files = if mode.is_full() {
+                jsonl_files(root)
+                    .map(|files| files.into_iter().map(|(path, _)| path).collect())
+                    .map_err(|error| projects_root_error(root, &error))?
             } else {
-                let hot = cache.windows.hot_paths(recorded_at_ms);
-                let stage = ClaudeCodeCache {
-                    resume: select_files(&cache.resume, &hot),
-                    prefix_verified_ms: select_files(&cache.prefix_verified_ms, &hot),
-                    windows: cache.windows.select(&hot),
-                };
-                (stage, hot)
-            }
-        };
-        let read = read_projects(
-            root,
-            &previous,
-            recorded_at_ms,
-            self.quiet_window_ms,
-            None,
-            stop,
-            mode,
-            ClaudeFileOptions::default(),
-            UnreadableFile::ReadOthers,
-            None,
-        )?;
-        let ClaudeCodeRead {
-            mut outcome,
-            requests,
-            set_aside,
-            cache: next_cache,
-            completed_at_ms: _,
-            transactions,
-        } = read;
-        let recorded = record_requests_in_lane(
-            state,
-            CLAUDE_CODE_SOURCE_KEY,
-            &requests,
-            &set_aside,
-            recorded_at_ms,
-            &mut outcome,
-            &|| stop.load(Ordering::Relaxed),
-            mode,
-            None,
-        );
-        for transaction in transactions {
-            if recorded.is_ok() {
-                transaction.commit();
-            } else {
-                transaction.rollback();
-            }
-        }
-        recorded?;
+                cache.windows.hot_paths(recorded_at_ms)
+            };
+            let mut reader = ClaudeCodeFiles {
+                state,
+                root,
+                cache,
+                files: ProjectFiles {
+                    recorded_at_ms,
+                    quiet_window_ms: self.quiet_window_ms,
+                    work_class: None,
+                    stop,
+                    mode,
+                    options: ClaudeFileOptions::default(),
+                    unreadable: UnreadableFile::ReadOthers,
+                    before_restart: None,
+                },
+            };
+            let pass = mode.is_full().then_some(&self.pass);
+            read_in_batches(&mut reader, pass, &files, stop)
+        })
+    }
+}
 
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| "Claude Code cache lock poisoned".to_string())?;
-        if mode.is_full() {
-            *cache = next_cache;
-        } else {
-            for path in hot {
-                cache.resume.remove(&path);
-            }
-            cache.resume.extend(next_cache.resume);
-            cache
-                .prefix_verified_ms
-                .extend(next_cache.prefix_verified_ms);
-            cache.windows.extend(next_cache.windows);
+fn projects_root_error(root: &Path, error: &std::io::Error) -> String {
+    format!("read Claude Code projects root {}: {error}", root.display())
+}
+
+struct ClaudeCodeFiles<'a> {
+    state: &'a SharedState,
+    root: &'a Path,
+    cache: &'a mut ClaudeCodeCache,
+    files: ProjectFiles<'a, 'static>,
+}
+
+impl BatchReader for ClaudeCodeFiles<'_> {
+    type Batch = ClaudeCodeBatch;
+    type Outcome = ClaudeCodeDrainOutcome;
+    type Written = ();
+
+    fn never_read(&self, path: &Path) -> bool {
+        self.cache.windows.get(path).is_none()
+    }
+
+    fn read_file(
+        &mut self,
+        path: &Path,
+        batch: &mut ClaudeCodeBatch,
+        outcome: &mut ClaudeCodeDrainOutcome,
+    ) -> Result<(), SourceDrainError> {
+        let depth = path
+            .strip_prefix(self.root)
+            .expect("listed path below root")
+            .components()
+            .count()
+            .saturating_sub(1);
+        *outcome.files_by_depth.entry(depth).or_default() += 1;
+        self.files
+            .read(path, self.cache, batch, outcome)
+            .map(|_| ())
+    }
+
+    fn records(batch: &ClaudeCodeBatch) -> usize {
+        batch.requests.len() + batch.set_aside.len()
+    }
+
+    fn write(
+        &mut self,
+        batch: &mut ClaudeCodeBatch,
+        outcome: &mut ClaudeCodeDrainOutcome,
+        more_to_read: bool,
+    ) -> Result<(), SourceDrainError> {
+        let coverage = Coverage::of(more_to_read, !outcome.read_errors.is_empty());
+        let stop = self.files.stop;
+        record_requests_with_coverage(
+            self.state,
+            CLAUDE_CODE_SOURCE_KEY,
+            &batch.requests,
+            &batch.set_aside,
+            self.files.recorded_at_ms,
+            outcome,
+            &|| stop.load(Ordering::Relaxed),
+            self.files.mode,
+            None,
+            coverage,
+        )
+    }
+
+    fn adopt(&mut self, batch: ClaudeCodeBatch, (): ()) {
+        for transaction in batch.transactions {
+            transaction.commit();
         }
-        Ok(outcome)
+        self.cache.adopt(batch.files, self.files.mode);
+    }
+
+    fn roll_back(&mut self, batch: ClaudeCodeBatch) {
+        batch.roll_back();
+    }
+
+    fn complete(&mut self, files: &[PathBuf]) {
+        if self.files.mode.is_full() {
+            self.cache.retain_files(&files.iter().collect());
+        }
     }
 }
 
@@ -319,8 +354,29 @@ pub(crate) struct ClaudeCodeRead {
     pub(crate) transactions: Vec<ReadTransaction>,
 }
 
-/// Read a Claude projects directory, returning proposed file offsets and call
-/// state separately so failed ledger commits cannot skip calls on the next drain.
+/// Files read from a projects directory and not yet recorded.
+#[derive(Default)]
+struct ClaudeCodeBatch {
+    files: StagedFiles<Arc<ClaudeResumePoint>>,
+    requests: Vec<EventRecordRequest>,
+    completed_at_ms: HashMap<String, Option<i64>>,
+    set_aside: Vec<crate::refresher::SetAsideRecord>,
+    /// Call histories changed by these files, until their write commits.
+    transactions: Vec<ReadTransaction>,
+}
+
+impl ClaudeCodeBatch {
+    fn roll_back(self) {
+        for transaction in self.transactions.into_iter().rev() {
+            transaction.rollback();
+        }
+    }
+}
+
+/// Read a whole Claude projects directory at once, returning proposed file
+/// offsets and call state separately so failed ledger commits cannot skip calls
+/// on the next drain. The returned cache holds the state of every file read or
+/// kept.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_projects(
     root: &Path,
@@ -334,10 +390,8 @@ pub(crate) fn read_projects(
     unreadable: UnreadableFile,
     before_restart: Option<&mut dyn FnMut() -> std::io::Result<u64>>,
 ) -> Result<ClaudeCodeRead, SourceDrainError> {
-    let mut transactions = Vec::new();
-    let result = read_projects_staged(
-        root,
-        previous,
+    let files = jsonl_files(root).map_err(|error| projects_root_error(root, &error))?;
+    let mut reader = ProjectFiles {
         recorded_at_ms,
         quiet_window_ms,
         work_class,
@@ -346,154 +400,113 @@ pub(crate) fn read_projects(
         options,
         unreadable,
         before_restart,
-        &mut transactions,
-    );
-    match result {
-        Ok(mut read) => {
-            read.transactions = transactions;
-            Ok(read)
-        }
-        Err(error) => {
-            for transaction in transactions.into_iter().rev() {
-                transaction.rollback();
+    };
+    let mut batch = ClaudeCodeBatch::default();
+    let mut outcome = ClaudeCodeDrainOutcome::default();
+    for (path, depth) in files {
+        *outcome.files_by_depth.entry(depth).or_default() += 1;
+        let read = if stop.load(Ordering::Relaxed) {
+            Err(SourceDrainError::Stopped)
+        } else {
+            reader.read(&path, previous, &mut batch, &mut outcome)
+        };
+        match read {
+            Ok(FileRead::Replaced) => {}
+            Ok(FileRead::Kept) => {
+                let next = &mut batch.files.next;
+                keep_file_state(
+                    path.clone(),
+                    previous.resume.get(&path).cloned(),
+                    previous.prefix_verified_ms.get(&path).copied(),
+                    previous.windows.get(&path),
+                    &mut next.resume,
+                    &mut next.prefix_verified_ms,
+                    &mut next.windows,
+                );
             }
-            Err(error)
+            Err(error) => {
+                batch.roll_back();
+                return Err(error);
+            }
         }
     }
+    Ok(ClaudeCodeRead {
+        outcome,
+        requests: batch.requests,
+        completed_at_ms: batch.completed_at_ms,
+        set_aside: batch.set_aside,
+        cache: batch.files.next,
+        transactions: batch.transactions,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn read_projects_staged(
-    root: &Path,
-    previous: &ClaudeCodeCache,
+/// What one visit does to a file's resume state.
+enum FileRead {
+    /// Not due, or not readable now: the earlier state stands.
+    Kept,
+    /// The batch holds the new state.
+    Replaced,
+}
+
+/// How to read each file of one projects directory.
+struct ProjectFiles<'a, 'r> {
     recorded_at_ms: i64,
     quiet_window_ms: i64,
-    work_class: Option<&str>,
-    stop: &AtomicBool,
+    work_class: Option<&'a str>,
+    stop: &'a AtomicBool,
     mode: DrainMode,
     options: ClaudeFileOptions,
     unreadable: UnreadableFile,
-    mut before_restart: Option<&mut dyn FnMut() -> std::io::Result<u64>>,
-    transactions: &mut Vec<ReadTransaction>,
-) -> Result<ClaudeCodeRead, SourceDrainError> {
-    let files = if mode.is_full() {
-        jsonl_files(root)
-    } else {
-        mode.files(&previous.windows, recorded_at_ms, || {
-            jsonl_files(root).map(|files| files.into_iter().map(|(path, _)| path).collect())
-        })
-        .map(|files| {
-            files
-                .into_iter()
-                .map(|path| {
-                    let depth = path
-                        .strip_prefix(root)
-                        .expect("cached path below root")
-                        .components()
-                        .count()
-                        .saturating_sub(1);
-                    (path, depth)
-                })
-                .collect()
-        })
-    }
-    .map_err(|error| format!("read Claude Code projects root {}: {error}", root.display()))?;
-    let mut previous_points = previous.resume.clone();
-    let previous_verified = &previous.prefix_verified_ms;
+    before_restart: Option<&'r mut (dyn FnMut() -> std::io::Result<u64> + 'r)>,
+}
 
-    let mut outcome = ClaudeCodeDrainOutcome::default();
-    let mut resume_points = HashMap::with_capacity(files.len());
-    let mut verified_ms = HashMap::with_capacity(files.len());
-    let mut windows = crate::refresher::harness_drain::WindowSchedules::default();
-    if !mode.is_full() {
-        resume_points.clone_from(&previous.resume);
-        verified_ms.clone_from(previous_verified);
-        windows.clone_from(&previous.windows);
-    }
-    let mut requests = Vec::new();
-    let mut completed_at_ms = HashMap::new();
-    let mut set_aside = Vec::new();
-    let mut cutoff = options.imported_through_bytes;
-    for (path, depth) in files {
-        if stop.load(Ordering::Relaxed) {
-            return Err(SourceDrainError::Stopped);
-        }
-        *outcome.files_by_depth.entry(depth).or_default() += 1;
-        let stat = match crate::refresher::harness_drain::FileStat::read_in_lane(&path, mode) {
+impl ProjectFiles<'_, '_> {
+    fn read(
+        &mut self,
+        path: &Path,
+        previous: &ClaudeCodeCache,
+        batch: &mut ClaudeCodeBatch,
+        outcome: &mut ClaudeCodeDrainOutcome,
+    ) -> Result<FileRead, SourceDrainError> {
+        let (mode, now, stop) = (self.mode, self.recorded_at_ms, self.stop);
+        let stat = match crate::refresher::harness_drain::FileStat::read_in_lane(path, mode) {
             Ok(stat) => stat,
             Err(error) => {
                 let reason = format!("stat Claude Code session {}: {error}", path.display());
-                if unreadable == UnreadableFile::FailRead {
-                    return Err(reason.into());
-                }
-                outcome.read_errors.push(reason);
-                let point = previous_points.remove(&path);
-                let verified = previous_verified.get(&path).copied();
-                let window = previous.windows.get(&path);
-                keep_file_state(
-                    path,
-                    point,
-                    verified,
-                    window,
-                    &mut resume_points,
-                    &mut verified_ms,
-                    &mut windows,
-                );
-                continue;
+                return self.unreadable(reason, outcome);
             }
         };
-        if !mode.is_full() && !stat.fast_changed(previous.windows.get(&path), recorded_at_ms) {
-            continue;
+        let window = previous.windows.get(path);
+        if !mode.is_full() && !stat.fast_changed(window, now) {
+            return Ok(FileRead::Kept);
         }
-        resume_points.remove(&path);
-        let point = previous_points.remove(&path);
-        let check = if mode.prefix_check(
-            &path,
-            point.is_some(),
-            previous_verified.get(&path).copied(),
-            recorded_at_ms,
-        ) == astrocyte_readers::sessions::jsonl_resume::PrefixCheck::Full
+        let point = previous.resume.get(path);
+        let verified = previous.prefix_verified_ms.get(path).copied();
+        let check = mode.prefix_check(path, point.is_some(), verified, now);
+        if point.is_some()
+            && window
+                .is_some_and(|window| window.defer(&stat, now, check == ClaudePrefixCheck::Full))
         {
-            ClaudePrefixCheck::Full
-        } else {
-            ClaudePrefixCheck::Window
-        };
-        let window = previous.windows.get(&path);
-        if let (Some(point), Some(window)) = (point.as_ref(), window) {
-            if window.defer(&stat, recorded_at_ms, check == ClaudePrefixCheck::Full) {
-                let verified = previous_verified.get(&path).copied();
-                keep_file_state(
-                    path,
-                    Some(point.clone()),
-                    verified,
-                    Some(window),
-                    &mut resume_points,
-                    &mut verified_ms,
-                    &mut windows,
-                );
-                continue;
-            }
+            return Ok(FileRead::Kept);
         }
-        let previous_offset = point.as_ref().map(|point| point.offset());
-        let file_options = ClaudeFileOptions {
-            imported_through_bytes: cutoff,
-            ..options
-        };
+        let previous_offset = point.map(|point| point.offset());
+        let file_options = self.options;
+        let cutoff = &mut self.options.imported_through_bytes;
         let mut observed_len = stat.len;
-        let mut refresh = before_restart.as_mut().map(|refresh| {
+        let mut refresh = self.before_restart.as_mut().map(|refresh| {
             |len| {
-                cutoff = refresh()?;
+                *cutoff = refresh()?;
                 // The scheduling stat may describe the old journal.
                 observed_len = len;
-                Ok(cutoff)
+                Ok(*cutoff)
             }
         });
         let (parse, transaction) = parse_claude_file_with_restart(
-            &path,
-            point.as_deref().cloned(),
+            path,
+            point.map(|point| ClaudeResumePoint::clone(point)),
             check,
-            recorded_at_ms,
-            quiet_window_ms,
+            now,
+            self.quiet_window_ms,
             file_options,
             stop,
             refresh.as_mut().map(|refresh| refresh as &mut _),
@@ -506,25 +519,13 @@ fn read_projects_staged(
                 return Err(SourceDrainError::Stopped);
             }
             let reason = format!("read Claude Code session file {}: {reason}", path.display());
-            if unreadable == UnreadableFile::FailRead {
-                return Err(reason.into());
-            }
-            outcome.read_errors.push(reason);
-            let verified = previous_verified.get(&path).copied();
-            keep_file_state(
-                path,
-                point,
-                verified,
-                window,
-                &mut resume_points,
-                &mut verified_ms,
-                &mut windows,
-            );
-            continue;
+            return self.unreadable(reason, outcome);
         }
-        transactions.push(transaction);
+        batch.transactions.push(transaction);
+        batch.files.paths.push(path.to_path_buf());
+        let next = &mut batch.files.next;
         let offset = parse.resume.as_ref().map(ClaudeResumePoint::offset);
-        if options.final_tail && offset.is_none_or(|offset| offset < observed_len) {
+        if self.options.final_tail && offset.is_none_or(|offset| offset < observed_len) {
             return Err(format!(
                 "Claude Code done file {} was not read through its observed length",
                 path.display()
@@ -532,31 +533,31 @@ fn read_projects_staged(
             .into());
         }
         if let Some(range) = parse.rejected_tail {
-            set_aside.push(crate::refresher::SetAsideRecord {
+            batch.set_aside.push(crate::refresher::SetAsideRecord {
                 locator: format!("{path:?}:bytes:{}..{}", range.start, range.end),
                 reason: "Claude Code final record could not be decoded".into(),
             });
         }
-        windows.insert(
-            path.clone(),
+        next.windows.insert(
+            path.to_path_buf(),
             crate::refresher::harness_drain::WindowSchedule::after_read(
                 window,
                 stat.clone(),
-                recorded_at_ms,
+                now,
                 parse.resumed && offset == previous_offset,
                 offset == Some(observed_len) && parse.pending_calls == 0,
             ),
         );
-        set_aside.extend(parse.set_aside.into_iter().map(|(line, reason)| {
-            crate::refresher::SetAsideRecord {
-                locator: format!("{path:?}:line:{line}"),
-                reason,
-            }
-        }));
-        if mode.is_full() && (check == ClaudePrefixCheck::Full || !parse.resumed) {
-            verified_ms.insert(path.clone(), recorded_at_ms);
-        } else if let Some(&verified) = previous_verified.get(&path) {
-            verified_ms.insert(path.clone(), verified);
+        batch
+            .set_aside
+            .extend(parse.set_aside.into_iter().map(|(line, reason)| {
+                crate::refresher::SetAsideRecord {
+                    locator: format!("{path:?}:line:{line}"),
+                    reason,
+                }
+            }));
+        if let Some(verified) = mode.verified_after(check, parse.resumed, verified, now) {
+            next.prefix_verified_ms.insert(path.to_path_buf(), verified);
         }
         outcome.files_read += 1;
         if parse.resumed {
@@ -567,42 +568,50 @@ fn read_projects_staged(
         if parse.counts.skipped_lines > 0 {
             outcome
                 .skipped_lines_by_file
-                .insert(path.clone(), parse.counts.skipped_lines);
+                .insert(path.to_path_buf(), parse.counts.skipped_lines);
         }
         outcome.calls_pending += parse.pending_calls;
         outcome.calls_emitted += parse.calls.len();
         if let Some(point) = parse.resume {
-            resume_points.insert(path.clone(), Arc::new(point));
+            next.resume.insert(path.to_path_buf(), Arc::new(point));
         }
         for call in parse.calls {
             let locator = format!("{path:?}:line:{}", call.source_line);
             let completed = call.completed_at_ms;
             match map_call(call) {
                 Ok(mut request) => {
-                    request.work_class = work_class.map(str::to_owned);
-                    completed_at_ms.insert(request.producer_ref.clone(), completed);
-                    requests.push(request);
+                    request.work_class = self.work_class.map(str::to_owned);
+                    batch
+                        .completed_at_ms
+                        .insert(request.producer_ref.clone(), completed);
+                    batch.requests.push(request);
                 }
-                Err(reason) => set_aside.push(crate::refresher::SetAsideRecord { locator, reason }),
+                Err(reason) => batch
+                    .set_aside
+                    .push(crate::refresher::SetAsideRecord { locator, reason }),
             }
         }
+        Ok(FileRead::Replaced)
     }
 
-    Ok(ClaudeCodeRead {
-        outcome,
-        requests,
-        completed_at_ms,
-        set_aside,
-        cache: ClaudeCodeCache {
-            resume: resume_points,
-            prefix_verified_ms: verified_ms,
-            windows,
-        },
-        transactions: Vec::new(),
-    })
+    fn unreadable(
+        &self,
+        reason: String,
+        outcome: &mut ClaudeCodeDrainOutcome,
+    ) -> Result<FileRead, SourceDrainError> {
+        if self.unreadable == UnreadableFile::FailRead {
+            return Err(reason.into());
+        }
+        outcome.read_errors.push(reason);
+        Ok(FileRead::Kept)
+    }
 }
 
 impl crate::refresher::harness_drain::HarnessSource for ClaudeCodeSource {
+    fn has_unread_history(&self) -> bool {
+        self.pass.has_unread_history()
+    }
+
     fn drain_fast(
         &self,
         state: &SharedState,
@@ -780,6 +789,34 @@ pub(crate) fn record_requests_in_lane(
     mode: DrainMode,
     payer_wait: Option<(&mut WaitQueue, &[WaitingCall])>,
 ) -> Result<(), SourceDrainError> {
+    let coverage = Coverage::of(false, !outcome.read_errors.is_empty());
+    record_requests_with_coverage(
+        state,
+        source_key,
+        requests,
+        set_aside,
+        recorded_at_ms,
+        outcome,
+        stop_requested,
+        mode,
+        payer_wait,
+        coverage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_requests_with_coverage(
+    state: &SharedState,
+    source_key: &str,
+    requests: &[EventRecordRequest],
+    set_aside: &[crate::refresher::SetAsideRecord],
+    recorded_at_ms: i64,
+    outcome: &mut ClaudeCodeDrainOutcome,
+    stop_requested: &dyn Fn() -> bool,
+    mode: DrainMode,
+    payer_wait: Option<(&mut WaitQueue, &[WaitingCall])>,
+    coverage: Coverage,
+) -> Result<(), SourceDrainError> {
     let payer_has_work = payer_wait
         .as_ref()
         .is_some_and(|(queue, calls)| !queue.is_empty() || !calls.is_empty());
@@ -871,7 +908,7 @@ pub(crate) fn record_requests_in_lane(
                 source_key,
                 "Claude Code",
                 recorded_at_ms,
-                !outcome.read_errors.is_empty(),
+                coverage,
             )?;
         }
         Ok((
@@ -891,18 +928,18 @@ pub(crate) fn record_requests_in_lane(
         Err(reason) => return Err(SourceDrainError::Failed(reason)),
     };
     crate::refresher::harness_drain::warn_set_aside(source_key, &newly_seen);
-    outcome.thalamus_skips = thalamus_skips;
+    outcome.thalamus_skips += thalamus_skips;
     let tally = crate::refresher::harness_drain::RecordTally::from_dispositions(dispositions);
-    outcome.rows_recorded = tally.recorded;
-    outcome.exact_redeliveries = tally.exact_redeliveries;
+    outcome.rows_recorded += tally.recorded;
+    outcome.exact_redeliveries += tally.exact_redeliveries;
     if let (Some((queue, _)), Some(resolved)) = (payer_wait, resolution) {
         outcome.exact_redeliveries += resolved.already_recorded;
         *queue = resolved.next;
         state.set_payer_waiting(source_key, queue.len());
         thalamus_payer_join::warn_overflow(source_key, resolved.overflow_started);
     }
-    outcome.quarantined_redeliveries = tally.quarantined_redeliveries;
-    outcome.quarantined_refs = quarantined_refs;
+    outcome.quarantined_redeliveries += tally.quarantined_redeliveries;
+    outcome.quarantined_refs.extend(quarantined_refs);
     Ok(())
 }
 

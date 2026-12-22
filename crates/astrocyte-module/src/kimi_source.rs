@@ -26,6 +26,7 @@ use astrocyte_readers::sessions::kimi::{
     try_parse_kimi_wire_resumable, KimiCall, KimiParseCounts, KimiResumePoint,
 };
 
+use crate::refresher::harness_drain::read_batches::ReadPass;
 use crate::refresher::harness_drain::{
     derived_measurement, drain_jsonl, health_reason, verbatim_measurement, HarnessSource,
     JsonlDrainOutcome, JsonlRead, ResumeCache, SourceRoot as KimiRoot,
@@ -41,6 +42,7 @@ pub(crate) type KimiDrainOutcome = JsonlDrainOutcome<KimiParseCounts>;
 pub(crate) struct KimiSource {
     root: KimiRoot,
     cache: Mutex<ResumeCache<KimiResumePoint>>,
+    pub(crate) pass: ReadPass<KimiDrainOutcome>,
 }
 
 impl KimiSource {
@@ -63,6 +65,7 @@ impl KimiSource {
         Self {
             root,
             cache: Mutex::new(ResumeCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -84,6 +87,7 @@ impl KimiSource {
         Self {
             root,
             cache: Mutex::new(ResumeCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -93,10 +97,12 @@ impl KimiSource {
         Self {
             root: KimiRoot::Path(sessions_root.into()),
             cache: Mutex::new(ResumeCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
-    /// Read and commit the wire logs; a stop rolls back the whole drain.
+    /// Read and commit the wire logs; a stop or a failed write rolls back only
+    /// the batch it hits.
     pub(crate) fn drain(
         &self,
         state: &SharedState,
@@ -119,6 +125,7 @@ impl KimiSource {
             "Kimi CLI",
             &self.root,
             &self.cache,
+            &self.pass,
             recorded_at_ms,
             stop,
             &|path| path.file_name().is_some_and(|name| name == "wire.jsonl"),
@@ -146,6 +153,10 @@ impl KimiSource {
 }
 
 impl HarnessSource for KimiSource {
+    fn has_unread_history(&self) -> bool {
+        self.pass.has_unread_history()
+    }
+
     fn drain_fast(
         &self,
         state: &SharedState,

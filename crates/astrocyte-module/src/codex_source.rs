@@ -19,10 +19,13 @@ use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput, StepDetail};
 use astrocyte_readers::sessions::codex::{
     is_codex_archive, parse_codex_file_with_stop, CodexCall, CodexDerived, CodexParseCounts,
-    CodexPrefixCheck, CodexResumePoint,
+    CodexResumePoint,
 };
 
-use crate::refresher::harness_drain::{keep_file_state, DrainMode};
+use crate::refresher::harness_drain::read_batches::{
+    read_in_batches, retain_paths, with_cache, BatchReader, ReadPass, StagedFiles,
+};
+use crate::refresher::harness_drain::{DrainMode, ResumeCache};
 use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
 
@@ -73,10 +76,7 @@ struct CodexCache {
     /// consumed bytes produced. Snapshots share turn counters; staged reads
     /// journal changed counters and restore them if the ledger write fails.
     /// Offsets and scheduling metadata publish only after that write commits.
-    resume: HashMap<PathBuf, Arc<CodexResumePoint>>,
-    /// When each file's consumed prefix was last verified end to end.
-    prefix_verified_ms: HashMap<PathBuf, i64>,
-    windows: crate::refresher::harness_drain::WindowSchedules,
+    files: ResumeCache<Arc<CodexResumePoint>>,
     failed_archives: HashMap<PathBuf, FailedArchive>,
 }
 
@@ -90,6 +90,7 @@ enum CodexHome {
 pub(crate) struct CodexSource {
     home: CodexHome,
     cache: Mutex<CodexCache>,
+    pub(crate) pass: ReadPass<CodexDrainOutcome>,
 }
 
 impl CodexSource {
@@ -112,6 +113,7 @@ impl CodexSource {
         Self {
             home: root,
             cache: Mutex::new(CodexCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -133,6 +135,7 @@ impl CodexSource {
         Self {
             home,
             cache: Mutex::new(CodexCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
@@ -142,14 +145,15 @@ impl CodexSource {
         Self {
             home: CodexHome::Path(codex_home.into()),
             cache: Mutex::new(CodexCache::default()),
+            pass: ReadPass::default(),
         }
     }
 
     /// Read every rollout from where the last drain stopped and commit the
     /// calls read. A rollout that cannot be read keeps its old resume point and
     /// does not hold back the others. Setting `stop` abandons the drain between
-    /// files or between events and returns `SourceDrainError::Stopped` having
-    /// committed nothing.
+    /// files or between events and returns `SourceDrainError::Stopped`; only
+    /// the batch it hits is rolled back.
     pub(crate) fn drain(
         &self,
         state: &SharedState,
@@ -165,26 +169,6 @@ impl CodexSource {
         recorded_at_ms: i64,
         stop: &AtomicBool,
         mode: DrainMode,
-    ) -> Result<CodexDrainOutcome, SourceDrainError> {
-        let mut transactions = Vec::new();
-        let result = self.drain_staged(state, recorded_at_ms, stop, mode, &mut transactions);
-        for transaction in transactions.into_iter().rev() {
-            if result.is_ok() {
-                transaction.commit();
-            } else {
-                transaction.rollback();
-            }
-        }
-        result
-    }
-
-    fn drain_staged(
-        &self,
-        state: &SharedState,
-        recorded_at_ms: i64,
-        stop: &AtomicBool,
-        mode: DrainMode,
-        transactions: &mut Vec<astrocyte_readers::sessions::claudecode::ReadTransaction>,
     ) -> Result<CodexDrainOutcome, SourceDrainError> {
         let home = match &self.home {
             CodexHome::Path(home) => home,
@@ -225,6 +209,7 @@ impl CodexSource {
                 false,
             );
             mode.remove_runtime(state, CODEX_SOURCE_KEY)?;
+            self.pass.reset();
             return Ok(CodexDrainOutcome {
                 root_absent: true,
                 ..CodexDrainOutcome::default()
@@ -244,15 +229,10 @@ impl CodexSource {
             );
             mode.ensure_runtime(state, CODEX_SOURCE_KEY)?;
         }
-        let mut outcome = CodexDrainOutcome::default();
-        let (mut previous_points, previous_verified, previous_windows, previous_failures, files) = {
-            use crate::refresher::harness_drain::select_files;
-            let cache = self
-                .cache
-                .lock()
-                .map_err(|_| "Codex cache lock poisoned".to_string())?;
+        let mut files_by_directory = BTreeMap::new();
+        let mut outcome = with_cache(&self.cache, "Codex", |cache| {
             let files = mode
-                .files(&cache.windows, recorded_at_ms, || {
+                .files(&cache.files.windows, recorded_at_ms, || {
                     let mut files = Vec::new();
                     for (directory, root) in &present {
                         let found = jsonl_files(root).map_err(|error| {
@@ -261,245 +241,262 @@ impl CodexSource {
                                 format!("read Codex session root {}: {error}", root.display()),
                             )
                         })?;
-                        outcome.files_by_directory.insert(directory, found.len());
+                        files_by_directory.insert(*directory, found.len());
                         files.extend(found);
                     }
                     Ok(files)
                 })
                 .map_err(|error| error.to_string())?;
-            (
-                select_files(&cache.resume, &files),
-                select_files(&cache.prefix_verified_ms, &files),
-                cache.windows.select(&files),
-                select_files(&cache.failed_archives, &files),
-                files,
-            )
-        };
+            let mut reader = CodexFiles {
+                state,
+                cache,
+                recorded_at_ms,
+                stop,
+                mode,
+            };
+            let pass = mode.is_full().then_some(&self.pass);
+            read_in_batches(&mut reader, pass, &files, stop)
+        })?;
+        outcome.files_by_directory = files_by_directory;
+        Ok(outcome)
+    }
+}
 
-        let mut resume_points = HashMap::with_capacity(files.len());
-        let mut verified_ms = HashMap::with_capacity(files.len());
-        let mut windows = crate::refresher::harness_drain::WindowSchedules::default();
-        let mut failed_archives = HashMap::new();
-        if !mode.is_full() {
-            resume_points.clone_from(&previous_points);
-            verified_ms.clone_from(&previous_verified);
-            windows.clone_from(&previous_windows);
+struct CodexFiles<'a> {
+    state: &'a SharedState,
+    cache: &'a mut CodexCache,
+    recorded_at_ms: i64,
+    stop: &'a AtomicBool,
+    mode: DrainMode,
+}
+
+#[derive(Default)]
+struct CodexBatch {
+    files: StagedFiles<Arc<CodexResumePoint>>,
+    failed_archives: Vec<(PathBuf, FailedArchive)>,
+    requests: Vec<EventRecordRequest>,
+    set_aside: Vec<crate::refresher::SetAsideRecord>,
+    /// Turn counters changed by this batch's files, until its write commits.
+    transactions: Vec<astrocyte_readers::sessions::claudecode::ReadTransaction>,
+}
+
+impl BatchReader for CodexFiles<'_> {
+    type Batch = CodexBatch;
+    type Outcome = CodexDrainOutcome;
+    type Written = ();
+
+    fn never_read(&self, path: &Path) -> bool {
+        self.cache.files.windows.get(path).is_none()
+            && !self.cache.failed_archives.contains_key(path)
+    }
+
+    fn read_file(
+        &mut self,
+        path: &Path,
+        batch: &mut CodexBatch,
+        outcome: &mut CodexDrainOutcome,
+    ) -> Result<(), SourceDrainError> {
+        use astrocyte_readers::sessions::jsonl_resume::PrefixCheck;
+
+        let (mode, now) = (self.mode, self.recorded_at_ms);
+        let archive = is_codex_archive(path);
+        if archive && !mode.is_full() {
+            return Ok(());
         }
-        let mut requests = Vec::new();
-        let mut set_aside = Vec::new();
-        for path in files.iter().cloned() {
-            if stop.load(Ordering::Relaxed) {
+        let stat = match crate::refresher::harness_drain::FileStat::read_in_lane(path, mode) {
+            Ok(stat) => stat,
+            Err(error) if archive => {
+                outcome
+                    .archive_retries
+                    .push(format!("inspect Codex archive {}: {error}", path.display()));
+                batch.files.paths.push(path.to_path_buf());
+                return Ok(());
+            }
+            Err(error) => {
+                outcome
+                    .read_errors
+                    .push(format!("stat Codex session {}: {error}", path.display()));
+                return Ok(());
+            }
+        };
+        let window = self.cache.files.windows.get(path);
+        if !mode.is_full() && !stat.fast_changed(window, now) {
+            return Ok(());
+        }
+        let previous = self.cache.files.resume.get(path);
+        let previous_failure = self
+            .cache
+            .failed_archives
+            .get(path)
+            .filter(|failure| stat.same_file_and_size(&failure.stat));
+        if previous_failure.is_some_and(|failure| failure.handled) {
+            return Ok(());
+        }
+        let verified = self.cache.files.prefix_verified_ms.get(path).copied();
+        let check = mode.prefix_check(
+            path,
+            previous.is_some() || (archive && window.is_some()),
+            verified,
+            now,
+        );
+        let full_check = check == PrefixCheck::Full;
+        let deferred = window.is_some_and(|window| {
+            (archive && window.defer_archive(&stat, now, full_check))
+                || (previous.is_some() && window.defer(&stat, now, full_check))
+        });
+        if deferred {
+            return Ok(());
+        }
+        let previous_offset = previous.map(|point| point.offset());
+        let (parse, transaction) = parse_codex_file_with_stop(
+            path,
+            previous.map(|point| CodexResumePoint::clone(point)),
+            check,
+            self.stop,
+        );
+        if let Some(reason) = parse.io_error {
+            transaction.rollback();
+            if self.stop.load(Ordering::Relaxed) {
                 return Err(SourceDrainError::Stopped);
             }
-            let archive = is_codex_archive(&path);
-            if archive && !mode.is_full() {
-                continue;
-            }
-            let stat = match crate::refresher::harness_drain::FileStat::read_in_lane(&path, mode) {
-                Ok(stat) => stat,
-                Err(error) if archive => {
+            if archive {
+                // A truncated frame may still be growing. Retry after the
+                // first failure; if the same file still fails at the same
+                // size, keep evidence and stop retrying until it changes.
+                let handled = previous_failure.is_some();
+                if handled {
+                    batch.set_aside.push(crate::refresher::SetAsideRecord {
+                        locator: format!("{path:?}:archive"),
+                        reason,
+                    });
+                } else {
                     outcome
                         .archive_retries
-                        .push(format!("inspect Codex archive {}: {error}", path.display()));
-                    continue;
+                        .push(format!("read Codex archive {}: {reason}", path.display()));
                 }
-                Err(error) => {
-                    outcome
-                        .read_errors
-                        .push(format!("stat Codex session {}: {error}", path.display()));
-                    let point = previous_points.remove(&path);
-                    let verified = previous_verified.get(&path).copied();
-                    let window = previous_windows.get(&path);
-                    keep_file_state(
-                        path,
-                        point,
-                        verified,
-                        window,
-                        &mut resume_points,
-                        &mut verified_ms,
-                        &mut windows,
-                    );
-                    continue;
-                }
-            };
-            if !mode.is_full() && !stat.fast_changed(previous_windows.get(&path), recorded_at_ms) {
-                continue;
+                batch.files.paths.push(path.to_path_buf());
+                batch
+                    .failed_archives
+                    .push((path.to_path_buf(), FailedArchive { stat, handled }));
+                return Ok(());
             }
-            resume_points.remove(&path);
-            let previous = previous_points.remove(&path);
-            let previous_failure = previous_failures
-                .get(&path)
-                .filter(|failure| stat.same_file_and_size(&failure.stat));
-            if let Some(failure) = previous_failure.filter(|failure| failure.handled) {
-                failed_archives.insert(path, failure.clone());
-                continue;
-            }
-            let window = previous_windows.get(&path);
-            let check = if mode.prefix_check(
-                &path,
-                previous.is_some() || (archive && window.is_some()),
-                previous_verified.get(&path).copied(),
-                recorded_at_ms,
-            ) == astrocyte_readers::sessions::jsonl_resume::PrefixCheck::Full
-            {
-                CodexPrefixCheck::Full
-            } else {
-                CodexPrefixCheck::Window
-            };
-            if archive
-                && window.is_some_and(|window| {
-                    window.defer_archive(&stat, recorded_at_ms, check == CodexPrefixCheck::Full)
-                })
-            {
-                if let Some(&verified) = previous_verified.get(&path) {
-                    verified_ms.insert(path.clone(), verified);
-                }
-                windows.insert(path, window.expect("archive window exists").clone());
-                continue;
-            }
-            if let (Some(point), Some(window)) = (previous.as_ref(), window) {
-                if window.defer(&stat, recorded_at_ms, check == CodexPrefixCheck::Full) {
-                    let verified = previous_verified.get(&path).copied();
-                    keep_file_state(
-                        path,
-                        Some(point.clone()),
-                        verified,
-                        Some(window),
-                        &mut resume_points,
-                        &mut verified_ms,
-                        &mut windows,
-                    );
-                    continue;
-                }
-            }
-            let previous_offset = previous.as_ref().map(|point| point.offset());
-            let (parse, transaction) =
-                parse_codex_file_with_stop(&path, previous.as_deref().cloned(), check, stop);
-            if let Some(reason) = parse.io_error {
-                transaction.rollback();
-                if stop.load(Ordering::Relaxed) {
-                    return Err(SourceDrainError::Stopped);
-                }
-                if archive {
-                    // A truncated frame may still be growing. Retry after the
-                    // first failure; if the same file still fails at the same
-                    // size, keep evidence and stop retrying until it changes.
-                    let handled = previous_failure.is_some();
-                    if handled {
-                        set_aside.push(crate::refresher::SetAsideRecord {
-                            locator: format!("{path:?}:archive"),
-                            reason,
-                        });
-                    } else {
-                        outcome
-                            .archive_retries
-                            .push(format!("read Codex archive {}: {reason}", path.display()));
-                    }
-                    failed_archives.insert(path, FailedArchive { stat, handled });
-                    continue;
-                }
-                outcome.read_errors.push(format!(
-                    "read Codex session file {}: {reason}",
-                    path.display()
-                ));
-                let verified = previous_verified.get(&path).copied();
-                keep_file_state(
-                    path,
-                    previous,
-                    verified,
-                    window,
-                    &mut resume_points,
-                    &mut verified_ms,
-                    &mut windows,
-                );
-                continue;
-            }
-            transactions.push(transaction);
-            let offset = parse.resume.as_ref().map(CodexResumePoint::offset);
-            windows.insert(
-                path.clone(),
-                crate::refresher::harness_drain::WindowSchedule::after_read(
-                    window,
-                    stat.clone(),
-                    recorded_at_ms,
-                    parse.resumed && offset == previous_offset,
-                    archive || offset == Some(stat.len),
-                ),
-            );
-            set_aside.extend(parse.set_aside.into_iter().map(|(line, reason)| {
+            // The old resume point and full-check time stand.
+            outcome.read_errors.push(format!(
+                "read Codex session file {}: {reason}",
+                path.display()
+            ));
+            return Ok(());
+        }
+        batch.transactions.push(transaction);
+        batch.files.paths.push(path.to_path_buf());
+        let next = &mut batch.files.next;
+        let offset = parse.resume.as_ref().map(CodexResumePoint::offset);
+        next.windows.insert(
+            path.to_path_buf(),
+            crate::refresher::harness_drain::WindowSchedule::after_read(
+                window,
+                stat.clone(),
+                now,
+                parse.resumed && offset == previous_offset,
+                archive || offset == Some(stat.len),
+            ),
+        );
+        batch
+            .set_aside
+            .extend(parse.set_aside.into_iter().map(|(line, reason)| {
                 crate::refresher::SetAsideRecord {
                     locator: format!("{path:?}:line:{line}"),
                     reason,
                 }
             }));
-            if mode.is_full() && (check == CodexPrefixCheck::Full || !parse.resumed) {
-                verified_ms.insert(path.clone(), recorded_at_ms);
-            } else if let Some(&verified) = previous_verified.get(&path) {
-                verified_ms.insert(path.clone(), verified);
-            }
-            outcome.files_read += 1;
-            if parse.resumed {
-                outcome.files_resumed += 1;
-            }
-            outcome.hashed_bytes += parse.hashed_bytes;
-            outcome.decompressed_bytes += parse.decompressed_bytes;
-            outcome.counts.add(&parse.counts);
-            if parse.counts.skipped_lines > 0 {
-                outcome
-                    .skipped_lines_by_file
-                    .insert(path.clone(), parse.counts.skipped_lines);
-            }
-            outcome.calls_emitted += parse.calls.len();
-            if let Some(point) = parse.resume {
-                resume_points.insert(path.clone(), Arc::new(point));
-            }
-            for call in parse.calls {
-                let locator = format!("{path:?}:line:{}", call.source_line);
-                match call
-                    .set_aside_reason
-                    .clone()
-                    .map_or_else(|| map_call(call), Err)
-                {
-                    Ok(request) => requests.push(request),
-                    Err(reason) => {
-                        set_aside.push(crate::refresher::SetAsideRecord { locator, reason })
-                    }
-                }
+        if let Some(verified) = mode.verified_after(check, parse.resumed, verified, now) {
+            next.prefix_verified_ms.insert(path.to_path_buf(), verified);
+        }
+        outcome.files_read += 1;
+        if parse.resumed {
+            outcome.files_resumed += 1;
+        }
+        outcome.hashed_bytes += parse.hashed_bytes;
+        outcome.decompressed_bytes += parse.decompressed_bytes;
+        outcome.counts.add(&parse.counts);
+        if parse.counts.skipped_lines > 0 {
+            outcome
+                .skipped_lines_by_file
+                .insert(path.to_path_buf(), parse.counts.skipped_lines);
+        }
+        outcome.calls_emitted += parse.calls.len();
+        if let Some(point) = parse.resume {
+            next.resume.insert(path.to_path_buf(), Arc::new(point));
+        }
+        for call in parse.calls {
+            let locator = format!("{path:?}:line:{}", call.source_line);
+            match call
+                .set_aside_reason
+                .clone()
+                .map_or_else(|| map_call(call), Err)
+            {
+                Ok(request) => batch.requests.push(request),
+                Err(reason) => batch
+                    .set_aside
+                    .push(crate::refresher::SetAsideRecord { locator, reason }),
             }
         }
+        Ok(())
+    }
 
+    fn records(batch: &CodexBatch) -> usize {
+        batch.requests.len() + batch.set_aside.len()
+    }
+
+    fn write(
+        &mut self,
+        batch: &mut CodexBatch,
+        outcome: &mut CodexDrainOutcome,
+        more_to_read: bool,
+    ) -> Result<(), SourceDrainError> {
         record_requests(
-            state,
-            &requests,
-            &set_aside,
-            recorded_at_ms,
-            &mut outcome,
-            &|| stop.load(Ordering::Relaxed),
-            mode,
-        )?;
+            self.state,
+            &batch.requests,
+            &batch.set_aside,
+            self.recorded_at_ms,
+            outcome,
+            &|| self.stop.load(Ordering::Relaxed),
+            self.mode,
+            more_to_read,
+        )
+    }
 
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| "Codex cache lock poisoned".to_string())?;
-        if mode.is_full() {
-            cache.resume = resume_points;
-            cache.prefix_verified_ms = verified_ms;
-            cache.windows = windows;
-            cache.failed_archives = failed_archives;
-        } else {
-            for path in files {
-                cache.resume.remove(&path);
-            }
-            cache.resume.extend(resume_points);
-            cache.prefix_verified_ms.extend(verified_ms);
-            cache.windows.extend(windows);
+    fn adopt(&mut self, batch: CodexBatch, (): ()) {
+        for transaction in batch.transactions.into_iter().rev() {
+            transaction.commit();
         }
-        Ok(outcome)
+        for path in &batch.files.paths {
+            self.cache.failed_archives.remove(path);
+        }
+        self.cache.failed_archives.extend(batch.failed_archives);
+        self.cache.files.adopt(batch.files, self.mode);
+    }
+
+    fn roll_back(&mut self, batch: CodexBatch) {
+        for transaction in batch.transactions.into_iter().rev() {
+            transaction.rollback();
+        }
+    }
+
+    fn complete(&mut self, files: &[PathBuf]) {
+        if self.mode.is_full() {
+            let files = files.iter().collect();
+            self.cache.files.retain_files(&files);
+            retain_paths(&mut self.cache.failed_archives, &files);
+        }
     }
 }
 
 impl crate::refresher::harness_drain::HarnessSource for CodexSource {
+    fn has_unread_history(&self) -> bool {
+        self.pass.has_unread_history()
+    }
+
     fn drain_fast(
         &self,
         state: &SharedState,
@@ -663,6 +660,7 @@ fn map_call(call: CodexCall) -> Result<EventRecordRequest, String> {
 }
 
 /// Commit good records, evidence and progress together; a stop rolls back all three.
+#[allow(clippy::too_many_arguments)]
 fn record_requests(
     state: &SharedState,
     requests: &[EventRecordRequest],
@@ -671,12 +669,13 @@ fn record_requests(
     outcome: &mut CodexDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     mode: DrainMode,
+    more_to_read: bool,
 ) -> Result<(), SourceDrainError> {
     if !mode.has_work(requests.len(), set_aside.len()) {
         return Ok(());
     }
     use crate::refresher::harness_drain::{
-        mark_progress_in_tx, record_events_in_tx, record_set_aside_in_tx, RecordTally,
+        mark_progress_in_tx, record_events_in_tx, record_set_aside_in_tx, Coverage, RecordTally,
     };
     let mut stopped = false;
     let committed = mode.write(state, |tx| {
@@ -698,9 +697,10 @@ fn record_requests(
             &mut stopped,
         )?;
         if mode.is_full() {
-            let incomplete =
+            let unreadable =
                 !(outcome.archive_retries.is_empty() && outcome.read_errors.is_empty());
-            mark_progress_in_tx(tx, CODEX_SOURCE_KEY, "Codex", recorded_at_ms, incomplete)?;
+            let coverage = Coverage::of(more_to_read, unreadable);
+            mark_progress_in_tx(tx, CODEX_SOURCE_KEY, "Codex", recorded_at_ms, coverage)?;
         }
         Ok(((dispositions, newly_seen), true))
     });
@@ -711,9 +711,9 @@ fn record_requests(
     };
     crate::refresher::harness_drain::warn_set_aside(CODEX_SOURCE_KEY, &newly_seen);
     let tally = RecordTally::from_dispositions(dispositions);
-    outcome.rows_recorded = tally.recorded;
-    outcome.exact_redeliveries = tally.exact_redeliveries;
-    outcome.quarantined_redeliveries = tally.quarantined_redeliveries;
+    outcome.rows_recorded += tally.recorded;
+    outcome.exact_redeliveries += tally.exact_redeliveries;
+    outcome.quarantined_redeliveries += tally.quarantined_redeliveries;
     Ok(())
 }
 
@@ -724,8 +724,8 @@ mod tests {
     use super::*;
     use crate::refresher::run_iteration_with_codex;
     use crate::state::test_state;
-    use astrocyte_readers::sessions::codex::parse_codex_file_resumable;
     use astrocyte_readers::sessions::codex::CODEX_PREFIX_WINDOW_BYTES;
+    use astrocyte_readers::sessions::codex::{parse_codex_file_resumable, CodexPrefixCheck};
     use std::collections::BTreeSet;
     use tempfile::TempDir;
 
@@ -911,7 +911,7 @@ mod tests {
                 ),
                 previous_success
             );
-            assert!(source.cache.lock().unwrap().windows.is_empty());
+            assert!(source.cache.lock().unwrap().files.windows.is_empty());
             assert!(drain(&source, &state, previous_success + 2)
                 .archive_retries
                 .is_empty());
@@ -1197,12 +1197,12 @@ mod tests {
             &path,
             &token_count(7, [(1_u64 << 63) + 50, 70, 0, 45, 12], [50, 0, 0, 5, 0]),
         );
-        let committed_offset = source.cache.lock().unwrap().resume[&path].offset();
+        let committed_offset = source.cache.lock().unwrap().files.resume[&path].offset();
         state.with_conn(|conn| conn.execute_batch("CREATE TRIGGER refuse_evidence BEFORE INSERT ON set_aside_record BEGIN SELECT RAISE(ABORT,'test failure'); END;").map_err(|e| e.to_string())).unwrap();
         assert!(source.drain(&state, 200, &NEVER_STOP).is_err());
         assert_eq!(event_refs(&state).len(), 2);
         assert_eq!(
-            source.cache.lock().unwrap().resume[&path].offset(),
+            source.cache.lock().unwrap().files.resume[&path].offset(),
             committed_offset
         );
         state
@@ -1227,7 +1227,7 @@ mod tests {
                 ])
             );
             assert_eq!(
-                source.cache.lock().unwrap().resume[&path].offset(),
+                source.cache.lock().unwrap().files.resume[&path].offset(),
                 fs::metadata(&path).unwrap().len()
             );
             crate::refresher::harness_drain::assert_set_aside(&state, "codex", 1);
@@ -1319,7 +1319,7 @@ mod tests {
         let state = test_state();
         let source = CodexSource::at(temp.path());
         drain(&source, &state, 100);
-        let offset = source.cache.lock().unwrap().resume[&path].offset();
+        let offset = source.cache.lock().unwrap().files.resume[&path].offset();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o0)).unwrap();
         assert!(
             fs::File::open(&path).is_err(),
@@ -1327,7 +1327,10 @@ mod tests {
         );
         run_iteration_with_codex(&state, &[], &source, &NEVER_STOP);
         assert!(state.producer_degraded_reason("codex").is_some());
-        assert_eq!(source.cache.lock().unwrap().resume[&path].offset(), offset);
+        assert_eq!(
+            source.cache.lock().unwrap().files.resume[&path].offset(),
+            offset
+        );
         assert_eq!(event_refs(&state).len(), 2);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
@@ -1481,7 +1484,7 @@ mod tests {
             let state = test_state();
             let source = CodexSource::at(temp.path());
             assert_eq!(drain(&source, &state, 100).rows_recorded, 1);
-            let offset = source.cache.lock().unwrap().resume[&bad].offset();
+            let offset = source.cache.lock().unwrap().files.resume[&bad].offset();
             append(&bad, &added);
             if fails_at == "stat" {
                 set_mode(&bad, 0o0);
@@ -1497,7 +1500,10 @@ mod tests {
                 assert_eq!(outcome.rows_recorded, recorded, "{fails_at} at {at}");
                 assert_eq!(outcome.read_errors.len(), 1);
                 assert!(outcome.read_errors[0].contains(expected), "{outcome:?}");
-                assert_eq!(source.cache.lock().unwrap().resume[&bad].offset(), offset);
+                assert_eq!(
+                    source.cache.lock().unwrap().files.resume[&bad].offset(),
+                    offset
+                );
                 assert_eq!(last_success(&state), (100, true));
             }
             assert_eq!(
@@ -1543,7 +1549,7 @@ mod tests {
         drain(&source, &state, start);
         set_mode(&bad, 0o0);
         assert_eq!(drain(&source, &state, start + DAY).read_errors.len(), 1);
-        let verified = |path: &Path| source.cache.lock().unwrap().prefix_verified_ms[path];
+        let verified = |path: &Path| source.cache.lock().unwrap().files.prefix_verified_ms[path];
         assert_eq!(verified(&bad), start);
         set_mode(&bad, 0o600);
         let checked = drain(&source, &state, start + DAY + 1);
@@ -1628,7 +1634,7 @@ mod tests {
         let state = test_state();
         let source = CodexSource::at(temp.path());
         assert_eq!(drain(&source, &state, 100).rows_recorded, 2);
-        let point = Arc::clone(&source.cache.lock().unwrap().resume[&cold]);
+        let point = Arc::clone(&source.cache.lock().unwrap().files.resume[&cold]);
         astrocyte_readers::sessions::codex::take_history_copies();
         let idle = source
             .drain_in_lane(&state, 101, &NEVER_STOP, DrainMode::Fast)
@@ -1636,7 +1642,7 @@ mod tests {
         assert_eq!(idle.calls_emitted, 0);
         assert!(Arc::ptr_eq(
             &point,
-            &source.cache.lock().unwrap().resume[&cold]
+            &source.cache.lock().unwrap().files.resume[&cold]
         ));
         assert_eq!(astrocyte_readers::sessions::codex::take_history_copies(), 0);
         append(&hot, &token_count(4, [2, 0, 0, 0, 0], [1, 0, 0, 0, 0]));
@@ -1646,11 +1652,11 @@ mod tests {
         assert_eq!(next.rows_recorded, 1);
         assert!(Arc::ptr_eq(
             &point,
-            &source.cache.lock().unwrap().resume[&cold]
+            &source.cache.lock().unwrap().files.resume[&cold]
         ));
         assert_eq!(astrocyte_readers::sessions::codex::take_history_copies(), 1);
         assert_eq!(
-            source.cache.lock().unwrap().resume[&hot].offset(),
+            source.cache.lock().unwrap().files.resume[&hot].offset(),
             fs::metadata(&hot).unwrap().len()
         );
         assert_eq!(
