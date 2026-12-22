@@ -1183,6 +1183,9 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
     copies: Option<CopyRule>,
     mode: DrainMode,
 ) -> Result<JsonlDrainOutcome<C>, SourceDrainError> {
+    if mode.is_full() {
+        pass.begin_drain();
+    }
     let root_label = format!("{label} sessions");
     let Some(root) = present_root_in_lane(state, key, root, &root_label, mode)? else {
         pass.reset();

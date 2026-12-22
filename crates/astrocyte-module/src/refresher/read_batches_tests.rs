@@ -315,7 +315,7 @@ impl Scenario {
         let relative = match self.kind {
             Kind::Kimi => format!("{name}/{session}/wire.jsonl"),
             Kind::Codex => format!("sessions/{name}.jsonl"),
-            Kind::Gemini if number % 3 == 0 => format!("p/chats/session-{name}.json"),
+            Kind::Gemini if number.is_multiple_of(3) => format!("p/chats/session-{name}.json"),
             Kind::Gemini => format!("p/chats/session-{name}.jsonl"),
             _ => format!("project/{name}.jsonl"),
         };
@@ -380,7 +380,6 @@ fn ledger(state: &SharedState) -> BTreeSet<String> {
             let mut statement = conn.prepare(sql)?;
             let columns: Vec<(usize, String)> = statement
                 .column_names()
-                .into_iter()
                 .enumerate()
                 .filter(|(_, name)| !matches!(*name, "event_key" | "recorded_at_ms"))
                 .map(|(index, name)| (index, name.to_string()))
@@ -759,6 +758,35 @@ fn a_pass_pauses_at_its_time_limit_only_while_history_is_unread() {
         assert_eq!(events(&state), 5, "{kind:?}");
         assert!(!source.has_unread_history(), "{kind:?}");
         assert_eq!(progress(&state, kind), (Some(105), false), "{kind:?}");
+    }
+}
+
+/// A drain can fail before it reaches any file. The loop must then wait for the
+/// next tick instead of retrying at once.
+#[cfg(unix)]
+#[test]
+fn a_failed_listing_leaves_no_unread_history() {
+    use std::os::unix::fs::PermissionsExt;
+    for kind in KINDS {
+        let temp = tempfile::tempdir().unwrap();
+        let files = one_call_files(kind, temp.path(), 3);
+        let state = test_state();
+        let never = AtomicBool::new(false);
+        let source = kind.open(temp.path(), PIECES);
+        source.drain_for_health(&state, 100, &never).unwrap();
+        assert!(source.has_unread_history(), "{kind:?}");
+        let folder = files[2].path.parent().unwrap();
+        let set_mode =
+            |mode| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0);
+        let failed = source.drain_for_health(&state, 200, &never);
+        set_mode(0o700);
+        failed.unwrap_err();
+        assert!(!source.has_unread_history(), "{kind:?}");
+        while events(&state) < 3 {
+            source.drain_for_health(&state, 300, &never).unwrap();
+        }
+        assert!(!source.has_unread_history(), "{kind:?}");
     }
 }
 

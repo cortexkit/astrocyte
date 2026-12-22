@@ -403,6 +403,9 @@ impl PiSource {
         stop: &AtomicBool,
         mode: DrainMode,
     ) -> Result<PiDrainOutcome, SourceDrainError> {
+        if mode.is_full() {
+            self.pass.begin_drain();
+        }
         let root = match &self.root {
             PiRoot::Path(root) => root,
             PiRoot::Unresolved(reason) => {

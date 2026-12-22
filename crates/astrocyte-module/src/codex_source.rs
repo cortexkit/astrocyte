@@ -170,6 +170,9 @@ impl CodexSource {
         stop: &AtomicBool,
         mode: DrainMode,
     ) -> Result<CodexDrainOutcome, SourceDrainError> {
+        if mode.is_full() {
+            self.pass.begin_drain();
+        }
         let home = match &self.home {
             CodexHome::Path(home) => home,
             CodexHome::Unresolved(reason) => {

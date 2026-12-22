@@ -57,7 +57,7 @@ fn write_history(reader: &str, root: &Path, calls: usize) {
         }
         .unwrap();
         for index in 0..CALLS_PER_FILE {
-            let owner = if file > 0 && file % 10 == 0 && index < CALLS_PER_FILE / 2 {
+            let owner = if file > 0 && file.is_multiple_of(10) && index < CALLS_PER_FILE / 2 {
                 file - 1
             } else {
                 file
@@ -78,7 +78,7 @@ fn write_history(reader: &str, root: &Path, calls: usize) {
                 "claude-code" => writeln!(out, r#"{{"type":"assistant","timestamp":"{time}","requestId":"req_{id}","sessionId":"{session}","cwd":"{cwd}","message":{{"id":"{id}","model":"claude-sonnet-4","content":"{padding}","stop_reason":"tool_use","usage":{{"input_tokens":{input},"output_tokens":7,"cache_read_input_tokens":20000,"cache_creation_input_tokens":300}}}}}}"#),
                 "codex" => {
                     let turn = format!("019f48b9-8d15-7612-a4ec-{:012x}", call / 8);
-                    if index % 8 == 0 {
+                    if index.is_multiple_of(8) {
                         writeln!(out, r#"{{"timestamp":"{time}","type":"event_msg","payload":{{"type":"task_started","turn_id":"{turn}"}}}}"#).unwrap();
                         writeln!(out, r#"{{"type":"turn_context","payload":{{"turn_id":"{turn}","model":"gpt-5","cwd":"{cwd}"}}}}"#).unwrap();
                     }

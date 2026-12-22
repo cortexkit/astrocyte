@@ -175,6 +175,9 @@ impl GeminiSource {
         stop: &AtomicBool,
         mode: DrainMode,
     ) -> Result<GeminiDrainOutcome, SourceDrainError> {
+        if mode.is_full() {
+            self.pass.begin_drain();
+        }
         let Some(root) =
             present_root_in_lane(state, GEMINI_SOURCE_KEY, &self.root, "Gemini CLI", mode)?
         else {

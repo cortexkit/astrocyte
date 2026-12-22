@@ -190,6 +190,9 @@ impl ClaudeCodeSource {
         stop: &AtomicBool,
         mode: DrainMode,
     ) -> Result<ClaudeCodeDrainOutcome, SourceDrainError> {
+        if mode.is_full() {
+            self.pass.begin_drain();
+        }
         let root = match &self.root {
             ClaudeCodeRoot::Path(root) => root,
             ClaudeCodeRoot::Unresolved(reason) => {

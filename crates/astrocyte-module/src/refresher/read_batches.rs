@@ -92,6 +92,12 @@ impl<O: Default> ReadPass<O> {
         self.lock().unread_history
     }
 
+    /// A full drain begins. Until it has paused, it leaves no unread history,
+    /// also when it fails before it reads a file.
+    pub(crate) fn begin_drain(&self) {
+        self.lock().unread_history = false;
+    }
+
     /// An earlier drain committed part of a pass that is not complete.
     pub(crate) fn is_under_way(&self) -> bool {
         !self.lock().settled.is_empty()
@@ -166,7 +172,6 @@ pub(crate) fn read_in_batches<R: BatchReader>(
 ) -> Result<R::Outcome, SourceDrainError> {
     let mut progress =
         pass.map_or_else(Progress::default, |pass| std::mem::take(&mut *pass.lock()));
-    progress.unread_history = false;
     let limits = pass.map_or(BatchLimits::UNLIMITED, |pass| pass.limits);
     let result = read_pass(reader, &mut progress, limits, files, stop);
     if let Some(pass) = pass {
