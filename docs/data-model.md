@@ -10,6 +10,12 @@ Connection initialization checks JSON, triggers and partial indexes, verifies
 foreign-key enforcement, and sets a 5000 ms busy timeout. The report connection
 copies that timeout without running the table-creating probes.
 
+A confirmed commit survives a power cut. On macOS a plain sync can leave the
+newest commits in the drive's own cache, so the writer also flushes that cache at
+each commit and checkpoint (`fullfsync`), which the shared store library sets when
+it opens the store. A commit there takes a few milliseconds instead of a fraction
+of one.
+
 ## Tables
 
 | Table | Holds | Writes |
