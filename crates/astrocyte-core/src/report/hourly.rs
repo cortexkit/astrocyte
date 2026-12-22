@@ -123,6 +123,21 @@ struct Money {
     nanos: i128,
     contributions: u64,
 }
+impl Quantity {
+    fn merge(&mut self, other: &Self) -> Result<(), ReportError> {
+        sum(&mut self.units, other.units)?;
+        add_count(&mut self.observations, other.observations)?;
+        add_count(&mut self.stated_observations, other.stated_observations)?;
+        sum(&mut self.covered_units, other.covered_units)?;
+        add_count(&mut self.covered_observations, other.covered_observations)
+    }
+}
+impl Money {
+    fn merge(&mut self, other: &Self) -> Result<(), ReportError> {
+        sum(&mut self.nanos, other.nanos)?;
+        add_count(&mut self.contributions, other.contributions)
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Data {
     runs: crate::runs::Cells,
@@ -154,7 +169,15 @@ fn encode<T: Serialize>(value: &T) -> Result<String, ReportError> {
 fn decode(value: &str) -> Result<Cell, ReportError> {
     serde_json::from_str(value).map_err(|_| ReportError::Integrity("invalid summary payload"))
 }
-fn key(ledger: &Ledger, event: &LedgerEvent) -> Key {
+/// The key of the `summary_cell` a call is counted in. It names the payer of
+/// every metered and plan-covered call, so the subscription report can match a
+/// cell to the plan that paid for it.
+///
+/// Only the summary reduction may use it. Valuation, attribution and pending
+/// plan fees use `valuation_key`: they match plans per call, their stored keys
+/// contain the whole `Key`, and a payer added to those would rename every
+/// stored valuation cell and change which plan fees are reported as pending.
+fn summary_cell_key(ledger: &Ledger, event: &LedgerEvent) -> Key {
     (
         event
             .dimensions
@@ -162,6 +185,17 @@ fn key(ledger: &Ledger, event: &LedgerEvent) -> Key {
         ledger.values.optional_name(event.currency),
         ledger.values.optional_name(event.paying_credential),
     )
+}
+/// The key a call is valued under: its summary cell's key, without the payer
+/// when the call is plan-covered and names an account.
+fn valuation_key(ledger: &Ledger, event: &LedgerEvent) -> Key {
+    without_account_payer(summary_cell_key(ledger, event))
+}
+fn without_account_payer(mut key: Key) -> Key {
+    if is_subscription(&key) && key.0[Grouping::Account as usize].is_some() {
+        key.2 = None;
+    }
+    key
 }
 fn is_subscription(key: &Key) -> bool {
     key.0[Grouping::ChargeBasis as usize].as_deref() == Some("subscription_included")
@@ -200,8 +234,12 @@ impl Data {
         }
         Ok(())
     }
-    fn observe_event(&mut self, ledger: &Ledger, event: &LedgerEvent) -> Result<Key, ReportError> {
-        let key = key(ledger, event);
+    fn observe_event(
+        &mut self,
+        ledger: &Ledger,
+        event: &LedgerEvent,
+        key: &Key,
+    ) -> Result<(), ReportError> {
         let cell = self.cells.entry(key.clone()).or_default();
         add_count(&mut self.events, 1)?;
         add_count(&mut cell.events, 1)?;
@@ -262,7 +300,7 @@ impl Data {
             } else {
                 add_count(&mut cell.work_unknown, 1)?;
             }
-            if is_subscription(&key) {
+            if is_subscription(key) {
                 add_count(&mut cell.subscription_complete, 1)?;
                 add_count(&mut cell.covered_measurements, event.covered_measurements)?;
             }
@@ -274,7 +312,7 @@ impl Data {
                 1,
             )?;
         }
-        if is_subscription(&key)
+        if is_subscription(key)
             && event.occurred_at_ms.is_some()
             && key.0[Grouping::Account as usize]
                 .as_deref()
@@ -291,13 +329,38 @@ impl Data {
             sum(&mut money.nanos, event.priced_nanos)?;
             add_count(&mut money.contributions, contributions)?;
         }
-        Ok(key)
+        Ok(())
+    }
+    /// The same reduction with the cells of one account merged over its payers:
+    /// what the hour's cells were before they recorded the payer of a
+    /// plan-covered call with an account.
+    fn without_account_payers(self) -> Result<Self, ReportError> {
+        let mut merged = Self {
+            cells: BTreeMap::new(),
+            quantities: BTreeMap::new(),
+            money: BTreeMap::new(),
+            ..self
+        };
+        for (key, cell) in self.cells {
+            let key = without_account_payer(key);
+            merged.cells.entry(key).or_default().merge(&cell)?;
+        }
+        for ((key, name), quantity) in self.quantities {
+            let key = (without_account_payer(key), name);
+            merged.quantities.entry(key).or_default().merge(&quantity)?;
+        }
+        for ((key, kind, currency), money) in self.money {
+            let key = (without_account_payer(key), kind, currency);
+            merged.money.entry(key).or_default().merge(&money)?;
+        }
+        Ok(merged)
     }
     fn observe(&mut self, conn: &Connection, filter: &str) -> Result<usize, ReportError> {
         let ledger = load_scoped_ledger(conn, &DIMENSIONS, Some(filter))?;
         let mut event_keys = HashMap::new();
         for event in &ledger.events {
-            let key = self.observe_event(&ledger, event)?;
+            let key = summary_cell_key(&ledger, event);
+            self.observe_event(&ledger, event, &key)?;
             event_keys.insert(
                 event.key,
                 (
@@ -893,6 +956,16 @@ fn next_audit(conn: &Connection) -> Result<Option<Hour>, ReportError> {
     }
     Ok(candidates.into_iter().min())
 }
+/// Whether an hour's stored rows say what its calls say. An hour built before
+/// account cells recorded their payer is still right without it. An hour that
+/// names payers is compared with them, so a wrong payer is repaired.
+fn matches_ledger(cached: &Data, fresh: &Data) -> bool {
+    cached == fresh
+        || fresh
+            .clone()
+            .without_account_payers()
+            .is_ok_and(|fresh| *cached == fresh)
+}
 impl SummaryMaintenance {
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -1109,7 +1182,7 @@ impl SummaryMaintenance {
             // A malformed derived payload is a rebuild request, never a zero total.
             let cache_matches = metadata
                 == Some((Some(build.revision), Some(FORMAT), build.data.events))
-                && stored(tx, build.hour).is_ok_and(|cached| cached == build.data);
+                && stored(tx, build.hour).is_ok_and(|cached| matches_ledger(&cached, &build.data));
             // Known revision or format staleness is ordinary rebuild work,
             // not evidence that a clean summary differs from base facts.
             let known_stale = metadata.is_some_and(|(revision, format, _)| {
@@ -1853,14 +1926,15 @@ fn plan_key(
     subscription_bucket(found, time)
 }
 /// The provider, account and paying credential one summary cell can tell apart.
-/// The credential is set only when the call names no account: cells with an
-/// account don't record it, so such a login can stand for several credentials.
+/// An account without a credential stands for every call of that account,
+/// whoever paid: the hour may have been built before its cells recorded payers.
 type Login = (Option<String>, Option<String>, Option<String>);
 
 /// The logins of each clean hour whose cells don't say which plan period their
-/// calls belong to: a plan or billing period changes inside the hour, or the
-/// calls may be paid by several credentials with different plans. Their calls
-/// are read from the ledger and their cells are not used.
+/// calls belong to: a plan or billing period changes inside the hour, or an
+/// account's cell names no payer and several credentials with different plans
+/// may have paid. Their calls are read from the ledger and their cells are not
+/// used.
 type SplitLogins = BTreeMap<Hour, BTreeSet<Login>>;
 
 fn login(key: &Key) -> Login {
@@ -1911,10 +1985,13 @@ fn subscription_frame<'c>(
         .collect();
     // This also drops the login's cells without a complete call. The ledger
     // read returns those calls too, so keeping the cells would count them twice.
+    // The same goes for the cells that do name a payer when the account is read
+    // whoever paid.
     frame.cells.retain(|(_, hour, key, _)| {
-        split
-            .get(hour)
-            .is_none_or(|logins| !logins.contains(&login(key)))
+        split.get(hour).is_none_or(|logins| {
+            !logins.contains(&login(key))
+                && !logins.contains(&login(&without_account_payer(key.clone())))
+        })
     });
     Ok(Some((frame, split)))
 }
@@ -1946,16 +2023,18 @@ fn login_is_split(
 }
 
 /// The subscription calls of `logins` logins in one hour. Bound parameters:
-/// the hour's first and last millisecond, then each login's three values.
+/// the hour's first and last millisecond, then each login's three values. A
+/// login with an account and no payer selects the account's calls whoever paid.
 fn split_login_events_sql(logins: usize) -> String {
     let logins = (0..logins)
         .map(|login| {
             let first = 3 + login * 3;
             format!(
-                "e.provider IS ?{first} AND e.account_ref IS ?{} AND CASE WHEN e.account_ref IS NULL
-                     THEN COALESCE(e.resolved_credential,e.auth_selection) END IS ?{}",
-                first + 1,
-                first + 2
+                "e.provider IS ?{first} AND e.account_ref IS ?{account}
+                     AND (COALESCE(e.resolved_credential,e.auth_selection) IS ?{payer}
+                          OR (?{account} IS NOT NULL AND ?{payer} IS NULL))",
+                account = first + 1,
+                payer = first + 2
             )
         })
         .collect::<Vec<_>>();
@@ -2149,6 +2228,7 @@ pub(super) fn subscription(
 #[cfg(test)]
 mod tests {
     mod allowance_tests;
+    pub(in crate::report::hourly) mod payer_tests;
     mod split_login_tests;
     use super::*;
     use crate::fact::ChargeBasis;
@@ -3631,7 +3711,7 @@ mod tests {
             );
             assert_eq!(conn.query_row(
                 "SELECT count(*) FROM summary_cell c JOIN summary_value b ON b.value_id=c.charge_basis
-                 WHERE b.value<>'metered_api' AND (c.account<>0 OR b.value<>'subscription_included') AND c.paying_credential<>0",
+                 WHERE b.value='unknown' AND c.paying_credential<>0",
                 [], |row| row.get::<_, i64>(0)).unwrap(), 0);
             assert!(spend(
                 &conn,

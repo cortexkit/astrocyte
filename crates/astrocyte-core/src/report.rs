@@ -591,8 +591,8 @@ struct LedgerEvent {
     /// Interned in `Ledger::values`, indexed by `Grouping as usize`. Only the
     /// dimensions the caller asked `load_ledger` for are filled in.
     dimensions: [Option<u32>; GROUPING_DIMENSIONS],
-    /// Hidden summary dimension for metered calls and NULL-account
-    /// subscription calls; never a spend-report grouping.
+    /// The login that paid a metered or plan-covered call, as recorded. Never a
+    /// spend-report grouping; the summary keys decide which calls show it.
     paying_credential: Option<u32>,
     /// Only billed measurements participate in the pricing verdict.
     measurements: u32,
@@ -923,8 +923,7 @@ fn load_scoped_ledger_bound(
         "SELECT event_key,occurred_at_ms,currency,charge_basis,attempt_ordinal,
                  pricing_generation,provider,model,account_ref,auth_selection,
                  work_class,project_root,producer,
-                  CASE WHEN charge_basis='metered_api'
-                        OR (account_ref IS NULL AND charge_basis='subscription_included')
+                  CASE WHEN charge_basis IN ('metered_api','subscription_included')
                        THEN COALESCE(resolved_credential,auth_selection) END,
                  runner,CASE WHEN producer='thalamus-harness' THEN harness ELSE producer END,
                  session,run_ref,flow_ref
@@ -1881,9 +1880,11 @@ impl<'a> SubscriptionMatches<'a> {
     }
 
     fn summary_needs_payer(&self, provider: &str, account: &str, (start, end): (i64, i64)) -> bool {
-        // Account-bearing summary cells do not retain the payer. An exact
-        // account plan still wins; otherwise the cell is safe only when the
-        // only possible Vault payer is the one the account already matches.
+        // Only for a cell that names an account and no payer: its hour was
+        // built before such cells recorded the payer, or its calls name none.
+        // An exact account plan still wins; otherwise the cell is safe only
+        // when the only possible Vault payer is the one the account already
+        // matches.
         if self.accounts.find(provider, account, start).is_some()
             && !self.accounts.has_boundary(provider, account, (start, end))
         {

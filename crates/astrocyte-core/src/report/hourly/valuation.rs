@@ -216,7 +216,7 @@ fn reduce_both(
     }
     let mut timelines = BTreeMap::new();
     for event in &ledger.events {
-        let key = key(&ledger, event);
+        let key = valuation_key(&ledger, event);
         if let Some(model) = &key.0[Grouping::Model as usize] {
             let provider = key.0[Grouping::Provider as usize]
                 .clone()
@@ -233,7 +233,7 @@ fn reduce_both(
         reason: "valuation_error".into(),
     };
     for event in &ledger.events {
-        let key = key(&ledger, event);
+        let key = valuation_key(&ledger, event);
         let (tuple, disagrees) = if let Some(resolver) = maps.as_deref_mut() {
             attribution::resolve(resolver, conn, &ledger, event, &stamps)?
         } else {
@@ -278,7 +278,7 @@ fn reduce_both(
         );
         if explore {
             let data = members.entry((member.clone(), tuple.clone())).or_default();
-            data.observe_event(&ledger, event)?;
+            data.observe_event(&ledger, event, &key)?;
             if let Some(projected) = projection.as_deref_mut().filter(|_| disagrees) {
                 let cell = projected
                     .entry((
@@ -491,11 +491,7 @@ pub(super) fn merge_quantity(
     value: &Quantity,
 ) -> Result<(), ReportError> {
     if let Some((_, target)) = values.iter_mut().find(|(candidate, _)| candidate == key) {
-        sum(&mut target.units, value.units)?;
-        sum(&mut target.covered_units, value.covered_units)?;
-        add_count(&mut target.observations, value.observations)?;
-        add_count(&mut target.stated_observations, value.stated_observations)?;
-        add_count(&mut target.covered_observations, value.covered_observations)?;
+        target.merge(value)?;
     } else {
         values.push((key.clone(), value.clone()));
         values.sort_by(|a, b| a.0.cmp(&b.0));
@@ -508,8 +504,7 @@ pub(super) fn merge_money(
     value: &Money,
 ) -> Result<(), ReportError> {
     if let Some((_, target)) = values.iter_mut().find(|(candidate, _)| candidate == key) {
-        sum(&mut target.nanos, value.nanos)?;
-        add_count(&mut target.contributions, value.contributions)?;
+        target.merge(value)?;
     } else {
         values.push((key.clone(), value.clone()));
         values.sort_by(|a, b| a.0.cmp(&b.0));

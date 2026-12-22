@@ -284,7 +284,7 @@ impl<'a> Valuer<'a> {
                 continue;
             }
             let cells = if state.summary_clean {
-                surface::pending_cells(stored_recorded(self.conn, hour, &mut dictionary)?.0)
+                surface::pending_cells(stored_recorded(self.conn, hour, &mut dictionary)?.0)?
             } else {
                 surface::live(self.conn, &hour.filter(), &self.book)?.0
             };

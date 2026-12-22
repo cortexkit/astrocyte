@@ -376,10 +376,11 @@ pub(super) fn observe(
     let mut events = HashMap::new();
     for event in &ledger.events {
         let tuple = resolve(resolver, conn, &ledger, event, &stamps)?;
-        let key = groups
+        let key = summary_cell_key(&ledger, event);
+        groups
             .entry(tuple.clone())
             .or_default()
-            .observe_event(&ledger, event)?;
+            .observe_event(&ledger, event, &key)?;
         events.insert(
             event.key,
             (
@@ -445,17 +446,10 @@ pub(super) fn observe(
             data.cells.entry(key).or_default().merge(&cell)?;
         }
         for (key, q) in group.quantities {
-            let to = data.quantities.entry(key).or_default();
-            sum(&mut to.units, q.units)?;
-            add_count(&mut to.observations, q.observations)?;
-            add_count(&mut to.stated_observations, q.stated_observations)?;
-            sum(&mut to.covered_units, q.covered_units)?;
-            add_count(&mut to.covered_observations, q.covered_observations)?;
+            data.quantities.entry(key).or_default().merge(&q)?;
         }
         for (key, m) in group.money {
-            let to = data.money.entry(key).or_default();
-            sum(&mut to.nanos, m.nanos)?;
-            add_count(&mut to.contributions, m.contributions)?;
+            data.money.entry(key).or_default().merge(&m)?;
         }
         for (key, n) in group.frequencies {
             add_count(data.frequencies.entry(key).or_default(), n)?;

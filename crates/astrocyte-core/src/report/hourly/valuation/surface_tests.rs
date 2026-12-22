@@ -923,3 +923,89 @@ fn report_surface_unknown_basis_credential_pool_waits_for_valuation() {
     assert_eq!(built["rows"][0]["deduced"]["pending_days"], 0);
     assert_eq!(built["rows"][0]["deduced"]["nanos"], 645_161_290);
 }
+
+#[test]
+fn valuation_and_pending_fees_do_not_see_the_payer_of_an_accounts_calls() {
+    let mut conn = conn();
+    rate(&conn, "A", 1_000_000_000);
+    for credential in ["payer-a", "payer-b", "idle"] {
+        plan(
+            &conn,
+            PlanLedger::Credential,
+            "provider",
+            credential,
+            0,
+            None,
+        );
+    }
+    conn.execute_batch("DROP TRIGGER credential_subscription_update_guard; UPDATE credential_subscription SET operator='vault';").unwrap();
+    plan(&conn, PlanLedger::Account, "provider", "declared", 0, None);
+    // Two payers of one account in each hour: matched to a plan each in the
+    // first hour, and to the account's own plan in the second.
+    for (hour, account) in [(0, "shared"), (1, "declared")] {
+        for (payer, quantity) in [("payer-a", 100), ("payer-b", 300)] {
+            let key = event(
+                &mut conn,
+                &format!("{account}-{payer}"),
+                hour * HOUR_MS + quantity,
+                "A",
+                Some(account),
+                Some(payer),
+                "subscription_included",
+                quantity,
+            );
+            recorded_price(&conn, key, 0);
+        }
+    }
+    summaries(&mut conn);
+    prepare(&mut conn);
+    let queries = [
+        request(&["plan", "plan_account"], 0, DAY_MS),
+        request(&["account"], 0, DAY_MS),
+    ];
+    let reports = |conn: &Connection| queries.each_ref().map(|query| report(conn, query));
+    let pending_hours = |conn: &Connection| {
+        [0, 1].map(|number| {
+            let data = stored(conn, Hour { kind: 0, number }).unwrap();
+            (data.cells.len(), surface::pending_cells(data).unwrap())
+        })
+    };
+    let pending = reports(&conn);
+    let cells = pending_hours(&conn);
+    // Any vault plan of the provider may have paid, also the idle one, so no
+    // fee is served as unspread before the hours are valued.
+    assert_eq!(pending[0]["totals"][0]["deduced_unspread_nanos"], 0);
+
+    crate::report::hourly::tests::payer_tests::build_without_account_payers(&conn, "1");
+    for ((named, expected), (unnamed, actual)) in cells.iter().zip(&pending_hours(&conn)) {
+        assert_eq!((*named, *unnamed), (2, 1));
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected, actual);
+    }
+    assert_eq!(reports(&conn), pending);
+
+    drain(&mut conn);
+    for (hour, counts) in [(0, vec![1, 1]), (1, vec![2])] {
+        let valued = super::stored_cells(&conn, hour);
+        assert!(valued.keys().all(|(key, _)| key.2.is_none()));
+        let events: Vec<_> = valued.values().map(|c| c.recorded.cell.events).collect();
+        assert_eq!(events, counts);
+    }
+    // A rebuilt summary doesn't make its hour's valuation stale.
+    let valued = reports(&conn);
+    conn.execute(
+        "INSERT INTO summary_dirty_hour SELECT kind,hour_number FROM summary_hour",
+        [],
+    )
+    .unwrap();
+    summaries(&mut conn);
+    assert_eq!(
+        stored(&conn, Hour { kind: 0, number: 0 })
+            .unwrap()
+            .cells
+            .len(),
+        2
+    );
+    assert_eq!(reports(&conn), valued);
+    assert_eq!(drain(&mut conn), Vec::<i64>::new());
+}

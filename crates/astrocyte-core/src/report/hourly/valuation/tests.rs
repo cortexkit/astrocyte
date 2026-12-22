@@ -1489,7 +1489,7 @@ fn valuation_randomized_cells_equal_per_call_ledger_and_split_recorded_spend() {
         let numerator = unit_rate * (i128::from(quantity) + 2 * i128::from(quantity / 2));
         let ledger =
             load_scoped_ledger(&conn, &DIMENSIONS, Some(&format!("event_key={key}"))).unwrap();
-        let summary_key = super::super::key(&ledger, &ledger.events[0]);
+        let summary_key = super::super::valuation_key(&ledger, &ledger.events[0]);
         let sums = oracle
             .entry((hour, summary_key.clone(), member.clone()))
             .or_default();
@@ -1543,6 +1543,7 @@ fn valuation_randomized_cells_equal_per_call_ledger_and_split_recorded_spend() {
                 .count()
                 > 1;
         }
+        // The summary splits an account's calls by payer; valuation doesn't.
         let source = stored(
             &conn,
             Hour {
@@ -1550,6 +1551,7 @@ fn valuation_randomized_cells_equal_per_call_ledger_and_split_recorded_spend() {
                 number: hour,
             },
         )
+        .and_then(Data::without_account_payers)
         .unwrap();
         assert_eq!(totals.len(), source.cells.len());
         for (key, total) in totals {

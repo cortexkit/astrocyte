@@ -146,3 +146,33 @@ INSERT INTO catalog_trust_state(id) VALUES(1);
 -- the person's allowance setting.
 ALTER TABLE vault_charge_basis_cache ADD COLUMN retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1));
 "#;
+
+pub(in crate::store) const V107: &str = r#"
+-- A summary cell of plan-covered calls that name an account used to leave out
+-- the login that paid. The subscription report can't match such a cell to a plan
+-- while several vault logins of the provider have one, and reads its calls from
+-- the ledger. Rebuild only the hours where that can happen; everywhere else the
+-- old cells give the same answer at the same cost.
+--
+-- The hour's revision stays as it is: the calls haven't changed, so nothing else
+-- built from them (valuation, attribution, Runs, spend-limit totals) is stale.
+WITH vault_hours(kind,hour_number,provider) AS MATERIALIZED (
+    SELECT h.kind,h.hour_number,s.provider
+    FROM credential_subscription s
+    -- Plan times are never before the epoch, so this division floors them.
+    CROSS JOIN summary_hour h ON h.kind=0 AND h.hour_number>=s.effective_from_ms/3600000
+        AND (s.effective_to_ms IS NULL OR h.hour_number<=(s.effective_to_ms-1)/3600000)
+    WHERE s.operator='vault'
+    GROUP BY h.kind,h.hour_number,s.provider
+    HAVING COUNT(DISTINCT s.credential_ref)>1
+)
+INSERT OR IGNORE INTO summary_dirty_hour(kind,hour_number)
+SELECT v.kind,v.hour_number FROM vault_hours v
+WHERE EXISTS (
+    SELECT 1 FROM summary_cell c
+    WHERE c.kind=v.kind AND c.hour_number=v.hour_number
+      AND c.provider=(SELECT value_id FROM summary_value WHERE value=v.provider)
+      AND c.charge_basis=(SELECT value_id FROM summary_value WHERE value='subscription_included')
+      AND c.account<>0 AND c.paying_credential=0
+);
+"#;

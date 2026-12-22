@@ -195,7 +195,7 @@ pub(super) fn base_calls(
         observe(Call {
             ledger: &ledger,
             event,
-            key: key(&ledger, event),
+            key: valuation_key(&ledger, event),
             date,
             payer,
             fraction,

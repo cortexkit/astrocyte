@@ -246,7 +246,11 @@ pub(super) fn stored_cells(conn: &Connection, hour: Hour) -> Result<Cells, Repor
     }
     Ok(cells)
 }
-pub(super) fn pending_cells(data: Data) -> Cells {
+/// Summary cells standing in for an hour that isn't valued yet. They take the
+/// keys valuation would give them, so the same plan fees are reported as pending
+/// whether or not the summary recorded the payer of an account's calls.
+pub(super) fn pending_cells(data: Data) -> Result<Cells, ReportError> {
+    let data = data.without_account_payers()?;
     let mut cells = Cells::new();
     for (key, cell) in data.cells {
         cells
@@ -263,7 +267,7 @@ pub(super) fn pending_cells(data: Data) -> Cells {
             .quantities
             .push((quantity_key, quantity));
     }
-    cells
+    Ok(cells)
 }
 pub(super) fn live(
     conn: &Connection,
@@ -296,9 +300,9 @@ pub(super) fn summary_members(
         .map(|at| plan_member(book, provider, basis, account, key.2.as_deref(), Some(at)))
         .collect();
     if key.2.is_none() && basis != "metered_api" {
-        // A summary may omit the payer, including when a call names an account.
-        // Defer candidate fees until valuation reads the exact payer, unless
-        // an exact hand plan already covers the whole cell.
+        // These cells never name the payer of an account's calls. Defer
+        // candidate fees until valuation reads the exact payer, unless an
+        // exact hand plan already covers the whole cell.
         members.extend(
             book.possible_credentials(provider, from, to, account)
                 .chain(book.possible_hand_plans(provider, from, to, account))
@@ -571,7 +575,7 @@ pub(in crate::report) fn read(
             live(conn, &hour.filter(), &plans)?
         } else {
             (
-                pending_cells(stored_recorded(conn, hour, &mut dictionary)?.0),
+                pending_cells(stored_recorded(conn, hour, &mut dictionary)?.0)?,
                 false,
             )
         };
@@ -621,7 +625,7 @@ pub(in crate::report) fn read(
                     split = if pending && summary_clean {
                         let mut data = Data::default();
                         data.observe(conn, &filter)?;
-                        pending_cells(data)
+                        pending_cells(data)?
                     } else {
                         live(conn, &filter, &plans)?.0
                     };

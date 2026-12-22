@@ -1,6 +1,6 @@
 use super::*;
 
-const PROVIDER: &str = "provider";
+pub(super) const PROVIDER: &str = "provider";
 
 /// Bits from the middle of the generator's state. Its lowest bits repeat too
 /// quickly to choose several properties of one call independently.
@@ -13,15 +13,15 @@ fn choose<T: Copy>(random: &mut Random, values: &[T]) -> T {
     values[usize::try_from(index).unwrap()]
 }
 
-struct Call<'a> {
-    provider: Option<&'a str>,
-    model: &'a str,
-    account: Option<&'a str>,
-    auth_selection: Option<&'a str>,
-    resolved_credential: Option<&'a str>,
-    at: Option<i64>,
-    basis: ChargeBasis,
-    quantity: Option<(i64, i32)>,
+pub(super) struct Call<'a> {
+    pub(super) provider: Option<&'a str>,
+    pub(super) model: &'a str,
+    pub(super) account: Option<&'a str>,
+    pub(super) auth_selection: Option<&'a str>,
+    pub(super) resolved_credential: Option<&'a str>,
+    pub(super) at: Option<i64>,
+    pub(super) basis: ChargeBasis,
+    pub(super) quantity: Option<(i64, i32)>,
 }
 
 impl Default for Call<'_> {
@@ -39,7 +39,7 @@ impl Default for Call<'_> {
     }
 }
 
-fn add_call(conn: &mut Connection, id: &str, call: &Call<'_>) -> String {
+pub(super) fn add_call(conn: &mut Connection, id: &str, call: &Call<'_>) -> String {
     let mut request: ingest::EventRecordRequest = serde_json::from_value(serde_json::json!({
         "producer":"fixture","producer_ref":id,"provider":call.provider,"model":call.model,
         "account_ref":call.account,"auth_selection":call.auth_selection,
@@ -98,7 +98,7 @@ fn add_random_plans(
     }
 }
 
-fn link_login(conn: &Connection, credential: &str, account: &str, person: Option<&str>) {
+pub(super) fn link_login(conn: &Connection, credential: &str, account: &str, person: Option<&str>) {
     conn.execute(
         "INSERT INTO vault_plan_history(credential_id,provider,account_id,person_id,source,
              effective_from_ms,observed_at_ms)
@@ -108,7 +108,7 @@ fn link_login(conn: &Connection, credential: &str, account: &str, person: Option
     .unwrap();
 }
 
-fn split_logins(conn: &Connection) -> SplitLogins {
+pub(super) fn split_logins(conn: &Connection) -> SplitLogins {
     let accounts = load_subscriptions(conn, PlanLedger::Account).unwrap();
     let credentials = load_subscriptions(conn, PlanLedger::Credential).unwrap();
     let plans = SubscriptionMatches::new(conn, &accounts, &credentials).unwrap();
@@ -120,7 +120,7 @@ fn split_logins(conn: &Connection) -> SplitLogins {
 
 /// The summary report itself. `subscription_report` would hide a refusal or an
 /// error of the summary path behind the full ledger read.
-fn assert_matches_ledger(conn: &Connection, context: &str) -> Option<u64> {
+pub(super) fn assert_matches_ledger(conn: &Connection, context: &str) -> Option<u64> {
     SUBSCRIPTION_LEDGER_EVENTS.set(0);
     let served = subscription(conn, &SubscriptionReportRequest {}).unwrap()?;
     let read = SUBSCRIPTION_LEDGER_EVENTS.get();
@@ -139,6 +139,8 @@ fn split_logins_match_the_full_ledger_over_random_plans_and_calls() {
     let mut hours_with_both = 0;
     let mut undated_with_split = 0;
     let mut reports_with_dirty_hours = 0;
+    let mut merged_payers = 0;
+    let mut reads_without_payers = 0;
     for seed in 1..=SEEDS {
         let mut conn = conn();
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -259,6 +261,39 @@ fn split_logins_match_the_full_ledger_over_random_plans_and_calls() {
                     .unwrap(),
         );
 
+        // Every other hour as it was built before account cells named their
+        // payer: the same cells, merged over the payers.
+        let stored_hours = |conn: &Connection| -> Vec<(Hour, Data)> {
+            let hours = conn
+                .prepare("SELECT kind,hour_number FROM summary_hour ORDER BY 1,2")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok(Hour {
+                        kind: row.get(0)?,
+                        number: row.get(1)?,
+                    })
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            hours
+                .into_iter()
+                .map(|hour| (hour, stored(conn, hour).unwrap()))
+                .collect()
+        };
+        let named = stored_hours(&conn);
+        payer_tests::build_without_account_payers(&conn, "hour_number%2=0");
+        for ((hour, named), (_, built)) in named.into_iter().zip(stored_hours(&conn)) {
+            if hour.number % 2 == 0 {
+                merged_payers += named.cells.len() - built.cells.len();
+                assert_eq!(built, named.without_account_payers().unwrap(), "{hour:?}");
+            } else {
+                assert_eq!(built, named, "{hour:?}");
+            }
+        }
+        let mixed = assert_matches_ledger(&conn, &format!("seed {seed}, half without payers"));
+        reads_without_payers += u64::from(mixed.unwrap() > read);
+
         // An hour that is both dirty and split must be read once, as a whole.
         conn.execute(
             "INSERT OR IGNORE INTO summary_dirty_hour
@@ -275,6 +310,8 @@ fn split_logins_match_the_full_ledger_over_random_plans_and_calls() {
     assert_eq!(hours_with_both, SEEDS);
     assert_eq!(undated_with_split, SEEDS);
     assert!(reports_with_dirty_hours > 0);
+    assert!(merged_payers > 0);
+    assert!(reads_without_payers > 0);
 }
 
 #[test]
