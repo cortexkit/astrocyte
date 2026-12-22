@@ -379,10 +379,26 @@ fn published_replies_are_the_served_bytes() {
             panic!("read test-vectors/usage-cache-steps-v1/{file}: {error}")
         });
         assert_eq!(
-            body, expected,
+            as_published(file, body),
+            expected,
             "{file} no longer matches the bytes the handler serves"
         );
     }
+}
+
+/// `body` in the words of the published frame. The set is tagged, so it keeps
+/// the refusal message of the time, which lists the harnesses served then. A
+/// client reads the refusal's code; the message is for people, and it names
+/// Antigravity too since its steps are served.
+fn as_published(file: &str, body: Vec<u8>) -> Vec<u8> {
+    if file != "rejected/reply-unknown-harness.json" {
+        return body;
+    }
+    let body = String::from_utf8(body).unwrap();
+    let since = "is not one of antigravity, claude-code,";
+    assert!(body.contains(since), "{body}");
+    body.replace(since, "is not one of claude-code,")
+        .into_bytes()
 }
 
 /// `SHA256SUMS` lists exactly the published files, each with its own hash.

@@ -942,6 +942,14 @@ mod run_link_tests;
 mod payer_refusal_fallback_218;
 
 #[cfg(test)]
+#[path = "tests/antigravity_steps.rs"]
+mod antigravity_steps;
+
+#[cfg(test)]
+#[path = "tests/antigravity_steps_vectors.rs"]
+mod antigravity_steps_vectors;
+
+#[cfg(test)]
 #[path = "tests/thalamus_payer_no_charge_basis.rs"]
 mod no_charge_basis;
 

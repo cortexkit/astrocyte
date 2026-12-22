@@ -11,6 +11,7 @@
 //! subscriber whose queue fills, because its sends are held up by the serve
 //! helper's bounded outbound queue, ends with the error `lagged`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -99,6 +100,9 @@ struct HubState {
 pub struct FeedHub {
     pub(crate) publications: crate::bus_publications::Control,
     state: Mutex<HubState>,
+    /// Whether this process has served the recorded steps an older version left
+    /// out of the feed.
+    unserved_appended: AtomicBool,
     pub(crate) slots: Arc<Semaphore>,
     runner: Mutex<RunnerCounts>,
 }
@@ -108,6 +112,7 @@ impl Default for FeedHub {
         Self {
             publications: crate::bus_publications::Control::default(),
             state: Mutex::new(HubState::default()),
+            unserved_appended: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(MAX_FEED_SUBSCRIPTIONS)),
             runner: Mutex::new(RunnerCounts::default()),
         }
@@ -206,7 +211,18 @@ impl FeedHub {
         now_ms: i64,
         late: &[i64],
     ) -> rusqlite::Result<()> {
-        self.append_and_notify(conn, || feed::append_changes(conn, now_ms, late))?;
+        // The first commit after a start also looks for recorded steps that were
+        // not served when they were recorded. It belongs here rather than in
+        // startup: registration doesn't wait for it, and subscribers are told.
+        let catch_up = !self.unserved_appended.load(Ordering::Relaxed);
+        self.append_and_notify(conn, || {
+            feed::append_changes(conn, now_ms, late)?;
+            if catch_up {
+                feed::append_unserved_steps(conn, now_ms)?;
+            }
+            Ok(())
+        })?;
+        self.unserved_appended.store(true, Ordering::Relaxed);
         Ok(())
     }
 

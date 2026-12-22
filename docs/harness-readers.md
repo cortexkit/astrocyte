@@ -876,7 +876,9 @@ Antigravity has no transcript, so each payer row, including a `main` planner
 step, is the record of the call. These calls use the same path as other row-less
 calls: producer `thalamus-harness`, session lineage, the attempt reference, the
 row's payer facts and the session owner's work class. The payer row also links
-the call to its Thalamus turn in Runs. `astrocyte-core::attempt_usage` decodes the
+the call to its Thalamus turn in Runs. The `main` calls are also the chat's steps in
+[cache diagnostics](module-surface.md#41-cache-diagnostics) and the live step feed;
+the mirrored `request_kind` tells them from titles and compactions. `astrocyte-core::attempt_usage` decodes the
 shared attempt envelope: absent counts stay absent, stopped-step estimates keep
 their marks, lifetime cache writes retain their units, and reasoning included
 in output is subtracted to keep disjoint measurements. A cut attempt keeps its

@@ -958,9 +958,20 @@ priced is reported with its unpriced population, not as a smaller number.
 ### 4.1 Cache diagnostics
 
 These two operations serve harness steps per session, with cache verdicts.
-A harness is a producer whose events are one
-model step each: `claude-code`, `codex`, `gemini`, `kimi`, `omp`, `opencode` or
+The harnesses are `antigravity` and the producers whose events are one
+model step each: `claude-code`, `codex`, `gemini`, `kimi`, `omp`, `opencode` and
 `pi`. BROCA steps will arrive from its step log, not its exported spend facts.
+
+Antigravity keeps no transcript. Its steps are the `main` requests recorded from
+the [payer records](thalamus-payer-records-contract.md) of third-party harnesses,
+which the ledger holds under the producer `thalamus-harness`. That producer also
+records Antigravity's title and compaction requests and requests of other
+harnesses. None of those is served as a step or counts in a verdict. A request
+split into one call per model has no single call to serve and is left out;
+Antigravity reports none. Calls recorded before Antigravity was served are
+served too. Synthetic replies of all four step reads for one Antigravity chat are in
+`crates/astrocyte-module/test-vectors/usage-cache-steps-antigravity-v1/`.
+
 A request that fails to decode is refused `malformed`, as everywhere
 else. A request that decodes is refused with one of these codes:
 
@@ -980,14 +991,16 @@ not placed on the timeline). Each step has these fields:
 - `cursor`, the durable cache-step cursor. It increases across harness
   events, survives restarts and is never reused.
   A late step can have a greater cursor than a step that happened after it.
-- `step_ref`, the harness's own id for the step, and `occurred_at_ms`.
+- `step_ref`, the harness's own id for the step, and `occurred_at_ms`. For
+  Antigravity, `step_ref` is the payer record's `attempt_id`, and
+  `occurred_at_ms` is when the record was written, at the end of the request.
   BROCA's step-log reader will use the event's `attempt_id`, a random id per
   provider attempt, as described in section 4.2.
 - `run_id`, the step's recorded turn, not its job or billing group. It is
   resolved from the ledger on each read and omitted when no turn link exists,
   including for steps read only from local harness files outside a runner.
-  Cache history covers only file harnesses. Model Runner and Antigravity
-  turns come from runner rows in the live feed, not from cache history.
+  Cache history covers no Model Runner steps; their turns come from runner rows
+  in the live feed.
 - `service_tier_applied`, the service level requested for the step, resolved from
   the ledger on each read. The same rules as in section 4.2 apply.
   `service_tier_served` is never present here, because third-party harnesses do
@@ -1005,7 +1018,8 @@ not placed on the timeline). Each step has these fields:
   Test: `served_output_includes_reasoning_on_both_reads`.
 - `provider`, `model`, `finish` and `context_limit`. `finish` comes from
   OpenCode's `finish`, Pi's `stopReason`, or the stored stop reason of Claude
-  Code and Oh My Pi. `context_limit` comes from Codex.
+  Code and Oh My Pi. For Antigravity it is the request's outcome: `completed`,
+  `cut` or `failed`. `context_limit` comes from Codex.
 - `request_body_len` is optional and is not populated by the current readers. On a prompt drop,
   `request_size` is present when both adjacent steps report body lengths:
   `smaller` when the current body is shorter, otherwise `not_smaller`.
@@ -1230,10 +1244,10 @@ own rows, matching astrocyte's read of that runner's durable step log. Refused
 attempts listed in a step's `fallback` do not create separate runner rows. A
 step with no durable record stays a live-only row with `source: "runner"`.
 
-- `source` is `file` for a step astrocyte read from a harness store or a
-  runner's durable log, and `runner` for a step known so far only from a
+- `source` is `file` for a step astrocyte read from a harness store, a
+  runner's durable log or Antigravity's payer records, and `runner` for a step known so far only from a
   runner's bus event.
-- `harness` is the producer: `claude-code`, `codex`, `gemini`, `kimi`, `omp`,
+- `harness` is `antigravity`, `claude-code`, `codex`, `gemini`, `kimi`, `omp`,
   `opencode`, `pi`, or the runner's module id (`broca`, `thalamus-harness`,
   `thalamus`).
 - Required: `cursor`, `harness`, `source`, `step_ref`, `session`,
@@ -1395,6 +1409,10 @@ detail `{"through": "<newest cursor>"}`: reload per-session history with
   each feed append deletes up to 1,000 of them, so a cursor stays readable
   until the deletion reaches it. Pruning stops at the oldest live row, even
   when a backward wall-clock step made later cursors expire first.
+- The first commit after a start also appends the Antigravity steps of the last
+  24 hours that have no `file` row, because calls recorded before their steps
+  were served are behind the feed's position. Once they have their rows, this
+  appends nothing.
 - Runner rows come from the `step.finished.v1` events of the runners the bus
   naming table grants astrocyte; today those are `broca`, `thalamus-harness`
   and `thalamus`. Astrocyte follows each runner's own subject,

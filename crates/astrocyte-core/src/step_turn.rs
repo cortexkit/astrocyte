@@ -3,6 +3,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+use crate::cache_diagnostics::step_producer;
 use crate::step_tier::applied_level;
 
 // For a call with several payer attempts, the claims must agree on the turn
@@ -75,7 +76,10 @@ pub(crate) fn for_file(
 ) -> rusqlite::Result<Recorded> {
     Ok(conn
         .prepare_cached(FEED_STEP_SQL)?
-        .query_row(params![harness, step_ref, session, at], Recorded::read)
+        .query_row(
+            params![step_producer(harness), step_ref, session, at],
+            Recorded::read,
+        )
         .optional()?
         .unwrap_or_default())
 }

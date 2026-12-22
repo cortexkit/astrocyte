@@ -13,9 +13,12 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
-/// Producers whose events are one model step each. Goose and BROCA record
-/// session spend totals, not steps. BROCA steps will arrive from its step log.
-pub const CACHE_HARNESSES: [&str; 7] = [
+/// The harnesses whose steps are served. Each one but [`ANTIGRAVITY`] is also
+/// the producer of its events, which are one model step each. Goose and BROCA
+/// record session spend totals, not steps. BROCA steps will arrive from its
+/// step log.
+pub const CACHE_HARNESSES: [&str; 8] = [
+    ANTIGRAVITY,
     "claude-code",
     "codex",
     "gemini",
@@ -25,10 +28,90 @@ pub const CACHE_HARNESSES: [&str; 7] = [
     "pi",
 ];
 
-/// The members of [`CACHE_HARNESSES`] as an SQL list.
+/// Antigravity keeps no transcript to read. Its steps are the calls
+/// third-party harnesses report as sent and paid for, which are recorded with
+/// that module as the producer (see `payer_step_sql!`).
+const ANTIGRAVITY: &str = "antigravity";
+const PAYER_PRODUCER: &str = "thalamus-harness";
+
+/// The producer whose events are the steps of `harness`.
+pub(crate) fn step_producer(harness: &str) -> &str {
+    if harness == ANTIGRAVITY {
+        PAYER_PRODUCER
+    } else {
+        harness
+    }
+}
+
+/// The harness a step of `producer` is served under. The statements that read
+/// every harness select the producer and leave the name to this: a `CASE` would
+/// run for each of their rows.
+fn served_harness(producer: String) -> String {
+    if producer == PAYER_PRODUCER {
+        ANTIGRAVITY.to_string()
+    } else {
+        producer
+    }
+}
+
+/// The members of [`CACHE_HARNESSES`] that are producers, as an SQL list.
 macro_rules! harnesses_sql {
     () => {
         "('claude-code','codex','gemini','kimi','omp','opencode','pi')"
+    };
+}
+
+/// Whether event `$event` is an Antigravity step.
+///
+/// The same producer records calls of other harnesses. Those harnesses have
+/// transcripts, and what it records of them (keep-warm requests, titles) is no
+/// step of a chat. Antigravity's own titles and compactions are none either: a
+/// title request in the chat's session has a small prompt of its own, so it
+/// would look like a lost cache. Only the payer record says what kind of
+/// request a call was. A request answered by several models is recorded as one
+/// call per model under derived references, so none of them is the step the
+/// request was; Antigravity never reports one.
+///
+/// The cheap column tests come first, so an event of another harness costs no
+/// lookup. The unary `+` keeps SQLite off the producer indexes, where this
+/// producer's history is mostly other harnesses' calls.
+macro_rules! payer_step_sql {
+    ($event:literal) => {
+        concat!(
+            "(+",
+            $event,
+            ".producer='thalamus-harness' AND +",
+            $event,
+            ".harness='antigravity' AND EXISTS (SELECT 1 FROM thalamus_payer_record p",
+            " WHERE p.attempt_id=",
+            $event,
+            ".producer_ref AND p.request_kind='main'))"
+        )
+    };
+}
+
+/// Whether event `e` is a step of any served harness. For the statements that
+/// read every harness at once, driven by a cursor range or one key. Each `+` keeps SQLite from walking a producer's whole history instead.
+macro_rules! any_step_sql {
+    () => {
+        concat!(
+            "(+e.producer IN ",
+            harnesses_sql!(),
+            " OR ",
+            payer_step_sql!("e"),
+            ")"
+        )
+    };
+}
+
+/// Whether event `e` is a step of harness `?2`: `producer` for a harness that
+/// is its own producer, `payer` for Antigravity.
+macro_rules! step_of_sql {
+    (producer) => {
+        "e.producer=?2"
+    };
+    (payer) => {
+        concat!("?2='antigravity' AND ", payer_step_sql!("e"))
     };
 }
 
@@ -294,6 +377,7 @@ impl StepRow {
 /// `step` is `None` for an undated step, which is counted, not placed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedStep {
+    /// The harness the step is served under.
     pub producer: String,
     pub session: String,
     pub step: Option<StepRow>,
@@ -369,8 +453,19 @@ macro_rules! has_prompt {
     };
 }
 
+/// The last dated step before `(?3 time, ?4 cursor)` with a plain token
+/// count written by a cache-read measurement, newest by time and then event
+/// key. `cache_read_step` holds exactly those steps, keyed in that order, so
+/// this is one backwards seek however many steps of the session reported no
+/// cache read. Asking the ledger instead walked every earlier step of the
+/// session when none had reported one. The `<=` bound lets the seek start at
+/// `?3`; the row-value test then drops the steps at `?3` from `?4` on.
+///
+/// `cache_read_session` is per producer, so an Antigravity session shares its
+/// row with the session's titles and with other harnesses' calls of the same
+/// session id. Those entries are passed over one by one.
 macro_rules! baseline_sql {
-    ($($filter:tt)*) => {
+    (producer, $($filter:tt)*) => {
         concat!(
             "SELECT ",
             step_columns!(),
@@ -382,39 +477,176 @@ macro_rules! baseline_sql {
             " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
         )
     };
+    (payer, $($filter:tt)*) => {
+        concat!(
+            "SELECT ",
+            step_columns!(),
+            " WHERE e.event_key=(SELECT r.event_key FROM cache_read_session c",
+            " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
+            " CROSS JOIN usage_event v ON v.event_key=r.event_key",
+            " WHERE c.producer='thalamus-harness' AND c.session=?1 AND ?2='antigravity'",
+            " AND r.occurred_at_ms<=?3 AND (r.occurred_at_ms,r.cursor)<(?3,?4) AND ",
+            payer_step_sql!("v"),
+            $($filter)*,
+            " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
+        )
+    };
 }
 
-/// The newest dated steps of one session: `?1` session, `?2` producer,
-/// `?3` limit.
-const WINDOW_SQL: &str = concat!(
-    "SELECT ",
-    step_columns!(),
-    " WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms IS NOT NULL",
-    " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT ?3"
-);
-/// Whether the session has a dated step before `(?3 time, ?4 key)`.
-const EARLIER_SQL: &str = "SELECT EXISTS (SELECT 1 FROM usage_event e
-     JOIN cache_step_sequence s ON s.event_key=e.event_key
-     WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms IS NOT NULL
-        AND (e.occurred_at_ms,s.cursor)<(?3,?4))";
-/// The last dated step before `(?3 time, ?4 cursor)` with a plain token
-/// count written by a cache-read measurement, newest by time and then event
-/// key. `cache_read_step` holds exactly those steps, keyed in that order, so
-/// this is one backwards seek however many steps of the session reported no
-/// cache read. Asking the ledger instead walked every earlier step of the
-/// session when none had reported one. The `<=` bound lets the seek start at
-/// `?3`; the row-value test then drops the steps at `?3` from `?4` on.
-const BASELINE_SQL: &str = baseline_sql!("");
-/// [`BASELINE_SQL`], passing over steps with an empty prompt. Few steps have
-/// one, so this runs only when the last cache-reporting step does, and the
-/// usual read stays free of the extra probe.
-const PROMPTED_BASELINE_SQL: &str = baseline_sql!(has_prompt!("r.event_key"));
 /// Whether a dated step of the session read a positive number of cached
-/// tokens, from the session's row in the cache-read projection.
-const READS_CACHE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM cache_read_session
-     WHERE producer=?2 AND session=?1 AND first_positive_cursor IS NOT NULL)";
-const UNDATED_SQL: &str = "SELECT COUNT(*) FROM usage_event
-     WHERE session=?1 AND producer=?2 AND occurred_at_ms IS NULL";
+/// tokens, from the session's row in the cache-read projection. With `through`,
+/// only steps with a cache cursor at or below `?3` count.
+///
+/// The row's first positive read of an Antigravity session can be a title or
+/// another harness's call. It still rules out a session without any positive
+/// read; otherwise the session's entries are tried in time order.
+macro_rules! reads_cache_sql {
+    (producer) => {
+        "SELECT EXISTS (SELECT 1 FROM cache_read_session
+     WHERE producer=?2 AND session=?1 AND first_positive_cursor IS NOT NULL)"
+    };
+    (producer through) => {
+        "SELECT EXISTS (SELECT 1 FROM cache_read_session
+     WHERE producer=?2 AND session=?1 AND first_positive_cursor<=?3)"
+    };
+    (payer) => {
+        reads_cache_sql!(payer where " AND c.first_positive_cursor IS NOT NULL")
+    };
+    (payer through) => {
+        reads_cache_sql!(payer where " AND c.first_positive_cursor<=?3 AND r.cursor<=?3")
+    };
+    (payer where $range:literal) => {
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM cache_read_session c",
+            " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
+            " CROSS JOIN usage_event e ON e.event_key=r.event_key",
+            " WHERE c.producer='thalamus-harness' AND c.session=?1",
+            $range,
+            " AND ",
+            step_of_sql!(payer),
+            " AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=e.event_key",
+            " AND m.role='cache_read' AND m.unit IN ",
+            cache_token_units_sql!(),
+            " AND m.quantity_exponent=0 AND m.quantity_units>0))"
+        )
+    };
+}
+
+/// The statements that read one session: `?1` session, `?2` harness.
+struct SessionSql {
+    /// The newest dated steps, `?3` limit.
+    window: &'static str,
+    /// Whether there is a dated step before `(?3 time, ?4 cursor)`.
+    earlier: &'static str,
+    /// The newest time of such a step, or NULL.
+    latest_before: &'static str,
+    /// The last such step that reported its cache.
+    baseline: &'static str,
+    /// The same, passing over steps with an empty prompt. Few steps have one,
+    /// so this runs only when the last cache-reporting step does, and the usual
+    /// read stays free of the extra probe.
+    prompted_baseline: &'static str,
+    reads_cache: &'static str,
+    /// Whether a step with a cache cursor at or below `?3` read its cache.
+    read_cache_through: &'static str,
+    undated: &'static str,
+    /// The dated steps at or after `?3`, oldest first.
+    since: &'static str,
+    /// The same steps with only what the session summary needs: the cache
+    /// counts and the context limit.
+    summary: &'static str,
+    /// The newest project root at or after `?3`.
+    project_root: &'static str,
+}
+
+macro_rules! session_sql {
+    ($steps:ident) => {
+        SessionSql {
+            window: concat!(
+                "SELECT ",
+                step_columns!(),
+                " WHERE e.session=?1 AND ",
+                step_of_sql!($steps),
+                " AND e.occurred_at_ms IS NOT NULL",
+                " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT ?3"
+            ),
+            earlier: concat!(
+                "SELECT EXISTS (SELECT 1 FROM usage_event e",
+                " JOIN cache_step_sequence s ON s.event_key=e.event_key",
+                " WHERE e.session=?1 AND ",
+                step_of_sql!($steps),
+                " AND e.occurred_at_ms IS NOT NULL AND (e.occurred_at_ms,s.cursor)<(?3,?4))"
+            ),
+            latest_before: concat!(
+                "SELECT MAX(e.occurred_at_ms) FROM usage_event e",
+                " JOIN cache_step_sequence s ON s.event_key=e.event_key",
+                " WHERE e.session=?1 AND ",
+                step_of_sql!($steps),
+                " AND e.occurred_at_ms IS NOT NULL AND (e.occurred_at_ms,s.cursor)<(?3,?4)"
+            ),
+            baseline: baseline_sql!($steps, ""),
+            prompted_baseline: baseline_sql!($steps, has_prompt!("r.event_key")),
+            reads_cache: reads_cache_sql!($steps),
+            read_cache_through: reads_cache_sql!($steps through),
+            undated: concat!(
+                "SELECT COUNT(*) FROM usage_event e WHERE e.session=?1 AND ",
+                step_of_sql!($steps),
+                " AND e.occurred_at_ms IS NULL"
+            ),
+            since: concat!(
+                "SELECT ",
+                step_columns!(),
+                " WHERE e.session=?1 AND ",
+                step_of_sql!($steps),
+                " AND e.occurred_at_ms>=?3 ORDER BY e.occurred_at_ms, e.event_key"
+            ),
+            summary: concat!(
+                "SELECT s.cursor,e.occurred_at_ms,d.context_limit,",
+                token_count!("input"),
+                ",",
+                token_count!("cache_read"),
+                ",",
+                token_count!("cache_write"),
+                " FROM usage_event e LEFT JOIN step_detail d ON d.event_key=e.event_key",
+                " JOIN cache_step_sequence s ON s.event_key=e.event_key",
+                " WHERE e.session=?1 AND ",
+                step_of_sql!($steps),
+                " AND e.occurred_at_ms>=?3 ORDER BY e.occurred_at_ms, e.event_key"
+            ),
+            project_root: concat!(
+                "SELECT e.project_root FROM usage_event e WHERE e.session=?1 AND ",
+                step_of_sql!($steps),
+                " AND e.occurred_at_ms>=?3 AND e.project_root IS NOT NULL",
+                " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT 1"
+            ),
+        }
+    };
+}
+
+const PRODUCER_SQL: SessionSql = session_sql!(producer);
+const PAYER_SQL: SessionSql = session_sql!(payer);
+
+/// The session statements of `harness`. Under test the cache-read projection
+/// reads can be switched back to the ledger walks they replaced
+/// (`tests::LEDGER_WALK`), so the differential tests can show both give the
+/// same answers.
+fn session_sql(harness: &str) -> &'static SessionSql {
+    let payer = harness == ANTIGRAVITY;
+    #[cfg(test)]
+    if tests::LEDGER_WALK.with(std::cell::Cell::get) {
+        return if payer {
+            &tests::PAYER_WALK_SQL
+        } else {
+            &tests::PRODUCER_WALK_SQL
+        };
+    }
+    if payer {
+        &PAYER_SQL
+    } else {
+        &PRODUCER_SQL
+    }
+}
+
 /// `?1` since, `?2` one producer or NULL, `?3` limit. The unary `+` keeps
 /// SQLite from walking a producer's whole history through the producer
 /// index: the time range on `usage_event_summary_time` is the narrow one.
@@ -425,61 +657,33 @@ const ACTIVE_SESSIONS_SQL: &str = concat!(
     " AND (?2 IS NULL OR +producer=?2)",
     " GROUP BY producer,session ORDER BY 3 DESC, producer, session LIMIT ?3"
 );
-/// The `+` keeps the scan on the shared cursor range rather than a producer's
-/// full history, as for [`ACTIVE_SESSIONS_SQL`].
+/// The same for Antigravity: `?1` since, `?2` limit. Its declared sessions
+/// drive the read, each with one backwards seek to its newest step. Testing
+/// every event of the time range for an Antigravity step instead would make
+/// the read of all harnesses pay for the producer's many other calls.
+const ACTIVE_PAYER_SESSIONS_SQL: &str = concat!(
+    "SELECT session,at FROM (SELECT q.session,(SELECT e.occurred_at_ms FROM usage_event e",
+    " WHERE e.session=q.session AND e.occurred_at_ms>=?1 AND ",
+    payer_step_sql!("e"),
+    " ORDER BY e.occurred_at_ms DESC LIMIT 1) AS at",
+    " FROM thalamus_payer_session q WHERE q.harness='antigravity')",
+    " WHERE at IS NOT NULL ORDER BY at DESC, session LIMIT ?2"
+);
+/// `any_step_sql!` keeps the scan on the shared cursor range rather than a
+/// producer's full history, as for [`ACTIVE_SESSIONS_SQL`].
 const RECORDED_AFTER_SQL: &str = concat!(
     "SELECT e.producer,e.session,",
     step_columns!(),
-    " WHERE s.cursor>?1 AND +e.session IS NOT NULL AND +e.producer IN ",
-    harnesses_sql!(),
+    " WHERE s.cursor>?1 AND +e.session IS NOT NULL AND ",
+    any_step_sql!(),
     " ORDER BY s.cursor"
 );
 const BY_KEY_SQL: &str = concat!(
     "SELECT e.producer,e.session,",
     step_columns!(),
-    " WHERE e.event_key=?1 AND e.session IS NOT NULL AND e.producer IN ",
-    harnesses_sql!()
+    " WHERE e.event_key=?1 AND e.session IS NOT NULL AND ",
+    any_step_sql!()
 );
-/// The dated steps of one session at or after `?3`, oldest first.
-const SINCE_SQL: &str = concat!(
-    "SELECT ",
-    step_columns!(),
-    " WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms>=?3",
-    " ORDER BY e.occurred_at_ms, e.event_key"
-);
-// The session summary needs only cache counts and the newest context limit.
-const SESSION_SUMMARY_STEPS_SQL: &str = concat!(
-    "SELECT s.cursor,e.occurred_at_ms,d.context_limit,",
-    token_count!("input"),
-    ",",
-    token_count!("cache_read"),
-    ",",
-    token_count!("cache_write"),
-    " FROM usage_event e LEFT JOIN step_detail d ON d.event_key=e.event_key",
-    " JOIN cache_step_sequence s ON s.event_key=e.event_key",
-    " WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms>=?3",
-    " ORDER BY e.occurred_at_ms, e.event_key"
-);
-const PROJECT_ROOT_SQL: &str = "SELECT project_root FROM usage_event
-     WHERE session=?1 AND producer=?2 AND occurred_at_ms>=?3 AND project_root IS NOT NULL
-      ORDER BY occurred_at_ms DESC, event_key DESC LIMIT 1";
-
-/// The statement a cache-read projection read runs. Under test it can be
-/// switched back to the ledger walk it replaced (`tests::LEDGER_WALK`), so
-/// the differential tests can show both give the same answers.
-macro_rules! projection_sql {
-    ($projection:ident, $walk:ident) => {{
-        #[cfg(test)]
-        let sql = if tests::LEDGER_WALK.with(std::cell::Cell::get) {
-            tests::$walk
-        } else {
-            $projection
-        };
-        #[cfg(not(test))]
-        let sql = $projection;
-        sql
-    }};
-}
 
 fn count(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
     if matches!(row.get_ref(column)?, rusqlite::types::ValueRef::Text(_)) {
@@ -546,7 +750,7 @@ pub fn load_session(
     limit: usize,
 ) -> rusqlite::Result<SessionSteps> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut statement = conn.prepare_cached(WINDOW_SQL)?;
+    let mut statement = conn.prepare_cached(session_sql(producer).window)?;
     let mut rows = statement
         .query_map(params![session, producer, limit], step_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -572,7 +776,7 @@ fn lead_before(
     cursor: i64,
 ) -> rusqlite::Result<Lead> {
     let earlier_steps = conn
-        .prepare_cached(EARLIER_SQL)?
+        .prepare_cached(session_sql(producer).earlier)?
         .query_row(params![session, producer, occurred_at_ms, cursor], |row| {
             row.get::<_, bool>(0)
         })?;
@@ -603,23 +807,14 @@ fn baseline_before(
             })
             .optional()
     };
-    let Some(last) = read(projection_sql!(BASELINE_SQL, WALK_BASELINE_SQL))? else {
+    let Some(last) = read(session_sql(producer).baseline)? else {
         return Ok(None);
     };
     if last.1.is_baseline() {
         return Ok(Some(last));
     }
-    read(projection_sql!(
-        PROMPTED_BASELINE_SQL,
-        WALK_PROMPTED_BASELINE_SQL
-    ))
+    read(session_sql(producer).prompted_baseline)
 }
-
-/// The newest time of a dated step before `(?3 time, ?4 key)`, or NULL.
-const LATEST_BEFORE_SQL: &str = "SELECT MAX(e.occurred_at_ms) FROM usage_event e
-     JOIN cache_step_sequence s ON s.event_key=e.event_key
-     WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms IS NOT NULL
-        AND (e.occurred_at_ms,s.cursor)<(?3,?4)";
 
 /// A step of a session that the ledger does not hold (one a runner
 /// announced on the bus), with what the verdict rules read from it.
@@ -643,13 +838,13 @@ pub fn unrecorded_step(
     unrecorded: &[UnrecordedStep],
 ) -> rusqlite::Result<CacheStep> {
     let at = row.occurred_at_ms;
-    // Only these producers record one ledger event per model step. Another
+    // Only these harnesses have one ledger event per model step. Another
     // producer's events sum several steps (BROCA records a run segment, Goose
     // a session total), so they are no baseline for a single step: such a
     // session is judged from its announced steps alone.
     let ledger_has_steps = CACHE_HARNESSES.contains(&producer);
     let recorded_latest: Option<i64> = if ledger_has_steps {
-        conn.prepare_cached(LATEST_BEFORE_SQL)?
+        conn.prepare_cached(session_sql(producer).latest_before)?
             .query_row(params![session, producer, at, i64::MAX], |row| row.get(0))?
     } else {
         None
@@ -708,19 +903,19 @@ pub(crate) fn session_reads_cache(
     producer: &str,
     session: &str,
 ) -> rusqlite::Result<bool> {
-    conn.prepare_cached(projection_sql!(READS_CACHE_SQL, WALK_READS_CACHE_SQL))?
+    conn.prepare_cached(session_sql(producer).reads_cache)?
         .query_row(params![session, producer], |row| row.get(0))
 }
 
 fn undated_steps(conn: &Connection, producer: &str, session: &str) -> rusqlite::Result<u64> {
     let undated: i64 = conn
-        .prepare_cached(UNDATED_SQL)?
+        .prepare_cached(session_sql(producer).undated)?
         .query_row(params![session, producer], |row| row.get(0))?;
     Ok(u64::try_from(undated).unwrap_or(0))
 }
 
-/// Sessions of the harness producers (or of one) with a dated step at or
-/// after `since_ms`, most recently active first: `(producer, session, last
+/// Sessions of the served harnesses (or of one) with a dated step at or
+/// after `since_ms`, most recently active first: `(harness, session, last
 /// activity)`.
 pub fn active_sessions(
     conn: &Connection,
@@ -729,12 +924,27 @@ pub fn active_sessions(
     limit: usize,
 ) -> rusqlite::Result<Vec<(String, String, i64)>> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut statement = conn.prepare_cached(ACTIVE_SESSIONS_SQL)?;
-    let sessions = statement
-        .query_map(params![since_ms, producer, limit], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
-        .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()?;
+    let mut sessions = Vec::new();
+    if producer != Some(ANTIGRAVITY) {
+        sessions = conn
+            .prepare_cached(ACTIVE_SESSIONS_SQL)?
+            .query_map(params![since_ms, producer, limit], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()?;
+    }
+    if producer.is_none_or(|harness| harness == ANTIGRAVITY) {
+        let mut statement = conn.prepare_cached(ACTIVE_PAYER_SESSIONS_SQL)?;
+        let rows = statement.query_map(params![since_ms, limit], |row| {
+            Ok((ANTIGRAVITY.to_string(), row.get(0)?, row.get(1)?))
+        })?;
+        for row in rows {
+            sessions.push(row?);
+        }
+        // Each list is limited on its own, so together they hold the newest.
+        sessions.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| (&a.0, &a.1).cmp(&(&b.0, &b.1))));
+        sessions.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    }
     Ok(sessions)
 }
 
@@ -766,7 +976,7 @@ pub fn steps_by_key(conn: &Connection, event_keys: &[i64]) -> rusqlite::Result<V
 fn recorded_step(row: &Row<'_>) -> rusqlite::Result<RecordedStep> {
     let (occurred_at_ms, step) = step_parts(row, 2)?;
     Ok(RecordedStep {
-        producer: row.get(0)?,
+        producer: served_harness(row.get(0)?),
         session: row.get(1)?,
         step: occurred_at_ms.map(|_| step),
     })
@@ -830,6 +1040,7 @@ pub struct CacheStepsRequest {
 /// A `usage.cache.steps` request that passed validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepsQuery {
+    /// One of [`CACHE_HARNESSES`].
     pub producer: String,
     pub session: String,
     pub limit: usize,
@@ -1065,6 +1276,7 @@ fn served_step(row: StepRow, model: CacheModel, reads_cache: bool, lead: &mut Le
 /// them. The live step feed recomputes the session's served rows from there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangedSession {
+    /// The harness the session's steps are served under.
     pub producer: String,
     pub session: String,
     pub earliest_ms: i64,
@@ -1082,19 +1294,25 @@ const DATED_STEPS_BETWEEN_SQL: &str = concat!(
     "SELECT e.producer,e.session,e.occurred_at_ms FROM cache_step_sequence s",
     " CROSS JOIN usage_event e ON e.event_key=s.event_key",
     " WHERE s.cursor>?1 AND s.cursor<=?2 AND e.session IS NOT NULL",
-    " AND e.occurred_at_ms IS NOT NULL AND e.producer IN ",
-    harnesses_sql!()
+    " AND e.occurred_at_ms IS NOT NULL AND ",
+    any_step_sql!()
 );
 const DATED_STEP_BY_KEY_SQL: &str = concat!(
-    "SELECT producer,session,occurred_at_ms FROM usage_event WHERE event_key=?1",
-    " AND session IS NOT NULL AND occurred_at_ms IS NOT NULL AND producer IN ",
-    harnesses_sql!()
+    "SELECT e.producer,e.session,e.occurred_at_ms FROM usage_event e WHERE e.event_key=?1",
+    " AND e.session IS NOT NULL AND e.occurred_at_ms IS NOT NULL AND ",
+    any_step_sql!()
 );
-/// Whether a dated step of the session with a cache cursor at or below `?3`
-/// read a positive number of cached tokens: the session's first such cursor
-/// is at or below `?3`.
-const READ_CACHE_THROUGH_SQL: &str = "SELECT EXISTS (SELECT 1 FROM cache_read_session
-     WHERE producer=?2 AND session=?1 AND first_positive_cursor<=?3)";
+/// The Antigravity sessions with a step at or after `?1` that has no recorded
+/// row in the live feed. The declared sessions drive the read, so it seeks the
+/// recent steps of those sessions and never scans a day of every harness.
+const UNFED_PAYER_SESSIONS_SQL: &str = concat!(
+    "SELECT DISTINCT q.session FROM thalamus_payer_session q",
+    " CROSS JOIN usage_event e ON e.session=q.session AND e.occurred_at_ms>=?1",
+    " WHERE q.harness='antigravity' AND ",
+    payer_step_sql!("e"),
+    " AND NOT EXISTS (SELECT 1 FROM step_feed f WHERE f.harness='antigravity'",
+    " AND f.step_ref=e.producer_ref AND f.source='file')"
+);
 
 /// The sessions with a dated step whose cache cursor is in `(after,
 /// through]`, plus the sessions of the events in `late_keys` (events that
@@ -1109,7 +1327,7 @@ pub fn changed_sessions(
     let mut earliest = std::collections::BTreeMap::<(String, String), i64>::new();
     let mut note = |producer: String, session: String, at: i64| {
         earliest
-            .entry((producer, session))
+            .entry((served_harness(producer), session))
             .and_modify(|earliest| *earliest = (*earliest).min(at))
             .or_insert(at);
     };
@@ -1142,6 +1360,18 @@ pub fn changed_sessions(
         .collect())
 }
 
+/// The sessions whose recent steps the live feed has never served, as
+/// `(harness, session)`. The feed appends a step once, when its cursor is new,
+/// so Antigravity calls recorded before their steps were served are behind it.
+pub(crate) fn sessions_missing_from_feed(
+    conn: &Connection,
+    since_ms: i64,
+) -> rusqlite::Result<Vec<(&'static str, String)>> {
+    conn.prepare_cached(UNFED_PAYER_SESSIONS_SQL)?
+        .query_map([since_ms], |row| Ok((ANTIGRAVITY, row.get(0)?)))?
+        .collect()
+}
+
 /// Whether a dated step of the session recorded at or before cache cursor
 /// `through` read a positive number of cached tokens. When this is false
 /// but the whole session now reads its cache, every earlier `unknown`
@@ -1152,11 +1382,8 @@ pub fn session_read_cache_through(
     session: &str,
     through: i64,
 ) -> rusqlite::Result<bool> {
-    conn.prepare_cached(projection_sql!(
-        READ_CACHE_THROUGH_SQL,
-        WALK_READ_CACHE_THROUGH_SQL
-    ))?
-    .query_row(params![session, producer, through], |row| row.get(0))
+    conn.prepare_cached(session_sql(producer).read_cache_through)?
+        .query_row(params![session, producer, through], |row| row.get(0))
 }
 
 /// Visit the dated steps at or after `since_ms` in order without buffering a
@@ -1169,7 +1396,7 @@ pub(crate) fn visit_session_steps_since(
     since_ms: i64,
     mut visit: impl FnMut(CacheStep) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
-    let mut statement = conn.prepare_cached(SINCE_SQL)?;
+    let mut statement = conn.prepare_cached(session_sql(producer).since)?;
     let mut rows = statement.query_map(params![session, producer, since_ms], step_row)?;
     let Some(first) = rows.next().transpose()? else {
         return Ok(());
@@ -1374,7 +1601,7 @@ fn session_summary(
 ) -> rusqlite::Result<CacheSession> {
     let model = CacheModel::of(&producer);
     let reads_cache = session_reads_cache(conn, &producer, &session)?;
-    let mut statement = conn.prepare_cached(SESSION_SUMMARY_STEPS_SQL)?;
+    let mut statement = conn.prepare_cached(session_sql(&producer).summary)?;
     let mut rows = statement.query(params![session, producer, since_ms])?;
     let mut lead = Lead::default();
     let (mut steps, mut busts, mut read, mut prompt) = (0_u64, 0_u64, 0_u64, 0_u64);
@@ -1407,7 +1634,7 @@ fn session_summary(
     #[allow(clippy::cast_precision_loss)] // A ratio of token counts; rounding is harmless.
     let hit_ratio = (prompt > 0).then(|| read as f64 / prompt as f64);
     let project_root = conn
-        .prepare_cached(PROJECT_ROOT_SQL)?
+        .prepare_cached(session_sql(&producer).project_root)?
         .query_row(params![session, producer, since_ms], |row| row.get(0))
         .optional()?;
     Ok(CacheSession {
@@ -1434,7 +1661,7 @@ mod tests {
 
     thread_local! {
         /// Whether this thread's cache-read projection reads run the ledger
-        /// walks they replaced instead. See `projection_sql!`.
+        /// walks they replaced instead. See `session_sql`.
         pub(super) static LEDGER_WALK: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
     }
@@ -1443,12 +1670,13 @@ mod tests {
     /// the session's history in the ledger; the differential tests use them
     /// as the reference answers.
     macro_rules! walk_baseline_sql {
-        ($($filter:tt)*) => {
+        ($steps:ident, $($filter:tt)*) => {
             concat!(
                 "SELECT ",
                 step_columns!(),
-                " WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms IS NOT NULL",
-                " AND (e.occurred_at_ms,s.cursor)<(?3,?4)",
+                " WHERE e.session=?1 AND ",
+                step_of_sql!($steps),
+                " AND e.occurred_at_ms IS NOT NULL AND (e.occurred_at_ms,s.cursor)<(?3,?4)",
                 " AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=e.event_key",
                 " AND m.role='cache_read' AND m.unit IN ",
                 cache_token_units_sql!(),
@@ -1458,26 +1686,35 @@ mod tests {
             )
         };
     }
-    pub(super) const WALK_BASELINE_SQL: &str = walk_baseline_sql!("");
-    pub(super) const WALK_PROMPTED_BASELINE_SQL: &str =
-        walk_baseline_sql!(has_prompt!("e.event_key"));
-    pub(super) const WALK_READS_CACHE_SQL: &str = concat!(
-        "SELECT EXISTS (SELECT 1 FROM usage_event e
-         JOIN measurement m ON m.event_key=e.event_key
-         WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms IS NOT NULL
-           AND m.role='cache_read' AND m.unit IN ",
-        cache_token_units_sql!(),
-        " AND m.quantity_exponent=0 AND m.quantity_units>0)"
-    );
-    pub(super) const WALK_READ_CACHE_THROUGH_SQL: &str = concat!(
-        "SELECT EXISTS (SELECT 1 FROM usage_event e
-         JOIN cache_step_sequence s ON s.event_key=e.event_key
-         JOIN measurement m ON m.event_key=e.event_key
-         WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms IS NOT NULL AND s.cursor<=?3
-           AND m.role='cache_read' AND m.unit IN ",
-        cache_token_units_sql!(),
-        " AND m.quantity_exponent=0 AND m.quantity_units>0)"
-    );
+    macro_rules! walk_reads_cache_sql {
+        ($steps:ident, $range:literal) => {
+            concat!(
+                "SELECT EXISTS (SELECT 1 FROM usage_event e",
+                " JOIN cache_step_sequence s ON s.event_key=e.event_key",
+                " JOIN measurement m ON m.event_key=e.event_key",
+                " WHERE e.session=?1 AND ",
+                step_of_sql!($steps),
+                " AND e.occurred_at_ms IS NOT NULL",
+                $range,
+                " AND m.role='cache_read' AND m.unit IN ",
+                cache_token_units_sql!(),
+                " AND m.quantity_exponent=0 AND m.quantity_units>0)"
+            )
+        };
+    }
+    macro_rules! walk_sql {
+        ($steps:ident, $others:ident) => {
+            SessionSql {
+                baseline: walk_baseline_sql!($steps, ""),
+                prompted_baseline: walk_baseline_sql!($steps, has_prompt!("e.event_key")),
+                reads_cache: walk_reads_cache_sql!($steps, ""),
+                read_cache_through: walk_reads_cache_sql!($steps, " AND s.cursor<=?3"),
+                ..$others
+            }
+        };
+    }
+    pub(super) const PRODUCER_WALK_SQL: SessionSql = walk_sql!(producer, PRODUCER_SQL);
+    pub(super) const PAYER_WALK_SQL: SessionSql = walk_sql!(payer, PAYER_SQL);
 
     /// Run `work` with this thread's projection reads switched to the ledger
     /// walks.
@@ -1830,8 +2067,12 @@ mod tests {
     #[test]
     fn the_sql_harness_list_excludes_broca_session_spend() {
         assert!(!CACHE_HARNESSES.contains(&"broca"));
-        let listed = format!("('{}')", CACHE_HARNESSES.join("','"));
-        assert_eq!(listed, harnesses_sql!());
+        let producers = CACHE_HARNESSES
+            .into_iter()
+            .filter(|harness| step_producer(harness) == *harness)
+            .collect::<Vec<_>>();
+        assert_eq!(producers.len() + 1, CACHE_HARNESSES.len());
+        assert_eq!(format!("('{}')", producers.join("','")), harnesses_sql!());
     }
 
     #[test]
@@ -1884,6 +2125,9 @@ mod tests {
         counts: StepCounts,
         detail: StepDetail,
         project_root: Option<&'static str>,
+        /// The harness and request kind of a call recorded from a payer record
+        /// instead of a transcript.
+        payer: Option<(&'static str, &'static str)>,
     }
 
     fn step(
@@ -1901,6 +2145,23 @@ mod tests {
             counts,
             detail: StepDetail::default(),
             project_root: None,
+            payer: (producer == ANTIGRAVITY).then_some((ANTIGRAVITY, "main")),
+        }
+    }
+
+    /// A call of `harness` that its payer record names `kind`, in `session`.
+    fn payer_call(
+        harness: &'static str,
+        kind: &'static str,
+        session: &'static str,
+        index: u64,
+        at: i64,
+        counts: StepCounts,
+    ) -> Step {
+        Step {
+            step_ref: format!("{session}:{harness}:{kind}:{index}"),
+            payer: Some((harness, kind)),
+            ..step(PAYER_PRODUCER, session, index, Some(at), counts)
         }
     }
 
@@ -1924,11 +2185,11 @@ mod tests {
                 ));
             }
             let request = EventRecordRequest {
-                producer: step.producer.into(),
-                producer_lineage: None,
+                producer: step_producer(step.producer).into(),
+                producer_lineage: step.payer.map(|_| step.session.into()),
                 producer_ref: step.step_ref.clone(),
                 prior_event_ref: None,
-                harness: None,
+                harness: step.payer.map(|(harness, _)| harness.into()),
                 project_root: step.project_root.map(str::to_string),
                 session: Some(step.session.into()),
                 run_ref: None,
@@ -1954,6 +2215,20 @@ mod tests {
                 step_detail: step.detail.clone(),
             };
             record_event_in_tx(&tx, &request, 1, DeliveryPath::Read).unwrap();
+            if let Some((harness, kind)) = step.payer {
+                tx.execute(
+                    "INSERT OR IGNORE INTO thalamus_payer_session VALUES (?1,?2,NULL,1)",
+                    [harness, step.session],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,
+                         request_kind,recorded_at_ms,provider,model,auth_selection)
+                     VALUES (?1,1,'i',?2,?3,?4,?5,'anthropic','claude-sonnet-4','login')",
+                    params![step.step_ref, harness, step.session, kind, step.at],
+                )
+                .unwrap();
+            }
         }
         tx.commit().unwrap();
     }
@@ -2183,6 +2458,7 @@ mod tests {
             rusqlite::types::Value::Text("long".into()),
             rusqlite::types::Value::Text("claude-code".into()),
             rusqlite::types::Value::Integer(200),
+            rusqlite::types::Value::Integer(i64::MAX),
         ];
         let count = statement.parameter_count();
         statement
@@ -2199,7 +2475,7 @@ mod tests {
     /// no sort, and its cost does not grow with the rest of the store.
     #[test]
     fn a_session_window_reads_its_own_index_range() {
-        let window_sql = WINDOW_SQL;
+        let window_sql = PRODUCER_SQL.window;
         let conn = long_session_store();
         // The session list walks the recent time range and the memory's
         // catch-up the new keys, never a producer's whole history.
@@ -2249,6 +2525,253 @@ mod tests {
             before,
             "another session's steps cost nothing"
         );
+    }
+
+    const PAYER_CHAT: &str = "chat";
+
+    /// An Antigravity chat of 24 main requests with every kind of verdict.
+    fn payer_chat_steps() -> Vec<Step> {
+        varied_steps(24)
+            .into_iter()
+            .zip(0_u64..)
+            .map(|(counts, index)| {
+                let at = 1_000 + i64::try_from(index).unwrap() * 100;
+                step(ANTIGRAVITY, PAYER_CHAT, index, Some(at), counts)
+            })
+            .collect()
+    }
+
+    /// What `usage.cache.steps`, `usage.cache.sessions`, the feed's session
+    /// visit and an announced step serve for the chat, without the cursors,
+    /// which count the store's other calls too.
+    fn payer_chat_reads(conn: &Connection) -> Vec<serde_json::Value> {
+        let uncursored = |steps: Vec<CacheStep>| {
+            let mut steps = serde_json::to_value(steps).unwrap();
+            for step in steps.as_array_mut().unwrap() {
+                step.as_object_mut().unwrap().remove("cursor");
+            }
+            steps
+        };
+        let mut reads = Vec::new();
+        for limit in [1, 3, 10, 200] {
+            let reply = steps_from_store(conn, &query(ANTIGRAVITY, PAYER_CHAT, limit, None));
+            let reply = reply.unwrap();
+            assert_eq!(reply.undated_steps, 0);
+            reads.push(serde_json::json!([reply.earlier_steps]));
+            reads.push(uncursored(reply.steps));
+        }
+        for since in [0, 1_950, 3_250] {
+            let mut steps = Vec::new();
+            visit_session_steps_since(conn, ANTIGRAVITY, PAYER_CHAT, since, |step| {
+                steps.push(step);
+                Ok(())
+            })
+            .unwrap();
+            reads.push(uncursored(steps));
+            let sessions = cache_sessions(
+                conn,
+                CacheSessionsRequest {
+                    since_ms: Some(since),
+                    harness: Some(ANTIGRAVITY.into()),
+                    limit: None,
+                },
+                since,
+            )
+            .unwrap();
+            assert_eq!(sessions.sessions.len(), 1);
+            reads.push(serde_json::to_value(sessions).unwrap());
+        }
+        let announced = StepRow {
+            cursor: 0,
+            step_ref: "announced".into(),
+            occurred_at_ms: 2_050,
+            input: Some(5),
+            cache_read: Some(1_000),
+            cache_write: None,
+            output: None,
+            reasoning: None,
+            provider: None,
+            model: None,
+            finish: None,
+            context_limit: None,
+            request_body_len: None,
+        };
+        let live = unrecorded_step(conn, ANTIGRAVITY, PAYER_CHAT, announced, &[]).unwrap();
+        reads.push(uncursored(vec![live]));
+        reads
+    }
+
+    /// The producer of Antigravity's calls also records titles and compactions
+    /// of the same chat, other harnesses' calls, and, if two harnesses ever
+    /// share a session id, both in one session. None of those is a step, and
+    /// none changes a step: every read of the chat is what it is in a store
+    /// that holds only the chat's main requests.
+    #[test]
+    fn antigravity_steps_do_not_depend_on_the_producers_other_calls() {
+        let mut alone = conn();
+        record(&mut alone, &payer_chat_steps());
+        let expected = payer_chat_reads(&alone);
+        let verdicts = steps_from_store(&alone, &query(ANTIGRAVITY, PAYER_CHAT, 200, None))
+            .unwrap()
+            .steps
+            .iter()
+            .map(|step| step.verdict)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(verdicts.len() >= 5, "{verdicts:?}");
+
+        let mut mixed = conn();
+        let mut steps = Vec::new();
+        for (index, step) in (0_u64..).zip(payer_chat_steps()) {
+            let at = step.at.unwrap();
+            // Around every step: before it, at its very time, and after it.
+            for (harness, kind, at) in [
+                (ANTIGRAVITY, "title", at - 50),
+                (ANTIGRAVITY, "compaction_hook", at),
+                ("pi", "keep_warm", at),
+                ("claude-code", "title", at + 50),
+            ] {
+                let small = counts(Some(40), Some(if index % 2 == 0 { 0 } else { 300 }), None);
+                steps.push(payer_call(harness, kind, PAYER_CHAT, index, at, small));
+            }
+            steps.push(step);
+            // The other harness's own chat under the same session id.
+            steps.push(self::step(
+                "pi",
+                PAYER_CHAT,
+                index,
+                Some(at),
+                counts(Some(1), Some(70_000), None),
+            ));
+            steps.push(payer_call(
+                "pi",
+                "keep_warm",
+                "other",
+                index,
+                at,
+                counts(Some(9), Some(9), None),
+            ));
+        }
+        record(&mut mixed, &steps);
+        assert_eq!(payer_chat_reads(&mixed), expected);
+
+        // The unfiltered reads name each session once, under its harness.
+        let sessions = active_sessions(&mixed, 0, None, 10).unwrap();
+        let named = sessions
+            .iter()
+            .map(|(harness, session, _)| (harness.as_str(), session.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(named, [(ANTIGRAVITY, PAYER_CHAT), ("pi", PAYER_CHAT)]);
+        let recorded = steps_recorded_after(&mixed, 0).unwrap();
+        assert_eq!(recorded.len(), 48);
+        let keys = (1..=last_event_key(&mixed).unwrap()).collect::<Vec<_>>();
+        assert_eq!(steps_by_key(&mixed, &keys).unwrap(), recorded);
+        assert_eq!(
+            changed_sessions(&mixed, 0, i64::MAX, &[]).unwrap(),
+            changed_sessions(&mixed, 0, 0, &keys).unwrap()
+        );
+        assert_eq!(changed_sessions(&mixed, 0, i64::MAX, &[]).unwrap().len(), 2);
+    }
+
+    /// Antigravity's calls are few among the many its producer records for
+    /// other harnesses. No read may go through that producer's history, and a
+    /// chat's reads cost the same however long that history is.
+    #[test]
+    fn antigravity_reads_never_walk_the_producers_history() {
+        let store = |others: u64| {
+            let mut conn = conn();
+            record(&mut conn, &payer_chat_steps());
+            let calls = (0..others)
+                .map(|index| {
+                    let at = 1_000 + i64::try_from(index).unwrap();
+                    let counts = counts(Some(9), Some(9), None);
+                    payer_call("claude-code", "keep_warm", "other", index, at, counts)
+                })
+                .collect::<Vec<_>>();
+            record(&mut conn, &calls);
+            conn
+        };
+        let (small, large) = (store(50), store(3_000));
+        for (label, sql) in session_statements(&PAYER_SQL) {
+            let plan = plan(&large, sql);
+            for line in plan.lines() {
+                assert!(
+                    !line.contains("SCAN e") && !line.contains("SCAN v"),
+                    "{label}: {plan}"
+                );
+                if line.starts_with("SEARCH e ") || line.starts_with("SEARCH v ") {
+                    assert!(
+                        line.contains("usage_event_session_time") || line.contains("PRIMARY KEY"),
+                        "{label}: {plan}"
+                    );
+                }
+                if line.contains("SEARCH p ") {
+                    assert!(
+                        line.contains("USING PRIMARY KEY (attempt_id=?)"),
+                        "{label}: {plan}"
+                    );
+                }
+            }
+            let cost = |conn: &Connection| {
+                let mut statement = conn.prepare(sql).unwrap();
+                let count = statement.parameter_count();
+                let values = [
+                    rusqlite::types::Value::Text(PAYER_CHAT.into()),
+                    rusqlite::types::Value::Text(ANTIGRAVITY.into()),
+                    rusqlite::types::Value::Integer(2_000),
+                    rusqlite::types::Value::Integer(i64::MAX),
+                ];
+                let mut rows = statement
+                    .query(rusqlite::params_from_iter(&values[..count]))
+                    .unwrap();
+                while rows.next().unwrap().is_some() {}
+                drop(rows);
+                statement.get_status(rusqlite::StatementStatus::VmStep)
+            };
+            assert_eq!(cost(&small), cost(&large), "{label}");
+        }
+        for (sql, driver) in [
+            (
+                ACTIVE_SESSIONS_SQL,
+                "SEARCH usage_event USING INDEX usage_event_summary_time",
+            ),
+            (
+                ACTIVE_PAYER_SESSIONS_SQL,
+                "SEARCH q USING PRIMARY KEY (harness=?)",
+            ),
+            (
+                RECORDED_AFTER_SQL,
+                "SEARCH s USING INTEGER PRIMARY KEY (rowid>?)",
+            ),
+            (BY_KEY_SQL, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"),
+            (
+                DATED_STEPS_BETWEEN_SQL,
+                "SEARCH s USING INTEGER PRIMARY KEY",
+            ),
+            (
+                DATED_STEP_BY_KEY_SQL,
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+            ),
+            (
+                UNFED_PAYER_SESSIONS_SQL,
+                "SEARCH q USING PRIMARY KEY (harness=?)",
+            ),
+        ] {
+            let plan = plan(&large, sql);
+            assert!(plan.starts_with(driver), "{sql}: {plan}");
+            for table in ["e", "q", "s", "p", "f"] {
+                assert!(!plan.contains(&format!("SCAN {table}")), "{plan}");
+            }
+            assert!(!plan.contains("producer="), "{plan}");
+        }
+        for sql in [ACTIVE_PAYER_SESSIONS_SQL, UNFED_PAYER_SESSIONS_SQL] {
+            let plan = plan(&large, sql);
+            assert!(
+                plan.contains(
+                    "SEARCH e USING INDEX usage_event_session_time (session=? AND occurred_at_ms>?)"
+                ),
+                "{plan}"
+            );
+        }
     }
 
     #[test]
@@ -2411,24 +2934,36 @@ mod tests {
 
     /// Every statement the cache-diagnostics reads prepare, including the
     /// ledger walks the cache-read projection replaced.
-    const ALL_SQL: [&str; 16] = [
-        WINDOW_SQL,
-        EARLIER_SQL,
-        BASELINE_SQL,
-        PROMPTED_BASELINE_SQL,
-        READS_CACHE_SQL,
-        READ_CACHE_THROUGH_SQL,
-        WALK_BASELINE_SQL,
-        WALK_PROMPTED_BASELINE_SQL,
-        WALK_READS_CACHE_SQL,
-        WALK_READ_CACHE_THROUGH_SQL,
-        UNDATED_SQL,
-        SINCE_SQL,
-        PROJECT_ROOT_SQL,
-        ACTIVE_SESSIONS_SQL,
-        RECORDED_AFTER_SQL,
-        BY_KEY_SQL,
-    ];
+    fn all_sql() -> Vec<&'static str> {
+        let mut all = vec![
+            ACTIVE_SESSIONS_SQL,
+            ACTIVE_PAYER_SESSIONS_SQL,
+            RECORDED_AFTER_SQL,
+            BY_KEY_SQL,
+        ];
+        for sql in [PRODUCER_SQL, PAYER_SQL, PRODUCER_WALK_SQL, PAYER_WALK_SQL] {
+            all.extend(session_statements(&sql).map(|(_, sql)| sql));
+        }
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    fn session_statements(sql: &SessionSql) -> [(&'static str, &'static str); 11] {
+        [
+            ("steps window", sql.window),
+            ("earlier steps", sql.earlier),
+            ("latest step before", sql.latest_before),
+            ("lead baseline", sql.baseline),
+            ("lead baseline with a prompt", sql.prompted_baseline),
+            ("session reads cache", sql.reads_cache),
+            ("session read cache through", sql.read_cache_through),
+            ("undated count", sql.undated),
+            ("sessions window", sql.since),
+            ("session summary", sql.summary),
+            ("project root", sql.project_root),
+        ]
+    }
 
     /// VM steps SQLite ran in the cache-diagnostics statements while `work`
     /// ran on `conn`. The reads prepare through the connection's statement
@@ -2438,11 +2973,12 @@ mod tests {
         // A statement evicted from the cache would lose its counter, so the
         // cache must hold these and every other statement `work` prepares.
         conn.set_prepared_statement_cache_capacity(128);
-        for sql in ALL_SQL {
+        let statements = all_sql();
+        for sql in &statements {
             conn.prepare_cached(sql).unwrap().reset_status(VmStep);
         }
         let result = work();
-        let steps = ALL_SQL
+        let steps = statements
             .iter()
             .map(|sql| u64::try_from(conn.prepare_cached(sql).unwrap().get_status(VmStep)).unwrap())
             .sum();
@@ -2552,19 +3088,11 @@ mod tests {
                 .collect::<Vec<_>>();
             println!("plan {label}:\n  {}", plan.join("\n  "));
         };
-        for (label, sql) in [
-            ("steps window", WINDOW_SQL),
-            ("earlier steps", EARLIER_SQL),
-            ("lead baseline", BASELINE_SQL),
-            ("session reads cache", READS_CACHE_SQL),
-            ("session read cache through", READ_CACHE_THROUGH_SQL),
-            ("undated count", UNDATED_SQL),
-            ("sessions window", SINCE_SQL),
-            ("project root", PROJECT_ROOT_SQL),
+        for (label, sql) in session_statements(&PRODUCER_SQL).into_iter().chain([
             ("active sessions", ACTIVE_SESSIONS_SQL),
             ("steps recorded after", RECORDED_AFTER_SQL),
             ("step by key", BY_KEY_SQL),
-        ] {
+        ]) {
             explain(label, sql);
         }
 
@@ -2640,7 +3168,7 @@ mod tests {
 
     /// The randomized fixture's sessions. Two session names recur under
     /// several producers, which the reads must keep apart.
-    const FIXTURE_SESSIONS: [(&str, &str, CacheHabit); 9] = [
+    const FIXTURE_SESSIONS: [(&str, &str, CacheHabit); 12] = [
         ("claude-code", "a", CacheHabit::Mixed),
         ("claude-code", "never", CacheHabit::Never),
         ("claude-code", "zero", CacheHabit::ZeroOnly),
@@ -2650,6 +3178,9 @@ mod tests {
         ("opencode", "a", CacheHabit::ZeroOnly),
         ("pi", "never", CacheHabit::Never),
         ("gemini", "m", CacheHabit::Mixed),
+        (ANTIGRAVITY, "a", CacheHabit::Mixed),
+        (ANTIGRAVITY, "late", CacheHabit::LateReader),
+        (ANTIGRAVITY, "zero", CacheHabit::ZeroOnly),
     ];
     const FIXTURE_BATCHES: u64 = 12;
     const FIXTURE_BASE_MS: i64 = 1_790_812_800_000;
@@ -2698,13 +3229,23 @@ mod tests {
                 let input = (rng.below(10) != 0).then_some(input);
                 let write = rng.below(30_000);
                 let write = (rng.below(2) == 0).then_some(write);
-                step(
-                    producer,
-                    session,
-                    batch * 1_000 + index,
-                    at,
-                    counts(input, cache_read, write),
-                )
+                let index = batch * 1_000 + index;
+                let counts = counts(input, cache_read, write);
+                match (producer, at) {
+                    // Some of the producer's calls in these sessions are no
+                    // steps, whatever cache they read.
+                    (ANTIGRAVITY, Some(at)) if index.is_multiple_of(4) => {
+                        payer_call(ANTIGRAVITY, "title", session, index, at, counts)
+                    }
+                    (ANTIGRAVITY, Some(at)) if index % 4 == 1 => {
+                        payer_call("pi", "keep_warm", session, index, at, counts)
+                    }
+                    // A payer record always has a time.
+                    (ANTIGRAVITY, None) => {
+                        step(producer, session, index, Some(FIXTURE_BASE_MS), counts)
+                    }
+                    _ => step(producer, session, index, at, counts),
+                }
             })
             .collect()
     }
@@ -2849,7 +3390,13 @@ mod tests {
                 out.push(format!("{producer}/{session} through {through}: {read}"));
             }
         }
-        for harness in [None, Some("claude-code"), Some("codex"), Some("opencode")] {
+        for harness in [
+            None,
+            Some("claude-code"),
+            Some("codex"),
+            Some("opencode"),
+            Some(ANTIGRAVITY),
+        ] {
             for since in [FIXTURE_NOW_MS - RECENT_WINDOW_MS, FIXTURE_BASE_MS] {
                 let request = CacheSessionsRequest {
                     since_ms: Some(since),
@@ -3193,10 +3740,10 @@ mod tests {
     #[test]
     fn projection_reads_seek_the_projection_keys() {
         let conn = long_session_store();
-        let baseline = explain(&conn, BASELINE_SQL);
+        let baseline = explain(&conn, PRODUCER_SQL.baseline);
         println!(
             "baseline plan:\n{baseline}\nwalk plan:\n{}",
-            explain(&conn, WALK_BASELINE_SQL)
+            explain(&conn, PRODUCER_WALK_SQL.baseline)
         );
         assert!(
             baseline.contains("SEARCH r USING PRIMARY KEY (session_id=? AND occurred_at_ms<?)"),
@@ -3215,7 +3762,7 @@ mod tests {
         );
         assert!(!baseline.contains("usage_event_session_time"), "{baseline}");
         assert!(!baseline.contains("TEMP B-TREE"), "{baseline}");
-        for sql in [READS_CACHE_SQL, READ_CACHE_THROUGH_SQL] {
+        for sql in [PRODUCER_SQL.reads_cache, PRODUCER_SQL.read_cache_through] {
             let plan = explain(&conn, sql);
             assert!(
                 plan.contains(

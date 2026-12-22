@@ -372,6 +372,9 @@ above zero, or NULL. The `cache_read_projection` trigger on `measurement`
 insert maintains both, so a late measurement for an old event or a step with
 an old time is covered. An event's producer, session and time never change and
 measurements are insert-only, so no other write can change the projection.
+Antigravity's steps share their producer, `thalamus-harness`, with calls that are
+no steps, so their reads look up each entry's event and payer record and pass
+over the others.
 The migration backfills both tables from the ledger; on a synthetic store of
 2.05 million calls with a cache read each, that took about 31 seconds. A future
 migration that rebuilds `measurement` must recreate the trigger. No index is
@@ -393,7 +396,8 @@ cursor the feed has caught up to, so a crash between a commit and its feed
 append is caught up on the next commit, and `pruned_through`, the newest
 deleted feed cursor, below which a read is refused `cursor_expired`.
 Migration 29 starts the feed at the store's current cache cursor, so an
-upgraded store does not replay its history.
+upgraded store does not replay its history. The first commit after a start
+appends the last day's Antigravity steps that have no row yet.
 Migration 32 adds the `(harness, session, feed_cursor)` index so filtered live
 reads seek directly to a session's rows rather than scanning the feed.
 

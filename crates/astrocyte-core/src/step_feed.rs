@@ -35,7 +35,8 @@ const PRUNE_BATCH: i64 = 1_000;
 
 /// Where a feed row's step came from.
 ///
-/// `File` is a step read from a harness store or a runner's durable log.
+/// `File` is a step read from a harness store, a runner's durable log or, for
+/// Antigravity, the payer record of its request.
 /// `Runner` is a step known so far only from the `step.finished.v1` event a
 /// runner published on the bus (see [`append_runner_step`]); the durable
 /// read of the same step later appends its `file` row, which wins as the
@@ -749,7 +750,8 @@ fn warn_if_run_disagrees(conn: &Connection, row: &Value, run_id: &str) -> rusqli
 
 /// Revise only the turn key of retained file rows, in the same transaction
 /// that records the payer link. A step without a file row will see the link
-/// when its file row first reaches the feed.
+/// when its file row first reaches the feed. Of the calls recorded by
+/// `thalamus-harness`, only Antigravity's steps have one.
 pub fn revise_payer_run_link(
     conn: &Connection,
     now_ms: i64,
@@ -760,7 +762,10 @@ pub fn revise_payer_run_link(
             "SELECT f.row_json FROM thalamus_payer_call_identity i
              CROSS JOIN usage_event e ON e.event_id=i.event_id
              CROSS JOIN step_feed f ON f.feed_cursor=(
-                 SELECT feed_cursor FROM step_feed WHERE harness=e.producer AND step_ref=e.producer_ref
+                 SELECT feed_cursor FROM step_feed
+                 WHERE harness=CASE e.producer WHEN 'thalamus-harness' THEN 'antigravity'
+                         ELSE e.producer END
+                     AND step_ref=e.producer_ref
                  ORDER BY feed_cursor DESC LIMIT 1)
              WHERE i.attempt_id=?1 AND f.source='file'",
         )?
@@ -849,7 +854,6 @@ pub fn append_changes(
     pending_details.dedup();
     let window_start = now_ms.saturating_sub(FEED_WINDOW_MS);
     let mut appended = 0;
-    let to_sql = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     for changed in cache::changed_sessions(conn, caught_up, newest, &pending_details)? {
         let (producer, session) = (changed.producer.as_str(), changed.session.as_str());
         // A session whose steps had never read the cache before, and now do,
@@ -863,44 +867,7 @@ pub fn append_changes(
         } else {
             changed.earliest_ms.max(window_start)
         };
-        cache::visit_session_steps_since(conn, producer, session, since, |mut step| {
-            let message_id: Option<String> = conn
-                .prepare_cached(MESSAGE_ID_SQL)?
-                .query_row([step.cursor], |row| row.get(0))?;
-            step.set_recorded(step_turn::for_cursor(conn, step.cursor)?);
-            let mut row = row_body(
-                producer,
-                session,
-                FeedSource::File,
-                &step,
-                message_id.as_deref(),
-            )
-            .map_err(to_sql)?;
-            if row.get("cache_chain").is_none() {
-                let chain: Option<String> = conn
-                    .prepare_cached(NEWEST_CACHE_CHAIN_SQL)?
-                    .query_row(params![producer, step.step_ref], |row| row.get(0))
-                    .optional()?;
-                if let Some(chain) = chain {
-                    row["cache_chain"] = serde_json::from_str(&chain).map_err(to_sql)?;
-                }
-            }
-            let previous: Option<Option<String>> = conn
-                .prepare_cached(NEWEST_ESTIMATES_SQL)?
-                .query_row(params![producer, step.step_ref], |row| row.get(0))
-                .optional()?;
-            if let Some(body) = previous.flatten() {
-                let previous = serde_json::from_str(&body).map_err(to_sql)?;
-                carry_estimates(&mut row, stored_estimates(&previous));
-            }
-            if let Some(run_id) = step.run_id.as_deref() {
-                warn_if_run_disagrees(conn, &row, run_id)?;
-            }
-            if append_body(conn, now_ms, &row.to_string(), false, None)? {
-                appended += 1;
-            }
-            Ok(())
-        })?;
+        appended += append_session(conn, now_ms, producer, session, since)?;
         if flipped && cache::CacheModel::of(producer) == cache::CacheModel::Explicit {
             // File rows above already replaced any matching runner rows. Rejudge
             // the retained runner-only steps that just gained session cache evidence.
@@ -921,6 +888,74 @@ pub fn append_changes(
     }
     prune(conn, window_start)?;
     evidence::prune(conn, now_ms)?;
+    Ok(appended)
+}
+
+/// Serve recorded steps of the last day that the feed was never told of.
+///
+/// [`append_changes`] starts at the ledger position the feed has reached, so a
+/// kind of step that is served from a newer version on leaves its earlier calls
+/// behind that position. Run once per start, on the writer's connection inside
+/// a transaction or savepoint, after [`append_changes`]. Once every recent step
+/// has its row, this reads the recent steps' identities and appends nothing.
+pub fn append_unserved_steps(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+    let window_start = now_ms.saturating_sub(FEED_WINDOW_MS);
+    let mut appended = 0;
+    for (harness, session) in cache::sessions_missing_from_feed(conn, window_start)? {
+        appended += append_session(conn, now_ms, harness, &session, window_start)?;
+    }
+    Ok(appended)
+}
+
+/// Append the recorded steps of a session at or after `since_ms` whose served
+/// row differs from the newest one the feed holds.
+fn append_session(
+    conn: &Connection,
+    now_ms: i64,
+    harness: &str,
+    session: &str,
+    since_ms: i64,
+) -> rusqlite::Result<usize> {
+    let to_sql = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+    let mut appended = 0;
+    cache::visit_session_steps_since(conn, harness, session, since_ms, |mut step| {
+        let message_id: Option<String> = conn
+            .prepare_cached(MESSAGE_ID_SQL)?
+            .query_row([step.cursor], |row| row.get(0))?;
+        step.set_recorded(step_turn::for_cursor(conn, step.cursor)?);
+        let mut row = row_body(
+            harness,
+            session,
+            FeedSource::File,
+            &step,
+            message_id.as_deref(),
+        )
+        .map_err(to_sql)?;
+        if row.get("cache_chain").is_none() {
+            let chain: Option<String> = conn
+                .prepare_cached(NEWEST_CACHE_CHAIN_SQL)?
+                .query_row(params![harness, step.step_ref], |row| row.get(0))
+                .optional()?;
+            if let Some(chain) = chain {
+                row["cache_chain"] = serde_json::from_str(&chain).map_err(to_sql)?;
+            }
+        }
+        let previous: Option<Option<String>> = conn
+            .prepare_cached(NEWEST_ESTIMATES_SQL)?
+            .query_row(params![harness, step.step_ref], |row| row.get(0))
+            .optional()?;
+        if let Some(body) = previous.flatten() {
+            let previous = serde_json::from_str(&body).map_err(to_sql)?;
+            carry_estimates(&mut row, stored_estimates(&previous));
+        }
+        if let Some(run_id) = step.run_id.as_deref() {
+            warn_if_run_disagrees(conn, &row, run_id)?;
+        }
+        if append_body(conn, now_ms, &row.to_string(), false, None)? {
+            appended += 1;
+        }
+        Ok(())
+    })?;
     Ok(appended)
 }
 
