@@ -1446,18 +1446,21 @@ An app may ask every few seconds.
   and isn't standard: the level the provider served if it stated one, otherwise
   the level asked for. A row without the member is standard or unknown. Runner
   events carry no level, so a step moves to its level's row once it is recorded.
-- `answer_tokens_per_second` is how fast one answer is written: the output of
-  the row's answers divided by the time they took to write, as a ratio of sums.
-  The writing time is the event's `first_to_last_content_ms`. If no step of the row
-  reports it, the row uses the time from request to end instead, which includes
-  the wait for the first token; one row never mixes the two. Only answers of at
-  least 100 output tokens with a positive time count, and stopped, failed and
+- `answer_tokens_per_second` is how fast one answer is produced: the output of
+  the row's answers divided by the time they took, as a ratio of sums. An
+  answer's time runs from sending the request to the last content, so the wait
+  for the first token is in it. That makes answers comparable whether or not
+  their provider streams the reasoning, or the reply at all. Only answers of at
+  least 300 output tokens with a positive time count, and stopped, failed and
   estimated steps don't. `answers_measured` is their number. With fewer than
   three, `answer_tokens_per_second` is absent.
-- The writing time is not stored. Steps loaded at a start have only the time
-  from request to end, so until a row holds three answers that arrived since,
-  its `answer_tokens_per_second` can be absent. A step without a runner event
-  has neither time and is never measured.
+- An answer's time is the event's `sent_to_last_content_ms`, or without it
+  `finished_at_ms` minus `started_at_ms`. OpenCode steps (harness `opencode`) never
+  use the second: OpenCode runs the tools inside the step, so a step's duration
+  contains their time. They count only with `sent_to_last_content_ms`.
+- `sent_to_last_content_ms` is not stored. Steps loaded at a start use their
+  duration, and OpenCode steps loaded then are not measured. A step without a
+  runner event has no time and is never measured.
 
 The same callers as for the step feed may ask. Astrocyte offers the read to
 paired desktop apps and not to phones (`phone_operations` audience `app`);

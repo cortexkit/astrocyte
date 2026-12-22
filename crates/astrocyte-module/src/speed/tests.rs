@@ -43,6 +43,13 @@ fn announce(state: &SharedState, step_ref: &str, ended: i64, edit: impl FnOnce(&
     admit(state, &subject, &body);
 }
 
+/// The step an event stands for, without passing it to the feed.
+fn runner_step(step_ref: &str, ended: i64, edit: impl FnOnce(&mut Value)) -> RunnerStep {
+    let (subject, body) = event(step_ref, ended, edit);
+    let decoded = cortexkit_role_llm_runner::step_events::decode_step_finished(&subject, &body);
+    crate::runner_steps::feed_step(decoded.unwrap()).unwrap()
+}
+
 fn output(tokens: u64) -> impl FnOnce(&mut Value) {
     move |body| body["output_tokens"] = json!(tokens)
 }
@@ -195,6 +202,34 @@ fn speed_takes_the_recorded_counts_in_either_order() {
     assert_eq!(reply["windows"][0]["cached_input_tokens"], 200);
     assert_eq!(reply["windows"][0]["models"][0]["provider"], "anthropic");
     assert_eq!(reply["windows"][0]["models"].as_array().unwrap().len(), 1);
+}
+
+/// The recorded counts stay when the event comes second. The feed sends the
+/// recorded row again after such an event, which would hide a wrong count, so
+/// this event never reaches the feed.
+#[test]
+fn speed_keeps_recorded_counts_before_the_feed_confirms_them() {
+    let speed = Speed::default();
+    speed.set_now_for_test(NOW - 60_000);
+    let _attached = speed.attach();
+    speed.set_now_for_test(NOW);
+    let row = json!({"occurred_at_ms": NOW - 5_000, "provider": "recorded-ai",
+        "model": "recorded-model", "input": 10, "cache_read": 100, "output": 70});
+    let recorded = FedStep::decode("pi".into(), "s".into(), "file", &row.to_string());
+    speed.fed(&[recorded.unwrap()]);
+    let step = runner_step("s", NOW - 1_000, |body| {
+        body["output_tokens"] = json!(500);
+        body["input_tokens"] = json!(40);
+        body["cached_input_tokens"] = json!(60);
+    });
+    speed.announced(&step, None, true);
+    let minute = &json!(speed.reply())["windows"][0];
+    assert_eq!(minute["steps"], 1);
+    assert_eq!(minute["output_tokens"], 70);
+    assert_eq!(minute["input_tokens"], 110);
+    assert_eq!(minute["cached_input_tokens"], 100);
+    assert_eq!(minute["models"][0]["provider"], "recorded-ai");
+    assert_eq!(minute["models"][0]["model"], "recorded-model");
 }
 
 #[test]
@@ -468,11 +503,12 @@ fn speed_memory_is_bounded_and_covers_only_what_it_kept() {
     assert_eq!(i64::try_from(steps).unwrap(), hour / 1_000 * per_second);
 }
 
-fn answer(tokens: u64, writing_ms: Option<u64>) -> impl FnOnce(&mut Value) {
+/// An answer whose event reports `sent_ms` from the request to the last content.
+fn answer(tokens: u64, sent_ms: Option<u64>) -> impl FnOnce(&mut Value) {
     move |body| {
         body["output_tokens"] = json!(tokens);
-        if let Some(ms) = writing_ms {
-            body["first_to_last_content_ms"] = json!(ms);
+        if let Some(ms) = sent_ms {
+            body["sent_to_last_content_ms"] = json!(ms);
         }
     }
 }
@@ -483,66 +519,83 @@ fn first_model(state: &SharedState) -> Value {
     models[0].clone()
 }
 
-/// A provider can send a whole reply in one piece, which takes almost no
-/// writing time. It adds its tokens to the sum instead of a speed to a mean.
+/// The speed is all output over all time, so a short answer weighs little. How
+/// late a provider starts to stream, or whether it streams at all, is no part
+/// of it.
 #[test]
-fn answer_speed_is_a_ratio_of_sums() {
+fn answer_speed_is_output_over_the_time_since_the_request() {
     let state = test_state();
     let _attached = attached_for_an_hour(&state);
-    for index in 0..3 {
-        announce(
-            &state,
-            &format!("s{index}"),
-            NOW,
-            answer(1_000, Some(10_000)),
-        );
+    for (step_ref, sent_ms) in [("a", 10_000), ("b", 10_000), ("c", 10_000), ("fast", 2_500)] {
+        announce(&state, step_ref, NOW, |body| {
+            answer(1_000, Some(sent_ms))(body);
+            // Everything arrived in one piece.
+            body["first_to_last_content_ms"] = json!(2);
+        });
     }
-    announce(&state, "buffered", NOW, answer(1_000, Some(2)));
     let row = first_model(&state);
     assert_eq!(row["answers_measured"], 4);
-    assert_eq!(row["answer_tokens_per_second"], 133.3);
+    assert_eq!(row["answer_tokens_per_second"], 123.1);
 }
 
+/// Without the reported time a step's whole duration stands in for it.
 #[test]
-fn answer_speed_never_mixes_the_two_times() {
+fn answer_speed_uses_a_step_s_duration_when_the_event_has_no_better_time() {
     let state = test_state();
     let _attached = attached_for_an_hour(&state);
     for index in 0..4 {
+        // Every step takes five seconds from its start to its end.
         announce(&state, &format!("whole{index}"), NOW, answer(1_000, None));
     }
-    // From request to end every step takes five seconds.
+    assert_eq!(first_model(&state)["answer_tokens_per_second"], 200.0);
+    announce(&state, "sent", NOW, answer(1_000, Some(2_500)));
     let row = first_model(&state);
-    assert_eq!(row["answers_measured"], 4);
-    assert_eq!(row["answer_tokens_per_second"], 200.0);
+    assert_eq!(row["answers_measured"], 5);
+    assert_eq!(row["answer_tokens_per_second"], 222.2);
+}
 
-    announce(&state, "written0", NOW, answer(1_000, Some(2_000)));
-    let row = first_model(&state);
-    assert_eq!(row["answers_measured"], 1);
-    assert!(row.get("answer_tokens_per_second").is_none());
-    for index in 1..3 {
-        announce(
-            &state,
-            &format!("written{index}"),
-            NOW,
-            answer(1_000, Some(2_000)),
-        );
+/// An OpenCode step ends only after its tools ran, so its duration is not the
+/// model's time.
+#[test]
+fn answer_speed_never_uses_the_duration_of_an_opencode_step() {
+    let state = test_state();
+    let _attached = attached_for_an_hour(&state);
+    // Events name OpenCode 2 `opencode2`; the feed serves both as `opencode`.
+    for (step_ref, harness) in [("a", "opencode"), ("b", "opencode"), ("c", "opencode2")] {
+        announce(&state, step_ref, NOW, |body| {
+            answer(1_000, None)(body);
+            body["harness"] = json!(harness);
+            body["started_at_ms"] = json!(NOW - 120_000);
+        });
     }
     let row = first_model(&state);
-    assert_eq!(row["steps"], 7);
+    assert_eq!(row["steps"], 3);
+    assert_eq!(row["answers_measured"], 0);
+    assert!(row.get("answer_tokens_per_second").is_none());
+
+    for step_ref in ["d", "e", "f"] {
+        announce(&state, step_ref, NOW, |body| {
+            answer(1_000, Some(8_000))(body);
+            body["harness"] = json!("opencode");
+            body["started_at_ms"] = json!(NOW - 120_000);
+        });
+    }
+    let row = first_model(&state);
+    assert_eq!(row["steps"], 6);
     assert_eq!(row["answers_measured"], 3);
-    assert_eq!(row["answer_tokens_per_second"], 500.0);
+    assert_eq!(row["answer_tokens_per_second"], 125.0);
 }
 
 #[test]
 fn answer_speed_needs_three_whole_answers_of_some_length() {
     let state = test_state();
     let _attached = attached_for_an_hour(&state);
-    announce(&state, "a", NOW, answer(100, Some(1_000)));
-    announce(&state, "b", NOW, answer(300, Some(1_000)));
-    announce(&state, "short", NOW, answer(99, Some(1_000)));
+    announce(&state, "a", NOW, answer(300, Some(1_000)));
+    announce(&state, "b", NOW, answer(900, Some(1_000)));
+    announce(&state, "short", NOW, answer(299, Some(1_000)));
     announce(&state, "at-once", NOW, answer(500, Some(0)));
     announce(&state, "no-output", NOW, |body| {
-        body["first_to_last_content_ms"] = json!(1_000);
+        body["sent_to_last_content_ms"] = json!(1_000);
     });
     for status in ["failed", "cancelled", "interrupted", "a_later_status"] {
         announce(&state, status, NOW, |body| {
@@ -560,9 +613,9 @@ fn answer_speed_needs_three_whole_answers_of_some_length() {
     assert_eq!(row["answers_measured"], 2);
     assert!(row.get("answer_tokens_per_second").is_none());
 
-    announce(&state, "c", NOW, answer(200, Some(2_000)));
+    announce(&state, "c", NOW, answer(600, Some(2_000)));
     // The record of an answer already measured doesn't take it out again.
-    record(&state, "pi", "c", NOW - 5_000, Some(200));
+    record(&state, "pi", "c", NOW - 5_000, Some(600));
     let models = read(&state)["windows"][0]["models"].clone();
     let measured: u64 = models
         .as_array()
@@ -571,6 +624,25 @@ fn answer_speed_needs_three_whole_answers_of_some_length() {
         .map(|row| row["answers_measured"].as_u64().unwrap())
         .sum();
     assert_eq!(measured, 3, "{models}");
+}
+
+/// The event alone rules out an answer with estimated counts, whatever its
+/// status and before the feed has the step's row.
+#[test]
+fn answer_speed_leaves_out_estimated_counts_named_by_the_event() {
+    let speed = Speed::default();
+    speed.set_now_for_test(NOW - 60_000);
+    let _attached = speed.attach();
+    speed.set_now_for_test(NOW);
+    let measured = || json!(speed.reply())["windows"][0]["models"][0]["answers_measured"].clone();
+    let mut step = runner_step("reported", NOW, answer(1_000, Some(4_000)));
+    speed.announced(&step, Some(4_000), true);
+    assert_eq!(measured(), 1);
+    step.step.step_ref = "estimated".into();
+    step.estimated = vec!["output".into()];
+    speed.announced(&step, Some(4_000), true);
+    assert_eq!(measured(), 1);
+    assert_eq!(json!(speed.reply())["windows"][0]["steps"], 2);
 }
 
 /// The level arrives with the record. The step then moves to the level's row.
@@ -633,14 +705,16 @@ fn speed_loads_the_last_hour_from_the_store() {
         body["output_tokens"] = json!(1);
         body["warm_up"] = json!(true);
     });
+    announce(&state, "tools-inside", now - 10_000, |body| {
+        answer(800, None)(body);
+        body["harness"] = json!("opencode");
+    });
     record(&state, "codex", "file-only", now - 1_800_000, Some(70));
 
     let restarted = Speed::default();
     restarted.set_now_for_test(now);
     // An event that arrives before the load is not loaded over.
-    let (subject, body) = event("s1", now - 600_000, answer(1_000, None));
-    let decoded = cortexkit_role_llm_runner::step_events::decode_step_finished(&subject, &body);
-    let step = crate::runner_steps::feed_step(decoded.unwrap()).unwrap();
+    let step = runner_step("s1", now - 600_000, answer(1_000, None));
     restarted.announced(&step, None, true);
     state
         .with_conn(|conn| {
@@ -653,7 +727,14 @@ fn speed_loads_the_last_hour_from_the_store() {
     restarted.lock().caught_up = true;
     let loaded = json!(restarted.reply());
     assert_eq!(loaded, read(&state));
-    assert_eq!(totals(&loaded, HOUR), (7, 3_000 + 550 + 500 + 70));
+    assert_eq!(totals(&loaded, HOUR), (8, 3_000 + 550 + 500 + 800 + 70));
+    let measured: u64 = loaded["windows"][HOUR]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["answers_measured"].as_u64().unwrap())
+        .sum();
+    assert_eq!(measured, 4, "three plain answers and the recorded one");
     assert_eq!(covered(&loaded), WINDOWS_MS);
 }
 
@@ -672,29 +753,49 @@ fn usage_speed_samples_match_the_real_handler() {
         bytes.push(b'\n');
         bytes
     };
-    // Every model writes at its own pace, one step every so many seconds.
+    // Every model answers at its own pace, one step every so many seconds. The
+    // last member says whether the runner reports `sent_to_last_content_ms`.
     let busy = |state: &SharedState, from_s: i64, to_s: i64| {
-        for (provider, model, every_s, tokens, pace) in [
-            ("example-ai", "example-large", 12, 1_450, 85),
-            ("example-ai", "example-small", 20, 620, 190),
-            ("sample-cloud", "sample-code", 30, 2_100, 120),
+        for (harness, provider, model, every_s, tokens, pace, sent) in [
+            ("pi", "example-ai", "example-large", 12, 1_450, 85, true),
+            ("pi", "example-ai", "example-small", 20, 620, 190, true),
+            ("pi", "sample-cloud", "sample-code", 30, 2_100, 120, false),
+            (
+                "opencode",
+                "sample-cloud",
+                "sample-tools",
+                25,
+                900,
+                70,
+                false,
+            ),
+            (
+                "opencode",
+                "sample-cloud",
+                "sample-tools-timed",
+                18,
+                800,
+                110,
+                true,
+            ),
         ] {
             for (index, age_s) in (0_u64..).zip((from_s..to_s).step_by(every_s)) {
                 let step_ref = format!("{model}-{age_s}");
                 let tokens = tokens + index * 37 % 400;
                 announce(state, &step_ref, NOW - age_s * 1_000, |body| {
+                    let answer_ms = tokens * 1_000 / pace;
+                    // OpenCode's steps also hold a minute of tool time.
+                    let tools_ms = if harness == "opencode" { 60_000 } else { 0 };
+                    let took = i64::try_from(answer_ms + tools_ms).unwrap();
+                    body["harness"] = json!(harness);
+                    body["started_at_ms"] = json!(NOW - age_s * 1_000 - took);
                     body["provider"] = json!(provider);
                     body["model"] = json!(model);
                     body["input_tokens"] = json!(1_800);
                     body["cached_input_tokens"] = json!(96_000);
                     body["output_tokens"] = json!(tokens);
-                    // One provider's runner does not report the writing time.
-                    if provider == "example-ai" {
-                        body["first_to_last_content_ms"] = json!(tokens * 1_000 / pace);
-                    } else {
-                        body["started_at_ms"] = json!(
-                            NOW - age_s * 1_000 - i64::try_from(tokens * 1_000 / pace).unwrap()
-                        );
+                    if sent {
+                        body["sent_to_last_content_ms"] = json!(answer_ms);
                     }
                 });
                 if model == "example-small" && index % 3 == 0 {
@@ -717,8 +818,14 @@ fn usage_speed_samples_match_the_real_handler() {
         let window = &parsed["result"]["windows"][window];
         assert_eq!(window["steps_without_output"], 1);
         let models = window["models"].as_array().unwrap();
-        assert_eq!(models.len(), 4);
+        assert_eq!(models.len(), 6);
         assert!(models.iter().any(|row| row["service_tier"] == "ultrafast"));
+        let speed_of = |model: &str| {
+            let row = models.iter().find(|row| row["model"] == model).unwrap();
+            row.get("answer_tokens_per_second")
+        };
+        assert_eq!(speed_of("sample-tools"), None);
+        assert!(speed_of("sample-tools-timed").is_some());
     }
 
     let quiet = test_state();
@@ -752,9 +859,12 @@ Synthetic samples from Astrocyte's `usage.speed.read` handler, after its real in
 of runner step events. All names, times and counts are invented. Each reply has\n\
 the windows of the last minute, five minutes and hour.\n\n\
 - `reply-busy-hour.json`: several models, one of them also at the `ultrafast`\n\
-  level, and a step that reported no output (`steps_without_output`). The runner\n\
-  of `sample-cloud` reports no writing time, so that row's\n\
-  `answer_tokens_per_second` is measured over whole steps.\n\
+  level, and a step that reported no output (`steps_without_output`). The steps\n\
+  of `sample-tools` and `sample-tools-timed` ran in OpenCode, whose steps include\n\
+  their tools' time. The events of `sample-tools` lack `sent_to_last_content_ms`,\n\
+  so its `answer_tokens_per_second` is absent and `answers_measured` is 0. The\n\
+  events of `sample-tools-timed` have it. Those of `sample-code` lack it too, but\n\
+  ran in Pi, so the steps' durations are used.\n\
 - `reply-quiet-minute.json`: nothing in the last minute of a busy hour. Its\n\
   figures are zero because nothing was produced, and `live` is true.\n\
 - `reply-just-started.json`: 25 seconds after a start, before the readers have\n\

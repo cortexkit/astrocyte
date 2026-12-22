@@ -15,9 +15,9 @@
         "window_ms": 60000
       },
       {
-        "cached_input_tokens": 3744000,
+        "cached_input_tokens": 5856000,
         "covered_ms": 300000,
-        "input_tokens": 3814200,
+        "input_tokens": 5965800,
         "models": [
           {
             "answer_tokens_per_second": 85.0,
@@ -36,6 +36,23 @@
             "provider": "sample-cloud",
             "steps": 8,
             "tokens_per_second": 59.5
+          },
+          {
+            "answer_tokens_per_second": 110.0,
+            "answers_measured": 13,
+            "model": "sample-tools-timed",
+            "output_tokens": 12486,
+            "provider": "sample-cloud",
+            "steps": 13,
+            "tokens_per_second": 41.6
+          },
+          {
+            "answers_measured": 0,
+            "model": "sample-tools",
+            "output_tokens": 9432,
+            "provider": "sample-cloud",
+            "steps": 9,
+            "tokens_per_second": 31.4
           },
           {
             "answer_tokens_per_second": 190.0,
@@ -57,16 +74,16 @@
             "tokens_per_second": 10.5
           }
         ],
-        "output_tokens": 57995,
-        "steps": 39,
+        "output_tokens": 79913,
+        "steps": 61,
         "steps_without_output": 0,
-        "tokens_per_second": 193.3,
+        "tokens_per_second": 266.4,
         "window_ms": 300000
       },
       {
-        "cached_input_tokens": 56352000,
+        "cached_input_tokens": 88704000,
         "covered_ms": 3600000,
-        "input_tokens": 57408600,
+        "input_tokens": 90367200,
         "models": [
           {
             "answer_tokens_per_second": 85.0,
@@ -85,6 +102,23 @@
             "provider": "sample-cloud",
             "steps": 118,
             "tokens_per_second": 75.3
+          },
+          {
+            "answer_tokens_per_second": 110.0,
+            "answers_measured": 196,
+            "model": "sample-tools-timed",
+            "output_tokens": 195470,
+            "provider": "sample-cloud",
+            "steps": 196,
+            "tokens_per_second": 54.3
+          },
+          {
+            "answers_measured": 0,
+            "model": "sample-tools",
+            "output_tokens": 154890,
+            "provider": "sample-cloud",
+            "steps": 141,
+            "tokens_per_second": 43.0
           },
           {
             "answer_tokens_per_second": 190.0,
@@ -106,10 +140,10 @@
             "tokens_per_second": 13.5
           }
         ],
-        "output_tokens": 898167,
-        "steps": 587,
+        "output_tokens": 1248527,
+        "steps": 924,
         "steps_without_output": 0,
-        "tokens_per_second": 249.5,
+        "tokens_per_second": 346.8,
         "window_ms": 3600000
       }
     ]

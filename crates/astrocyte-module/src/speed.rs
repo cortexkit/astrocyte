@@ -46,10 +46,13 @@ const MAX_STEPS: usize = 200_000;
 /// How often steps older than an hour are removed.
 const PRUNE_EVERY_MS: i64 = 10_000;
 
-/// A shorter answer says little about writing speed.
-const MIN_ANSWER_TOKENS: u64 = 100;
+/// In a shorter answer the wait for the first token weighs too much.
+const MIN_ANSWER_TOKENS: u64 = 300;
 /// Fewer answers than this are not worth a figure.
 const MIN_ANSWERS: u64 = 3;
+
+/// The feed's harness name of both OpenCode versions.
+const OPENCODE: &str = "opencode";
 
 /// Sources whose records never become feed rows: the Model Runner's store and
 /// the media feed hold no harness steps, and Goose holds session totals. How
@@ -141,10 +144,11 @@ struct Step {
     output: Reported,
     prompt: Reported,
     cached: Reported,
-    /// From the first to the last content the provider sent.
-    writing_ms: Reported,
-    /// From the request to the end, so it includes the wait for the first token.
-    whole_ms: Reported,
+    /// From sending the request to the last content. It includes the wait for
+    /// the first token, and so also reasoning that is counted as output but
+    /// never streamed. The time between the first and the last content would
+    /// miss that, and is nearly zero for a reply that arrives in one piece.
+    answer_ms: Reported,
     /// Index into `Rows`.
     row: u32,
     /// The counts come from the recorded step, which outranks the event's.
@@ -394,8 +398,7 @@ impl Memory {
             output: facts.output.into(),
             prompt: facts.prompt.into(),
             cached: facts.cached.into(),
-            writing_ms: Reported::UNKNOWN,
-            whole_ms: Reported::UNKNOWN,
+            answer_ms: Reported::UNKNOWN,
             row: self.rows.id(RowName {
                 provider: facts.provider.map(str::to_owned),
                 model: facts.model.map(str::to_owned),
@@ -447,7 +450,7 @@ impl Memory {
     }
 }
 
-/// Answers measured on one kind of time.
+/// The answers whose speed is measured.
 #[derive(Clone, Copy, Debug, Default)]
 struct Answers {
     count: u64,
@@ -478,10 +481,7 @@ struct RowSums {
     output: u64,
     prompt: u64,
     cached: u64,
-    /// Whether any step of the row reported its writing time.
-    has_writing_time: bool,
-    by_writing_time: Answers,
-    by_whole_time: Answers,
+    answers: Answers,
 }
 
 impl RowSums {
@@ -489,15 +489,13 @@ impl RowSums {
         self.steps += 1;
         self.prompt = self.prompt.saturating_add(step.prompt.get().unwrap_or(0));
         self.cached = self.cached.saturating_add(step.cached.get().unwrap_or(0));
-        self.has_writing_time |= step.writing_ms.get().is_some();
         let Some(output) = step.output.get() else {
             self.steps_without_output += 1;
             return;
         };
         self.output = self.output.saturating_add(output);
         if step.whole_answer && output >= MIN_ANSWER_TOKENS {
-            self.by_writing_time.count(output, step.writing_ms);
-            self.by_whole_time.count(output, step.whole_ms);
+            self.answers.count(output, step.answer_ms);
         }
     }
 
@@ -507,19 +505,7 @@ impl RowSums {
         self.output = self.output.saturating_add(other.output);
         self.prompt = self.prompt.saturating_add(other.prompt);
         self.cached = self.cached.saturating_add(other.cached);
-        self.has_writing_time |= other.has_writing_time;
-        self.by_writing_time.add(&other.by_writing_time);
-        self.by_whole_time.add(&other.by_whole_time);
-    }
-
-    /// The answers to measure the row's speed on. The two times differ by the
-    /// wait for the first token, so a row never mixes them.
-    fn answers(&self) -> &Answers {
-        if self.has_writing_time {
-            &self.by_writing_time
-        } else {
-            &self.by_whole_time
-        }
+        self.answers.add(&other.answers);
     }
 }
 
@@ -551,7 +537,7 @@ fn window_reply(
         models: rows
             .into_iter()
             .map(|(sums, name)| {
-                let answers = sums.answers();
+                let answers = &sums.answers;
                 ModelReply {
                     provider: name.provider.clone(),
                     model: name.model.clone(),
@@ -640,10 +626,15 @@ impl Speed {
         self.lock().attached_at_ms = None;
     }
 
-    /// Count a step a runner announced, at the moment it ended. `writing_ms`
-    /// is the time from its first to its last content, and `completed` is
-    /// false for a stopped or failed step.
-    pub(crate) fn announced(&self, step: &RunnerStep, writing_ms: Option<u64>, completed: bool) {
+    /// Count a step a runner announced, at the moment it ended.
+    /// `sent_to_last_ms` is the time from the request to its last content, and
+    /// `completed` is false for a stopped or failed step.
+    pub(crate) fn announced(
+        &self,
+        step: &RunnerStep,
+        sent_to_last_ms: Option<u64>,
+        completed: bool,
+    ) {
         let now = self.now();
         let counts = step.step.counts();
         let facts = Facts {
@@ -664,8 +655,13 @@ impl Speed {
             }
             None => memory.new_step(now, &facts),
         };
-        counted.describe(&step.evidence, step.step.occurred_at_ms, now);
-        counted.writing_ms = Reported::from(writing_ms).or(counted.writing_ms);
+        counted.describe(
+            &step.harness,
+            &step.evidence,
+            sent_to_last_ms,
+            step.step.occurred_at_ms,
+            now,
+        );
         counted.whole_answer = completed
             && step.estimated.is_empty()
             && !step.step.finish.as_deref().is_some_and(cut_short);
@@ -738,7 +734,7 @@ impl Speed {
     /// Fill the memory with the steps the feed gained in the last hour. A step
     /// already counted since the start is left as it is. A file step counts at
     /// its own time here, because when it was first recorded isn't stored.
-    /// Neither is an answer's writing time.
+    /// Neither is the time from a request to its last content.
     pub(crate) fn load(&self, conn: &Connection) -> rusqlite::Result<()> {
         let now = self.now();
         let from = now.saturating_sub(HOUR_MS);
@@ -760,7 +756,7 @@ impl Speed {
                 None => Evidence::default(),
             };
             let mut step = memory.new_step(stored.occurred_at_ms.min(now), &stored.facts());
-            step.describe(&evidence, stored.occurred_at_ms, now);
+            step.describe(harness, &evidence, None, stored.occurred_at_ms, now);
             step.recorded = row.get_ref(2)?.as_str()? == "file";
             step.whole_answer = !stored.cut_short();
             memory.put(key, step, now);
@@ -776,20 +772,35 @@ impl Speed {
 }
 
 impl Step {
-    /// Take over the times and the warm-up mark only a runner's event reports.
-    fn describe(&mut self, evidence: &Evidence, own_ms: i64, now_ms: i64) {
+    /// Take over what only a runner's event reports: the times and the warm-up
+    /// mark. `sent_to_last_ms` is the time from the request to the last content.
+    fn describe(
+        &mut self,
+        harness: &str,
+        evidence: &Evidence,
+        sent_to_last_ms: Option<u64>,
+        own_ms: i64,
+        now_ms: i64,
+    ) {
         let finished = evidence
             .finished_at_ms
             .and_then(|at| i64::try_from(at).ok())
             .unwrap_or(own_ms);
         // A step can't have ended after it was reported.
         self.at_ms = finished.min(now_ms);
-        self.whole_ms = evidence
-            .started_at_ms
-            .zip(evidence.finished_at_ms)
-            .and_then(|(started, finished)| finished.checked_sub(started))
-            .into();
         self.warm_up = evidence.warm_up == Some(true);
+        let answer_ms = sent_to_last_ms.or_else(|| {
+            // OpenCode runs a step's tools before it finishes the step, so its
+            // whole duration can be mostly tool time and says nothing about
+            // the model.
+            if harness == OPENCODE {
+                return None;
+            }
+            evidence
+                .finished_at_ms?
+                .checked_sub(evidence.started_at_ms?)
+        });
+        self.answer_ms = Reported::from(answer_ms).or(self.answer_ms);
     }
 }
 

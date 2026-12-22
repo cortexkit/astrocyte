@@ -4,9 +4,9 @@
     "live": true,
     "windows": [
       {
-        "cached_input_tokens": 480000,
+        "cached_input_tokens": 768000,
         "covered_ms": 25000,
-        "input_tokens": 489000,
+        "input_tokens": 782400,
         "models": [
           {
             "answers_measured": 2,
@@ -23,6 +23,22 @@
             "provider": "sample-cloud",
             "steps": 1,
             "tokens_per_second": 84.0
+          },
+          {
+            "answers_measured": 2,
+            "model": "sample-tools-timed",
+            "output_tokens": 1637,
+            "provider": "sample-cloud",
+            "steps": 2,
+            "tokens_per_second": 65.5
+          },
+          {
+            "answers_measured": 0,
+            "model": "sample-tools",
+            "output_tokens": 900,
+            "provider": "sample-cloud",
+            "steps": 1,
+            "tokens_per_second": 36.0
           },
           {
             "answers_measured": 1,
@@ -42,16 +58,16 @@
             "tokens_per_second": 24.8
           }
         ],
-        "output_tokens": 6314,
-        "steps": 5,
+        "output_tokens": 8851,
+        "steps": 8,
         "steps_without_output": 0,
-        "tokens_per_second": 252.6,
+        "tokens_per_second": 354.0,
         "window_ms": 60000
       },
       {
-        "cached_input_tokens": 480000,
+        "cached_input_tokens": 768000,
         "covered_ms": 25000,
-        "input_tokens": 489000,
+        "input_tokens": 782400,
         "models": [
           {
             "answers_measured": 2,
@@ -68,6 +84,22 @@
             "provider": "sample-cloud",
             "steps": 1,
             "tokens_per_second": 84.0
+          },
+          {
+            "answers_measured": 2,
+            "model": "sample-tools-timed",
+            "output_tokens": 1637,
+            "provider": "sample-cloud",
+            "steps": 2,
+            "tokens_per_second": 65.5
+          },
+          {
+            "answers_measured": 0,
+            "model": "sample-tools",
+            "output_tokens": 900,
+            "provider": "sample-cloud",
+            "steps": 1,
+            "tokens_per_second": 36.0
           },
           {
             "answers_measured": 1,
@@ -87,16 +119,16 @@
             "tokens_per_second": 24.8
           }
         ],
-        "output_tokens": 6314,
-        "steps": 5,
+        "output_tokens": 8851,
+        "steps": 8,
         "steps_without_output": 0,
-        "tokens_per_second": 252.6,
+        "tokens_per_second": 354.0,
         "window_ms": 300000
       },
       {
-        "cached_input_tokens": 480000,
+        "cached_input_tokens": 768000,
         "covered_ms": 25000,
-        "input_tokens": 489000,
+        "input_tokens": 782400,
         "models": [
           {
             "answers_measured": 2,
@@ -113,6 +145,22 @@
             "provider": "sample-cloud",
             "steps": 1,
             "tokens_per_second": 84.0
+          },
+          {
+            "answers_measured": 2,
+            "model": "sample-tools-timed",
+            "output_tokens": 1637,
+            "provider": "sample-cloud",
+            "steps": 2,
+            "tokens_per_second": 65.5
+          },
+          {
+            "answers_measured": 0,
+            "model": "sample-tools",
+            "output_tokens": 900,
+            "provider": "sample-cloud",
+            "steps": 1,
+            "tokens_per_second": 36.0
           },
           {
             "answers_measured": 1,
@@ -132,10 +180,10 @@
             "tokens_per_second": 24.8
           }
         ],
-        "output_tokens": 6314,
-        "steps": 5,
+        "output_tokens": 8851,
+        "steps": 8,
         "steps_without_output": 0,
-        "tokens_per_second": 252.6,
+        "tokens_per_second": 354.0,
         "window_ms": 3600000
       }
     ]

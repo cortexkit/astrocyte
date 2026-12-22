@@ -179,11 +179,11 @@ pub(crate) fn feed_step(event: StepFinished) -> Option<RunnerStep> {
 /// in `FeedHub::runner_counts`. Never fails: a bad event is dropped.
 pub(crate) fn admit(state: &SharedState, subject: &str, body: &[u8]) {
     let step = decode_step_finished(subject, body).ok().and_then(|event| {
-        let writing_ms = event.first_to_last_content_ms;
+        let sent_to_last_ms = event.sent_to_last_content_ms;
         let completed = event.terminal_status == "completed";
         let step = feed_step(event)?;
         // Before the feed, which may wait for another write to finish.
-        state.speed().announced(&step, writing_ms, completed);
+        state.speed().announced(&step, sent_to_last_ms, completed);
         Some(step)
     });
     let outcome = match step {

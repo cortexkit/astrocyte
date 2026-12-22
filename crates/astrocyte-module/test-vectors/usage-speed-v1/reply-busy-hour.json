@@ -4,9 +4,9 @@
     "live": true,
     "windows": [
       {
-        "cached_input_tokens": 960000,
+        "cached_input_tokens": 1632000,
         "covered_ms": 60000,
-        "input_tokens": 978900,
+        "input_tokens": 1663500,
         "models": [
           {
             "answer_tokens_per_second": 85.0,
@@ -26,6 +26,23 @@
             "tokens_per_second": 70.6
           },
           {
+            "answer_tokens_per_second": 110.0,
+            "answers_measured": 4,
+            "model": "sample-tools-timed",
+            "output_tokens": 3422,
+            "provider": "sample-cloud",
+            "steps": 4,
+            "tokens_per_second": 57.0
+          },
+          {
+            "answers_measured": 0,
+            "model": "sample-tools",
+            "output_tokens": 2811,
+            "provider": "sample-cloud",
+            "steps": 3,
+            "tokens_per_second": 46.9
+          },
+          {
             "answers_measured": 2,
             "model": "example-small",
             "output_tokens": 1351,
@@ -43,16 +60,16 @@
             "tokens_per_second": 10.3
           }
         ],
-        "output_tokens": 13828,
-        "steps": 11,
+        "output_tokens": 20061,
+        "steps": 18,
         "steps_without_output": 1,
-        "tokens_per_second": 230.5,
+        "tokens_per_second": 334.4,
         "window_ms": 60000
       },
       {
-        "cached_input_tokens": 4800000,
+        "cached_input_tokens": 7584000,
         "covered_ms": 300000,
-        "input_tokens": 4890900,
+        "input_tokens": 7727100,
         "models": [
           {
             "answer_tokens_per_second": 85.0,
@@ -71,6 +88,23 @@
             "provider": "sample-cloud",
             "steps": 10,
             "tokens_per_second": 75.6
+          },
+          {
+            "answer_tokens_per_second": 110.0,
+            "answers_measured": 17,
+            "model": "sample-tools-timed",
+            "output_tokens": 16232,
+            "provider": "sample-cloud",
+            "steps": 17,
+            "tokens_per_second": 54.1
+          },
+          {
+            "answers_measured": 0,
+            "model": "sample-tools",
+            "output_tokens": 12842,
+            "provider": "sample-cloud",
+            "steps": 12,
+            "tokens_per_second": 42.8
           },
           {
             "answer_tokens_per_second": 190.0,
@@ -92,16 +126,16 @@
             "tokens_per_second": 12.7
           }
         ],
-        "output_tokens": 74800,
-        "steps": 51,
+        "output_tokens": 103874,
+        "steps": 80,
         "steps_without_output": 1,
-        "tokens_per_second": 249.3,
+        "tokens_per_second": 346.2,
         "window_ms": 300000
       },
       {
-        "cached_input_tokens": 57504000,
+        "cached_input_tokens": 90528000,
         "covered_ms": 3600000,
-        "input_tokens": 58583100,
+        "input_tokens": 92226300,
         "models": [
           {
             "answer_tokens_per_second": 85.0,
@@ -120,6 +154,23 @@
             "provider": "sample-cloud",
             "steps": 120,
             "tokens_per_second": 76.6
+          },
+          {
+            "answer_tokens_per_second": 110.0,
+            "answers_measured": 200,
+            "model": "sample-tools-timed",
+            "output_tokens": 199100,
+            "provider": "sample-cloud",
+            "steps": 200,
+            "tokens_per_second": 55.3
+          },
+          {
+            "answers_measured": 0,
+            "model": "sample-tools",
+            "output_tokens": 157752,
+            "provider": "sample-cloud",
+            "steps": 144,
+            "tokens_per_second": 43.8
           },
           {
             "answer_tokens_per_second": 190.0,
@@ -141,10 +192,10 @@
             "tokens_per_second": 13.7
           }
         ],
-        "output_tokens": 915387,
-        "steps": 600,
+        "output_tokens": 1272239,
+        "steps": 944,
         "steps_without_output": 1,
-        "tokens_per_second": 254.3,
+        "tokens_per_second": 353.4,
         "window_ms": 3600000
       }
     ]
