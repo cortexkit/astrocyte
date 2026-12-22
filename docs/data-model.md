@@ -569,6 +569,10 @@ whose decision was [deferred](#catalog-trust). Calls from
 before the Tracker priced from its intake decision (schema version 99) keep
 their stored basis even if a diagnostic decision row disagrees.
 
+`spend.charge_basis.compare` seeks to dated calls in the requested occurrence
+range. It checks recorded time separately for calls without an occurrence time,
+then groups decisions from both sets together.
+
 `charge_basis` is one of:
 
 | Basis | Meaning | Pricing |
