@@ -5,24 +5,6 @@
       {
         "cursor": "c7",
         "finish": "completed",
-        "finished_at_ms": 4000000000001,
-        "harness": "broca",
-        "model": "claude",
-        "occurred_at_ms": 4000000000000,
-        "prompt": 0,
-        "prompt_dropped": false,
-        "provider": "anthropic",
-        "run_id": "run-sid-SyntheticLevels",
-        "service_tier_served": "standard",
-        "session": "ses_synthetic_levels",
-        "source": "runner",
-        "started_at_ms": 4000000000000,
-        "step_ref": "att_retry_2",
-        "verdict": "unknown"
-      },
-      {
-        "cursor": "c8",
-        "finish": "completed",
         "finished_at_ms": 4000000000002,
         "harness": "broca",
         "model": "claude-fallback",
@@ -40,7 +22,7 @@
         "verdict": "unknown"
       },
       {
-        "cursor": "c9",
+        "cursor": "c8",
         "finish": "completed",
         "finished_at_ms": 4000000000003,
         "harness": "broca",
@@ -59,7 +41,7 @@
         "verdict": "unknown"
       },
       {
-        "cursor": "c10",
+        "cursor": "c9",
         "finish": "completed",
         "finished_at_ms": 4000000000004,
         "harness": "broca",
@@ -78,7 +60,7 @@
         "verdict": "unknown"
       },
       {
-        "cursor": "c11",
+        "cursor": "c10",
         "finish": "completed",
         "finished_at_ms": 4000000000005,
         "harness": "broca",
@@ -96,6 +78,6 @@
         "verdict": "unknown"
       }
     ],
-    "through": "c11"
+    "through": "c10"
   }
 }

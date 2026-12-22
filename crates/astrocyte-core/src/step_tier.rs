@@ -38,14 +38,24 @@ pub(crate) fn applied_level(requested: String) -> Option<String> {
         .then_some(requested)
 }
 
+const STANDARD: &str = "standard";
+
 /// The level the provider stated, in the contract's word for it when there is
 /// one. Providers name the standard level `default` too.
 fn served_level(stated: String) -> Option<String> {
     match stated.as_str() {
         "" => None,
-        "default" => Some("standard".into()),
+        "default" => Some(STANDARD.into()),
         _ => Some(stated),
     }
+}
+
+/// Whether the row names a level other than standard, requested or served.
+pub(crate) fn is_not_standard(row: &Map<String, Value>) -> bool {
+    row.contains_key("service_tier_applied")
+        || row
+            .get("service_tier_served")
+            .is_some_and(|level| level != STANDARD)
 }
 
 /// Set the levels of a Model Runner row from the attempt recorded under

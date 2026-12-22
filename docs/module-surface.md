@@ -104,7 +104,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 
 | Operation | Kind | Request fields (required unless marked `?`) |
 |---|---|---|
- | `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?` |
+ | `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?` |
 | `budget.release` | admission | `hold_id` |
 | `budget.withdraw` | admission | `request_id` |
  | `spend.limits.status` | read | none |
@@ -1372,7 +1372,9 @@ detail `{"through": "<newest cursor>"}`: reload per-session history with
 - A Model Runner attempt is usually recorded after its step was announced. The
   transaction that records it also appends a revision of the announced row with
   the attempt's service levels, and subscribers are told of the new feed cursor.
-  Cache cursors don't change. If the attempt was recorded first, the row has its
+  Cache cursors don't change. A step that was standard throughout is not sent
+  again, so a row without `service_tier_served` can still have been stated as
+  `standard`. If the attempt was recorded first, the row has its
   levels when it is announced. Rows announced before Astrocyte served levels are
   not revised for attempts already recorded; they age out of the feed.
 - A step that happened more than 24 hours before it is committed (a first

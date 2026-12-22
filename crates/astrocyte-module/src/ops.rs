@@ -271,6 +271,7 @@ fn operation_params_schema(name: &str) -> Value {
                     "model": {"type": "string", "minLength": 1, "maxLength": 256},
                     "output": {"type": "string", "minLength": 1, "maxLength": 200},
                 })),
+                "card": {"enum": ["never"]},
             }),
         ),
         OP_BUDGET_RELEASE => closed_object(&["hold_id"], json!({"hold_id": string})),
@@ -2306,6 +2307,7 @@ mod tests {
                 vec![
                     json!({"request_id":"minimal", "kind":"model"}),
                     json!({"request_id":"zero", "kind":"model", "est_cost_nanos":0}),
+                    json!({"request_id":"no-card", "kind":"embedding", "est_cost_nanos":1, "card":"never"}),
                     json!({"request_id":"x".repeat(128), "kind":"connector", "est_cost_nanos":MAX_NANOS,
                         "agent_id":"agent", "project_id":"project", "credential_id":"sign-in", "decision_id":"route", "hold_id":"hold"}),
                     json!({"request_id":"example-stack", "kind":"media", "est_cost_nanos":0,

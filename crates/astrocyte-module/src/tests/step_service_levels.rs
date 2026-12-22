@@ -194,15 +194,22 @@ const ANNOUNCED: [(&str, &str, &str); 6] = [
     ("att_unrecorded", "anthropic", "claude"),
 ];
 
-fn assert_model_runner_levels(page: &Value) {
-    for (step, expected) in [
-        ("att_retry_2", [None, Some("standard")]),
-        ("att_fallback", [Some("priority"), Some("standard")]),
-        ("att_handed_on", [Some("fast"), Some("standard")]),
-        ("att_other_served", [Some("fast"), Some("provider-special")]),
-        ("att_flex", [Some("flex"), None]),
-    ] {
-        assert_eq!(levels(page, "rows", step), expected, "{step}");
+type Levels = (&'static str, [Option<&'static str>; 2]);
+
+/// The attempt that asked for standard and was served at it.
+const STANDARD: Levels = ("att_retry_2", [None, Some("standard")]);
+
+/// The attempts with a level other than standard.
+const UNUSUAL: [Levels; 4] = [
+    ("att_fallback", [Some("priority"), Some("standard")]),
+    ("att_handed_on", [Some("fast"), Some("standard")]),
+    ("att_other_served", [Some("fast"), Some("provider-special")]),
+    ("att_flex", [Some("flex"), None]),
+];
+
+fn assert_model_runner_levels(page: &Value, expected: &[Levels]) {
+    for (step, expected) in expected {
+        assert_eq!(levels(page, "rows", step), *expected, "{step}");
     }
 }
 
@@ -305,26 +312,28 @@ fn step_service_tier_v1_served_vectors() {
         assert_eq!(levels(&announced, "rows", attempt), [None, None]);
     }
 
-    // The records arrive after their rows, so the rows are sent again.
+    // The records arrive after their rows, so the rows with a level other than
+    // standard are sent again.
     record_attempts(&state, &export, &model_runner_attempts());
     let recorded = feed(&state, json!({"after":announced["through"]}));
-    assert_eq!(recorded["rows"].as_array().unwrap().len(), 5);
-    assert_model_runner_levels(&recorded);
+    assert_eq!(recorded["rows"].as_array().unwrap().len(), 4);
+    assert_model_runner_levels(&recorded, &UNUSUAL);
     let newest = astrocyte_core::step_feed::decode_cursor(recorded["through"].as_str().unwrap());
     assert_eq!(state.step_feed().through(), newest, "subscribers were told");
-    // The step whose attempt was never recorded isn't sent again.
-    assert_eq!(
-        levels(&feed(&state, json!({})), "rows", "att_unrecorded"),
-        [None, None]
-    );
+    // Neither the step whose attempt was never recorded nor the one that was
+    // standard throughout is sent again.
+    let all = feed(&state, json!({}));
+    for attempt in ["att_unrecorded", "att_retry_2"] {
+        assert_eq!(levels(&all, "rows", attempt), [None, None], "{attempt}");
+    }
 
-    // Neither a repeated announcement nor another read of the store sends it again.
-    announce_all(&state);
+    // Another read of the store sends nothing again. A repeated announcement
+    // finds the recorded attempts, so it adds only the level left out above.
     record_attempts(&state, &export, &[]);
-    assert_eq!(
-        feed(&state, json!({"after":recorded["through"]}))["rows"],
-        json!([])
-    );
+    announce_all(&state);
+    let repeated = feed(&state, json!({"after":recorded["through"]}));
+    assert_eq!(repeated["rows"].as_array().unwrap().len(), 1);
+    assert_model_runner_levels(&repeated, &[STANDARD]);
 
     record_pi_steps(&state, &home);
     let files = feed(&state, json!({"harness":"pi", "session":PI_SESSION}));
@@ -357,7 +366,8 @@ fn step_service_tier_is_on_the_first_row_when_the_attempt_was_recorded_first() {
     announce_all(&state);
     let page = feed(&state, json!({}));
     assert_eq!(page["rows"].as_array().unwrap().len(), ANNOUNCED.len());
-    assert_model_runner_levels(&page);
+    assert_model_runner_levels(&page, &[STANDARD]);
+    assert_model_runner_levels(&page, &UNUSUAL);
 }
 
 #[test]

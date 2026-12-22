@@ -780,6 +780,10 @@ pub fn revise_payer_run_link(
 /// Add the service levels of a just-recorded Model Runner attempt to its
 /// announced row, in the transaction that records the attempt. An attempt not
 /// announced yet gets its levels when its row is appended.
+///
+/// A revision is a whole new row, and some providers state `standard` on every
+/// reply. Sending each of those steps twice would tell a reader nothing, so
+/// only a step with another level is sent again.
 pub(crate) fn revise_attempt_levels(
     conn: &Connection,
     now_ms: i64,
@@ -791,7 +795,7 @@ pub(crate) fn revise_attempt_levels(
     };
     let mut row: Map<String, Value> = serde_json::from_str(&body)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    if step_tier::set_from_fact(conn, &mut row, fact_id)? {
+    if step_tier::set_from_fact(conn, &mut row, fact_id)? && step_tier::is_not_standard(&row) {
         let row = Value::Object(row);
         let body = row.to_string();
         insert_body(
