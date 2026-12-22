@@ -4,6 +4,7 @@
 //! `<GROUP>/<SESSION_UUID>/wire.jsonl`). Each `StatusUpdate` is one
 //! response; the reader is `astrocyte_readers::sessions::kimi`.
 
+use super::forked_copies::CopyRule;
 use super::harness_drain::DrainMode;
 #[cfg(test)]
 use crate::refresher::harness_drain::files_below;
@@ -138,6 +139,7 @@ impl KimiSource {
                 counts.skipped_lines
             },
             astrocyte_readers::sessions::kimi::KimiResumePoint::offset,
+            Some(CopyRule::MessageId),
             mode,
         )
     }
@@ -206,7 +208,8 @@ fn map_call(call: KimiCall) -> Result<EventRecordRequest, String> {
         // The session directory's id. `message_id` is an OpenAI-style
         // completion id, unique per response on its own; the lineage keeps
         // a copy of a session under another group directory on the same
-        // identity only if it is the same session.
+        // identity only if it is the same session. A fork copies the lines into
+        // a new session directory; `CopyRule::MessageId` skips those.
         producer_lineage: Some(call.session_id.clone()),
         producer_ref: call.message_id.clone(),
         prior_event_ref: None,
@@ -412,6 +415,104 @@ mod tests {
                 rows
             })
             .unwrap()
+    }
+
+    const FORK_WIRE: &str = "c63e/00000000-8d37-4b53-a3f5-8635024bf04c/wire.jsonl";
+
+    /// Events, their total output, and the message ids kept beside them.
+    fn recorded(state: &SharedState) -> [i64; 3] {
+        [
+            "SELECT count(*) FROM usage_event",
+            "SELECT COALESCE(sum(quantity_units),0) FROM measurement WHERE role='output'",
+            "SELECT count(*) FROM step_message",
+        ]
+        .map(|sql| count(state, sql))
+    }
+
+    /// A fork copies `wire.jsonl` lines into a new session directory. Each
+    /// response counts once, whichever directory is read first.
+    #[test]
+    fn a_forked_kimi_session_counts_each_response_once() {
+        for order in [[WIRE, FORK_WIRE], [FORK_WIRE, WIRE]] {
+            let temp = TempDir::new().unwrap();
+            let state = test_state();
+            let source = KimiSource::at(temp.path());
+            let mut skipped = 0;
+            for (at, path) in (1..).zip(order) {
+                write_file(temp.path(), path, &wire());
+                skipped += drain(&source, &state, at).copies_skipped;
+            }
+            assert_eq!(skipped, 2, "{order:?}");
+            assert_eq!(recorded(&state), [2, 12_999, 2]);
+
+            let restarted = KimiSource::at(temp.path());
+            assert_eq!(
+                restarted.drain_for_health(&state, 3, &NEVER_STOP).unwrap(),
+                None
+            );
+            let again = drain(&KimiSource::at(temp.path()), &state, 4);
+            assert_eq!(
+                (
+                    again.rows_recorded,
+                    again.exact_redeliveries,
+                    again.quarantined_redeliveries,
+                    again.copies_skipped
+                ),
+                (0, 2, 0, 2)
+            );
+            assert_eq!(recorded(&state), [2, 12_999, 2]);
+        }
+    }
+
+    #[test]
+    fn kimi_calls_with_different_message_ids_are_both_counted() {
+        let temp = TempDir::new().unwrap();
+        write_file(temp.path(), WIRE, &status("chatcmpl-a", [7, 3, 0, 0]));
+        write_file(temp.path(), FORK_WIRE, &status("chatcmpl-b", [7, 3, 0, 0]));
+        let state = test_state();
+        let outcome = drain(&KimiSource::at(temp.path()), &state, 1);
+        assert_eq!((outcome.rows_recorded, outcome.copies_skipped), (2, 0));
+    }
+
+    /// Copies recorded before copies were skipped come back unchanged.
+    #[test]
+    fn kimi_copies_already_recorded_stay_exact_redeliveries() {
+        let temp = TempDir::new().unwrap();
+        let state = test_state();
+        crate::refresher::harness_drain::ensure_runtime_row(&state, KIMI_SOURCE_KEY).unwrap();
+        for relative in [WIRE, FORK_WIRE] {
+            let path = write_file(temp.path(), relative, &wire());
+            let requests = astrocyte_readers::sessions::kimi::parse_kimi_wire_resumable(
+                &path,
+                None,
+                PrefixCheck::Full,
+            )
+            .calls
+            .into_iter()
+            .map(map_call)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+            // Records without the copy check, as older versions did.
+            crate::refresher::harness_drain::record_requests(
+                &state,
+                KIMI_SOURCE_KEY,
+                &requests,
+                1,
+                &|| false,
+            )
+            .unwrap();
+        }
+        assert_eq!(recorded(&state), [4, 25_998, 4]);
+        let again = drain(&KimiSource::at(temp.path()), &state, 2);
+        assert_eq!(
+            (
+                again.exact_redeliveries,
+                again.quarantined_redeliveries,
+                again.copies_skipped
+            ),
+            (4, 0, 0)
+        );
+        assert_eq!(recorded(&state), [4, 25_998, 4]);
     }
 
     /// One event per `StatusUpdate`, in the disjoint roles Kimi reports,

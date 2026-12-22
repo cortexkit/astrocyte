@@ -456,6 +456,12 @@ Rules that affect what is recorded:
   OpenCode. Tests: `a_forked_omp_session_counts_each_response_once`,
   `omp_calls_at_the_same_time_with_different_ids_are_both_counted`,
   `omp_copies_already_recorded_stay_exact_redeliveries`.
+- Forking a Kimi session copies `wire.jsonl` lines unchanged into a new session
+  directory. A call is skipped if this producer already recorded the same
+  `message_id` at the same time under another session, whichever directory is
+  read first. Tests: `a_forked_kimi_session_counts_each_response_once`,
+  `kimi_calls_with_different_message_ids_are_both_counted`,
+  `kimi_copies_already_recorded_stay_exact_redeliveries`.
 - A Codex subagent fork replays its parent's turns; replayed turns are
   skipped, and a moved rollout re-reads as exact redeliveries.
 - A Codex archive uses the same parser and event identities as its plain twin;
