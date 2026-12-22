@@ -49,6 +49,17 @@ def core_floor(path):
     return floor
 
 
+def check_stores(path):
+    """`ck upgrade` copies only the databases named here before it replaces the
+    program, so a release that leaves one out can't be undone after a migration.
+    A test in astrocyte-core ties the number to the newest migration."""
+    manifest = json.loads(Path(path).read_text())
+    stores = manifest.get("stores") if isinstance(manifest, dict) else None
+    version = stores.get("store.db") if isinstance(stores, dict) else None
+    if type(version) is not int or version < 1:
+        raise ValueError(f"{path}: stores must name store.db with its schema version")
+
+
 def crate_updates(version):
     semver(version)
     paths = [Path(f"crates/{name}/Cargo.toml") for name in CRATES]
@@ -106,6 +117,7 @@ def check_assets(directory):
     directory = Path(directory)
     check_inventory([path.name for path in directory.iterdir()])
     core_floor(directory / "release-manifest.json")
+    check_stores(directory / "release-manifest.json")
     for name in sorted(ARCHIVES):
         archive = directory / name
         sidecar = archive.with_suffix(".zip.sha256").read_text().strip()
@@ -185,7 +197,9 @@ def main():
             raise ValueError("tag must be vMAJOR.MINOR.PATCH")
         semver(args[0][1:])
     elif command == "floor":
-        print(core_floor(args[0]))
+        floor = core_floor(args[0])
+        check_stores(args[0])
+        print(floor)
     elif command == "assets":
         check_assets(*args)
     elif command == "check-new-draft":

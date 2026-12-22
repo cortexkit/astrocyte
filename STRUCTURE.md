@@ -106,7 +106,7 @@ Most parsers are adapted from tokscale; see `THIRD-PARTY-NOTICES.md`.
 
 ## Tests and vectors
 
-Unit tests sit beside the code, and integration tests are in `tests/`. Tests
+Unit tests sit beside the code, integration tests in `tests/`. Tests
 regenerate served vectors in `crates/astrocyte-module/test-vectors/`.
 
 ## Scripts
@@ -121,7 +121,7 @@ regenerate served vectors in `crates/astrocyte-module/test-vectors/`.
 - `scripts/train-push.sh`, `scripts/watch-ci.sh`, `scripts/lib/`: landing on
   master through CI.
 - `scripts/release.sh`, `scripts/release-ci-gate.sh`, `scripts/release/`:
-  release driver, exact-commit CI gate, and packaging and verification helpers.
+  release driver, exact-commit CI gate, packaging and verification.
 - `.github/workflows/release.yml`: stages and verifies a draft on a release tag.
 
 ## Docs
@@ -131,13 +131,13 @@ regenerate served vectors in `crates/astrocyte-module/test-vectors/`.
   `docs/thalamus-opencode-sessions-contract.md`.
 - How it works: `docs/data-model.md`, `docs/harness-readers.md`,
   `docs/subscription-multiplier.md`.
-- Operators: `docs/configuration.md`, `docs/operations.md`, and
-  `docs/prod-config/astrocyte-v2.jsonc` as an example configuration.
+- Operators: `docs/configuration.md`, `docs/operations.md` and the example
+  `docs/prod-config/astrocyte-v2.jsonc`.
 
 ## Where new code goes
 
-- **Schema:** a new `Migration` at the end of `MIGRATIONS` in `store.rs`, its SQL
-  in `store/migrations/`. Never edit an applied migration.
+- **Schema:** a new `Migration` last in `MIGRATIONS` (`store.rs`), its SQL in
+  `store/migrations/`, its number in `release-manifest.json`. Never edit an applied one.
 - **A served operation:** its logic in `astrocyte-core`, its name in
   `PUBLIC_OPERATION_NAMES` and `dispatch`, and its contract in
   `docs/module-surface.md`.

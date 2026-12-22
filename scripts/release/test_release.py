@@ -56,6 +56,18 @@ class ReleaseChecks(unittest.TestCase):
         manifest.write_text('{"requires_core":"0.21.3"}')
         self.assertEqual(release.core_floor(manifest), "0.21.3")
 
+    def test_manifest_names_the_database_and_its_schema_version(self):
+        manifest = self.directory / "release-manifest.json"
+        for invalid in ("null", "{}", '{"other.db":3}', '{"store.db":"3"}', '{"store.db":0}', '{"store.db":true}'):
+            with self.subTest(invalid=invalid):
+                manifest.write_text('{"requires_core":"0.21.3","stores":' + invalid + '}')
+                result = subprocess.run(
+                    [sys.executable, HELPER, "floor", manifest], capture_output=True, text=True, timeout=10
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("stores must name store.db", result.stderr)
+        release.check_stores(ROOT / "release-manifest.json")
+
     def test_tag_requires_v_prefix_and_plain_version(self):
         for tag, expected in (("v0.1.0", 0), ("0.1.0", 2), ("vv0.1.0", 2), ("v0.1.0-rc.1", 2)):
             with self.subTest(tag=tag):
@@ -76,7 +88,9 @@ class ReleaseChecks(unittest.TestCase):
         for target in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64"):
             binary = "ck-astrocyte.exe" if target.startswith("windows") else "ck-astrocyte"
             self.write_archive(target, binary, "THIRD-PARTY-NOTICES.md")
-        (self.directory / "release-manifest.json").write_text('{"requires_core":"0.21.3"}')
+        (self.directory / "release-manifest.json").write_text(
+            '{"requires_core":"0.21.3","stores":{"store.db":3}}'
+        )
 
     def test_exact_inventory_sidecars_and_root_executable(self):
         self.write_inventory()

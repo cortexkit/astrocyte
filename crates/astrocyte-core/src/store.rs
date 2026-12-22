@@ -1520,6 +1520,18 @@ mod tests {
         }).unwrap();
     }
 
+    /// `ck upgrade` copies the databases that the release manifest names, and
+    /// compares their versions between two releases.
+    #[test]
+    fn the_release_manifest_names_the_newest_schema_version() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../release-manifest.json")).unwrap();
+        assert_eq!(
+            manifest["stores"],
+            serde_json::json!({"store.db": MIGRATIONS.last().unwrap().version})
+        );
+    }
+
     #[test]
     fn schema_v23_runner_applies_once_and_returns_the_final_store_ahead_outcome() {
         let (_directory, store) = migration_store();
