@@ -470,9 +470,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-naming"
-version = "0.5.21"
+version = "0.5.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c35df9a80c5949f23d3d73a02ce58561de3186314edaa318196b87e879babf0b"
+checksum = "d62b0288dc8c70d5f010dd38804fa6c04c4fa011cab7cb302f1c5aa464fbb118"
 
 [[package]]
 name = "cortexkit-bus-nats"

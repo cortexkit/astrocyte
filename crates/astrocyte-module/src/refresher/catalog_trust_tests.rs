@@ -1027,6 +1027,115 @@ fn catalog_trust_wake_rereads_the_file_at_most_once_a_second() {
     assert!(tracker.state.charge_basis_cache().snapshot().is_some());
 }
 
+#[tokio::test]
+async fn catalog_trust_real_nats_wakes_the_trust_read_and_keeps_catalog_changed() {
+    use crate::quota_events::tests::NatsServer;
+    use async_nats::jetstream;
+    use cortexkit_bus_naming::{event_consumer_specs, AccountNames};
+    use cortexkit_bus_nats::{ConnectConfig, NatsConnection};
+
+    let Some(server) = NatsServer::start() else {
+        return;
+    };
+    let names = AccountNames::derive("catalog_wakes").unwrap();
+    let connection = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(connection) = NatsConnection::connect(
+                &server.url,
+                async_nats::ConnectOptions::new(),
+                ConnectConfig::new("catalog_wakes").unwrap(),
+            )
+            .await
+            {
+                break connection;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect to fixture NATS");
+    let js = jetstream::new(connection.client());
+    let stream = js
+        .create_stream(jetstream::stream::Config {
+            name: names.streams().event.clone(),
+            subjects: vec![names.event_binding()],
+            storage: jetstream::stream::StorageType::Memory,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let spec = event_consumer_specs(&names)
+        .unwrap()
+        .into_iter()
+        .find(|spec| spec.consumer.durable == "m_astrocyte_catalog")
+        .unwrap();
+    let mut consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(spec.consumer.durable),
+            filter_subjects: spec.consumer.filter_subjects,
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ack_wait: spec.ack_wait,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let (directory, peer, mut tracker) = verified();
+    let state = tracker.state.clone();
+    let watches = crate::event_wakes::follow(&state, &connection, &names);
+    tokio::pin!(watches);
+    let exercise = async {
+        assert!(state.charge_basis_cache().snapshot().is_some());
+        for (sequence, event) in [(1, "catalog_changed"), (2, "catalog_trust")] {
+            if event == "catalog_trust" {
+                // Change only the file. The still-verified peer must not hide a
+                // local withdrawal, and no catalog_changed event can wake this read.
+                write_trust(&directory, bytes("withdrawn-file.json"));
+                assert_eq!(state.catalog_trust().waiting(), None);
+            }
+            peer.take_calls();
+            js.publish(
+                names.event_subject("fusiform", event, 1).unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while consumer.info().await.unwrap().ack_floor.consumer_sequence < sequence {
+                    // Run only the event drains between full refresh ticks.
+                    catalog_trust_wake_tick(&state);
+                    catalog_wake_tick(
+                        &state,
+                        &mut tracker.pending,
+                        &mut tracker.stage,
+                        &NEVER_STOP,
+                        false,
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the catalog durable did not acknowledge {event}"));
+            if event == "catalog_changed" {
+                assert!(peer.take_calls().contains(&"catalog.status"));
+            }
+        }
+        assert_eq!(
+            state.catalog_trust().waiting(),
+            Some(Waiting::Withdrawn),
+            "a trust wake must read the file before acknowledgement"
+        );
+        tracker.call("after-withdrawal-wake", METERED);
+        tracker.assert_recorded("after-withdrawal-wake", "unknown", "catalog_withdrawn", &[]);
+    };
+    tokio::select! {
+        () = &mut watches => panic!("wake followers ended"),
+        () = exercise => {},
+    }
+}
+
 #[test]
 fn catalog_trust_restart_before_the_facts_are_read_back_still_defers() {
     let (directory, peer, mut tracker) = verified();
