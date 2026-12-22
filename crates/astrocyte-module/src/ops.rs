@@ -3033,6 +3033,62 @@ mod tests {
     }
 
     #[test]
+    fn identical_retry_after_a_basis_correction_is_an_exact_redelivery() {
+        for priced_before in [false, true] {
+            let state = test_state();
+            let event = json!({
+                "producer":"fixture", "producer_ref":"call-1", "provider":"anthropic", "model":"claude",
+                "occurred_at_ms":1000,
+                "measurements":[{"role":"input", "unit":"token", "kind":"billed", "source":"usage",
+                    "quantity_units":1, "quantity_exponent":0}]
+            });
+            let first = dispatch(&state, OP_EVENT_INGEST, event.clone()).unwrap();
+            if priced_before {
+                dispatch(
+                    &state,
+                    OP_EVENT_REPRICE,
+                    json!({"event_id":first["event_id"]}),
+                )
+                .unwrap();
+            }
+            dispatch(
+                &state,
+                OP_BASIS_CORRECT,
+                json!({"event_id":first["event_id"], "corrected_basis":"subscription_included", "reason":"plan"}),
+            )
+            .unwrap();
+            let charges = row_count(&state, "priced_charge");
+            let retry = dispatch(&state, OP_EVENT_INGEST, event.clone()).unwrap();
+            assert_eq!(retry["disposition"], "exact_redelivery");
+            assert_eq!(row_count(&state, "rejected_delivery"), 0);
+            assert_eq!(row_count(&state, "priced_charge"), charges);
+            let basis: String = state
+                .with_conn(|conn| {
+                    conn.query_row("SELECT charge_basis FROM usage_event", [], |row| row.get(0))
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            assert_eq!(basis, "subscription_included");
+
+            let mut more_tokens = event.clone();
+            more_tokens["measurements"][0]["quantity_units"] = json!(2);
+            let mut contradictions = vec![more_tokens];
+            if priced_before {
+                // The first charge kept the original basis, so another one is a change.
+                for basis in ["subscription_included", "metered_api"] {
+                    let mut other_basis = event.clone();
+                    other_basis["charge_basis"] = json!(basis);
+                    contradictions.push(other_basis);
+                }
+            }
+            for changed in contradictions {
+                let changed = dispatch(&state, OP_EVENT_INGEST, changed).unwrap();
+                assert_eq!(changed["disposition"], "quarantined_redelivery");
+            }
+        }
+    }
+
+    #[test]
     fn op_event_reprice_routes_subscription_included_through_coverage() {
         let state = test_state();
         dispatch(

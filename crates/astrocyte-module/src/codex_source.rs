@@ -1614,6 +1614,54 @@ mod tests {
         assert_eq!(count(&state, "SELECT COUNT(*) FROM redelivery_log"), 0);
     }
 
+    /// A restart loses the in-memory file positions, so the reader delivers every
+    /// call again with the basis it first gave, not the operator's correction.
+    #[test]
+    fn transcript_reread_after_a_basis_correction_is_an_exact_redelivery() {
+        let temp = TempDir::new().unwrap();
+        write_file(temp.path(), "sessions/rollout-a.jsonl", &parent_rollout());
+        let state = test_state();
+        assert_eq!(
+            drain(&CodexSource::at(temp.path()), &state, 0).rows_recorded,
+            2
+        );
+        let events: Vec<String> = state
+            .with_conn(|conn| {
+                conn.prepare("SELECT event_id FROM usage_event ORDER BY event_key")
+                    .and_then(|mut rows| rows.query_map([], |row| row.get(0))?.collect())
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let ops = [crate::ops::OP_EVENT_REPRICE, crate::ops::OP_BASIS_CORRECT];
+        // Only the first call has a charge from before its correction.
+        for (event, ops) in [(&events[0], &ops[..]), (&events[1], &ops[1..])] {
+            for op in ops {
+                let mut params = serde_json::json!({"event_id": event});
+                if *op == crate::ops::OP_BASIS_CORRECT {
+                    params["corrected_basis"] = "subscription_included".into();
+                    params["reason"] = "plan".into();
+                }
+                crate::ops::dispatch(&state, op, params).unwrap();
+            }
+        }
+        let charges = count(&state, "SELECT COUNT(*) FROM priced_charge");
+
+        let again = drain(&CodexSource::at(temp.path()), &state, 1);
+        assert_eq!((again.rows_recorded, again.exact_redeliveries), (0, 2));
+        assert_eq!(again.quarantined_redeliveries, 0);
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM rejected_delivery"), 0);
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM priced_charge"), charges);
+        assert_eq!(
+            count(
+                &state,
+                "SELECT COUNT(*) FROM usage_event WHERE charge_basis='subscription_included'"
+            ),
+            2
+        );
+        run_iteration_with_codex(&state, &[], &CodexSource::at(temp.path()), &NEVER_STOP);
+        assert!(state.producer_degraded_reason("codex").is_none());
+    }
+
     /// A corrupt complete line is counted per file and reading continues; an
     /// unterminated tail is a writer mid-append, ingested once it completes.
     #[test]

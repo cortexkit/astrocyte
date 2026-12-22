@@ -501,13 +501,20 @@ check.
 A second delivery of an existing key is compared with the stored payload. An
 identical payload is an exact redelivery and changes nothing (a pushed one
 adds a `redelivery_log` row; a file re-read adds none). A different payload is
-written to `rejected_delivery` and the stored event stays. Tests:
+written to `rejected_delivery` and the stored event stays. The charge basis is
+compared with the one the producer first sent, not with a later decision or
+correction. That basis comes from the call's `charge_basis_decision` row, or
+otherwise from a charge written before the first `spend.basis.correct`. If a
+call without a decision was corrected before it was priced, its original basis
+was not kept, and only the other fields are compared. Tests:
 `identity_hash_bytes_match_persisted_format`,
 `schema_v25_keeps_lineage_absent_keys_unique_through_the_derived_event_id`,
 `lineage_absent_and_empty_string_lineage_are_distinct_stored_events`,
 `same_identity_different_payload_is_quarantined_without_overwrite`,
 `read_exact_redelivery_writes_no_redelivery_log_row`,
-`identical_retry_without_a_provider_is_an_exact_redelivery`.
+`identical_retry_without_a_provider_is_an_exact_redelivery`,
+`identical_retry_after_a_basis_correction_is_an_exact_redelivery`,
+`transcript_reread_after_a_basis_correction_is_an_exact_redelivery`.
 
 `prior_event_ref` names an earlier event of the same producer and lineage.
 When the referring event's quantities agree with its target, the pair settles

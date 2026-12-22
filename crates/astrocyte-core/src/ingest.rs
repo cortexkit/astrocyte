@@ -372,7 +372,9 @@ struct EventPayload {
     account_ref: Option<String>,
     auth_selection: Option<String>,
     resolved_credential: Option<String>,
-    charge_basis: ChargeBasis,
+    /// The basis the producer sent, or `None` when a correction replaced it
+    /// before anything else kept it. See [`producer_basis`].
+    charge_basis: Option<ChargeBasis>,
     charge_basis_mapping_version: Option<u32>,
     charge_basis_overrides: Option<String>,
     measurements: Vec<MeasurementInput>,
@@ -397,6 +399,9 @@ impl EventPayload {
     /// stored row is never updated to the incoming value: the ledger is
     /// append-only. A stored value against a different incoming value
     /// (including an absent one) is still a contradiction.
+    ///
+    /// When a correction left no record of the producer's charge basis, that
+    /// field is not compared. Every other field must still match.
     ///
     /// One more exception: a BROCA output stored with reasoning included is
     /// restated by the same output re-sent with reasoning subtracted, which is
@@ -423,7 +428,9 @@ impl EventPayload {
             || self.provider != incoming.provider
             || self.model != incoming.model
             || self.account_ref != incoming.account_ref
-            || self.charge_basis != incoming.charge_basis
+            || self
+                .charge_basis
+                .is_some_and(|basis| basis != incoming.charge_basis)
             || (self.auth_selection.is_some() && self.auth_selection != incoming.auth_selection)
             || (self.resolved_credential.is_some()
                 && self.resolved_credential != incoming.resolved_credential)
@@ -1169,9 +1176,9 @@ fn load_event_payload(
                         account_ref: row.get(13)?,
                         auth_selection: row.get(14)?,
                         resolved_credential: row.get(21)?,
-                        charge_basis: ChargeBasis::parse(&charge_basis).ok_or_else(|| {
+                        charge_basis: Some(ChargeBasis::parse(&charge_basis).ok_or_else(|| {
                             stored_value_error(15, "usage_event.charge_basis", &charge_basis)
-                        })?,
+                        })?),
                         charge_basis_mapping_version: row.get(16)?,
                         charge_basis_overrides: row.get(17)?,
                         measurements: Vec::new(),
@@ -1183,23 +1190,60 @@ fn load_event_payload(
     let Some((event_id, event_key, mut payload)) = stored else {
         return Ok(None);
     };
-    // Intake can store a different basis for pricing than the producer sent. The
-    // decision row keeps the producer's, and its presence is the only sign of a
-    // decision: Vault can decide a call that names no provider.
-    let producer_basis = tx
-        .prepare_cached("SELECT producer_basis FROM charge_basis_decision WHERE event_key=?1")?
-        .query_row([event_key], |row| row.get::<_, String>(0))
-        .optional()?;
-    if let Some(basis) = producer_basis {
-        payload.charge_basis = ChargeBasis::parse(&basis).ok_or_else(|| {
-            stored_value_error(0, "charge_basis_decision.producer_basis", &basis)
-        })?;
-    }
+    payload.charge_basis = producer_basis(tx, event_key, payload.charge_basis)?;
     if let Some(media) = payload.media.as_mut().filter(|_| include_media_caller) {
         media.caller = crate::media::read_caller(tx, event_key)?;
     }
     payload.measurements = load_measurements(tx, &event_id)?;
     Ok(Some((event_id, event_key, payload)))
+}
+
+const DECIDED_PRODUCER_BASIS_SQL: &str =
+    "SELECT producer_basis FROM charge_basis_decision WHERE event_key=?1";
+const FIRST_CORRECTION_SQL: &str = "SELECT MIN(pricing_generation) FROM priced_charge
+     WHERE event_key=?1 AND origin='basis_correction'";
+const BASIS_BEFORE_CORRECTION_SQL: &str = "SELECT charge_basis FROM priced_charge
+     WHERE event_key=?1 AND pricing_generation<?2 ORDER BY pricing_generation,charge_key LIMIT 1";
+
+/// The charge basis the producer sent for a recorded call, given `current`, the
+/// basis on its `usage_event` row. That row holds the basis used for pricing,
+/// which differs from the producer's when intake decided another one or an
+/// operator corrected it with `spend.basis.correct`. Comparing a retry with it
+/// would report an unchanged call as a contradiction.
+///
+/// A decision row keeps the producer's basis. Its presence is the only sign of a
+/// decision: Vault can decide a call that names no provider. Without a decision,
+/// the producer's basis survives a correction only on a charge written before
+/// the first one. A call corrected before it was priced has no such charge, so
+/// the producer's basis is lost and the result is `None`.
+fn producer_basis(
+    tx: &Transaction<'_>,
+    event_key: i64,
+    current: Option<ChargeBasis>,
+) -> Result<Option<ChargeBasis>, IngestError> {
+    let parse = |column: &str, basis: String| {
+        ChargeBasis::parse(&basis).ok_or_else(|| stored_value_error(0, column, &basis))
+    };
+    let decided = tx
+        .prepare_cached(DECIDED_PRODUCER_BASIS_SQL)?
+        .query_row([event_key], |row| row.get::<_, String>(0))
+        .optional()?;
+    if let Some(basis) = decided {
+        return Ok(Some(parse("charge_basis_decision.producer_basis", basis)?));
+    }
+    let first_correction = tx
+        .prepare_cached(FIRST_CORRECTION_SQL)?
+        .query_row([event_key], |row| row.get::<_, Option<i64>>(0))?;
+    let Some(first_correction) = first_correction else {
+        return Ok(current);
+    };
+    let before = tx
+        .prepare_cached(BASIS_BEFORE_CORRECTION_SQL)?
+        .query_row([event_key, first_correction], |row| row.get::<_, String>(0))
+        .optional()?;
+    Ok(before
+        .map(|basis| parse("priced_charge.charge_basis", basis))
+        .transpose()?)
 }
 
 fn load_measurements(
@@ -1543,6 +1587,34 @@ mod tests {
             charge_basis_overrides: None,
             measurements,
             step_detail: Default::default(),
+        }
+    }
+
+    #[test]
+    fn redelivery_basis_lookups_read_only_the_calls_own_rows() {
+        let conn = crate::test_support::conn();
+        for (sql, expected) in [
+            (
+                DECIDED_PRODUCER_BASIS_SQL,
+                "SEARCH charge_basis_decision USING PRIMARY KEY (event_key=?)",
+            ),
+            (
+                FIRST_CORRECTION_SQL,
+                "SEARCH priced_charge USING INDEX priced_charge_generation_identity (event_key=?)",
+            ),
+            (
+                BASIS_BEFORE_CORRECTION_SQL,
+                "SEARCH priced_charge USING INDEX priced_charge_generation_identity (event_key=?)",
+            ),
+        ] {
+            let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let binds = vec![1_i64; explain.parameter_count()];
+            let plan: Vec<String> = explain
+                .query_map(rusqlite::params_from_iter(binds), |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(plan[0], expected, "{plan:?}");
         }
     }
 
