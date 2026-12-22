@@ -73,6 +73,10 @@ previous effective time even if the vault re-stamps its observation. Repeated
 lists with the same plan and start append nothing; an explicit date-only edit
 appends a new history row without rewriting earlier evidence.
 
+When subscription summaries cover only part of the ledger, the report seeks
+the uncovered hours by occurrence time and sorts their calls in ledger order.
+If the report falls back to the whole ledger, it reads it in that order directly.
+
 For each credential, a snapshot uses the last recorded history row whose start
 is before the snapshot's exclusive end. Rows replace earlier recorded evidence
 from their own start onward, even when a correction moves the start backwards

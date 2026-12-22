@@ -2197,18 +2197,18 @@ thread_local! {
     };
 }
 
-/// Reads only the subscription-included events, with their measurements and
-/// current charge heads, in one statement. The report never looks at any
-/// other event, so the charge-basis filter runs in SQL.
-fn load_subscription_events(
-    conn: &Connection,
-    filter: Option<&str>,
-) -> Result<Vec<SubscriptionEvent>, ReportError> {
-    // Ordered by the event's rowid, which is the order the outer table scan
-    // already produces, so every event's measurement rows arrive together.
+fn subscription_events_sql(filter: Option<&str>) -> String {
+    // Keep an event's measurements together in ledger order. On the filtered
+    // path, sort only the matches instead of letting rowid order favor a full
+    // ledger scan over a seek on the time index.
+    let order = if filter.is_some() {
+        "+e.rowid"
+    } else {
+        "e.rowid"
+    };
     let filter = filter.map_or_else(String::new, |filter| format!(" AND ({filter})"));
     let quantity = reported_quantity_sql();
-    let mut statement = conn.prepare(&format!(
+    format!(
         "SELECT e.rowid,e.occurred_at_ms,e.provider,e.account_ref,
                 m.role,m.unit,{quantity},m.quantity_exponent,head.outcome,m.kind,
                 COALESCE(e.resolved_credential,e.auth_selection)
@@ -2220,8 +2220,18 @@ fn load_subscription_events(
               SELECT 1 FROM priced_charge child WHERE child.supersedes=head.charge_key
           )
          WHERE e.charge_basis='subscription_included'{filter}
-         ORDER BY e.rowid"
-    ))?;
+         ORDER BY {order}"
+    )
+}
+
+/// Reads only the subscription-included events, with their measurements and
+/// current charge heads, in one statement. The report never looks at any
+/// other event, so the charge-basis filter runs in SQL.
+fn load_subscription_events(
+    conn: &Connection,
+    filter: Option<&str>,
+) -> Result<Vec<SubscriptionEvent>, ReportError> {
+    let mut statement = conn.prepare(&subscription_events_sql(filter))?;
     let mut rows = statement.query([])?;
     let mut events: Vec<SubscriptionEvent> = Vec::new();
     let mut last_rowid = None;
@@ -3090,6 +3100,25 @@ mod tests {
     mod analytics {
         use super::*;
         include!("report/analytics_tests.rs");
+    }
+
+    #[test]
+    fn subscription_events_for_one_hour_seek_the_time_index() {
+        let conn = conn();
+        let sql =
+            subscription_events_sql(Some("occurred_at_ms>=3600000 AND occurred_at_ms<7200000"));
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.starts_with("SEARCH e USING INDEX usage_event_summary_time")),
+            "one hour of subscription events must seek the time index: {plan:?}"
+        );
     }
 
     #[test]
