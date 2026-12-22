@@ -70,6 +70,9 @@ pub trait CatalogConnection: Send + Sync {
 pub enum CatalogClientError {
     Call(CatalogCallError),
     BoundaryDiscovery(String),
+    /// A new computer's catalog serves current data and is still loading its
+    /// history, so nothing dated can be asked yet. This takes about a minute.
+    HistoryLoading,
     BoundaryRefusal {
         kind: RefusalKind,
         error: CatalogCallError,
@@ -267,10 +270,11 @@ struct HistoryStatus {
 
 impl CatalogClientError {
     pub fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            Self::BoundaryRefusal { kind, .. } if kind.is_retryable()
-        )
+        match self {
+            Self::HistoryLoading => true,
+            Self::BoundaryRefusal { kind, .. } => kind.is_retryable(),
+            _ => false,
+        }
     }
 }
 
@@ -559,6 +563,9 @@ impl CatalogClient {
                         "discovered fusiform history boundary"
                     );
                     return Ok(Some(boundary));
+                }
+                if status.history_loading {
+                    return Err(CatalogClientError::HistoryLoading);
                 }
             }
             Err(error) => {

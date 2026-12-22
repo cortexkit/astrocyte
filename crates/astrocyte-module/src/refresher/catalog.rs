@@ -68,6 +68,11 @@ impl PendingCatalog {
             {
                 Ok(false)
             }
+            // Every new computer goes through this, so it is no warning.
+            Err(astrocyte_core::catalog_client::CatalogClientError::HistoryLoading) => {
+                tracing::info!(target: "pricing", "the catalog is still loading its price history, pricing deferred");
+                Ok(false)
+            }
             Err(error) if error.is_retryable() => {
                 tracing::warn!(target: "pricing", ?error, "catalog not yet reachable, pricing deferred");
                 Ok(false)

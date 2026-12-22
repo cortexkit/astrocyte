@@ -1677,6 +1677,51 @@ mod tests {
         );
     }
 
+    /// A new computer's catalog answers `catalog.status` before its history is
+    /// there. Every customer sees this once, so it must not look like a fault,
+    /// and no dated read is sent, because it could only be refused.
+    #[test]
+    fn a_catalog_that_still_loads_its_history_defers_pricing_without_a_warning() {
+        struct Loading(AtomicBool);
+        impl CatalogConnection for Loading {
+            fn catalog_status(
+                &self,
+                _: fusiform_protocol::StatusRequest,
+            ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
+                let mut status = serde_json::json!({"source": "fusiform", "catalog_version": 2_000,
+                    "model_count": 0, "era_count": 0, "recent_polls": []});
+                if self.0.load(Ordering::SeqCst) {
+                    status["history_loading"] = true.into();
+                } else {
+                    status["history_begins_at_ms"] = 500.into();
+                }
+                Ok(serde_json::from_value(status).unwrap())
+            }
+
+            fn catalog_get(
+                &self,
+                _: fusiform_protocol::CatalogGetRequest,
+            ) -> Result<fusiform_protocol::CatalogGetResponse, CatalogCallError> {
+                panic!("a dated read cannot be answered yet")
+            }
+        }
+
+        let state = test_state();
+        let loading = Arc::new(Loading(AtomicBool::new(true)));
+        let pending = PendingCatalog {
+            connection: loading.clone(),
+        };
+        let (listener, problems) = crate::test_support::listen_to_problems();
+        assert_eq!(pending.try_connect(&state, &NEVER_STOP), Ok(false));
+        drop(listener);
+        assert_eq!(problems.lock().unwrap().as_slice(), [] as [String; 0]);
+        assert!(state.catalog_client().is_none());
+
+        loading.0.store(false, Ordering::SeqCst);
+        assert_eq!(pending.try_connect(&state, &NEVER_STOP), Ok(true));
+        assert_eq!(state.catalog_client().unwrap().history_start_ms(), 500);
+    }
+
     #[test]
     fn history_status_transient_failure_defers_pricing_and_retries_each_tick() {
         use crate::fusiform_client::fixtures::{CatalogPeer, StatusMode};
