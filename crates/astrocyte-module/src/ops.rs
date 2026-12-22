@@ -2196,10 +2196,10 @@ mod tests {
 
         let state = test_state();
         let hold_only = json!({"hold_id":"example"});
-        // Without an estimate, a verdict can't name a hold, but a release must.
+        // A verdict naming a hold still needs a request id; a release doesn't.
         assert_eq!(
             dispatch(&state, OP_VERDICT, hold_only.clone()),
-            Err(("malformed".into(), "hold_id".into()))
+            Err(("malformed".into(), "request_id".into()))
         );
         assert_eq!(
             dispatch(&state, OP_BUDGET_RELEASE, hold_only),

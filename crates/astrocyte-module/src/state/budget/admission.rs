@@ -74,7 +74,7 @@ impl TryFrom<VerdictAsk> for Ask {
                 agent_id: request.agent_id,
                 project_id: request.project_id,
                 credential_id: request.credential_id,
-                hold_id: None,
+                hold_id: request.hold_id,
                 media: None,
                 card: request.card,
             },
@@ -124,10 +124,14 @@ impl SharedState {
             return Err(malformed("hold_id"));
         }
         if let Some(hold) = published.ledger.holds.by_increment(&request.request_id) {
+            let estimate = hold.original_estimate(&request.request_id);
+            if request.hold_id.is_some() || hold.request_id() != request.request_id {
+                check_step_estimate(estimate, request.estimate)?;
+            }
             if let Some(field) = media::differing_terms(
                 hold.terms(&request.request_id),
                 terms.as_ref(),
-                hold.original_estimate(&request.request_id),
+                estimate,
                 request.estimate,
             ) {
                 return Err(malformed(field));
@@ -136,11 +140,14 @@ impl SharedState {
         }
         if let Some(card) = published.ledger.active_card(&request.request_id) {
             media::saved_card_media(card).map_err(|error| internal(error.into()))?;
+            let estimate = card.estimate().and_then(|nanos| u64::try_from(nanos).ok());
+            if request.hold_id.is_some() || card.hold_id.is_some() {
+                check_step_estimate(estimate, request.estimate)?;
+            }
             if let Some(field) = media::differing_terms(
                 card.media_context.as_ref().map(|context| &context.terms),
                 terms.as_ref(),
-                card.estimate()
-                    .map(|nanos| u64::try_from(nanos).unwrap_or_default()),
+                estimate,
                 request.estimate,
             ) {
                 return Err(malformed(field));
@@ -190,6 +197,15 @@ impl SharedState {
             ledger.abandon_open_cards(&request_id, now);
             true
         })
+    }
+}
+
+// A step can start with either kind of estimate, but must keep that choice on retry.
+fn check_step_estimate(stored: Option<u64>, retry: Option<u64>) -> Result<(), (String, String)> {
+    if stored.is_some() == retry.is_some() {
+        Ok(())
+    } else {
+        Err(malformed("est_cost_nanos"))
     }
 }
 

@@ -109,6 +109,10 @@ impl Hold {
         self.terms(self.request_id())
     }
 
+    fn has_unpriced_request(&self) -> bool {
+        self.request_terms.values().any(RequestTerms::is_unpriced)
+    }
+
     /// `None` for an unknown request, or one asked for without an estimate.
     pub fn original_estimate(&self, request_id: &str) -> Option<u64> {
         if self
@@ -403,9 +407,9 @@ impl HoldIndex {
         })
     }
 
-    /// Requests placed without an estimate whose hold ended in `month` and whose
-    /// cost is still unknown. A released hold counts only if usage was reported
-    /// for it, because its spender said it didn't spend.
+    /// Holds with an unknown-cost placement or step, counted once per hold.
+    /// A released hold counts only if usage was reported for it, because its
+    /// spender said it didn't spend.
     pub fn unknown_cost_requests(
         &self,
         matched: &MatchedByRequest,
@@ -415,8 +419,7 @@ impl HoldIndex {
         self.holds
             .values()
             .filter(|hold| {
-                hold.placement_terms()
-                    .is_some_and(RequestTerms::is_unpriced)
+                hold.has_unpriced_request()
                     && !hold.is_open(now)
                     && (month.start_ms..month.resets_at_ms).contains(&hold.deadline_ms())
             })

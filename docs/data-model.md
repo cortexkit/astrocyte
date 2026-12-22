@@ -24,7 +24,7 @@ copies that timeout without running the table-creating probes.
 | `budget_event_stamp` | Each row keeps the request id and owner fields supplied with a pushed event, separate from the recorded facts. | insert only, once per stamped event |
 | `budget_event_link` | Each row links a usage event to its budget request and carries the matched hold's agent, project and sign-in IDs independently of the hold row. | insert once per linked event; prunable |
 | `budget_hold` | Each row identifies a hold by budget request and records its placement owner, sign-in and timing. | derived; updated and pruned |
-| `budget_increment` | Each row records a granted placement or extension, its estimate in USD nanodollars and its sign-in. `request_terms` keeps the terms a repeat must match; a null `est_cost_nanos` there means the price was unknown, and the row's own estimate is then the zero it reserves. | derived; pruned with the hold |
+| `budget_increment` | Each row records a granted placement or extension, its estimate in USD nanodollars and its sign-in. `request_terms` keeps the terms a repeat must match; a null `est_cost_nanos` there means the price was unknown, and that increment reserves zero without changing the prior grants. | derived; pruned with the hold |
 | `budget_card` | Each row records a limit challenge, its bound grant terms and the card's delivery and answer state. | derived; updated and pruned |
 | `spend_limit_event` | Each row records the first refusal or pending decision for a scope, period and limit value, with a durable cursor. | derived; prunable |
 | `measurement` | Each row records one immutable event quantity for a role and unit. | insert only |

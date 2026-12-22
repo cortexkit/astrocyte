@@ -3,6 +3,7 @@
 use super::*;
 use crate::ops::OP_LIMITS_STATUS;
 
+mod extensions;
 mod vectors;
 
 const DOLLAR: i64 = 1_000_000_000;

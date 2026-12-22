@@ -116,6 +116,44 @@ fn budget_fleet_configured_zone_matches_peers_and_excludes_other_zones() {
 }
 
 #[test]
+fn budget_unpriced_extension_checks_the_shared_limit_and_keeps_local_reservations() {
+    let local = tracked_state();
+    let remote = test_state();
+    remote.identify_budget_computer(Some(MachineId::parse(PEER).unwrap()));
+    for state in [&local, &remote] {
+        limits(state, json!({"overall":{"day_usd":5}, "time_zone":"UTC"}));
+        state.reconcile_budget_at(NOW, zone("UTC"));
+    }
+    let placed = verdict(&local, request("local", 2), NOW);
+    let id = hold(&placed);
+    let receive_remote = |at| {
+        let bytes = remote.fleet_totals_record(at, None).unwrap().unwrap();
+        assert!(local
+            .receive_fleet_totals(&MachineId::parse(PEER).unwrap(), &bytes, at)
+            .unwrap());
+    };
+    hold(&verdict(&remote, request("remote", 2), NOW));
+    receive_remote(NOW);
+    let step = |request_id| json!({"request_id":request_id, "hold_id":id, "kind":"model"});
+    let reply = verdict(&local, step("below"), NOW + 1);
+    assert_eq!(hold(&reply), id);
+    assert_eq!(
+        status(&local, NOW + 1)["overall"]["day"]["by_computer"][OWN],
+        amounts(0, 2, 0)
+    );
+
+    hold(&verdict(&remote, request("remote-next", 1), NOW + 2));
+    receive_remote(NOW + 2);
+    let refused = verdict(&local, step("at-limit"), NOW + 3);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["spent_nanos"], 5 * DOLLAR);
+    assert_eq!(verdict(&local, step("below"), NOW + 4), reply);
+    local.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_increment("at-limit").is_none());
+    });
+}
+
+#[test]
 fn budget_fleet_verdict_sums_each_scope_and_period_across_computers() {
     for (scope, id) in [
         ("overall", None),

@@ -1888,8 +1888,8 @@ exceed the frame limit refuses `reply_too_large`.
 
 ### Spend limits
 
-Astrocyte advertises `budget/v1`, `budget-media/v1`, `budget-card-wait/v1` and
-`budget-unpriced/v1`. Limits count current USD charges for
+Astrocyte advertises `budget/v1`, `budget-media/v1`, `budget-card-wait/v1`,
+`budget-unpriced/v1` and `budget-unpriced-extend/v1`. Limits count current USD charges for
 `metered_api` calls and counted reservations. Subscription-included calls do not
 count. Periods follow `spend_limits.time_zone` or, when unset, the computer's
 system time zone, including daylight saving.
@@ -1959,23 +1959,30 @@ zero:
   limit answers as for a request with an estimate: `refuse`, or `pending` with a
   card when `at_limit` is `card` and the request doesn't set `card: "never"`. The
   refusals before the first totals and for `totals_unsynced` also apply.
-- Otherwise it answers `allow` with an open hold that reserves nothing, takes no
-  free allowance units and adds nothing to any total. With no applicable limit
-  it allows without a hold, as for a request with an estimate.
-- When usage for the hold is priced, that cost counts. Until then the cost of an
-  expired hold is unknown: see `unknown_cost_requests` under
-  [status](#status-events-and-watch).
-- `max_cost_nanos`, `hold_id` or `media` beside a missing estimate, and a `null`
+- Otherwise it answers `allow`. A new hold reserves nothing. With `hold_id`,
+  the step adds nothing to the reservation or free allowance units and refreshes
+  the hold's expiry as for any other granted extension. Priced and unpriced
+  steps can share either kind of hold; each step uses its own `request_id`.
+  With no applicable limit it allows without a hold, as for a request with an
+  estimate, unless a configured sign-in allowance requires one.
+- Usage still matches the hold by its original `request_id`. When its usage is
+  priced, that cost counts. See `unknown_cost_requests` under
+  [status](#status-events-and-watch) for holds that expire with an unknown cost.
+- `max_cost_nanos` or `media` beside a missing estimate, and a `null`
   estimate, are refused `malformed` with the member in `detail.field`.
 - Asking again with the same `request_id` returns the same hold or open card. Once
   a hold or an active card exists, adding an estimate is refused `malformed` with
   `detail.field` `est_cost_nanos`, also after a restart. After a `refuse` or an
   `allow` without a hold, the request is checked fresh.
-- A spender that asked with an estimate and has since lost the price gets its
-  hold or card back unchanged when it repeats the request without one. A request
-  that named a maximum cost or media details must repeat them.
+- A repeat of a granted extension returns the existing hold with its current
+  expiry and adds nothing. An extension that first carried an estimate can't
+  drop it on a repeat of a grant or an active card. The refusal is `malformed`
+  with `detail.field` `est_cost_nanos`. For a placement, an ordinary spender
+  that has since lost the price may still omit it on a repeat of a grant or
+  card. A request that named a maximum cost or media details must repeat them.
 
-See the [served examples](../crates/astrocyte-module/test-vectors/budget-unpriced-v1/README.md).
+See the served examples for [placements](../crates/astrocyte-module/test-vectors/budget-unpriced-v1/README.md)
+and [extensions](../crates/astrocyte-module/test-vectors/budget-unpriced-extend-v1/README.md).
 
 `card_id` is the Spending Tracker's own ID and stays the same while the card
 is open. The Tracker files the card with Approvals after replying. A `pending`,
@@ -2045,8 +2052,10 @@ hold or `{"released":false}` otherwise. It abandons its open cards. A hold
 normally expires 30 minutes after its last grant; release shortens the remaining
 reservation to at most two minutes. A new granted extension can reopen a closed
 hold. The reservation is the granted estimates minus current matched priced
-spend, never below zero. A closed hold can still count as estimated spend while
-a matched metered call is unresolved and its budget period has not ended.
+spend, never below zero. A closed hold counts as estimated spend only while a
+matched metered call is unresolved and its budget period has not ended. An
+expiry without a report adds no money to any total, and a late usage report
+still matches the hold and counts when priced.
 
 `budget.withdraw` takes `request_id` and returns `{"result":{"withdrawn":true}}`
 when it withdraws that spender's open approval card. A later verdict with the
@@ -2140,11 +2149,11 @@ in `stop` mode.
   `stop`), `synced_at_ms`, `computers`, `overall`, `alfonso_default`, `alfonso`,
    `project`, `sign_in`, `media`, `unresolved_unmatched_metered_calls`, `mirror_lag_ms`
    and, only when it is above zero, `unknown_cost_requests`.
-   `unknown_cost_requests` is the number of requests on this computer, asked without an
-   estimate, whose hold expired this calendar month and whose cost still isn't known. A
-   request counts from its hold's expiry until metered usage reported for it is
-   priced, so the number can go down. A released hold counts only if usage was
-   reported and has no price yet. These requests are in no total.
+   `unknown_cost_requests` counts one per hold on this computer that expired this
+   calendar month with an unknown-cost placement or step and still has an unknown
+   cost. A hold counts from expiry until its reported metered usage is priced,
+   so the number can go down. A released hold counts only if usage was reported
+   and has no price yet. The unknown part adds nothing to any money total.
    `media` is always present: it lists the rules, each as the media verdict's `rule`
    plus its settings `rule_id`, and is `[]` when no rules are configured. Allowance rows also include `priced_nanos`,
     `held_nanos`, `estimated_nanos` and `reached` for the fleet, and `by_computer`
