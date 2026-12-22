@@ -198,12 +198,47 @@ fn absolute_data_home(home: std::path::PathBuf) -> Result<std::path::PathBuf, St
     if !home.is_absolute() {
         return Err(format!(
             "cannot resolve the data directory: the data home resolved to the relative \
-             {home:?}, which means none of XDG_DATA_HOME, HOME (or on Windows APPDATA and \
+             {home:?}, which means none of XDG_DATA_HOME, HOME (or on Windows LOCALAPPDATA and \
              USERPROFILE) is set; a relative path would create a second, empty ledger under \
              the working directory"
         ));
     }
     Ok(home)
+}
+
+/// The store's place on Windows before the shared data-home lookup moved from
+/// roaming to local app data, or `None` when `XDG_DATA_HOME` decides the place.
+fn roaming_store(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |name| env(name).filter(|value| !value.is_empty());
+    if set("XDG_DATA_HOME").is_some() {
+        return None;
+    }
+    let roaming = set("APPDATA").map(PathBuf::from).or_else(|| {
+        let profile = set("USERPROFILE").map(PathBuf::from)?;
+        Some(profile.join("AppData").join("Roaming"))
+    })?;
+    Some(
+        roaming
+            .join("cortexkit")
+            .join(DEFAULT_MODULE_ID)
+            .join("store.db"),
+    )
+}
+
+/// Warn when this start will create an empty ledger although an earlier one
+/// still lies in the folder used before. Without this line the spending
+/// history would seem to have vanished.
+fn warn_of_ledger_left_behind(store: &Path, earlier_store: &Path) {
+    if store.exists() || !earlier_store.exists() {
+        return;
+    }
+    let folder = |store: &Path| store.parent().unwrap_or(store).display().to_string();
+    tracing::warn!(
+        target: "astrocyte",
+        earlier_folder = %folder(earlier_store),
+        new_folder = %folder(store),
+        "starting with an empty spending ledger, because the data folder moved and the earlier ledger was left behind; to keep the earlier history, stop CortexKit, replace the new folder with the earlier one, and start CortexKit again"
+    );
 }
 
 fn log_terminal_error(error: &dyn fmt::Display) {
@@ -240,6 +275,12 @@ fn init_logging() -> Result<cortexkit_log::Handle, cortexkit_log::InitError> {
 
 async fn run_main(process_started_at_ms: i64) -> Result<LoopEnd, ModuleError> {
     let module_config = ModuleConfig::from_env()?;
+    if cfg!(windows) {
+        if let Some(earlier_store) = roaming_store(|name| std::env::var_os(name)) {
+            let store = module_store_path(DEFAULT_MODULE_ID);
+            warn_of_ledger_left_behind(Path::new(&store), &earlier_store);
+        }
+    }
     let state = open_state()?;
     run(module_config, state, process_started_at_ms).await
 }
@@ -5597,6 +5638,33 @@ mod tests {
         assert_eq!(super::absolute_data_home(home.clone()).unwrap(), home);
     }
 
+    /// The previous folder counts only when `XDG_DATA_HOME` leaves the choice
+    /// to the platform, and an empty variable counts as unset.
+    #[test]
+    fn roaming_store_is_the_windows_default_without_xdg_data_home() {
+        let store = |variables: &[(&str, &str)]| {
+            super::roaming_store(|name| {
+                let (_, value) = variables.iter().find(|(set, _)| *set == name)?;
+                Some(value.into())
+            })
+        };
+        let in_folder =
+            |folder: PathBuf| Some(folder.join("cortexkit").join("astrocyte").join("store.db"));
+        assert_eq!(
+            store(&[("XDG_DATA_HOME", ""), ("APPDATA", "roaming")]),
+            in_folder(PathBuf::from("roaming"))
+        );
+        assert_eq!(
+            store(&[("APPDATA", ""), ("USERPROFILE", "profile")]),
+            in_folder(PathBuf::from("profile").join("AppData").join("Roaming"))
+        );
+        assert_eq!(
+            store(&[("XDG_DATA_HOME", "data"), ("APPDATA", "roaming")]),
+            None
+        );
+        assert_eq!(store(&[]), None);
+    }
+
     /// A store recording a schema version above this binary's chain is the
     /// older-binary-under-newer-store shape, and any downgrade. The shared migrator
     /// skips silently there; startup must refuse before any state is built,
@@ -6200,6 +6268,46 @@ mod logging_tests {
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn a_ledger_left_in_the_earlier_folder_is_named_in_one_warning() {
+        isolated(
+            "a_ledger_left_in_the_earlier_folder_is_named_in_one_warning",
+            "info",
+            |log| {
+                let root = tempfile::tempdir().unwrap();
+                let (new, earlier) = (root.path().join("new"), root.path().join("earlier"));
+                let (new_store, earlier_store) = (new.join("store.db"), earlier.join("store.db"));
+                std::fs::create_dir(&earlier).unwrap();
+
+                // No earlier ledger: an ordinary first start.
+                warn_of_ledger_left_behind(&new_store, &earlier_store);
+                std::fs::write(&earlier_store, b"ledger").unwrap();
+                warn_of_ledger_left_behind(&new_store, &earlier_store);
+                // The next start finds a ledger in the new folder.
+                std::fs::create_dir(&new).unwrap();
+                std::fs::write(&new_store, b"ledger").unwrap();
+                warn_of_ledger_left_behind(&new_store, &earlier_store);
+
+                let contents = std::fs::read_to_string(log.path()).unwrap();
+                let lines: Vec<_> = contents
+                    .lines()
+                    .map(|line| cortexkit_log::parse_line(line).unwrap())
+                    .collect();
+                assert_eq!(lines.len(), 1, "{contents}");
+                assert_eq!(lines[0].level, cortexkit_log::ParsedLevel::Warn);
+                for (field, folder) in [("earlier_folder", &earlier), ("new_folder", &new)] {
+                    let name = folder.file_name().unwrap().to_str().unwrap();
+                    assert!(
+                        contents.contains(field) && contents.contains(name),
+                        "{contents}"
+                    );
+                }
+                assert!(contents.contains("stop CortexKit"), "{contents}");
+                assert_eq!(std::fs::read(&earlier_store).unwrap(), b"ledger");
+            },
         );
     }
 }

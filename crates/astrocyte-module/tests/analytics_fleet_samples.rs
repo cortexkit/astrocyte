@@ -871,6 +871,7 @@ async fn check_share_refusal() -> Value {
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("APPDATA", home.path().join("data"))
+            .env("LOCALAPPDATA", home.path().join("data"))
             .env("XDG_DATA_HOME", home.path().join("data"))
             .env("XDG_CONFIG_HOME", home.path().join("config"))
             .env("XDG_RUNTIME_DIR", home.path().join("run"))

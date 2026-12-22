@@ -25,6 +25,7 @@ fn startup_without_a_home_refuses_before_writing_anything() {
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("APPDATA")
+            .env_remove("LOCALAPPDATA")
             .env_remove("USERPROFILE")
             .env_remove("SUBC_MODULE_ID")
             .env_remove("SUBC_LAUNCH_NONCE")
@@ -75,6 +76,7 @@ fn a_run_without_subc_refuses_without_writing_the_log() {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_RUNTIME_DIR", home.join("run"))
             .env("APPDATA", &data_home)
+            .env("LOCALAPPDATA", &data_home)
             .env("USERPROFILE", &home)
             .env_remove("SUBC_MODULE_ID")
             .env_remove("SUBC_LAUNCH_NONCE")
@@ -114,6 +116,7 @@ fn the_ck_domain_probe_is_declined_silently() {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_RUNTIME_DIR", home.join("run"))
             .env("APPDATA", &data_home)
+            .env("LOCALAPPDATA", &data_home)
             .env("USERPROFILE", &home),
         "ckdev-astrocyte --ck-domain",
     );
