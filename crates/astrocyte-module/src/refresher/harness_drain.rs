@@ -186,8 +186,6 @@ impl DrainHealth {
 }
 
 /// A harness store drained once per refresher tick.
-// The refresher's loop is what asks a source for `has_unread_history`.
-#[allow(dead_code)]
 pub(crate) trait HarnessSource: Send + Sync {
     /// The `source_runtime` key and the ledger's `producer`.
     fn source_key(&self) -> &'static str;
@@ -247,12 +245,6 @@ pub(crate) trait HarnessSource: Send + Sync {
             health_reason,
             more: false,
         })
-    }
-
-    /// Recorded history this source knows of but has not read once. Routine
-    /// re-checks of history that was already read don't count.
-    fn has_unread_history(&self) -> bool {
-        false
     }
 
     /// Read only cheap tails. Sources without an incremental path stay on full ticks.
