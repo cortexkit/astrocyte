@@ -41,10 +41,11 @@ holds the current success time and `pending_unknown=1`, so reports and the
 multiplier know that calls are missing, and health stays ok. The last batch
 clears the flag. Checking files that were read before is routine work: it never
 ends a pass early and does not count as unread history. After a failed drain
-`has_unread_history` is false, so the next ordinary tick does the retry. The fast
-lane commits its short tails in one transaction. Declared Claude Code and Pi
-folders are still read in one pass, because their acknowledgements cover the
-whole pass.
+`has_unread_history` is false, so the next ordinary tick does the retry. Between
+full ticks the fast lane, described below, reads only lines appended to files
+that changed recently; it commits them in one transaction. Declared Claude Code
+and Pi folders are still read in one pass, because their acknowledgements cover
+the whole pass.
 
 Batches don't change what is recorded. Claude Code, Codex, Oh My Pi, Kimi and
 Gemini compare each call only with the ledger, in file order. Pi gives a call

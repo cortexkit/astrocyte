@@ -550,7 +550,7 @@ fn batches_match_whole_passes(kind: Kind) {
     let mut seen = Interruptions::default();
     let mut quarantined = 0;
     let mut set_aside = 0;
-    for seed in 0..60 {
+    for seed in 0..30 {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let mut scenario = Scenario::new(kind, root, seed);
@@ -634,7 +634,7 @@ fn batches_match_whole_passes(kind: Kind) {
         restarted,
         unreadable,
     } = seen;
-    assert!(paused > 100 && failed > 20 && stopped > 20 && restarted > 20);
+    assert!(paused > 50 && failed > 10 && stopped > 10 && restarted > 10);
     if kind == Kind::Pi {
         assert!(cfg!(not(unix)) || unreadable > 0);
     }

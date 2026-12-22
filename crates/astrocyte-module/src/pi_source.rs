@@ -2028,6 +2028,16 @@ mod tests {
         path
     }
 
+    /// These two tables hold an entry for every call of the whole history. A
+    /// hash table is at least 7/16 full once it has grown, and spends one more
+    /// byte per slot.
+    #[test]
+    fn pi_identity_state_stays_under_200_bytes_per_call() {
+        let known = std::mem::size_of::<(CallKey, CachedIdentity)>() + 1;
+        let listed = std::mem::size_of::<CallKey>() + 1;
+        assert!((known + listed) * 16 / 7 < 200, "{known} + {listed}");
+    }
+
     #[test]
     fn pi_inventory_prunes_deleted_files_but_retains_live_copy_identity() {
         let temp = TempDir::new().unwrap();
