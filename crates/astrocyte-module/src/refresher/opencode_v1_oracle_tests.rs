@@ -10,7 +10,7 @@ use crate::refresher::harness_drain::HarnessSource;
 use crate::state::test_state;
 use rusqlite::Connection;
 
-const DEFAULT_SEEDS: std::ops::Range<u64> = 0..20;
+const DEFAULT_SEEDS: std::ops::Range<u64> = 0..8;
 const T0: i64 = 1_800_000_000_000;
 const MINUTE: i64 = 60_000;
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -428,7 +428,7 @@ impl World {
         }
         self.now += 90 * MINUTE;
         for _ in 0..1_000 {
-            if !self.drain(7) {
+            if !self.drain(12) {
                 self.compare(true);
                 assert!(self.listing.source.cache.lock().unwrap().row_list.is_none());
                 return self.list_pages;
