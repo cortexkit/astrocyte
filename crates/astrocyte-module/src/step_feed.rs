@@ -25,6 +25,7 @@ use subc_client_rs::{async_trait, HandlerOutcome, RequestCtx};
 use subc_protocol::Principal;
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 
+use crate::speed::FedStep;
 use crate::state::SharedState;
 
 /// Subscriptions open at once. Each holds a request slot of the serve
@@ -99,6 +100,7 @@ struct HubState {
 /// The open subscriptions and the newest cursor told to them.
 pub struct FeedHub {
     pub(crate) publications: crate::bus_publications::Control,
+    pub(crate) speed: crate::speed::Speed,
     state: Mutex<HubState>,
     /// Whether this process has served the recorded steps an older version left
     /// out of the feed.
@@ -111,6 +113,7 @@ impl Default for FeedHub {
     fn default() -> Self {
         Self {
             publications: crate::bus_publications::Control::default(),
+            speed: crate::speed::Speed::default(),
             state: Mutex::new(HubState::default()),
             unserved_appended: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(MAX_FEED_SUBSCRIPTIONS)),
@@ -223,7 +226,7 @@ impl FeedHub {
             Ok(())
         })?;
         self.unserved_appended.store(true, Ordering::Relaxed);
-        Ok(())
+        self.speed.note_readers(conn)
     }
 
     /// Correct retained aggregate-producer runner verdicts, using the same
@@ -258,19 +261,31 @@ impl FeedHub {
             let outcome = append()?;
             let through = feed::through(conn)?;
             // Read only the appended cursor range, not the retained feed, to
-            // decide which session subscriptions need a notice.
-            let changed = conn
-                .prepare_cached("SELECT harness,session FROM step_feed WHERE feed_cursor>?1")?
-                .query_map([before], |row| {
-                    Ok(FeedFilter {
-                        harness: row.get(0)?,
-                        session: row.get(1)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, rusqlite::Error>((outcome, through, changed))
+            // decide which session subscriptions need a notice and to bring
+            // the output speed up to date.
+            let mut changed = Vec::new();
+            let mut fed = Vec::new();
+            let mut statement = conn.prepare_cached(
+                "SELECT harness,session,step_ref,source,row_json FROM step_feed
+                 WHERE feed_cursor>?1 ORDER BY feed_cursor",
+            )?;
+            let mut rows = statement.query([before])?;
+            while let Some(row) = rows.next()? {
+                let harness: String = row.get(0)?;
+                fed.extend(FedStep::decode(
+                    harness.clone(),
+                    row.get(2)?,
+                    row.get_ref(3)?.as_str()?,
+                    row.get_ref(4)?.as_str()?,
+                ));
+                changed.push(FeedFilter {
+                    harness,
+                    session: row.get(1)?,
+                });
+            }
+            Ok::<_, rusqlite::Error>((outcome, through, changed, fed))
         })();
-        let (outcome, through, changed) = match appended {
+        let (outcome, through, changed, fed) = match appended {
             Ok(appended) => {
                 conn.execute_batch("RELEASE step_feed")?;
                 appended
@@ -280,6 +295,7 @@ impl FeedHub {
                 return Err(error);
             }
         };
+        self.speed.fed(&fed);
         self.notify(through, &changed);
         Ok(outcome)
     }
@@ -672,7 +688,7 @@ pub(crate) fn assert_message_ids_for_test(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::state::{leased_test_state, now_ms, test_state};
     use crate::test_support::HANG_GUARD;
@@ -1323,7 +1339,7 @@ The ordinary test compares the samples, SHA256SUMS and this README byte for byte
         );
     }
 
-    fn check_step_feed_vector_set<const N: usize>(
+    pub(crate) fn check_step_feed_vector_set<const N: usize>(
         set: &str,
         regenerate_env: &str,
         readme: &str,

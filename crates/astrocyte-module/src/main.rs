@@ -910,6 +910,7 @@ impl ModuleHandler for AstrocyteHandler {
             request.method.as_str(),
             ops::OP_STEPS_SUBSCRIBE
                 | ops::OP_STEPS_READ
+                | ops::OP_SPEED_READ
                 | ops::OP_RUNS_LIST
                 | ops::OP_RUNS_ROWS
                 | ops::OP_RUNS_DETAIL
@@ -1513,6 +1514,8 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     {"surface": "management", "name": ops::OP_CACHE_STEPS, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_STEPS_READ, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_STEPS_SUBSCRIBE, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_SPEED_READ, "audience": ["app"],
+                     "title": "Output speed", "description": "Read how many tokens per second this computer's agents produce."},
                     {"surface": "management", "name": ops::OP_LIMITS_STATUS, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_ALLOWANCE_LEFT, "audience": ["app", "phone"]},
                     {"surface": "management", "name": ops::OP_LIMITS_MEDIA_CHECK, "audience": ["app", "phone"]},
@@ -2740,6 +2743,7 @@ mod tests {
                 "usage.runs.detail",
                 "usage.runs.subscribe",
                 "spend.quota.history",
+                "usage.speed.read",
                 "usage.steps.read",
                 "usage.steps.subscribe",
                 "watermark.get",
@@ -3390,6 +3394,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_flow_stamped_feed_read_is_refused_before_dispatch() {
         assert_flow_read_refused(ops::OP_STEPS_READ, Principal::Direct).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flow_stamped_speed_read_is_refused_before_dispatch() {
+        assert_flow_read_refused(ops::OP_SPEED_READ, Principal::Direct).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4160,6 +4169,18 @@ mod tests {
         for key in subscribers {
             assert_eq!(notice_through(&seen[&key]), newest, "{key:?}");
         }
+        for channel in [5, 7] {
+            send(
+                &mut stream,
+                request_frame(channel, 30, ops::OP_SPEED_READ, json!({})),
+            )
+            .await;
+            let reply = frame_for(&mut stream, channel, 30).await;
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+            assert_eq!(body["result"]["live"], false);
+            assert_eq!(body["result"]["windows"].as_array().unwrap().len(), 3);
+        }
         for channel in [6, 7] {
             send(&mut stream, read_request(channel, 20)).await;
             let reply = frame_for(&mut stream, channel, 20).await;
@@ -4245,6 +4266,7 @@ mod tests {
                     json!({"key":{"kind":"session","harness":"opencode","session":"ses_synthetic"}}),
                 ),
                 request_frame(*channel, corr + 4, ops::OP_RUNS_SUBSCRIBE, json!({})),
+                request_frame(*channel, corr + 6, ops::OP_SPEED_READ, json!({})),
                 request_frame(
                     *channel,
                     corr + 5,

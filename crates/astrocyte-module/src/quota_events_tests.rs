@@ -1272,6 +1272,10 @@ fn assert_reader_reconnect(refusal: Option<&'static str>) {
         let state = Arc::new(crate::state::test_state());
         state.install_quota_bus_access(peer.path.clone(), "astrocyte".into(), "fixture-handoff".into());
         state.acknowledge_module_hello();
+        let live = |state: &SharedState| {
+            crate::ops::dispatch(state, crate::ops::OP_SPEED_READ, json!({})).unwrap()["live"] == true
+        };
+        assert!(!live(&state));
         let reader = Reader::start(state.clone(), None, Arc::new(AtomicBool::new(false))).unwrap();
 
         let (connect, mut original) = tokio::time::timeout(Duration::from_secs(5), accept_bus_wire(&listener))
@@ -1279,9 +1283,12 @@ fn assert_reader_reconnect(refusal: Option<&'static str>) {
         assert_eq!(connect["jwt"], "original");
         tokio::time::timeout(Duration::from_secs(5), deliver_runner_step(&mut original, &names, state.clone(), 1))
             .await.expect("reader did not subscribe before the disconnect");
+        assert!(live(&state), "a delivered event proves the attachment");
 
         disconnected.store(true, Ordering::Release);
         drop(original);
+        // The client can't reconnect until this test accepts its connection.
+        wait_until("output speed no longer live after the disconnect", || !live(&state));
         if refusal.is_none() {
             // The server is still unavailable on the first reconnect attempt.
             let (missed, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
@@ -1294,6 +1301,7 @@ fn assert_reader_reconnect(refusal: Option<&'static str>) {
         assert_eq!(connect["jwt"], expected_key);
         tokio::time::timeout(Duration::from_secs(5), deliver_runner_step(&mut reconnected, &names, state.clone(), 2))
             .await.expect("reader did not subscribe after reconnecting");
+        wait_until("output speed live again after reconnecting", || live(&state));
 
         let mut expected = vec![("ckbus.credential", None), ("ckbus.nonce_sign", Some("original")), ("ckbus.nonce_sign", Some("original"))];
         if let Some(reason) = refusal {

@@ -1,0 +1,152 @@
+{
+  "result": {
+    "as_of_ms": 4000000000000,
+    "live": true,
+    "windows": [
+      {
+        "cached_input_tokens": 960000,
+        "covered_ms": 60000,
+        "input_tokens": 978900,
+        "models": [
+          {
+            "answer_tokens_per_second": 85.0,
+            "answers_measured": 5,
+            "model": "example-large",
+            "output_tokens": 7620,
+            "provider": "example-ai",
+            "steps": 6,
+            "tokens_per_second": 127.0
+          },
+          {
+            "answers_measured": 2,
+            "model": "sample-code",
+            "output_tokens": 4237,
+            "provider": "sample-cloud",
+            "steps": 2,
+            "tokens_per_second": 70.6
+          },
+          {
+            "answers_measured": 2,
+            "model": "example-small",
+            "output_tokens": 1351,
+            "provider": "example-ai",
+            "steps": 2,
+            "tokens_per_second": 22.5
+          },
+          {
+            "answers_measured": 1,
+            "model": "example-small",
+            "output_tokens": 620,
+            "provider": "example-ai",
+            "service_tier": "ultrafast",
+            "steps": 1,
+            "tokens_per_second": 10.3
+          }
+        ],
+        "output_tokens": 13828,
+        "steps": 11,
+        "steps_without_output": 1,
+        "tokens_per_second": 230.5,
+        "window_ms": 60000
+      },
+      {
+        "cached_input_tokens": 4800000,
+        "covered_ms": 300000,
+        "input_tokens": 4890900,
+        "models": [
+          {
+            "answer_tokens_per_second": 85.0,
+            "answers_measured": 25,
+            "model": "example-large",
+            "output_tokens": 40550,
+            "provider": "example-ai",
+            "steps": 26,
+            "tokens_per_second": 135.2
+          },
+          {
+            "answer_tokens_per_second": 120.0,
+            "answers_measured": 10,
+            "model": "sample-code",
+            "output_tokens": 22665,
+            "provider": "sample-cloud",
+            "steps": 10,
+            "tokens_per_second": 75.6
+          },
+          {
+            "answer_tokens_per_second": 190.0,
+            "answers_measured": 10,
+            "model": "example-small",
+            "output_tokens": 7775,
+            "provider": "example-ai",
+            "steps": 10,
+            "tokens_per_second": 25.9
+          },
+          {
+            "answer_tokens_per_second": 190.0,
+            "answers_measured": 5,
+            "model": "example-small",
+            "output_tokens": 3810,
+            "provider": "example-ai",
+            "service_tier": "ultrafast",
+            "steps": 5,
+            "tokens_per_second": 12.7
+          }
+        ],
+        "output_tokens": 74800,
+        "steps": 51,
+        "steps_without_output": 1,
+        "tokens_per_second": 249.3,
+        "window_ms": 300000
+      },
+      {
+        "cached_input_tokens": 57504000,
+        "covered_ms": 3600000,
+        "input_tokens": 58583100,
+        "models": [
+          {
+            "answer_tokens_per_second": 85.0,
+            "answers_measured": 299,
+            "model": "example-large",
+            "output_tokens": 492737,
+            "provider": "example-ai",
+            "steps": 300,
+            "tokens_per_second": 136.9
+          },
+          {
+            "answer_tokens_per_second": 120.0,
+            "answers_measured": 120,
+            "model": "sample-code",
+            "output_tokens": 275780,
+            "provider": "sample-cloud",
+            "steps": 120,
+            "tokens_per_second": 76.6
+          },
+          {
+            "answer_tokens_per_second": 190.0,
+            "answers_measured": 120,
+            "model": "example-small",
+            "output_tokens": 97600,
+            "provider": "example-ai",
+            "steps": 120,
+            "tokens_per_second": 27.1
+          },
+          {
+            "answer_tokens_per_second": 190.0,
+            "answers_measured": 60,
+            "model": "example-small",
+            "output_tokens": 49270,
+            "provider": "example-ai",
+            "service_tier": "ultrafast",
+            "steps": 60,
+            "tokens_per_second": 13.7
+          }
+        ],
+        "output_tokens": 915387,
+        "steps": 600,
+        "steps_without_output": 1,
+        "tokens_per_second": 254.3,
+        "window_ms": 3600000
+      }
+    ]
+  }
+}

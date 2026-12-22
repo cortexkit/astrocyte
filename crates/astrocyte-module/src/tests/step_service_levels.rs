@@ -422,6 +422,77 @@ fn step_service_tier_of_an_older_file_row_is_read_from_the_ledger() {
     );
 }
 
+/// The output speed splits a model by the level its record names, whether the
+/// record comes from the Model Runner's store or from a harness file.
+#[test]
+fn step_service_tier_splits_the_output_speed_of_a_model() {
+    let state = test_state();
+    let temp = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(temp.path()).unwrap();
+    let export = home.join("run-index.db");
+    model_runner::create_store(&export, "synthetic-levels", 1);
+    state.speed().set_now_for_test(AT - 1_000);
+    let _attached = state.speed().attach();
+    state.speed().set_now_for_test(AT + 10);
+    let rows = || {
+        let reply = crate::ops::dispatch(&state, crate::ops::OP_SPEED_READ, json!({})).unwrap();
+        let mut rows = reply["windows"][0]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let text = |name: &str| {
+                    row.get(name)
+                        .map(|value| value.as_str().unwrap().to_owned())
+                };
+                (
+                    text("model").unwrap(),
+                    text("service_tier"),
+                    row["steps"].as_u64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    let expected = |rows: &[(&str, Option<&str>, u64)]| {
+        let mut rows: Vec<_> = rows
+            .iter()
+            .map(|(model, level, steps)| (model.to_string(), level.map(str::to_owned), *steps))
+            .collect();
+        rows.sort();
+        rows
+    };
+    announce_all(&state);
+    let announced = [
+        ("claude", None, 4),
+        ("claude-fallback", None, 1),
+        ("claude-second", None, 1),
+    ];
+    assert_eq!(rows(), expected(&announced));
+
+    record_attempts(&state, &export, &model_runner_attempts());
+    let split = [
+        ("claude", None, 2),
+        ("claude", Some("flex"), 1),
+        ("claude", Some("provider-special"), 1),
+        ("claude-fallback", None, 1),
+        ("claude-second", None, 1),
+    ];
+    assert_eq!(rows(), expected(&split));
+
+    record_pi_steps(&state, &home);
+    let mut with_files = split.to_vec();
+    with_files.extend([
+        // The two standard steps name different providers.
+        ("example-model", None, 1),
+        ("example-model", None, 1),
+        ("example-model", Some("flex"), 1),
+        ("model", None, 1),
+    ]);
+    assert_eq!(rows(), expected(&with_files));
+}
+
 fn check_or_write(frames: [(&str, Value); 4]) {
     let export =
         std::env::var_os("ASTROCYTE_WRITE_STEP_SERVICE_TIER_VECTORS").map(std::path::PathBuf::from);

@@ -18,7 +18,7 @@ use std::time::Duration;
 use astrocyte_core::cache_diagnostics::StepRow;
 use astrocyte_core::step_feed::{CacheChain, RunnerStep};
 use cortexkit_bus_naming::{AccountNames, EVENT_CONSUMERS};
-use cortexkit_bus_nats::NatsConnection;
+use cortexkit_bus_nats::{NatsConnection, NatsConnectionState};
 use cortexkit_bus_trait::BusError;
 use cortexkit_role_llm_runner::cache::Report as CacheReport;
 use cortexkit_role_llm_runner::step_events::{decode_step_finished, RefusedAttempt, StepFinished};
@@ -178,7 +178,15 @@ pub(crate) fn feed_step(event: StepFinished) -> Option<RunnerStep> {
 /// Decode one received event and add it to the feed, counting the outcome
 /// in `FeedHub::runner_counts`. Never fails: a bad event is dropped.
 pub(crate) fn admit(state: &SharedState, subject: &str, body: &[u8]) {
-    let outcome = match decode_step_finished(subject, body).ok().and_then(feed_step) {
+    let step = decode_step_finished(subject, body).ok().and_then(|event| {
+        let writing_ms = event.first_to_last_content_ms;
+        let completed = event.terminal_status == "completed";
+        let step = feed_step(event)?;
+        // Before the feed, which may wait for another write to finish.
+        state.speed().announced(&step, writing_ms, completed);
+        Some(step)
+    });
+    let outcome = match step {
         None => Err(RunnerFailure::Dropped),
         Some(step) => state.publish_runner_step(&step).map_err(|error| {
             tracing::warn!(target: "astrocyte", %error, "runner step not added to the live feed");
@@ -196,14 +204,36 @@ pub(crate) async fn follow(state: &SharedState, connection: &NatsConnection, nam
     let mut delay = Duration::from_secs(1);
     let mut logged: Option<String> = None;
     loop {
+        // Watched from before the subscription, so no break goes unseen.
+        let mut link = connection.connection_state();
         match subscribe(connection, names).await {
             Ok(subscribers) => {
                 tracing::info!(target: "astrocyte", "following runner step events");
                 logged = None;
                 delay = Duration::from_secs(1);
                 let mut messages = futures_util::stream::select_all(subscribers);
-                while let Some(message) = messages.next().await {
-                    admit(state, message.subject.as_str(), &message.payload);
+                let connected = *link.borrow_and_update() == NatsConnectionState::Connected;
+                let mut attached = connected.then(|| state.speed().attach());
+                loop {
+                    tokio::select! {
+                        message = messages.next() => match message {
+                            Some(message) => {
+                                admit(state, message.subject.as_str(), &message.payload);
+                            }
+                            None => break,
+                        },
+                        // The subscription survives a reconnect, but events
+                        // sent meanwhile are lost: attach anew after it.
+                        changed = link.changed() => {
+                            drop(attached.take());
+                            if changed.is_err() {
+                                break;
+                            }
+                            if *link.borrow_and_update() == NatsConnectionState::Connected {
+                                attached = Some(state.speed().attach());
+                            }
+                        }
+                    }
                 }
             }
             Err(reason) => {

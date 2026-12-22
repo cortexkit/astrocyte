@@ -105,8 +105,8 @@ already given to the daemon. It reads insula's per-account quota notices from
 astrocyte's durable, fetches each body through `events_get`, checks its digest
 and acknowledges only after commit. A gap, new epoch, bad digest or missing body
 asks for a full `usage.get`, which also runs at least every ten minutes, and on
-every tick while events are not flowing. The same reader follows runners' live
-`step.finished.v1` events into the step feed, never into the ledger.
+every tick while events are not flowing. The reader follows runners' live
+`step.finished.v1` events into the step feed, never the ledger.
 On the same thread, a separate attested hub connection publishes local spend
 totals under the machine ID in the hub's spend totals bucket. It publishes at
 most once a second and refreshes unchanged totals within a minute. A KV watch
@@ -155,13 +155,13 @@ See [subscription multiplier](docs/subscription-multiplier.md).
 
 ## Cache diagnostics and the step feed
 
-Cache diagnostics report session summaries and step verdicts, including
-dropped prompts. `usage.cache.sessions` reads the store; only
-`usage.cache.steps` can answer from memory (`recent_steps.rs`) when it covers
+Cache diagnostics report session summaries and step verdicts, with
+dropped prompts. `usage.cache.sessions` reads the store;
+`usage.cache.steps` answers from memory (`recent_steps.rs`) when it covers
 the window. The live step feed keeps a day of steps in `step_feed`, merging recorded
-steps with runner announcements; a recorded row always wins. Subscribers get
-notices with the latest feed cursor and fetch rows.
-Only local apps and the person's phones and desktops via Callosum may read it.
+steps with runner announcements; a recorded row wins. Subscribers get
+the latest feed cursor and fetch rows. `speed.rs` sums an hour in memory.
+Only local apps and the person's phones and desktops via Callosum may read them.
 
 ## Serving and write ordering
 
@@ -187,7 +187,7 @@ or handler panic exits 1 so the supervisor restarts the module.
 
 The daemon owns [Spending Tracker settings](docs/configuration.md). Astrocyte
 starts from the stored generation or defaults without waiting for the daemon
-to deliver settings. It commits changed views live; a refused view leaves the
+to send settings. It commits changed views live; a refused view leaves the
 current settings intact and degrades health. The multiplier reads no settings.
 Offline commands include `--check-config` and `doctor`.
 
@@ -202,7 +202,7 @@ Reads:
 - multiplier: `spend.multiplier.report`, `spend.multiplier.pace`;
 - usage: `usage.cache.sessions`, `usage.cache.steps`, `usage.runs.list`,
   `usage.runs.rows`, `usage.runs.detail`, `usage.runs.subscribe`,
-  `usage.steps.read`, `usage.steps.subscribe`;
+  `usage.steps.read`, `usage.steps.subscribe`, `usage.speed.read`;
 - `watermark.get`, THALAMUS's read watermark.
 
 Writes: `budget.verdict`, `budget.release`, `budget.withdraw`,

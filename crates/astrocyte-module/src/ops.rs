@@ -91,6 +91,9 @@ pub const OP_QUOTA_HISTORY: &str = "spend.quota.history";
 /// serving handler checks that before either reaches its code.
 pub const OP_STEPS_SUBSCRIBE: &str = "usage.steps.subscribe";
 pub const OP_STEPS_READ: &str = "usage.steps.read";
+/// How fast all agents produce tokens (`speed`), served to the same principals
+/// as the step feed.
+pub const OP_SPEED_READ: &str = "usage.speed.read";
 /// `log-read-watermark/v1`: how far astrocyte has durably read the calling
 /// module's own logs (see `watermark_get`). The serving handler answers it for
 /// the principal the daemon attested at route bind. The name is the capability
@@ -144,7 +147,7 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 37] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 38] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
     OP_BUDGET_WITHDRAW,
@@ -181,11 +184,12 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 37] = [
     OP_QUOTA_HISTORY,
     OP_STEPS_SUBSCRIBE,
     OP_STEPS_READ,
+    OP_SPEED_READ,
     OP_WATERMARK_GET,
 ];
 
 /// Reads admitted on a flow's route, shared by the manifest and serving checks.
-/// The live step feed and log watermark remain unavailable to flows, and the
+/// The live step feed, output speed and log watermark remain unavailable to flows, and the
 /// run reads still require a principal allowed by `step_feed::may_read_feed`.
 pub const FLOW_OPERATION_NAMES: [&str; 16] = [
     OP_LIMITS_STATUS,
@@ -496,7 +500,9 @@ fn operation_params_schema(name: &str) -> Value {
                 "quota_providers": {"type": ["array", "null"], "items": string},
             }),
         ),
-        OP_WATERMARK_GET | OP_LIMITS_STATUS | OP_LIMITS_SUBSCRIBE => closed_object(&[], json!({})),
+        OP_WATERMARK_GET | OP_LIMITS_STATUS | OP_LIMITS_SUBSCRIBE | OP_SPEED_READ => {
+            closed_object(&[], json!({}))
+        }
         OP_ALLOWANCE_LEFT => closed_object(
             &["credentials"],
             json!({
@@ -810,6 +816,7 @@ pub(crate) fn dispatch_with_clock(
         OP_STEPS_READ => crate::step_feed::read(state, params)
             .map(|page| json!(page))
             .map_err(|refusal| (refusal.code, refusal.message)),
+        OP_SPEED_READ => crate::speed::read(state, params),
         // Dispatch knows no route principal, so the request is decoded and
         // then refused as if from a caller astrocyte does not read. The
         // serving handler answers it with the route's bind principal.
@@ -2135,6 +2142,7 @@ mod tests {
             "usage.runs.detail",
             "usage.runs.subscribe",
             "spend.quota.history",
+            "usage.speed.read",
             "usage.steps.read",
             "usage.steps.subscribe",
             "watermark.get",
@@ -2163,7 +2171,7 @@ mod tests {
     #[test]
     fn every_operation_name_reaches_its_own_handler() {
         // Each operation is paired with the marker its own handler writes.
-        const ROUTES: [(&str, &str); 34] = HANDLER_MARKERS;
+        const ROUTES: [(&str, &str); 35] = HANDLER_MARKERS;
 
         // The markers only discriminate while none of them is a prefix of
         // another: three of these begin with the word "subscription", and if
@@ -2235,7 +2243,7 @@ mod tests {
     /// request-decoding error. A refusal with code `malformed` and a message
     /// starting with that literal came from the decoder; any other answer
     /// means the decoder accepted the params.
-    const HANDLER_MARKERS: [(&str, &str); 34] = [
+    const HANDLER_MARKERS: [(&str, &str); 35] = [
         (OP_LIMITS_STATUS, "limits status params: "),
         (OP_ALLOWANCE_LEFT, "allowance left params: "),
         (OP_LIMITS_MEDIA_CHECK, "media check params: "),
@@ -2269,6 +2277,7 @@ mod tests {
         (OP_QUOTA_HISTORY, "quota history params: "),
         (OP_STEPS_SUBSCRIBE, "steps subscribe params: "),
         (OP_STEPS_READ, "steps read params: "),
+        (OP_SPEED_READ, "speed read params: "),
         (OP_WATERMARK_GET, "watermark params: "),
     ];
 
@@ -2327,6 +2336,7 @@ mod tests {
                 json!({"request_id":"has spaces"}),
             ),
             sample(OP_LIMITS_STATUS, vec![json!({})], json!({"unknown":1})),
+            sample(OP_SPEED_READ, vec![json!({})], json!({"window_ms":1})),
             sample(
                 OP_ALLOWANCE_LEFT,
                 vec![json!({"credentials":["example-key"]})],

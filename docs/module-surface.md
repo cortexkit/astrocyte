@@ -79,15 +79,16 @@ see [operations](operations.md).
 - Except for the budget operations and `spend.share.read`, every other operation on a flow route
   is refused `flow_scopes_unsupported` before dispatch, including every ledger
   write and the principal-checked reads
-  `usage.steps.subscribe`, `usage.steps.read`, `usage.runs.subscribe` and `watermark.get`. Without a
-  flow, the step feed admits only local apps and Callosum phones and desktops, and
-  `watermark.get` admits only `thalamus-harness`. `budget.verdict`,
+  `usage.steps.subscribe`, `usage.steps.read`, `usage.speed.read`, `usage.runs.subscribe` and
+  `watermark.get`. Without a flow, the step feed and the output speed admit only
+  local apps and Callosum phones and desktops, and `watermark.get` admits only `thalamus-harness`. `budget.verdict`,
   `budget.release`, `budget.withdraw` and `spend.share.read` refuse flows with
   `not_permitted`. Tests:
   `manifest_provides_flow_scopes_and_exact_read_operations`,
   `a_flow_stamped_subscription_report_is_advertised_and_served`,
   `a_flow_stamped_route_may_call_only_declared_operations`,
   `a_flow_stamped_feed_read_is_refused_before_dispatch`,
+  `a_flow_stamped_speed_read_is_refused_before_dispatch`,
   `a_flow_stamped_watermark_read_is_refused_before_dispatch` and
   `a_flow_stamped_runs_read_keeps_principal_checks`.
 
@@ -107,7 +108,7 @@ Integer bounds are the Rust type's range. Tests:
 `PUBLIC_OPERATION_NAMES` is the closed list. An unknown method is refused
 `unknown_method`. Ledger writes are serialized through one writer. Reads that
 query the store use a snapshot on a read-only connection and neither wait for
-nor block ingest. Budget admission, release and withdrawal change in-memory state and
+nor block ingest. `usage.speed.read` answers from memory alone. Budget admission, release and withdrawal change in-memory state and
 persist it asynchronously.
 Test: `every_operation_name_reaches_its_own_handler`.
 
@@ -140,6 +141,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.quota.history` | read | `from_ms`, `to_ms`, `grain`, `quota_providers?`, `computers?` |
 | `usage.steps.subscribe` | read, watch | `harness?`, `session?` |
 | `usage.steps.read` | read | `after?`, `limit?`, `harness?`, `session?` |
+| `usage.speed.read` | read | none |
 | `watermark.get` | read | none |
 | `spend.event.ingest` | write | see §3.1 |
 | `spend.correction.ingest` | write | see §3.2 |
@@ -1124,7 +1126,7 @@ computers (`fed-computer:`) included.
 
 Astrocyte declares `usage.cache.steps`, `usage.steps.read` and
 `usage.steps.subscribe` to Callosum for paired phones and desktop apps, and
-`usage.cache.sessions` for paired desktop apps only. The Analytics operations
+`usage.cache.sessions` and `usage.speed.read` for paired desktop apps only. The Analytics operations
 in the same `phone_operations` declaration are `spend.report`,
 `spend.quota.history`, `spend.multiplier.report`, `usage.runs.list`,
 `usage.runs.rows`, `usage.runs.detail` and the `usage.runs.subscribe` watch.
@@ -1379,6 +1381,89 @@ Refusals: `malformed` (undecodable, or an unknown member), `invalid_request`
 detail `{"through": "<newest cursor>"}`: reload per-session history with
 `usage.cache.sessions` and `usage.cache.steps`, then read from `through`), and
 `not_permitted`.
+
+#### `usage.speed.read`
+
+How fast agents produce tokens: all of them together, and one answer of each
+model. The read takes no parameters; an unknown member is refused `malformed`.
+It is answered from memory, so it touches no database and waits for no write.
+An app may ask every few seconds.
+
+```json
+{
+  "as_of_ms": 1797950000000,
+  "live": true,
+  "windows": [
+    {
+      "window_ms": 60000,
+      "covered_ms": 60000,
+      "steps": 84,
+      "steps_without_output": 1,
+      "output_tokens": 81420,
+      "tokens_per_second": 1357.0,
+      "input_tokens": 9100000,
+      "cached_input_tokens": 8900000,
+      "models": [
+        {"provider": "openai", "model": "gpt-6.2-sol", "service_tier": "ultrafast",
+         "steps": 12, "output_tokens": 14000, "tokens_per_second": 233.3,
+         "answer_tokens_per_second": 118.4, "answers_measured": 9}
+      ]
+    }
+  ]
+}
+```
+
+- `windows` always holds the last minute, five minutes and hour, in this order
+  and with these members. The example shows only the first.
+- `live` is true while Astrocyte receives runners' step events. Otherwise the
+  figures would be too low, so nothing is covered then.
+- `covered_ms` is how much of the window is known without a hole, counted back
+  from `as_of_ms`. All other figures of the window count only that part, and
+  `tokens_per_second` divides by it. With nothing covered it is absent. The
+  covered time starts when Astrocyte attached to the runners' events. The time
+  before that is covered too, as far back as the hour loaded at the start,
+  once every source that records harness steps has finished a read begun after
+  the attachment. If more than 200,000 steps fall into an hour, the oldest are
+  dropped and `covered_ms` shrinks accordingly.
+- One gap is not visible in `covered_ms`: a Model Runner step that ended while
+  Astrocyte was not attached. No harness file holds it, so it is missing.
+- A step counts whole at the moment it ended, never spread over its duration.
+  It counts once, by its `harness` and `step_ref`, whether its event or its
+  record arrives first. The recorded counts win, as in the step feed.
+- A step without a runner event counts when it is recorded, if it happened
+  less than two minutes earlier. An older one, and one from before the
+  attachment, counts at its own time. So reading old history never raises the
+  last minute, and steps missed during a stop fill the hour where they belong.
+- `output_tokens` includes reasoning. `input_tokens` is the whole prompt, the
+  step rows' `prompt`, and `cached_input_tokens` is their `cache_read`. An
+  unreported count is not zero: a step without an output count is in `steps` and
+  `steps_without_output`, one without a prompt adds to neither input figure, and
+  one without a cache report adds to `input_tokens` only.
+- Requests that only keep a cache alive (`warm_up`) are left out.
+- `models` lists every model, by output tokens and then by name, so its rows add
+  up to the window's totals. `provider` or `model` is absent when the step's
+  record names none. `service_tier` splits a model's row when the level is known
+  and isn't standard: the level the provider served if it stated one, otherwise
+  the level asked for. A row without the member is standard or unknown. Runner
+  events carry no level, so a step moves to its level's row once it is recorded.
+- `answer_tokens_per_second` is how fast one answer is written: the output of
+  the row's answers divided by the time they took to write, as a ratio of sums.
+  The writing time is the event's `first_to_last_content_ms`. If no step of the row
+  reports it, the row uses the time from request to end instead, which includes
+  the wait for the first token; one row never mixes the two. Only answers of at
+  least 100 output tokens with a positive time count, and stopped, failed and
+  estimated steps don't. `answers_measured` is their number. With fewer than
+  three, `answer_tokens_per_second` is absent.
+- The writing time is not stored. Steps loaded at a start have only the time
+  from request to end, so until a row holds three answers that arrived since,
+  its `answer_tokens_per_second` can be absent. A step without a runner event
+  has neither time and is never measured.
+
+The same callers as for the step feed may ask. Astrocyte offers the read to
+paired desktop apps and not to phones (`phone_operations` audience `app`);
+Connected Devices enforces that, because Astrocyte's own check does not tell a
+phone's route from a desktop's. Refusals: `malformed` and `not_permitted`.
+Synthetic samples are in `crates/astrocyte-module/test-vectors/usage-speed-v1/`.
 
 #### How astrocyte serves the feed
 

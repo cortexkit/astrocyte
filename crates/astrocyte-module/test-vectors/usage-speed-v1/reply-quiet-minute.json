@@ -1,0 +1,117 @@
+{
+  "result": {
+    "as_of_ms": 4000000000000,
+    "live": true,
+    "windows": [
+      {
+        "cached_input_tokens": 0,
+        "covered_ms": 60000,
+        "input_tokens": 0,
+        "models": [],
+        "output_tokens": 0,
+        "steps": 0,
+        "steps_without_output": 0,
+        "tokens_per_second": 0.0,
+        "window_ms": 60000
+      },
+      {
+        "cached_input_tokens": 3744000,
+        "covered_ms": 300000,
+        "input_tokens": 3814200,
+        "models": [
+          {
+            "answer_tokens_per_second": 85.0,
+            "answers_measured": 19,
+            "model": "example-large",
+            "output_tokens": 30677,
+            "provider": "example-ai",
+            "steps": 19,
+            "tokens_per_second": 102.3
+          },
+          {
+            "answer_tokens_per_second": 120.0,
+            "answers_measured": 8,
+            "model": "sample-code",
+            "output_tokens": 17836,
+            "provider": "sample-cloud",
+            "steps": 8,
+            "tokens_per_second": 59.5
+          },
+          {
+            "answer_tokens_per_second": 190.0,
+            "answers_measured": 8,
+            "model": "example-small",
+            "output_tokens": 6336,
+            "provider": "example-ai",
+            "steps": 8,
+            "tokens_per_second": 21.1
+          },
+          {
+            "answer_tokens_per_second": 190.0,
+            "answers_measured": 4,
+            "model": "example-small",
+            "output_tokens": 3146,
+            "provider": "example-ai",
+            "service_tier": "ultrafast",
+            "steps": 4,
+            "tokens_per_second": 10.5
+          }
+        ],
+        "output_tokens": 57995,
+        "steps": 39,
+        "steps_without_output": 0,
+        "tokens_per_second": 193.3,
+        "window_ms": 300000
+      },
+      {
+        "cached_input_tokens": 56352000,
+        "covered_ms": 3600000,
+        "input_tokens": 57408600,
+        "models": [
+          {
+            "answer_tokens_per_second": 85.0,
+            "answers_measured": 293,
+            "model": "example-large",
+            "output_tokens": 483236,
+            "provider": "example-ai",
+            "steps": 293,
+            "tokens_per_second": 134.2
+          },
+          {
+            "answer_tokens_per_second": 120.0,
+            "answers_measured": 118,
+            "model": "sample-code",
+            "output_tokens": 271211,
+            "provider": "sample-cloud",
+            "steps": 118,
+            "tokens_per_second": 75.3
+          },
+          {
+            "answer_tokens_per_second": 190.0,
+            "answers_measured": 117,
+            "model": "example-small",
+            "output_tokens": 95219,
+            "provider": "example-ai",
+            "steps": 117,
+            "tokens_per_second": 26.4
+          },
+          {
+            "answer_tokens_per_second": 190.0,
+            "answers_measured": 59,
+            "model": "example-small",
+            "output_tokens": 48501,
+            "provider": "example-ai",
+            "service_tier": "ultrafast",
+            "steps": 59,
+            "tokens_per_second": 13.5
+          }
+        ],
+        "output_tokens": 898167,
+        "steps": 587,
+        "steps_without_output": 0,
+        "tokens_per_second": 249.5,
+        "window_ms": 3600000
+      }
+    ]
+  }
+}

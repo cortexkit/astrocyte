@@ -149,6 +149,8 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
                 {"surface": "management", "name": "usage.cache.steps", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "usage.steps.read", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "usage.steps.subscribe", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "usage.speed.read", "audience": ["app"],
+                 "title": "Output speed", "description": "Read how many tokens per second this computer's agents produce."},
                 {"surface": "management", "name": "spend.limits.status", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "allowance.left", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.limits.media_check", "audience": ["app", "phone"]},

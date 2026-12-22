@@ -84,7 +84,7 @@ A library shared by three binaries: `main.rs` (`ck-astrocyte`) and two tools,
   admits live runner step events into the step feed.
 - `vault_source.rs` reads vault metadata and watch notices outside recording
   transactions, then applies plan changes on full ticks.
-- `recent_steps.rs`: the in-memory recent steps behind `usage.cache.steps`.
+- `recent_steps.rs`: recent steps in memory. `speed.rs`: output speed.
 - `step_feed.rs` serves the step feed. `run_events.rs`, `run_status.rs` and
   `runs_feed.rs` handle Runs v2 lifecycle intake, status and watches.
 - `test_support.rs`: test fixtures, also built under the `test-support` feature.

@@ -1128,6 +1128,10 @@ impl SharedState {
         &self.0.step_feed
     }
 
+    pub(crate) fn speed(&self) -> &crate::speed::Speed {
+        &self.0.step_feed.speed
+    }
+
     pub(crate) fn event_wakes(&self) -> &crate::event_wakes::Control {
         &self.0.event_wakes
     }
@@ -1185,7 +1189,8 @@ impl SharedState {
     /// the last 24 hours, their newest steps each. Bounded by the memory's
     /// own limits, and run on the reader connection in one snapshot. Called
     /// once at startup, off the async executor. A failure is logged; the
-    /// store then serves every request.
+    /// store then serves every request. The last hour's output speed is
+    /// filled from the store right after it.
     pub(crate) fn rebuild_recent_steps(&self) {
         let now_ms = self.recent_steps_now_ms();
         let started = std::time::Instant::now();
@@ -1208,6 +1213,17 @@ impl SharedState {
                 tracing::warn!(target: "astrocyte", %error,
                     "recent cache steps not loaded; usage.cache.steps reads the store");
             }
+        }
+        drop(memory);
+        let loaded = self
+            .with_read_conn_split(None, |conn| self.speed().load(conn))
+            .map_err(|failure| match failure {
+                StoreFailure::Operation(error) => describe_sqlite_error(&error),
+                StoreFailure::Store(error) => error,
+            });
+        if let Err(error) = loaded {
+            tracing::warn!(target: "astrocyte", %error,
+                "last hour's output speed not loaded; it counts from now on");
         }
     }
 
