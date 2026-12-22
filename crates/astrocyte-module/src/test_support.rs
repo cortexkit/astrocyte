@@ -25,6 +25,31 @@ pub fn dispatch_at(
     crate::ops::dispatch_with_clock(state, method, params, || now_ms)
 }
 
+/// Receives this thread's log lines for as long as it lives.
+#[cfg(test)]
+pub(crate) struct LogListener {
+    _listening: tracing::subscriber::DefaultGuard,
+    _second: tracing::Dispatch,
+}
+
+/// Send the log lines of this thread to `subscriber`.
+///
+/// tracing stores for each log line, across all threads, whether any
+/// subscriber wants it. While only one subscriber exists, the thread that
+/// reaches a line first asks only its own default. A test on another thread
+/// has none, so it would store "never" and silence the line here too. A second
+/// subscriber that wants nothing makes tracing ask every existing one.
+#[cfg(test)]
+pub(crate) fn listen_to_logs(
+    subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+) -> LogListener {
+    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    LogListener {
+        _listening: tracing::subscriber::set_default(subscriber),
+        _second: second,
+    }
+}
+
 /// How long a test waits for something that a healthy run does in well under
 /// a second. Long enough that load on a shared runner cannot reach it, short
 /// enough that a genuine hang fails within a minute instead of stalling the
@@ -406,5 +431,43 @@ where
         .unwrap();
         subc_transport::write_frame(stream, &response).await.ok()?;
         stream.flush().await.ok()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tracing::span::{Attributes, Id, Record};
+
+    struct Count(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for Count {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "log_listener_test"
+        }
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[test]
+    fn another_thread_that_reaches_a_log_line_first_does_not_silence_it() {
+        fn emit() {
+            tracing::warn!(target: "log_listener_test", "a line two threads reach");
+        }
+        let lines = Arc::new(AtomicUsize::new(0));
+        let _listener = super::listen_to_logs(Count(lines.clone()));
+        std::thread::spawn(emit).join().unwrap();
+        emit();
+        assert_eq!(lines.load(Ordering::SeqCst), 1);
     }
 }

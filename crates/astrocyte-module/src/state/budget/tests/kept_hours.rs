@@ -73,7 +73,7 @@ fn budget_hourly_pass_replaces_kept_hours_that_missed_a_write_and_names_them() {
         .unwrap();
     link(&state, &id);
     let logs = Warnings::default();
-    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let _subscriber = crate::test_support::listen_to_logs(logs.clone());
     assert_eq!(pass(false), 2);
     assert!(logs.0.lock().unwrap().is_empty());
     assert_eq!(pass(true), 1);

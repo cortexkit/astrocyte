@@ -3101,14 +3101,7 @@ mod multiplier_stage_tests {
             Some("dated plan.prices requires store mode");
         let mut stage = MultiplierStage::new(Some(fusiform.clone()));
         let warnings = Arc::new(AtomicUsize::new(0));
-        let _subscriber = tracing::subscriber::set_default(Warnings(warnings.clone()));
-        // tracing caches each callsite's interest across every thread. Another
-        // test thread that first reaches this WARN with no subscriber can
-        // finish registering it after `set_default` rebuilt the cache, storing
-        // "never" and hiding the warning from this thread; a Windows CI run
-        // once counted zero warnings here.
-        // Rebuilding once more, with our subscriber in place, recomputes it.
-        tracing::callsite::rebuild_interest_cache();
+        let _subscriber = crate::test_support::listen_to_logs(Warnings(warnings.clone()));
         let health_status = state.public_projection().health(NOW).status;
         stage.tick(&state, false, NOW);
         let stop = AtomicBool::new(false);

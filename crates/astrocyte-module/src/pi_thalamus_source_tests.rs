@@ -172,7 +172,7 @@ fn pi_sample_cutoff_refusal(remove: bool) {
     }
     f.declare(vec![root]);
     let logs = vectors::CutoffLogs::default();
-    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let _subscriber = crate::test_support::listen_to_logs(logs.clone());
     for now in [201, 202] {
         assert!(f
             .tick(now)
@@ -249,7 +249,7 @@ fn pi_cutoff_replacement(held: Option<u64>, during_pass: bool, truncate: bool) {
     root["imported_through_bytes"] = json!(copied.len());
     let replacement = copied + &cutoff_turn("new-live", 23);
     let logs = vectors::CutoffLogs::default();
-    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let _subscriber = crate::test_support::listen_to_logs(logs.clone());
     if during_pass {
         let roots = f.roots.clone();
         crate::refresher::jsonl_schedule::after_next_stat(move || {
@@ -291,7 +291,7 @@ fn moved_session_root_pi_defers_unconfirmed_cutoff_then_warns_once() {
     let copied = cutoff_journal(&cutoff_turn("copied-only", 11));
     vectors::replace_journal(&path, &(copied.clone() + &cutoff_turn("new-live", 23)));
     let logs = vectors::CutoffLogs::default();
-    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let _subscriber = crate::test_support::listen_to_logs(logs.clone());
     for (at, degraded, warnings) in [
         (1_000, false, 0),
         (300_999, false, 0),

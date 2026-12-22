@@ -654,10 +654,9 @@ mod tests {
         complete_providers: Option<std::collections::BTreeSet<String>>,
     ) -> (Result<CapacitySnapshot, String>, Vec<CapturedEvent>) {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let dispatch = tracing::Dispatch::new(TestSubscriber(events.clone()));
-        let snapshot = tracing::dispatcher::with_default(&dispatch, || {
-            map_usage_array(entries, complete_providers)
-        });
+        let listener = crate::test_support::listen_to_logs(TestSubscriber(events.clone()));
+        let snapshot = map_usage_array(entries, complete_providers);
+        drop(listener);
         let events = events.lock().unwrap();
         (
             snapshot,
