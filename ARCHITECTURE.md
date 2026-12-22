@@ -140,12 +140,10 @@ Details: [data model](docs/data-model.md#hourly-summaries).
 
 `spend.report` values usage from dated rates and ledger plans, not recorded prices.
 Runs v2 combines Model Runner events, payer links and job facts into executions.
-The [data model](docs/data-model.md#execution-projection-for-runs-v2) covers
-paging, status and attribution.
+See the [data model](docs/data-model.md#execution-projection-for-runs-v2).
 
-A budget thread keeps metered spend in memory by UTC hour, re-reads only changed
-hours and checks them hourly. See
-[spend-limit totals](docs/data-model.md#spend-limit-totals).
+A budget thread keeps metered spend in memory by UTC hour and re-reads only
+changed hours: see [spend-limit totals](docs/data-model.md#spend-limit-totals).
 
 ## Subscription multiplier
 
@@ -160,9 +158,9 @@ See [subscription multiplier](docs/subscription-multiplier.md).
 Cache diagnostics report session summaries and step verdicts, including
 dropped prompts. `usage.cache.sessions` reads the store; only
 `usage.cache.steps` can answer from memory (`recent_steps.rs`) when it covers
-the window. The live step feed keeps a day of normalised steps in `step_feed`,
-merging recorded steps with runner announcements; a recorded row always wins.
-Subscribers get notices with the latest feed cursor and fetch rows themselves.
+the window. The live step feed keeps a day of steps in `step_feed`, merging recorded
+steps with runner announcements; a recorded row always wins. Subscribers get
+notices with the latest feed cursor and fetch rows.
 Only local apps and the person's phones and desktops via Callosum may read it.
 
 ## Serving and write ordering
@@ -173,7 +171,7 @@ connections. `ordered_write` (refresher) and `ordered_op_write` (served writes)
 serialize each write under one lock, then refresh the in-memory freshness
 copy that health reads; network and file I/O happen before the lock.
 `with_read_op` gives each served read its own snapshot, so a long report
-blocks neither a short read nor ingest.
+blocks nothing.
 
 Direct ledger writes have a daemon confirmation gate, off until release; enabling
 it refuses writes wherever the deployed daemon cannot confirm the person.
