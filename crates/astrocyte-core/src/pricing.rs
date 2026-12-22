@@ -472,48 +472,50 @@ fn read_plan_in_tx(
     if event_id.is_empty() {
         return Err(PricingError::Refused(PricingRefusal::Malformed));
     }
-    let event = tx
-        .query_row(
-            &format!("SELECT e.provider,e.model,e.account_ref,e.occurred_at_ms,e.charge_basis,e.currency,
+    let event = query_row_cached(
+        tx,
+        &format!(
+            "SELECT e.provider,e.model,e.account_ref,e.occurred_at_ms,e.charge_basis,e.currency,
                     e.pricing_generation,e.producer,e.event_key,e.media_facts,
                     COALESCE(e.resolved_credential,e.auth_selection),{EVENT_PRICING_MODE_SQL}
              FROM usage_event e LEFT JOIN broca_attempt_detail b USING(event_key)
              LEFT JOIN event_requested_mode r USING(event_key)
-             WHERE e.event_id=?1"),
-            [event_id],
-            |row| {
-                let basis = row.get::<_, String>(4)?;
-                let generation = row.get::<_, i64>(6)?;
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    ChargeBasis::parse(&basis).ok_or_else(|| {
-                        stored_integrity_error(
-                            4,
-                            Type::Text,
-                            format!("unknown usage_event.charge_basis '{basis}'"),
-                        )
-                    })?,
-                    row.get::<_, Option<String>>(5)?,
-                    u64::try_from(generation).map_err(|_| {
-                        stored_integrity_error(
-                            6,
-                            Type::Integer,
-                            format!("negative usage_event.pricing_generation {generation}"),
-                        )
-                    })?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, i64>(8)?,
-                    crate::media::read_facts(row, 9)?,
-                    row.get::<_, Option<String>>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or(PricingError::Refused(PricingRefusal::NotFound))?;
+             WHERE e.event_id=?1"
+        ),
+        [event_id],
+        |row| {
+            let basis = row.get::<_, String>(4)?;
+            let generation = row.get::<_, i64>(6)?;
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                ChargeBasis::parse(&basis).ok_or_else(|| {
+                    stored_integrity_error(
+                        4,
+                        Type::Text,
+                        format!("unknown usage_event.charge_basis '{basis}'"),
+                    )
+                })?,
+                row.get::<_, Option<String>>(5)?,
+                u64::try_from(generation).map_err(|_| {
+                    stored_integrity_error(
+                        6,
+                        Type::Integer,
+                        format!("negative usage_event.pricing_generation {generation}"),
+                    )
+                })?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+                crate::media::read_facts(row, 9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+            ))
+        },
+    )
+    .optional()?
+    .ok_or(PricingError::Refused(PricingRefusal::NotFound))?;
 
     if corrected_basis == Some(event.4) {
         // A correction that changes nothing is refused rather than recorded.
@@ -1155,36 +1157,75 @@ pub fn dequeue_if_fully_headed(conn: &Connection, event_id: &str) -> rusqlite::R
     )
 }
 
-/// Up to `limit` queued event ids after `after`, in event-id order, plus the
-/// number of SQLite virtual-machine steps the lookup took.
+/// One call waiting in the pricing queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEvent {
+    /// The call's place in the queue. Keys grow in the order calls were
+    /// recorded.
+    pub event_key: i64,
+    pub event_id: String,
+}
+
+/// A stretch of the pricing queue to read, and the direction to read it in.
+/// The bound itself is not part of the stretch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingRun {
+    /// Calls with a higher key, the oldest of them first.
+    After(i64),
+    /// Calls with a lower key, the newest of them first.
+    Before(i64),
+}
+
+// Each text walks the queue's primary key from the bound and stops at the
+// limit. CROSS JOIN keeps the queue as the outer table, so `usage_event` is
+// read only by key and only for the rows returned.
+const PENDING_AFTER_SQL: &str = "SELECT pending.event_key,event.event_id
+     FROM pricing_pending pending
+     CROSS JOIN usage_event event ON event.event_key=pending.event_key
+     WHERE pending.event_key > ?1
+     ORDER BY pending.event_key
+     LIMIT ?2";
+const PENDING_BEFORE_SQL: &str = "SELECT pending.event_key,event.event_id
+     FROM pricing_pending pending
+     CROSS JOIN usage_event event ON event.event_key=pending.event_key
+     WHERE pending.event_key < ?1
+     ORDER BY pending.event_key DESC
+     LIMIT ?2";
+
+/// Up to `limit` queued calls of `run`, in its order, plus the number of
+/// SQLite virtual-machine steps the lookup took.
 ///
-/// The step count lets a caller show that finding work costs what is queued,
-/// not what the ledger holds: it is SQLite's own counter for this statement,
-/// so it is deterministic where a timing would not be.
-pub fn pending_event_ids(
+/// The queue is read by event key, never by event id. An id is a hash, so
+/// ordering by it would sort the whole queue for every group of calls, and
+/// neighbours in that order lie on unrelated pages of the store. Calls recorded
+/// together have neighbouring keys and lie together.
+///
+/// The step count lets a caller show that finding work costs what is taken,
+/// not how much is queued or what the ledger holds: it is SQLite's own counter
+/// for this statement, so it is deterministic where a timing would not be.
+pub fn pending_events(
     conn: &Connection,
-    after: Option<&str>,
+    run: PendingRun,
     limit: usize,
-) -> rusqlite::Result<(Vec<String>, i64)> {
+) -> rusqlite::Result<(Vec<PendingEvent>, i64)> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    // An absent cursor starts before every id: the empty string sorts first
-    // and is compared with `>=` so an empty event id is not skipped.
-    let (comparison, cursor) = match after {
-        Some(after) => (">", after),
-        None => (">=", ""),
+    let (sql, bound) = match run {
+        PendingRun::After(key) => (PENDING_AFTER_SQL, key),
+        PendingRun::Before(key) => (PENDING_BEFORE_SQL, key),
     };
-    let mut statement = conn.prepare(&format!(
-        "SELECT event.event_id FROM pricing_pending
-         CROSS JOIN usage_event event ON event.event_key=pricing_pending.event_key
-         WHERE event.event_id {comparison} ?1
-         ORDER BY event.event_id
-         LIMIT ?2"
-    ))?;
-    let event_ids = statement
-        .query_map(params![cursor, limit], |row| row.get::<_, String>(0))?
+    let mut statement = conn.prepare_cached(sql)?;
+    // A cached statement keeps counting where its last use stopped.
+    statement.reset_status(rusqlite::StatementStatus::VmStep);
+    let events = statement
+        .query_map(params![bound, limit], |row| {
+            Ok(PendingEvent {
+                event_key: row.get(0)?,
+                event_id: row.get(1)?,
+            })
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let steps = i64::from(statement.get_status(rusqlite::StatementStatus::VmStep));
-    Ok((event_ids, steps))
+    Ok((events, steps))
 }
 
 /// The id of the event `chunk` events after `after` (or after the start when
@@ -2323,7 +2364,40 @@ mod tests {
             Err(PricingError::Refused(PricingRefusal::Malformed))
         ));
         tx.commit().unwrap();
-        assert_eq!(pending_event_ids(&conn, None, 10).unwrap().0.len(), 2);
+        assert_eq!(
+            pending_events(&conn, PendingRun::After(0), 10)
+                .unwrap()
+                .0
+                .len(),
+            2
+        );
+    }
+
+    /// Both selections seek in the queue's key and stop at the limit. A sort, or
+    /// a scan of the queue or of the ledger, would make every group cost what
+    /// is queued or recorded.
+    #[test]
+    fn selecting_pending_events_seeks_in_the_queue_and_never_sorts() {
+        let conn = conn();
+        for (sql, bound) in [
+            (PENDING_AFTER_SQL, "event_key>?"),
+            (PENDING_BEFORE_SQL, "event_key<?"),
+        ] {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([1, 100], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                plan,
+                [
+                    format!("SEARCH pending USING PRIMARY KEY ({bound})"),
+                    "SEARCH event USING INTEGER PRIMARY KEY (rowid=?)".to_string(),
+                ]
+            );
+        }
     }
 
     #[test]

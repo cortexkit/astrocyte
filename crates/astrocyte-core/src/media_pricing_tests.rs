@@ -206,7 +206,10 @@ fn observed_only_media_ingest_does_not_queue_pricing() {
         "observed",
         Some("api_key"),
     );
-    assert!(pending_event_ids(&conn, None, 10).unwrap().0.is_empty());
+    assert!(pending_events(&conn, PendingRun::After(0), 10)
+        .unwrap()
+        .0
+        .is_empty());
     assert_eq!(
         conn.query_row(
             "SELECT COUNT(*) FROM measurement WHERE kind='observed'",
@@ -237,7 +240,10 @@ fn observed_only_media_reconciliation_does_not_queue_pricing() {
         0
     );
     tx.commit().unwrap();
-    assert!(pending_event_ids(&conn, None, 10).unwrap().0.is_empty());
+    assert!(pending_events(&conn, PendingRun::After(0), 10)
+        .unwrap()
+        .0
+        .is_empty());
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Bounded pricing walks and coverage backfills live here so their transaction rules stay together.
 
 use super::*;
-use astrocyte_core::pricing::ScheduledEra;
+use astrocyte_core::pricing::{pending_events, PendingEvent, PendingRun, ScheduledEra};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// How many events that already carry an uncovered charge head one pass may
@@ -122,16 +122,17 @@ impl PricingBudget {
 
 /// The pricing queue walk, carried across refresher ticks.
 ///
-/// The walk reads the queue in event-id order and resumes each tick after
-/// the last event it reached, wrapping to the start once it reaches the end.
-/// Starting every tick from the beginning instead would let a run of events
-/// that keep failing at the head of the queue use up every tick's budget, so
-/// the events behind them would never be priced.
+/// The walk takes calls recorded since its last look first, then reads the
+/// backlog from the newest call to the oldest; see [`QueuePositions`]. Each
+/// tick resumes where the last one stopped, and the backlog starts again from
+/// the newest call once its end is reached. Starting every tick from the
+/// newest call instead would let a run of events that keep failing there use
+/// up every tick's budget, so the events behind them would never be priced.
 #[derive(Debug)]
 pub(crate) struct PricingWalk {
     budget: PricingBudget,
-    /// Last queued event id the walk reached; `None` starts at the beginning.
-    after: Option<String>,
+    /// Where the walk stands in the queue.
+    queue: QueuePositions,
     /// A budget stop was logged and the queue has not yet been walked to its
     /// end since, so the log says once when a backlog starts and once when it
     /// is caught up rather than on every tick in between.
@@ -152,6 +153,86 @@ pub(crate) struct PricingWalk {
     /// The last pass ended at one of its limits and got something done, so
     /// another pass now would get further.
     more: bool,
+}
+
+/// Where the walk stands in the pricing queue.
+///
+/// The queue is ordered by event key, the order in which calls were recorded.
+/// The calls the walk has not tried since it last started from the newest call
+/// lie on two sides: above `newest_seen` are calls recorded since the walk
+/// last looked, and under `below` is the rest of the backlog. A group takes
+/// from the upper side first, oldest call first, so that today's spending and
+/// the limits on it do not wait behind a long history, and fills up from the
+/// lower side, newest call first.
+///
+/// Between the two lie calls already tried, which are still queued only if
+/// they failed, and older calls that a repair put back in the queue. Both get
+/// their turn when the backlog has been read to its end and starts again.
+///
+/// The positions are kept in memory only. After a restart the walk starts from
+/// the newest queued call, and what was priced has left the queue.
+#[derive(Debug)]
+struct QueuePositions {
+    /// The highest event key tried so far; `None` until a call was tried.
+    newest_seen: Option<i64>,
+    /// The backlog goes on with the calls whose key is lower than this one.
+    /// Never more than one above `newest_seen` once that is known, so the two
+    /// sides do not overlap.
+    below: i64,
+}
+
+impl Default for QueuePositions {
+    /// Everything queued is backlog, read from the newest call down.
+    fn default() -> Self {
+        Self {
+            newest_seen: None,
+            below: i64::MAX,
+        }
+    }
+}
+
+impl QueuePositions {
+    /// The next calls to try, at most `wanted`, and the SQLite steps it took
+    /// to find them. Fewer than `wanted` means that the backlog ends with them.
+    /// Selecting moves nothing: only a call that was tried is passed, with
+    /// [`Self::move_past`].
+    fn next_group(
+        &self,
+        conn: &rusqlite::Connection,
+        wanted: usize,
+    ) -> rusqlite::Result<(Vec<PendingEvent>, i64)> {
+        let (mut group, mut steps) = match self.newest_seen {
+            Some(newest) => pending_events(conn, PendingRun::After(newest), wanted)?,
+            None => (Vec::new(), 0),
+        };
+        if group.len() < wanted {
+            let (backlog, backlog_steps) =
+                pending_events(conn, PendingRun::Before(self.below), wanted - group.len())?;
+            group.extend(backlog);
+            steps += backlog_steps;
+        }
+        Ok((group, steps))
+    }
+
+    /// Pass one call of the group, in the group's order. Its key says which
+    /// side it came from.
+    fn move_past(&mut self, event_key: i64) {
+        match self.newest_seen {
+            Some(newest) if event_key > newest => self.newest_seen = Some(event_key),
+            _ => {
+                self.newest_seen.get_or_insert(event_key);
+                self.below = event_key;
+            }
+        }
+    }
+
+    /// Start the backlog again from the newest call seen, so that calls that
+    /// failed or were put back get their next turn.
+    fn restart_backlog(&mut self) {
+        self.below = self
+            .newest_seen
+            .map_or(i64::MAX, |newest| newest.saturating_add(1));
+    }
 }
 
 #[derive(Debug, Default)]
@@ -202,7 +283,7 @@ impl PricingWalk {
     pub(crate) fn new(budget: PricingBudget) -> Self {
         Self {
             budget,
-            after: None,
+            queue: QueuePositions::default(),
             backlog_logged: false,
             backfill: BackfillSweep::default(),
             backfill_first_next: false,
@@ -312,7 +393,7 @@ pub(crate) struct PricingPass {
     /// Whether the coverage backfill query ran. A drained backfill returns
     /// nothing either way, so its result cannot say whether it was skipped.
     pub(crate) backfill_queried: bool,
-    /// SQLite virtual-machine steps spent reading the pending queue.
+    /// SQLite virtual-machine steps spent selecting groups from the queue.
     pub(crate) queue_selection_steps: i64,
     /// SQLite VM steps spent selecting the coverage backfill page.
     pub(crate) backfill_selection_steps: i64,
@@ -651,9 +732,9 @@ fn run_pricing_walk_with_clock(
         && !stop.load(Ordering::Relaxed)
         && seed_time_band_catch_up(state, walk, &mut pass, &mut failures);
 
-    // Keyset pagination: each group starts after the last id of the one
-    // before, so an event that stays queued because it failed is not read
-    // again in this pass and cannot hold the pass on one group.
+    // Each group starts where the one before it ended, so an event that stays
+    // queued because it failed is not read again in this pass and cannot hold
+    // the pass on one group.
     let tick_started = now();
     let deadline = tick_started.checked_add(budget.tick_time);
     let mut scheduled_eras = BTreeSet::new();
@@ -703,11 +784,12 @@ fn run_pricing_walk_with_clock(
             break;
         }
         let wanted = group_events.min(remaining);
-        let (mut group, steps) = match state.with_conn(|conn| {
-            astrocyte_core::pricing::pending_event_ids(conn, walk.after.as_deref(), wanted)
+        let (selected, steps) = match state.with_conn(|conn| {
+            walk.queue
+                .next_group(conn, wanted)
                 .map_err(|error| format!("read pricing queue: {error}"))
         }) {
-            Ok(group) => group,
+            Ok(selected) => selected,
             Err(error) => {
                 failures.push(error);
                 walk.remember_scheduled_eras(scheduled_eras);
@@ -715,10 +797,12 @@ fn run_pricing_walk_with_clock(
             }
         };
         pass.queue_selection_steps += steps;
-        let selected = group.len();
-        let selected_last = group.last().cloned();
-        let complete = selected < wanted;
-        group.retain(|event_id| !attempted.contains(event_id));
+        let complete = selected.len() < wanted;
+        let mut group: Vec<String> = selected
+            .iter()
+            .filter(|event| !attempted.contains(&event.event_id))
+            .map(|event| event.event_id.clone())
+            .collect();
         let group_started = now();
         let Some(PricedGroup {
             attempted: processed,
@@ -726,7 +810,7 @@ fn run_pricing_walk_with_clock(
             ..
         }) = price_group(&group)
         else {
-            // The cursor stays before this group, so the next pass starts
+            // The positions stay before this group, so the next pass starts
             // with it.
             walk.remember_scheduled_eras(scheduled_eras);
             return walk.finish(pass, failures);
@@ -741,24 +825,29 @@ fn run_pricing_walk_with_clock(
                 }
             }
         }
-        if processed < group.len() {
-            group.truncate(processed);
-            if let Some(last) = group.last() {
-                walk.after = Some(last.clone());
-            }
-            attempted.extend(group);
+        // Tried events are always a prefix of the group. The positions stop at
+        // the first untried one, whichever side of the queue it came from, so
+        // that the next pass starts with it.
+        let first_untried = group.get(processed);
+        for event in selected
+            .iter()
+            .take_while(|event| Some(&event.event_id) != first_untried)
+        {
+            walk.queue.move_past(event.event_key);
+        }
+        let interrupted = first_untried.is_some();
+        group.truncate(processed);
+        attempted.extend(group);
+        if interrupted {
             pass.paused = true;
             break;
         }
-        taken += selected;
+        taken += selected.len();
         if complete {
-            walk.after = None;
+            walk.queue.restart_backlog();
             reached_end = true;
-            attempted.extend(group);
             break;
         }
-        walk.after = selected_last;
-        attempted.extend(group);
         slowest_group = slowest_group.max(now().duration_since(group_started));
         // Start another group only if one as slow as the slowest seen this
         // tick would still finish inside the budget.
@@ -1011,6 +1100,10 @@ fn run_coverage_backfill(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pricing_queue_tests.rs"]
+mod queue_tests;
 
 // The backfill and timestamp fixtures in these tests stay within i64.
 #[allow(clippy::cast_possible_wrap)]
@@ -2095,13 +2188,14 @@ pub(super) mod tests {
     fn pricing_makes_progress_across_two_slow_successful_history_checks() {
         let state = test_state();
         let fake = CatalogWithHistoryBoundary::install(&state);
-        seed_account_event(&state, "a-old", 400, "metered_api", "claude");
+        // Recorded last, so it is tried first.
         seed_account_event(&state, "b-current", 600, "metered_api", "claude");
+        seed_account_event(&state, "a-old", 400, "metered_api", "claude");
         assert_eq!(queued_event_ids(&state), ["a-old", "b-current"]);
         let mut walk = PricingWalk::new(PricingBudget::PER_TICK);
         let origin = std::time::Instant::now();
         let mut commits = Vec::new();
-        let mut cursors = Vec::new();
+        let mut positions = Vec::new();
 
         for tick in 0..2 {
             let started = origin + Duration::from_secs(tick * 10);
@@ -2116,13 +2210,13 @@ pub(super) mod tests {
             let pass =
                 run_pricing_walk_with_clock(&state, 1_000, &NEVER_STOP, &mut walk, &now).unwrap();
             commits.push(pass.priced);
-            cursors.push(walk.after.clone());
+            positions.push(format!("{:?}", walk.queue));
         }
 
         let queued = queued_event_ids(&state);
         assert!(
             queued.len() < 2,
-            "expected at least one queued event to resolve; queue={queued:?}, commits={commits:?}, cursors={cursors:?}, status calls={}, dated calls={}",
+            "expected at least one queued event to resolve; queue={queued:?}, commits={commits:?}, positions={positions:?}, status calls={}, dated calls={}",
             fake.status_calls.load(Ordering::SeqCst),
             fake.rates.calls.load(Ordering::SeqCst)
         );
@@ -2135,8 +2229,9 @@ pub(super) mod tests {
         let state = test_state();
         let fake = CatalogWithHistoryBoundary::install(&state);
         let catalog = state.catalog_client().unwrap();
-        seed_account_event(&state, "a-old", 400, "metered_api", "claude");
+        // Recorded last, so it is tried first.
         seed_account_event(&state, "b-current", 600, "metered_api", "claude");
+        seed_account_event(&state, "a-old", 400, "metered_api", "claude");
         assert_eq!(queued_event_ids(&state), ["a-old", "b-current"]);
         let mut walk = PricingWalk::new(PricingBudget::PER_TICK);
         let poll_interval = Duration::from_secs(180);
@@ -2354,7 +2449,11 @@ pub(super) mod tests {
     fn events_that_moved_before_their_group_commits_are_refused_and_the_rest_commit() {
         let state = test_state();
         let instant = 1_800_000_000_000;
-        seed_account_event(&state, "ev-a", instant, "metered_api", "claude");
+        // The newest call is tried first, so ev-e, recorded first, is resolved
+        // after all the others.
+        seed_account_event(&state, "ev-e", instant + 4_000, "metered_api", "claude");
+        seed_account_event(&state, "ev-d", instant + 3_000, "metered_api", "claude");
+        seed_account_event(&state, "ev-c", instant + 2_000, "metered_api", "claude");
         seed_account_event(
             &state,
             "ev-b",
@@ -2362,9 +2461,7 @@ pub(super) mod tests {
             "subscription_included",
             "claude",
         );
-        seed_account_event(&state, "ev-c", instant + 2_000, "metered_api", "claude");
-        seed_account_event(&state, "ev-d", instant + 3_000, "metered_api", "claude");
-        seed_account_event(&state, "ev-e", instant + 4_000, "metered_api", "claude");
+        seed_account_event(&state, "ev-a", instant, "metered_api", "claude");
         let operator = state.clone();
         let peer = ActsDuringLookup::new(instant + 4_000, move || {
             declare_plan(&operator, 1_700_000_000_000);
@@ -2454,7 +2551,8 @@ pub(super) mod tests {
         }
         let elapsed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let lookup_elapsed = elapsed.clone();
-        let peer = ActsDuringLookup::new(instant, move || {
+        // The backlog is read from the newest call down, so ev-c comes first.
+        let peer = ActsDuringLookup::new(instant + 2, move || {
             lookup_elapsed.store(200, Ordering::SeqCst);
         });
         let origin = std::time::Instant::now();
@@ -2477,10 +2575,10 @@ pub(super) mod tests {
             "no catalog call may start after the budget expires"
         );
         assert!(pass.paused);
-        assert_eq!(queued_event_ids(&state), vec!["ev-b", "ev-c"]);
-        assert_eq!(walk.after.as_deref(), Some("ev-a"));
+        assert_eq!(queued_event_ids(&state), vec!["ev-a", "ev-b"]);
+        assert_eq!(walk.queue.below, 3, "ev-c is the third call recorded");
         assert_eq!(
-            charge_rows_by_origin(&state, "ev-a"),
+            charge_rows_by_origin(&state, "ev-c"),
             vec![("pricing_pass".to_string(), 1)]
         );
 
@@ -2518,7 +2616,8 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(price_unpriced_events(&state, 1, &NEVER_STOP).unwrap(), 1);
         declare_plan(&state, instant - 1);
-        for (event_id, at) in [("metered-a", instant + 1), ("metered-b", instant + 2)] {
+        // metered-a is recorded last, so it is tried first.
+        for (event_id, at) in [("metered-b", instant + 2), ("metered-a", instant + 1)] {
             seed_account_event(&state, event_id, at, "metered_api", "claude");
         }
         let elapsed = Arc::new(std::sync::atomic::AtomicU64::new(0));
