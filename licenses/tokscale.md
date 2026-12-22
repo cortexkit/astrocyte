@@ -41,7 +41,7 @@ approach of tokscale's Codex incremental cache (`codex_prefix_matches` in
 code.
 
 The full upstream license is in
-[crates/astrocyte-readers/LICENSE-tokscale](crates/astrocyte-readers/LICENSE-tokscale),
+[crates/astrocyte-readers/LICENSE-tokscale](../crates/astrocyte-readers/LICENSE-tokscale),
 which the file headers reference by relative path:
 
 ```text
