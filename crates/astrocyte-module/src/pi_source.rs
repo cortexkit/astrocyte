@@ -1,6 +1,6 @@
 //! Pi's on-disk session producer and `UnifiedMessage` ingest mapping.
 
-use super::harness_drain::{DrainMode, ResumeCache};
+use super::harness_drain::{read_error_reason, Coverage, DrainMode, ResumeCache};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(test, feature = "test-support"))]
@@ -93,6 +93,9 @@ pub(crate) struct PiDrainOutcome {
     pub exact_redeliveries: usize,
     pub quarantined_redeliveries: usize,
     pub conflicting_copies: HashSet<PathBuf>,
+    /// One reason per session file that could not be read. The other files were
+    /// still recorded, and the next pass tries these again.
+    pub read_errors: Vec<String>,
     /// Bytes this drain fed to SHA-256 while reading session files. A
     /// steady-state drain is O(window + appended) per grown file, never
     /// O(file); tests assert that bound here instead of measuring wall time.
@@ -466,10 +469,10 @@ impl PiSource {
                 .map_err(|error| format!("read Pi session root {}: {error}", root.display()))?;
             // The fast lane only follows files that grow and writes once, so it
             // needs no order between files and opens none to find one.
-            let files = if pass.is_some() {
+            let (files, unreadable) = if pass.is_some() {
                 rank_order(files, &mut cache.ranks, stop)?
             } else {
-                files
+                (files, HashMap::new())
             };
             // A fast drain between two drains of one full pass is a pass of its
             // own, so the full pass keeps the number it started with.
@@ -489,6 +492,7 @@ impl PiSource {
                 occurred_window,
                 stop,
                 mode,
+                unreadable,
                 pass: number,
             };
             read_in_batches(&mut reader, pass, &files, stop)
@@ -539,12 +543,17 @@ impl crate::refresher::harness_drain::HarnessSource for PiSource {
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
         let outcome = self.drain(state, recorded_at_ms, stop)?;
-        Ok((outcome.quarantined_redeliveries > 0).then(|| {
+        let quarantined = (outcome.quarantined_redeliveries > 0).then(|| {
             format!(
                 "{} Pi deliveries were quarantined",
                 outcome.quarantined_redeliveries
             )
-        }))
+        });
+        let problems: Vec<_> = read_error_reason(&outcome.read_errors)
+            .into_iter()
+            .chain(quarantined)
+            .collect();
+        Ok((!problems.is_empty()).then(|| problems.join("; ")))
     }
 }
 
@@ -556,12 +565,18 @@ impl crate::refresher::harness_drain::HarnessSource for PiSource {
 /// one, so a batch can be saved without knowing the files after it. Files of
 /// equal rank keep their path order. A file without a header holds no records
 /// yet and goes last.
+///
+/// A file whose header can't be read comes first and is only reported, with the
+/// reason returned beside the list: it has no known place in the order, so it
+/// must not be read in this pass even if it becomes readable meanwhile. A call it
+/// shares with a readable file goes to that file.
 fn rank_order(
     files: Vec<PathBuf>,
     ranks: &mut HashMap<PathBuf, Arc<SessionRank>>,
     stop: &AtomicBool,
-) -> Result<Vec<PathBuf>, SourceDrainError> {
+) -> Result<(Vec<PathBuf>, HashMap<PathBuf, String>), SourceDrainError> {
     let mut ranked = Vec::with_capacity(files.len());
+    let mut unreadable = HashMap::new();
     for path in files {
         if stop.load(Ordering::Relaxed) {
             return Err(SourceDrainError::Stopped);
@@ -569,8 +584,14 @@ fn rank_order(
         let rank = match ranks.get(&path) {
             Some(rank) => Some(Arc::clone(rank)),
             None => {
-                let origin = read_pi_session_origin(&path)
-                    .map_err(|error| format!("open Pi session file {}: {error}", path.display()))?;
+                let origin = match read_pi_session_origin(&path) {
+                    Ok(origin) => origin,
+                    Err(error) => {
+                        let reason = format!("open Pi session file {}: {error}", path.display());
+                        unreadable.insert(path, reason);
+                        continue;
+                    }
+                };
                 origin.map(|origin| {
                     let rank = Arc::new(SessionRank {
                         header_timestamp_ms: header_time(origin.timestamp.as_deref()),
@@ -587,7 +608,10 @@ fn rank_order(
         ranked.push((rank.is_none(), rank, path));
     }
     ranked.sort();
-    Ok(ranked.into_iter().map(|(_, _, path)| path).collect())
+    let mut order: Vec<PathBuf> = unreadable.keys().cloned().collect();
+    order.sort();
+    order.extend(ranked.into_iter().map(|(_, _, path)| path));
+    Ok((order, unreadable))
 }
 
 struct PiFiles<'a> {
@@ -598,6 +622,8 @@ struct PiFiles<'a> {
     occurred_window: Option<(i64, i64)>,
     stop: &'a AtomicBool,
     mode: DrainMode,
+    /// Files whose header could not be read when the pass was put in order.
+    unreadable: HashMap<PathBuf, String>,
     pass: u32,
 }
 
@@ -622,6 +648,19 @@ impl PiFiles<'_> {
     }
 }
 
+/// Report a file that can't be read now. What was known about it stands, so it
+/// is read from there once it is readable again.
+fn report_unreadable(path: &Path, reason: String, outcome: &mut PiDrainOutcome) {
+    let gone = matches!(
+        astrocyte_readers::read_io::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    // Pi can delete a session after the folder was listed.
+    if !gone {
+        outcome.read_errors.push(reason);
+    }
+}
+
 impl BatchReader for PiFiles<'_> {
     type Batch = PiBatch;
     type Outcome = PiDrainOutcome;
@@ -637,15 +676,60 @@ impl BatchReader for PiFiles<'_> {
         batch: &mut PiBatch,
         outcome: &mut PiDrainOutcome,
     ) -> Result<(), SourceDrainError> {
+        if let Some(reason) = self.unreadable.remove(path) {
+            report_unreadable(path, reason, outcome);
+            return Ok(());
+        }
         let resumable = self.resumable();
         let previous = PiFileState {
             resume: self.cache.files.resume.get(path).cloned(),
             prefix_verified_ms: self.cache.files.prefix_verified_ms.get(path).copied(),
             window: self.cache.files.windows.get(path).cloned(),
         };
-        let read = previous.read(path, self.recorded_at_ms, self.mode, resumable, || true)?;
+        let read = match previous.read(path, self.recorded_at_ms, self.mode, resumable, || true) {
+            Ok(read) => read,
+            Err(reason) => {
+                report_unreadable(path, reason, outcome);
+                return Ok(());
+            }
+        };
         let Some(parse) = read.parsed else {
             return Ok(());
+        };
+        if let Some(error) = parse.io_error {
+            let reason = format!("read Pi session file {}: {error}", path.display());
+            report_unreadable(path, reason, outcome);
+            return Ok(());
+        }
+        // The next drain re-hashes the bytes before this file's new resume
+        // offset before it resumes. A header-search result is cached only
+        // for lines before that offset, so it is never trusted for bytes
+        // that check does not cover; without a resume point nothing is
+        // cached.
+        let header_cacheable_to = resumable
+            .then(|| parse.resume.as_ref().map(PiResumePoint::offset))
+            .flatten();
+        // A header-search result from an earlier drain covers lines before
+        // the previous resume offset. It is trusted only when this file
+        // resumed, which means those bytes verified unchanged.
+        let previous_header_scan = parse
+            .resumed
+            .then(|| self.cache.header_scans.get(path).copied())
+            .flatten();
+        // The header is looked up only when there are records to rank, so
+        // a file that did not grow costs no read beyond the resume check. It
+        // comes before anything joins the batch: a file is read whole or not at
+        // all.
+        let header = if parse.messages.is_empty() {
+            None
+        } else {
+            match session_header_timestamp(path, previous_header_scan, header_cacheable_to) {
+                Ok(header) => Some(header),
+                Err(reason) => {
+                    report_unreadable(path, reason, outcome);
+                    return Ok(());
+                }
+            }
         };
         if resumable {
             batch.files.paths.push(path.to_path_buf());
@@ -668,21 +752,6 @@ impl BatchReader for PiFiles<'_> {
                     reason,
                 }
             }));
-        // The next drain re-hashes the bytes before this file's new resume
-        // offset before it resumes. A header-search result is cached only
-        // for lines before that offset, so it is never trusted for bytes
-        // that check does not cover; without a resume point nothing is
-        // cached.
-        let header_cacheable_to = resumable
-            .then(|| parse.resume.as_ref().map(PiResumePoint::offset))
-            .flatten();
-        // A header-search result from an earlier drain covers lines before
-        // the previous resume offset. It is trusted only when this file
-        // resumed, which means those bytes verified unchanged.
-        let previous_header_scan = parse
-            .resumed
-            .then(|| self.cache.header_scans.get(path).copied())
-            .flatten();
         if parse.resumed {
             outcome.files_resumed += 1;
         }
@@ -697,17 +766,14 @@ impl BatchReader for PiFiles<'_> {
         if resumable && !parse.resumed && parse.resume.is_some() && !read.has_unread_tail {
             batch.reread_files.push(path.to_path_buf());
         }
-        if parse.messages.is_empty() {
+        let Some(header) = header else {
             // The verified prefix only grew, so the earlier header-search
             // result still holds under the new resume point.
             if let (Some(scan), Some(_)) = (previous_header_scan, header_cacheable_to) {
                 batch.header_scans.insert(path.to_path_buf(), scan);
             }
             return Ok(());
-        }
-        // The header is looked up only when there are records to rank, so
-        // a file that did not grow costs no read beyond the resume check.
-        let header = session_header_timestamp(path, previous_header_scan, header_cacheable_to)?;
+        };
         outcome.header_scan_bytes += header.scanned_bytes;
         if let Some(scan) = header.scan {
             batch.header_scans.insert(path.to_path_buf(), scan);
@@ -792,7 +858,7 @@ impl BatchReader for PiFiles<'_> {
             &batch.set_aside,
             self.recorded_at_ms,
             self.mode.is_full(),
-            more_to_read,
+            Coverage::of(more_to_read, !outcome.read_errors.is_empty()),
             outcome,
             &|| self.stop.load(Ordering::Relaxed),
             waiting,
@@ -1268,7 +1334,7 @@ fn record_requests(
     set_aside: &[crate::refresher::SetAsideRecord],
     recorded_at_ms: i64,
     update_runtime: bool,
-    more_to_read: bool,
+    coverage: Coverage,
     outcome: &mut PiDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     payer_wait: &super::thalamus_payer_join::WaitQueue,
@@ -1290,7 +1356,7 @@ fn record_requests(
         set_aside,
         recorded_at_ms,
         update_runtime,
-        more_to_read,
+        coverage,
         outcome,
         stop_requested,
         payer_wait,
@@ -1321,15 +1387,15 @@ pub(crate) fn record_calls(
         set_aside,
         recorded_at_ms,
         update_runtime,
-        false,
+        Coverage::Complete,
         outcome,
         stop_requested,
         payer_wait,
     )
 }
 
-/// `record_calls` for one batch. `more_to_read` keeps the source pending until
-/// the batch that completes the pass.
+/// `record_calls` for one batch. `coverage` keeps the source pending until
+/// every file was read.
 #[expect(
     clippy::too_many_arguments,
     reason = "the transaction records the read and its proposed payer waits together"
@@ -1341,13 +1407,13 @@ fn record_calls_of_pass(
     set_aside: &[crate::refresher::SetAsideRecord],
     recorded_at_ms: i64,
     update_runtime: bool,
-    more_to_read: bool,
+    coverage: Coverage,
     outcome: &mut PiDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     payer_wait: &super::thalamus_payer_join::WaitQueue,
 ) -> Result<super::thalamus_payer_join::WaitQueue, SourceDrainError> {
     use crate::refresher::harness_drain::{
-        mark_current_in_tx, record_events_in_tx, record_set_aside_in_tx, RecordTally,
+        mark_progress_in_tx, record_events_in_tx, record_set_aside_in_tx, RecordTally,
     };
     let mut stopped = false;
     let mode = if update_runtime {
@@ -1443,15 +1509,14 @@ fn record_calls_of_pass(
             recorded_at_ms,
         )?);
         if update_runtime {
-            mark_current_in_tx(tx, source_key, "Pi", recorded_at_ms)?;
-            tx.execute(
-                "UPDATE source_runtime SET pending_unknown=?2 WHERE source_key=?1",
-                rusqlite::params![
-                    source_key,
-                    i64::from(more_to_read || !payer.next.is_empty())
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+            mark_progress_in_tx(tx, source_key, "Pi", recorded_at_ms, coverage)?;
+            if !payer.next.is_empty() {
+                tx.execute(
+                    "UPDATE source_runtime SET pending_unknown=1 WHERE source_key=?1",
+                    [source_key],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         Ok((
             (
@@ -1665,7 +1730,7 @@ fn drain_file_without_cache(
         &[],
         recorded_at_ms,
         false,
-        false,
+        Coverage::Complete,
         &mut outcome,
         &|| false,
         &super::thalamus_payer_join::WaitQueue::default(),
@@ -3517,7 +3582,7 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
             &[],
             100,
             false,
-            false,
+            Coverage::Complete,
             &mut PiDrainOutcome::default(),
             &|| {
                 asked.set(asked.get() + 1);

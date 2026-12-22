@@ -490,7 +490,8 @@ impl Interrupted<'_> {
         self.seen.restarted += 1;
     }
 
-    /// Drain until one pass is complete, or, if `blocked`, a few times.
+    /// Drain until one pass is complete. `blocked` says that some file can't be
+    /// read.
     fn finish_pass(&mut self, now: i64, blocked: bool) {
         let stop = Arc::new(AtomicBool::new(false));
         for attempt in 0.. {
@@ -528,13 +529,7 @@ impl Interrupted<'_> {
                     match accident {
                         0 => self.seen.failed += 1,
                         1 => self.seen.stopped += 1,
-                        _ => {
-                            assert!(blocked, "{:?}: only accidents may fail", self.kind);
-                            self.seen.unreadable += 1;
-                            if attempt > 5 {
-                                return;
-                            }
-                        }
+                        _ => panic!("{:?}: only accidents may fail", self.kind),
                     }
                 }
             }
@@ -599,9 +594,11 @@ fn batches_match_whole_passes(kind: Kind) {
                     for &index in &unreadable {
                         scenario.set_readable(index, false);
                     }
-                    // Pi refuses the whole pass while a file is unreadable.
-                    let _ = whole.drain_for_health(&whole_state, now, &never);
+                    let reason = whole.drain_for_health(&whole_state, now, &never).unwrap();
+                    // Gemini doesn't report a JSON document it can't open.
+                    assert!(reason.is_some() || kind == Kind::Gemini, "{kind:?}");
                     batched.finish_pass(now, true);
+                    batched.seen.unreadable += 1;
                     for index in unreadable {
                         scenario.set_readable(index, true);
                     }
@@ -634,9 +631,7 @@ fn batches_match_whole_passes(kind: Kind) {
         unreadable,
     } = seen;
     assert!(paused > 50 && failed > 10 && stopped > 10 && restarted > 10);
-    if kind == Kind::Pi {
-        assert!(cfg!(not(unix)) || unreadable > 0);
-    }
+    assert!(cfg!(not(unix)) || unreadable > 10, "{unreadable}");
     if !matches!(kind, Kind::Codex) {
         assert!(quarantined > 0, "{kind:?} scenarios hold no contradiction");
     }
@@ -796,7 +791,7 @@ fn a_failed_listing_leaves_no_unread_history() {
 #[test]
 fn an_unreadable_file_stays_reported_until_its_pass_ends() {
     use std::os::unix::fs::PermissionsExt;
-    for kind in [Kind::Claude, Kind::Codex, Kind::Omp, Kind::Kimi] {
+    for kind in [Kind::Pi, Kind::Claude, Kind::Codex, Kind::Omp, Kind::Kimi] {
         let temp = tempfile::tempdir().unwrap();
         let files = one_call_files(kind, temp.path(), 4);
         let set_mode = |mode| {
@@ -869,4 +864,78 @@ fn pi_reads_the_best_ranked_copy_first() {
         .unwrap();
     assert_eq!(owner, ("s-1".into(), "/b".into()));
     assert_eq!(count(&state, "SELECT COUNT(*) FROM rejected_delivery"), 0);
+}
+
+/// A Pi file that can't be opened hides only its own calls. A call it shares
+/// with a readable file belongs to that file, also after it can be read.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_pi_file_does_not_hold_back_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let mut files = one_call_files(Kind::Pi, temp.path(), 3);
+    // The first file has the best rank and shares its call with the last one.
+    let shared = files[0].lines[0].clone();
+    files[2].lines.push(shared);
+    files[2].save(Kind::Pi);
+    let set_mode = |mode| {
+        std::fs::set_permissions(&files[0].path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    for records in [1, usize::MAX] {
+        set_mode(0);
+        let state = test_state();
+        let never = AtomicBool::new(false);
+        let source = Kind::Pi.open(temp.path(), limits(records, Duration::MAX));
+        for now in [100, 200] {
+            let reason = source.drain_for_health(&state, now, &never).unwrap();
+            let reason = reason.expect("the file is reported");
+            assert!(reason.contains("project/a.jsonl"), "{reason}");
+            assert_eq!(events(&state), 3);
+            assert!(progress(&state, Kind::Pi).1);
+        }
+        set_mode(0o600);
+        assert_eq!(source.drain_for_health(&state, 300, &never).unwrap(), None);
+        assert_eq!(progress(&state, Kind::Pi), (Some(300), false));
+        assert_eq!(events(&state), 3);
+        let owner: String = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT session FROM usage_event WHERE producer_ref LIKE '%call-a'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(owner, "session-c");
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM rejected_delivery"), 0);
+    }
+}
+
+/// Pi deletes a session between the listing and the read.
+#[test]
+fn a_pi_file_that_disappears_is_not_an_error() {
+    for already_read in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let files = one_call_files(Kind::Pi, temp.path(), 3);
+        let state = test_state();
+        let never = AtomicBool::new(false);
+        let source = Kind::Pi.open(temp.path(), PIECES);
+        if already_read {
+            while events(&state) < 3 {
+                source.drain_for_health(&state, 100, &never).unwrap();
+            }
+        }
+        // Reading the first file deletes the second.
+        let gone = files[1].path.clone();
+        after_next_stat(move || std::fs::remove_file(gone).unwrap());
+        let source = if already_read {
+            source
+        } else {
+            Kind::Pi.open(temp.path(), BatchLimits::UNLIMITED)
+        };
+        assert_eq!(source.drain_for_health(&state, 200, &never).unwrap(), None);
+        assert_eq!(events(&state), if already_read { 3 } else { 2 });
+        assert_eq!(progress(&state, Kind::Pi), (Some(200), false));
+    }
 }

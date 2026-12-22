@@ -1182,6 +1182,9 @@ impl PiResumePoint {
 /// Result of one [`parse_pi_file_resumable`] call.
 #[derive(Debug, Default)]
 pub struct PiResumableParse {
+    /// Why the file could not be read to its end. What was read before that is
+    /// still returned.
+    pub io_error: Option<String>,
     pub set_aside: Vec<(u64, String)>,
     /// Records from the lines this call parsed. After a resume these are the
     /// appended records only; the consumed prefix is not parsed again.
@@ -1310,8 +1313,13 @@ pub fn parse_pi_file_resumable_with_restart(
 ) -> PiResumableParse {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
-    let Ok(mut file) = crate::read_io::open(path) else {
-        return PiResumableParse::default();
+    let unread = |error: std::io::Error| PiResumableParse {
+        io_error: Some(error.to_string()),
+        ..PiResumableParse::default()
+    };
+    let mut file = match crate::read_io::open(path) {
+        Ok(file) => file,
+        Err(error) => return unread(error),
     };
 
     let mut hasher = Sha256::new();
@@ -1357,8 +1365,8 @@ pub fn parse_pi_file_resumable_with_restart(
     let (start, mut state) = match resumed {
         Some(previous) => (previous.offset, previous.state.clone()),
         None => {
-            if file.seek(SeekFrom::Start(0)).is_err() {
-                return PiResumableParse::default();
+            if let Err(error) = file.seek(SeekFrom::Start(0)) {
+                return unread(error);
             }
             (0, PiParseState::default())
         }
@@ -1383,6 +1391,7 @@ pub fn parse_pi_file_resumable_with_restart(
     let mut read_bytes = 0_u64;
     let mut skipped_lines = 0_u64;
     let mut set_aside = Vec::new();
+    let mut io_error = None;
     let bom = "\u{feff}".as_bytes();
     loop {
         raw.clear();
@@ -1390,7 +1399,10 @@ pub fn parse_pi_file_resumable_with_restart(
             Ok(0) => break,
             Ok(_) => {}
             // Stop at the last complete line read; the next call resumes there.
-            Err(_) => break,
+            Err(error) => {
+                io_error = Some(error.to_string());
+                break;
+            }
         }
         read_bytes += raw.len() as u64;
         let terminated = raw.last() == Some(&b'\n');
@@ -1459,6 +1471,7 @@ pub fn parse_pi_file_resumable_with_restart(
                 // A rejected header discards the whole transcript, exactly as
                 // the full parser does; no resume point, so it is read again.
                 return PiResumableParse {
+                    io_error,
                     set_aside,
                     messages: Vec::new(),
                     resumed: resumed.is_some(),
@@ -1496,6 +1509,7 @@ pub fn parse_pi_file_resumable_with_restart(
         // unreadable. The messages already parsed remain valid; without a
         // resume point the next call reads the file in full.
         return PiResumableParse {
+            io_error: io_error.or(Some("read the end of the file".into())),
             set_aside,
             messages,
             resumed: resumed.is_some(),
@@ -1511,6 +1525,7 @@ pub fn parse_pi_file_resumable_with_restart(
         .and_then(|metadata| inode_of(&file, metadata));
 
     PiResumableParse {
+        io_error,
         set_aside,
         messages,
         resumed: resumed.is_some(),
