@@ -4,16 +4,17 @@ use astrocyte_core::budget_holds::{
     store::{BudgetCard, CardContext, MediaCharge},
     HoldOwner, MediaDetails, RequestTerms,
 };
-use cortexkit_role_budget::{
-    Covers, MediaPeriod, MediaRule as WireRule, MediaScope, VerdictRequest, MAX_NANOS,
-};
+use cortexkit_role_budget::{Covers, MediaPeriod, MediaRule as WireRule, MediaScope, MAX_NANOS};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subc_protocol::MachineId;
 
 use super::fleet::{MediaSpend, Spend as FleetSpend, WideSpend};
-use super::{admission::wire_amount, BudgetPeriods, Published, SharedState};
+use super::{
+    admission::{wire_amount, Ask},
+    BudgetPeriods, Published, SharedState,
+};
 use crate::config::{MediaAllowance, MediaRule, MediaRuleKind, MediaRuleMode, MediaRuleScope};
 
 pub(super) fn is_alfonso_card(card: &BudgetCard) -> bool {
@@ -34,11 +35,16 @@ pub(super) fn saved_card_media(
         return Ok(None);
     };
     let terms = &context.terms;
-    if terms.est_cost_nanos > MAX_NANOS
-        || terms
-            .max_cost_nanos
-            .is_some_and(|max| !(terms.est_cost_nanos..=MAX_NANOS).contains(&max))
-    {
+    let valid_cost = match terms.est_cost_nanos {
+        Some(estimate) => {
+            estimate <= MAX_NANOS
+                && terms
+                    .max_cost_nanos
+                    .is_none_or(|max| (estimate..=MAX_NANOS).contains(&max))
+        }
+        None => terms.media.is_none() && terms.max_cost_nanos.is_none(),
+    };
+    if !valid_cost {
         return Err("Saved budget card has an invalid request cost.");
     }
     // Ordinary cards may save request costs too, but only Fonso media cards save rule or crossing details.
@@ -56,8 +62,10 @@ pub(super) fn saved_card_media(
     }
 }
 
-pub(super) fn request_terms(request: &VerdictRequest) -> Option<RequestTerms> {
-    (request.media.is_some() || request.max_cost_nanos.is_some()).then(|| RequestTerms {
+pub(super) fn request_terms(request: &Ask) -> Option<RequestTerms> {
+    let keep =
+        request.media.is_some() || request.max_cost_nanos.is_some() || request.estimate.is_none();
+    keep.then(|| RequestTerms {
         media: request.media.as_ref().map(|media| MediaDetails {
             kind: media.kind.as_str().to_owned(),
             usage: media.media_use.as_str().to_owned(),
@@ -65,7 +73,7 @@ pub(super) fn request_terms(request: &VerdictRequest) -> Option<RequestTerms> {
             model: media.model.clone(),
             output: media.output.clone(),
         }),
-        est_cost_nanos: request.est_cost_nanos,
+        est_cost_nanos: request.estimate,
         max_cost_nanos: request.max_cost_nanos,
         workspace_id: None,
     })
@@ -73,14 +81,19 @@ pub(super) fn request_terms(request: &VerdictRequest) -> Option<RequestTerms> {
 
 /// A pre-media grant has no recorded media or maximum. Only media-aware retries
 /// pin the estimate; other senders retain the ordinary hold retry semantics.
+/// So an ordinary spender that has since lost the price gets its hold back, but
+/// a request first asked without a price can't gain one.
 pub(super) fn differing_terms(
     stored: Option<&RequestTerms>,
     retry: Option<&RequestTerms>,
-    stored_estimate: u64,
-    retry_estimate: u64,
+    stored_estimate: Option<u64>,
+    retry_estimate: Option<u64>,
 ) -> Option<&'static str> {
-    if stored.is_none() && retry.is_none() {
+    if stored.is_none() && (retry.is_none() || retry_estimate.is_none()) {
         return None;
+    }
+    if stored.is_some_and(RequestTerms::is_unpriced) && retry_estimate.is_some() {
+        return Some("est_cost_nanos");
     }
     if stored.and_then(|terms| terms.media.as_ref()) != retry.and_then(|terms| terms.media.as_ref())
     {

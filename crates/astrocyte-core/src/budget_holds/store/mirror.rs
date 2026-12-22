@@ -46,6 +46,18 @@ pub struct BudgetCard {
     pub filing_request: Option<CardFilingRequest>,
 }
 
+impl BudgetCard {
+    /// The amount the card asks for, or `None` when the price isn't known.
+    /// `estimated_nanos` can't say so: its column doesn't allow a null.
+    pub fn estimate(&self) -> Option<i64> {
+        let unpriced = self
+            .media_context
+            .as_ref()
+            .is_some_and(|context| context.terms.is_unpriced());
+        (!unpriced).then_some(self.estimated_nanos)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct CardFilingRequest {
     pub spender_module: String,

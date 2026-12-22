@@ -8,7 +8,7 @@ impl Published {
     pub(super) fn media_verdict(
         &mut self,
         settings: &SpendLimits,
-        mut request: VerdictRequest,
+        mut request: Ask,
         terms: RequestTerms,
         spender: &str,
         now: i64,
@@ -47,7 +47,7 @@ impl Published {
             .filter(|totals| Some(totals.periods) == periods);
         let ordinary = if let Some(first) = ordinary_limits
             .first()
-            .filter(|_| request.est_cost_nanos != 0)
+            .filter(|_| request.estimate != Some(0))
         {
             if settings.when_unreachable == WhenUnreachable::Stop && !self.fleet.synced(now) {
                 let spent = periods.map_or(0, |periods| {
@@ -109,14 +109,7 @@ impl Published {
             .get(&request.request_id)
             .copied()
             .unwrap_or_default()
-            .reservation_for(i128::from(
-                self.allowance_estimate(
-                    request.credential_id.as_deref(),
-                    request.est_cost_nanos,
-                    now,
-                )
-                .0,
-            ))
+            .reservation_for(i128::from(self.billed_estimate(&request, now).0))
             .map_err(internal)?;
         let mut crossed_media = Vec::new();
         for rule in matching
@@ -242,7 +235,7 @@ impl Published {
         &mut self,
         verdict: Verdict,
         periods: BudgetPeriods,
-        request: &VerdictRequest,
+        request: &Ask,
         spender: &str,
         owner: &HoldOwner,
         now: i64,

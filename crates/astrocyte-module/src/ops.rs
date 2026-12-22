@@ -14,8 +14,8 @@ pub mod share_read;
 pub use share_read::dispatch_share_read;
 
 use cortexkit_role_budget::{
-    validate_verdict_request, ReleaseReply, ReleaseRequest, WithdrawReply, WithdrawRequest,
-    MALFORMED, MAX_NANOS,
+    decode_verdict_ask, ReleaseReply, ReleaseRequest, WithdrawReply, WithdrawRequest, MALFORMED,
+    MAX_NANOS,
 };
 use cortexkit_role_llm_runner::watermark::{
     WatermarkReply, WatermarkRequest, NOT_A_READ_SOURCE, WATERMARK_GET,
@@ -253,7 +253,7 @@ fn operation_params_schema(name: &str) -> Value {
         OP_SHARE_READ => share_read::params_schema(),
         OP_CORRECTION_INGEST => correction_ingest_schema(),
         OP_VERDICT => closed_object(
-            &["request_id", "kind", "est_cost_nanos"],
+            &["request_id", "kind"],
             json!({
                 "request_id": request_id,
                 "kind": {"enum": ["model", "media", "search", "connector", "embedding"]},
@@ -1121,9 +1121,9 @@ fn op_verdict(
     spender_module: &str,
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
-    let outcome = validate_verdict_request(params)
+    let outcome = decode_verdict_ask(params)
         .map_err(|error| (error.code.to_owned(), error.field))
-        .and_then(|request| state.budget_verdict(request, spender_module, clock()))
+        .and_then(|ask| state.budget_verdict(ask, spender_module, clock()))
         .and_then(|verdict| {
             serde_json::to_value(verdict).map_err(|error| ("internal".into(), error.to_string()))
         });
@@ -2195,9 +2195,10 @@ mod tests {
 
         let state = test_state();
         let hold_only = json!({"hold_id":"example"});
+        // Without an estimate, a verdict can't name a hold, but a release must.
         assert_eq!(
             dispatch(&state, OP_VERDICT, hold_only.clone()),
-            Err(("malformed".into(), "request_id".into()))
+            Err(("malformed".into(), "hold_id".into()))
         );
         assert_eq!(
             dispatch(&state, OP_BUDGET_RELEASE, hold_only),
@@ -2303,7 +2304,8 @@ mod tests {
             sample(
                 OP_VERDICT,
                 vec![
-                    json!({"request_id":"minimal", "kind":"model", "est_cost_nanos":0}),
+                    json!({"request_id":"minimal", "kind":"model"}),
+                    json!({"request_id":"zero", "kind":"model", "est_cost_nanos":0}),
                     json!({"request_id":"x".repeat(128), "kind":"connector", "est_cost_nanos":MAX_NANOS,
                         "agent_id":"agent", "project_id":"project", "credential_id":"sign-in", "decision_id":"route", "hold_id":"hold"}),
                     json!({"request_id":"example-stack", "kind":"media", "est_cost_nanos":0,

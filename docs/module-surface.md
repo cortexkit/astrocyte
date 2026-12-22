@@ -104,7 +104,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 
 | Operation | Kind | Request fields (required unless marked `?`) |
 |---|---|---|
- | `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?` |
+ | `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?` |
 | `budget.release` | admission | `hold_id` |
 | `budget.withdraw` | admission | `request_id` |
  | `spend.limits.status` | read | none |
@@ -1851,7 +1851,8 @@ exceed the frame limit refuses `reply_too_large`.
 
 ### Spend limits
 
-Astrocyte advertises `budget/v1`, `budget-media/v1` and `budget-card-wait/v1`. Limits count current USD charges for
+Astrocyte advertises `budget/v1`, `budget-media/v1`, `budget-card-wait/v1` and
+`budget-unpriced/v1`. Limits count current USD charges for
 `metered_api` calls and counted reservations. Subscription-included calls do not
 count. Periods follow `spend_limits.time_zone` or, when unset, the computer's
 system time zone, including daylight saving.
@@ -1870,7 +1871,8 @@ member in `detail.field`.
 
 `budget.verdict` requires `request_id` (1–128 printable ASCII characters,
 excluding space, unique on the computer), `kind` (`model`, `media`, `search`,
-`connector` or `embedding`) and `est_cost_nanos`. Money on this surface is
+`connector` or `embedding`) and `est_cost_nanos`, which is left out only when the
+spender can't know the price (see [below](#requests-without-an-estimate)). Money on this surface is
 integer USD nanodollars, from 0 to 2^53 − 1. Optional strings are `agent_id`
 (from the spender's daemon route stamp, not its caller's request body),
 `project_id`, `credential_id` (the paying sign-in), `decision_id` (for
@@ -1908,6 +1910,35 @@ checked again on retry. Omit `card` to use the normal `at_limit` behavior.
 Any other value, or any `card` on a `kind: "media"` request, is refused as
 `malformed` with `detail.field` set to `card`. See the
 [served examples](../crates/astrocyte-module/test-vectors/budget-card-never-v1/README.md).
+
+<a id="requests-without-an-estimate"></a>
+A spender that can't know the price, for example while the model list is
+withdrawn, leaves `est_cost_nanos` out. The Spending Tracker never treats that as
+zero:
+
+- It checks every limit that applies as it stands. A limit is reached when its
+  counted amount (priced, held and estimated, on all computers) is at or above
+  its value. An earlier crossing event alone does not make it reached. A reached
+  limit answers as for a request with an estimate: `refuse`, or `pending` with a
+  card when `at_limit` is `card` and the request doesn't set `card: "never"`. The
+  refusals before the first totals and for `totals_unsynced` also apply.
+- Otherwise it answers `allow` with an open hold that reserves nothing, takes no
+  free allowance units and adds nothing to any total. With no applicable limit
+  it allows without a hold, as for a request with an estimate.
+- When usage for the hold is priced, that cost counts. Until then the cost of an
+  expired hold is unknown: see `unknown_cost_requests` under
+  [status](#status-events-and-watch).
+- `max_cost_nanos`, `hold_id` or `media` beside a missing estimate, and a `null`
+  estimate, are refused `malformed` with the member in `detail.field`.
+- Asking again with the same `request_id` returns the same hold or open card. Once
+  a hold or an active card exists, adding an estimate is refused `malformed` with
+  `detail.field` `est_cost_nanos`, also after a restart. After a `refuse` or an
+  `allow` without a hold, the request is checked fresh.
+- A spender that asked with an estimate and has since lost the price gets its
+  hold or card back unchanged when it repeats the request without one. A request
+  that named a maximum cost or media details must repeat them.
+
+See the [served examples](../crates/astrocyte-module/test-vectors/budget-unpriced-v1/README.md).
 
 `card_id` is the Spending Tracker's own ID and stays the same while the card
 is open. The Tracker files the card with Approvals after replying. A `pending`,
@@ -2002,7 +2033,9 @@ The scope is display data; it does not grant permission. The `prompt` and
 
 - An ordinary card has `scope.spend_kind: "limit"`, `limit` (the scope of
   the crossed limit), `agent_id` when known, and `project_id` or `credential_id`
-  for project or sign-in limits, respectively.
+  for project or sign-in limits, respectively. When the request has no estimate,
+  the prompt says "The price of this request isn't known." and a `Price` fact
+  reads `Not known`, in place of the amount it needs.
 - A media card has `scope.spend_kind: "media"`, no top-level `limit`, and
   `request_id` plus the available owner IDs. `scope.workspace_id` is present
   for any reason when the request's project placement resolved a workspace at
@@ -2068,7 +2101,13 @@ in `stop` mode.
 - `spend.limits.status` returns `status_revision`, `time_zone` (the IANA name in
   use), `at_limit` (`refuse` or `card`), `when_unreachable` (`keep_going` or
   `stop`), `synced_at_ms`, `computers`, `overall`, `alfonso_default`, `alfonso`,
-   `project`, `sign_in`, `media`, `unresolved_unmatched_metered_calls`, and `mirror_lag_ms`.
+   `project`, `sign_in`, `media`, `unresolved_unmatched_metered_calls`, `mirror_lag_ms`
+   and, only when it is above zero, `unknown_cost_requests`.
+   `unknown_cost_requests` is the number of requests on this computer, asked without an
+   estimate, whose hold expired this calendar month and whose cost still isn't known. A
+   request counts from its hold's expiry until metered usage reported for it is
+   priced, so the number can go down. A released hold counts only if usage was
+   reported and has no price yet. These requests are in no total.
    `media` is always present: it lists the rules, each as the media verdict's `rule`
    plus its settings `rule_id`, and is `[]` when no rules are configured. Allowance rows also include `priced_nanos`,
     `held_nanos`, `estimated_nanos` and `reached` for the fleet, and `by_computer`

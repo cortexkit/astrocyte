@@ -54,7 +54,9 @@ pub struct MediaDetails {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct RequestTerms {
     pub media: Option<MediaDetails>,
-    pub est_cost_nanos: u64,
+    /// `None` when the spender couldn't know the price. Its increment reserves
+    /// zero, so this is the only record that the cost is unknown, not free.
+    pub est_cost_nanos: Option<u64>,
     pub max_cost_nanos: Option<u64>,
     pub workspace_id: Option<String>,
 }
@@ -64,6 +66,10 @@ impl RequestTerms {
         self.media
             .as_ref()
             .and_then(|media| (media.usage == "alfonso").then_some(media.kind.as_str()))
+    }
+
+    pub fn is_unpriced(&self) -> bool {
+        self.est_cost_nanos.is_none()
     }
 }
 
@@ -103,7 +109,14 @@ impl Hold {
         self.terms(self.request_id())
     }
 
+    /// `None` for an unknown request, or one asked for without an estimate.
     pub fn original_estimate(&self, request_id: &str) -> Option<u64> {
+        if self
+            .terms(request_id)
+            .is_some_and(RequestTerms::is_unpriced)
+        {
+            return None;
+        }
         if let Some(grant) = self.allowance_grants.get(request_id) {
             return Some(grant.grant.original_estimate);
         }
@@ -388,6 +401,30 @@ impl HoldIndex {
                 .and_then(RequestTerms::alfonso_kind)
                 .is_some()
         })
+    }
+
+    /// Requests placed without an estimate whose hold ended in `month` and whose
+    /// cost is still unknown. A released hold counts only if usage was reported
+    /// for it, because its spender said it didn't spend.
+    pub fn unknown_cost_requests(
+        &self,
+        matched: &MatchedByRequest,
+        month: PeriodBounds,
+        now: i64,
+    ) -> usize {
+        self.holds
+            .values()
+            .filter(|hold| {
+                hold.placement_terms()
+                    .is_some_and(RequestTerms::is_unpriced)
+                    && !hold.is_open(now)
+                    && (month.start_ms..month.resets_at_ms).contains(&hold.deadline_ms())
+            })
+            .filter(|hold| match matched.get(&hold.request_id) {
+                Some(spend) => spend.earliest_unresolved_ms.is_some(),
+                None => !hold.is_released(),
+            })
+            .count()
     }
 
     pub fn remove(&mut self, request_id: &str) -> Option<Hold> {

@@ -8,14 +8,14 @@ use astrocyte_core::budget_holds::store::{
     BudgetCard, CardContext, CardFilingRequest, CardWaitWording, LimitKey,
 };
 use astrocyte_core::budget_holds::{HoldOwner, MediaDetails};
-use cortexkit_role_budget::{SpendLimit, Verdict, VerdictRequest};
+use cortexkit_role_budget::{SpendLimit, Verdict};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_client_rs::{CallError, RouteHandle, SubcConsumer};
 use subc_protocol::RouteTarget;
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::{now_ms, BudgetPeriods, SharedState};
+use super::{admission::Ask, now_ms, BudgetPeriods, SharedState};
 use crate::config::AtLimit;
 use crate::peer_exchange::{self, PeerAccess};
 
@@ -82,7 +82,7 @@ pub(super) fn finish_media_draft(card: &mut BudgetCard, context: CardContext) {
 }
 
 pub(super) fn new_card(
-    request: &VerdictRequest,
+    request: &Ask,
     owner: &HoldOwner,
     placement: String,
     key: LimitKey,
@@ -101,7 +101,7 @@ pub(super) fn new_card(
 }
 
 pub(super) fn draft(
-    request: &VerdictRequest,
+    request: &Ask,
     owner: &HoldOwner,
     placement: String,
     (key, counted): (LimitKey, u64),
@@ -122,7 +122,9 @@ pub(super) fn draft(
         hold_id: request.hold_id.clone(),
         limit: key,
         // The budget request decoder bounds both estimate and maximum at 2^53 - 1 nanos.
-        estimated_nanos: i64::try_from(request.est_cost_nanos)
+        // The column can't be null, so an unknown price is stored as zero here and
+        // as a missing estimate in the card's saved terms; read `BudgetCard::estimate`.
+        estimated_nanos: i64::try_from(request.estimate.unwrap_or_default())
             .expect("budget wire amounts fit in i64"),
         // The limit verdict's counted spend is bounded by the same budget/v1 wire maximum.
         counted_nanos: i64::try_from(counted).expect("budget wire amounts fit in i64"),
@@ -141,11 +143,7 @@ pub(super) fn draft(
     }
 }
 
-pub(super) fn record_filing_request(
-    card: &mut BudgetCard,
-    request: &VerdictRequest,
-    spender: &str,
-) {
+pub(super) fn record_filing_request(card: &mut BudgetCard, request: &Ask, spender: &str) {
     use cortexkit_role_budget::Kind;
     card.filing_request = Some(CardFilingRequest {
         spender_module: spender.into(),
@@ -183,13 +181,13 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     let media = super::media::saved_card_media(card)?;
     // The phone's approval list and its notification show only the prompt, so
     // the prompt itself says which limit was reached and how much more the
-    // spend needs. The tracker knows ids, not display names, and the apps
+    // spend needs, or that its price isn't known. The tracker knows ids, not display names, and the apps
     // draw facts as plain text, so the sentence and the facts stay in words
     // and the ids go in `scope`, which Cingulate serves to the apps unchanged
     // for them to turn into names. `scope` is display data only: Cingulate
     // grants nothing from it, and the card's subject stays this module.
     let limit = usd(card.limit.limit_nanos);
-    let more = usd(card.estimated_nanos);
+    let estimate = card.estimate().map(usd);
     let (adjective, limit_label, spent_label) = match card.limit.period_kind.as_str() {
         "day" => ("daily", "Daily limit", "Spent today"),
         _ => ("monthly", "Monthly limit", "Spent this month"),
@@ -213,10 +211,20 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         "sign_in" => scope["credential_id"] = json!(card.limit.scope_id),
         _ => {}
     }
+    let (need, need_fact) = match &estimate {
+        Some(more) => (
+            format!("This needs about {more} more."),
+            json!({"label": "This needs about", "value": more}),
+        ),
+        None => (
+            "The price of this request isn't known.".to_owned(),
+            json!({"label": "Price", "value": "Not known"}),
+        ),
+    };
     let facts = [
         json!({"label": limit_label, "value": limit}),
         json!({"label": spent_label, "value": usd(card.counted_nanos)}),
-        json!({"label": "This needs about", "value": more}),
+        need_fact,
     ];
     let action = card
         .filing_request
@@ -232,7 +240,7 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     let mut params = json!({
         "kind": "consent",
         "title": "Spending limit reached",
-        "prompt": format!("{reached} This needs about {more} more. {question}"),
+        "prompt": format!("{reached} {need} {question}"),
         "target": {"kind": "spend", "label": "Spending Tracker"},
         "facts": facts,
         "scope": scope,
@@ -254,7 +262,11 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         params["require_presence"] = json!(true);
     }
     if card.explain_no_answer {
-        params["no_answer"] = json!("The spend stays blocked while it exceeds the limit.");
+        params["no_answer"] = json!(if estimate.is_some() {
+            "The spend stays blocked while it exceeds the limit."
+        } else {
+            "The spend stays blocked while the limit is reached."
+        });
     }
     if let Some((context, media)) = media {
         describe_media(card, context, media, &mut params)?;
@@ -275,11 +287,15 @@ fn describe_media(
             .map(usd)
             .map_err(|_| "Saved media card has an invalid request cost.")
     };
-    let estimate = display(context.terms.est_cost_nanos)?;
+    let estimated_nanos = context
+        .terms
+        .est_cost_nanos
+        .ok_or("Saved media card has no request cost.")?;
+    let estimate = display(estimated_nanos)?;
     let maximum = context
         .terms
         .max_cost_nanos
-        .filter(|&nanos| nanos > context.terms.est_cost_nanos)
+        .filter(|&nanos| nanos > estimated_nanos)
         .map(display)
         .transpose()?;
     let reason = match &context.rule {

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use astrocyte_core::budget_totals::Scope;
@@ -49,6 +50,9 @@ pub(super) struct StatusBody {
     // with no media rules apart from one without media support.
     media: Vec<Value>,
     unresolved_unmatched_metered_calls: i64,
+    /// Left out at zero, so replies without such requests are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unknown_cost_requests: Option<NonZeroUsize>,
     mirror_lag_ms: i64,
 }
 
@@ -360,6 +364,11 @@ impl Published {
                 })
                 .collect::<Result<Vec<_>, _>>()?,
             unresolved_unmatched_metered_calls: self.unresolved_unmatched_metered_calls,
+            unknown_cost_requests: NonZeroUsize::new(self.ledger.holds.unknown_cost_requests(
+                &self.matched,
+                periods.month,
+                now,
+            )),
             mirror_lag_ms: self.ledger.mirror_lag_ms(now),
         };
         for key in scopes {

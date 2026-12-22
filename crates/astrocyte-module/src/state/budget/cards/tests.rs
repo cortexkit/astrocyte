@@ -194,7 +194,7 @@ fn media_approval_context(rule_id: Option<&str>, rule: Option<Value>) -> CardCon
     CardContext {
         terms: RequestTerms {
             media: None,
-            est_cost_nanos: 0,
+            est_cost_nanos: Some(0),
             max_cost_nanos: None,
             workspace_id: None,
         },

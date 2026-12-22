@@ -3,13 +3,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use astrocyte_core::budget_holds::{
     store::{BudgetCard, CardContext},
-    Hold, HoldOwner, Increment, RequestTerms, ReservationAmounts, ReservedSpend,
+    AllowanceGrant, Hold, HoldOwner, Increment, RequestTerms, ReservationAmounts, ReservedSpend,
 };
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use astrocyte_core::verdict::project_spend;
 use cortexkit_role_budget::{
-    is_wire_id, ApprovalCard, CardPolicy, Period, Scope as WireScope, SpendLimit, Verdict,
-    VerdictReply, VerdictRequest, MAX_NANOS,
+    is_wire_id, ApprovalCard, CardPolicy, Kind, MediaSpend, Period, Scope as WireScope, SpendLimit,
+    Verdict, VerdictAsk, VerdictReply, MAX_NANOS,
 };
 
 use super::{
@@ -33,13 +33,64 @@ fn internal(error: String) -> (String, String) {
     ("internal".to_owned(), error)
 }
 
+/// A decoded `budget.verdict`. `estimate` is `None` when the spender couldn't
+/// know the price; nothing may read that as zero, which means free.
+#[derive(Clone)]
+pub(super) struct Ask {
+    pub(super) request_id: String,
+    pub(super) kind: Kind,
+    pub(super) estimate: Option<u64>,
+    pub(super) max_cost_nanos: Option<u64>,
+    pub(super) agent_id: Option<String>,
+    pub(super) project_id: Option<String>,
+    pub(super) credential_id: Option<String>,
+    pub(super) hold_id: Option<String>,
+    pub(super) media: Option<MediaSpend>,
+    pub(super) card: Option<CardPolicy>,
+}
+
+impl TryFrom<VerdictAsk> for Ask {
+    type Error = (String, String);
+
+    fn try_from(ask: VerdictAsk) -> Result<Self, Self::Error> {
+        Ok(match ask {
+            VerdictAsk::Priced(request) => Self {
+                request_id: request.request_id,
+                kind: request.kind,
+                estimate: Some(request.est_cost_nanos),
+                max_cost_nanos: request.max_cost_nanos,
+                agent_id: request.agent_id,
+                project_id: request.project_id,
+                credential_id: request.credential_id,
+                hold_id: request.hold_id,
+                media: request.media,
+                card: request.card,
+            },
+            VerdictAsk::Unpriced(request) => Self {
+                request_id: request.request_id,
+                kind: request.kind,
+                estimate: None,
+                max_cost_nanos: None,
+                agent_id: request.agent_id,
+                project_id: request.project_id,
+                credential_id: request.credential_id,
+                hold_id: None,
+                media: None,
+                card: request.card,
+            },
+            _ => return Err(malformed("params")),
+        })
+    }
+}
+
 impl SharedState {
     pub(crate) fn budget_verdict(
         &self,
-        mut request: VerdictRequest,
+        ask: VerdictAsk,
         spender_module: &str,
         now: i64,
     ) -> Result<VerdictReply, (String, String)> {
+        let mut request = Ask::try_from(ask)?;
         let mut terms = media::request_terms(&request);
         if let Some(terms) = terms
             .as_mut()
@@ -76,9 +127,8 @@ impl SharedState {
             if let Some(field) = media::differing_terms(
                 hold.terms(&request.request_id),
                 terms.as_ref(),
-                hold.original_estimate(&request.request_id)
-                    .unwrap_or_default(),
-                request.est_cost_nanos,
+                hold.original_estimate(&request.request_id),
+                request.estimate,
             ) {
                 return Err(malformed(field));
             }
@@ -89,14 +139,15 @@ impl SharedState {
             if let Some(field) = media::differing_terms(
                 card.media_context.as_ref().map(|context| &context.terms),
                 terms.as_ref(),
-                u64::try_from(card.estimated_nanos).unwrap_or_default(),
-                request.est_cost_nanos,
+                card.estimate()
+                    .map(|nanos| u64::try_from(nanos).unwrap_or_default()),
+                request.estimate,
             ) {
                 return Err(malformed(field));
             }
         }
         if let Some(maximum) = terms.as_ref().and_then(|terms| terms.max_cost_nanos) {
-            request.est_cost_nanos = maximum;
+            request.estimate = Some(maximum);
         }
         let verdict = match terms {
             Some(terms) if terms.alfonso_kind().is_some() => {
@@ -146,8 +197,8 @@ impl Published {
     fn verdict(
         &mut self,
         settings: &SpendLimits,
-        mut request: VerdictRequest,
-        terms: Option<RequestTerms>,
+        mut request: Ask,
+        mut terms: Option<RequestTerms>,
         spender_module: &str,
         now: i64,
     ) -> Result<Verdict, String> {
@@ -158,16 +209,25 @@ impl Published {
                 self.ledger.abandon_card(card, now);
             }
         }
-        let retry_estimate = request.est_cost_nanos;
+        let retry_estimate = request.estimate;
         let existing = if let Some(card) = &active {
             request.hold_id.clone_from(&card.hold_id);
             request.credential_id.clone_from(&card.credential_id);
             request.agent_id.clone_from(&card.agent_id);
             request.project_id.clone_from(&card.project_id);
-            if retry_estimate != 0 {
-                request.est_cost_nanos =
-                    u64::try_from(card.estimated_nanos).map_err(|error| error.to_string())?;
+            if retry_estimate != Some(0) {
+                request.estimate = card
+                    .estimate()
+                    .map(u64::try_from)
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
             }
+            // The card's terms are the ones reviewed. A retry that no longer
+            // knows the price must not turn a priced approval into an unpriced one.
+            terms = card
+                .media_context
+                .as_ref()
+                .map(|context| context.terms.clone());
             self.ledger.holds.by_request(&card.hold_request_id)
         } else {
             request
@@ -204,7 +264,7 @@ impl Published {
 
         let hold_id = existing.map(|hold| hold.hold_id().to_owned());
         // Opening a hold without spending does not need current totals or approval.
-        if retry_estimate == 0 {
+        if retry_estimate == Some(0) {
             return self.grant_increment(request, owner, hold_id, active, terms, now);
         }
         if settings.when_unreachable == WhenUnreachable::Stop && !self.fleet.synced(now) {
@@ -253,15 +313,17 @@ impl Published {
             }
             // After a denial, a cheaper increment that now fits needs no exception.
             let fits = matching.is_some_and(|card| cards::refused(&card.state))
-                && retry_estimate < request.est_cost_nanos
+                && retry_estimate
+                    .zip(request.estimate)
+                    .is_some_and(|(retry, carded)| retry < carded)
                 && {
                     let mut cheaper = request.clone();
-                    cheaper.est_cost_nanos = retry_estimate;
+                    cheaper.estimate = retry_estimate;
                     self.crossings(totals, &limits, existing, &old_sign_ins, &cheaper, now)
                         .is_ok_and(|limits| limits.is_empty())
                 };
             if fits {
-                request.est_cost_nanos = retry_estimate;
+                request.estimate = retry_estimate;
             } else {
                 if matching.is_none() {
                     if let Some(card) = active.take() {
@@ -311,18 +373,14 @@ impl Published {
 
     fn grant_increment(
         &mut self,
-        request: VerdictRequest,
+        request: Ask,
         owner: HoldOwner,
         hold_id: Option<String>,
         active: Option<BudgetCard>,
         terms: Option<RequestTerms>,
         now: i64,
     ) -> Result<Verdict, String> {
-        let (billed, allowance) = self.allowance_estimate(
-            request.credential_id.as_deref(),
-            request.est_cost_nanos,
-            now,
-        );
+        let (billed, allowance) = self.billed_estimate(&request, now);
         let request_id = request.request_id;
         let increment = Increment {
             request_id: request_id.clone(),
@@ -351,13 +409,21 @@ impl Published {
         Ok(reply)
     }
 
+    /// What the request reserves: its billed estimate and any free units it
+    /// takes. An unknown price reserves nothing.
+    fn billed_estimate(&self, request: &Ask, now: i64) -> (u64, Option<AllowanceGrant>) {
+        request.estimate.map_or((0, None), |estimate| {
+            self.allowance_estimate(request.credential_id.as_deref(), estimate, now)
+        })
+    }
+
     fn crossings(
         &self,
         totals: &BudgetTotals,
         limits: &[ConfiguredLimit],
         existing: Option<&Hold>,
         old_sign_ins: &BTreeSet<&str>,
-        request: &VerdictRequest,
+        request: &Ask,
         now: i64,
     ) -> Result<Vec<SpendLimit>, SpendLimit> {
         let Some(first) = limits.first() else {
@@ -365,14 +431,7 @@ impl Published {
         };
         let match_key = existing.map_or(request.request_id.as_str(), Hold::request_id);
         let matched = self.matched.get(match_key).copied().unwrap_or_default();
-        let estimate = i128::from(
-            self.allowance_estimate(
-                request.credential_id.as_deref(),
-                request.est_cost_nanos,
-                now,
-            )
-            .0,
-        );
+        let estimate = i128::from(self.billed_estimate(request, now).0);
         let projection = || -> Option<_> {
             let reservations = self
                 .ledger
@@ -429,7 +488,13 @@ impl Published {
             let (Some(spent), Some(after)) = (spent_wire, after) else {
                 return Err(first.wire(periods, first_spent));
             };
-            if after > limit.nanos {
+            // Whether a request of unknown price crosses the limit can't be told,
+            // so it is stopped only once the limit is already reached.
+            let crosses = match request.estimate {
+                Some(_) => after > limit.nanos,
+                None => spent >= limit.nanos,
+            };
+            if crosses {
                 crossed.push(limit.wire(periods, spent));
             }
         }
