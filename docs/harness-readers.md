@@ -105,9 +105,9 @@ list. Three things could break that rule:
 - A copied-in session can carry old times. New rows inside the listed range drop
   the list.
 
-A changed first message, a replaced or shrunken file, and a listed row with an
-unexplained time drop it as well. The next page is then an ordinary one, which
-makes a new list. Only an ordinary page can end the pass, and only ordinary pages
+The list is also dropped if the first message changed, if the file was replaced or
+shrank, or if a listed row has a new update time that still lies inside the listed
+range. The next page is then an ordinary one, which makes a new list. Only an ordinary page can end the pass, and only ordinary pages
 collect rows without a usable update time. One gap remains, as in every reader
 with an update-time cursor: if the clock is set back during the pass, a change to
 a row that was already read can go unseen until the row changes again.
