@@ -1320,3 +1320,6 @@ fn runs_v2_overflow_delete_uses_indexed_foreign_key_checks() {
         );
     }
 }
+
+#[path = "publish_tests.rs"]
+mod publish_tests;

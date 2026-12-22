@@ -35,7 +35,7 @@ fn record(c: &mut Connection, i: u32, state: &str, time: Option<i64>) -> String 
     }
     id
 }
-fn charge(
+pub(crate) fn charge(
     c: &mut Connection,
     id: &str,
     state: &str,

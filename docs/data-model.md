@@ -1141,11 +1141,33 @@ rolled-back savepoint rolls back its dirty mark as well as its facts.
 `SummaryMaintenance` reads at most 5,000 events per source chunk in a short read
 snapshot. It keeps a fresh staged reduction across chunks only while the hour's
 revision remains unchanged. Publication takes the ordered writer transaction,
-checks the revision again, replaces all derived rows for that hour and removes
-the dirty key atomically. The persistent revision survives dirty-key removal,
-so a later write cannot be mistaken for the revision that a builder read
+checks the revision again, makes the hour's derived rows equal to the reduction
+and removes the dirty key atomically. The persistent revision survives dirty-key
+removal, so a later write cannot be mistaken for the revision that a builder read
 earlier. No stored money, count or quantity total is maintained by applying
 deltas to the previous summary.
+
+Publication writes only the rows that differ. The current hour is rebuilt about
+every 30 seconds, and one new call changes a handful of its hundreds of rows.
+SQLite writes whole pages, and run keys are spread at random through the
+`summary_run_key_time` index, so rewriting an unchanged hour would cost almost
+one page per row, once in the log and again at the checkpoint. `Table::publish`
+in `report/hourly/row_diff.rs` therefore reads the stored rows by their key,
+deletes the keys that are gone, inserts the new ones, and updates only the
+columns whose values changed. An update that named an unchanged indexed column
+would rewrite that index entry too.
+
+Every hourly and daily summary table goes through this helper: the summary,
+Runs, valuation and attribution cells, and the Runs day rows. Three rules follow
+from it:
+
+- A row whose key stays the same keeps its `cell_id` or rowid. A Runs cell that
+  still needs sparse details keeps its `runs_extra` group.
+- The stored rows are compared but never trusted. A damaged value or an extra row
+  is corrected by the next rebuild of its hour, so the daily audit described below
+  can still repair an hour by marking it dirty.
+- A new column must be added to its table's description, or it would never be
+  written. A test compares every description with the schema.
 
 The refresher runs this work after normal ingestion, pricing and pricing-queue
 reconciliation. Refresh and audit share a 1.5-second soft maintenance allowance:

@@ -2235,7 +2235,13 @@ mod tests {
         }
         tx.commit().unwrap();
     }
-    fn adjust(conn: &mut Connection, id: &str, currency: &str, nanos: i64, correction: &str) {
+    pub(in crate::report::hourly) fn adjust(
+        conn: &mut Connection,
+        id: &str,
+        currency: &str,
+        nanos: i64,
+        correction: &str,
+    ) {
         let tx = conn.transaction().unwrap();
         ingest::record_adjustment_in_tx(
             &tx,
@@ -2411,7 +2417,7 @@ mod tests {
     }
     // This oracle compares recorded summaries with the ledger. Additive list
     // value and fee allocation have their own served-path differential tests.
-    fn compare(conn: &Connection) {
+    pub(in crate::report::hourly) fn compare(conn: &Connection) {
         for timezone in [
             "UTC",
             "Europe/Madrid",
@@ -3324,7 +3330,7 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
     }
-    fn correct_basis(conn: &mut Connection, id: &str) {
+    pub(in crate::report::hourly) fn correct_basis(conn: &mut Connection, id: &str) {
         let plan = subscription::read_basis_correction(
             conn,
             &ingest::BasisCorrectRequest {

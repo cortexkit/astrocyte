@@ -1403,4 +1403,4 @@ fn stored_count(row: &rusqlite::Row<'_>, column: usize) -> Result<Option<u128>, 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

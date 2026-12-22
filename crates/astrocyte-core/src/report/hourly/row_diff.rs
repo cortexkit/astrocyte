@@ -171,3 +171,93 @@ fn compare(left: ValueRef<'_>, right: ValueRef<'_>) -> Ordering {
         _ => rank(left).cmp(&rank(right)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::hourly::{
+        atoms, attribution, runs_storage,
+        valuation::{
+            self,
+            execution::{cells, days},
+        },
+        CELLS, FREQUENCIES, MONEY, QUANTITIES,
+    };
+    use std::collections::BTreeSet;
+
+    /// A column left out of its table's description would never be updated.
+    #[test]
+    fn tables_name_every_column_and_seek_the_rows_they_own() {
+        let conn = crate::test_support::conn();
+        let tables = [
+            &CELLS,
+            &QUANTITIES,
+            &MONEY,
+            &FREQUENCIES,
+            &crate::runs::CELLS,
+            &atoms::CELLS,
+            &valuation::CELLS,
+            &attribution::CELLS,
+            &attribution::VALUATION_CELLS,
+            &cells::CELLS,
+            &days::DAYS,
+            &days::GLOBAL_HOURS,
+        ];
+        for table in tables.into_iter().chain(&runs_storage::DETAIL_TABLES) {
+            let names = |sql: &str| -> BTreeSet<String> {
+                conn.prepare(sql)
+                    .unwrap()
+                    .query_map([table.name], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+            };
+            let mut all = names("SELECT name FROM pragma_table_info(?1)");
+            let mut key = names("SELECT name FROM pragma_table_info(?1) WHERE pk>0");
+            if table.name == "summary_cell" {
+                // Its primary key is an identifier SQLite assigns.
+                assert!(all.remove("cell_id"));
+                key = names(
+                    "SELECT c.name FROM pragma_index_list(?1) i, pragma_index_info(i.name) c
+                     WHERE i.origin='u'",
+                );
+            }
+            let listed = |columns: &[&str]| -> BTreeSet<String> {
+                columns.iter().map(|column| (*column).to_owned()).collect()
+            };
+            assert_eq!(listed(table.keys), key, "{}", table.name);
+            assert_eq!(
+                listed(&[table.keys, table.values].concat()),
+                all,
+                "{}",
+                table.name
+            );
+
+            let mut plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", table.stored_sql()))
+                .unwrap();
+            let steps: Vec<String> = plan
+                .query_map(
+                    params_from_iter(vec![Value::Null; plan.parameter_count()]),
+                    |row| row.get(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                steps
+                    .iter()
+                    .any(|step| step.starts_with(&format!("SEARCH {}", table.name))),
+                "{}: {steps:?}",
+                table.name
+            );
+            assert!(
+                !steps
+                    .iter()
+                    .any(|step| step.starts_with("SCAN") && !step.contains("json_each")),
+                "{}: {steps:?}",
+                table.name
+            );
+        }
+    }
+}
