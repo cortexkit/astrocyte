@@ -1511,6 +1511,83 @@ mod report_reader_tests {
     use super::*;
 
     #[test]
+    fn leased_writer_batches_wal_checkpoints_without_reducing_durability() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = leased_test_state(&directory);
+        state
+            .with_conn(|writer| {
+                let pragma = |name| {
+                    writer
+                        .pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+                        .unwrap()
+                };
+                assert_eq!(pragma("wal_autocheckpoint"), 8_000);
+                assert_eq!(pragma("journal_size_limit"), 64 * 1024 * 1024);
+                assert_eq!(pragma("synchronous"), 2, "the writer must stay at FULL");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn leased_writer_reuses_wal_after_a_long_reader_releases_its_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = leased_test_state(&directory);
+        let wal = directory.path().join("ledger.db-wal");
+        let size = || std::fs::metadata(&wal).unwrap().len();
+        let write = |sql| {
+            state
+                .ordered_write(|tx| {
+                    tx.execute(sql, []).map_err(|error| error.to_string())?;
+                    Ok(((), false))
+                })
+                .unwrap();
+        };
+        write("CREATE TABLE wal_test (data BLOB)");
+        let count = |conn: &Connection| {
+            conn.query_row("SELECT count(*) FROM wal_test", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        state
+            .with_read_op(|reader| {
+                assert_eq!(count(reader), 0);
+                write("INSERT INTO wal_test VALUES (zeroblob(67*1024*1024))");
+                assert!(
+                    size() > LIMIT,
+                    "the pinned snapshot prevents recycling the WAL"
+                );
+                assert_eq!(count(reader), 0);
+                Ok(())
+            })
+            .unwrap();
+        // The first commit can now finish the automatic checkpoint; the next
+        // restarts the WAL and applies the retained file size limit.
+        write("INSERT INTO wal_test VALUES (x'01')");
+        write("INSERT INTO wal_test VALUES (x'02')");
+        assert!(
+            size() <= LIMIT,
+            "a recycled WAL obeys the configured size limit"
+        );
+        drop(state);
+
+        let offline = Connection::open_with_flags(
+            directory.path().join("ledger.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(count(&offline), 3);
+        assert_eq!(
+            offline
+                .pragma_query_value(None, "quick_check", |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
     fn leased_report_reader_has_effective_mapping_and_cache_without_tuning_writer() {
         let directory = tempfile::tempdir().unwrap();
         let state = leased_test_state(&directory);

@@ -81,9 +81,9 @@ impl From<rusqlite::Error> for StoreInitError {
 /// journal holds only the pages one statement or savepoint changes, so its
 /// size follows a single event's writes, not the transaction's.
 ///
-/// `journal_size_limit` cuts the write-ahead log back to 64 MiB after a
-/// checkpoint. SQLite otherwise keeps the log at the largest size it ever
-/// reached and only reuses it from the start, so one catch-up tick or summary
+/// `journal_size_limit` cuts the write-ahead log back to 64 MiB when SQLite
+/// restarts it after a checkpoint. SQLite otherwise keeps the log at the largest
+/// size it ever reached and only reuses it from the start, so one catch-up tick or summary
 /// rebuild could hold hundreds of megabytes of disk until the store closes
 /// (measured: 823 MB after a full summary rebuild). Steady ticks write far
 /// less than the limit, so the cut costs nothing there.
@@ -95,6 +95,10 @@ pub fn initialize_connection(conn: &Connection) -> Result<(), StoreInitError> {
         "journal_size_limit",
         sql_integer(STORE_WAL_SIZE_LIMIT_BYTES)?,
     )?;
+    // Copy back less often so more writes to the same page can be combined.
+    // Every commit is still flushed; the checkpoint can lengthen an occasional
+    // commit, and crash recovery may have more log to replay.
+    conn.pragma_update(None, "wal_autocheckpoint", 8_000)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
     if foreign_keys != 1 {

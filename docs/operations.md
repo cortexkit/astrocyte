@@ -80,7 +80,16 @@ VACUUM is not part of the migration. Check row counts, current heads, head money
 Take a new full backup baseline: rebuilds and VACUUM relocate pages. Keep the old
 file and matching binary for rollback; old binaries cannot read schema 23.
 
-### SQLite temporary files
+### SQLite log and temporary files
+
+The writer automatically checkpoints after the write-ahead log reaches 8,000
+pages (about 32 MiB at 4 KiB per page). This combines more writes to the same
+pages without changing the flush on every commit. A commit that triggers a
+checkpoint can take longer, and crash recovery can have more log to replay.
+The 64 MiB size limit still applies when SQLite restarts a checkpointed log.
+It is not a cap on active log contents: a large transaction or a reader holding
+an old snapshot can still make the log grow past it. Stop the daemon and close
+other connections before using offline tools on the ledger.
 
 The store's writer keeps SQLite statement journals in memory, so ledger writes go
 only to the store directory. Two kinds of SQLite work still use SQLite's
