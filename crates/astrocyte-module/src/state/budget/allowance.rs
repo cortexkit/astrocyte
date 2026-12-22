@@ -62,6 +62,22 @@ impl Snapshot {
             .collect()
     }
 
+    /// What this computer used of each of these keys in the snapshot's month,
+    /// with the unit it was counted in.
+    fn local_usage(&self, ids: &BTreeSet<&str>) -> BTreeMap<String, (String, KeyUsage)> {
+        self.keys
+            .iter()
+            .filter(|(id, _)| ids.contains(id.as_str()))
+            .map(|(id, key)| {
+                let usage = KeyUsage {
+                    days: key.local_days.clone(),
+                    ..KeyUsage::default()
+                };
+                (id.clone(), (key.setting.unit.clone(), usage))
+            })
+            .collect()
+    }
+
     pub(super) fn summary(&self, id: &str) -> Option<Summary> {
         let key = self.keys.get(id)?;
         Some(Summary {
@@ -94,14 +110,34 @@ struct ReplyKey {
 
 impl SharedState {
     pub(crate) fn read_allowance_left(&self, ids: Vec<String>, now: i64) -> Result<Reply, String> {
-        let zone = self.0.budget.published.read().unwrap().zone;
+        let selected = ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        let (zone, kept_month, mut kept) = {
+            let published = self.0.budget.published.read().unwrap();
+            let month = published.totals.as_ref().map(|totals| totals.periods.month);
+            (
+                published.zone,
+                month,
+                published.allowances.local_usage(&selected),
+            )
+        };
         let current = DateTime::from_timestamp_millis(now).ok_or("invalid allowance read time")?;
         let periods = BudgetPeriods::at(now, zone.zone()).ok_or("invalid allowance month")?;
-        let selected = ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
-        let snapshot = self.with_budget_reader(|conn| {
-            self.read_allowances(periods, zone, now, Some(&selected), |units| {
-                read_usage(conn, periods, zone.zone(), now, units)
-            })
+        let snapshot = self.read_allowances(periods, zone, now, Some(&selected), |units| {
+            // A spender waits only a few hundred milliseconds for this answer.
+            // The budget pass, which runs after every recorded paid call, keeps
+            // this computer's usage in memory. A read from the ledger would
+            // also have to wait for a pass that is using the same connection.
+            let covered = |(id, unit): (&String, &&str)| {
+                kept.get(id).is_some_and(|(kept_unit, _)| kept_unit == unit)
+            };
+            if kept_month == Some(periods.month) && units.iter().all(covered) {
+                kept.retain(|id, _| units.contains_key(id));
+                return Ok(kept
+                    .into_iter()
+                    .map(|(id, (_, usage))| (id, usage))
+                    .collect());
+            }
+            self.with_budget_reader(|conn| read_usage(conn, periods, zone.zone(), now, units))
         })?;
         let keys = ids
             .into_iter()

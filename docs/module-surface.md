@@ -2310,7 +2310,8 @@ in `stop` mode.
   or its computer's clock is ahead. `computers_missing` lists the computers whose
   usage may be incomplete: those with no matching record and those whose record
   is stale (more than five minutes old). `spend.limits.status` and
-  `budget.verdict` use the same usage.
+  `budget.verdict` use the same usage, which is kept in memory and brought up to
+  date after each recorded paid call.
 
   `spend.limits.status` shows billed period totals and adds `{amount, unit,
   used, left}` as `allowance` on sign-in rows for those keys. Allowances apply

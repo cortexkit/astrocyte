@@ -181,6 +181,71 @@ fn allowance_left_vectors_from_dispatch() {
     );
 }
 
+/// The budget pass can hold the ledger connection for seconds. A spender that
+/// asks what is left meanwhile gets the usage of the last pass at once.
+#[test]
+fn allowance_left_answers_while_a_budget_pass_holds_the_ledger_connection() {
+    let state = state_with_limit();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let asking = state.clone();
+    state
+        .with_budget_reader(|_| {
+            std::thread::spawn(move || {
+                let params = json!({"credentials": [KEY, "unknown-key"]});
+                sender.send(read(&asking, OP_ALLOWANCE_LEFT, params, date(12)))
+            });
+            let reply = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the answer waited for the ledger connection");
+            assert_eq!(reply["keys"][0]["left"], "2");
+            assert_eq!(reply["keys"][1]["status"], "none");
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The last pass can be older than a new month or a changed setting. Then the
+/// ledger answers.
+#[test]
+fn allowance_left_reads_the_ledger_when_the_last_pass_does_not_fit() {
+    let state = state_with_limit();
+    let left = |now| {
+        let reply = read(
+            &state,
+            OP_ALLOWANCE_LEFT,
+            json!({"credentials": [KEY]}),
+            now,
+        );
+        (
+            reply["month"].as_str().unwrap().to_owned(),
+            reply["keys"][0]["status"].as_str().unwrap().to_owned(),
+            reply["keys"][0]["left"].as_str().map(str::to_owned),
+        )
+    };
+    let active = |month: &str, left: &str| (month.into(), "active".into(), Some(left.into()));
+    assert_eq!(left(date(12)), active("2026-01", "2"));
+    let february = date(12) + 31 * 86_400_000;
+    assert_eq!(left(february), active("2026-02", "3"));
+
+    state.replace_vault_answers(BTreeMap::from([(
+        KEY.into(),
+        answer("10", "request", "tavily", date(12)),
+    )]));
+    assert_eq!(left(date(12)), active("2026-01", "9"));
+    // Two requests so far, which cost four dollars together.
+    seed_call(&state, KEY, date(11) + 1, 1, 3 * NANOS);
+    state.reconcile_budget_at(date(12), zone("UTC"));
+    assert_eq!(left(date(12)), active("2026-01", "8"));
+    state.replace_vault_answers(BTreeMap::from([(
+        KEY.into(),
+        answer("10", "usd", "tavily", date(12)),
+    )]));
+    assert_eq!(left(date(12)), active("2026-01", "6"));
+
+    state.replace_vault_answers(BTreeMap::new());
+    assert_eq!(left(date(12)), ("2026-01".into(), "none".into(), None));
+}
+
 #[test]
 fn budget_allowance_vectors_from_dispatch() {
     let state = state_with_limit();
