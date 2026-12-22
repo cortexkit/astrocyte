@@ -97,6 +97,8 @@ pub(crate) use queue::*;
 #[cfg(not(test))]
 use queue::*;
 use source_drain::*;
+#[cfg(test)]
+pub(crate) use summaries::rebuild_summaries_for_test;
 use summaries::*;
 
 #[cfg(test)]

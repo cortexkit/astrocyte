@@ -763,7 +763,8 @@ dropping a successful computer.
   `provider`, `account_id`, `plan_tier`, `plan_key`, `source`,
   `effective_from_ms` and `observed_at_ms`. `chatgpt_account_mismatches` lists
   `{credential_id, account_id, account_refs}` where subscription calls attributed
-  to that OpenAI credential carry a different account reference.
+  to that OpenAI credential carry a different account reference. It is read from
+  the hourly summaries, after a start, a plan change and once a day.
   `invalid_plan_tier_since`, omitted when empty, lists `{credential_id, reason}`
   for ignored `plan_tier_since_ms` values in the latest successful listing.
   Reasons are `not_non_negative_integer` or `after_observed_at`; affected rows

@@ -465,6 +465,17 @@ impl Reader {
     }
 }
 
+/// Read on a connection of its own. These reads can take seconds, and a spend
+/// check waits while the writer's connection is busy.
+fn read<T>(
+    state: &SharedState,
+    operation: impl FnOnce(&rusqlite::Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    state
+        .with_read_op(|conn| operation(conn).map_err(|error| ("internal".into(), error)))
+        .map_err(|(_, message)| message)
+}
+
 #[derive(Default)]
 struct SnapshotChanges {
     history: bool,
@@ -542,8 +553,17 @@ impl Stage {
         source: Option<&dyn PlanPriceSource>,
         now: i64,
     ) {
-        for snapshot in snapshots {
+        // A failure that a later listing in the same batch has already made good
+        // isn't worth a warning, and every start has one. The first read leaves
+        // before the daemon has verified this process, so the vault refuses it.
+        // When the daemon has done so, the reader asks again, all before the next
+        // tick applies the answers.
+        let last_listing = snapshots.iter().rposition(Result::is_ok);
+        for (index, snapshot) in snapshots.into_iter().enumerate() {
             match snapshot {
+                Err(code) if last_listing.is_some_and(|last| index < last) => {
+                    tracing::debug!(target: "astrocyte", reason = %code, "subscription vault read failed once");
+                }
                 Err(code) => {
                     self.available = false;
                     self.failure(state, code);
@@ -700,8 +720,9 @@ impl Stage {
         })?;
         if mismatches {
             self.last_mismatch_ms = Some(now);
-            self.diagnostics.chatgpt_account_mismatches =
-                state.with_conn(|conn| vault_plan::chatgpt_account_mismatches(conn, &plans))?;
+            self.diagnostics.chatgpt_account_mismatches = read(state, |conn| {
+                vault_plan::chatgpt_account_mismatches(conn, &plans)
+            })?;
         }
         if reconcile {
             self.reconcile(state, &plans, source, now)?;
@@ -744,7 +765,7 @@ impl Stage {
             plan_charge_basis: Vec::new(),
         });
         let vault_tiers = &self.vault_tiers;
-        let prepared = state.with_conn(|conn| {
+        let prepared = read(state, |conn| {
             vault_plan::prepare_reconciliation(conn, plans, vault_tiers, &prices, now)
         })?;
         let mut report = if prepared.has_changes() {

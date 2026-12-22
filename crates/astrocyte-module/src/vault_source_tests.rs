@@ -1037,6 +1037,31 @@ fn vault_shared_account_uses_latest_record_without_tick_order_churn() {
     );
 }
 
+/// Every start reads the vault once before the daemon has verified this
+/// process, is refused, and reads again at once. By the next tick both answers
+/// are there, and nothing is wrong any more.
+#[test]
+fn vault_failure_that_a_later_listing_made_good_is_no_warning() {
+    let state = test_state();
+    let refused = || Err("list_grant_missing".to_string());
+    let (listener, problems) = crate::test_support::listen_to_problems();
+    let mut stage = stage();
+    let prices = Prices(vec![("pro_200", 20_000)]);
+    let made_good = vec![refused(), snapshot("pro_200", 100)];
+    stage.apply(&state, made_good, Some(&prices), 101);
+    assert_eq!(*problems.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(report(&state)["vault_read_status"]["status"], "available");
+
+    let failed_since = vec![snapshot("pro_200", 100), refused()];
+    stage.apply(&state, failed_since, Some(&prices), 102);
+    drop(listener);
+    assert_eq!(problems.lock().unwrap().len(), 1);
+    assert_eq!(
+        report(&state)["vault_read_status"],
+        json!({"status":"unavailable","reason":"list_grant_missing"})
+    );
+}
+
 #[test]
 fn vault_chatgpt_mismatch_report_joins_the_exact_credential() {
     let state = test_state();
@@ -1049,6 +1074,8 @@ fn vault_chatgpt_mismatch_report_joins_the_exact_credential() {
             "provider":"openai","account_ref":account,"auth_selection":credential,"occurred_at_ms":20,
             "charge_basis":"subscription_included","measurements":[]})).unwrap();
     }
+    // The check reads the hourly summaries.
+    refresher::rebuild_summaries_for_test(&state);
     stage().apply(
         &state,
         vec![snapshot("pro_200", 100)],

@@ -130,6 +130,19 @@ pub(super) fn summary_tick(
     summary_tick_within(state, summaries, stop, Duration::from_millis(1_500))
 }
 
+/// Build the summaries of every hour that has calls.
+#[cfg(test)]
+pub(crate) fn rebuild_summaries_for_test(state: &SharedState) {
+    let mut summaries = astrocyte_core::report::SummaryMaintenance::default();
+    let unfinished = summary_tick_within(
+        state,
+        &mut summaries,
+        &AtomicBool::new(false),
+        crate::test_support::HANG_GUARD,
+    );
+    assert!(!unfinished, "the summary rebuild did not finish");
+}
+
 pub(super) fn summary_tick_within(
     state: &SharedState,
     summaries: &mut astrocyte_core::report::SummaryMaintenance,

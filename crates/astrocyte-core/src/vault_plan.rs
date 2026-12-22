@@ -417,9 +417,15 @@ fn reconcile_key(
     Ok(())
 }
 
-const CHATGPT_MISMATCH_SQL: &str = "
-    SELECT DISTINCT account_ref FROM usage_event WHERE provider='openai' AND charge_basis='subscription_included'
-     AND auth_selection=?1 AND account_ref IS NOT NULL AND account_ref<>?2 ORDER BY account_ref";
+/// Read from the hourly summaries, in one pass for all credentials. They name
+/// the same pairs as the calls, except for an hour that isn't built yet.
+const CHATGPT_ACCOUNTS_SQL: &str = "
+    SELECT DISTINCT s.value,a.value FROM summary_cell c
+     JOIN summary_value s ON s.value_id=c.auth_selection
+     JOIN summary_value a ON a.value_id=c.account
+     WHERE c.provider=(SELECT value_id FROM summary_value WHERE value='openai')
+     AND c.charge_basis=(SELECT value_id FROM summary_value WHERE value='subscription_included')
+     AND s.value IS NOT NULL AND a.value IS NOT NULL ORDER BY s.value,a.value";
 
 /// Read mismatches for the vault's credentials. The caller caches the results
 /// between snapshots and the daily check.
@@ -427,6 +433,13 @@ pub fn chatgpt_account_mismatches(
     conn: &Connection,
     plans: &[VaultPlan],
 ) -> Result<Vec<AccountMismatch>, String> {
+    let recorded = conn
+        .prepare(CHATGPT_ACCOUNTS_SQL)
+        .map_err(|error| error.to_string())?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()
+        .map_err(|error| error.to_string())?;
     let mut mismatches = Vec::new();
     for plan in plans
         .iter()
@@ -435,13 +448,11 @@ pub fn chatgpt_account_mismatches(
         let Some(account) = &plan.account_id else {
             continue;
         };
-        let refs = conn
-            .prepare(CHATGPT_MISMATCH_SQL)
-            .map_err(|error| error.to_string())?
-            .query_map(params![plan.credential_id, account], |row| row.get(0))
-            .map_err(|error| error.to_string())?
-            .collect::<rusqlite::Result<Vec<String>>>()
-            .map_err(|error| error.to_string())?;
+        let refs: Vec<String> = recorded
+            .iter()
+            .filter(|(credential, used)| credential == &plan.credential_id && used != account)
+            .map(|(_, used)| used.clone())
+            .collect();
         if !refs.is_empty() {
             mismatches.push(AccountMismatch {
                 credential_id: plan.credential_id.clone(),
@@ -1059,6 +1070,14 @@ mod tests {
             plan,
             "SEARCH vault_plan_history USING INDEX vault_plan_credential_latest (credential_id=?)"
         );
+    }
+
+    /// The calls number in the millions and the check runs at every start.
+    #[test]
+    fn the_chatgpt_account_check_never_walks_the_calls() {
+        let plan = query_plan(&crate::test_support::conn(), CHATGPT_ACCOUNTS_SQL);
+        assert!(plan.contains("USING COVERING INDEX"), "{plan}");
+        assert!(!plan.contains("usage_event"), "{plan}");
     }
 
     /// A change to the tier, provider, account or tier source appends a row

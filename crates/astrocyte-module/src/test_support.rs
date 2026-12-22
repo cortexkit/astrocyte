@@ -50,6 +50,38 @@ pub(crate) fn listen_to_logs(
     }
 }
 
+/// The lines [`listen_to_problems`] has collected so far.
+#[cfg(test)]
+pub(crate) type ProblemLines = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Collects the log lines that tell a reader something is wrong.
+#[cfg(test)]
+struct Problems(ProblemLines);
+
+#[cfg(test)]
+impl tracing::Subscriber for Problems {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.0.lock().unwrap().push(format!("{event:?}"));
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Collect this thread's warnings and errors until the listener is dropped.
+#[cfg(test)]
+pub(crate) fn listen_to_problems() -> (LogListener, ProblemLines) {
+    let problems = ProblemLines::default();
+    (listen_to_logs(Problems(problems.clone())), problems)
+}
+
 /// How long a test waits for something that a healthy run does in well under
 /// a second. Long enough that load on a shared runner cannot reach it, short
 /// enough that a genuine hang fails within a minute instead of stalling the
