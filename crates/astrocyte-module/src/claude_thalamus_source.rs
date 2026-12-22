@@ -329,6 +329,7 @@ impl ClaudeThalamusSource {
                     stop,
                     harness_drain::DrainMode::Full,
                     options,
+                    claude_code_source::UnreadableFile::FailRead,
                     Some(&mut refresh),
                 ),
                 None => Ok(claude_code_source::ClaudeCodeRead {

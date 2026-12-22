@@ -57,9 +57,20 @@ are detected on the next tick for active files, or within five minutes for
 quiet files. Rewrites before the window are detected within 24 hours. Add
 full-drain latency to these bounds. Changed payloads with existing event identities
 reach quarantine rather than replacing ledger facts. Even an entirely deferred
-full drain commits and advances `source_runtime.last_success_ms`. A partial
-Kimi or Oh My Pi full drain preserves the previous success time and sets
-`pending_unknown` in the same transaction as the records it did read. Stopped
+full drain commits and advances `source_runtime.last_success_ms`. A file that
+cannot be read does not hold back the others in the Claude Code, Codex, Kimi and
+Oh My Pi readers: the readable files are recorded, health is degraded with that
+file's reason, and the drain preserves the previous success time and sets
+`pending_unknown` in the same transaction as the records it did read. Claude
+Code and Codex keep the bad file's resume point and its last full-check time, so
+the next full drain resumes it, or runs its overdue daily check, once it can be
+read. A store root, or a directory below it, that cannot be listed still fails
+the whole drain, and so does any unreadable file in a Claude Code session folder
+that thalamus-harness declared. Tests:
+`unreadable_codex_file_is_reported_and_retried_while_others_record`,
+`unreadable_codex_file_stays_due_for_its_daily_full_check`,
+`unreadable_claude_code_file_is_reported_and_retried_while_others_record`,
+`unreadable_claude_code_file_stays_due_for_its_daily_full_check`. Stopped
 or rolled back drains do not consume scheduled checks. Gemini JSON documents
 retain their separate hourly verification policy. Goose stays on full ticks.
 

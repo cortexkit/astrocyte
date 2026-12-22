@@ -398,6 +398,30 @@ impl<P> ResumeCache<P> {
     }
 }
 
+/// Carry one file's committed read state into the next cache unchanged, for a
+/// file this drain did not read: one not due yet, or one that could not be
+/// read. The next drain then resumes where the last successful read stopped,
+/// and a daily full check that was due is still due.
+pub(crate) fn keep_file_state<P>(
+    path: PathBuf,
+    point: Option<P>,
+    verified: Option<i64>,
+    window: Option<&WindowSchedule>,
+    resume: &mut HashMap<PathBuf, P>,
+    prefix_verified_ms: &mut HashMap<PathBuf, i64>,
+    windows: &mut WindowSchedules,
+) {
+    if let Some(point) = point {
+        resume.insert(path.clone(), point);
+    }
+    if let Some(verified) = verified {
+        prefix_verified_ms.insert(path.clone(), verified);
+    }
+    if let Some(window) = window {
+        windows.insert(path, window.clone());
+    }
+}
+
 /// A resumed file gets a full check at its next daily phase, when its
 /// verification time is unknown, or when the drain clock moves backwards.
 pub(crate) fn prefix_check(
@@ -697,6 +721,23 @@ pub(crate) fn mark_current_in_tx(
     Ok(())
 }
 
+/// Record a full drain's result with the events it committed. A drain that
+/// left some file unread keeps the last success time and stays pending, so the
+/// source never looks current while calls may be missing.
+pub(crate) fn mark_progress_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    label: &str,
+    recorded_at_ms: i64,
+    incomplete: bool,
+) -> Result<(), String> {
+    if incomplete {
+        mark_pending_unknown_in_tx(tx, key)
+    } else {
+        mark_current_in_tx(tx, key, label, recorded_at_ms)
+    }
+}
+
 pub(crate) fn record_events_in_tx(
     state: &SharedState,
     tx: &rusqlite::Transaction<'_>,
@@ -812,11 +853,7 @@ fn record_requests_and_progress(
             &mut stopped,
         )?;
         if mode.is_full() {
-            if incomplete {
-                mark_pending_unknown_in_tx(tx, key)?;
-            } else {
-                mark_current_in_tx(tx, key, key, recorded_at_ms)?;
-            }
+            mark_progress_in_tx(tx, key, key, recorded_at_ms, incomplete)?;
         }
         let newly_seen = record_set_aside_in_tx(tx, key, evidence, recorded_at_ms)?;
         Ok(((dispositions, newly_seen), true))
@@ -870,6 +907,16 @@ fn mark_pending_unknown_in_tx(tx: &rusqlite::Transaction<'_>, key: &str) -> Resu
         ));
     }
     Ok(())
+}
+
+/// The health reason for files a drain could not read: the first one in full,
+/// then a count, so many bad files cannot make the reason unbounded.
+pub(crate) fn read_error_reason(read_errors: &[String]) -> Option<String> {
+    let first = read_errors.first()?;
+    Some(match read_errors.len() - 1 {
+        0 => first.clone(),
+        more => format!("{first} (and {more} more unreadable files)"),
+    })
 }
 
 /// The health reason for a committed drain, or `None` when healthy.
@@ -977,15 +1024,18 @@ pub(crate) fn drain_jsonl<P, C: Default, Call>(
             }
         };
         if !mode.is_full() && !stat.fast_changed(previous_windows.get(&path), recorded_at_ms) {
-            if let Some(point) = previous_points.remove(&path) {
-                next.resume.insert(path.clone(), point);
-            }
-            if let Some(verified) = previous_verified.get(&path) {
-                next.prefix_verified_ms.insert(path.clone(), *verified);
-            }
-            if let Some(window) = previous_windows.get(&path) {
-                next.windows.insert(path, window.clone());
-            }
+            let point = previous_points.remove(&path);
+            let verified = previous_verified.get(&path).copied();
+            let window = previous_windows.get(&path);
+            keep_file_state(
+                path,
+                point,
+                verified,
+                window,
+                &mut next.resume,
+                &mut next.prefix_verified_ms,
+                &mut next.windows,
+            );
             continue;
         }
         let point = previous_points.remove(&path);
@@ -995,12 +1045,15 @@ pub(crate) fn drain_jsonl<P, C: Default, Call>(
         if let Some(window) = window.filter(|window| {
             point.is_some() && window.defer(&stat, recorded_at_ms, check == PrefixCheck::Full)
         }) {
-            next.resume
-                .insert(path.clone(), point.expect("checked resume point"));
-            if let Some(verified) = verified {
-                next.prefix_verified_ms.insert(path.clone(), verified);
-            }
-            next.windows.insert(path, window.clone());
+            keep_file_state(
+                path,
+                point,
+                verified,
+                Some(window),
+                &mut next.resume,
+                &mut next.prefix_verified_ms,
+                &mut next.windows,
+            );
             continue;
         }
         let previous_offset = point.as_ref().map(&offset);

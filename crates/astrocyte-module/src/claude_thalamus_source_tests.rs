@@ -638,6 +638,7 @@ fn claude_payer_mirrored_facts_are_stated_and_other_call_facts_stay_unchanged() 
         &AtomicBool::new(false),
         harness_drain::DrainMode::Full,
         ClaudeFileOptions::default(),
+        claude_code_source::UnreadableFile::FailRead,
         None,
     )
     .unwrap();

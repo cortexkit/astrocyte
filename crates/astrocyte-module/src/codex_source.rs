@@ -22,7 +22,8 @@ use astrocyte_readers::sessions::codex::{
     CodexPrefixCheck, CodexResumePoint,
 };
 
-use crate::refresher::{harness_drain::DrainMode, SourceDrainError};
+use crate::refresher::harness_drain::{keep_file_state, DrainMode};
+use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
 
 pub(crate) const CODEX_SOURCE_KEY: &str = "codex";
@@ -55,6 +56,9 @@ pub(crate) struct CodexDrainOutcome {
     pub hashed_bytes: u64,
     pub decompressed_bytes: u64,
     archive_retries: Vec<String>,
+    /// One reason per live rollout that could not be read. The other rollouts
+    /// were still recorded, and the next drain tries these again.
+    pub read_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,9 +146,10 @@ impl CodexSource {
     }
 
     /// Read every rollout from where the last drain stopped and commit the
-    /// calls read. Setting `stop` abandons the drain between files or between
-    /// events and returns `SourceDrainError::Stopped` having committed
-    /// nothing.
+    /// calls read. A rollout that cannot be read keeps its old resume point and
+    /// does not hold back the others. Setting `stop` abandons the drain between
+    /// files or between events and returns `SourceDrainError::Stopped` having
+    /// committed nothing.
     pub(crate) fn drain(
         &self,
         state: &SharedState,
@@ -299,7 +304,22 @@ impl CodexSource {
                     continue;
                 }
                 Err(error) => {
-                    return Err(format!("stat Codex session {}: {error}", path.display()).into())
+                    outcome
+                        .read_errors
+                        .push(format!("stat Codex session {}: {error}", path.display()));
+                    let point = previous_points.remove(&path);
+                    let verified = previous_verified.get(&path).copied();
+                    let window = previous_windows.get(&path);
+                    keep_file_state(
+                        path,
+                        point,
+                        verified,
+                        window,
+                        &mut resume_points,
+                        &mut verified_ms,
+                        &mut windows,
+                    );
+                    continue;
                 }
             };
             if !mode.is_full() && !stat.fast_changed(previous_windows.get(&path), recorded_at_ms) {
@@ -339,21 +359,22 @@ impl CodexSource {
             }
             if let (Some(point), Some(window)) = (previous.as_ref(), window) {
                 if window.defer(&stat, recorded_at_ms, check == CodexPrefixCheck::Full) {
-                    resume_points.insert(path.clone(), point.clone());
-                    if let Some(&verified) = previous_verified.get(&path) {
-                        verified_ms.insert(path.clone(), verified);
-                    }
-                    windows.insert(path, window.clone());
+                    let verified = previous_verified.get(&path).copied();
+                    keep_file_state(
+                        path,
+                        Some(point.clone()),
+                        verified,
+                        Some(window),
+                        &mut resume_points,
+                        &mut verified_ms,
+                        &mut windows,
+                    );
                     continue;
                 }
             }
             let previous_offset = previous.as_ref().map(|point| point.offset());
-            let (parse, transaction) = parse_codex_file_with_stop(
-                &path,
-                previous.map(|point| (*point).clone()),
-                check,
-                stop,
-            );
+            let (parse, transaction) =
+                parse_codex_file_with_stop(&path, previous.as_deref().cloned(), check, stop);
             if let Some(reason) = parse.io_error {
                 transaction.rollback();
                 if stop.load(Ordering::Relaxed) {
@@ -377,7 +398,21 @@ impl CodexSource {
                     failed_archives.insert(path, FailedArchive { stat, handled });
                     continue;
                 }
-                return Err(format!("read Codex session file {}: {reason}", path.display()).into());
+                outcome.read_errors.push(format!(
+                    "read Codex session file {}: {reason}",
+                    path.display()
+                ));
+                let verified = previous_verified.get(&path).copied();
+                keep_file_state(
+                    path,
+                    previous,
+                    verified,
+                    window,
+                    &mut resume_points,
+                    &mut verified_ms,
+                    &mut windows,
+                );
+                continue;
             }
             transactions.push(transaction);
             let offset = parse.resume.as_ref().map(CodexResumePoint::offset);
@@ -486,7 +521,11 @@ impl crate::refresher::harness_drain::HarnessSource for CodexSource {
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
         let outcome = self.drain(state, recorded_at_ms, stop)?;
-        let mut problems = outcome.archive_retries;
+        let mut problems: Vec<_> =
+            crate::refresher::harness_drain::read_error_reason(&outcome.read_errors)
+                .into_iter()
+                .chain(outcome.archive_retries)
+                .collect();
         problems.extend(crate::refresher::harness_drain::health_reason(
             "Codex",
             outcome.quarantined_redeliveries,
@@ -637,7 +676,7 @@ fn record_requests(
         return Ok(());
     }
     use crate::refresher::harness_drain::{
-        mark_current_in_tx, record_events_in_tx, record_set_aside_in_tx, RecordTally,
+        mark_progress_in_tx, record_events_in_tx, record_set_aside_in_tx, RecordTally,
     };
     let mut stopped = false;
     let committed = mode.write(state, |tx| {
@@ -655,8 +694,10 @@ fn record_requests(
             stop_requested,
             &mut stopped,
         )?;
-        if mode.is_full() && outcome.archive_retries.is_empty() {
-            mark_current_in_tx(tx, CODEX_SOURCE_KEY, "Codex", recorded_at_ms)?;
+        if mode.is_full() {
+            let incomplete =
+                !(outcome.archive_retries.is_empty() && outcome.read_errors.is_empty());
+            mark_progress_in_tx(tx, CODEX_SOURCE_KEY, "Codex", recorded_at_ms, incomplete)?;
         }
         Ok(((dispositions, newly_seen), true))
     });
@@ -1268,7 +1309,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn set_aside_codex_unreadable_file_fails_drain_and_retains_resume() {
+    fn unreadable_codex_file_degrades_and_retains_resume() {
         use std::os::unix::fs::PermissionsExt;
         let temp = TempDir::new().unwrap();
         let path = write_file(temp.path(), "sessions/a.jsonl", &parent_rollout());
@@ -1287,6 +1328,129 @@ mod tests {
         assert_eq!(event_refs(&state).len(), 2);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            fs::File::open(path).is_ok(),
+            mode != 0,
+            "permission fixture"
+        );
+    }
+
+    #[cfg(unix)]
+    fn last_success(state: &SharedState) -> (i64, bool) {
+        state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT last_success_ms,pending_unknown FROM source_runtime
+                     WHERE source_key='codex'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    }
+
+    /// The file fails either when it is inspected or, after that, when it is
+    /// read. Either way the other file is recorded, and the bad file resumes
+    /// from its old position once it can be read.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_codex_file_is_reported_and_retried_while_others_record() {
+        for (fails_at, expected) in [
+            ("stat", "stat Codex session"),
+            ("read", "read Codex session"),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let bad = write_file(
+                temp.path(),
+                "sessions/a.jsonl",
+                &(session_meta(THREAD, None)
+                    + &turn(1, "bad")
+                    + &token_count(3, [1, 0, 0, 0, 0], [1, 0, 0, 0, 0])),
+            );
+            let added = token_count(4, [2, 0, 0, 0, 0], [1, 0, 0, 0, 0]);
+            let good_name = "sessions/b.jsonl";
+            let good = session_meta(FORK, None)
+                + &turn(1, "good")
+                + &token_count(3, [1, 0, 0, 0, 0], [1, 0, 0, 0, 0]);
+            let state = test_state();
+            let source = CodexSource::at(temp.path());
+            assert_eq!(drain(&source, &state, 100).rows_recorded, 1);
+            let offset = source.cache.lock().unwrap().resume[&bad].offset();
+            append(&bad, &added);
+            if fails_at == "stat" {
+                set_mode(&bad, 0o0);
+            }
+            write_file(temp.path(), good_name, &good);
+            for (at, recorded) in [(200, 1), (300, 0)] {
+                if fails_at == "read" {
+                    set_mode(&bad, 0o600);
+                    let bad = bad.clone();
+                    crate::refresher::jsonl_schedule::after_next_stat(move || set_mode(&bad, 0o0));
+                }
+                let outcome = drain(&source, &state, at);
+                assert_eq!(outcome.rows_recorded, recorded, "{fails_at} at {at}");
+                assert_eq!(outcome.read_errors.len(), 1);
+                assert!(outcome.read_errors[0].contains(expected), "{outcome:?}");
+                assert_eq!(source.cache.lock().unwrap().resume[&bad].offset(), offset);
+                assert_eq!(last_success(&state), (100, true));
+            }
+            assert_eq!(
+                event_refs(&state),
+                BTreeSet::from(["bad:1".into(), "good:1".into()])
+            );
+
+            run_iteration_with_codex(&state, &[], &source, &NEVER_STOP);
+            let reason = state.producer_degraded_reason("codex").unwrap();
+            assert!(reason.contains(&bad.display().to_string()), "{reason}");
+
+            set_mode(&bad, 0o600);
+            let retried = drain(&source, &state, 400);
+            assert!(retried.read_errors.is_empty());
+            assert_eq!((retried.rows_recorded, retried.exact_redeliveries), (1, 0));
+            assert_eq!(
+                event_refs(&state),
+                BTreeSet::from(["bad:1".into(), "bad:2".into(), "good:1".into()])
+            );
+            assert_eq!(last_success(&state), (400, false));
+            run_iteration_with_codex(&state, &[], &source, &NEVER_STOP);
+            assert!(state.producer_degraded_reason("codex").is_none());
+        }
+    }
+
+    /// A file that cannot be read when its daily whole-file check is due keeps
+    /// its old check time, so the first drain that can read it runs the check.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_codex_file_stays_due_for_its_daily_full_check() {
+        const DAY: i64 = 86_400_000;
+        let temp = TempDir::new().unwrap();
+        let bad = write_file(
+            temp.path(),
+            "sessions/a.jsonl",
+            &(session_meta(THREAD, None)
+                + &turn(1, "bad")
+                + &token_count(3, [1, 0, 0, 0, 0], [1, 0, 0, 0, 0])),
+        );
+        let state = test_state();
+        let source = CodexSource::at(temp.path());
+        let start = crate::refresher::jsonl_schedule::phase(&bad, DAY) + 1;
+        drain(&source, &state, start);
+        set_mode(&bad, 0o0);
+        assert_eq!(drain(&source, &state, start + DAY).read_errors.len(), 1);
+        let verified = |path: &Path| source.cache.lock().unwrap().prefix_verified_ms[path];
+        assert_eq!(verified(&bad), start);
+        set_mode(&bad, 0o600);
+        let checked = drain(&source, &state, start + DAY + 1);
+        assert_eq!((checked.files_read, checked.exact_redeliveries), (1, 0));
+        assert_eq!(verified(&bad), start + DAY + 1);
+    }
+
     const THREAD: &str = "019f48b9-8c8f-7351-8841-9387ce1e709f";
     const TURN: &str = "019f48b9-8d15-7612-a4ec-17a0ce833015";
     const FORK: &str = "019f48b9-cb62-7b40-9bb3-db9ad8062d69";
