@@ -221,11 +221,100 @@ fn two_payers_of_one_account_get_a_cell_and_a_plan_each() {
     assert_eq!(assert_matches_ledger(&conn, "an unnamed payer"), Some(8));
 }
 
-/// The hours a store must have rebuilt, each provider being its own case.
-fn upgrade_fixture() -> (Connection, BTreeSet<i64>) {
+/// Runs one whole audit pass, with the rebuilds that take turns with it, and
+/// calls `each` after every step. Returns the hours the audit queued and the
+/// mismatches it counted.
+pub(super) fn audit(conn: &Connection, mut each: impl FnMut()) -> (BTreeSet<i64>, u64) {
+    // Building the hours may have left a pass half done.
+    conn.execute(
+        "UPDATE summary_audit_state SET next_due_ms=0,after_kind=NULL,after_hour=NULL,
+             hours=0,mismatches=0",
+        [],
+    )
+    .unwrap();
+    let mut maintenance = SummaryMaintenance::default();
+    let mut queued = BTreeSet::new();
+    for _ in 0..10_000 {
+        let outcome = step_with_shared_connection(conn, &mut maintenance);
+        each();
+        if outcome.audit_completed {
+            let stored = hours(conn, "SELECT count(*) FROM summary_hour");
+            assert_eq!(
+                stored,
+                BTreeSet::from([sql_integer(outcome.hours).unwrap()])
+            );
+            return (queued, outcome.mismatches);
+        }
+        if let (true, Some((0, hour))) = (outcome.audited, outcome.hour) {
+            if hours(conn, DIRTY).contains(&hour) {
+                queued.insert(hour);
+            }
+        }
+    }
+    panic!("the audit did not finish");
+}
+
+fn hand_plan(conn: &Connection, account: &str, from: i64, to: Option<i64>) {
+    conn.execute(
+        "INSERT INTO account_subscription(account_ref,provider,plan_name,recurring_cost_minor,
+             currency,amount_exponent,period,effective_from_ms,effective_to_ms)
+         VALUES(?1,?2,'plan',100,'USD',2,'month',?3,?4)",
+        params![account, PROVIDER, from, to],
+    )
+    .unwrap();
+}
+
+/// Hand plans stay on a person's ID while the calls move to the combined ID of
+/// person and organization. Only the payer's vault history links the two.
+#[test]
+fn the_audit_queues_the_hours_where_a_hand_plan_needs_the_payer() {
+    const MOVED: i64 = 20;
     let mut conn = conn();
-    conn.execute("UPDATE summary_audit_state SET next_due_ms=?1", [i64::MAX])
-        .unwrap();
+    let end = 30 * HOUR_MS + HOUR_MS / 2;
+    let mut calls = Calls(0);
+    for (person, to) in [("ann", None), ("bob", Some(end)), ("eve", None)] {
+        let (account, payer) = (format!("{person}:org"), format!("login-{person}"));
+        hand_plan(&conn, person, 0, to);
+        link_login(&conn, &payer, person, None);
+        link_login(&conn, &payer, &account, Some(person));
+        // The vault's own plan was closed at once in favour of the hand plan.
+        // One millisecond is the shortest interval the table accepts.
+        let opened = MOVED * HOUR_MS;
+        vault_plan(&conn, (PROVIDER, &payer), opened, Some(opened + 1));
+        for hour in 0..40 {
+            let account = if hour < MOVED { person } else { &account };
+            calls.add(&mut conn, &paid(account, &payer, hour * HOUR_MS + 5));
+        }
+    }
+    calls.add(&mut conn, &paid("bob:org", "login-bob", end));
+    catch_up(&mut conn);
+    build_without_account_payers(&conn, "1");
+
+    // Twenty hours of two people, and eleven of the one whose plan ends, whose
+    // last hour holds two calls.
+    assert_eq!(assert_matches_ledger(&conn, "before"), Some(20 + 20 + 12));
+    let builds = other_builds(&conn);
+    let (queued, mismatches) = audit(&conn, || {
+        assert!(assert_matches_ledger(&conn, "during the pass").is_some());
+    });
+    assert_eq!((queued, mismatches), ((MOVED..40).collect(), 0));
+    catch_up(&mut conn);
+    assert_eq!(hours(&conn, NAMED), (MOVED..40).collect());
+    // The calls are the same, so nothing else built from them becomes stale.
+    assert_eq!(other_builds(&conn), builds);
+
+    // What is left are plan boundaries: the vault's plans open and close in the
+    // hour of the move, and a hand plan ends in hour 30.
+    assert_eq!(assert_matches_ledger(&conn, "after"), Some(3 + 2));
+    let boundary_hours: Vec<_> = split_logins(&conn).keys().map(|h| h.number).collect();
+    assert_eq!(boundary_hours, [MOVED, 30]);
+    assert_eq!(audit(&conn, || ()), (BTreeSet::new(), 0));
+}
+
+/// Each provider is a case of its own.
+#[test]
+fn the_audit_queues_only_hours_whose_plan_depends_on_the_payer() {
+    let mut conn = conn();
     let mut calls = Calls(0);
     let mut account_calls = |conn: &mut Connection, provider, payers: &[&str], range| {
         for payer in payers {
@@ -275,96 +364,109 @@ fn upgrade_fixture() -> (Connection, BTreeSet<i64>) {
     vault_plan(&conn, ("west", "west-a"), h(140), Some(h(142)));
     account_calls(&mut conn, "east", &["east-a"], 140..142);
     account_calls(&mut conn, "west", &["west-a"], 140..142);
+    // Overlapping plans, and calls that name no payer: alone in hour 160, beside
+    // one that does in hour 161.
+    vault_plan(&conn, ("silent", "silent-a"), h(160), Some(h(162)));
+    vault_plan(&conn, ("silent", "silent-b"), h(160), Some(h(162)));
+    account_calls(&mut conn, "silent", &["silent-a"], 161..162);
     // Overlapping plans, but no cell of an account's plan-covered calls.
     for credential in ["bare-a", "bare-b"] {
         vault_plan(&conn, ("bare", credential), h(130), Some(h(132)));
-        for (hour, basis, account) in [
-            (130, ChargeBasis::SubscriptionIncluded, None),
-            (131, ChargeBasis::MeteredApi, Some("account")),
-        ] {
-            let call = Call {
-                provider: Some("bare"),
-                basis,
-                account,
-                ..paid("", credential, h(hour) + 1)
-            };
-            calls.add(&mut conn, &call);
-        }
     }
-    calls.add(
-        &mut conn,
-        &Call {
-            provider: Some("two"),
-            at: None,
-            ..paid("account", "two-a", 0)
-        },
-    );
-    // Plan-covered calls elsewhere, so that the marked hours stay few.
+    let other = |provider, basis, account, payer, at| Call {
+        provider: Some(provider),
+        basis,
+        account,
+        resolved_credential: payer,
+        at,
+        ..Call::default()
+    };
+    let covered = ChargeBasis::SubscriptionIncluded;
+    let silent = Some("silent-a-account");
+    for call in [
+        other("bare", covered, None, Some("bare-a"), Some(h(130))),
+        other(
+            "bare",
+            ChargeBasis::MeteredApi,
+            silent,
+            Some("bare-a"),
+            Some(h(131)),
+        ),
+        other("silent", covered, silent, None, Some(h(160))),
+        other("silent", covered, silent, None, Some(h(161))),
+        other("two", covered, Some("two-a-account"), Some("two-a"), None),
+    ] {
+        calls.add(&mut conn, &call);
+    }
+    // Plan-covered calls elsewhere, so that the queued hours stay few.
     for second in 0..60 {
         calls.add(&mut conn, &paid("account", "payer", h(200) + second));
     }
+    catch_up(&mut conn);
     build_without_account_payers(&conn, "1");
-    (conn, BTreeSet::from([102, 103, 150, 151]))
-}
 
-#[test]
-fn the_upgrade_rebuilds_only_hours_where_several_vault_logins_may_have_paid() {
-    let (conn, marked) = upgrade_fixture();
-    assert_eq!(hours(&conn, NAMED), BTreeSet::new());
-    let before = assert_matches_ledger(&conn, "before the upgrade").unwrap();
-
+    // Three calls in hours 102 and 103, two in 150 and 151, one in hour 120, where
+    // the login's plan changes, and three in 160 and 161.
+    assert_eq!(assert_matches_ledger(&conn, "before"), Some(3 + 2 + 1 + 3));
     let builds = other_builds(&conn);
-    let (_, migration) = crate::store::migration_parts(107);
-    conn.execute_batch(migration.statements).unwrap();
-    assert_eq!(hours(&conn, DIRTY), marked);
-    // The calls are the same, so nothing else built from them becomes stale.
+    let queued = BTreeSet::from([102, 103, 120, 150, 151, 161]);
+    assert_eq!(audit(&conn, || ()), (queued.clone(), 0));
+    catch_up(&mut conn);
+    assert_eq!(hours(&conn, NAMED), queued);
     assert_eq!(other_builds(&conn), builds);
-    assert!(assert_matches_ledger(&conn, "marked").is_some());
+    // The change of plan, and the calls that name no payer with their account.
+    assert_eq!(assert_matches_ledger(&conn, "after"), Some(1 + 3));
 
-    let mut maintenance = SummaryMaintenance::default();
-    for remaining in (0..marked.len()).rev() {
-        let outcome = step_with_shared_connection(&conn, &mut maintenance);
-        assert!(outcome.published);
-        assert_eq!(hours(&conn, DIRTY).len(), remaining);
-        assert!(assert_matches_ledger(&conn, "while rebuilding").is_some());
-    }
-    assert_eq!(hours(&conn, NAMED), marked);
-    assert_eq!(other_builds(&conn), builds);
-    let after = assert_matches_ledger(&conn, "after the rebuild").unwrap();
-    // Three calls in hours 102 and 103, two in 150 and 151, and one in hour 120,
-    // where the login's plan changes. Only that boundary still needs the ledger.
-    assert_eq!((before, after), (6, 1));
-
-    // Hours that name their payers are never marked again.
-    conn.execute_batch(migration.statements).unwrap();
+    // Hour 161 still has a cell without a payer. No rebuild can change that.
+    assert_eq!(audit(&conn, || ()), (BTreeSet::new(), 0));
     assert_eq!(hours(&conn, DIRTY), BTreeSet::new());
 }
 
-/// Runs one whole audit pass and returns the mismatches it found.
-fn audit(conn: &Connection) -> u64 {
-    // Building the hours may have left a pass half done.
-    conn.execute(
-        "UPDATE summary_audit_state SET next_due_ms=0,after_kind=NULL,after_hour=NULL,
-             hours=0,mismatches=0",
-        [],
-    )
-    .unwrap();
-    let mut maintenance = SummaryMaintenance::default();
-    for _ in 0..100 {
-        let outcome = step_with_shared_connection(conn, &mut maintenance);
-        if outcome.audit_completed {
-            assert_eq!(outcome.hours, 6);
-            return outcome.mismatches;
-        }
+#[test]
+fn the_audit_finds_a_plan_recorded_later_with_a_start_in_the_past() {
+    let mut conn = conn();
+    vault_plan(&conn, (PROVIDER, "login"), 0, None);
+    link_login(&conn, "login", "person:org", Some("person"));
+    let mut calls = Calls(0);
+    for hour in 0..9 {
+        calls.add(&mut conn, &paid("person:org", "login", hour * HOUR_MS));
     }
-    panic!("the audit did not finish");
+    catch_up(&mut conn);
+    build_without_account_payers(&conn, "1");
+    assert_eq!(audit(&conn, || ()), (BTreeSet::new(), 0));
+
+    vault_plan(&conn, (PROVIDER, "other"), 2 * HOUR_MS, Some(4 * HOUR_MS));
+    assert_eq!(assert_matches_ledger(&conn, "another login"), Some(2));
+    assert_eq!(audit(&conn, || ()), (BTreeSet::from([2, 3]), 0));
+    catch_up(&mut conn);
+    assert_eq!(assert_matches_ledger(&conn, "rebuilt"), Some(0));
+
+    // A plan recorded while a pass is under way counts for the hours the pass
+    // hasn't reached. The next pass finds the ones before.
+    let mut recorded = false;
+    let (queued, mismatches) = audit(&conn, || {
+        let reached: Option<i64> = conn
+            .query_row("SELECT after_hour FROM summary_audit_state", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        if reached == Some(6) && !recorded {
+            hand_plan(&conn, "person", 5 * HOUR_MS, None);
+            recorded = true;
+        }
+    });
+    assert_eq!((queued, mismatches), (BTreeSet::from([7, 8]), 0));
+    assert_eq!(audit(&conn, || ()), (BTreeSet::from([5, 6]), 0));
+    catch_up(&mut conn);
+    assert_eq!(assert_matches_ledger(&conn, "a hand plan"), Some(0));
+    assert_eq!(hours(&conn, NAMED), BTreeSet::from([2, 3, 5, 6, 7, 8]));
 }
 
 #[test]
 fn the_audit_accepts_hours_without_payers_and_repairs_damaged_ones() {
     let mut conn = conn();
-    vault_plan(&conn, (PROVIDER, "payer-a"), 0, None);
-    vault_plan(&conn, (PROVIDER, "payer-b"), 0, None);
+    // The account's own plan covers its calls, whoever pays.
+    hand_plan(&conn, "shared", 0, None);
     let mut calls = Calls(0);
     for hour in 0..6 {
         calls.add(&mut conn, &paid("shared", "payer-a", hour * HOUR_MS));
@@ -389,7 +491,7 @@ fn the_audit_accepts_hours_without_payers_and_repairs_damaged_ones() {
     let named = BTreeSet::from([1, 3, 5]);
     assert_eq!(hours(&conn, NAMED), named);
 
-    assert_eq!(audit(&conn), 0);
+    assert_eq!(audit(&conn, || ()), (BTreeSet::new(), 0));
     assert_eq!(hours(&conn, DIRTY), BTreeSet::new());
     assert_eq!(
         hours(&conn, NAMED),
@@ -414,10 +516,10 @@ fn the_audit_accepts_hours_without_payers_and_repairs_damaged_ones() {
         )
         .unwrap();
     assert_eq!(damaged, 1);
-    assert_eq!(audit(&conn), 2);
+    assert_eq!(audit(&conn, || ()), (BTreeSet::from([2, 5]), 2));
     catch_up(&mut conn);
     // Hour 2 was rebuilt, so it names its payers now.
     assert_eq!(hours(&conn, NAMED), BTreeSet::from([1, 2, 3, 5]));
     assert!(assert_matches_ledger(&conn, "repaired").is_some());
-    assert_eq!(audit(&conn), 0);
+    assert_eq!(audit(&conn, || ()), (BTreeSet::new(), 0));
 }

@@ -956,15 +956,56 @@ fn next_audit(conn: &Connection) -> Result<Option<Hour>, ReportError> {
     }
     Ok(candidates.into_iter().min())
 }
-/// Whether an hour's stored rows say what its calls say. An hour built before
-/// account cells recorded their payer is still right without it. An hour that
-/// names payers is compared with them, so a wrong payer is repaired.
-fn matches_ledger(cached: &Data, fresh: &Data) -> bool {
-    cached == fresh
-        || fresh
-            .clone()
-            .without_account_payers()
-            .is_ok_and(|fresh| *cached == fresh)
+/// How an hour's stored rows compare with a fresh reduction of its calls.
+enum Stored {
+    Current,
+    /// Correct, but built before account cells recorded their payer.
+    WithoutPayers,
+    /// Anything else, including an hour that names a wrong payer.
+    Wrong,
+}
+fn compare_stored(stored: &Data, fresh: &Data) -> Result<Stored, ReportError> {
+    Ok(if stored == fresh {
+        Stored::Current
+    } else if *stored == fresh.clone().without_account_payers()? {
+        Stored::WithoutPayers
+    } else {
+        Stored::Wrong
+    })
+}
+/// Whether the subscription report reads some of an hour's calls from the ledger
+/// only because its cells leave out payers that `fresh` names.
+///
+/// The plans are loaded for each such hour, in the transaction that queues it, so
+/// a plan or an account link recorded during an audit pass counts from the next
+/// hour on. Calls that name no payer are left out: a rebuild can't add one, and
+/// their hour would be queued by every pass.
+fn needs_payers(conn: &Connection, hour: Hour, fresh: &Data) -> Result<bool, ReportError> {
+    if hour.kind == 1 {
+        return Ok(false);
+    }
+    let accounts: BTreeSet<(&str, &str)> = fresh
+        .cells
+        .iter()
+        .filter(|(key, cell)| {
+            is_subscription(key) && key.2.is_some() && cell.subscription_complete > 0
+        })
+        .filter_map(|(key, _)| {
+            key.0[Grouping::Provider as usize]
+                .as_deref()
+                .zip(key.0[Grouping::Account as usize].as_deref())
+        })
+        .collect();
+    if accounts.is_empty() {
+        return Ok(false);
+    }
+    let account_plans = load_subscriptions(conn, PlanLedger::Account)?;
+    let credential_plans = load_subscriptions(conn, PlanLedger::Credential)?;
+    let plans = SubscriptionMatches::new(conn, &account_plans, &credential_plans)?;
+    let span = interval(hour)?;
+    Ok(accounts
+        .into_iter()
+        .any(|(provider, account)| plans.summary_needs_payer(provider, account, span)))
 }
 impl SummaryMaintenance {
     pub fn has_pending(&self) -> bool {
@@ -1180,15 +1221,21 @@ impl SummaryMaintenance {
             )?;
             let metadata=tx.query_row("SELECT built_revision,format_version,events_total FROM summary_hour WHERE kind=?1 AND hour_number=?2",params![build.hour.kind,build.hour.number],|row|Ok((row.get::<_,Option<i64>>(0)?,row.get::<_,Option<i64>>(1)?,read_sql_integer::<u64>(row, 2)?))).optional().ok().flatten();
             // A malformed derived payload is a rebuild request, never a zero total.
-            let cache_matches = metadata
-                == Some((Some(build.revision), Some(FORMAT), build.data.events))
-                && stored(tx, build.hour).is_ok_and(|cached| matches_ledger(&cached, &build.data));
+            let cached =
+                if metadata == Some((Some(build.revision), Some(FORMAT), build.data.events)) {
+                    stored(tx, build.hour)
+                        .and_then(|cached| compare_stored(&cached, &build.data))
+                        .unwrap_or(Stored::Wrong)
+                } else {
+                    Stored::Wrong
+                };
             // Known revision or format staleness is ordinary rebuild work,
             // not evidence that a clean summary differs from base facts.
             let known_stale = metadata.is_some_and(|(revision, format, _)| {
                 revision != Some(build.revision) || format != Some(FORMAT)
             });
-            if !dirty && !known_stale && (build.revision == 0 || !cache_matches) {
+            let waiting = dirty || known_stale;
+            if !waiting && (build.revision == 0 || matches!(cached, Stored::Wrong)) {
                 tx.execute(
                     "INSERT INTO summary_hour(kind,hour_number,revision) VALUES(?1,?2,1)
                     ON CONFLICT(kind,hour_number) DO UPDATE SET revision=revision+1",
@@ -1199,6 +1246,17 @@ impl SummaryMaintenance {
                     params![build.hour.kind, build.hour.number],
                 )?;
                 outcome.mismatch = true;
+            } else if !waiting
+                && matches!(cached, Stored::WithoutPayers)
+                && needs_payers(tx, build.hour, &build.data)?
+            {
+                // The stored figures are right and the calls haven't changed, so
+                // this is no mismatch and the hour keeps its revision. A new one
+                // would also rebuild everything else derived from these calls.
+                tx.execute(
+                    "INSERT OR IGNORE INTO summary_dirty_hour VALUES(?1,?2)",
+                    params![build.hour.kind, build.hour.number],
+                )?;
             }
             let spent = u64::try_from(started.elapsed().as_millis())
                 .map_err(|_| ReportError::Arithmetic)?;

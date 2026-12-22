@@ -133,6 +133,38 @@ pub(super) fn assert_matches_ledger(conn: &Connection, context: &str) -> Option<
     Some(read)
 }
 
+/// Fails if the report reads an account's calls because the payer is unknown,
+/// although all of them name one.
+fn assert_no_read_for_a_missing_payer(conn: &Connection) {
+    let accounts = load_subscriptions(conn, PlanLedger::Account).unwrap();
+    let credentials = load_subscriptions(conn, PlanLedger::Credential).unwrap();
+    let plans = SubscriptionMatches::new(conn, &accounts, &credentials).unwrap();
+    for (hour, logins) in split_logins(conn) {
+        for login in logins {
+            let (Some(provider), Some(account), None) = login else {
+                continue;
+            };
+            let unnamed: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM usage_event WHERE provider=?1 AND account_ref=?2
+                             AND charge_basis='subscription_included' AND resolved_credential IS NULL
+                             AND auth_selection IS NULL AND {})",
+                        hour.filter()
+                    ),
+                    [&provider, &account],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let span = interval(hour).unwrap();
+            assert!(
+                unnamed || !plans.summary_needs_payer(&provider, &account, span),
+                "{hour:?} {provider} {account}"
+            );
+        }
+    }
+}
+
 #[test]
 fn split_logins_match_the_full_ledger_over_random_plans_and_calls() {
     const SEEDS: u64 = 8;
@@ -141,6 +173,7 @@ fn split_logins_match_the_full_ledger_over_random_plans_and_calls() {
     let mut reports_with_dirty_hours = 0;
     let mut merged_payers = 0;
     let mut reads_without_payers = 0;
+    let mut queued_hours = 0;
     for seed in 1..=SEEDS {
         let mut conn = conn();
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -174,12 +207,36 @@ fn split_logins_match_the_full_ledger_over_random_plans_and_calls() {
         link_login(&conn, "payer-a", "account", None);
         link_login(&conn, "payer-b", "account", None);
         link_login(&conn, "payer-c", "person:seat", Some("person"));
-        for index in 0..350 {
+        // People whose calls move from their own ID to a combined one halfway,
+        // with hand plans on either and vault plans that were closed at once.
+        let moved_at = add_subscription_period(anchor, SubscriptionPeriod::Month, 2)
+            .unwrap()
+            .timestamp_millis();
+        let movers = [
+            ("ann", "ann:org", "login-ann"),
+            ("bob", "bob:org", "login-bob"),
+        ];
+        for (person, account, payer) in movers {
+            for key in [person, account] {
+                add_random_plans(&conn, random, PlanLedger::Account, key, &[None], base);
+            }
+            link_login(&conn, payer, person, None);
+            link_login(&conn, payer, account, Some(person));
+            conn.execute(
+                "INSERT INTO credential_subscription(credential_ref,provider,plan_name,
+                     recurring_cost_minor,currency,amount_exponent,period,effective_from_ms,
+                     effective_to_ms,operator)
+                 VALUES(?1,?2,'plan',100,'USD',2,'month',?3,?3+1,'vault')",
+                params![payer, PROVIDER, moved_at + below(random, 9 * HOUR_MS)],
+            )
+            .unwrap();
+        }
+        for index in 0..500 {
             let month = u32::try_from(below(random, 4)).unwrap();
             let day = add_subscription_period(anchor, SubscriptionPeriod::Month, month)
                 .unwrap()
                 .timestamp_millis();
-            let call = Call {
+            let mut call = Call {
                 provider: choose(
                     random,
                     &[Some(PROVIDER), Some(PROVIDER), Some("other-provider"), None],
@@ -224,6 +281,13 @@ fn split_logins_match_the_full_ledger_over_random_plans_and_calls() {
                     &[Some((12, 0)), Some((123, -1)), Some((7, -2)), None],
                 ),
             };
+            if below(random, 3) == 0 {
+                let (person, account, payer) = choose(random, &movers);
+                let moved = call.at.is_some_and(|at| at >= moved_at);
+                call.provider = Some(PROVIDER);
+                call.account = Some(if moved { account } else { person });
+                call.resolved_credential = Some(payer);
+            }
             let id = add_call(&mut conn, &format!("{seed}-{index}"), &call);
             // A call no pricing pass has examined is incomplete.
             if below(random, 10) != 0 {
@@ -294,6 +358,18 @@ fn split_logins_match_the_full_ledger_over_random_plans_and_calls() {
         let mixed = assert_matches_ledger(&conn, &format!("seed {seed}, half without payers"));
         reads_without_payers += u64::from(mixed.unwrap() > read);
 
+        // One audit pass finds every hour whose calls a payer would have spared.
+        let (queued, mismatches) = payer_tests::audit(&conn, || ());
+        assert_eq!(mismatches, 0);
+        assert!(queued.iter().all(|hour| hour % 2 == 0));
+        queued_hours += queued.len();
+        catch_up(&mut conn);
+        let audited = assert_matches_ledger(&conn, &format!("seed {seed}, audited")).unwrap();
+        assert!(audited <= mixed.unwrap());
+        assert_no_read_for_a_missing_payer(&conn);
+        let again = payer_tests::audit(&conn, || ());
+        assert_eq!(again, (BTreeSet::new(), 0));
+
         // An hour that is both dirty and split must be read once, as a whole.
         conn.execute(
             "INSERT OR IGNORE INTO summary_dirty_hour
@@ -311,7 +387,8 @@ fn split_logins_match_the_full_ledger_over_random_plans_and_calls() {
     assert_eq!(undated_with_split, SEEDS);
     assert!(reports_with_dirty_hours > 0);
     assert!(merged_payers > 0);
-    assert!(reads_without_payers > 0);
+    assert_eq!(reads_without_payers, SEEDS);
+    assert!(queued_hours > 0);
 }
 
 #[test]
