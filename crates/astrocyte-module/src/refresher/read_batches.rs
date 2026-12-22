@@ -325,3 +325,7 @@ pub(crate) fn retain_paths<T>(map: &mut HashMap<PathBuf, T>, files: &HashSet<&Pa
 #[cfg(test)]
 #[path = "read_batches_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "read_batches_memory_tests.rs"]
+mod memory_tests;

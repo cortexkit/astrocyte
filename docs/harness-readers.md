@@ -23,10 +23,53 @@ a changed prefix makes the file be read again from the start. Events already
 recorded then come back as exact redeliveries, because each event's identity
 and content come from the file alone.
 
+The Pi, Claude Code, Codex, Oh My Pi, Kimi and Gemini readers save a full pass
+in batches (`read_batches.rs`). They read files in a fixed order. When about
+2,000 calls are collected, one transaction commits them with their set-aside
+records and the source's progress, and only then does the reader keep the resume
+points of exactly those files. One file is never split, so a very long
+transcript makes a larger batch. A failed write or a stop loses only its own
+batch: earlier batches stay recorded, and the next drain reads the lost batch's
+files again.
+
+A pass that has worked for two seconds ends early if some file was never read
+in this process, as after a start. The source then reports
+`has_unread_history`, and the next drain continues the same pass. It skips the
+files the pass already settled, including unreadable ones, whose reasons stay in
+the health report until the pass ends. Until the last batch, `source_runtime`
+holds the current success time and `pending_unknown=1`, so reports and the
+multiplier know that calls are missing, and health stays ok. The last batch
+clears the flag. Checking files that were read before is routine work: it never
+ends a pass early and does not count as unread history. After a failed drain
+`has_unread_history` is false, so the next ordinary tick does the retry. The fast
+lane commits its short tails in one transaction. Declared Claude Code and Pi
+folders are still read in one pass, because their acknowledgements cover the
+whole pass.
+
+Batches don't change what is recorded. Claude Code, Codex, Oh My Pi, Kimi and
+Gemini compare each call only with the ledger, in file order. Pi gives a call
+that several files contain to the best-ranked session: earliest header time,
+then session id, then project root. It reads the headers of new files first and
+then the files in that order, so the first copy to arrive already is the best
+one. A header without a time comes after all others. An owner that is already
+recorded never changes, even if a better-ranked copy appears later. One Pi file
+that can't be opened still fails the pass, and nothing after it is read.
+Tests: `pi_batches_match_whole_passes` and one like it for every other reader,
+`a_failed_batch_keeps_the_earlier_ones_and_the_next_pass_finishes`,
+`a_pass_pauses_at_its_time_limit_only_while_history_is_unread`.
+
+To recognise copies, Pi keeps two short digests and a shared session rank for
+every call, less than 200 bytes per call. The digest covers exactly the fields
+that must agree between copies; a copy that differs in one of them reaches
+quarantine. The other readers' resume points also keep something for every call:
+Claude Code its whole aggregated call, Kimi and Gemini JSONL each message's
+counts, and Codex up to 512 recent responses per file.
+
 Pi replaces its in-memory identity inventory for a file after a complete
 reread commits, even if the file now contains no calls. A partial reread does
 not discard the previous inventory. Full discovery removes files that are no
-longer present and drops identities that no remaining file reports.
+longer present and, at the end of the pass, drops identities that no remaining
+file reports.
 
 Claude Code and Codex resume snapshots share retained call and turn history.
 Each read journals the previous values of keys it changes, rather than copying
