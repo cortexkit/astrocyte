@@ -43,8 +43,8 @@
 
 use super::jsonl_resume::{read_appended_lines, JsonlResumePoint, PrefixCheck, ReadOptions};
 use super::roles::DerivedRole;
-use super::utils::parse_json_line;
-use serde::Deserialize;
+use super::utils::{parse_json_line, short_digest};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
@@ -77,7 +77,7 @@ struct GeminiMessage {
 /// a loose map and clamps absent and negative values to zero. Here every
 /// counter is `Option<u64>`: an absent counter stays absent, and a negative
 /// or non-integer one fails the message's decode, which is counted.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct GeminiTokens {
     input: Option<u64>,
     output: Option<u64>,
@@ -198,11 +198,12 @@ impl GeminiParseCounts {
 }
 
 /// What one file has shown so far: its session and every token message
-/// read, by id.
+/// read. A message is only ever compared for equality, so digests of its id and
+/// of its content are enough for as long as the file exists.
 #[derive(Debug, Default)]
 pub(crate) struct GeminiParseState {
     session_id: Option<String>,
-    seen: HashMap<String, (Option<String>, Option<String>, GeminiTokens)>,
+    seen: HashMap<[u8; 16], [u8; 16]>,
 }
 
 impl GeminiParseState {
@@ -234,8 +235,10 @@ impl GeminiParseState {
             return;
         };
         let content = (message.model, message.timestamp, tokens);
-        match self.seen.get(&message_id) {
-            Some(earlier) if *earlier == content => {
+        let digest = short_digest(&serde_json::to_vec(&content).expect("content is plain values"));
+        let id = short_digest(message_id.as_bytes());
+        match self.seen.get(&id) {
+            Some(earlier) if *earlier == digest => {
                 counts.repeated_messages += 1;
                 return;
             }
@@ -257,7 +260,7 @@ impl GeminiParseState {
         counts.input_conflicts += u64::from(usage.input == DerivedRole::Conflicted);
         calls.push(GeminiCall {
             session_id,
-            message_id: message_id.clone(),
+            message_id,
             model: model.clone(),
             occurred_at_ms: timestamp
                 .as_deref()
@@ -265,7 +268,7 @@ impl GeminiParseState {
                 .map(|timestamp| timestamp.timestamp_millis()),
             usage,
         });
-        self.seen.insert(message_id, content);
+        self.seen.insert(id, digest);
     }
 }
 

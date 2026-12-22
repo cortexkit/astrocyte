@@ -181,6 +181,13 @@ pub(crate) fn try_hash_file_range(
     Ok(hasher.finalize().into())
 }
 
+/// The first half of a SHA-256, to recognise a text that was read before without
+/// keeping it.
+pub(crate) fn short_digest(bytes: &[u8]) -> [u8; 16] {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    std::array::from_fn(|index| digest[index])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

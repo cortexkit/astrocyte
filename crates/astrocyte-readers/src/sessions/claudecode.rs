@@ -38,6 +38,11 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+#[path = "claudecode_finished.rs"]
+mod finished;
+
+use finished::{FinishedCalls, Recalled};
+
 /// How long a file must go without growing before a call that never got a
 /// `stop_reason` is ingested as interrupted.
 ///
@@ -299,7 +304,9 @@ use tests::CallHistory;
 ///
 /// Every call seen in the file is kept, emitted or not, so a late copy of an
 /// already-ingested call is compared against what was stored instead of
-/// being ingested as a new, partial call. Resume snapshots share that history;
+/// being ingested as a new, partial call. Once the ledger has a call, it is kept
+/// in a short form that loses nothing a late copy could be compared with (see
+/// `claudecode_finished.rs`). Resume snapshots share that history;
 /// a read journals changed keys until its caller commits or rolls it back.
 #[derive(Debug, Clone, Default)]
 struct ClaudeParseState {
@@ -317,7 +324,11 @@ struct ClaudeParseState {
 
 #[derive(Debug, Default)]
 struct ClaudeHistory {
+    /// Calls that wait for the ledger, and those that a line of the read under
+    /// way names. The latter hide their entry in `finished`.
     calls: CallHistory,
+    /// Calls the ledger has. Changes only when a read is committed.
+    finished: FinishedCalls,
     refused: HashSet<String>,
     /// Request ids seen only in compacted-context copies, not original usage.
     /// See `UsageRecord::is_compaction_replay`; these copies are never emitted.
@@ -359,8 +370,31 @@ impl ClaudeHistory {
                     self.replay_only.remove(&key);
                 }
             }
+        } else if shorten_finished_calls() {
+            self.shorten_calls(undo.into_iter().map(|(key, ..)| key));
         }
         self.active = false;
+    }
+
+    /// Move the calls among `changed` that the ledger now has to `finished`.
+    fn shorten_calls(&mut self, changed: impl Iterator<Item = String>) {
+        let mut rows = Vec::new();
+        for key in changed {
+            if self.refused.contains(&key) {
+                self.finished.remove(&key);
+            } else if let Some(row) = self
+                .calls
+                .get(&key)
+                .and_then(|aggregate| self.finished.shorten(aggregate))
+            {
+                rows.push(row);
+                self.calls.remove(&key);
+            }
+        }
+        if !rows.is_empty() {
+            self.finished.add(rows);
+        }
+        self.calls.shrink_to_fit();
     }
 }
 
@@ -428,6 +462,21 @@ impl ClaudeParseState {
             return;
         }
         history.save(&record.key);
+        if !history.calls.contains_key(&record.key) {
+            match history.finished.recall(&record) {
+                Recalled::Unknown => {}
+                Recalled::Call(aggregate) => {
+                    history.calls.insert(record.key.clone(), *aggregate);
+                }
+                // What merging the record into the whole call would find.
+                Recalled::Disagrees => {
+                    counts.calls_refused += 1;
+                    counts.calls_refused_after_emission += 1;
+                    history.refused.insert(record.key);
+                    return;
+                }
+            }
+        }
         if record.is_compaction_replay(self.last_compact_boundary_ms) {
             match history.calls.get(&record.key) {
                 // The original was read (in this parse or an earlier resumed
@@ -524,7 +573,7 @@ impl ClaudeParseState {
             .cloned()
             .collect();
         ready.sort_by_key(|key| history.calls[key].first_seen);
-        ready
+        let emissions = ready
             .into_iter()
             .map(|key| {
                 history.save(&key);
@@ -536,7 +585,11 @@ impl ClaudeParseState {
                 self.dirty.remove(&key);
                 aggregate.call.clone()
             })
-            .collect()
+            .collect();
+        // A first read makes the whole file's calls dirty, and this set stays in
+        // memory with the resume point.
+        self.dirty.shrink_to_fit();
+        emissions
     }
 
     fn pending_calls(&self) -> usize {
@@ -717,6 +770,28 @@ pub fn take_history_copies() -> usize {
     HISTORY_COPIES.with(|copies| copies.replace(0))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static KEEP_WHOLE_CALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keep every call in full in this thread's reads, so a test can compare the
+/// short form of finished calls with it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn keep_whole_calls(keep: bool) {
+    KEEP_WHOLE_CALLS.with(|it| it.set(keep));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn shorten_finished_calls() -> bool {
+    !KEEP_WHOLE_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn shorten_finished_calls() -> bool {
+    true
+}
+
 impl Clone for ClaudeResumePoint {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -746,6 +821,7 @@ impl ClaudeResumePoint {
                 state.next_ordinal,
                 state.last_compact_boundary_ms,
                 calls,
+                &history.finished,
                 refused,
                 replay,
                 dirty
@@ -1134,6 +1210,11 @@ mod tests {
             self.visits.set(self.visits.get() + 1);
         }
 
+        pub(super) fn contains_key(&self, key: &str) -> bool {
+            self.visit();
+            self.rows.contains_key(key)
+        }
+
         pub(super) fn get(&self, key: &str) -> Option<&CallAggregate> {
             self.visit();
             self.rows.get(key)
@@ -1151,6 +1232,10 @@ mod tests {
         pub(super) fn remove(&mut self, key: &String) {
             self.visit();
             self.rows.remove(key);
+        }
+
+        pub(super) fn shrink_to_fit(&mut self) {
+            self.rows.shrink_to_fit();
         }
 
         pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &CallAggregate)> {
@@ -1291,6 +1376,129 @@ mod tests {
             0,
             "quiet polls must not visit emitted aggregates"
         );
+    }
+
+    /// SplitMix64: the lines must be the same on every machine.
+    fn random(state: &mut u64, below: u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % below
+    }
+
+    /// One line of call `id`, mostly like its other lines.
+    fn random_line(seed: &mut u64, id: u64) -> String {
+        let mut unusual = |percent| random(seed, 100) < percent;
+        let session = if unusual(3) { "other" } else { "s1" };
+        let message = if unusual(3) { "other" } else { "msg" };
+        let model = if unusual(3) {
+            "null"
+        } else {
+            "\"claude-opus-5\""
+        };
+        let cwd = if unusual(3) { "/elsewhere" } else { "/work" };
+        let stop = match (unusual(25), unusual(5)) {
+            (true, _) => "null",
+            (false, true) => "\"max_tokens\"",
+            _ => "\"end_turn\"",
+        };
+        // Calls 0 to 9 are timed ten seconds apart, their lines mostly alike.
+        let second = 10 * id + if unusual(10) { 1 } else { 5 };
+        let timestamp = if unusual(4) {
+            String::new()
+        } else {
+            format!("\"timestamp\":\"2026-09-01T00:00:{second:02}.000Z\",")
+        };
+        let replayed = unusual(8);
+        let output = match (unusual(15), unusual(8)) {
+            (true, _) => 40,
+            (_, true) => 1,
+            _ => 20,
+        };
+        // Call 9 has a counter that the short form can't hold.
+        let read = if id == 9 { 5_000_000_000_u64 } else { 5 };
+        let usage = if replayed {
+            "\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0".to_string()
+        } else if unusual(4) {
+            format!("\"output_tokens\":{output}")
+        } else {
+            format!("\"input_tokens\":3,\"output_tokens\":{output},\"cache_read_input_tokens\":{read},\"cache_creation_input_tokens\":7")
+        };
+        let request = if id == 8 {
+            String::new()
+        } else {
+            format!("\"requestId\":\"r{id}\",")
+        };
+        format!(
+            "{{\"type\":\"assistant\",{timestamp}{request}\"sessionId\":\"{session}\",\"cwd\":\"{cwd}\",\"message\":{{\"id\":\"{message}_{id}\",\"model\":{model},\"stop_reason\":{stop},\"usage\":{{{usage}}}}}}}\n"
+        )
+    }
+
+    /// Whatever line comes after a call was handed over, a reader that keeps
+    /// finished calls in their short form reports exactly what one that keeps
+    /// them whole reports: the same calls, refusals, replays and waiting calls.
+    #[test]
+    fn late_lines_give_the_same_result_with_short_and_whole_calls() {
+        let mut shortened = 0;
+        let mut totals = ClaudeParseCounts::default();
+        for seed in 0..400 {
+            let mut seed: u64 = seed;
+            let (_dir, path) = file_with("");
+            let mut points: [Option<ClaudeResumePoint>; 2] = [None, None];
+            let mut now = 0;
+            for _ in 0..8 {
+                let mut text = String::new();
+                for _ in 0..random(&mut seed, 8) {
+                    if random(&mut seed, 12) == 0 {
+                        let second = random(&mut seed, 60);
+                        text.push_str(&format!("{{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"timestamp\":\"2026-09-01T00:00:{second:02}.500Z\"}}\n"));
+                    }
+                    let id = random(&mut seed, 10);
+                    text.push_str(&random_line(&mut seed, id));
+                }
+                append(&path, &text);
+                now += if random(&mut seed, 3) == 0 { WINDOW } else { 1 };
+                let refused_write = random(&mut seed, 4) == 0;
+                let mut reports = Vec::new();
+                for (index, point) in points.iter_mut().enumerate() {
+                    let previous = point.take();
+                    // The second reader keeps whole calls.
+                    keep_whole_calls(index == 1);
+                    if refused_write {
+                        let (_, transaction) = parse_claude_file_transactional(
+                            &path,
+                            previous.clone(),
+                            ClaudePrefixCheck::Window,
+                            now,
+                            WINDOW,
+                        );
+                        transaction.rollback();
+                    }
+                    let parse = parse(&path, previous, now);
+                    keep_whole_calls(false);
+                    *point = parse.resume;
+                    reports.push((
+                        parse.calls,
+                        parse.counts,
+                        parse.pending_calls,
+                        parse.set_aside,
+                    ));
+                }
+                assert_eq!(reports[0], reports[1], "seed {seed}");
+                totals.calls_refused_after_emission += reports[0].1.calls_refused_after_emission;
+                totals.replayed_records += reports[0].1.replayed_records;
+                let held = |point: &Option<ClaudeResumePoint>| {
+                    let state = &point.as_ref().unwrap().0.state.parse;
+                    let calls = state.history.lock().unwrap().calls.len();
+                    calls
+                };
+                shortened += held(&points[1]) - held(&points[0]);
+            }
+        }
+        assert!(shortened > 1_000, "{shortened}");
+        assert!(totals.calls_refused_after_emission > 100, "{totals:?}");
+        assert!(totals.replayed_records > 100, "{totals:?}");
     }
 
     #[test]
