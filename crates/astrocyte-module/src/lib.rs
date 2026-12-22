@@ -3,6 +3,8 @@
 //! Shared metering integrations for the daemon and management consumers.
 //! Keeping these modules here gives their unit tests one owning test target.
 
+#[doc(hidden)]
+pub mod abandoned_read;
 mod absent_backoff;
 mod bus_publications;
 #[cfg(test)]

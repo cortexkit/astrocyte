@@ -1780,72 +1780,155 @@ fn plan_key(
 ) -> Result<SubscriptionBucketKey, ReportError> {
     subscription_bucket(found, time)
 }
-/// The subscription report reads clean cells unless a matching plan or billing
-/// period boundary falls inside their hour. Such seam hours need event times
-/// from the ledger; credential identity itself is retained in summary cells.
+/// The provider, account and paying credential one summary cell can tell apart.
+/// The credential is set only when the call names no account: cells with an
+/// account don't record it, so such a login can stand for several credentials.
+type Login = (Option<String>, Option<String>, Option<String>);
+
+/// The logins of each clean hour whose cells don't say which plan period their
+/// calls belong to: a plan or billing period changes inside the hour, or the
+/// calls may be paid by several credentials with different plans. Their calls
+/// are read from the ledger and their cells are not used.
+type SplitLogins = BTreeMap<Hour, BTreeSet<Login>>;
+
+fn login(key: &Key) -> Login {
+    (
+        key.0[Grouping::Provider as usize].clone(),
+        key.0[Grouping::Account as usize].clone(),
+        key.2.clone(),
+    )
+}
+
+/// The clean cells the subscription report can use, and the logins it has to
+/// read from the ledger instead. A split login doesn't make its hour dirty:
+/// every other login's cells in that hour are still exact.
 fn subscription_frame<'c>(
     conn: &'c Connection,
     plans: &SubscriptionMatches<'_>,
-) -> Result<Option<Frame<'c>>, ReportError> {
-    let mut seams = BTreeMap::new();
-    frame(
+) -> Result<Option<(Frame<'c>, SplitLogins)>, ReportError> {
+    use std::collections::btree_map::Entry;
+    let mut checked: BTreeMap<Hour, BTreeMap<Login, bool>> = BTreeMap::new();
+    let Some(mut frame) = frame(
         conn,
         |hour, key, cell| {
-            if hour.kind == 1 || !is_subscription(key) {
+            if hour.kind == 1 || !is_subscription(key) || cell.subscription_complete == 0 {
                 return Ok(false);
             }
-            let Some(provider) = &key.0[Grouping::Provider as usize] else {
-                return Ok(false);
-            };
-            if cell.subscription_complete == 0 {
-                return Ok(false);
+            let logins = checked.entry(hour).or_default();
+            if let Entry::Vacant(login) = logins.entry(login(key)) {
+                let split = login_is_split(plans, login.key(), interval(hour)?)?;
+                login.insert(split);
             }
-            let account = &key.0[Grouping::Account as usize];
-            let payer = &key.2;
-            let cache = (hour, provider.clone(), account.clone(), payer.clone());
-            if let Some(seam) = seams.get(&cache) {
-                return Ok(*seam);
-            }
-            let (start, end) = interval(hour)?;
-            let account = account.as_deref();
-            let payer = payer.as_deref();
-            if payer.is_none()
-                && account.is_some_and(|account| {
-                    plans.summary_needs_payer(provider, account, (start, end))
-                })
-            {
-                seams.insert(cache, true);
-                return Ok(true);
-            }
-            let boundary = plans.has_boundary(provider, account, payer, (start, end));
-            let from = plans
-                .find(provider, account, payer, start)
-                .map(|plan| plan_key(&plan, start))
-                .transpose()?;
-            let to = plans
-                .find(provider, account, payer, end)
-                .map(|plan| plan_key(&plan, end))
-                .transpose()?;
-            let seam = boundary || from != to;
-            seams.insert(cache, seam);
-            Ok(seam)
+            Ok(false)
         },
         false,
         is_subscription,
+    )?
+    else {
+        return Ok(None);
+    };
+    let split: SplitLogins = checked
+        .into_iter()
+        // An hour that failed the frame's own checks is already read whole.
+        .filter(|(hour, _)| frame.clean.contains(hour))
+        .map(|(hour, logins)| {
+            let split = logins.into_iter().filter(|(_, split)| *split);
+            (hour, split.map(|(login, _)| login).collect::<BTreeSet<_>>())
+        })
+        .filter(|(_, logins)| !logins.is_empty())
+        .collect();
+    // This also drops the login's cells without a complete call. The ledger
+    // read returns those calls too, so keeping the cells would count them twice.
+    frame.cells.retain(|(_, hour, key, _)| {
+        split
+            .get(hour)
+            .is_none_or(|logins| !logins.contains(&login(key)))
+    });
+    Ok(Some((frame, split)))
+}
+
+fn login_is_split(
+    plans: &SubscriptionMatches<'_>,
+    (provider, account, payer): &Login,
+    (start, end): (i64, i64),
+) -> Result<bool, ReportError> {
+    let Some(provider) = provider else {
+        return Ok(false);
+    };
+    let (account, payer) = (account.as_deref(), payer.as_deref());
+    if payer.is_none()
+        && account.is_some_and(|account| plans.summary_needs_payer(provider, account, (start, end)))
+    {
+        return Ok(true);
+    }
+    let bucket = |at| {
+        plans
+            .find(provider, account, payer, at)
+            .map(|plan| plan_key(&plan, at))
+            .transpose()
+    };
+    Ok(
+        plans.has_boundary(provider, account, payer, (start, end))
+            || bucket(start)? != bucket(end)?,
     )
+}
+
+/// The subscription calls of `logins` logins in one hour. Bound parameters:
+/// the hour's first and last millisecond, then each login's three values.
+fn split_login_events_sql(logins: usize) -> String {
+    let logins = (0..logins)
+        .map(|login| {
+            let first = 3 + login * 3;
+            format!(
+                "e.provider IS ?{first} AND e.account_ref IS ?{} AND CASE WHEN e.account_ref IS NULL
+                     THEN COALESCE(e.resolved_credential,e.auth_selection) END IS ?{}",
+                first + 1,
+                first + 2
+            )
+        })
+        .collect::<Vec<_>>();
+    subscription_events_sql(Some(&format!(
+        "e.occurred_at_ms BETWEEN ?1 AND ?2 AND ({})",
+        disjunction(&logins)
+    )))
+}
+
+fn load_split_login_events(
+    conn: &Connection,
+    split: &SplitLogins,
+    events: &mut Vec<SubscriptionEvent>,
+) -> Result<(), ReportError> {
+    use rusqlite::types::Value;
+    let text = |value: &Option<String>| value.clone().map_or(Value::Null, Value::Text);
+    for (hour, logins) in split {
+        let (start, end) = interval(*hour)?;
+        let mut parameters = vec![Value::Integer(start), Value::Integer(end)];
+        for (provider, account, payer) in logins {
+            parameters.extend([text(provider), text(account), text(payer)]);
+        }
+        // Most hours split the same few logins, so the statement repeats.
+        let mut statement = conn.prepare_cached(&split_login_events_sql(logins.len()))?;
+        append_subscription_events(
+            statement.query(rusqlite::params_from_iter(parameters))?,
+            events,
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn subscription(
     conn: &Connection,
-    request: &SubscriptionReportRequest,
+    _request: &SubscriptionReportRequest,
 ) -> Result<Option<SubscriptionReport>, ReportError> {
     let account_plans = load_subscriptions(conn, PlanLedger::Account)?;
     let credential_plans = load_subscriptions(conn, PlanLedger::Credential)?;
     let plans = SubscriptionMatches::new(conn, &account_plans, &credential_plans)?;
-    let Some(mut frame) = subscription_frame(conn, &plans)? else {
+    let Some((mut frame, split)) = subscription_frame(conn, &plans)? else {
         return Ok(None);
     };
-    let base = subscription_report_base(conn, request, Some(&frame.dirty))?;
+    let mut events = load_subscription_events(conn, Some(&frame.dirty))?;
+    load_split_login_events(conn, &split, &mut events)?;
+    let base = reduce_subscription_events(conn, &events)?;
     let mut coverage = base.coverage;
     let mut rows: BTreeMap<SubscriptionBucketKey, SubscriptionAccumulator> = BTreeMap::new();
     let mut credential_rows = BTreeMap::new();
@@ -1994,6 +2077,7 @@ pub(super) fn subscription(
 #[cfg(test)]
 mod tests {
     mod allowance_tests;
+    mod split_login_tests;
     use super::*;
     use crate::fact::ChargeBasis;
     use crate::test_support::conn;
@@ -2857,9 +2941,10 @@ mod tests {
         let plans = load_subscriptions(&conn, PlanLedger::Account).unwrap();
         let credential_plans = load_subscriptions(&conn, PlanLedger::Credential).unwrap();
         let matches = SubscriptionMatches::new(&conn, &plans, &credential_plans).unwrap();
-        let frame = subscription_frame(&conn, &matches)
+        let (frame, split) = subscription_frame(&conn, &matches)
             .unwrap()
             .expect("summaries used");
+        assert!(split.is_empty());
         let hour = |number| Hour { kind: 0, number };
         assert_eq!(
             frame.clean,

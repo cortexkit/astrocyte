@@ -442,12 +442,21 @@ impl SharedState {
     /// The operation's own `(code, message)` refusal is returned unchanged;
     /// only a failure the operation did not produce (SQLite at BEGIN or COMMIT
     /// on the reader, a poisoned lock) is reported under the code `internal`.
+    ///
+    /// Inside a served read whose caller is gone, the running statement stops
+    /// and the result is `abandoned_read::refusal`.
     pub(crate) fn with_read_op<T>(
         &self,
         operation: impl FnOnce(&Connection) -> Result<T, (String, String)>,
     ) -> Result<T, (String, String)> {
-        self.with_read_conn_split(operation)
+        let caller_gone = crate::abandoned_read::caller_gone();
+        self.with_read_conn_split(caller_gone.as_ref(), operation)
             .map_err(|failure| match failure {
+                // The operation reports the interrupted statement as a failure
+                // of its own, so the caller's state decides, not the error.
+                _ if caller_gone.as_ref().is_some_and(|gone| gone()) => {
+                    crate::abandoned_read::refusal()
+                }
                 StoreFailure::Operation(refusal) => refusal,
                 StoreFailure::Store(error) => ("internal".into(), error),
             })
@@ -456,18 +465,27 @@ impl SharedState {
     /// The body of `with_read_op`.
     fn with_read_conn_split<T, E>(
         &self,
+        caller_gone: Option<&crate::abandoned_read::CallerGone>,
         operation: impl FnOnce(&Connection) -> Result<T, E>,
     ) -> Result<T, StoreFailure<E>> {
         match &self.0.store {
-            StateStore::Leased { readers, .. } => {
-                readers.with(|conn| self.run_read_transaction(conn, operation))
-            }
+            StateStore::Leased { readers, .. } => readers
+                .with(caller_gone, |conn| {
+                    self.run_read_transaction(conn, operation)
+                })
+                .map_err(sqlite_read_failure)?
+                .unwrap_or_else(|| Err(StoreFailure::Store("the caller is gone".into()))),
             #[cfg(any(test, feature = "test-support"))]
             StateStore::Direct(connection) => {
-                let guard = connection
+                let mut guard = connection
                     .lock()
                     .map_err(|_| StoreFailure::Store("store mutex poisoned".into()))?;
-                self.run_read_transaction(&guard, operation)
+                if let Some(caller_gone) = caller_gone {
+                    read_pool::stop_when(&mut guard, caller_gone).map_err(sqlite_read_failure)?;
+                }
+                let output = self.run_read_transaction(&guard, operation);
+                read_pool::never_stop(&mut guard).map_err(sqlite_read_failure)?;
+                output
             }
         }
     }
@@ -487,11 +505,8 @@ impl SharedState {
 
     /// Make the next served read, on either connection, run `pause` first.
     /// A test uses this to hold a report mid-flight at a point of its choosing.
-    #[cfg(test)]
-    pub(crate) fn pause_next_read_for_test(
-        &self,
-        pause: impl FnOnce(&Connection) + Send + 'static,
-    ) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_next_read_for_test(&self, pause: impl FnOnce(&Connection) + Send + 'static) {
         *self.0.read_pause.lock().unwrap() = Some(Box::new(pause));
     }
 
@@ -1179,7 +1194,7 @@ impl SharedState {
             .recent_steps
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let rebuilt = self.with_read_conn_split(|conn| memory.rebuild(conn, now_ms));
+        let rebuilt = self.with_read_conn_split(None, |conn| memory.rebuild(conn, now_ms));
         match rebuilt {
             Ok(()) => tracing::info!(target: "astrocyte",
                 elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1605,10 +1620,13 @@ mod report_reader_tests {
                 .execute("CREATE TABLE must_be_read_only (id INTEGER)", [])
                 .is_err());
         };
-        readers.with(|first| {
-            assert_reader_settings(first);
-            readers.with(assert_reader_settings);
-        });
+        let checked = readers
+            .with(None, |first| {
+                assert_reader_settings(first);
+                readers.with(None, assert_reader_settings).unwrap()
+            })
+            .unwrap();
+        assert_eq!(checked, Some(Some(())));
         store
             .with_conn(|writer| {
                 let writer_cache: i64 =
@@ -2105,7 +2123,10 @@ mod read_connection_tests {
         let StateStore::Leased { readers, .. } = &state.0.store else {
             unreachable!("leased_test_state builds a leased store")
         };
-        readers.with(|conn| conn.execute_batch("BEGIN").unwrap());
+        readers
+            .with(None, |conn| conn.execute_batch("BEGIN").unwrap())
+            .unwrap()
+            .unwrap();
 
         let (code, message) =
             crate::ops::dispatch(&state, crate::ops::OP_LEDGER_COVERAGE, json!({})).unwrap_err();
@@ -2121,6 +2142,42 @@ mod read_connection_tests {
             message.contains("sqlite code 1,"),
             "the message must carry SQLite's result code: {message}"
         );
+    }
+
+    /// The pool lends the reader it got back last, so the read after a stopped
+    /// one runs on the same connection. It serves another caller, so the first
+    /// caller's cancellation must not stop it.
+    #[test]
+    fn a_reader_serves_the_next_read_after_a_stopped_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let directory = tempfile::TempDir::new().unwrap();
+        let state = leased_test_state(&directory);
+        let count = |conn: &Connection| {
+            conn.query_row(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000)
+                 SELECT COUNT(*) FROM n",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| ("internal".to_string(), error.to_string()))
+        };
+        let gone = Arc::new(AtomicBool::new(false));
+        let caller_gone = Arc::clone(&gone);
+        let stopped = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::abandoned_read::stop_reads_when(
+                move || caller_gone.load(Ordering::Relaxed),
+                async {
+                    state.with_read_op(|conn| {
+                        assert_eq!(count(conn), Ok(100_000), "the caller still waits");
+                        gone.store(true, Ordering::Relaxed);
+                        count(conn)
+                    })
+                },
+            ));
+        assert_eq!(stopped, Err(crate::abandoned_read::refusal()));
+        assert_eq!(state.with_read_op(count), Ok(100_000));
     }
 
     /// The reader is opened read-only: SQLite refuses a write on it with its

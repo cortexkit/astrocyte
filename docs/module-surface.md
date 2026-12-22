@@ -50,6 +50,14 @@ see [operations](operations.md).
   `{"size": <reply bytes>, "limit": <limit>}`, on the request's own route and
   correlation id. Test:
   `oversized_route_reply_is_refused_frame_too_large_on_its_own_correlation`.
+- A read whose caller stops waiting is stopped too, and gives its read
+  connection back. The caller's cancellation, the end of its route or an
+  unannounced end of the daemon connection interrupts the running SQLite
+  statement, or the wait for a free read connection. A caller that cancelled
+  and still listens gets `cancelled`. Ledger writes and budget operations are
+  never stopped this way. A caller that stops waiting without cancelling or
+  closing its route is not noticed, because a request carries no deadline.
+  Test: `an_abandoned_report_frees_its_read_connection`.
 - A request whose handler panics is refused `internal`, and the module then
   stops with a non-zero exit, because a panic may have left shared state
   broken. Test: `handler_panic_replies_before_serving_ends_with_nonzero_exit`.
@@ -730,11 +738,11 @@ dropping a successful computer.
   `coverage.events_covered_by_credential` counts the account-less events those
   plans cover. Such events are not counted in `coverage.events_unpriced`;
   `coverage.events_without_account` still counts every dated event with no
-  account. Hours holding a fully priced account-less subscription call on a
-  provider with a credential plan in force are read from the ledger rather
-  than the hourly summary. Tests:
-  `vault_key_only_plan_covers_past_calls_by_paying_credential` and
-  `credential_plan_seams_only_hours_with_covered_account_less_calls`.
+  account. In an hour where a plan or billing period changes, only the calls of
+  the logins it affects are read from the ledger rather than the hourly
+  summary (see [Rebuilding and reading](data-model.md#rebuilding-and-reading)).
+  Tests: `vault_key_only_plan_covers_past_calls_by_paying_credential` and
+  `credential_plan_boundaries_still_reduce_only_the_matching_seam_hours`.
   It adds optional diagnostic members; the request remains `{}`, so the params
   schema stays at version 2. `unpriced_plans` lists `{plan_key, provider,
   plan_tier, accounts}` for exact vault keys without a usable sourced price.

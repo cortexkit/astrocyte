@@ -1056,7 +1056,7 @@ Migration 48 advances summaries to format 4 and adds the hidden
 `COALESCE(resolved_credential, auth_selection)` only for subscription-included
 events whose `account_ref` is NULL; every other event uses the dictionary's
 NULL value (id 0). Spend-report groupings do not change. Clean subscription
-cells can match credential plans exactly without reducing their hours from
+cells can match credential plans exactly without reading their calls from
 the ledger, unless a matching plan or billing-period boundary cuts the hour.
 The migration discards only `summary_cell`, `summary_quantity` and
 `summary_money` rows and recreates those tables with their keys, foreign keys
@@ -1159,12 +1159,25 @@ than publishing a partial answer.
 A report reads the manifest, dirty keys, summary rows and required base rows in
 one caller-owned SQLite snapshot. It uses summaries only for complete, clean
 whole hours whose published revision and format match. Dirty hours, missing
-summaries and hours that cross a local-calendar or subscription-plan boundary
-use the original event timestamps and base-row logic. This includes fractional
-timezone offsets, daylight-saving changes and arbitrary plan effective times.
-The two sources are disjoint, so no event is counted twice. When dirty coverage
-is broad, or a derived value cannot be used safely, the reader retains the
-original full base-row path.
+summaries and hours that cross a local-calendar boundary use the original event
+timestamps and base-row logic. This includes fractional timezone offsets and
+daylight-saving changes. The two sources are disjoint, so no event is counted
+twice. When dirty coverage is broad, or a derived value cannot be used safely,
+the reader retains the original full base-row path.
+
+A plan can start or end at any millisecond, and so can a billing period. When
+one does so inside a clean hour, `spend.subscription.report` leaves out only the
+summary cells of the logins it affects and reads those logins' calls in that
+hour from the ledger. Every other login's cells in the hour stay in use. A login
+here is what a cell can tell apart: provider and account, or provider and paying
+credential for calls without an account. Cells with an account don't record the
+paying credential, so an account whose calls might be paid by several
+credentials with different plans is also read from the ledger, for every hour
+in which that is possible. Reading a login's calls costs time in proportion to
+their number, and no summary can avoid it. Tests:
+`split_logins_match_the_full_ledger_over_random_plans_and_calls`,
+`a_boundary_hour_reads_only_the_calls_of_the_login_it_splits`,
+`split_login_calls_seek_their_hour_in_the_time_index`.
 
 Subscription plans and costs, ingest freshness, set-aside evidence and current
 capacity are still read live rather than being frozen into the cube. Rate

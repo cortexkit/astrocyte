@@ -7,7 +7,9 @@
 
 #[cfg(test)]
 use astrocyte_module::test_support;
-use astrocyte_module::{config, managed_settings, ops, route_reply, state, step_feed};
+use astrocyte_module::{
+    abandoned_read, config, managed_settings, ops, route_reply, state, step_feed,
+};
 
 use std::{
     collections::HashMap,
@@ -755,6 +757,40 @@ struct AstrocyteHandler {
 #[cfg(test)]
 mod managed_settings_tests;
 
+impl AstrocyteHandler {
+    /// Answer one admitted unary request.
+    async fn answer(&self, method: &str, params: Value, route: &RouteBind) -> HandlerOutcome {
+        if method == ops::OP_STEPS_READ {
+            tokio::task::block_in_place(|| step_feed::read_outcome(&self.state, params))
+        } else if method == ops::OP_WATERMARK_GET {
+            // A read on the reader connection, answered for the principal
+            // the daemon attested when this route was bound, never for one
+            // the request names.
+            let outcome = tokio::task::block_in_place(|| {
+                ops::watermark_get(&self.state, route.principal.as_ref(), params)
+            });
+            route_reply::from_dispatch(method, outcome)
+        } else if let (ops::OP_VERDICT, Some(Principal::Reserved { module_id })) =
+            (method, route.principal.as_ref())
+        {
+            let outcome = tokio::task::block_in_place(|| {
+                ops::budget_verdict_for_module(&self.state, &params, module_id)
+            });
+            route_reply::from_dispatch(method, outcome)
+        } else if let (ops::OP_BUDGET_WITHDRAW, Some(Principal::Reserved { module_id })) =
+            (method, route.principal.as_ref())
+        {
+            let outcome = ops::budget_withdraw_for_module(&self.state, params, module_id).await;
+            route_reply::from_dispatch(method, outcome)
+        } else {
+            if let Some(refused) = fleet_admission::refuse_relay_fleet(method, &params, route) {
+                return refused;
+            }
+            dispatch_route_request(&self.state, method, params, route)
+        }
+    }
+}
+
 #[async_trait]
 impl ModuleHandler for AstrocyteHandler {
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
@@ -905,36 +941,12 @@ impl ModuleHandler for AstrocyteHandler {
             }
         }
         let method = request.method.as_str();
-        let outcome = if method == ops::OP_STEPS_READ {
-            tokio::task::block_in_place(|| step_feed::read_outcome(&self.state, request.params))
-        } else if method == ops::OP_WATERMARK_GET {
-            // A read on the reader connection, answered for the principal
-            // the daemon attested when this route was bound, never for one
-            // the request names.
-            let outcome = tokio::task::block_in_place(|| {
-                ops::watermark_get(&self.state, route.principal.as_ref(), request.params)
-            });
-            route_reply::from_dispatch(method, outcome)
-        } else if let (ops::OP_VERDICT, Some(Principal::Reserved { module_id })) =
-            (method, route.principal.as_ref())
-        {
-            let outcome = tokio::task::block_in_place(|| {
-                ops::budget_verdict_for_module(&self.state, &request.params, module_id)
-            });
-            route_reply::from_dispatch(method, outcome)
-        } else if let (ops::OP_BUDGET_WITHDRAW, Some(Principal::Reserved { module_id })) =
-            (method, route.principal.as_ref())
-        {
-            let outcome =
-                ops::budget_withdraw_for_module(&self.state, request.params, module_id).await;
-            route_reply::from_dispatch(method, outcome)
+        let answer = self.answer(method, request.params, &route);
+        let outcome = if is_mutating_operation(method) {
+            answer.await
         } else {
-            if let Some(refused) =
-                fleet_admission::refuse_relay_fleet(method, &request.params, &route)
-            {
-                return refused;
-            }
-            dispatch_route_request(&self.state, method, request.params, &route)
+            let cancelled = ctx.cancellation_token();
+            abandoned_read::stop_reads_when(move || cancelled.is_cancelled(), answer).await
         };
         route_reply::finish(method, outcome)
     }
@@ -4813,6 +4825,119 @@ mod tests {
         );
         handler.on_connection_end(ConnectionEnd::Eof).await;
         assert_eq!(handler.routes.of(handle).principal, None);
+    }
+
+    /// Holds one pooled reader in SQLite statements, like a report over a very
+    /// large ledger, until one is interrupted. `finish` ends it either way, so
+    /// a failing test leaves nothing running.
+    fn hold_next_read(
+        state: &SharedState,
+        finish: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<bool>,
+    ) {
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (stopped, was_interrupted) = tokio::sync::oneshot::channel();
+        let finish = Arc::clone(finish);
+        state.pause_next_read_for_test(move |conn| {
+            started.send(()).unwrap();
+            let mut interrupted = false;
+            while !interrupted && !finish.load(std::sync::atomic::Ordering::Relaxed) {
+                let counted = conn.query_row(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000000)
+                     SELECT COUNT(*) FROM n",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                );
+                interrupted = counted.is_err_and(|error| {
+                    error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+                });
+            }
+            let _ = stopped.send(interrupted);
+        });
+        (has_started, was_interrupted)
+    }
+
+    /// Two reports nobody waits for hold both pooled readers. Their callers'
+    /// cancellations free the readers for the next report, and one cancelled
+    /// before it got a reader is answered while both are still in use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn an_abandoned_report_frees_its_read_connection() {
+        struct FinishOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for FinishOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let finish = FinishOnDrop(Arc::default());
+        let directory = tempfile::TempDir::new().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        state
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
+                     INSERT INTO usage_event(event_id,producer,producer_ref,charge_basis,
+                         occurred_at_ms,recorded_at_ms)
+                     SELECT 'event-'||i,'fixture','call-'||i,'subscription_included',i,i FROM n;",
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let daemon = FakeDaemon::start().await;
+        let refresher = IdleRefresher::new();
+        let serving = serve_idle(&daemon, Arc::clone(&state), &refresher);
+        let mut stream = daemon.accept_and_ack().await;
+        bind(&mut stream, 5, 1, 1).await;
+        let report = |corr| request_frame(5, corr, ops::OP_SUBSCRIPTION_REPORT, json!({}));
+        let cancel = |corr| route_frame(FrameType::Cancel, 5, 1, corr, Vec::new());
+        let code = |frame: &Frame| {
+            assert_eq!(frame.header.ty, FrameType::Error);
+            serde_json::from_slice::<ErrorBody>(&frame.body)
+                .unwrap()
+                .code
+        };
+
+        let mut interrupted = Vec::new();
+        for corr in [10, 11] {
+            let (started, stopped) = hold_next_read(&state, &finish.0);
+            send(&mut stream, report(corr)).await;
+            tokio::time::timeout(HANG_GUARD, started)
+                .await
+                .expect("the report never started its read")
+                .unwrap();
+            interrupted.push(stopped);
+        }
+
+        send(&mut stream, report(12)).await;
+        send(&mut stream, cancel(12)).await;
+        assert_eq!(code(&frame_for(&mut stream, 5, 12).await), "cancelled");
+        assert!(interrupted
+            .iter_mut()
+            .all(|stopped| stopped.try_recv().is_err()));
+
+        send(&mut stream, report(13)).await;
+        for (corr, stopped) in [10, 11].into_iter().zip(interrupted) {
+            send(&mut stream, cancel(corr)).await;
+            assert!(tokio::time::timeout(HANG_GUARD, stopped)
+                .await
+                .expect("the abandoned report kept running")
+                .unwrap());
+        }
+        let mut waiting = std::collections::BTreeSet::from([10, 11, 13]);
+        while !waiting.is_empty() {
+            let frame = next_frame(&mut stream).await;
+            if frame.header.channel != 5 || !waiting.remove(&frame.header.corr) {
+                continue;
+            }
+            if frame.header.corr == 13 {
+                assert_eq!(answer_of(&frame)["coverage"]["events_total"], 500);
+            } else {
+                assert_eq!(code(&frame), "cancelled");
+            }
+        }
+        drop(stream);
+        let _ = served(serving, "serving did not end at EOF").await;
     }
 
     /// A subscriber's Cancel ends its subscription with a `cancelled`

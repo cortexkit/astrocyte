@@ -1987,7 +1987,13 @@ fn subscription_report_base(
     _request: &SubscriptionReportRequest,
     filter: Option<&str>,
 ) -> Result<SubscriptionReport, ReportError> {
-    let events = load_subscription_events(conn, filter)?;
+    reduce_subscription_events(conn, &load_subscription_events(conn, filter)?)
+}
+
+fn reduce_subscription_events(
+    conn: &Connection,
+    events: &[SubscriptionEvent],
+) -> Result<SubscriptionReport, ReportError> {
     let account_plans = load_subscriptions(conn, PlanLedger::Account)?;
     let credential_plans = load_subscriptions(conn, PlanLedger::Credential)?;
     let plans = SubscriptionMatches::new(conn, &account_plans, &credential_plans)?;
@@ -2003,7 +2009,7 @@ fn subscription_report_base(
         events_covered_by_credential: 0,
     };
 
-    for event in &events {
+    for event in events {
         coverage.events_total = coverage
             .events_total
             .checked_add(1)
@@ -2206,6 +2212,7 @@ thread_local! {
     static SUBSCRIPTION_LEDGER_HOURS: std::cell::RefCell<BTreeSet<Option<i64>>> = const {
         std::cell::RefCell::new(BTreeSet::new())
     };
+    static SUBSCRIPTION_LEDGER_EVENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn subscription_events_sql(filter: Option<&str>) -> String {
@@ -2242,9 +2249,16 @@ fn load_subscription_events(
     conn: &Connection,
     filter: Option<&str>,
 ) -> Result<Vec<SubscriptionEvent>, ReportError> {
+    let mut events = Vec::new();
     let mut statement = conn.prepare(&subscription_events_sql(filter))?;
-    let mut rows = statement.query([])?;
-    let mut events: Vec<SubscriptionEvent> = Vec::new();
+    append_subscription_events(statement.query([])?, &mut events)?;
+    Ok(events)
+}
+
+fn append_subscription_events(
+    mut rows: rusqlite::Rows<'_>,
+    events: &mut Vec<SubscriptionEvent>,
+) -> Result<(), ReportError> {
     let mut last_rowid = None;
     while let Some(row) = rows.next()? {
         let rowid: i64 = row.get(0)?;
@@ -2255,6 +2269,8 @@ fn load_subscription_events(
             SUBSCRIPTION_LEDGER_HOURS.with_borrow_mut(|hours| {
                 hours.insert(occurred_at_ms.map(|ms| ms.div_euclid(3_600_000)));
             });
+            #[cfg(test)]
+            SUBSCRIPTION_LEDGER_EVENTS.set(SUBSCRIPTION_LEDGER_EVENTS.get() + 1);
             events.push(SubscriptionEvent {
                 occurred_at_ms,
                 provider: row.get(2)?,
@@ -2279,7 +2295,7 @@ fn load_subscription_events(
             observed: required_text_column(row, 9)? == "observed",
         });
     }
-    Ok(events)
+    Ok(())
 }
 
 fn load_subscriptions(
