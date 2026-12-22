@@ -836,7 +836,8 @@ dropping a successful computer.
   `requested` otherwise. The additive `mode` member names that recorded level.
   For example, an unreported `flex` request shows `mode_source: "requested"`
   and `mode: "flex"` even though its charges use standard rates. If there is no
-  non-standard mode, both members are omitted.
+  non-standard mode, both members are omitted. A call priced from the base of
+  its `<base>-<mode>` model name shows that mode as `requested`.
   A Voice and Media call whose vendor did not deliver end-of-call totals shows
   `event.incomplete: true`. That member is otherwise absent. Reported counts
   are priced as given and may understate the total; missing counts are not estimated.

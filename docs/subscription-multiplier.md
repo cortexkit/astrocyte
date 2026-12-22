@@ -123,14 +123,24 @@ A subset includes a call whose recorded `provider/model` exactly matches a
 served list entry, even if `catalog.get` has no dated rate facts for it.
 Otherwise membership uses the call's own catalog model ID: try an exact row,
 then remove a trailing `-low` or `-high` if the row is missing, then try an
-alias. An unresolved model without an exact list match belongs only to `all`
-pools. A `quota_proxy` price link lets a plan's model borrow another model's
-list prices but does not change its pool membership. A member with no usable
-rate contributes unpriced usage to the pool's diagnostics, not an API value.
+alias, then the base of a `<base>-<mode>` name (below). An unresolved model
+without an exact list match belongs only to `all` pools. A `quota_proxy` price
+link lets a plan's model borrow another model's list prices but does not change
+its pool membership. A member with no usable rate contributes unpriced usage to
+the pool's diagnostics, not an API value.
 List valuation starts from the call's own provider and follows catalog
 references rather than a configured provider alias.
 Reasoning is priced at the selected output rate only when the served reasoning
 rule says so; otherwise it needs a reasoning rate and is unpriced without one.
+
+A harness can record one mode of a model as `<base>-<mode>`, a name that the
+catalog does not have. The name is split at its last hyphen. If the base has its
+own `rate.<role>` fact with `mode.<mode>`, the call uses the base's rates for
+that mode at the time of the call. A role or context tier without a rate for the
+mode stays unpriced. The mode is a requested one, so `flex` and `spot` use
+standard rates, and a mode that the call records itself has priority. A name
+with its own row or an alias never uses this rule. `-low` and `-high` are
+reasoning levels, not modes. `rates.requested_mode` in a stored row gives the mode.
 
 For each plan and distinct coverage, only the longest window with known
 coverage and one consistent duration is measured. Model lists are compared

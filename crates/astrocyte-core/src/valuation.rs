@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog_client::{
-    cache_write_ttl, stated_mode_condition, token_rate_key, BillingRateKey, RATE_ROLES,
+    cache_write_ttl, requested_rate_mode, stated_mode_condition, token_rate_key, BillingRateKey,
+    RATE_ROLES,
 };
 use crate::money::MoneyError;
 use crate::multiplier::{ModelResolution, MultiplierError, RateState, RoleTokens};
@@ -375,8 +376,13 @@ pub fn value_event(
     }
     // A non-standard effective mode uses only that mode's rates. Count calls
     // with no recorded mode separately when a mode-specific rate exists.
-    let stated_mode = stated_mode_condition(event.mode.as_deref());
-    if event.mode.is_none() && !model_rates.modes.is_empty() {
+    let requested_mode = model_rates.requested_mode.as_deref();
+    let mode = event
+        .mode
+        .as_deref()
+        .or(requested_mode.map(requested_rate_mode));
+    let stated_mode = stated_mode_condition(mode);
+    if mode.is_none() && !model_rates.modes.is_empty() {
         value.mode_unrecorded_tokens = value
             .mode_unrecorded_tokens
             .checked_add(event_total)

@@ -286,6 +286,10 @@ pub struct ModelRates {
     /// The target catalog model whose historical rates are used to value this alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_model: Option<CatalogModel>,
+    /// The mode in a recorded `<base>-<mode>` name, when these are the base's
+    /// rates. A call that records no mode itself uses this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_mode: Option<String>,
 }
 
 impl ModelRates {
@@ -471,10 +475,13 @@ fn resolve_rate_inputs(
                 _ => {}
             }
         }
+        let mut requested_mode = None;
         if lookup_missing(&lookup) {
             // Aliases exist only on current reads. Discover the public identity
             // there, but use its rates at the original valuation instant.
-            match catalog.get_current(provider, lookup_model) {
+            let current = catalog.get_current(provider, lookup_model);
+            let no_row = lookup_missing(&current);
+            match current {
                 Ok(CatalogLookup::Resolved(snapshot)) => {
                     if let Some(target) = snapshot.alias_target {
                         if let Some(identities) = identities.as_deref_mut() {
@@ -498,6 +505,23 @@ fn resolve_rate_inputs(
                     )))
                 }
                 _ => {}
+            }
+            if no_row && reference_model.is_none() && lookup_model == model {
+                match catalog.mode_base_at(provider, model, at_ms) {
+                    Ok(Some((read, base, mode))) => {
+                        if let Some(identities) = identities.as_deref_mut() {
+                            identities.record(provider, model, provider, base, true);
+                        }
+                        lookup = Ok(read.lookup);
+                        reference_model = Some(CatalogModel {
+                            provider_id: provider.clone(),
+                            model_id: base.into(),
+                        });
+                        requested_mode = Some(mode.to_owned());
+                    }
+                    Ok(None) => {}
+                    Err(error) => lookup = Err(error),
+                }
             }
         }
         if discover_quota_proxy && reference_model.is_none() {
@@ -535,6 +559,7 @@ fn resolve_rate_inputs(
                 }
                 ModelResolution::Rates(mut rates) => {
                     rates.reference_model = reference_model;
+                    rates.requested_mode = requested_mode;
                     ModelResolution::Rates(rates)
                 }
                 resolution => resolution,
@@ -655,19 +680,14 @@ pub(crate) fn quota_proxy_target(snapshot: &CatalogSnapshot) -> Option<CatalogMo
 
 pub(crate) fn lookup_missing(lookup: &Result<CatalogLookup, CatalogClientError>) -> bool {
     match lookup {
-        Ok(CatalogLookup::Resolved(snapshot)) => {
-            snapshot.facts.is_empty()
-                && snapshot.withheld_facts.is_empty()
-                && snapshot.uncertain_facts.is_empty()
-        }
         // A historical refusal classified as outside coverage arrives as a
         // definite no-coverage outcome now; the error arm stays for a current
         // read, which keeps its refusal as an error.
-        Ok(CatalogLookup::NoCoverage) => true,
+        Ok(lookup) => lookup.has_no_row(),
         Err(CatalogClientError::Call(error)) => {
             RefusalKind::of(&error.code) == RefusalKind::OutsideCoverage
         }
-        _ => false,
+        Err(_) => false,
     }
 }
 
@@ -2090,6 +2110,7 @@ mod tests {
                             modes: BTreeMap::new(),
                             conditional: BTreeMap::new(),
                             reference_model: None,
+                            requested_mode: None,
                         }),
                     )
                 })
@@ -4657,6 +4678,11 @@ mod tests {
                 ("kimi-code-plan-global", "k3.1-pro", Some(_), None) => Ok(self.own_rates.clone()),
                 // The alias lookup a missing row makes: no alias is served.
                 ("kimi-code-plan-global", "k3.1-pro", None, None) => Ok(BTreeMap::new()),
+                // A missing row can be a `<base>-<mode>` name. This base has no row.
+                ("kimi-code-plan-global", "k3.1", Some(_), None) => Err(CatalogCallError {
+                    code: "no_coverage".into(),
+                    message: "no such model".into(),
+                }),
                 ("kimi-code-plan-global", "k3.1-pro", None, Some("apikey")) => {
                     // This current response identifies the model to query, but
                     // its prices must not be used. Make them unlike the history.

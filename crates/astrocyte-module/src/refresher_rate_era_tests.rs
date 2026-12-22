@@ -294,3 +294,120 @@ fn a_model_fusiform_cannot_serve_waits_before_it_is_tried_again() {
     stage.tick(&state, false, NOW + 90_000);
     assert_eq!(tries("slow"), 3, "a catalog change retries a waiting model");
 }
+
+/// Serves one base model with a `fast` rate and no row for any other name.
+/// The catalog version never moves.
+struct ModeFusiform(std::sync::Mutex<Vec<String>>);
+
+impl CatalogConnection for ModeFusiform {
+    fn catalog_status(
+        &self,
+        _: fusiform_protocol::StatusRequest,
+    ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
+        Ok(serde_json::from_value(
+            json!({"source":"synthetic","catalog_version":7,"model_count":1,
+            "era_count":1,"recent_polls":[],"history_begins_at_ms":1}),
+        )
+        .unwrap())
+    }
+
+    fn catalog_get(
+        &self,
+        request: CatalogGetRequest,
+    ) -> Result<CatalogGetResponse, CatalogCallError> {
+        let model = request.model_id.unwrap();
+        if model != "m" {
+            return Err(CatalogCallError {
+                code: "no_coverage".into(),
+                message: "no such model".into(),
+            });
+        }
+        Ok(serde_json::from_value(json!({"source":"synthetic","resolved_at_ms":NOW,
+            "catalog_version":7,"withheld":[],"uncertain":[],"fact_overrides":[],"aliased":[],
+            "models":{"openai/m":{"rate.input":{"state":"priced","currency":"USD",
+                "units":2_000_000_000_i64,"exponent":9,"unit_provenance":{"kind":"stated"}}}}}))
+        .unwrap())
+    }
+
+    fn catalog_history(
+        &self,
+        request: fusiform_protocol::HistoryRequest,
+        _: Duration,
+    ) -> Result<fusiform_protocol::HistoryResponse, CatalogCallError> {
+        self.0.lock().unwrap().push(request.model_id.clone());
+        let era = |units: i64| {
+            json!([{"from_ms":1,"until_ms":null,"state":"value","value":{"state":"priced",
+                "currency":"USD","units":units,"exponent":9,"unit_provenance":{"kind":"stated"}}}])
+        };
+        let segments = if request.model_id == "m" {
+            json!({"rate.input":era(2_000_000_000),"rate.input.mode.fast":era(5_000_000_000)})
+        } else {
+            json!({"rate.reasoning":[{"from_ms":1,"until_ms":null,"state":"refused","reason":"no_coverage"}]})
+        };
+        Ok(serde_json::from_value(json!({"source":"synthetic","provider_id":request.provider_id,
+            "model_id":request.model_id,"fact_prefix":"rate.","served_by_key":segments,"eras":[]}))
+        .unwrap())
+    }
+}
+
+/// An earlier release stored `m-fast` as read and without a price. The catalog
+/// version did not move since, so nothing else asks for the name again.
+#[test]
+fn an_upgraded_store_reads_an_unpriced_mode_name_again_at_the_same_catalog_version() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state);
+    state
+        .ordered_write(|tx| {
+            tx.execute_batch(
+                r#"INSERT INTO usage_event(event_id,producer,producer_ref,recorded_at_ms,provider,model,charge_basis)
+                    VALUES('call','opencode','call',0,'openai','m-fast','unknown');
+                INSERT INTO rate_model(provider,model,catalog_version) VALUES('openai','m-fast',7);
+                INSERT INTO rate_era(provider,model,fact_key,from_ms,until_ms,segment)
+                    VALUES('openai','m-fast','rate.reasoning',1,NULL,
+                        '{"from_ms":1,"until_ms":null,"state":"refused","reason":"no_coverage"}');
+                UPDATE rate_cache_state SET catalog_version=7,
+                    after_event_key=(SELECT max(event_key) FROM usage_event) WHERE id=1;"#,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(((), true))
+        })
+        .unwrap();
+    let peer = Arc::new(ModeFusiform(Default::default()));
+    state
+        .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
+        .unwrap();
+    let mut stage = MultiplierStage::new(None);
+    stage.rates_pending = rate_era_tick(&state, &mut stage.rate_backoff).unwrap();
+    for _ in 0..3 {
+        stage.fill_rates(&state);
+    }
+    assert!(!stage.rates_behind());
+    let call = astrocyte_core::valuation::EventTokens {
+        producer: "opencode".into(),
+        provider: "openai".into(),
+        model: Some("m-fast".into()),
+        mode: None,
+        broca_attempt: false,
+        roles: vec![(
+            "input".into(),
+            "token".into(),
+            "fixture".into(),
+            Some(1_000_000),
+            Some(0),
+        )],
+    };
+    let resolution = state
+        .with_read_op(|conn| {
+            astrocyte_core::rate_era::resolve(conn, "openai", "m-fast", NOW)
+                .map_err(|error| (error.code().into(), error.message()))
+        })
+        .unwrap();
+    let value = astrocyte_core::valuation::list_value_event(resolution.as_ref(), &call).unwrap();
+    assert_eq!(value.numerator, 5_000_000_000 * 1_000_000);
+    assert_eq!(value.unvalued.measurements, 0);
+    // The second look happens once for each start, not on each tick.
+    let reads = peer.0.lock().unwrap().len();
+    rate_era_tick(&state, &mut stage.rate_backoff).unwrap();
+    assert_eq!(peer.0.lock().unwrap().len(), reads);
+}

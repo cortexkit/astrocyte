@@ -2,14 +2,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fusiform_protocol::{HistoryResponse, HistorySegment, HistoryState};
+use fusiform_protocol::{HistoryRefusalReason, HistoryResponse, HistorySegment, HistoryState};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::catalog_client::{CatalogClient, CatalogLookup, CatalogModel, CatalogSnapshot};
+use crate::catalog_client::{
+    serves_mode, split_mode_name, CatalogClient, CatalogLookup, CatalogModel, CatalogSnapshot,
+};
 use crate::multiplier::{self, ModelResolution, MultiplierError, RateState, ResolvedRates};
 
 type Model = (String, String);
+
+/// Marks a cached `<base>-<mode>` name: its value is the mode, and the name's
+/// reference is the base. An alias or a quota proxy has no such entry. The
+/// catalog cannot serve this key, because each served key starts with `rate.`.
+const REQUESTED_MODE_FACT: &str = "requested_mode";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedEra {
@@ -90,6 +97,30 @@ pub fn prepare(conn: &Connection, version: i64) -> Result<(), MultiplierError> {
     Ok(())
 }
 
+/// Queue again the `<base>-<mode>` names that were read without a price. The
+/// build that read them possibly did not know such names, and the catalog
+/// version does not show that. The cached timeline stays usable until then.
+pub fn requeue_mode_names(conn: &Connection) -> Result<(), MultiplierError> {
+    let models: Vec<Model> = conn
+        .prepare(
+            "SELECT provider,model FROM rate_model m
+             WHERE catalog_version>=0 AND reference_model IS NULL AND NOT EXISTS (
+                 SELECT 1 FROM rate_era e WHERE e.provider=m.provider AND e.model=m.model
+                 AND json_extract(e.segment,'$.state')='value')",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (provider, model) in models {
+        if split_mode_name(&model).is_some() {
+            conn.execute(
+                "UPDATE rate_model SET catalog_version=-1 WHERE provider=?1 AND model=?2",
+                params![provider, model],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn pending(conn: &Connection, limit: i64) -> Result<Vec<Model>, MultiplierError> {
     let mut stmt = conn.prepare_cached(
         "SELECT provider,model FROM (
@@ -137,28 +168,16 @@ pub fn fetch(
             Err(error) => return Err(catalog_error(error)),
         }
     }
+    let no_current_row = multiplier::lookup_missing(&current);
     if let Err(error) = current {
         if !matches!(&error, crate::catalog_client::CatalogClientError::Call(error) if error.code == "no_coverage")
         {
             return Err(catalog_error(error));
         }
     }
-    let history = match catalog.history(provider, model) {
-        Ok(history) => history,
-        Err(crate::catalog_client::CatalogClientError::Call(error))
-            if error.code == "no_coverage" =>
-        {
-            return Ok(FetchedModel {
-                provider: provider.into(),
-                model: model.into(),
-                reference,
-                segments: BTreeMap::new(),
-            });
-        }
-        Err(error) => return Err(catalog_error(error)),
-    };
+    let history = model_history(catalog, provider, model)?;
     if reference.is_none() {
-        if let Some(origin) = &history.inherited_from {
+        if let Some(origin) = history.as_ref().and_then(|h| h.inherited_from.as_ref()) {
             if matches!(origin.basis.as_str(), "alias" | "quota_proxy") {
                 reference = origin.model_id.as_ref().map(|model| CatalogModel {
                     provider_id: origin.provider_id.clone(),
@@ -167,7 +186,55 @@ pub fn fetch(
             }
         }
     }
-    fetched(history, provider, model, reference)
+    let mut read = match history {
+        Some(history) => fetched(history, provider, model, reference)?,
+        None => FetchedModel {
+            provider: provider.into(),
+            model: model.into(),
+            reference,
+            segments: BTreeMap::new(),
+        },
+    };
+    let no_row = no_current_row
+        && read.segments.values().flatten().all(|era| {
+            era.state == HistoryState::Refused
+                && era.reason == Some(HistoryRefusalReason::NoCoverage)
+        });
+    if let (true, None, Some((base, mode))) = (no_row, &read.reference, split_mode_name(model)) {
+        let served = model_history(catalog, provider, base)?.and_then(|h| h.served_by_key);
+        let served = served.unwrap_or_default();
+        let valued = served
+            .iter()
+            .filter(|(_, eras)| eras.iter().any(|era| era.state == HistoryState::Value));
+        if serves_mode(valued.map(|(key, _)| key), mode) {
+            let marker = serde_json::from_value(serde_json::json!({
+                "from_ms":0, "until_ms":null, "state":"value", "value":mode
+            }))
+            .map_err(catalog_error)?;
+            read.segments = BTreeMap::from([(REQUESTED_MODE_FACT.into(), vec![marker])]);
+            read.reference = Some(CatalogModel {
+                provider_id: provider.into(),
+                model_id: base.into(),
+            });
+        }
+    }
+    Ok(read)
+}
+
+fn model_history(
+    catalog: &CatalogClient,
+    provider: &str,
+    model: &str,
+) -> Result<Option<HistoryResponse>, MultiplierError> {
+    match catalog.history(provider, model) {
+        Ok(history) => Ok(Some(history)),
+        Err(crate::catalog_client::CatalogClientError::Call(error))
+            if error.code == "no_coverage" =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(catalog_error(error)),
+    }
 }
 
 pub fn fetched(
@@ -406,6 +473,28 @@ fn resolution(snapshot: &CatalogSnapshot) -> ModelResolution {
     resolution
 }
 
+fn set_source(
+    resolution: &mut ModelResolution,
+    reference: &Option<CatalogModel>,
+    requested_mode: &Option<String>,
+) {
+    let ModelResolution::Rates(rates) = resolution else {
+        return;
+    };
+    // The base must serve the mode at this time, also if standard rates price it.
+    if requested_mode
+        .as_ref()
+        .is_some_and(|mode| !rates.modes.contains_key(mode))
+    {
+        *resolution = ModelResolution::Unpriceable {
+            reason: "no_rate".into(),
+        };
+        return;
+    }
+    rates.reference_model.clone_from(reference);
+    rates.requested_mode.clone_from(requested_mode);
+}
+
 /// `None` means not yet fetched, not an absence of rates. Consumers must leave
 /// that hour pending rather than recording a permanent `no_rate` verdict.
 pub fn resolve(
@@ -428,7 +517,7 @@ impl ModelTimeline {
         model: &str,
     ) -> Result<Option<Self>, MultiplierError> {
         Ok(
-            resolved_model(conn, provider, model)?.map(|(segments, reference)| {
+            resolved_model(conn, provider, model)?.map(|(segments, reference, requested_mode)| {
                 let mut boundaries = BTreeSet::from([i64::MIN]);
                 for era in segments.values().flatten() {
                     boundaries.insert(era.from_ms);
@@ -442,9 +531,7 @@ impl ModelTimeline {
                         .map(|(index, from)| {
                             let snapshot = snapshot_at(&segments, *from);
                             let mut resolved = resolution(&snapshot);
-                            if let ModelResolution::Rates(rates) = &mut resolved {
-                                rates.reference_model = reference.clone();
-                            }
+                            set_source(&mut resolved, &reference, &requested_mode);
                             (
                                 ResolvedEra {
                                     from_ms: *from,
@@ -474,7 +561,12 @@ impl ModelTimeline {
     }
 }
 
-type ResolvedModel = (BTreeMap<String, Vec<HistorySegment>>, Option<CatalogModel>);
+/// A timeline, the other model it comes from, and the mode in the name.
+type ResolvedModel = (
+    BTreeMap<String, Vec<HistorySegment>>,
+    Option<CatalogModel>,
+    Option<String>,
+);
 
 fn resolved_model(
     conn: &Connection,
@@ -483,6 +575,7 @@ fn resolved_model(
 ) -> Result<Option<ResolvedModel>, MultiplierError> {
     let mut current = (provider.to_string(), model.to_string());
     let mut visited = BTreeSet::new();
+    let mut requested_mode = None;
     loop {
         if !visited.insert(current.clone()) {
             return Err(catalog_error("cyclic model reference"));
@@ -494,8 +587,24 @@ fn resolved_model(
             params![current.0, current.1], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?;
         match row {
-            Some((Some(_), Some(provider), Some(model))) => current = (provider, model),
-            Some((Some(_), None, None)) => {
+            // The base's own rates name the mode, so its reference is not followed.
+            Some((Some(_), Some(provider), Some(model))) if requested_mode.is_none() => {
+                requested_mode = conn
+                    .query_row(
+                        "SELECT json_extract(segment,'$.value') FROM rate_era
+                         WHERE provider=?1 AND model=?2 AND fact_key=?3",
+                        params![current.0, current.1, REQUESTED_MODE_FACT],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                // A mode belongs only to the recorded name, not to the rest of
+                // a name after its reasoning level is removed.
+                if requested_mode.is_some() && visited.len() > 1 {
+                    return Ok(Some((BTreeMap::new(), None, None)));
+                }
+                current = (provider, model);
+            }
+            Some((Some(_), _, _)) => {
                 let reference =
                     (current != (provider.into(), model.into())).then(|| CatalogModel {
                         provider_id: current.0.clone(),
@@ -504,6 +613,7 @@ fn resolved_model(
                 return Ok(Some((
                     stored_segments(conn, &current.0, &current.1)?,
                     reference,
+                    requested_mode,
                 )));
             }
             _ => return Ok(None),
@@ -522,7 +632,8 @@ pub fn resolved_rates(
         ..ResolvedRates::default()
     };
     for (provider, model) in models {
-        let Some((segments, reference)) = resolved_model(conn, provider, model)? else {
+        let Some((segments, reference, requested_mode)) = resolved_model(conn, provider, model)?
+        else {
             let diagnostic: Option<String> = conn
                 .query_row(
                     "SELECT last_error FROM rate_model WHERE provider=?1 AND model=?2",
@@ -553,9 +664,7 @@ pub fn resolved_rates(
             } else {
                 resolution(&snapshot_at(&segments, *from_ms))
             };
-            if let ModelResolution::Rates(model_rates) = &mut resolution {
-                model_rates.reference_model = reference.clone();
-            }
+            set_source(&mut resolution, &reference, &requested_mode);
             if let ModelResolution::Unpriceable { reason } = &resolution {
                 if matches!(
                     reason.as_str(),

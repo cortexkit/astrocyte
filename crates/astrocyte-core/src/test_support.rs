@@ -107,3 +107,133 @@ pub(crate) fn cache_write_vector() -> fusiform_protocol::CatalogGetResponse {
     );
     serde_json::from_slice(reply).unwrap()
 }
+
+/// A catalog that answers current, dated and history reads from one set of
+/// rate timelines, keyed `provider/model`. As the live catalog does, it answers
+/// a history read for a name it has no row for with one refused
+/// `rate.reasoning` interval.
+pub(crate) struct TimelineCatalog {
+    pub rows: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Alias name and target, both `provider/model`.
+    pub aliases: Vec<(String, String)>,
+    pub reads: std::sync::atomic::AtomicUsize,
+}
+
+impl TimelineCatalog {
+    pub(crate) fn client(
+        rows: &[(&str, serde_json::Value)],
+    ) -> crate::catalog_client::CatalogClient {
+        crate::catalog_client::CatalogClient::new(Self::with_aliases(rows, &[]), 0)
+    }
+
+    pub(crate) fn with_aliases(
+        rows: &[(&str, serde_json::Value)],
+        aliases: &[(&str, &str)],
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            rows: rows
+                .iter()
+                .map(|(name, segments)| ((*name).to_owned(), segments.clone()))
+                .collect(),
+            aliases: aliases
+                .iter()
+                .map(|(name, target)| ((*name).to_owned(), (*target).to_owned()))
+                .collect(),
+            reads: Default::default(),
+        })
+    }
+}
+
+impl crate::catalog_client::CatalogConnection for TimelineCatalog {
+    fn catalog_status(
+        &self,
+        _: fusiform_protocol::StatusRequest,
+    ) -> Result<fusiform_protocol::StatusResponse, crate::catalog_client::CatalogCallError> {
+        unreachable!("the fixture supplies the history boundary")
+    }
+
+    fn catalog_get(
+        &self,
+        request: fusiform_protocol::CatalogGetRequest,
+    ) -> Result<fusiform_protocol::CatalogGetResponse, crate::catalog_client::CatalogCallError>
+    {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let name = format!(
+            "{}/{}",
+            request.provider_id.unwrap(),
+            request.model_id.unwrap()
+        );
+        let alias = self
+            .aliases
+            .iter()
+            .find(|(alias, _)| *alias == name && request.at_ms.is_none());
+        let row = self.rows.get(&name);
+        if row.is_none() && alias.is_none() {
+            return Err(crate::catalog_client::CatalogCallError {
+                code: "no_coverage".into(),
+                message: "no such model".into(),
+            });
+        }
+        let at = request.at_ms.unwrap_or(i64::MAX);
+        let facts: serde_json::Map<_, _> = row
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, eras)| {
+                eras.as_array()?
+                    .iter()
+                    .find(|era| {
+                        era["from_ms"].as_i64().unwrap() <= at
+                            && era["until_ms"].as_i64().is_none_or(|until| at < until)
+                    })
+                    .filter(|era| era["state"] == "value")
+                    .map(|era| (key.clone(), era["value"].clone()))
+            })
+            .collect();
+        let aliased: Vec<_> = alias
+            .map(|(name, target)| {
+                let (provider, model) = target.split_once('/').unwrap();
+                serde_json::json!({"model":name,"target_provider_id":provider,
+                    "target_model_id":model,"source_ref":"synthetic"})
+            })
+            .into_iter()
+            .collect();
+        Ok(serde_json::from_value(serde_json::json!({
+            "source":"synthetic","resolved_at_ms":at,"catalog_version":1,
+            "models":{(name):facts},"withheld":[],"uncertain":[],"fact_overrides":[],
+            "aliased":aliased,
+        }))
+        .unwrap())
+    }
+
+    fn catalog_history(
+        &self,
+        request: fusiform_protocol::HistoryRequest,
+        _: std::time::Duration,
+    ) -> Result<fusiform_protocol::HistoryResponse, crate::catalog_client::CatalogCallError> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let name = format!("{}/{}", request.provider_id, request.model_id);
+        let segments = self.rows.get(&name).cloned().unwrap_or_else(|| {
+            serde_json::json!({"rate.reasoning":[
+                {"from_ms":0,"until_ms":null,"state":"refused","reason":"no_coverage"}
+            ]})
+        });
+        Ok(serde_json::from_value(serde_json::json!({
+            "source":"synthetic","provider_id":request.provider_id,
+            "model_id":request.model_id,"fact_prefix":"rate.",
+            "served_by_key":segments,"eras":[],
+        }))
+        .unwrap())
+    }
+}
+
+/// One priced interval in nanodollars per million tokens.
+pub(crate) fn priced_era(
+    from_ms: i64,
+    until_ms: Option<i64>,
+    nanos_per_million: i64,
+) -> serde_json::Value {
+    serde_json::json!({"from_ms":from_ms,"until_ms":until_ms,"state":"value","value":{
+        "state":"priced","units":nanos_per_million,"exponent":9,"currency":"USD",
+        "unit_provenance":{"kind":"stated"}}})
+}

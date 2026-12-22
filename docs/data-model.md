@@ -125,8 +125,8 @@ copies that timeout without running the table-creating probes.
 | `summary_atom_dirty_hour` | Each row queues an atom hour independently of spend summaries. | Successful atom publication removes these keys. |
 | `summary_atom_cell` | Each row holds integer recorded counters, currency and token sums by atom ID, model and hour for Runs v2. Provider and model keys use the value dictionary. | The atom pass replaces these rows. |
 | `summary_audit_state` | The row records the independent audit's cursor, next start time and progress statistics. | The audit updates this row. |
-| `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. | Refresher publication replaces changed timelines. A new catalog trust period deletes them all. |
-| `rate_model` | Each row records a fetched catalog version and current alias target or a plan provider's public API-card target (its API twin); an index finds referring models. | The refresher discovers new models incrementally and re-reads them on catalog advances and after a new trust period clears every version. |
+| `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. The key `requested_mode` holds the mode of a `<base>-<mode>` name that uses its base's rates. | Refresher publication replaces changed timelines. A new catalog trust period deletes them all. |
+| `rate_model` | Each row records a fetched catalog version and current alias target, a plan provider's public API-card target (its API twin) or the base of a `<base>-<mode>` name; an index finds referring models. | The refresher discovers new models incrementally and re-reads them on catalog advances and after a new trust period clears every version. Each process start also re-reads `<base>-<mode>` names without a price. |
 | `rate_cache_state` | The singleton records fusiform's rates version (its catalog version from a fusiform too old to serve one), cache generation, call-discovery cursor and twin configuration. | The refresher updates this row. |
 | `rate_dirty_hour` | Each row queues a summary-backed hour holding a model whose timeline or reference changed. | Rate publication inserts keys for the model and its referrers; valuation maintenance consumes them. |
 | `valuation_state` | The singleton records synchronized rate, valuation-config and plan-record generations. | Valuation maintenance and plan-record triggers update it. |
@@ -677,6 +677,11 @@ matching rate is missing. The charge explanation still names the recorded mode
 as `requested`, not `served`. Standard calls use the base rate. A pricing act
 with no `occurred_at_ms` records `undated_event`. The automatic pass skips
 calls whose basis is unknown.
+A call whose model name is `<base>-<mode>` and has no catalog row is priced from
+the base by the [mode name rule](subscription-multiplier.md). The recorded name
+does not change. `catalog_entry.mode_name` holds the base and the requested mode.
+A dated read does not show aliases, so a call whose name is a current alias of
+the base, or got its own row only after the call, is also priced by this rule.
 A metered event whose model the catalog does not cover is stored `unpriced` with
 `no_catalog_coverage`, including when the catalog refuses the dated read
 without identifying a history boundary. Fusiform can extend its history
