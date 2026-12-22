@@ -79,7 +79,7 @@ const TOKENS_FINAL: &str = "(json_extract(data,'$.time.completed') IS NOT NULL
 
 /// CASE short-circuits JSON extraction even for a malformed or BLOB value.
 /// Invalid rows must still be returned so the caller can retain their locators.
-fn eligible_row(final_only: bool) -> String {
+pub(super) fn eligible_row(final_only: bool) -> String {
     let valid = if final_only {
         format!("{ASSISTANT_ROW} AND {HAS_TOKENS} AND {TOKENS_FINAL}")
     } else {
@@ -107,7 +107,7 @@ pub struct OpenCodeSetAside {
 const FRONT_ROW_SQL: &str = "SELECT id FROM message WHERE rowid=(SELECT MIN(rowid) FROM message)";
 
 /// Read the front-row fingerprint; `None` for an empty table.
-fn read_front_row_id(
+pub(super) fn read_front_row_id(
     connection: &Connection,
     cost: &mut OpenCodeScanCost,
     stop: &AtomicBool,
@@ -183,6 +183,24 @@ pub struct OpenCodePage {
     /// later tail read that finds a different one is reading another store.
     pub front_row_id: Option<String>,
     pub cost: OpenCodeScanCost,
+}
+
+impl OpenCodePage {
+    pub(super) fn empty(lineage: String, consumed_ordinal: i64, high_water_ordinal: i64) -> Self {
+        Self {
+            set_aside: Vec::new(),
+            lineage,
+            consumed_ordinal,
+            high_water_ordinal,
+            raw: OpenCodeTotals::default(),
+            raw_after_cursor: OpenCodeTotals::default(),
+            emitted: OpenCodeTotals::default(),
+            emitted_after_cursor: OpenCodeTotals::default(),
+            messages: Vec::new(),
+            front_row_id: None,
+            cost: OpenCodeScanCost::default(),
+        }
+    }
 }
 
 /// Why a page read returned no page.
@@ -303,7 +321,7 @@ pub(super) fn read_page(
         return Err("OpenCode page limit must be positive".to_string().into());
     }
     with_read_snapshot(db_path, stop, |connection| {
-        read_snapshot(connection, since, check_remount, limit, stop)
+        read_snapshot(connection, since, check_remount, limit, stop).map(|(page, _)| page)
     })
 }
 
@@ -466,13 +484,15 @@ pub(super) fn remount_matches<'a>(
     Ok(true)
 }
 
-fn read_snapshot(
+/// Read one page by scanning the table. Also returns the update time the page
+/// starts at: the cursor's, or zero if the read starts over.
+pub(super) fn read_snapshot(
     connection: &Connection,
     since: Option<&OpenCodeCursor>,
     check_remount: bool,
     limit: usize,
     stop: &AtomicBool,
-) -> Result<OpenCodePage, OpenCodeReadError> {
+) -> Result<(OpenCodePage, i64), OpenCodeReadError> {
     // The oldest message id is immutable while the store's front remains
     // intact and changes when a fresh store starts with different contents. If
     // OpenCode prunes from the front, this deliberately changes lineage and
@@ -638,19 +658,7 @@ fn read_snapshot(
         .map_err(|error| sqlite_error(stop, "query OpenCode messages", error))?;
 
     let lineage_reset = since.is_some_and(|cursor| cursor.lineage != lineage);
-    let mut page = OpenCodePage {
-        set_aside: Vec::new(),
-        lineage,
-        consumed_ordinal: cutoff,
-        high_water_ordinal,
-        raw: OpenCodeTotals::default(),
-        raw_after_cursor: OpenCodeTotals::default(),
-        emitted: OpenCodeTotals::default(),
-        emitted_after_cursor: OpenCodeTotals::default(),
-        messages: Vec::new(),
-        front_row_id: None,
-        cost: OpenCodeScanCost::default(),
-    };
+    let mut page = OpenCodePage::empty(lineage, cutoff, high_water_ordinal);
 
     while let Some(row) = rows
         .next()
@@ -663,72 +671,10 @@ fn read_snapshot(
         if stop.load(Ordering::Relaxed) {
             return Err(OpenCodeReadError::Stopped);
         }
-        let id = row
-            .get::<_, String>(0)
-            .map_err(|error| format!("read OpenCode message id: {error}"))?;
-        let session_id = row
-            .get::<_, String>(1)
-            .map_err(|error| format!("read OpenCode session id for {id}: {error}"))?;
-        let updated_at_ms = match row.get::<_, i64>(2) {
-            Ok(time) => time,
-            Err(error) => {
-                page.set_aside.push(OpenCodeSetAside {
-                    id,
-                    reason: format!("read OpenCode update time: {error}"),
-                });
-                continue;
-            }
-        };
-        let data = match row.get::<_, String>(3) {
-            Ok(data) => data,
-            Err(error) => {
-                page.set_aside.push(OpenCodeSetAside {
-                    id,
-                    reason: format!("read OpenCode data: {error}"),
-                });
-                continue;
-            }
-        };
+        let row = PageRow::read(row, [0, 1, 2, 3])?;
         let after_cursor =
-            represented.is_none_or(|cursor| updated_at_ms > cursor.ordinal) || lineage_reset;
-
-        let mut bytes = data.into_bytes();
-        let stored: StoredMessage = match simd_json::from_slice(&mut bytes) {
-            Ok(stored) => stored,
-            Err(error) => {
-                page.set_aside.push(OpenCodeSetAside {
-                    id,
-                    reason: format!("decode OpenCode data: {error}"),
-                });
-                page.raw.records = page.raw.records.saturating_add(1);
-                if after_cursor {
-                    page.raw_after_cursor.records = page.raw_after_cursor.records.saturating_add(1);
-                }
-                continue;
-            }
-        };
-        let Some(tokens) = stored.tokens.as_ref() else {
-            continue;
-        };
-        let breakdown = token_breakdown(tokens);
-        page.raw.add_tokens(&breakdown);
-        if after_cursor {
-            page.raw_after_cursor.add_tokens(&breakdown);
-        }
-
-        let Some(message) = map_stored(id.clone(), session_id, updated_at_ms, stored, breakdown)
-        else {
-            page.set_aside.push(OpenCodeSetAside {
-                id,
-                reason: "OpenCode usage lacks a usable time, provider or model".into(),
-            });
-            continue;
-        };
-        page.emitted.add_tokens(&message.tokens);
-        if after_cursor {
-            page.emitted_after_cursor.add_tokens(&message.tokens);
-        }
-        page.messages.push(message);
+            represented.is_none_or(|cursor| row.is_after(cursor.ordinal)) || lineage_reset;
+        add_page_row(&mut page, row, after_cursor);
     }
 
     drop(rows);
@@ -738,7 +684,102 @@ fn read_snapshot(
     // because those tests interrupt the page statement above.
     page.front_row_id = read_front_row_id(connection, &mut cost, stop)?;
     page.cost = cost;
-    Ok(page)
+    Ok((page, lower_bound))
+}
+
+/// A `message` row as stored. A value that can't be read becomes evidence for
+/// that one message instead of failing the page.
+pub(super) struct PageRow {
+    pub(super) id: String,
+    session_id: String,
+    pub(super) updated_at_ms: Result<i64, String>,
+    data: Result<String, String>,
+}
+
+impl PageRow {
+    /// `columns` are the positions of `id`, `session_id`, `time_updated` and
+    /// `data`.
+    pub(super) fn read(
+        row: &rusqlite::Row<'_>,
+        [id, session_id, time_updated, data]: [usize; 4],
+    ) -> Result<Self, OpenCodeReadError> {
+        let id = row
+            .get::<_, String>(id)
+            .map_err(|error| format!("read OpenCode message id: {error}"))?;
+        let session_id = row
+            .get::<_, String>(session_id)
+            .map_err(|error| format!("read OpenCode session id for {id}: {error}"))?;
+        Ok(Self {
+            id,
+            session_id,
+            updated_at_ms: row
+                .get(time_updated)
+                .map_err(|error| format!("read OpenCode update time: {error}")),
+            data: row
+                .get(data)
+                .map_err(|error| format!("read OpenCode data: {error}")),
+        })
+    }
+}
+
+impl PageRow {
+    pub(super) fn is_after(&self, updated_at_ms: i64) -> bool {
+        self.updated_at_ms
+            .as_ref()
+            .is_ok_and(|time| *time > updated_at_ms)
+    }
+}
+
+/// Decode one row into the page's calls, totals or evidence.
+pub(super) fn add_page_row(page: &mut OpenCodePage, row: PageRow, after_cursor: bool) {
+    let PageRow {
+        id,
+        session_id,
+        updated_at_ms,
+        data,
+    } = row;
+    let (updated_at_ms, data) = match updated_at_ms.and_then(|time| data.map(|data| (time, data))) {
+        Ok(values) => values,
+        Err(reason) => {
+            page.set_aside.push(OpenCodeSetAside { id, reason });
+            return;
+        }
+    };
+    let mut bytes = data.into_bytes();
+    let stored: StoredMessage = match simd_json::from_slice(&mut bytes) {
+        Ok(stored) => stored,
+        Err(error) => {
+            page.set_aside.push(OpenCodeSetAside {
+                id,
+                reason: format!("decode OpenCode data: {error}"),
+            });
+            page.raw.records = page.raw.records.saturating_add(1);
+            if after_cursor {
+                page.raw_after_cursor.records = page.raw_after_cursor.records.saturating_add(1);
+            }
+            return;
+        }
+    };
+    let Some(tokens) = stored.tokens.as_ref() else {
+        return;
+    };
+    let breakdown = token_breakdown(tokens);
+    page.raw.add_tokens(&breakdown);
+    if after_cursor {
+        page.raw_after_cursor.add_tokens(&breakdown);
+    }
+    let Some(message) = map_stored(id.clone(), session_id, updated_at_ms, stored, breakdown) else {
+        page.set_aside.push(OpenCodeSetAside {
+            id,
+            reason: "OpenCode usage lacks a usable time, provider or model".into(),
+        });
+        return;
+    };
+    page.emitted.add_tokens(&message.tokens);
+    if after_cursor {
+        page.emitted_after_cursor.add_tokens(&message.tokens);
+    }
+    page.messages.push(message);
 }
 
 fn token_breakdown(tokens: &StoredTokens) -> TokenBreakdown {

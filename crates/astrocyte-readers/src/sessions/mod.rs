@@ -15,6 +15,7 @@ pub mod kimi;
 mod lenient;
 pub mod omp;
 pub mod opencode;
+pub(crate) mod opencode_row_list;
 pub(crate) mod opencode_schema;
 pub mod opencode_v2;
 pub mod pi;

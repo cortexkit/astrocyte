@@ -86,6 +86,29 @@ to last two seconds at most: OpenCode 1 reads 2,000 rows per page instead of
 10,000 while history is unread, and BROCA 2,000 facts per piece. Pricing takes
 turns with the sources while its last pass ended at a limit, one second at a time.
 
+OpenCode's `message` table has no index on its update times, so an ordinary
+OpenCode 1 page scans the table to find its rows. A full pass that needs several
+pages does that once: its first page lists the update time and rowid of every row
+still to come, 16 bytes each, and the next pages look their rows up by rowid
+(`opencode_row_list.rs`). The list stays in memory until the pass ends. Such a page
+covers the same rows as an ordinary page from the same durable cursor would, so
+restarts, held cursors and equal update times work the same way. A row that was deleted or
+changed since is skipped, because a change stores the current time and an ordinary
+page reads it after the list. Three things could break that rule, so they are
+checked. A writer can commit a time from before it waited for its write lock: the
+list leaves out rows of the last minute. A `VACUUM` or a rebuilt table can give
+rows other rowids: a new SQLite schema version drops the list. A copied-in session
+can carry old times: new rows inside the listed range drop it too. So do a changed
+first message, a replaced or shrunken file, and a listed row with an unexplained
+time. A dropped list costs one ordinary page, which makes a new one. Only an
+ordinary page can end the pass. Rows without a usable update time are recorded
+as evidence by the ordinary pages. The check that remains impossible is the one
+every update-time cursor lacks: a clock set back while the pass runs can hide a
+change until the row changes again. Tests:
+`a_page_in_the_middle_costs_the_same_in_a_table_of_any_size`,
+`a_store_the_list_no_longer_describes_is_read_from_the_table`,
+`v1_oracle_list_and_table_scans_record_the_same_calls`.
+
 Routine re-reads do not count as unread. For OpenCode 1 that is the hourly full
 pass once an earlier pass has reached the newest row in this process. For
 OpenCode 2 it is a sweep whose range the verified mark covers, or whose rows above

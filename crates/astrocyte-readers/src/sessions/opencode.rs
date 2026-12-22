@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicBool;
 
 use crate::TokenBreakdown;
 
+pub use super::opencode_row_list::{read_opencode_page_with_list, OpenCodeRowList};
 pub use super::opencode_schema::{
     OpenCodeCursor, OpenCodeOpenRow, OpenCodePage, OpenCodeReadError, OpenCodeScanCost,
     OpenCodeSessionTimes, OpenCodeTailPage, OpenCodeTailReader, OpenCodeTailRequest,

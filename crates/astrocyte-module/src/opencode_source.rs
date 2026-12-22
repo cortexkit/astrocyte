@@ -17,8 +17,9 @@ use astrocyte_readers::file_identity::{file_identity, same_identity};
 #[cfg(test)]
 use astrocyte_readers::sessions::opencode::read_opencode_page;
 use astrocyte_readers::sessions::opencode::{
-    read_opencode_page_with_identity_check, OpenCodeCursor, OpenCodeMessage, OpenCodeReadError,
-    OpenCodeScanCost, OpenCodeTailPage, OpenCodeTailReader, OpenCodeTailRequest, OpenCodeTotals,
+    read_opencode_page_with_list, OpenCodeCursor, OpenCodeMessage, OpenCodeReadError,
+    OpenCodeRowList, OpenCodeScanCost, OpenCodeTailPage, OpenCodeTailReader, OpenCodeTailRequest,
+    OpenCodeTotals,
 };
 use astrocyte_readers::sessions::opencode_v2::SweepMark;
 use rusqlite::params;
@@ -503,6 +504,8 @@ struct OpenCodeCache {
     reads_on: bool,
     /// The last tail read stopped at its limit below the newest rowid.
     tail_behind: bool,
+    /// The rows left to a full pass of many pages, kept until it ends.
+    row_list: Option<OpenCodeRowList>,
     /// Every new row up to this rowid has been examined by a tail read.
     /// `None` until the first tail read in this process.
     tail_after_rowid: Option<i64>,
@@ -591,6 +594,7 @@ impl OpenCodeCache {
         if !self.full_backlog {
             self.last_full_pass_ms = Some(now_ms);
             self.read_through = true;
+            self.row_list = None;
         }
         self.signature = Some(signature);
     }
@@ -678,6 +682,9 @@ pub(crate) struct OpenCodeSource {
     cadence: OpenCodeCadence,
     cache: Mutex<OpenCodeCache>,
     waiting: Mutex<WaitQueue>,
+    /// Search the table for every page, for comparison with a row list.
+    #[cfg(test)]
+    scans_every_page: bool,
 }
 
 impl OpenCodeSource {
@@ -725,6 +732,8 @@ impl OpenCodeSource {
             cadence,
             cache: Mutex::new(OpenCodeCache::default()),
             waiting: Mutex::new(WaitQueue::default()),
+            #[cfg(test)]
+            scans_every_page: false,
         }
     }
 
@@ -946,6 +955,7 @@ impl OpenCodeSource {
                     cache.reader = None;
                     cache.reads_on = false;
                     cache.tail_behind = false;
+                    cache.row_list = None;
                     if let Some(key) = runtime_key {
                         crate::refresher::harness_drain::record_source_discovery(
                             state,
@@ -1122,13 +1132,26 @@ impl OpenCodeSource {
         // written: no event, no cursor advance, no runtime failure. Every
         // OpenCode event has a content-derived identity, so the next start
         // reads the same page again and loses nothing.
-        let page = match read_opencode_page_with_identity_check(
+        // Rowids can't be trusted after a replacement or shrink.
+        if cache
+            .signature
+            .is_none_or(|previous| signature.replaces(&previous))
+        {
+            cache.row_list = None;
+        }
+        #[cfg(test)]
+        if self.scans_every_page {
+            cache.row_list = None;
+        }
+        let page = match read_opencode_page_with_list(
             root,
             stored.as_ref().map(|position| &position.cursor),
             stored
                 .as_ref()
                 .is_some_and(|position| position.identity == DurableIdentity::DeviceChanged),
             page_limit,
+            recorded_at_ms,
+            &mut cache.row_list,
             stop,
         ) {
             Ok(page) => page,
@@ -1283,6 +1306,10 @@ impl OpenCodeDrainOutcome {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "refresher/opencode_v1_oracle_tests.rs"]
+mod oracle_tests;
 
 fn read_error(error: OpenCodeReadError) -> SourceDrainError {
     match error {

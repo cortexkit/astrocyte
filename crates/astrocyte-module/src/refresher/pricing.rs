@@ -2954,22 +2954,23 @@ pub(super) mod tests {
             backfill_events: 2,
             ..PricingBudget::WHOLE_QUEUE
         });
+        // The second value says whether the loop runs another pass before the
+        // next tick.
         let mut run = |at| {
-            run_pricing_walk(&state, at, &NEVER_STOP, &mut walk)
-                .unwrap()
-                .priced
+            let pass = run_pricing_walk(&state, at, &NEVER_STOP, &mut walk).unwrap();
+            (pass.priced, walk.has_more())
         };
         assert_eq!(
             run(2),
-            0,
+            (0, true),
             "the first two candidates are outside plan coverage"
         );
         assert!(
             backfill_due(&state).is_some(),
             "an empty page is not the end"
         );
-        assert_eq!(run(3), 1);
-        assert_eq!(run(4), 1);
+        assert_eq!(run(3), (1, true));
+        assert_eq!(run(4), (1, false));
         assert_eq!(backfill_due(&state), None);
         for event in ["coverage-3", "coverage-4"] {
             assert_eq!(head(&state, event).outcome, "covered");

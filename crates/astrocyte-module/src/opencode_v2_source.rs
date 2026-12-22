@@ -96,8 +96,7 @@ struct Cache {
     /// A tail read saw a different first message; only a sweep can revalidate positions.
     front_unverified: bool,
     tail: Option<i64>,
-    /// The last read saw rowids above everything the sweep and the tail have
-    /// read.
+    /// The last tail read stopped at its limit below the newest rowid.
     tail_behind: bool,
     tail_replay_target: Option<i64>,
     tail_start: Option<i64>,
@@ -748,11 +747,6 @@ impl OpenCodeV2Source {
         if full {
             if cache.front != page.front_id && !page.front_pruned {
                 cache.clear_tail();
-            }
-            // A sweep reads up to the newest rowid at its start. Only a tail
-            // can say whether it has read the rows added since.
-            if page.continuation.is_none() && cache.tail.is_none() {
-                cache.tail_behind = page.through_rowid < page.max_rowid;
             }
             cache.front.clone_from(&page.front_id);
             cache.front_unverified = false;
