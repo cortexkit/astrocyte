@@ -386,6 +386,10 @@ If readings exist but the first vault plan history is missing, the daily stage
 defers quietly until the same two-hour deadline. Then it warns once for the
 provider-day and continues checking for vault plan history within the seven-day
 lookback, without marking the day complete.
+While the Model Catalog's trust is withdrawn or can't be checked, the stage
+computes no day and reports the reason (`catalog_withdrawn` or
+`catalog_trust_unreadable`) as the multiplier's retry reason in health. Recorded
+days stay as they are, and missed days are retried within the look-back.
 When the sources catch up, the daily stage can append one superseding
 recomputation per provider and observation day within its seven-day look-back.
 A source listed in `source_backlog` must have a successful drain before that

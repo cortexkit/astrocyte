@@ -144,6 +144,10 @@ pub(crate) struct PricingWalk {
     time_band_version: Option<i64>,
     /// Whether the catch-up seed succeeded at that version.
     time_band_seeded: bool,
+    /// The catalog copies' epoch the kept definitions were read in.
+    trust_epoch: u64,
+    /// Where the decisions postponed for the catalog's trust resume.
+    pub(super) deferred_basis: deferred_basis::DeferredWalk,
 }
 
 #[derive(Debug, Default)]
@@ -201,6 +205,16 @@ impl PricingWalk {
             rescheduled: BTreeMap::new(),
             time_band_version: None,
             time_band_seeded: false,
+            trust_epoch: 0,
+            deferred_basis: deferred_basis::DeferredWalk::default(),
+        }
+    }
+
+    /// Drop window definitions read in an earlier trust period, even when the
+    /// rates version came back unchanged.
+    fn follow_trust_epoch(&mut self, epoch: u64) {
+        if std::mem::replace(&mut self.trust_epoch, epoch) != epoch {
+            self.time_band_version = None;
         }
     }
 
@@ -449,7 +463,11 @@ fn price_event_group(
         if stop.load(Ordering::Relaxed) {
             return None;
         }
-        if deadline.is_some_and(|deadline| now() >= deadline) {
+        // A lookup can reveal that the catalog's trust was withdrawn. The rest
+        // of the group stays queued, as when the time budget runs out.
+        if deadline.is_some_and(|deadline| now() >= deadline)
+            || state.catalog_trust().waiting().is_some()
+        {
             break;
         }
         match resolve_event(state, catalog, event_id, deadline, now) {
@@ -560,6 +578,9 @@ pub(crate) fn run_pricing_pass(
 /// either fully priced or untouched, and an untouched event is still queued
 /// for the next pass. A stopped pass returns the count priced so far;
 /// stopping is not a pricing failure.
+///
+/// While the Model Catalog's trust is withdrawn or cannot be checked, the pass
+/// does nothing: no event is read, no head is written and the queue stands.
 pub(crate) fn run_pricing_walk(
     state: &SharedState,
     recorded_at_ms: i64,
@@ -576,6 +597,10 @@ fn run_pricing_walk_with_clock(
     walk: &mut PricingWalk,
     now: &dyn Fn() -> std::time::Instant,
 ) -> Result<PricingPass, String> {
+    if state.check_catalog_trust().is_some() {
+        return Ok(PricingPass::default());
+    }
+    walk.follow_trust_epoch(state.catalog_trust().epoch());
     let catalog = state
         .catalog_client()
         .map(|catalog| catalog.for_pricing_pass());

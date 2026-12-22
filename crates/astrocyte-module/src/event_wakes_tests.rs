@@ -215,7 +215,7 @@ async fn event_wakes_real_nats_denied_catalog_preserves_other_consumers_and_rede
                         "attribution_fact"
                     },
                 ),
-                Source::Catalog => unreachable!(),
+                Source::Catalog | Source::CatalogTrust => unreachable!(),
             };
             let count = if source == Source::Media { 321 } else { 3 };
             for _ in 0..count {

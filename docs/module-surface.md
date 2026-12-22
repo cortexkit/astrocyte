@@ -790,6 +790,13 @@ dropping a successful computer.
   time to arrive. It records each differing role and unit once; an unreported
   quantity is distinct from zero. This is a consistency check, not a pricing
   input.
+  `catalog_trust` is present only while something waits for the Model Catalog's
+  trust. `deferred_basis_calls` counts recorded calls whose charge basis is still
+  to be decided. `waiting`, absent once the catalog is usable, holds the `reason`
+  (`catalog_withdrawn`, `catalog_trust_unreadable` or
+  `catalog_first_release_pending`) and, for a withdrawal, `since_ms` if known. The
+  health metric `catalogTrust` is the same `waiting` object. See
+  [catalog trust](data-model.md#catalog-trust).
   Optional `thalamus_payer` reports lifetime counts of distinct identities:
   `transcript_calls_without_payer` (timeout or queue overflow), `late_payer_rows`,
   `unmatched_main_rows`, `set_aside_payer_rows`, `owner_disagreements` (the owner
@@ -2150,7 +2157,7 @@ Media card and status examples are in `crates/astrocyte-module/test-vectors/budg
 
 | Peer | Route | Calls | On failure |
 |---|---|---|---|
-| fusiform (price catalog) | Attested `tool_provider`, module `fusiform` | `catalog.status`, `catalog.get`, `catalog.history`, `plan.prices` as `{"name", "arguments"}` tool calls | A failed pricing call writes no charge; the event stays queued and a later pass retries it. Recompute refuses. Route death and `module_reloading` are retried once within the call's deadline. |
+| fusiform (price catalog) | Attested `tool_provider`, module `fusiform` | `catalog.status`, `catalog.get`, `catalog.history`, `plan.prices` as `{"name", "arguments"}` tool calls | A failed pricing call writes no charge; the event stays queued and a later pass retries it. Recompute refuses. While the catalog's trust is withdrawn or can't be checked, only `catalog.status` is called. Route death and `module_reloading` are retried once within the call's deadline. |
 | insula (quota) | Attested `management_surface`, module `insula` | `usage.get` with empty params; `events_get` with `event_key` and `event_name: "quota_sampled"` | Invalid or missing event bodies owe a snapshot. A failed snapshot records the attempt and keeps the last windows. Capacity is advisory and never blocks spend. |
 | colliculus (media usage) | `management_surface`, module `colliculus` | `usage.read` pages and `usage.ack` after each committed page | Keep the committed cursor and retry. An absent module does not degrade health; transient route refusals (the module warming or reloading) defer the drain. `feed_not_admitted` means colliculus is not configured to let astrocyte read its usage feed; that won't fix itself, so it degrades health immediately. |
 | ckbus | Attested `management_surface`, module `ckbus` | `ckbus.credential`, `ckbus.credential_renew`, `ckbus.nonce_sign` | Retain per-tick insula polling and retry with exponential backoff (250 ms to 30 s). Never fail the module or change broker topology. |

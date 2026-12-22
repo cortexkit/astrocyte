@@ -952,9 +952,9 @@ dependencies = [
 
 [[package]]
 name = "fusiform-protocol"
-version = "0.108.0"
+version = "0.110.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51d0270c6b9eba65dc4e3872365e75212248b21e2212d36319caaab8c68a4c87"
+checksum = "8a354c323b6c03ce244e944804fca82a539e6e3a81e25b8ef47e806df7ab2524"
 dependencies = [
  "serde",
  "serde_json",

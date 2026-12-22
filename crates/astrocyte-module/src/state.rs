@@ -67,6 +67,7 @@ struct Inner {
     desired: RwLock<DesiredSnapshot>,
     catalog: RwLock<Option<CatalogClient>>,
     charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache,
+    catalog_trust: Arc<crate::catalog_trust::Gate>,
     vault_charge_bases: RwLock<BTreeMap<String, VaultAnswer>>,
     producer_degraded: RwLock<BTreeMap<String, String>>,
     projection: RwLock<ProjectionSnapshot>,
@@ -120,6 +121,15 @@ type ReadPause = Box<dyn FnOnce(&Connection) + Send>;
 
 #[derive(Clone)]
 pub struct SharedState(Arc<Inner>);
+
+/// A state that does not keep the store open.
+pub(crate) struct WeakState(std::sync::Weak<Inner>);
+
+impl WeakState {
+    pub(crate) fn upgrade(&self) -> Option<SharedState> {
+        self.0.upgrade().map(SharedState)
+    }
+}
 
 struct WriteCrashGuard<'a>(&'a SharedState);
 
@@ -378,6 +388,7 @@ impl SharedState {
             }),
             catalog: RwLock::new(None),
             charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache::default(),
+            catalog_trust: Arc::default(),
             vault_charge_bases: RwLock::default(),
             producer_degraded: RwLock::new(BTreeMap::new()),
             projection_degraded: RwLock::new(None),
@@ -784,6 +795,15 @@ impl SharedState {
         )
     }
 
+    pub(crate) fn downgrade(&self) -> WeakState {
+        WeakState(Arc::downgrade(&self.0))
+    }
+
+    /// Whether Model Catalog data may be used now.
+    pub(crate) fn catalog_trust(&self) -> &Arc<crate::catalog_trust::Gate> {
+        &self.0.catalog_trust
+    }
+
     pub(crate) fn charge_basis_cache(&self) -> &crate::charge_basis_cache::ChargeBasisCache {
         &self.0.charge_basis_cache
     }
@@ -846,6 +866,9 @@ impl SharedState {
     }
 
     pub(crate) fn install_catalog(&self, catalog: Option<CatalogClient>) -> Result<(), String> {
+        if catalog.is_none() {
+            self.0.catalog_trust.disconnect();
+        }
         *self
             .0
             .catalog
@@ -1234,6 +1257,8 @@ pub struct Health {
     pub capacity_runtime: Value,
     pub spend_last_attempt_ms: Option<i64>,
     pub multiplier_plan_refusal: Option<String>,
+    /// Why pricing waits for the Model Catalog's trust, and since when.
+    pub catalog_trust: Option<Value>,
 }
 
 /// PublicProjection::health distinguishes healthy spend ingestion from
@@ -1402,6 +1427,7 @@ impl PublicProjection {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone(),
+            catalog_trust: self.0.catalog_trust().report(),
         }
     }
 }

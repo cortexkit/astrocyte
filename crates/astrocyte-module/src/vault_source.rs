@@ -2,7 +2,7 @@
 //! startup or the ledger writer; the full refresher tick applies its snapshots.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +42,9 @@ pub(crate) struct Listing {
     // Without an explicit start date, a new observation timestamp is not
     // evidence that an unchanged plan started at a different time.
     start_date_unspecified: Vec<String>,
+    /// The catalog trust epoch (`catalog_trust::Gate::epoch`) known when the
+    /// listing was requested.
+    trust_epoch: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,6 +120,7 @@ fn decode_listing_in_zone(value: Value, now: i64, zone: BudgetTimezone) -> Snaps
                 VaultAnswer {
                     decision: VaultBasis { basis, source },
                     allowance,
+                    retired: false,
                 },
             ))
         })
@@ -196,6 +200,7 @@ fn decode_listing_in_zone(value: Value, now: i64, zone: BudgetTimezone) -> Snaps
         invalid_allowances,
         invalid_plan_tier_since,
         start_date_unspecified,
+        trust_epoch: 0,
     })
 }
 
@@ -326,7 +331,9 @@ fn safe_refusal(value: &Value) -> String {
 }
 
 pub(crate) struct Reader {
-    ticks: mpsc::UnboundedSender<(Access, BudgetTimezone)>,
+    ticks: mpsc::UnboundedSender<(Access, BudgetTimezone, u64)>,
+    /// The catalog trust epoch last sent with a tick.
+    asked_epoch: AtomicU64,
     snapshots: Arc<Mutex<Vec<Snapshot>>>,
     #[cfg(test)]
     entered_polling: Arc<AtomicBool>,
@@ -335,7 +342,7 @@ pub(crate) struct Reader {
 
 impl Reader {
     pub(crate) fn start(stop: Arc<AtomicBool>) -> Self {
-        let (ticks, mut received) = mpsc::unbounded_channel::<(Access, BudgetTimezone)>();
+        let (ticks, mut received) = mpsc::unbounded_channel::<(Access, BudgetTimezone, u64)>();
         let snapshots = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::clone(&snapshots);
         #[cfg(test)]
@@ -355,15 +362,21 @@ impl Reader {
                 let (notices, mut changed) = mpsc::unbounded_channel();
                 let mut polling = false;
                 let mut last_list = None;
+                let mut listed_epoch = None;
                 let mut may_reopen = false;
                 while !stop.load(Ordering::Relaxed) {
                     let mut reread = false;
                     tokio::select! {
                         tick = received.recv() => {
                             let Some(tick) = tick else { break; };
+                            // Answers derived from the Model Catalog are retired when its
+                            // trust period changes, so list again without waiting for a
+                            // notice.
+                            let new_epoch = listed_epoch != Some(tick.2);
                             access = Some(tick);
                             may_reopen = true;
-                            reread = polling || last_list.is_none_or(|at| crate::state::now_ms() - at >= DAY_MS);
+                            reread = polling || new_epoch
+                                || last_list.is_none_or(|at| crate::state::now_ms() - at >= DAY_MS);
                             if watch.as_ref().is_none_or(|task| task.is_finished()) && !polling {
                                  watch = Some(tokio::spawn(Route::watch(access.as_ref().unwrap().0.clone(), notices.clone())));
                             }
@@ -385,7 +398,7 @@ impl Reader {
                                     // it once per tick, so a vault that keeps closing routes
                                     // isn't called in a loop.
                                     match &access {
-                                        Some((access, _)) if may_reopen && code != WATCH_UNAVAILABLE => {
+                                        Some((access, _, _)) if may_reopen && code != WATCH_UNAVAILABLE => {
                                             may_reopen = false;
                                             reread = true;
                                             watch = Some(tokio::spawn(Route::watch(access.clone(), notices.clone())));
@@ -399,8 +412,12 @@ impl Reader {
                         _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                     }
                     if reread {
-                         if let Some((access, zone)) = &access {
-                             let snapshot = Route::list(access, *zone).await;
+                         if let Some((access, zone, epoch)) = &access {
+                            let mut snapshot = Route::list(access, *zone).await;
+                            if let Ok(listing) = &mut snapshot {
+                                listing.trust_epoch = *epoch;
+                                listed_epoch = Some(*epoch);
+                            }
                             last_list = snapshot.as_ref().ok().map(|_| crate::state::now_ms());
                             output.lock().unwrap().push(snapshot);
                         }
@@ -411,6 +428,7 @@ impl Reader {
         });
         Self {
             ticks,
+            asked_epoch: AtomicU64::new(0),
             snapshots,
             #[cfg(test)]
             entered_polling,
@@ -419,11 +437,23 @@ impl Reader {
     }
 
     pub(crate) fn tick(&self, state: &SharedState) -> Vec<Snapshot> {
+        self.ask(state);
+        self.take()
+    }
+
+    fn ask(&self, state: &SharedState) {
         if state.quota_bus().hello_acked() {
             if let Some(access) = state.quota_bus().access() {
-                let _ = self.ticks.send((access, state.allowance_time_zone()));
+                let epoch = state.catalog_trust().epoch();
+                let _ = self
+                    .ticks
+                    .send((access, state.allowance_time_zone(), epoch));
+                self.asked_epoch.store(epoch, Ordering::Relaxed);
             }
         }
+    }
+
+    fn take(&self) -> Vec<Snapshot> {
         std::mem::take(&mut *self.snapshots.lock().unwrap())
     }
 
@@ -485,6 +515,26 @@ impl Stage {
         self.apply(state, snapshots, source, now);
     }
 
+    /// Between full ticks: ask for a listing as soon as the Model Catalog's
+    /// trust period changes, and apply it as soon as it arrives. Until then the
+    /// vault's retired answers decide nothing.
+    pub(crate) fn follow_trust(
+        &mut self,
+        state: &SharedState,
+        source: Option<&dyn PlanPriceSource>,
+        now: i64,
+    ) {
+        if self.reader.asked_epoch.load(Ordering::Relaxed) != state.catalog_trust().epoch() {
+            self.reader.ask(state);
+        }
+        if state.vault_answers_retired() {
+            let snapshots = self.reader.take();
+            if !snapshots.is_empty() {
+                self.apply(state, snapshots, source, now);
+            }
+        }
+    }
+
     fn apply(
         &mut self,
         state: &SharedState,
@@ -504,10 +554,19 @@ impl Stage {
                             tracing::warn!(credential_id = %id, "ignoring an invalid vault charge allowance");
                         }
                     }
+                    // The vault may have written a listing requested before the
+                    // trust period changed from the catalog it has since dropped.
+                    if listing.trust_epoch != state.catalog_trust().epoch() {
+                        listing
+                            .charge_bases
+                            .values_mut()
+                            .for_each(VaultAnswer::retire);
+                    }
                     let result = self
                         .append_snapshot(state, &mut listing)
                         .and_then(|changes| {
                             state.replace_vault_answers(listing.charge_bases);
+                            state.catalog_trust().note_vault_listed(listing.trust_epoch);
                             self.invalid_plan_tier_since = listing.invalid_plan_tier_since;
                             self.vault_tiers = listing
                                 .plans
@@ -674,6 +733,7 @@ impl Stage {
             });
         self.price_available = result.is_ok();
         let prices = result.unwrap_or_else(|_| fusiform_protocol::PlanPricesResponse {
+            trust_id: None,
             prices: Vec::new(),
             resolved_at_ms: now,
             tier_vocabulary: String::new(),
@@ -735,6 +795,21 @@ impl Stage {
 
     pub(crate) fn join(self) {
         self.reader.join();
+    }
+}
+
+#[cfg(test)]
+impl Stage {
+    /// Apply a listing reply as if it had been requested in `trust_epoch`.
+    pub(crate) fn apply_reply_for_test(
+        &mut self,
+        state: &SharedState,
+        reply: Value,
+        trust_epoch: u64,
+    ) {
+        let mut listing = decode_listing(reply, crate::state::now_ms()).unwrap();
+        listing.trust_epoch = trust_epoch;
+        self.apply(state, vec![Ok(listing)], None, crate::state::now_ms());
     }
 }
 

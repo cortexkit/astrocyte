@@ -46,7 +46,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 105; an older
+5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 106; an older
 binary refuses a newer store. Immutable-table triggers reject rewrites even
 through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
 [data model](docs/data-model.md#tables) describes the tables.
@@ -115,10 +115,15 @@ backstop. Spend verdicts never contact the hub.
 
 ## Pricing
 
-New calls use the paying credential's latest Vault basis if known. Otherwise
-the Tracker uses dated catalog facts for the login's plan, then the provider
-and sign-in method, or records unknown. With a cold catalog cache, the producer's
-basis stands if the Vault has no answer. Later changes do not re-decide recorded calls.
+New calls use the paying credential's latest Vault basis if known, then dated
+catalog facts for the login's plan or sign-in method, else unknown. With a cold
+catalog cache, the producer's basis stands if the Vault has no answer. Later
+changes do not re-decide recorded calls.
+
+While the Model Catalog's [trust](docs/data-model.md#catalog-trust) is withdrawn
+or cannot be checked, recording goes on, but pricing, rate reads and new multiplier days wait. Only a person's
+Vault override decides a basis; other decisions are deferred until trust returns.
+A new trust period drops every cached catalog copy.
 
 Pricing uses dated catalog rates and records the fact or refusal. Reasoning
 uses the output rate only when the catalog allows it and no variant is selected.
@@ -128,7 +133,7 @@ Unknown basis yields no charge rows. `spend.event.reprice` and
 ## Hourly summaries
 
 Reports combine clean hourly summaries with base rows for dirty or split hours
-in one snapshot, so answers equal a full scan. Triggers mark changed hours
+in one snapshot. Triggers mark changed hours
 dirty; rebuilds publish only unchanged hours. Per-call rows stay authoritative.
 A daily audit requeues differing hours.
 Details: [data model](docs/data-model.md#hourly-summaries).
@@ -142,13 +147,10 @@ how rebuilds preserve paging and how Runs derives status and attribution.
 ## Subscription multiplier
 
 The multiplier records clean login-hour API list value per quota point over a
-trailing week, per UTC day, provider, plan and pool. It joins calls and readings
-to dated vault plans. `routing_eligible` carries sample-size
-and stability results. It retries missing days for a week and appends
-recomputations without changing the ledger. New days take each call's dated
-rates from `rate_era.rs`, a cache of Fusiform's served `catalog.history` that
-the refresher fills outside transactions. The [subscription multiplier](docs/subscription-multiplier.md)
-explains how served quota coverage determines which calls count.
+trailing week, per UTC day, provider, plan and pool, using dated vault plans.
+It retries missing days for a week and appends recomputations. Rates come from
+`rate_era.rs`, a cache of Fusiform's `catalog.history` filled outside transactions.
+See [subscription multiplier](docs/subscription-multiplier.md).
 
 ## Cache diagnostics and the step feed
 
@@ -216,5 +218,5 @@ The [module surface](docs/module-surface.md) lists the peer calls.
 Health reads the in-memory projection, not the store. Degraded configuration,
 a failed projection refresh or source drain, or no successful drain for a source
 within four poll intervals degrades health. Colliculus goes stale after 20
-minutes while the bus reader is attached. Quota freshness and multiplier retry
-reasons are reported without changing health status.
+minutes while the bus reader is attached. Quota freshness, multiplier retries
+and catalog trust are reported without changing health status.

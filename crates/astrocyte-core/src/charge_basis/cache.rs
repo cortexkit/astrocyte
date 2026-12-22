@@ -15,7 +15,7 @@ use crate::fact::ChargeBasis;
 pub fn load_vault_answers(conn: &Connection) -> Result<BTreeMap<String, VaultAnswer>, String> {
     let mut statement = conn
         .prepare_cached(
-            "SELECT credential_id,charge_basis,charge_basis_source,charge_allowance FROM vault_charge_basis_cache",
+            "SELECT credential_id,charge_basis,charge_basis_source,charge_allowance,retired FROM vault_charge_basis_cache",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
@@ -25,12 +25,13 @@ pub fn load_vault_answers(conn: &Connection) -> Result<BTreeMap<String, VaultAns
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(4)?,
             ))
         })
         .map_err(|error| error.to_string())?;
     let mut answers = BTreeMap::new();
     for row in rows {
-        let (id, basis, source, allowance) = row.map_err(|error| error.to_string())?;
+        let (id, basis, source, allowance, retired) = row.map_err(|error| error.to_string())?;
         let basis = match ChargeBasis::parse(&basis) {
             Some(ChargeBasis::Unknown) | None => continue,
             Some(known) => known,
@@ -52,6 +53,7 @@ pub fn load_vault_answers(conn: &Connection) -> Result<BTreeMap<String, VaultAns
             VaultAnswer {
                 decision: VaultBasis { basis, source },
                 allowance,
+                retired,
             },
         );
     }
@@ -72,8 +74,8 @@ pub fn replace_vault_answers(
         .map_err(|error| error.to_string())?;
     let mut insert = tx
         .prepare_cached(
-            "INSERT INTO vault_charge_basis_cache(credential_id,charge_basis,charge_basis_source,charge_allowance)
-             VALUES (?1,?2,?3,?4)",
+            "INSERT INTO vault_charge_basis_cache(credential_id,charge_basis,charge_basis_source,charge_allowance,retired)
+             VALUES (?1,?2,?3,?4,?5)",
         )
         .map_err(|error| error.to_string())?;
     for (id, answer) in answers {
@@ -89,9 +91,21 @@ pub fn replace_vault_answers(
                 answer.decision.basis.as_str(),
                 answer.decision.source.map(VaultBasisSource::as_str),
                 allowance,
+                answer.retired,
             ])
             .map_err(|error| error.to_string())?;
     }
+    Ok(())
+}
+
+/// Stop the saved answers that the vault derived from the Model Catalog from
+/// deciding calls until its next listing replaces them. See
+/// [`VaultAnswer::retire`].
+pub(crate) fn retire_vault_answers_in_tx(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE vault_charge_basis_cache SET retired=1 WHERE charge_basis_source IS NOT 'override'",
+        [],
+    )?;
     Ok(())
 }
 

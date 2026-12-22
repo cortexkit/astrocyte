@@ -43,6 +43,7 @@ fn answer(amount: &str, unit: &str, provider: &str, first_seen_at_ms: i64) -> Va
                 .format("%Y-%m")
                 .to_string(),
         }),
+        retired: false,
     }
 }
 

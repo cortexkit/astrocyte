@@ -39,6 +39,7 @@ fn prices(quota_pools: Vec<QuotaPoolWire>) -> PlanPricesResponse {
         source_ref: "https://example.invalid/prices".into(),
     };
     PlanPricesResponse {
+        trust_id: None,
         prices: vec![price(30, 0), price(60, END + 1)],
         resolved_at_ms: END,
         tier_vocabulary: "vendor".into(),

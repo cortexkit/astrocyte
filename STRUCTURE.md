@@ -25,7 +25,7 @@ Internal records live in the ignored `.cortexkit/` folder, which tracks only
 - `ingest.rs`: recording calls in one transaction, redelivery and quarantine,
   chargeability settlement, adjustments and charge-basis correction.
 - `pricing.rs`: pricing one measurement, and resolve-then-commit repricing.
-- `catalog_client.rs`: the typed fusiform catalog boundary and `parse_rate_key`.
+- `catalog_client.rs`: the fusiform catalog boundary; `catalog_trust.rs`: its trust.
 - `media.rs`: maps colliculus usage records into calls without rounding.
 - `attempt_usage.rs`: decodes shared attempt usage without inventing counts.
 - `subscription.rs`: effective-dated ledger plans and coverage.

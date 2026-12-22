@@ -78,6 +78,7 @@ impl CatalogConnection for VectorCatalog {
         let rate = json!({"state":"priced","units":1_000_000_000,"exponent":9,
             "currency":"USD","unit_provenance":{"kind":"stated"}});
         Ok(CatalogGetResponse {
+            trust_id: None,
             overrides: vec![],
             source: "synthetic".into(),
             resolved_at_ms: request.at_ms.unwrap(),
@@ -171,6 +172,7 @@ fn seed(state: &SharedState, plan: &Plan, ends: &[i64], legacy: bool) {
         let models = plan.models.iter().map(|model| (plan.catalog.into(), (*model).into())).collect();
         let (identities, rates) = pools::resolve_pool_models(&catalog, &models, END).unwrap();
         let prices = PlanPricesResponse {
+            trust_id: None,
             prices: vec![PlanPriceWire {
                 provider_id: plan.catalog.into(), provider_name: None, tier: plan.tier.into(), name: None,
                 price: Some(PlanAmount { minor_units: 30, exponent: 0, currency: "USD".into(), period: "month".into() }),

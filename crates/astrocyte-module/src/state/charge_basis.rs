@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use astrocyte_core::{
     charge_basis::{
         credential_sign_in_method, paying_credential, vault_sign_in_method, DecisionInputs,
-        VaultAnswer,
+        Deferral, DeferralCause, VaultAnswer,
     },
     ingest::{
         record_event_with_facts_in_tx, DeliveryPath, EventRecordOutcome, EventRecordRequest,
@@ -45,6 +45,7 @@ impl SharedState {
                         VaultAnswer {
                             decision,
                             allowance: None,
+                            retired: false,
                         },
                     )
                 })
@@ -100,34 +101,81 @@ impl SharedState {
         media: Option<&MediaEvidence>,
         method: Option<SignInMethod<'_>>,
     ) -> Result<EventRecordOutcome, IngestError> {
-        let vault = paying_credential(event).and_then(|id| {
-            self.0
-                .vault_charge_bases
-                .read()
-                .unwrap()
-                .get(id)
-                .map(|answer| answer.decision)
-        });
+        let answer = paying_credential(event).and_then(|id| self.vault_answer(id));
         // A vault answer decides on its own, so it needs only a method to record.
         let method = method.or_else(|| {
-            vault
+            answer
+                .as_ref()
                 .and_then(|_| credential_sign_in_method(event))
                 .map(|name| SignInMethod {
                     name,
                     catalog_judges: false,
                 })
         });
+        let vault = answer.as_ref().and_then(VaultAnswer::usable);
+        let unusable = self.charge_basis_deferral();
+        // A retired answer is replaced by the vault's next listing. Until then
+        // the catalog's rules may decide the call, but not the producer. A call
+        // that neither the vault nor the catalog would judge has no decision to
+        // postpone.
+        let deferral = method.as_ref().and_then(|method| {
+            // The catalog has rules only for named providers. The vault answers
+            // for a credential, whatever the call names.
+            let catalog_judges =
+                method.catalog_judges && event.provider.as_deref().is_some_and(|id| !id.is_empty());
+            let cause = match unusable {
+                // The vault answered in this trust period, before the catalog.
+                Some(DeferralCause::TrustChanged) if vault.is_some() => None,
+                Some(cause) => (catalog_judges || answer.is_some()).then_some(cause),
+                None => {
+                    (answer.is_some() && vault.is_none()).then_some(DeferralCause::TrustChanged)
+                }
+            }?;
+            Some(Deferral {
+                cause,
+                catalog_judges,
+            })
+        });
         // Without catalog facts, the decision keeps the producer's basis.
         let snapshot = method
             .as_ref()
-            .filter(|method| method.catalog_judges && vault.is_none() && event.provider.is_some())
+            .filter(|method| {
+                method.catalog_judges
+                    && vault.is_none()
+                    && unusable.is_none()
+                    && event.provider.is_some()
+            })
             .and_then(|_| self.charge_basis_cache().snapshot());
         let inputs = method.map(|method| DecisionInputs {
             method: method.name,
             vault,
             facts: snapshot.as_ref().map(|(_, facts)| facts.as_ref()),
+            deferral,
         });
         record_event_with_facts_in_tx(tx, event, at, delivery, media, inputs)
+    }
+
+    /// The vault's last answer for a credential.
+    pub(crate) fn vault_answer(&self, credential: &str) -> Option<VaultAnswer> {
+        self.0
+            .vault_charge_bases
+            .read()
+            .unwrap()
+            .get(credential)
+            .cloned()
+    }
+
+    /// Stop the answers derived from the Model Catalog from deciding calls. The
+    /// stored copies are retired separately.
+    pub(crate) fn retire_vault_answers(&self) {
+        for answer in self.0.vault_charge_bases.write().unwrap().values_mut() {
+            answer.retire();
+        }
+    }
+
+    pub(crate) fn vault_answers_retired(&self) -> bool {
+        let answers = self.0.vault_charge_bases.read().unwrap();
+        answers.values().any(|answer| answer.retired)
     }
 }
 

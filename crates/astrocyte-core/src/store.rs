@@ -720,6 +720,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 105,
         statements: migrations::v100_v119::V105,
     },
+    Migration {
+        version: 106,
+        statements: migrations::v100_v119::V106,
+    },
 ];
 
 #[cfg(test)]
@@ -808,6 +812,7 @@ mod tests {
     include!("store/v99_tests.rs");
     include!("store/v102_tests.rs");
     include!("store/v103_tests.rs");
+    include!("store/v106_tests.rs");
 
     #[test]
     fn vm_counter_measures_transaction_before_connection_closes() {
@@ -1032,7 +1037,8 @@ mod tests {
                       ('plan','subscription_included','method','{"first_seen_month":"2025-01","setting":{"amount":"10","unit":"request"}}');
                 "#)).unwrap();
             }
-            let outcome = migrate_store(&store).unwrap();
+            let (through_105, _) = migration_parts(106);
+            let outcome = store.migrate("astrocyte", through_105).unwrap();
             assert_eq!(outcome.recorded, 105);
             if populated {
                 assert_eq!(outcome.applied, 1);

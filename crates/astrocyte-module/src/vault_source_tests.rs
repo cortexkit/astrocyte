@@ -19,6 +19,7 @@ fn stage() -> Stage {
     Stage {
         reader: Reader {
             ticks,
+            asked_epoch: AtomicU64::default(),
             snapshots: Arc::default(),
             entered_polling: Arc::default(),
             thread: None,
@@ -273,6 +274,7 @@ struct Prices(Vec<(&'static str, i64)>);
 impl PlanPriceSource for Prices {
     fn plan_prices(&self, _: PlanPricesRequest) -> Result<PlanPricesResponse, CatalogCallError> {
         Ok(PlanPricesResponse {
+            trust_id: None,
             prices: self
                 .0
                 .iter()
@@ -874,6 +876,73 @@ fn vault_closed_watch_reopens_and_lists_once_before_the_next_full_tick() {
     reader.join();
 }
 
+/// A changed trust period is the only prompt: the watch sends no notice and no
+/// full tick follows the first.
+#[test]
+fn vault_lists_again_and_applies_it_right_after_a_catalog_trust_refresh() {
+    struct NoCatalog;
+    impl astrocyte_core::catalog_client::CatalogConnection for NoCatalog {
+        fn catalog_status(
+            &self,
+            _: fusiform_protocol::StatusRequest,
+        ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
+            unreachable!("the trust file is present")
+        }
+        fn catalog_get(
+            &self,
+            _: fusiform_protocol::CatalogGetRequest,
+        ) -> Result<fusiform_protocol::CatalogGetResponse, CatalogCallError> {
+            unreachable!("only trust is checked")
+        }
+    }
+    let peer = Peer::start(false);
+    peer.value.lock().unwrap()["result"]["credentials"][0]["charge_basis"] = json!("metered_api");
+    peer.value.lock().unwrap()["result"]["credentials"][0]["charge_basis_source"] = json!("method");
+    let state = test_state();
+    let directory = tempfile::tempdir().unwrap();
+    let trust_file = fusiform_protocol::catalog_trust_path(directory.path());
+    std::fs::create_dir_all(trust_file.parent().unwrap()).unwrap();
+    let verified =
+        include_bytes!("../test-vectors/fusiform-catalog-trust-v1/verified-file.json").as_slice();
+    let recovered =
+        include_bytes!("../test-vectors/fusiform-catalog-trust-v1/recovered-file.json").as_slice();
+    std::fs::write(&trust_file, verified).unwrap();
+    state
+        .configure_catalog_trust(directory.path(), Arc::new(NoCatalog))
+        .unwrap();
+    state.install_quota_bus_access(
+        peer.access.path.clone(),
+        peer.access.module_id.clone(),
+        peer.access.nonce.clone(),
+    );
+    state.acknowledge_module_hello();
+    let mut stage = Stage::new(Arc::new(AtomicBool::new(false)));
+    stage.tick(&state, None, 101);
+    // One list from the tick, one from the notice that opens the watch.
+    crate::test_support::wait_until("initial lists applied", || {
+        let snapshots = stage.reader.take();
+        stage.apply(&state, snapshots, None, 101);
+        state.catalog_trust().vault_listed() && peer.count("credential.list_scoped") == 2
+    });
+    let usable = || state.vault_answer("oauth:login").unwrap().usable();
+    assert!(usable().is_some());
+
+    std::fs::write(&trust_file, recovered).unwrap();
+    state.catalog_trust().expire_check_for_test();
+    assert_eq!(state.check_catalog_trust(), None);
+    assert!(usable().is_none());
+    crate::test_support::wait_until("answers listed again", || {
+        stage.follow_trust(&state, None, 102);
+        usable().is_some()
+    });
+    assert_eq!(peer.count("credential.list_scoped"), 3);
+    assert!(!state.vault_answers_retired());
+    assert!(state.with_conn(load_vault_answers).unwrap()["oauth:login"]
+        .usable()
+        .is_some());
+    stage.join();
+}
+
 #[test]
 fn vault_unknown_watch_method_polls_only_on_full_ticks() {
     let peer = Peer::start(true);
@@ -921,6 +990,7 @@ fn vault_shared_account_uses_latest_record_without_tick_order_churn() {
     stage.apply(
         &state,
         vec![Ok(Listing {
+            trust_epoch: 0,
             plans: vec![older.clone(), current.clone()],
             charge_bases: BTreeMap::new(),
             month: "1970-01".into(),
@@ -937,6 +1007,7 @@ fn vault_shared_account_uses_latest_record_without_tick_order_churn() {
         stage.apply(
             &state,
             vec![Ok(Listing {
+                trust_epoch: 0,
                 plans,
                 charge_bases: BTreeMap::new(),
                 month: "1970-01".into(),

@@ -186,6 +186,11 @@ impl SharedState {
         ))
     }
 
+    /// Forget which units each provider bills, so the next refresh reads them again.
+    pub(crate) fn clear_allowance_catalog(&self) {
+        self.0.budget.allowance_catalog.write().unwrap().clear();
+    }
+
     pub(crate) fn refresh_allowance_catalog(&self) {
         let providers: BTreeSet<_> = self
             .0

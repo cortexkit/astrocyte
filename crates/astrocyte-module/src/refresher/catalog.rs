@@ -75,6 +75,20 @@ impl PendingCatalog {
 /// source, both on one fusiform client so they share its connection.
 pub(super) type ConfiguredFusiform = (Option<PendingCatalog>, Option<Arc<dyn PlanPriceSource>>);
 
+/// The folder every CortexKit module keeps its data under, this module's own
+/// store included. The Model Catalog publishes its trust file there.
+fn cortexkit_data_folder() -> PathBuf {
+    // Tests must not depend on a developer's live trust file.
+    #[cfg(any(test, feature = "test-support"))]
+    let home = std::env::temp_dir().join(format!(
+        "astrocyte-test-data-without-catalog-trust-{}",
+        std::process::id()
+    ));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let home = PathBuf::from(cortexkit_store_types::resolve_data_home());
+    home.join("cortexkit")
+}
+
 pub(super) fn configure_catalog(
     state: &SharedState,
     access: Option<crate::peer_exchange::PeerAccess>,
@@ -86,6 +100,8 @@ pub(super) fn configure_catalog(
     };
     // Constructing the transport reads no socket; only discovery does.
     let client = Arc::new(crate::fusiform_client::FusiformClient::new(access.clone())?);
+    state.configure_catalog_trust(&cortexkit_data_folder(), client.clone())?;
+    let client = Arc::new(crate::catalog_trust::TrustedCatalog::new(state, client));
     let plan_prices: Arc<dyn PlanPriceSource> = client.clone();
     let connection: Arc<dyn CatalogConnection> = client;
     let pending = PendingCatalog { connection };
@@ -102,6 +118,25 @@ pub(super) fn configure_catalog(
     Ok((Some(pending), Some(plan_prices)))
 }
 
+/// Reads the trust file again when the bus says that it changed, or when a
+/// catalog reply belonged to another trust period. Full ticks check it anyway.
+/// A wake within a second of the last read stays queued, so a burst of wakes
+/// costs one read.
+pub(super) fn catalog_trust_wake_tick(state: &SharedState) {
+    let gate = state.catalog_trust();
+    if !gate.may_check() {
+        return;
+    }
+    if let Some(ticket) = state.event_wakes().begin_periodic(
+        crate::event_wakes::Source::CatalogTrust,
+        gate.recheck_due(),
+        current_time_ms(),
+    ) {
+        let waiting = state.check_catalog_trust();
+        ticket.finish(waiting != Some(crate::catalog_trust::Waiting::Unreadable));
+    }
+}
+
 pub(super) fn catalog_wake_tick(
     state: &SharedState,
     pending: &mut Option<PendingCatalog>,
@@ -112,11 +147,16 @@ pub(super) fn catalog_wake_tick(
     if stop.load(Ordering::Relaxed) {
         return;
     }
-    let Some(ticket) = state.event_wakes().begin(
-        crate::event_wakes::Source::Catalog,
-        full_tick,
-        current_time_ms(),
-    ) else {
+    // Copies dropped with an old trust period are read back at once rather
+    // than at the next catalog change.
+    let reread = state.catalog_trust().take_reread_due();
+    let wakes = state.event_wakes();
+    let source = crate::event_wakes::Source::Catalog;
+    let now = current_time_ms();
+    let Some(ticket) = wakes
+        .begin(source, full_tick, now)
+        .or_else(|| wakes.begin_periodic(source, reread, now))
+    else {
         return;
     };
     if let Some(discovery) = pending.as_ref() {
@@ -140,6 +180,15 @@ pub(super) fn catalog_wake_tick(
         ticket.finish(false);
         return;
     }
+    if let Some(waiting) = state.check_catalog_trust() {
+        // Nothing can be read until the trust changes, and that change starts
+        // a new read, so only an unanswered check is worth retrying.
+        ticket.finish(waiting != crate::catalog_trust::Waiting::Unreadable);
+        return;
+    }
+    multiplier.follow_trust_epoch(state.catalog_trust().epoch());
+    // The read below answers any request the check itself just made.
+    state.catalog_trust().take_reread_due();
     match catalog_rates_tick(
         state,
         &mut multiplier.rate_backoff,
@@ -147,7 +196,10 @@ pub(super) fn catalog_wake_tick(
     ) {
         Ok(pending) => {
             multiplier.rates_pending = pending;
-            ticket.finish(true);
+            // Decisions postponed over a trust change wait for the facts, so
+            // a failed read of them is retried on every full tick.
+            let facts_missing = multiplier.plan_prices.is_some() && state.charge_basis_facts_owed();
+            ticket.finish(!facts_missing);
         }
         Err(error) => {
             tracing::warn!(target: "valuation", %error, "rate timeline refresh deferred");

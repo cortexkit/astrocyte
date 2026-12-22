@@ -271,6 +271,7 @@ fn vault_charge_basis_published_listings_decode_without_rewriting_sample_bytes()
             source: Some(source),
         },
         allowance: None,
+        retired: false,
     };
     let override_answer = answer(ChargeBasis::MeteredApi, VaultBasisSource::Override);
     assert_eq!(

@@ -58,6 +58,11 @@ pub(crate) mod thalamus_payer_source;
 
 #[path = "refresher/catalog.rs"]
 mod catalog;
+#[cfg(test)]
+#[path = "refresher/catalog_trust_tests.rs"]
+mod catalog_trust_tests;
+#[path = "refresher/deferred_basis.rs"]
+mod deferred_basis;
 #[path = "refresher/harness_drain.rs"]
 pub(crate) mod harness_drain;
 #[path = "refresher/multiplier.rs"]
@@ -823,6 +828,8 @@ fn run_loop_full_with_clock(
     let mut vault = crate::vault_source::Stage::new(Arc::clone(&stop));
     let mut next_fast = elapsed().saturating_add(FAST_LANE_INTERVAL);
     while !stop.load(Ordering::Relaxed) {
+        // First, because the vault stage reads plan prices.
+        state.check_catalog_trust();
         vault.tick(&state, multiplier.plan_prices.as_deref(), current_time_ms());
         state.refresh_allowance_catalog();
         run_tick(
@@ -859,6 +866,8 @@ fn run_loop_full_with_clock(
                 &mut next_fast,
             );
             crate::quota_events::drain(&state, &stop);
+            catalog_trust_wake_tick(&state);
+            vault.follow_trust(&state, multiplier.plan_prices.as_deref(), current_time_ms());
             catalog_wake_tick(&state, &mut pending_catalog, &mut multiplier, &stop, false);
             attribution_source::drain_all(&state, &stop, false);
             for source in &file_sources.harnesses {
@@ -1408,6 +1417,16 @@ fn run_iteration_all(
     #[cfg(any(test, feature = "test-support"))]
     if state.pricing_pass_held() {
         return;
+    }
+    // Before pricing, so a call decided now is not left for the next tick.
+    if let Err(error) = deferred_basis::decide_deferred(
+        state,
+        current_time_ms(),
+        stop,
+        &mut pricing.deferred_basis,
+        deferred_basis::TICK_BUDGET,
+    ) {
+        tracing::warn!(target: "charge_basis", %error, "deferred charge-basis decisions not finished; retried on the next tick");
     }
     if let Err(error) = run_pricing_walk(state, current_time_ms(), stop, pricing) {
         log_pricing_failed(&error);

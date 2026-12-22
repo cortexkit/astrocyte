@@ -1165,6 +1165,9 @@ fn health_metrics(health: &astrocyte_module::state::Health) -> Value {
             json!({"state": "retrying", "reason": reason}),
         );
     }
+    if let Some(waiting) = &health.catalog_trust {
+        metrics.insert("catalogTrust".into(), waiting.clone());
+    }
     metrics.insert("capacityRuntime".into(), health.capacity_runtime.clone());
     metrics.insert(
         "spendLastAttemptMs".into(),
@@ -1894,6 +1897,7 @@ mod tests {
             capacity_runtime: Value::Null,
             spend_last_attempt_ms: Some(1),
             multiplier_plan_refusal: Some("plan.prices refused".into()),
+            catalog_trust: Some(json!({"reason":"catalog_withdrawn","since_ms":5})),
         });
         assert!(
             healthy.get("degradedReason").is_none(),
@@ -1904,15 +1908,22 @@ mod tests {
             healthy["multiplier"],
             json!({"state":"retrying","reason":"plan.prices refused"})
         );
+        assert_eq!(
+            healthy["catalogTrust"],
+            json!({"reason":"catalog_withdrawn","since_ms":5}),
+            "a withdrawal is reported without degrading health"
+        );
         let degraded = health_metrics(&Health {
             status: SpendHealth::Degraded,
             degraded_reason: Some("ingest_freshness_unavailable".into()),
             capacity_runtime: Value::Null,
             spend_last_attempt_ms: None,
             multiplier_plan_refusal: None,
+            catalog_trust: None,
         });
         assert_eq!(degraded["degradedReason"], "ingest_freshness_unavailable");
         assert!(degraded.get("multiplier").is_none());
+        assert!(degraded.get("catalogTrust").is_none());
     }
     use cortexkit_role_llm_runner::watermark::{WatermarkReply, NOT_A_READ_SOURCE};
     use subc_protocol::{

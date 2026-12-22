@@ -213,6 +213,7 @@ fn charge_basis_reads_the_paying_logins_vault_plan_not_a_hand_plan() {
                 method: "oauth",
                 vault: None,
                 facts: Some(&facts),
+                deferral: None,
             }),
         )
         .unwrap();

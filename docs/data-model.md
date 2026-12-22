@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 105.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 106.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -15,9 +15,11 @@ copies that timeout without running the table-creating probes.
 | Table | Holds | Writes |
 |---|---|---|
 | `usage_event` | Each row records one usage event per producer reference and lineage, its admission selection (`auth_selection`), the paying credential (`resolved_credential`) when reported, and its pricing projection. | insert; three projection columns, see below |
-| `charge_basis_decision` | Stores the original producer basis, the Tracker's intake decision, the sign-in method and the decision's source. Redelivery compares against the producer basis. Pricing reads the call's basis in `usage_event`, and corrections do not change this evidence. Migration 99 renames the table without changing existing rows. | insert only, once per decided event |
-| `charge_basis_cache` | Stores the last good pair and plan timelines, their catalog `rates_version`, and the UTC millisecond when the reply was read. Migration 100 leaves the table empty until a successful read. | one row, replaced only on a successful refresh |
-| `vault_charge_basis_cache` | Each row keeps one credential's charge basis and its source as the last applied Vault listing stated them, with any current allowance (migration 104). | All rows are replaced when an applied listing's answers differ; a failed listing leaves them unchanged. |
+| `charge_basis_decision` | Stores the original producer basis, the Tracker's intake decision, the sign-in method and the decision's source. Redelivery compares against the producer basis. Pricing reads the call's basis in `usage_event`, and corrections do not change this evidence. Migration 99 renames the table without changing existing rows. Migration 106 admits the sources `catalog_withdrawn`, `catalog_trust_unreadable` and `catalog_trust_changed`, which mark a [deferred decision](#catalog-trust). | insert only, once per decided event |
+| `charge_basis_cache` | Stores the last good pair and plan timelines, their catalog `rates_version`, and the UTC millisecond when the reply was read. Migration 100 leaves the table empty until a successful read. | one row, replaced only on a successful refresh; deleted when the catalog's trust period changes |
+| `charge_basis_deferred` | One row per call whose decision still waits for the catalog's trust, with whether the catalog's rules may judge its sign-in method (migration 106). | A work queue: inserted with the deferred decision, deleted in the transaction that settles the call |
+| `catalog_trust_state` | The trust id every cached catalog copy was read under (null for copies from a catalog that served none), and the last trust state seen (migration 106). | one row; a new id is written with the deletion of the copies, and a withdrawal is written before it is acted on |
+| `vault_charge_basis_cache` | Each row keeps one credential's charge basis and its source as the last applied Vault listing stated them, with any current allowance (migration 104). `retired` marks an answer derived from the catalog in an earlier [trust period](#catalog-trust), which no longer decides calls (migration 106). | All rows are replaced when an applied listing's answers differ; a failed listing leaves them unchanged. |
 | `vault_allowance_history` | Each row keeps a credential's monthly allowance `amount` and `unit`, or null for a removal, with the listing's `effective_month` in the shared spending-limits zone and `recorded_at_ms`. Migration 105 seeds active allowances from the saved copy's first-seen month, with timestamp zero because the copy had no listing timestamp. | Append-only, in the same transaction that saves an applied listing. Reports use the latest row effective at or before the reported month. Charges and measurements stay unchanged. |
 | `budget_event_stamp` | Each row keeps the request id and owner fields supplied with a pushed event, separate from the recorded facts. | insert only, once per stamped event |
 | `budget_event_link` | Each row links a usage event to its budget request and carries the matched hold's agent, project and sign-in IDs independently of the hold row. | insert once per linked event; prunable |
@@ -123,8 +125,8 @@ copies that timeout without running the table-creating probes.
 | `summary_atom_dirty_hour` | Each row queues an atom hour independently of spend summaries. | Successful atom publication removes these keys. |
 | `summary_atom_cell` | Each row holds integer recorded counters, currency and token sums by atom ID, model and hour for Runs v2. Provider and model keys use the value dictionary. | The atom pass replaces these rows. |
 | `summary_audit_state` | The row records the independent audit's cursor, next start time and progress statistics. | The audit updates this row. |
-| `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. | Refresher publication replaces changed timelines. |
-| `rate_model` | Each row records a fetched catalog version and current alias target or a plan provider's public API-card target (its API twin); an index finds referring models. | The refresher discovers new models incrementally and re-reads them on catalog advances. |
+| `rate_era` | Each row caches one served rate-key segment, including absent and refused intervals, separately from ledger prices. | Refresher publication replaces changed timelines. A new catalog trust period deletes them all. |
+| `rate_model` | Each row records a fetched catalog version and current alias target or a plan provider's public API-card target (its API twin); an index finds referring models. | The refresher discovers new models incrementally and re-reads them on catalog advances and after a new trust period clears every version. |
 | `rate_cache_state` | The singleton records fusiform's rates version (its catalog version from a fusiform too old to serve one), cache generation, call-discovery cursor and twin configuration. | The refresher updates this row. |
 | `rate_dirty_hour` | Each row queues a summary-backed hour holding a model whose timeline or reference changed. | Rate publication inserts keys for the model and its referrers; valuation maintenance consumes them. |
 | `valuation_state` | The singleton records synchronized rate, valuation-config and plan-record generations. | Valuation maintenance and plan-record triggers update it. |
@@ -562,7 +564,8 @@ producer basis is stored as `unknown`.
 
 Intake does not call either peer from its write transaction. Startup loads the
 last good catalog copy if it can, and failed refreshes keep the last good
-answers. Later changes do not re-decide or reprice existing calls. Calls from
+answers. Later changes do not re-decide or reprice existing calls, except those
+whose decision was [deferred](#catalog-trust). Calls from
 before the Tracker priced from its intake decision (schema version 99) keep
 their stored basis even if a diagnostic decision row disagrees.
 
@@ -573,6 +576,64 @@ their stored basis even if a diagnostic decision row disagrees.
 | `metered_api` | Billed per token at list price | Catalog rate; `priced` or `unpriced` |
 | `subscription_included` | Covered by a subscription plan | `covered` at zero when a plan is in force at the event's instant; else `unpriced` with `no_subscription_in_force`. |
 | `unknown` | No basis was established | `unpriced` with `charge_basis_unknown` |
+
+### Catalog trust
+
+The Model Catalog withdraws its trust when a signing key is compromised. Its
+trust file, `fusiform/catalog-trust.json` in the CortexKit data folder, names the
+state and an opaque id for each period of trust. The refresher reads it at most
+once a second: at the start of each full tick, before pricing and the multiplier,
+and on a `catalog_trust` bus event. `fusiform-protocol` owns the format and the
+rule that judges copies read under an earlier id.
+
+- **Verified, with the held id:** nothing changes.
+- **Verified, with another id:** one transaction gives up every copy derived from
+  the catalog and records the new id. The rate timelines, the (provider, sign-in
+  method) facts and the plan facts are deleted. The Vault's saved answers are
+  retired, except those with source `override`; their rows stay, because the
+  person's allowance settings on those keys remain in force. In-memory copies go
+  too: price windows kept by the pricing pass, retry waits, and the units each
+  provider bills. Everything is read again even if the rates version did not
+  move, and the Vault is asked for a new listing at once. A data reply from another period is refused, so one
+  result never mixes two periods, and a paged read starts again from its first page.
+- **Withdrawn:** calls are still recorded, but no catalog data is requested. The
+  pricing pass leaves its queue alone, rate timelines and new multiplier days
+  wait, and nothing is written as unpriced because of it. A `catalog_withdrawn`
+  refusal or status reply counts at once and is saved before anything else, so
+  a restart does not forget it. Only a verified state ends it, not a missing file
+  or a reply from an older catalog.
+- **First release pending:** the copies are dropped and pricing waits. This is not
+  reported as a withdrawal.
+- **File missing:** `catalog.status` is asked. A reply with no `trust` comes from an
+  older catalog, which works as it did before. If there is no reply, or the file
+  can't be decoded, trust can't be checked: work waits as during a withdrawal, but
+  the reason is `catalog_trust_unreadable`.
+
+During a wait, a Vault answer with source `override` still decides a call, since
+it is the person's own setting. The Vault's other answers and the catalog's rules
+don't. The call is recorded as `unknown` with the source `catalog_withdrawn` or
+`catalog_trust_unreadable`, and queued in `charge_basis_deferred`. A call whose
+sign-in method nothing judges keeps the producer's basis as usual.
+
+Once trust is back, two gaps remain until everything has been read again, and
+calls that fall into them are deferred with the source `catalog_trust_changed`.
+While a trust id is held, its state is verified and there are no charge-basis
+facts, the facts are still on their way, so the producer's basis doesn't stand;
+this comes from stored values and holds after a restart. While the Vault's answer
+for a credential is retired, the new catalog facts may decide the call, but if
+they give no basis the call waits for the Vault's next listing. A listing that
+was requested before the trust period changed does not count.
+
+Once the catalog is usable, each full tick decides waiting calls in recording
+order, for up to two seconds, with the usual inputs. Calls that only the Vault can
+judge wait until it has listed in the present trust period. A known basis is applied as a
+basis correction, which appends the call's first charge rows with origin
+`basis_correction`; its decision row keeps the deferred source. A call that is
+still unknown, has nothing billed, or was corrected by an operator meanwhile only
+leaves the queue. Recorded charges are never repriced because of a withdrawal.
+
+`spend.ledger.coverage` and the health metrics report the wait; health status does
+not change. Tests: `refresher/catalog_trust_tests.rs`.
 
 Coverage, call valuation and subscription reporting all use `match_plan` to
 choose which plan covers a call. A hand plan in force on the event's account wins.

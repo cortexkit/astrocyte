@@ -24,6 +24,7 @@ fn v2_event(
 
 fn plan_price_at_review(currency: &str, period: &str, at_ms: i64) -> PlanPriceUsed {
     let served = PlanPricesResponse {
+        trust_id: None,
         prices: vec![fusiform_protocol::PlanPriceWire {
             provider_id: "openai".into(),
             provider_name: None,

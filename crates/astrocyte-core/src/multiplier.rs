@@ -4036,6 +4036,7 @@ mod tests {
                 request: fusiform_protocol::CatalogGetRequest,
             ) -> Result<fusiform_protocol::CatalogGetResponse, CatalogCallError> {
                 Ok(fusiform_protocol::CatalogGetResponse {
+                    trust_id: None,
                     overrides: Vec::new(),
                     source: "models.dev".into(),
                     resolved_at_ms: request.at_ms.unwrap(),
@@ -4252,6 +4253,7 @@ mod tests {
                     }
                 };
                 Ok(CatalogGetResponse {
+                    trust_id: None,
                     overrides: Vec::new(),
                     source: "models.dev".into(),
                     resolved_at_ms: 5,
@@ -4371,6 +4373,7 @@ mod tests {
                 });
             };
             Ok(fusiform_protocol::CatalogGetResponse {
+                trust_id: None,
                 overrides: Vec::new(),
                 source: "models.dev".into(),
                 resolved_at_ms: 100,
@@ -4431,6 +4434,7 @@ mod tests {
 
     fn selection_reply(facts: BTreeMap<String, Value>) -> CatalogGetResponse {
         CatalogGetResponse {
+            trust_id: None,
             overrides: vec![],
             source: "synthetic".into(),
             resolved_at_ms: 100,
@@ -4680,6 +4684,7 @@ mod tests {
             let model_key = format!("{provider}/{model}");
             self.requests.lock().unwrap().push(request);
             Ok(fusiform_protocol::CatalogGetResponse {
+                trust_id: None,
                 overrides: Vec::new(),
                 source: "models.dev".into(),
                 resolved_at_ms: 999,

@@ -50,6 +50,10 @@ pub(crate) struct MultiplierStage {
     pub(super) rates_pending: Option<i64>,
     /// Models whose last timeline read failed, and when to try them again.
     pub(super) rate_backoff: RateBackoff,
+    /// The catalog copies' epoch the retry waits above belong to.
+    trust_epoch: u64,
+    /// The reported retry reason is that catalog data may not be used now.
+    waits_for_trust: bool,
 }
 
 struct DatedPlanBackoff {
@@ -165,7 +169,33 @@ impl MultiplierStage {
             fleet_memo: Memo::default(),
             rates_pending: None,
             rate_backoff: RateBackoff::default(),
+            trust_epoch: 0,
+            waits_for_trust: false,
         }
+    }
+
+    /// Forget waits for reads that failed before the copies were dropped.
+    pub(super) fn follow_trust_epoch(&mut self, epoch: u64) {
+        if std::mem::replace(&mut self.trust_epoch, epoch) != epoch {
+            self.rate_backoff.waits.clear();
+        }
+    }
+
+    /// Whether days must wait for the catalog's trust, reported as the retry
+    /// reason. A refused plan-price read is reported again once the wait ends.
+    fn wait_for_trust(&mut self, state: &SharedState) -> bool {
+        let waiting = state.check_catalog_trust();
+        if let Some(waiting) = waiting {
+            state.note_multiplier_plan_refusal(Some(waiting.reason().into()));
+        } else if self.waits_for_trust {
+            state.note_multiplier_plan_refusal(
+                self.dated_plan_backoff
+                    .as_ref()
+                    .map(|backoff| backoff.reason.clone()),
+            );
+        }
+        self.waits_for_trust = waiting.is_some();
+        self.waits_for_trust
     }
 
     /// Every attempt at a day re-reads the trailing week of its calls, so a
@@ -265,6 +295,12 @@ impl MultiplierStage {
         now: &dyn Fn() -> Instant,
     ) {
         self.fleet_memo.expire(now());
+        // Days already published stay as they are; no day is computed and no
+        // timeline read while the catalog may not be used.
+        if self.wait_for_trust(state) {
+            return;
+        }
+        self.follow_trust_epoch(state.catalog_trust().epoch());
         // A newly ingested model needs a timeline even when the catalog has
         // not moved. Only status RPCs are wake/backstop-driven; local model
         // discovery and unread timelines still advance on every full tick.
@@ -758,6 +794,11 @@ fn rate_era_fill(
         }
         if started.elapsed() >= RATE_FETCH_PASS_BUDGET {
             return Ok(true);
+        }
+        // A read can reveal a withdrawal. The models stay unread; asking for
+        // each one would only record a failure against it.
+        if state.catalog_trust().waiting().is_some() {
+            return Ok(false);
         }
         attempted = true;
         let (provider, model) = key;
@@ -2060,6 +2101,7 @@ mod multiplier_stage_tests {
                 }
             }
             Ok(CatalogGetResponse {
+                trust_id: None,
                 overrides: Vec::new(),
                 source: "models.dev".into(),
                 resolved_at_ms: request.at_ms.unwrap_or(1),
@@ -2131,6 +2173,7 @@ mod multiplier_stage_tests {
                 prices.push(price("pro_20x", 99_000, DAY_START + 1));
             }
             Ok(PlanPricesResponse {
+                trust_id: None,
                 prices,
                 resolved_at_ms: NOW,
                 tier_vocabulary: "vendor".into(),
@@ -2971,6 +3014,56 @@ mod multiplier_stage_tests {
             fusiform.plan_calls.load(Ordering::SeqCst),
             21,
             "recorded days are not recomputed"
+        );
+    }
+
+    #[test]
+    fn catalog_trust_withdrawn_publishes_no_new_day_until_it_returns() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(state::leased_test_state(&directory));
+        publish_desired(&state);
+        let fusiform = FakeFusiform::new(false);
+        install_catalog(&state, &fusiform);
+        seed_usage(&state);
+        let trust_file = fusiform_protocol::catalog_trust_path(directory.path());
+        std::fs::create_dir_all(trust_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &trust_file,
+            include_bytes!("../../test-vectors/fusiform-catalog-trust-v1/withdrawn-file.json"),
+        )
+        .unwrap();
+        state
+            .configure_catalog_trust(directory.path(), fusiform.clone())
+            .unwrap();
+        let mut stage = MultiplierStage::new(Some(fusiform.clone()));
+        stage.tick_days(&state, false, NOW, &AtomicBool::new(false));
+        assert!(current_day_observations(&state).is_empty());
+        assert_eq!(fusiform.plan_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            state
+                .public_projection()
+                .health(NOW)
+                .multiplier_plan_refusal
+                .as_deref(),
+            Some("catalog_withdrawn")
+        );
+        std::fs::write(
+            &trust_file,
+            include_bytes!("../../test-vectors/fusiform-catalog-trust-v1/upgraded-file.json"),
+        )
+        .unwrap();
+        state.catalog_trust().expire_check_for_test();
+        stage.tick(&state, false, NOW);
+        assert_eq!(
+            current_day_observations(&state),
+            [("codex".to_string(), "2024-10-04".to_string(), 10_000_000)]
+        );
+        assert_eq!(
+            state
+                .public_projection()
+                .health(NOW)
+                .multiplier_plan_refusal,
+            None
         );
     }
 

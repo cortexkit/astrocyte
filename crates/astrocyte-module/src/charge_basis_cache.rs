@@ -24,6 +24,11 @@ impl ChargeBasisCache {
         Ok(())
     }
 
+    /// Forget the facts. The stored copy is dropped separately.
+    pub(crate) fn clear(&self) {
+        *self.0.write().expect("charge-basis cache lock poisoned") = None;
+    }
+
     fn replace(&self, rates_version: i64, facts: ChargeBasisFacts) {
         *self.0.write().expect("charge-basis cache lock poisoned") =
             Some((rates_version, Arc::new(facts)));

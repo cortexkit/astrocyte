@@ -96,3 +96,53 @@ WHEN EXISTS (SELECT 1 FROM vault_allowance_history WHERE rowid=NEW.rowid) BEGIN
     SELECT RAISE(ABORT, 'vault_allowance_history is immutable');
 END;
 "#;
+
+pub(in crate::store) const V106: &str = r#"
+-- SQLite cannot widen a CHECK in place. Copy the decisions unchanged to admit
+-- the sources that mark a decision as deferred: the Model Catalog's trust is
+-- withdrawn, cannot be checked, or has changed and the answers have not been
+-- read again.
+ALTER TABLE charge_basis_decision RENAME TO charge_basis_decision_v105;
+CREATE TABLE charge_basis_decision (
+    event_key INTEGER PRIMARY KEY REFERENCES usage_event(event_key),
+    sign_in_method TEXT NOT NULL CHECK(sign_in_method <> ''),
+    producer_basis TEXT NOT NULL CHECK(producer_basis IN ('metered_api','subscription_included','unknown')),
+    decided_basis TEXT NOT NULL CHECK(decided_basis IN ('metered_api','subscription_included','unknown')),
+    source TEXT NOT NULL CHECK(source IN ('setting','pair','none','producer','vault:override','vault:plan','vault:method','vault:unknown','catalog:pair','catalog_withdrawn','catalog_trust_unreadable','catalog_trust_changed') OR source LIKE 'plan:%/_%' OR source LIKE 'catalog:plan:%/_%')
+) STRICT, WITHOUT ROWID;
+INSERT INTO charge_basis_decision(event_key,sign_in_method,producer_basis,decided_basis,source)
+    SELECT event_key,sign_in_method,producer_basis,decided_basis,source FROM charge_basis_decision_v105;
+DROP TABLE charge_basis_decision_v105;
+CREATE TRIGGER charge_basis_decision_no_update BEFORE UPDATE ON charge_basis_decision BEGIN
+    SELECT RAISE(ABORT, 'charge_basis_decision is immutable');
+END;
+CREATE TRIGGER charge_basis_decision_no_delete BEFORE DELETE ON charge_basis_decision BEGIN
+    SELECT RAISE(ABORT, 'charge_basis_decision is immutable');
+END;
+-- Deny replacement even when SQLite's recursive triggers are disabled.
+CREATE TRIGGER charge_basis_decision_no_replace BEFORE INSERT ON charge_basis_decision
+WHEN EXISTS (SELECT 1 FROM charge_basis_decision WHERE event_key=NEW.event_key) BEGIN
+    SELECT RAISE(ABORT, 'charge_basis_decision is immutable');
+END;
+-- Work queue, not evidence: the deferred calls that still need a decision. The
+-- immutable decision row keeps the fact that the call was deferred.
+CREATE TABLE charge_basis_deferred (
+    event_key INTEGER PRIMARY KEY REFERENCES usage_event(event_key) ON DELETE RESTRICT,
+    -- Whether the Model Catalog's rules may judge this call's sign-in method.
+    catalog_judges INTEGER NOT NULL CHECK(catalog_judges IN (0,1))
+) STRICT, WITHOUT ROWID;
+-- The Model Catalog trust id that every cached catalog copy was read under.
+-- NULL means the copies were read from a catalog that served no trust ids.
+-- last_state is the last state the catalog reported. After a withdrawal only a
+-- verified state may release the hold, so a restart must not forget it.
+CREATE TABLE catalog_trust_state (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    held_id TEXT CHECK(length(held_id)=32),
+    last_state TEXT CHECK(last_state IN ('verified','withdrawn','first_release_pending'))
+) STRICT, WITHOUT ROWID;
+INSERT INTO catalog_trust_state(id) VALUES(1);
+-- A saved vault answer that the vault derived from the catalog in an earlier
+-- trust period. It no longer decides calls, but the row stays: it also holds
+-- the person's allowance setting.
+ALTER TABLE vault_charge_basis_cache ADD COLUMN retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1));
+"#;

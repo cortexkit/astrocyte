@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use fusiform_protocol::{ChargeAuthMethod, PlanPricesResponse};
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::fact::ChargeBasis;
@@ -11,8 +11,11 @@ use crate::ingest::EventRecordRequest;
 
 mod cache;
 mod comparison;
+mod deferred;
+pub(crate) use cache::retire_vault_answers_in_tx;
 pub use cache::{load_vault_answers, replace_vault_answers};
 pub use comparison::{compare, CompareRequest, CompareRow};
+pub use deferred::{deferred_calls, deferred_count, resolve_deferred_in_tx, DeferredCall};
 
 #[cfg(test)]
 mod tests;
@@ -163,12 +166,12 @@ pub fn decide<'a>(
 /// take precedence for plan fees, but its name is the operator's own text, not
 /// a Model Catalog tier, so it cannot select a catalog fact.
 fn vault_plan_key(
-    tx: &Transaction<'_>,
+    conn: &Connection,
     credential: &str,
     provider: &str,
     at_ms: i64,
 ) -> rusqlite::Result<Option<String>> {
-    let row: Option<(Option<String>, Option<String>)> = tx
+    let row: Option<(Option<String>, Option<String>)> = conn
         .prepare_cached(
             "SELECT provider,plan_key FROM vault_plan_history INDEXED BY vault_plan_credential_latest
               WHERE credential_id=?1 AND effective_from_ms<=?2 ORDER BY history_id DESC LIMIT 1",
@@ -254,6 +257,24 @@ pub struct VaultBasis {
 pub struct VaultAnswer {
     pub decision: VaultBasis,
     pub allowance: Option<VaultAllowance>,
+    /// The decision comes from an earlier trust period of the Model Catalog and
+    /// must not decide a call. The allowance is the person's own setting and
+    /// stays in force.
+    pub retired: bool,
+}
+
+impl VaultAnswer {
+    /// The Model Catalog's trust period changed. Every answer except the
+    /// person's own override was derived from the catalog, including one whose
+    /// source the vault did not name.
+    pub fn retire(&mut self) {
+        self.retired |= self.decision.source != Some(VaultBasisSource::Override);
+    }
+
+    /// The basis this answer may decide a call with.
+    pub fn usable(&self) -> Option<VaultBasis> {
+        (!self.retired).then_some(self.decision)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -264,17 +285,64 @@ pub struct VaultAllowance {
     pub first_seen_month: String,
 }
 
+/// Why nothing derived from the Model Catalog may decide a new call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferralCause {
+    /// The catalog's trust was withdrawn.
+    Withdrawn,
+    /// Its trust could not be checked, which is not evidence of a withdrawal.
+    Unreadable,
+    /// It is trusted, but what was read or derived in the earlier trust period
+    /// has not been replaced yet.
+    TrustChanged,
+}
+
+impl DeferralCause {
+    /// The recorded decision source. It marks the decision as deferred.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Withdrawn => "catalog_withdrawn",
+            Self::Unreadable => "catalog_trust_unreadable",
+            Self::TrustChanged => "catalog_trust_changed",
+        }
+    }
+}
+
+/// A decision to postpone, with what the later decision needs and the event
+/// row does not say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deferral {
+    pub cause: DeferralCause,
+    /// Whether the catalog's rules may judge this call's sign-in method.
+    pub catalog_judges: bool,
+}
+
 /// Local inputs for deciding a new call. Vault answers and catalog facts are cached.
 pub struct DecisionInputs<'a> {
     pub method: &'a str,
     pub vault: Option<VaultBasis>,
     pub facts: Option<&'a ChargeBasisFacts>,
+    /// Set when the decision may have to wait. The person's own vault override
+    /// still decides the call, and so does a known basis from `facts`, which
+    /// must then be absent unless the catalog may be used. Anything else is
+    /// deferred.
+    pub deferral: Option<Deferral>,
 }
 
 pub(crate) struct EventDecision<'a> {
     pub(crate) basis: ChargeBasis,
     method: &'a str,
     source: String,
+    deferral: Option<Deferral>,
+}
+
+/// The facts of one call that its charge basis is decided from.
+struct CallFacts<'a> {
+    provider: Option<&'a str>,
+    credential: Option<&'a str>,
+    occurred_at_ms: Option<i64>,
+    producer_basis: ChargeBasis,
+    method: &'a str,
 }
 
 pub(crate) fn decide_event<'a>(
@@ -286,10 +354,49 @@ pub(crate) fn decide_event<'a>(
         method,
         vault,
         facts,
+        deferral,
     } = inputs;
     if method.is_empty() {
         return Ok(None);
     }
+    let call = CallFacts {
+        provider: event.provider.as_deref(),
+        credential: paying_credential(event),
+        occurred_at_ms: event.occurred_at_ms,
+        producer_basis: event.charge_basis,
+        method,
+    };
+    let decided = match deferral {
+        None => decide_call(tx, &call, vault, facts)?,
+        // The vault derives its other answers from the catalog.
+        Some(_) if vault.is_some_and(|vault| vault.source == Some(VaultBasisSource::Override)) => {
+            decide_call(tx, &call, vault, None)?
+        }
+        Some(deferral) => {
+            let known = match facts {
+                Some(_) => decide_call(tx, &call, None, facts)?
+                    .filter(|(basis, _)| *basis != ChargeBasis::Unknown),
+                None => None,
+            };
+            known.or_else(|| Some((ChargeBasis::Unknown, deferral.cause.as_str().into())))
+        }
+    };
+    Ok(decided.map(|(basis, source)| EventDecision {
+        basis,
+        method,
+        deferral: deferral.filter(|deferral| source == deferral.cause.as_str()),
+        source,
+    }))
+}
+
+/// Decide one call from the vault's answer, then the catalog's rules. `None`
+/// means that nothing judges it and the producer's basis stands.
+fn decide_call(
+    conn: &Connection,
+    call: &CallFacts<'_>,
+    vault: Option<VaultBasis>,
+    facts: Option<&ChargeBasisFacts>,
+) -> rusqlite::Result<Option<(ChargeBasis, String)>> {
     if let Some(vault) = vault {
         let source = match vault.source {
             Some(VaultBasisSource::Override) => "vault:override",
@@ -297,27 +404,19 @@ pub(crate) fn decide_event<'a>(
             Some(VaultBasisSource::Method) => "vault:method",
             None => "vault:unknown",
         };
-        return Ok(Some(EventDecision {
-            basis: vault.basis,
-            method,
-            source: source.into(),
-        }));
+        return Ok(Some((vault.basis, source.into())));
     }
-    let Some(provider) = event.provider.as_deref().filter(|id| !id.is_empty()) else {
+    let Some(provider) = call.provider.filter(|id| !id.is_empty()) else {
         return Ok(None);
     };
     // A cold cache says nothing about a login's basis. A loaded catalog with
     // no matching fact, on the other hand, can lead to an unknown decision.
     if facts.is_none() {
-        return Ok(Some(EventDecision {
-            basis: event.charge_basis,
-            method,
-            source: "producer".into(),
-        }));
+        return Ok(Some((call.producer_basis, "producer".into())));
     }
-    let plan_key = match (event.occurred_at_ms, paying_credential(event)) {
+    let plan_key = match (call.occurred_at_ms, call.credential) {
         // Use the time the call occurred, with no fallback for an undated event.
-        (Some(at), Some(credential)) => vault_plan_key(tx, credential, provider, at)?,
+        (Some(at), Some(credential)) => vault_plan_key(conn, credential, provider, at)?,
         _ => None,
     };
     let plan = plan_key.as_deref().and_then(|key| {
@@ -326,17 +425,13 @@ pub(crate) fn decide_event<'a>(
         key.split_once('/')
             .filter(|(plan_provider, tier)| *plan_provider == provider && !tier.is_empty())
     });
-    let decision = decide(plan, (provider, method), event.occurred_at_ms, facts);
+    let decision = decide(plan, (provider, call.method), call.occurred_at_ms, facts);
     let source = match decision.source {
         DecisionSource::Plan { provider, tier } => format!("catalog:plan:{provider}/{tier}"),
         DecisionSource::Pair => "catalog:pair".into(),
         DecisionSource::None => "none".into(),
     };
-    Ok(Some(EventDecision {
-        basis: decision.basis,
-        method,
-        source,
-    }))
+    Ok(Some((decision.basis, source)))
 }
 
 pub(crate) fn record_decision_in_tx(
@@ -349,5 +444,12 @@ pub(crate) fn record_decision_in_tx(
         "INSERT INTO charge_basis_decision(event_key, sign_in_method, producer_basis, decided_basis, source)
          VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1), ?2, ?3, ?4, ?5)",
     )?.execute(params![event_id, decision.method, producer_basis.as_str(), decision.basis.as_str(), decision.source])?;
+    if let Some(deferral) = decision.deferral {
+        tx.prepare_cached(
+            "INSERT INTO charge_basis_deferred(event_key,catalog_judges)
+             VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),?2)",
+        )?
+        .execute(params![event_id, deferral.catalog_judges])?;
+    }
     Ok(())
 }

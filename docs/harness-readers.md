@@ -852,7 +852,8 @@ The quota reader owns the module's one credential and NATS connection. Three
 independently retried durable consumers share it with quota events, runner steps
 and the publishers. `m_astrocyte_media_usage` wakes the Colliculus reader;
 `m_astrocyte_catalog` wakes pending Fusiform discovery and rate-era catalog
-refresh; `m_astrocyte_attribution` wakes only the publisher named in the subject
+refresh, and a `catalog_trust` event on it wakes a read of the catalog's trust
+file, which every full tick reads anyway; `m_astrocyte_attribution` wakes only the publisher named in the subject
 (prefrontal, magic-context, basal, or entorhinal). The payer durable is not
 used: the payer store remains the only payer source.
 

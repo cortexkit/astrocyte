@@ -14,13 +14,15 @@ use crate::{absent_backoff::AbsentBackoff, state::SharedState};
 pub(crate) enum Source {
     Media,
     Catalog,
+    /// The Model Catalog's trust file changed.
+    CatalogTrust,
     Attribution(&'static str),
 }
 
 impl Source {
     fn backstop(self) -> i64 {
         match self {
-            Self::Media | Self::Catalog => 600_000,
+            Self::Media | Self::Catalog | Self::CatalogTrust => 600_000,
             Self::Attribution(_) => 3_600_000,
         }
     }
@@ -209,7 +211,7 @@ const PUBLISHERS: [astrocyte_core::attribution::Publisher; 4] =
 
 pub(crate) async fn follow(state: &SharedState, connection: &NatsConnection, names: &AccountNames) {
     let media = [Source::Media];
-    let catalog = [Source::Catalog];
+    let catalog = [Source::Catalog, Source::CatalogTrust];
     let attribution = PUBLISHERS.map(|publisher| Source::Attribution(publisher.key()));
     tokio::join!(
         follow_one(state, connection, names, "m_astrocyte_media_usage", &media),
@@ -261,6 +263,7 @@ fn subject_source(names: &AccountNames, subject: &str, sources: &[Source]) -> Op
         let (module, event) = match source {
             Source::Media => ("colliculus", "usage_recorded"),
             Source::Catalog => ("fusiform", "catalog_changed"),
+            Source::CatalogTrust => ("fusiform", "catalog_trust"),
             Source::Attribution(key) => {
                 let Some(publisher) = PUBLISHERS
                     .into_iter()

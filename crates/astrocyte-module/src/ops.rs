@@ -1269,6 +1269,8 @@ fn op_ledger_coverage(state: &SharedState, params: Value, clock: impl FnOnce() -
     let request: astrocyte_core::report::LedgerCoverageRequest = serde_json::from_value(params)
         .map_err(|error| ("malformed".into(), format!("coverage params: {error}")))?;
     read_value(state, |conn| {
+        let deferred = astrocyte_core::charge_basis::deferred_count(conn)
+            .map_err(|error| map_report_error(error.into()))?;
         astrocyte_core::report::ledger_coverage(conn, &request, clock())
             .map(|mut value| {
                 let waiting = state.payer_waiting();
@@ -1278,7 +1280,16 @@ fn op_ledger_coverage(state: &SharedState, params: Value, clock: impl FnOnce() -
                         .get_or_insert_with(Default::default)
                         .waiting_calls_by_reader = waiting;
                 }
-                json!(value)
+                let mut reply = json!(value);
+                // Present only while something waits, so apps can say why.
+                let trust = state.catalog_trust().report();
+                if trust.is_some() || deferred != 0 {
+                    reply["catalog_trust"] = json!({"deferred_basis_calls": deferred});
+                    if let Some(waiting) = trust {
+                        reply["catalog_trust"]["waiting"] = waiting;
+                    }
+                }
+                reply
             })
             .map_err(map_report_error)
     })
@@ -1372,10 +1383,14 @@ fn op_multiplier_recompute(state: &SharedState, params: Value) -> OpResult {
             )
         })?;
     let plan_prices = match state.catalog_access() {
-        Some(access) => Some(
-            crate::fusiform_client::FusiformClient::new(access)
-                .map_err(|error| ("plan_prices_unavailable".to_string(), error))?,
-        ),
+        Some(access) => {
+            let client = crate::fusiform_client::FusiformClient::new(access)
+                .map_err(|error| ("plan_prices_unavailable".to_string(), error))?;
+            Some(crate::catalog_trust::TrustedCatalog::new(
+                state,
+                std::sync::Arc::new(client),
+            ))
+        }
         None => None,
     };
     crate::refresher::recompute_multiplier_day(

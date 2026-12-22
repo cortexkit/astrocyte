@@ -1138,6 +1138,7 @@ mod tests {
             assert!(append_in_tx(&tx, &plan).unwrap());
             let plans = at(&tx, 501).unwrap();
             let prices = PlanPricesResponse {
+                trust_id: None,
                 prices: Vec::new(),
                 resolved_at_ms: 500,
                 tier_vocabulary: String::new(),

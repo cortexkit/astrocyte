@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const RATE_FACT_PREFIX: &str = "rate.";
+/// Trust changes are rare, so a page set that keeps restarting means the peer is
+/// inconsistent, and the caller should try again later.
+const MAX_PAGE_SET_RESTARTS: u32 = 3;
 const HISTORY_START_MARKER: &str = "fusiform's history begins at ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,19 +363,23 @@ impl CatalogClient {
 
     /// Units priced by any current model from this provider. A failed page is
     /// not evidence that the units absent from the preceding pages are unbilled.
+    /// All pages must come from one trust period: if `trust_id` changes partway,
+    /// the pages read so far are discarded and the read starts again.
     pub fn provider_priced_units(
         &self,
         provider: &str,
     ) -> Result<std::collections::BTreeSet<String>, CatalogClientError> {
         let mut units = std::collections::BTreeSet::new();
         let mut page_token = None;
+        let mut trust_id = None;
+        let mut restarts = 0;
         loop {
             let response = self
                 .connection
                 .catalog_get_with_timeout(
                     CatalogGetRequest {
                         paged: true,
-                        page_token,
+                        page_token: page_token.clone(),
                         source: None,
                         at_ms: None,
                         fact_prefixes: Some(vec![RATE_FACT_PREFIX.into()]),
@@ -384,6 +391,19 @@ impl CatalogClient {
                     self.remaining()?,
                 )
                 .map_err(CatalogClientError::Call)?;
+            if page_token.is_some() && response.trust_id != trust_id {
+                if restarts == MAX_PAGE_SET_RESTARTS {
+                    return Err(CatalogClientError::Call(CatalogCallError {
+                        code: fusiform_protocol::CODE_CATALOG_CHANGED.into(),
+                        message: "catalog trust kept changing during a paged read".into(),
+                    }));
+                }
+                restarts += 1;
+                units.clear();
+                page_token = None;
+                continue;
+            }
+            trust_id = response.trust_id;
             for (key, value) in response.models.into_values().flatten() {
                 let rate = serde_json::from_value::<RateValue>(value)
                     .map_err(|error| CatalogClientError::ProtocolEncoding(error.to_string()))?;
@@ -985,6 +1005,7 @@ mod tests {
                 boundary_code: "no_coverage".into(),
                 boundary_message: None,
                 response: CatalogGetResponse {
+                    trust_id: None,
                     overrides: Vec::new(),
                     source: "models.dev".into(),
                     resolved_at_ms: boundary + 10,
@@ -1093,6 +1114,71 @@ mod tests {
         assert_eq!(request.provider_id.as_deref(), Some("provider"));
         assert!(request.model_id.is_none());
         assert!(request.at_ms.is_none());
+    }
+
+    /// Serves a two-page set whose trust period changes after its first page,
+    /// `changes` times.
+    struct ChangingPages {
+        changes: Mutex<u32>,
+        period: Mutex<u32>,
+        tokens: Mutex<Vec<Option<String>>>,
+    }
+
+    impl CatalogConnection for ChangingPages {
+        fn catalog_status(&self, _: StatusRequest) -> Result<StatusResponse, CatalogCallError> {
+            unreachable!("the client was built without discovery")
+        }
+
+        fn catalog_get(
+            &self,
+            request: CatalogGetRequest,
+        ) -> Result<CatalogGetResponse, CatalogCallError> {
+            let mut changes = self.changes.lock().unwrap();
+            let mut period = self.period.lock().unwrap();
+            if request.page_token.is_some() && *changes > 0 {
+                *changes -= 1;
+                *period += 1;
+            }
+            // Each period prices a different unit on its first page.
+            let unit = ["second", "image", "video", "result", "character"][*period as usize];
+            let (key, next) = match &request.page_token {
+                None => (format!("rate.input.per_{unit}"), json!("2")),
+                Some(_) => ("rate.input".into(), Value::Null),
+            };
+            self.tokens.lock().unwrap().push(request.page_token);
+            Ok(serde_json::from_value(json!({
+                "source":"models.dev", "resolved_at_ms":1, "catalog_version":1,
+                "trust_id":format!("{:032x}", *period), "next_page_token":next,
+                "models":{"provider/model":{key:priced_rate(9)}}
+            }))
+            .unwrap())
+        }
+    }
+
+    #[test]
+    fn catalog_trust_change_restarts_a_page_set_from_page_one() {
+        let read = |changes| {
+            let pages = Arc::new(ChangingPages {
+                changes: Mutex::new(changes),
+                period: Mutex::new(0),
+                tokens: Mutex::default(),
+            });
+            let units = CatalogClient::new(pages.clone(), 0).provider_priced_units("provider");
+            let tokens = pages.tokens.lock().unwrap().clone();
+            (units, tokens)
+        };
+        let page_two = || Some("2".to_owned());
+        let (units, tokens) = read(1);
+        assert_eq!(tokens, [None, page_two(), None, page_two()]);
+        assert_eq!(
+            units.unwrap(),
+            ["image".to_owned(), "token".to_owned()].into(),
+            "no unit from the earlier trust period is kept"
+        );
+        let (units, tokens) = read(4);
+        assert_eq!(tokens.len(), 8, "a peer that keeps changing ends the read");
+        assert!(matches!(units, Err(CatalogClientError::Call(error))
+            if error.code == fusiform_protocol::CODE_CATALOG_CHANGED));
     }
 
     #[test]
