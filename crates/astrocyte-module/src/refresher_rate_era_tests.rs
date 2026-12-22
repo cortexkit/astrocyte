@@ -350,10 +350,10 @@ impl CatalogConnection for ModeFusiform {
     }
 }
 
-/// An earlier release stored `m-fast` as read and without a price. The catalog
-/// version did not move since, so nothing else asks for the name again.
+/// An earlier release stored `m-fast` as read and without a price. The next
+/// change of any price in the catalog makes every known name read again.
 #[test]
-fn an_upgraded_store_reads_an_unpriced_mode_name_again_at_the_same_catalog_version() {
+fn a_mode_name_an_earlier_release_left_unpriced_gets_its_price_at_the_next_rates_version() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
     publish_desired(&state);
@@ -362,11 +362,11 @@ fn an_upgraded_store_reads_an_unpriced_mode_name_again_at_the_same_catalog_versi
             tx.execute_batch(
                 r#"INSERT INTO usage_event(event_id,producer,producer_ref,recorded_at_ms,provider,model,charge_basis)
                     VALUES('call','opencode','call',0,'openai','m-fast','unknown');
-                INSERT INTO rate_model(provider,model,catalog_version) VALUES('openai','m-fast',7);
+                INSERT INTO rate_model(provider,model,catalog_version) VALUES('openai','m-fast',6);
                 INSERT INTO rate_era(provider,model,fact_key,from_ms,until_ms,segment)
                     VALUES('openai','m-fast','rate.reasoning',1,NULL,
                         '{"from_ms":1,"until_ms":null,"state":"refused","reason":"no_coverage"}');
-                UPDATE rate_cache_state SET catalog_version=7,
+                UPDATE rate_cache_state SET catalog_version=6,
                     after_event_key=(SELECT max(event_key) FROM usage_event) WHERE id=1;"#,
             )
             .map_err(|error| error.to_string())?;
@@ -406,7 +406,7 @@ fn an_upgraded_store_reads_an_unpriced_mode_name_again_at_the_same_catalog_versi
     let value = astrocyte_core::valuation::list_value_event(resolution.as_ref(), &call).unwrap();
     assert_eq!(value.numerator, 5_000_000_000 * 1_000_000);
     assert_eq!(value.unvalued.measurements, 0);
-    // The second look happens once for each start, not on each tick.
+    // Not again on every tick.
     let reads = peer.0.lock().unwrap().len();
     rate_era_tick(&state, &mut stage.rate_backoff).unwrap();
     assert_eq!(peer.0.lock().unwrap().len(), reads);

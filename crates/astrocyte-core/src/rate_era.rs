@@ -97,30 +97,6 @@ pub fn prepare(conn: &Connection, version: i64) -> Result<(), MultiplierError> {
     Ok(())
 }
 
-/// Queue again the `<base>-<mode>` names that were read without a price. The
-/// build that read them possibly did not know such names, and the catalog
-/// version does not show that. The cached timeline stays usable until then.
-pub fn requeue_mode_names(conn: &Connection) -> Result<(), MultiplierError> {
-    let models: Vec<Model> = conn
-        .prepare(
-            "SELECT provider,model FROM rate_model m
-             WHERE catalog_version>=0 AND reference_model IS NULL AND NOT EXISTS (
-                 SELECT 1 FROM rate_era e WHERE e.provider=m.provider AND e.model=m.model
-                 AND json_extract(e.segment,'$.state')='value')",
-        )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    for (provider, model) in models {
-        if split_mode_name(&model).is_some() {
-            conn.execute(
-                "UPDATE rate_model SET catalog_version=-1 WHERE provider=?1 AND model=?2",
-                params![provider, model],
-            )?;
-        }
-    }
-    Ok(())
-}
-
 pub fn pending(conn: &Connection, limit: i64) -> Result<Vec<Model>, MultiplierError> {
     let mut stmt = conn.prepare_cached(
         "SELECT provider,model FROM (

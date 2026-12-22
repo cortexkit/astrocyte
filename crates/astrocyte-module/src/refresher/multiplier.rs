@@ -109,8 +109,6 @@ impl DatedPlanBackoff {
 pub(crate) struct RateBackoff {
     waits: std::collections::BTreeMap<(String, String), (std::time::Instant, Duration)>,
     catalog_version: Option<i64>,
-    /// This process already ran `rate_era::requeue_mode_names`.
-    mode_names_requeued: bool,
 }
 
 impl RateBackoff {
@@ -714,10 +712,10 @@ fn disclose_stale_sources(
 /// full ticks until none is left, as the summary backlog does.
 const RATE_FETCH_PASS_BUDGET: Duration = Duration::from_millis(1500);
 /// The deadline for one model's read, which is up to three fusiform calls
-/// (current identity, its served history, and either its API-key plane
-/// or the history of a `<base>-<mode>` name's base). Each model gets its own: when models shared the pass deadline,
-/// the first model's calls left the next too little time, and its read timed
-/// out on this side, not fusiform's.
+/// (current identity, its served history, and either its API-key plane or the
+/// history of a `<base>-<mode>` name's base). Each model gets its own: when
+/// models shared the pass deadline, the first model's calls left the next too
+/// little time, and its read timed out on this side, not fusiform's.
 const RATE_FETCH_MODEL_BUDGET: Duration = Duration::from_secs(5);
 
 /// Refresh served timelines before multiplier work. The writer is held only for
@@ -760,16 +758,11 @@ fn rate_era_refresh(
     backoff: &mut RateBackoff,
 ) -> Result<Option<i64>, String> {
     use astrocyte_core::rate_era;
-    let requeue = !backoff.mode_names_requeued;
     state.ordered_write(|tx| {
         rate_era::discover(tx, 2000).map_err(|error| error.message())?;
-        if requeue {
-            rate_era::requeue_mode_names(tx).map_err(|error| error.message())?;
-        }
         rate_era::prepare(tx, version).map_err(|error| error.message())?;
         Ok(((), true))
     })?;
-    backoff.mode_names_requeued = true;
     Ok(rate_era_fill(state, version, backoff)?.then_some(version))
 }
 
