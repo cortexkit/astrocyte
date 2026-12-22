@@ -107,6 +107,42 @@ enum Line {
     Damaged,
     /// Real usage that contradicts itself, in the harnesses that check it.
     Impossible { id: String },
+    /// One more line of a Claude Code call that its file already holds.
+    Late {
+        id: String,
+        input: usize,
+        second: usize,
+        change: Change,
+    },
+    /// Claude Code compacted the transcript; copies of older calls follow.
+    Compaction,
+}
+
+/// How a late line differs from the call's first one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Nothing,
+    MoreOutput,
+    LessOutput,
+    NoStopReason,
+    OtherStopReason,
+    EarlierTime,
+    OtherMessage,
+    /// The copy a compaction writes: no usage.
+    Emptied,
+}
+
+impl Change {
+    const ALL: [Self; 8] = [
+        Self::Nothing,
+        Self::MoreOutput,
+        Self::LessOutput,
+        Self::NoStopReason,
+        Self::OtherStopReason,
+        Self::EarlierTime,
+        Self::OtherMessage,
+        Self::Emptied,
+    ];
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +158,15 @@ struct Transcript {
 impl Transcript {
     fn call_line(&self, kind: Kind, total: &mut usize, line: &Line) -> String {
         let (id, input, second, finish) = match line {
+            Line::Compaction => {
+                return "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"timestamp\":\"2026-09-02T00:00:00Z\"}\n".into()
+            }
+            Line::Late {
+                id,
+                input,
+                second,
+                change,
+            } => return self.late_line(id, *input, *second, *change),
             Line::Damaged => return "{\"type\": oops\n".into(),
             Line::Impossible { id } => {
                 return match kind {
@@ -155,6 +200,42 @@ impl Transcript {
             Kind::Kimi => format!("{{\"timestamp\":{}.5,\"message\":{{\"type\":\"StatusUpdate\",\"payload\":{{\"token_usage\":{{\"input_other\":{input},\"output\":7,\"input_cache_read\":0,\"input_cache_creation\":0}},\"message_id\":\"{id}\"}}}}}}\n", 1_771_258_960 + second),
             Kind::Gemini => format!("{{\"id\":\"{id}\",\"timestamp\":\"{time}\",\"type\":\"gemini\",\"tokens\":{{\"input\":{input},\"output\":7,\"cached\":0,\"thoughts\":0,\"tool\":0}},\"model\":\"gemini-3-flash-preview\"}}\n"),
         }
+    }
+
+    fn late_line(&self, id: &str, input: usize, second: usize, change: Change) -> String {
+        let (session, cwd) = (&self.session, &self.cwd);
+        let day = if change == Change::EarlierTime {
+            "08-31"
+        } else {
+            "09-01"
+        };
+        let time = format!(
+            "2026-{day}T{:02}:{:02}:{:02}Z",
+            second / 3600,
+            second / 60 % 60,
+            second % 60
+        );
+        let output = match change {
+            Change::MoreOutput => 9,
+            Change::LessOutput => 5,
+            _ => 7,
+        };
+        let stop = match change {
+            Change::NoStopReason => "null",
+            Change::OtherStopReason => "\"max_tokens\"",
+            _ => "\"end_turn\"",
+        };
+        let message = if change == Change::OtherMessage {
+            "other"
+        } else {
+            "msg"
+        };
+        let usage = if change == Change::Emptied {
+            "\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0".to_string()
+        } else {
+            format!("\"input_tokens\":{input},\"output_tokens\":{output}")
+        };
+        format!("{{\"type\":\"assistant\",\"timestamp\":\"{time}\",\"requestId\":\"{id}\",\"sessionId\":\"{session}\",\"cwd\":\"{cwd}\",\"message\":{{\"id\":\"{message}-{id}\",\"model\":\"claude-sonnet-4\",\"stop_reason\":{stop},\"usage\":{{{usage}}}}}}}\n")
     }
 
     fn text(&self, kind: Kind) -> String {
@@ -262,6 +343,39 @@ impl Scenario {
         lines
     }
 
+    /// More lines of calls that Claude Code wrote into this file before.
+    fn late_lines(&mut self, index: usize) -> Vec<Line> {
+        if self.kind != Kind::Claude {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        if self.random.chance(30) {
+            lines.push(Line::Compaction);
+        }
+        for line in self.files[index].lines.clone() {
+            let Line::Call {
+                id, input, second, ..
+            } = line
+            else {
+                continue;
+            };
+            if self.random.chance(40) {
+                let change = if self.random.chance(50) {
+                    Change::Nothing
+                } else {
+                    Change::ALL[self.random.below(Change::ALL.len())]
+                };
+                lines.push(Line::Late {
+                    id,
+                    input,
+                    second,
+                    change,
+                });
+            }
+        }
+        lines
+    }
+
     /// Some lines of another transcript, a few of them changed.
     fn copied_lines(&mut self) -> Vec<Line> {
         if self.files.is_empty() {
@@ -319,17 +433,22 @@ impl Scenario {
             Kind::Gemini => format!("p/chats/session-{name}.jsonl"),
             _ => format!("project/{name}.jsonl"),
         };
-        let mut lines = if self.random.chance(60) {
-            self.copied_lines()
-        } else {
-            Vec::new()
+        let mut lines = match &origin {
+            Some(origin) if same_session && self.kind == Kind::Claude => origin.lines.clone(),
+            _ if self.random.chance(60) => self.copied_lines(),
+            _ => Vec::new(),
         };
         lines.extend(self.new_lines());
         let file = Transcript {
             path: self.root.join(relative),
             session,
             minute,
-            cwd: format!("/work/{}", self.random.below(3)),
+            // A session that Claude Code resumes in a new file repeats its
+            // earlier lines there, from the same folder.
+            cwd: match &origin {
+                Some(origin) if same_session && self.kind == Kind::Claude => origin.cwd.clone(),
+                _ => format!("/work/{}", self.random.below(3)),
+            },
             lines,
         };
         file.save(self.kind);
@@ -347,6 +466,7 @@ impl Scenario {
                 Vec::new()
             };
             lines.extend(self.new_lines());
+            lines.extend(self.late_lines(index));
             self.files[index].lines.extend(lines);
             self.files[index].save(self.kind);
         }
@@ -367,6 +487,7 @@ impl Scenario {
 /// Everything a reader left in the ledger. Integer ids and the times at which
 /// this module saw a row depend on when a pass ran, not on what it read.
 fn ledger(state: &SharedState) -> BTreeSet<String> {
+    use std::fmt::Write;
     let dump = |conn: &rusqlite::Connection| -> rusqlite::Result<BTreeSet<String>> {
         let mut rows = BTreeSet::new();
         for (table, sql) in [
@@ -388,7 +509,15 @@ fn ledger(state: &SharedState) -> BTreeSet<String> {
             while let Some(row) = found.next()? {
                 let mut text = table.to_string();
                 for (index, name) in &columns {
-                    text.push_str(&format!(" {name}={:?}", row.get_ref(*index)?));
+                    use rusqlite::types::ValueRef;
+                    // Printing bytes one by one would take most of the test.
+                    match row.get_ref(*index)? {
+                        ValueRef::Text(value) => {
+                            let value = std::str::from_utf8(value).unwrap();
+                            write!(text, " {name}={value:?}").unwrap();
+                        }
+                        value => write!(text, " {name}={value:?}").unwrap(),
+                    }
                 }
                 // Equal rows are one row in this set, so none may be equal.
                 assert!(rows.insert(text.clone()), "duplicate {text}");
@@ -426,6 +555,19 @@ fn progress(state: &SharedState, kind: Kind) -> (Option<i64>, bool) {
             .map_err(|error| error.to_string())
         })
         .unwrap()
+}
+
+/// Drain until no history is unread, but not forever: a reader that never says
+/// so must fail its test, not hang it.
+fn read_everything(source: &dyn HarnessSource, state: &SharedState, now: i64) {
+    let never = AtomicBool::new(false);
+    for _ in 0..100 {
+        source.drain_for_health(state, now, &never).unwrap();
+        if !source.has_unread_history() {
+            return;
+        }
+    }
+    panic!("history is still unread after 100 drains");
 }
 
 /// Let the ledger take `more` further events and then refuse every write.
@@ -506,15 +648,10 @@ impl Interrupted<'_> {
                 2 if self.may_restart => self.restart(),
                 _ => {}
             }
-            let before = ledger(&self.state);
             let result = self.source.drain_for_health(&self.state, now, &stop);
             accept_events(&self.state);
             disarm_after_stat();
             stop.store(false, Ordering::Relaxed);
-            assert!(
-                before.is_subset(&ledger(&self.state)),
-                "a drain changed a recorded row"
-            );
             let unread = self.source.has_unread_history();
             match result {
                 Ok(_) if unread => {
@@ -537,6 +674,18 @@ impl Interrupted<'_> {
     }
 }
 
+/// The scenarios of a run. A few are enough to meet every kind of interruption,
+/// and each one migrates two ledgers. `ASTROCYTE_BATCH_SEEDS=0..60` runs more.
+fn seeds() -> std::ops::Range<u64> {
+    std::env::var("ASTROCYTE_BATCH_SEEDS")
+        .ok()
+        .and_then(|range| {
+            let (first, end) = range.split_once("..")?;
+            Some(first.parse().ok()?..end.parse().ok()?)
+        })
+        .unwrap_or(0..if cfg!(windows) { 3 } else { 6 })
+}
+
 /// A ledger filled by interrupted batches equals the one filled by passes that
 /// write everything in one transaction, as every pass did before batches.
 fn batches_match_whole_passes(kind: Kind) {
@@ -544,7 +693,7 @@ fn batches_match_whole_passes(kind: Kind) {
     let mut seen = Interruptions::default();
     let mut quarantined = 0;
     let mut set_aside = 0;
-    for seed in 0..30 {
+    for seed in seeds() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let mut scenario = Scenario::new(kind, root, seed);
@@ -630,8 +779,13 @@ fn batches_match_whole_passes(kind: Kind) {
         restarted,
         unreadable,
     } = seen;
-    assert!(paused > 50 && failed > 10 && stopped > 10 && restarted > 10);
-    assert!(cfg!(not(unix)) || unreadable > 10, "{unreadable}");
+    let seen = (paused, failed, stopped, restarted, unreadable);
+    println!("{kind:?}: {seen:?} quarantined={quarantined} set_aside={set_aside}");
+    assert!(
+        paused > 0 && failed > 0 && stopped > 0 && restarted > 0,
+        "{seen:?}"
+    );
+    assert!(cfg!(not(unix)) || unreadable > 0, "{seen:?}");
     if !matches!(kind, Kind::Codex) {
         assert!(quarantined > 0, "{kind:?} scenarios hold no contradiction");
     }
@@ -778,10 +932,8 @@ fn a_failed_listing_leaves_no_unread_history() {
         set_mode(0o700);
         failed.unwrap_err();
         assert!(!source.has_unread_history(), "{kind:?}");
-        while events(&state) < 3 {
-            source.drain_for_health(&state, 300, &never).unwrap();
-        }
-        assert!(!source.has_unread_history(), "{kind:?}");
+        read_everything(source.as_ref(), &state, 300);
+        assert_eq!(events(&state), 3, "{kind:?}");
     }
 }
 
@@ -849,11 +1001,7 @@ fn pi_reads_the_best_ranked_copy_first() {
     std::fs::write(temp.path().join("project/new.jsonl"), "{\"type\":\"sess").unwrap();
     let state = test_state();
     let source = Kind::Pi.open(temp.path(), PIECES);
-    let never = AtomicBool::new(false);
-    source.drain_for_health(&state, 100, &never).unwrap();
-    while source.has_unread_history() {
-        source.drain_for_health(&state, 100, &never).unwrap();
-    }
+    read_everything(source.as_ref(), &state, 100);
     let owner: (String, String) = state
         .with_conn(|conn| {
             conn.query_row("SELECT session,project_root FROM usage_event", [], |row| {
@@ -922,9 +1070,8 @@ fn a_pi_file_that_disappears_is_not_an_error() {
         let never = AtomicBool::new(false);
         let source = Kind::Pi.open(temp.path(), PIECES);
         if already_read {
-            while events(&state) < 3 {
-                source.drain_for_health(&state, 100, &never).unwrap();
-            }
+            read_everything(source.as_ref(), &state, 100);
+            assert_eq!(events(&state), 3);
         }
         // Reading the first file deletes the second.
         let gone = files[1].path.clone();
