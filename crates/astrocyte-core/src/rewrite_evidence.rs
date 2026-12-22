@@ -1,5 +1,6 @@
 //! Short-lived runner facts and permanent, append-only rewrite explanations.
 
+use crate::store::{execute_cached, query_row_cached};
 use cortexkit_usage_steps::{cause::rewrite_cause, Cause, StepRow, StepSource, Verdict};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -43,12 +44,14 @@ fn intern(conn: &Connection, digest: Option<&str>) -> rusqlite::Result<Option<i6
     let Some(digest) = digest else {
         return Ok(None);
     };
-    conn.execute(
+    execute_cached(
+        conn,
         "INSERT INTO step_digest(value) SELECT ?1
          WHERE NOT EXISTS (SELECT 1 FROM step_digest WHERE value=?1)",
         [digest],
     )?;
-    conn.query_row(
+    query_row_cached(
+        conn,
         "SELECT digest_key FROM step_digest WHERE value=?1",
         [digest],
         |row| row.get(0),
@@ -71,7 +74,8 @@ pub(crate) fn save(
     // Digests live only in the intern table, not once per event or feed emission.
     facts.as_object_mut().unwrap().remove("tools_digest");
     facts.as_object_mut().unwrap().remove("system_digest");
-    let changed = conn.execute(
+    let changed = execute_cached(
+        conn,
         "INSERT INTO step_evidence(harness,step_ref,runner,recorded_at_ms,facts_json,tools_key,system_key)
          VALUES (?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(harness,step_ref) DO UPDATE SET runner=excluded.runner,
@@ -176,7 +180,8 @@ pub fn hydrate_cache_steps(
 
 fn record_cause(conn: &Connection, row: &StepRow, computed: Option<Cause>) -> rusqlite::Result<()> {
     if cause(conn, &row.harness, &row.step_ref)? != computed {
-        conn.execute(
+        execute_cached(
+            conn,
             "INSERT INTO step_cause(harness,step_ref,cause) VALUES (?1,?2,?3)",
             params![
                 row.harness,
@@ -477,14 +482,16 @@ pub(crate) fn compute(
     let harness = body["harness"].as_str().unwrap();
     let step_ref = body["step_ref"].as_str().unwrap();
     let session = body["session"].as_str().unwrap();
-    let first_cursor: i64 = conn.query_row(
+    let first_cursor: i64 = query_row_cached(
+        conn,
         "SELECT COALESCE((SELECT first_feed_cursor FROM step_evidence WHERE harness=?1 AND step_ref=?2),
             (SELECT MIN(feed_cursor) FROM step_feed WHERE harness=?1 AND step_ref=?2),
             (SELECT COALESCE(MAX(feed_cursor),0)+1 FROM step_feed))", params![harness, step_ref], |row| row.get(0))?;
     let current = compared(conn, body.clone(), first_cursor)?;
     // Preserve the tie-break through replacements. File-only placeholders also
     // need ordering keys, without inventing any runner-event facts.
-    conn.execute(
+    execute_cached(
+        conn,
         "INSERT INTO step_evidence(harness,step_ref,recorded_at_ms,facts_json,first_feed_cursor,session,order_ms)
         VALUES (?1,?2,?3,'{}',?4,?5,?6) ON CONFLICT(harness,step_ref) DO UPDATE
         SET first_feed_cursor=excluded.first_feed_cursor,session=excluded.session,order_ms=excluded.order_ms",
@@ -530,7 +537,8 @@ pub(crate) fn compute(
             continue;
         }
         record_cause(conn, &next.row, computed.clone())?;
-        let mut next_body: Map<String, Value> = conn.query_row(
+        let mut next_body: Map<String, Value> = query_row_cached(
+            conn,
             "SELECT row_json FROM step_feed WHERE harness=?1 AND step_ref=?2 ORDER BY feed_cursor DESC LIMIT 1",
             params![next.row.harness, next.row.step_ref], |row| row.get::<_, String>(0))
             .and_then(|json| serde_json::from_str(&json).map_err(json_error))?;

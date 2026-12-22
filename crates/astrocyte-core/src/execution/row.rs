@@ -1,4 +1,5 @@
 use super::{evidence::opt, local_id, members, sql, Atom, GoverningInput, Local, Revision};
+use crate::store::execute_cached;
 use crate::{
     attribution::{Attribution, JobAttribution, Resolver},
     report::hourly::intern_summary_value,
@@ -57,7 +58,12 @@ pub(super) fn refresh(
         if registered.is_some() {
             set_key(conn, id, "retired", replacement, revision)?;
         }
-        if sql(conn.execute("DELETE FROM execution WHERE execution_id=?1", [id]))? != 0 {
+        if sql(execute_cached(
+            conn,
+            "DELETE FROM execution WHERE execution_id=?1",
+            [id],
+        ))? != 0
+        {
             revision.changed(conn)?;
         }
         write_indexes(conn, id, Pairs::new(), Pairs::new(), revision)?;
@@ -80,7 +86,8 @@ pub(super) fn refresh(
                 };
             let start = replaced.unwrap_or(time);
             let new_revision = revision.changed(conn)?;
-            sql(conn.execute(
+            sql(execute_cached(
+                conn,
                 "INSERT INTO execution_key VALUES(?1,?2,'current',NULL,?3)",
                 params![id, start, new_revision],
             ))?;
@@ -145,14 +152,16 @@ fn set_key(
     let replacement = replacement
         .map(|key| local_id(conn, key.kind, &key.id))
         .transpose();
-    let changed = sql(conn.execute(
+    let changed = sql(execute_cached(
+        conn,
         "UPDATE execution_key SET state=?2,replaced_by=?3
         WHERE execution_id=?1 AND (state,replaced_by) IS NOT (?2,?3)",
         params![id, state, sql(replacement)?],
     ))? != 0;
     if changed {
         let revision = revision.changed(conn)?;
-        sql(conn.execute(
+        sql(execute_cached(
+            conn,
             "UPDATE execution_key SET revision=?2 WHERE execution_id=?1",
             params![id, revision],
         ))?;
@@ -341,7 +350,11 @@ fn write_pairs(
     if current == next {
         return Ok(false);
     }
-    sql(conn.execute(&format!("DELETE FROM {table} WHERE execution_id=?1"), [id]))?;
+    sql(execute_cached(
+        conn,
+        &format!("DELETE FROM {table} WHERE execution_id=?1"),
+        [id],
+    ))?;
     let mut statement = sql(conn.prepare_cached(&format!("INSERT INTO {table} VALUES(?1,?2,?3)")))?;
     for (first, second) in next {
         sql(statement.execute(params![id, first, second]))?;

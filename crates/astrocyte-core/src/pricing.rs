@@ -5,6 +5,7 @@
 //! code can release the store before calling fusiform and can reject a stale
 //! resolution under the event's pricing generation.
 
+use crate::store::{execute_cached, query_row_cached};
 use std::collections::BTreeMap;
 
 use fusiform_protocol::money::{Increment, MinimumQuantity};
@@ -536,7 +537,7 @@ fn read_plan_in_tx(
     {
         selectors.remove("mode");
     }
-    let mut statement = tx.prepare(
+    let mut statement = tx.prepare_cached(
         "SELECT m.role,m.unit,m.quantity_units,m.quantity_exponent,
                 pc.charge_key,pc.outcome,m.source
          FROM measurement m
@@ -910,7 +911,8 @@ pub fn commit_reprice_in_tx(
         .checked_add(1)
         .and_then(|generation| i64::try_from(generation).ok())
         .ok_or(PricingError::Refused(PricingRefusal::Malformed))?;
-    let updated = tx.execute(
+    let updated = execute_cached(
+        tx,
         "UPDATE usage_event
          SET currency=COALESCE(currency,?1),pricing_generation=?2,charge_basis=?5
          WHERE event_id=?3 AND pricing_generation=?4",
@@ -1032,7 +1034,8 @@ fn insert_charge(
     origin: PricingOrigin,
 ) -> rusqlite::Result<i64> {
     let columns = ChargeColumns::from_decision(&measurement.decision)?;
-    tx.query_row(
+    query_row_cached(
+        tx,
         "INSERT INTO priced_charge (
             event_key,role,unit,pricing_generation,outcome,charge_basis,
             basis_covered,currency,charge_nanos,rate_units,rate_exponent,
@@ -1094,7 +1097,8 @@ const EVENT_HAS_HEADLESS_BILLED_MEASUREMENT: &str = concat!(
 /// has no headless billed measurement changes nothing. Returns the number of rows
 /// inserted (0 or 1).
 pub fn enqueue_if_unpriced_in_tx(conn: &Connection, event_id: &str) -> rusqlite::Result<usize> {
-    conn.execute(
+    execute_cached(
+        conn,
         &format!(
             "INSERT OR IGNORE INTO pricing_pending (event_key)
              SELECT event_key FROM usage_event WHERE event_id=?1 AND {EVENT_HAS_HEADLESS_BILLED_MEASUREMENT}"
@@ -1107,7 +1111,8 @@ pub fn enqueue_if_unpriced_in_tx(conn: &Connection, event_id: &str) -> rusqlite:
 /// Observed readings and calls with unknown basis never need automatic heads.
 /// Call inside the pricing write transaction to recheck the current measurements.
 pub fn dequeue_if_fully_headed(conn: &Connection, event_id: &str) -> rusqlite::Result<usize> {
-    conn.execute(
+    execute_cached(
+        conn,
         &format!(
             "DELETE FROM pricing_pending
              WHERE event_key=(SELECT event_key FROM usage_event WHERE event_id=?1) AND NOT {EVENT_HAS_HEADLESS_BILLED_MEASUREMENT}"

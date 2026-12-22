@@ -2,6 +2,7 @@
 //! atom ownership, rows, and filter indexes can be recovered from evidence.
 
 use crate::attribution::{JobKey, JobKind, Resolver};
+use crate::store::{execute_cached, query_row_cached};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,7 +185,8 @@ fn locals<P: rusqlite::Params>(
 
 /// The revision shared by list cursors, visible rows, and notices.
 pub fn revision(conn: &Connection) -> rusqlite::Result<i64> {
-    conn.query_row(
+    query_row_cached(
+        conn,
         "SELECT revision FROM execution_revision WHERE id=1",
         [],
         |r| r.get(0),
@@ -199,7 +201,8 @@ impl Revision {
         if let Some(revision) = self.0 {
             return Ok(revision);
         }
-        let revision = sql(conn.query_row(
+        let revision = sql(query_row_cached(
+            conn,
             "UPDATE execution_revision SET revision=revision+1 WHERE id=1 RETURNING revision",
             [],
             |r| r.get(0),
@@ -328,14 +331,14 @@ fn refresh_group(
     let mut moved = BTreeMap::new();
     for atom in atoms {
         let atom_id = sql(local_id(tx, atom.kind, &atom.id))?;
-        let old_owner = sql(tx
-            .query_row(
-                "SELECT k.kind,k.name FROM execution_atom a
+        let old_owner = sql(query_row_cached(
+            tx,
+            "SELECT k.kind,k.name FROM execution_atom a
                  CROSS JOIN execution_local_id k ON k.local_id=a.execution_id WHERE a.atom_id=?1",
-                [atom_id],
-                Local::read,
-            )
-            .optional())?
+            [atom_id],
+            Local::read,
+        )
+        .optional())?
         .map(|(kind, id)| Local::new(&kind, id))
         .transpose()?;
         keys.extend(old_owner.iter().cloned());
@@ -345,7 +348,8 @@ fn refresh_group(
             let owner = facts.job().map_or_else(|| atom.clone(), Local::job);
             keys.insert(owner.clone());
             let execution_id = sql(local_id(tx, owner.kind, &owner.id))?;
-            let changed = sql(tx.execute(
+            let changed = sql(execute_cached(
+                tx,
                 "INSERT INTO execution_atom (atom_id,execution_id,session_ref,session,run_id,payer_harness)
                  VALUES (?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(atom_id) DO UPDATE SET execution_id=?2,session_ref=?3,session=?4,run_id=?5,payer_harness=?6
@@ -357,7 +361,12 @@ fn refresh_group(
             }
             Some(owner)
         } else {
-            if sql(tx.execute("DELETE FROM execution_atom WHERE atom_id=?1", [atom_id]))? != 0 {
+            if sql(execute_cached(
+                tx,
+                "DELETE FROM execution_atom WHERE atom_id=?1",
+                [atom_id],
+            ))? != 0
+            {
                 revision.changed(tx)?;
             }
             None
@@ -365,7 +374,8 @@ fn refresh_group(
         // Keep any key listed for this atom on its own, even while a job owns it.
         keys.insert(atom.clone());
         moved.insert(atom.clone(), owner);
-        sql(tx.execute(
+        sql(execute_cached(
+            tx,
             "DELETE FROM execution_dirty_atom WHERE runner=?1 AND atom=?2",
             params![atom.kind, atom.id],
         ))?;
@@ -377,7 +387,8 @@ fn refresh_group(
             .filter(|owner| *owner != &key);
         row::refresh(tx, &key, owner, revision)?;
         if key.as_job().is_some() {
-            sql(tx.execute(
+            sql(execute_cached(
+                tx,
                 "DELETE FROM execution_dirty_job WHERE kind=?1 AND id=?2",
                 params![key.kind, key.id],
             ))?;

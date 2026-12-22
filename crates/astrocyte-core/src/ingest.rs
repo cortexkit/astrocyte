@@ -5,6 +5,7 @@
 //! conflicting redelivery is retained as quarantine evidence instead of
 //! replacing the event already stored.
 
+use crate::store::{execute_cached, query_row_cached};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -618,7 +619,8 @@ pub fn record_event_with_facts_in_tx(
                 note_late_step_detail(tx, &stored_event_id)?;
             }
             if delivery == DeliveryPath::Pushed {
-                tx.execute(
+                execute_cached(
+                    tx,
                     "INSERT INTO redelivery_log (
                      producer,producer_lineage,producer_ref,event_key,detected_at_ms
                  ) VALUES (?1,?2,?3,(SELECT event_key FROM usage_event WHERE event_id=?4),?5)",
@@ -733,7 +735,8 @@ pub fn record_event_with_facts_in_tx(
     if let Some(mode) =
         crate::catalog_client::stated_mode_condition(request.step_detail.requested_mode.as_deref())
     {
-        tx.execute(
+        execute_cached(
+            tx,
             "INSERT INTO event_requested_mode(event_key,mode)
              SELECT event_key,?2 FROM usage_event WHERE event_id=?1",
             params![local_event_id, mode],
@@ -742,7 +745,8 @@ pub fn record_event_with_facts_in_tx(
     // Only new calls get a host message id: re-reading an old call must not
     // backfill the retained feed or change insert-once metadata.
     if let Some(message_id) = &request.step_detail.message_id {
-        tx.execute(
+        execute_cached(
+            tx,
             "INSERT INTO step_message(event_key,message_id)
              SELECT event_key,?2 FROM usage_event WHERE event_id=?1",
             params![local_event_id, message_id],
@@ -791,21 +795,22 @@ pub fn settle_event_in_tx(
     if request.to_state == ChargeabilityState::Billed {
         return Err(IngestError::Refused(Refusal::OperatorCannotBill));
     }
-    let currency = tx
-        .query_row(
-            "SELECT currency FROM usage_event WHERE event_id=?1",
-            [&request.event_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .ok_or(IngestError::Refused(Refusal::NotFound))?;
+    let currency = query_row_cached(
+        tx,
+        "SELECT currency FROM usage_event WHERE event_id=?1",
+        [&request.event_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()?
+    .ok_or(IngestError::Refused(Refusal::NotFound))?;
     if current_chargeability_state(tx, &request.event_id)? != "unresolved" {
         return Err(IngestError::Refused(Refusal::AlreadySettled));
     }
     if currency.is_none() {
         return Err(IngestError::Refused(Refusal::UnpricedTarget));
     }
-    tx.execute(
+    execute_cached(
+        tx,
         "INSERT INTO chargeability_transition (
              event_key,from_state,to_state,reason,resolved_by,occurred_at_ms
          ) VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),'unresolved',?2,?3,'operator',?4)",
@@ -832,34 +837,34 @@ pub fn record_adjustment_in_tx(
         if correction_id.is_empty() || correction_id.len() > 128 {
             return Err(IngestError::Refused(Refusal::Malformed));
         }
-        let prior = tx
-            .query_row(
-                "SELECT adjustment_id,event.event_id,adjustment.currency,amount_nanos,reason,
+        let prior = query_row_cached(
+            tx,
+            "SELECT adjustment_id,event.event_id,adjustment.currency,amount_nanos,reason,
                     adjustment.occurred_at_ms,note
              FROM adjustment JOIN usage_event event USING(event_key) WHERE correction_id=?1",
-                [correction_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        AdjustmentRecordRequest {
-                            event_id: row.get(1)?,
-                            currency: row.get(2)?,
-                            amount_nanos: row.get(3)?,
-                            reason: match row.get::<_, String>(4)?.as_str() {
-                                "write_off" => AdjustmentReason::WriteOff,
-                                "vendor_restatement" => AdjustmentReason::VendorRestatement,
-                                "our_repricing" => AdjustmentReason::OurRepricing,
-                                "refund" => AdjustmentReason::Refund,
-                                "goodwill" => AdjustmentReason::Goodwill,
-                                _ => return Err(rusqlite::Error::InvalidQuery),
-                            },
-                            occurred_at_ms: row.get(5)?,
-                            note: row.get(6)?,
+            [correction_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    AdjustmentRecordRequest {
+                        event_id: row.get(1)?,
+                        currency: row.get(2)?,
+                        amount_nanos: row.get(3)?,
+                        reason: match row.get::<_, String>(4)?.as_str() {
+                            "write_off" => AdjustmentReason::WriteOff,
+                            "vendor_restatement" => AdjustmentReason::VendorRestatement,
+                            "our_repricing" => AdjustmentReason::OurRepricing,
+                            "refund" => AdjustmentReason::Refund,
+                            "goodwill" => AdjustmentReason::Goodwill,
+                            _ => return Err(rusqlite::Error::InvalidQuery),
                         },
-                    ))
-                },
-            )
-            .optional()?;
+                        occurred_at_ms: row.get(5)?,
+                        note: row.get(6)?,
+                    },
+                ))
+            },
+        )
+        .optional()?;
         if let Some((adjustment_id, prior)) = prior {
             if prior != *request {
                 return Err(IngestError::Refused(Refusal::CorrectionIdReused));
@@ -877,19 +882,19 @@ pub fn record_adjustment_in_tx(
     {
         return Err(IngestError::Refused(Refusal::Malformed));
     }
-    let target = tx
-        .query_row(
-            "SELECT occurred_at_ms,currency FROM usage_event WHERE event_id=?1",
-            [&request.event_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<i64>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or(IngestError::Refused(Refusal::NotFound))?;
+    let target = query_row_cached(
+        tx,
+        "SELECT occurred_at_ms,currency FROM usage_event WHERE event_id=?1",
+        [&request.event_id],
+        |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        },
+    )
+    .optional()?
+    .ok_or(IngestError::Refused(Refusal::NotFound))?;
     if target.0.is_none() {
         return Err(IngestError::Refused(Refusal::UndatedTarget));
     }
@@ -906,7 +911,8 @@ pub fn record_adjustment_in_tx(
         return Err(IngestError::Refused(Refusal::WriteOffRequiresPricing));
     }
 
-    let prior_count: i64 = tx.query_row(
+    let prior_count: i64 = query_row_cached(
+        tx,
         "SELECT COUNT(*) FROM adjustment WHERE event_key=(SELECT event_key FROM usage_event WHERE event_id=?1)",
         [&request.event_id],
         |row| row.get(0),
@@ -924,7 +930,8 @@ pub fn record_adjustment_in_tx(
         "correction_id": context.correction_id,
         "event_adjustment_ordinal": prior_count,
     }))?;
-    tx.execute(
+    execute_cached(
+        tx,
         "INSERT INTO adjustment (
              adjustment_id,event_key,currency,amount_nanos,reason,occurred_at_ms,
               recorded_at_ms,origin,operator,note,correction_id
@@ -970,8 +977,8 @@ fn current_chargeability_state(
     tx: &Transaction<'_>,
     event_id: &str,
 ) -> Result<String, IngestError> {
-    Ok(tx
-        .query_row(
+    Ok(query_row_cached(
+        tx,
             "SELECT to_state FROM chargeability_transition WHERE event_key=(SELECT event_key FROM usage_event WHERE event_id=?1)",
             [event_id],
             |row| row.get::<_, String>(0),
@@ -1290,7 +1297,8 @@ fn insert_event(
         request.producer_lineage.as_deref(),
         &request.producer_ref,
     )?;
-    tx.execute(
+    execute_cached(
+        tx,
         "INSERT INTO usage_event (
              event_id,producer,producer_lineage,producer_ref,prior_event_ref,
              harness,project_root,session,run_ref,work_class,
@@ -1341,7 +1349,8 @@ fn insert_measurements(
     measurements: &[MeasurementInput],
 ) -> Result<(), IngestError> {
     for measurement in measurements {
-        tx.execute(
+        execute_cached(
+            tx,
             "INSERT INTO measurement (
                  event_key,role,unit,kind,source,quantity_units,quantity_exponent
              ) VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),?2,?3,?4,?5,?6,?7)",
@@ -1371,7 +1380,8 @@ fn record_step_detail(
     if detail.is_empty() {
         return Ok(false);
     }
-    let written = tx.execute(
+    let written = execute_cached(
+        tx,
         "INSERT INTO step_detail (event_key,finish,context_limit)
          SELECT event_key,?2,?3 FROM usage_event e WHERE event_id=?1
            AND NOT EXISTS (SELECT 1 FROM step_detail d WHERE d.event_key=e.event_key)",
@@ -1384,7 +1394,8 @@ fn record_step_detail(
 /// falls before the feed's cache cursor, so the feed needs a separate cursor
 /// for late detail. It can then retry a failed append or resume after a restart.
 fn note_late_step_detail(tx: &Transaction<'_>, event_id: &str) -> Result<(), IngestError> {
-    tx.execute(
+    execute_cached(
+        tx,
         "INSERT INTO step_detail_late (event_key)
          SELECT event_key FROM usage_event WHERE event_id=?1",
         [event_id],
@@ -1399,19 +1410,19 @@ fn find_target_event(
     prior_event_ref: &str,
     referring_event_id: &str,
 ) -> Result<Option<String>, IngestError> {
-    Ok(tx
-        .query_row(
-            "SELECT event_id FROM usage_event
+    Ok(query_row_cached(
+        tx,
+        "SELECT event_id FROM usage_event
              WHERE producer=?1 AND producer_lineage IS ?2 AND producer_ref=?3 AND event_id<>?4",
-            params![
-                producer,
-                producer_lineage,
-                prior_event_ref,
-                referring_event_id
-            ],
-            |row| row.get(0),
-        )
-        .optional()?)
+        params![
+            producer,
+            producer_lineage,
+            prior_event_ref,
+            referring_event_id
+        ],
+        |row| row.get(0),
+    )
+    .optional()?)
 }
 
 fn waiting_referring_events(
@@ -1502,7 +1513,8 @@ fn settle_pair_against_measurements(
         for (measurement, stored, incoming) in &contradictions {
             let stored_quantity = decimal_json(stored.0, stored.1)?;
             let incoming_quantity = decimal_json(incoming.0, incoming.1)?;
-            tx.execute(
+            execute_cached(
+                tx,
                 "INSERT INTO quarantine_evidence (
                      event_key,target_event_key,role,unit,stored_quantity,incoming_quantity,detected_at_ms
                  ) VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),(SELECT event_key FROM usage_event WHERE event_id=?2),?3,?4,?5,?6,?7)",
@@ -1524,7 +1536,8 @@ fn settle_pair_against_measurements(
     }
 
     if qualifying {
-        tx.execute(
+        execute_cached(
+            tx,
             "INSERT INTO chargeability_transition (
                  event_key,from_state,to_state,reason,resolved_by,occurred_at_ms
              ) VALUES ((SELECT event_key FROM usage_event WHERE event_id=?1),'unresolved','billed','supplied_missing_quantity','later_record',?2)",

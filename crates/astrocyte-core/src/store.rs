@@ -58,6 +58,34 @@ impl From<rusqlite::Error> for StoreInitError {
     }
 }
 
+/// How many compiled statements a connection keeps. Recording and pricing one
+/// call runs a few dozen different ones, more than the 16 that rusqlite keeps by
+/// default, so each would push the next one out.
+const PREPARED_STATEMENTS: usize = 128;
+
+/// `conn.execute`, but the connection keeps the statement compiled.
+///
+/// For every statement that runs once per call or measurement: compiling an
+/// insert compiles the table's triggers too, and took two thirds of the time to
+/// record a call.
+pub(crate) fn execute_cached(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<usize> {
+    conn.prepare_cached(sql)?.execute(params)
+}
+
+/// `conn.query_row`, but the connection keeps the statement compiled.
+pub(crate) fn query_row_cached<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    conn.prepare_cached(sql)?.query_row(params, read)
+}
+
 /// Enables and reads back foreign-key enforcement, sets the write timeout, and
 /// probes JSON functions, partial indexes, foreign keys and triggers. This is
 /// not a complete preflight of every SQL feature used by the migrations.
@@ -89,6 +117,7 @@ impl From<rusqlite::Error> for StoreInitError {
 /// less than the limit, so the cut costs nothing there.
 pub fn initialize_connection(conn: &Connection) -> Result<(), StoreInitError> {
     conn.busy_timeout(Duration::from_millis(STORE_BUSY_TIMEOUT_MS))?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_STATEMENTS);
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(
         None,
