@@ -2,6 +2,7 @@
 use super::{
     atoms::Figures,
     intern_summary_value,
+    row_diff::{Row as TableRow, Table},
     valuation::{execution::cells::Cell, PlanMember},
 };
 use crate::{
@@ -9,7 +10,8 @@ use crate::{
     store::{read_sql_integer, sql_integer},
     valuation::{Unvalued, UnvaluedReason},
 };
-use rusqlite::{params, types::Value, Connection, Row, Statement};
+use rusqlite::{types::Value, Connection, Row, ToSql};
+use std::collections::HashMap;
 
 pub(crate) const RECORDED: &str = "c.calls,c.unpriced,c.pending,c.covered,c.usd_nanos,c.other_money,
     c.token_input,c.token_output,c.token_reasoning,c.token_cache_read,c.token_cache_write,c.token_cache_5m,c.token_cache_1h,c.extra";
@@ -17,6 +19,66 @@ pub(crate) const VALUED: &str =
     "c.valued,c.list_hi,c.list_lo,c.base_tokens,c.unvalued_measurements,c.unvalued_tokens,
     c.no_rate,c.refused,c.non_usd,c.missing_model,c.valuation_error,c.pending_hours,
     c.zero_weight_members,c.weight_member,c.weight_hi,c.weight_lo";
+
+/// Every column after the key of a Runs cell or rollup.
+pub(super) const CELL_COLUMNS: &[&str] = &[
+    "calls",
+    "unpriced",
+    "pending",
+    "covered",
+    "usd_nanos",
+    "other_money",
+    "token_input",
+    "token_output",
+    "token_reasoning",
+    "token_cache_read",
+    "token_cache_write",
+    "token_cache_5m",
+    "token_cache_1h",
+    "extra",
+    "valued",
+    "list_hi",
+    "list_lo",
+    "base_tokens",
+    "unvalued_measurements",
+    "unvalued_tokens",
+    "no_rate",
+    "refused",
+    "non_usd",
+    "missing_model",
+    "valuation_error",
+    "pending_hours",
+    "has_extra_weight",
+    "zero_weight_members",
+    "weight_member",
+    "weight_hi",
+    "weight_lo",
+];
+
+/// Atom cells carry no list value, so they stop at the reference to details.
+pub(super) const RECORDED_COLUMNS: &[&str] = CELL_COLUMNS.split_at(14).0;
+
+const OWNED_DETAILS: &str = "extra IN (SELECT value FROM json_each(?1))";
+pub(super) const DETAIL_TABLES: [Table; 3] = [
+    Table {
+        name: "runs_extra_money",
+        keys: &["extra", "currency"],
+        values: &["hi", "lo"],
+        owned: OWNED_DETAILS,
+    },
+    Table {
+        name: "runs_extra_quantity",
+        keys: &["extra", "role", "unit"],
+        values: &["hi", "lo", "exponent", "unknown"],
+        owned: OWNED_DETAILS,
+    },
+    Table {
+        name: "runs_extra_weight",
+        keys: &["extra", "member"],
+        values: &["hi", "lo"],
+        owned: OWNED_DETAILS,
+    },
+];
 
 pub(crate) const WEIGHT_COLUMNS: &str = "v.value,w.hi,w.lo";
 pub(crate) const WEIGHT_VALUES: &str = "CROSS JOIN summary_value v ON v.value_id=w.member";
@@ -49,17 +111,6 @@ fn split(n: i128) -> (i64, i64) {
 
 fn join(hi: i64, lo: i64) -> i128 {
     (i128::from(hi) << 64) | i128::from(u64::from_ne_bytes(lo.to_ne_bytes()))
-}
-
-pub(super) fn insert<'a>(
-    conn: &'a Connection,
-    table: &str,
-    keys: usize,
-    valued: bool,
-) -> rusqlite::Result<rusqlite::CachedStatement<'a>> {
-    let count = keys + 14 + if valued { 17 } else { 0 };
-    let marks = vec!["?"; count].join(",");
-    conn.prepare_cached(&format!("INSERT INTO {table} VALUES({marks})"))
 }
 
 pub(crate) fn read_money(row: &Row<'_>, at: usize) -> rusqlite::Result<(String, i128)> {
@@ -197,160 +248,251 @@ pub(crate) fn read_cell(
     ))
 }
 
-fn extra_id(conn: &Connection, id: &mut Option<i64>) -> rusqlite::Result<i64> {
-    if let Some(id) = *id {
-        return Ok(id);
-    }
-    let new = conn
-        .prepare_cached("INSERT INTO runs_extra DEFAULT VALUES RETURNING id")?
-        .query_row([], |row| row.get(0))?;
-    *id = Some(new);
-    Ok(new)
+/// Collects the Runs cells of one publication, then writes what changed.
+///
+/// A cell's figures may reach into the sparse detail tables, so a cell is
+/// unchanged only if its details are too. A cell that still has details keeps
+/// its detail group, whose rows are then compared like any others.
+pub(super) struct Publication<'a> {
+    conn: &'a Connection,
+    table: &'static Table,
+    owned: &'a [&'a dyn ToSql],
+    /// Detail groups of the stored cells, by cell key, until a new cell claims one.
+    groups: HashMap<Vec<i64>, i64>,
+    kept_groups: Vec<i64>,
+    rows: Vec<TableRow>,
+    money: Vec<TableRow>,
+    quantities: Vec<TableRow>,
+    weights: Vec<TableRow>,
 }
 
-fn recorded_values(
-    conn: &Connection,
-    figures: &Figures,
-    extra: &mut Option<i64>,
-) -> Result<Vec<Value>, ReportError> {
-    let mut usd = None;
-    let mut other_money = false;
-    for (currency, &amount) in &figures.cost {
-        if currency == "USD" {
-            if let Ok(amount) = i64::try_from(amount) {
-                usd = Some(amount);
-                continue;
+impl<'a> Publication<'a> {
+    pub(super) fn open(
+        conn: &'a Connection,
+        table: &'static Table,
+        owned: &'a [&'a dyn ToSql],
+    ) -> Result<Self, ReportError> {
+        // The plus sign keeps SQLite off the index over every hour's details.
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {},extra FROM {} WHERE {} AND +extra IS NOT NULL",
+            table.keys.join(","),
+            table.name,
+            table.owned
+        ))?;
+        let width = table.keys.len();
+        let groups = stmt
+            .query_map(owned, |row| {
+                let key = (0..width)
+                    .map(|column| row.get(column))
+                    .collect::<Result<_, _>>()?;
+                Ok((key, row.get(width)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self {
+            conn,
+            table,
+            owned,
+            groups,
+            kept_groups: Vec::new(),
+            rows: Vec::new(),
+            money: Vec::new(),
+            quantities: Vec::new(),
+            weights: Vec::new(),
+        })
+    }
+
+    pub(super) fn push_recorded(
+        &mut self,
+        keys: &[i64],
+        figures: &Figures,
+    ) -> Result<(), ReportError> {
+        let values = self.recorded_values(keys, figures, &mut None)?;
+        self.push(keys, values);
+        Ok(())
+    }
+
+    fn push(&mut self, keys: &[i64], values: Vec<Value>) {
+        let keys = keys.iter().copied().map(Value::from);
+        self.rows.push(keys.chain(values).collect());
+    }
+
+    pub(super) fn finish(self) -> Result<(), ReportError> {
+        let kept = serde_json::to_string(&self.kept_groups)
+            .map_err(|_| ReportError::Integrity("cannot encode Runs detail groups"))?;
+        for (table, rows) in DETAIL_TABLES
+            .iter()
+            .zip([self.money, self.quantities, self.weights])
+        {
+            if !rows.is_empty() || !self.kept_groups.is_empty() {
+                table.publish(self.conn, &[&kept], rows)?;
             }
         }
-        let id = extra_id(conn, extra)?;
-        let (hi, lo) = split(amount);
-        conn.prepare_cached("INSERT INTO runs_extra_money VALUES(?1,?2,?3,?4)")?
-            .execute(params![id, currency, hi, lo])?;
-        other_money = true;
+        self.table.publish(self.conn, self.owned, self.rows)?;
+        // A trigger deletes the group of a deleted cell. A cell that lost its
+        // details but stays was only updated, so its group is still there.
+        for group in self.groups.into_values() {
+            self.conn
+                .prepare_cached("DELETE FROM runs_extra WHERE id=?1")?
+                .execute([group])?;
+        }
+        Ok(())
     }
-    let mut tokens = [None; TOKENS.len()];
-    for (role, unit, quantity, unknown) in figures.quantities.observations() {
-        if let Some(index) = TOKENS.iter().position(|&pair| pair == (role, unit)) {
-            if let Some((units, 0)) = quantity {
-                if let Ok(units) = i64::try_from(units) {
-                    if unknown == 0 {
-                        tokens[index] = Some(units);
-                        continue;
+
+    fn group(&mut self, keys: &[i64], id: &mut Option<i64>) -> rusqlite::Result<i64> {
+        if let Some(id) = *id {
+            return Ok(id);
+        }
+        let group = if let Some(group) = self.groups.remove(keys) {
+            self.kept_groups.push(group);
+            group
+        } else {
+            self.conn
+                .prepare_cached("INSERT INTO runs_extra DEFAULT VALUES RETURNING id")?
+                .query_row([], |row| row.get(0))?
+        };
+        *id = Some(group);
+        Ok(group)
+    }
+
+    fn recorded_values(
+        &mut self,
+        keys: &[i64],
+        figures: &Figures,
+        extra: &mut Option<i64>,
+    ) -> Result<Vec<Value>, ReportError> {
+        let mut usd = None;
+        let mut other_money = false;
+        for (currency, &amount) in &figures.cost {
+            if currency == "USD" {
+                if let Ok(amount) = i64::try_from(amount) {
+                    usd = Some(amount);
+                    continue;
+                }
+            }
+            let id = self.group(keys, extra)?;
+            let (hi, lo) = split(amount);
+            self.money.push(vec![
+                id.into(),
+                currency.clone().into(),
+                hi.into(),
+                lo.into(),
+            ]);
+            other_money = true;
+        }
+        let mut tokens = [None; TOKENS.len()];
+        for (role, unit, quantity, unknown) in figures.quantities.observations() {
+            if let Some(index) = TOKENS.iter().position(|&pair| pair == (role, unit)) {
+                if let Some((units, 0)) = quantity {
+                    if let Ok(units) = i64::try_from(units) {
+                        if unknown == 0 {
+                            tokens[index] = Some(units);
+                            continue;
+                        }
                     }
                 }
             }
+            let id = self.group(keys, extra)?;
+            let (hi, lo, exponent) = quantity.map_or((None, None, None), |(units, exponent)| {
+                let (hi, lo) = split(units);
+                (Some(hi), Some(lo), Some(exponent))
+            });
+            self.quantities.push(vec![
+                id.into(),
+                role.to_owned().into(),
+                unit.to_owned().into(),
+                hi.into(),
+                lo.into(),
+                exponent.into(),
+                sql_integer(unknown)?.into(),
+            ]);
         }
-        let id = extra_id(conn, extra)?;
-        let (hi, lo, exponent) = quantity.map_or((None, None, None), |(units, exponent)| {
-            let (hi, lo) = split(units);
-            (Some(hi), Some(lo), Some(exponent))
-        });
-        conn.prepare_cached("INSERT INTO runs_extra_quantity VALUES(?1,?2,?3,?4,?5,?6,?7)")?
-            .execute(params![
-                id,
-                role,
-                unit,
-                hi,
-                lo,
-                exponent,
-                sql_integer(unknown)?
-            ])?;
+        let mut values = vec![
+            sql_integer(figures.calls)?.into(),
+            sql_integer(figures.unpriced_measurements)?.into(),
+            sql_integer(figures.pending_measurements)?.into(),
+            sql_integer(figures.covered_by_plan_calls)?.into(),
+            usd.into(),
+            other_money.into(),
+        ];
+        values.extend(tokens.map(Value::from));
+        values.push((*extra).into());
+        Ok(values)
     }
-    let mut values = vec![
-        sql_integer(figures.calls)?.into(),
-        sql_integer(figures.unpriced_measurements)?.into(),
-        sql_integer(figures.pending_measurements)?.into(),
-        sql_integer(figures.covered_by_plan_calls)?.into(),
-        usd.into(),
-        other_money.into(),
-    ];
-    values.extend(tokens.map(Value::from));
-    values.push((*extra).into());
-    Ok(values)
-}
 
-pub(super) fn write_recorded(
-    conn: &Connection,
-    stmt: &mut Statement<'_>,
-    keys: Vec<Value>,
-    figures: &Figures,
-) -> Result<(), ReportError> {
-    let values = recorded_values(conn, figures, &mut None)?;
-    stmt.execute(rusqlite::params_from_iter(keys.into_iter().chain(values)))?;
-    Ok(())
-}
-
-pub(super) fn write_cell(
-    conn: &Connection,
-    stmt: &mut Statement<'_>,
-    keys: Vec<Value>,
-    cell: &Cell,
-    pending_hours: u32,
-) -> Result<(), ReportError> {
-    if cell
-        .weights
-        .iter()
-        .any(|(member, _)| member.record.is_none())
-    {
-        return Err(ReportError::Integrity("Runs weight has no plan record"));
-    }
-    let (inline, overflow) = match cell.weights.as_slice() {
-        [(member, weight)] => {
+    pub(super) fn push_cell(
+        &mut self,
+        keys: &[i64],
+        cell: &Cell,
+        pending_hours: u32,
+    ) -> Result<(), ReportError> {
+        if cell
+            .weights
+            .iter()
+            .any(|(member, _)| member.record.is_none())
+        {
+            return Err(ReportError::Integrity("Runs weight has no plan record"));
+        }
+        let (inline, overflow) = match cell.weights.as_slice() {
+            [(member, weight)] => {
+                let (hi, lo) = split(*weight);
+                (
+                    Some((intern_weight_value(self.conn, member)?, hi, lo)),
+                    &[][..],
+                )
+            }
+            weights => (None, weights),
+        };
+        let mut extra = None;
+        let mut zero_members = Vec::new();
+        for (member, weight) in overflow {
+            if *weight == 0 {
+                zero_members.push(member);
+                continue;
+            }
+            let id = self.group(keys, &mut extra)?;
             let (hi, lo) = split(*weight);
-            (Some((intern_weight_value(conn, member)?, hi, lo)), &[][..])
+            let member = intern_weight_value(self.conn, member)?;
+            self.weights
+                .push(vec![id.into(), member.into(), hi.into(), lo.into()]);
         }
-        weights => (None, weights),
-    };
-    let mut extra = None;
-    let mut zero_members = Vec::new();
-    for (member, weight) in overflow {
-        if *weight == 0 {
-            zero_members.push(member);
-            continue;
+        let has_extra_weight = extra.is_some();
+        let mut values = self.recorded_values(keys, &cell.recorded, &mut extra)?;
+        let (hi, lo) = split(cell.numerator);
+        values.extend([
+            sql_integer(cell.valued_calls)?.into(),
+            hi.into(),
+            lo.into(),
+            cell.base_tokens.into(),
+            sql_integer(cell.unvalued.measurements)?.into(),
+            cell.unvalued.tokens.into(),
+        ]);
+        for reason in REASONS {
+            values.push(
+                sql_integer(
+                    cell.unvalued
+                        .by_reason
+                        .get(&reason)
+                        .copied()
+                        .unwrap_or_default(),
+                )?
+                .into(),
+            );
         }
-        let id = extra_id(conn, &mut extra)?;
-        let (hi, lo) = split(*weight);
-        let member = intern_weight_value(conn, member)?;
-        conn.prepare_cached("INSERT INTO runs_extra_weight VALUES(?1,?2,?3,?4)")?
-            .execute(params![id, member, hi, lo])?;
+        values.push(i64::from(pending_hours).into());
+        values.push(has_extra_weight.into());
+        // A member with a zero numerator can still make the allocation pending.
+        // The usual single member fits inline; keep zero overflow members as a set.
+        let zero_members = (!zero_members.is_empty())
+            .then(|| intern_weight_value(self.conn, &zero_members))
+            .transpose()?;
+        values.push(zero_members.into());
+        let (member, hi, lo) = inline.map_or((None, None, None), |(member, hi, lo)| {
+            (Some(member), Some(hi), Some(lo))
+        });
+        values.extend([member.into(), hi.into(), lo.into()]);
+        self.push(keys, values);
+        Ok(())
     }
-    let has_extra_weight = extra.is_some();
-    let mut values = recorded_values(conn, &cell.recorded, &mut extra)?;
-    let (hi, lo) = split(cell.numerator);
-    values.extend([
-        sql_integer(cell.valued_calls)?.into(),
-        hi.into(),
-        lo.into(),
-        cell.base_tokens.into(),
-        sql_integer(cell.unvalued.measurements)?.into(),
-        cell.unvalued.tokens.into(),
-    ]);
-    for reason in REASONS {
-        values.push(
-            sql_integer(
-                cell.unvalued
-                    .by_reason
-                    .get(&reason)
-                    .copied()
-                    .unwrap_or_default(),
-            )?
-            .into(),
-        );
-    }
-    values.push(i64::from(pending_hours).into());
-    values.push(has_extra_weight.into());
-    // A member with a zero numerator can still make the allocation pending.
-    // The usual single member fits inline; keep zero overflow members as a set.
-    let zero_members = (!zero_members.is_empty())
-        .then(|| intern_weight_value(conn, &zero_members))
-        .transpose()?;
-    values.push(zero_members.into());
-    let (member, hi, lo) = inline.map_or((None, None, None), |(member, hi, lo)| {
-        (Some(member), Some(hi), Some(lo))
-    });
-    values.extend([member.into(), hi.into(), lo.into()]);
-    stmt.execute(rusqlite::params_from_iter(keys.into_iter().chain(values)))?;
-    Ok(())
 }
 
 fn intern_weight_value(

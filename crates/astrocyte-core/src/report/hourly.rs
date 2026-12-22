@@ -1,5 +1,6 @@
 //! Rebuildable hour partitions; source facts remain authoritative.
 pub(crate) mod atoms;
+pub(crate) mod row_diff;
 pub(crate) mod runs_storage;
 pub use atoms::AtomMaintenance;
 mod attribution;
@@ -7,7 +8,8 @@ mod attribution;
 mod copy_bench;
 pub mod valuation;
 use super::*;
-use rusqlite::Transaction;
+use row_diff::Table;
+use rusqlite::{types::Value, Transaction};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -579,6 +581,81 @@ fn stored(conn: &Connection, hour: Hour) -> Result<Data, ReportError> {
     data.runs = crate::runs::stored(conn, hour.kind, hour.number)?;
     Ok(data)
 }
+
+const CELLS: Table = Table {
+    name: "summary_cell",
+    // Everything but the hour follows the order of a `Key`.
+    keys: &[
+        "kind",
+        "hour_number",
+        "provider",
+        "model",
+        "account",
+        "auth_selection",
+        "charge_basis",
+        "work_class",
+        "project",
+        "producer",
+        "runner",
+        "harness",
+        "currency",
+        "paying_credential",
+    ],
+    values: &["payload"],
+    owned: "kind=?1 AND hour_number=?2",
+};
+const OWNED_BY_CELLS: &str =
+    "cell_id IN (SELECT cell_id FROM summary_cell WHERE kind=?1 AND hour_number=?2)";
+const QUANTITIES: Table = Table {
+    name: "summary_quantity",
+    keys: &["cell_id", "unit", "role", "exponent"],
+    values: &[
+        "units",
+        "observations",
+        "covered_units",
+        "covered_observations",
+        "stated_observations",
+    ],
+    owned: OWNED_BY_CELLS,
+};
+const MONEY: Table = Table {
+    name: "summary_money",
+    keys: &["cell_id", "kind", "currency"],
+    values: &["nanos", "contributions"],
+    owned: OWNED_BY_CELLS,
+};
+const FREQUENCIES: Table = Table {
+    name: "summary_cost_frequency",
+    keys: &[
+        "kind",
+        "hour_number",
+        "producer",
+        "work_class",
+        "currency",
+        "nanos",
+    ],
+    values: &["samples"],
+    owned: "kind=?1 AND hour_number=?2",
+};
+
+type CellIds = [i64; GROUPING_DIMENSIONS + 2];
+
+fn cell_ids(tx: &Transaction<'_>, hour: Hour) -> Result<HashMap<CellIds, i64>, ReportError> {
+    let mut stmt = tx.prepare_cached(&format!(
+        "SELECT {},cell_id FROM summary_cell WHERE {}",
+        CELLS.keys.join(","),
+        CELLS.owned
+    ))?;
+    let rows = stmt.query_map(params![hour.kind, hour.number], |row| {
+        let mut ids = CellIds::default();
+        for (column, id) in ids.iter_mut().enumerate() {
+            *id = row.get(column + 2)?;
+        }
+        Ok((ids, row.get(ids.len() + 2)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn replace(
     tx: &Transaction<'_>,
     hour: Hour,
@@ -586,72 +663,67 @@ fn replace(
     data: &Data,
 ) -> Result<(), ReportError> {
     let mut values = HashMap::new();
-    tx.execute(
-        "DELETE FROM summary_cell WHERE kind=?1 AND hour_number=?2",
-        params![hour.kind, hour.number],
-    )?;
-    tx.execute(
-        "DELETE FROM summary_cost_frequency WHERE kind=?1 AND hour_number=?2",
-        params![hour.kind, hour.number],
-    )?;
-    let mut cells = BTreeMap::new();
+    let owned = params![hour.kind, hour.number];
+    let mut keys = Vec::with_capacity(data.cells.len());
+    let mut rows = Vec::with_capacity(data.cells.len());
     for (key, cell) in &data.cells {
-        let mut ids = [0_i64; GROUPING_DIMENSIONS + 2];
+        let mut ids = CellIds::default();
         for (id, text) in ids.iter_mut().zip(key.0.iter().chain([&key.1, &key.2])) {
             *id = value_id(tx, &mut values, text)?;
         }
-        tx.execute("INSERT INTO summary_cell(kind,hour_number,provider,model,account,auth_selection,charge_basis,work_class,project,producer,runner,harness,currency,payload,paying_credential)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![hour.kind,hour.number,ids[0],ids[1],ids[2],ids[3],ids[4],ids[5],ids[6],ids[7],ids[8],ids[9],ids[10],encode(cell)?,ids[11]])?;
-        cells.insert(key.clone(), tx.last_insert_rowid());
+        let mut row = vec![hour.kind.into(), hour.number.into()];
+        row.extend(ids.map(Value::from));
+        row.push(encode(cell)?.into());
+        rows.push(row);
+        keys.push((key, ids));
     }
+    // Deleting a cell cascades to its quantities and money, so publish the
+    // cells before reading which of those rows remain.
+    CELLS.publish(tx, owned, rows)?;
+    let stored_ids = cell_ids(tx, hour)?;
+    let cells: BTreeMap<_, _> = keys
+        .into_iter()
+        .map(|(key, ids)| (key, stored_ids[&ids]))
+        .collect();
+    let mut rows = Vec::with_capacity(data.quantities.len());
     for ((key, (unit, role, exponent)), quantity) in &data.quantities {
-        let unit = value_id(tx, &mut values, &Some(unit.clone()))?;
-        let role = value_id(tx, &mut values, &Some(role.clone()))?;
-        tx.execute(
-            "INSERT INTO summary_quantity VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![
-                cells[key],
-                unit,
-                role,
-                exponent,
-                quantity.units.to_string(),
-                sql_integer(quantity.observations)?,
-                quantity.covered_units.to_string(),
-                sql_integer(quantity.covered_observations)?,
-                sql_integer(quantity.stated_observations)?
-            ],
-        )?;
+        rows.push(vec![
+            cells[key].into(),
+            value_id(tx, &mut values, &Some(unit.clone()))?.into(),
+            value_id(tx, &mut values, &Some(role.clone()))?.into(),
+            (*exponent).into(),
+            quantity.units.to_string().into(),
+            sql_integer(quantity.observations)?.into(),
+            quantity.covered_units.to_string().into(),
+            sql_integer(quantity.covered_observations)?.into(),
+            sql_integer(quantity.stated_observations)?.into(),
+        ]);
     }
+    QUANTITIES.publish(tx, owned, rows)?;
+    let mut rows = Vec::with_capacity(data.money.len());
     for ((key, kind, currency), money) in &data.money {
-        let currency = value_id(tx, &mut values, &Some(currency.clone()))?;
-        tx.execute(
-            "INSERT INTO summary_money VALUES(?1,?2,?3,?4,?5)",
-            params![
-                cells[key],
-                kind,
-                currency,
-                money.nanos.to_string(),
-                sql_integer(money.contributions)?
-            ],
-        )?;
+        rows.push(vec![
+            cells[key].into(),
+            (*kind).into(),
+            value_id(tx, &mut values, &Some(currency.clone()))?.into(),
+            money.nanos.to_string().into(),
+            sql_integer(money.contributions)?.into(),
+        ]);
     }
+    MONEY.publish(tx, owned, rows)?;
+    let mut rows = Vec::with_capacity(data.frequencies.len());
     for ((producer, work_class, currency, nanos), samples) in &data.frequencies {
-        let producer = value_id(tx, &mut values, &Some(producer.clone()))?;
-        let class = value_id(tx, &mut values, work_class)?;
-        let currency = value_id(tx, &mut values, &Some(currency.clone()))?;
-        tx.execute(
-            "INSERT INTO summary_cost_frequency VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                hour.kind,
-                hour.number,
-                producer,
-                class,
-                currency,
-                nanos,
-                sql_integer(*samples)?
-            ],
-        )?;
+        rows.push(vec![
+            hour.kind.into(),
+            hour.number.into(),
+            value_id(tx, &mut values, &Some(producer.clone()))?.into(),
+            value_id(tx, &mut values, work_class)?.into(),
+            value_id(tx, &mut values, &Some(currency.clone()))?.into(),
+            (*nanos).into(),
+            sql_integer(*samples)?.into(),
+        ]);
     }
+    FREQUENCIES.publish(tx, owned, rows)?;
     crate::runs::replace(tx, hour.kind, hour.number, &data.runs)?;
     tx.execute("UPDATE summary_hour SET built_revision=?3,format_version=?4,events_total=?5,first_ms=?6,last_ms=?7 WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,revision,FORMAT,sql_integer(data.events)?,data.first,data.last])?;
     tx.execute(

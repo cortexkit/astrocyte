@@ -1,5 +1,5 @@
 //! Recorded execution figures. Cells belong to runner atoms, not their current owners.
-use super::*;
+use super::{row_diff::Table, *};
 use crate::execution::{local_id, Identity};
 use rusqlite::types::Value;
 
@@ -148,31 +148,31 @@ fn observe(conn: &Connection, filter: &str, cells: &mut Cells) -> Result<(), Rep
     Ok(())
 }
 
+pub(super) const CELLS: Table = Table {
+    name: "summary_atom_cell",
+    keys: &["kind", "hour_number", "atom_id", "provider", "model"],
+    values: runs_storage::RECORDED_COLUMNS,
+    owned: "kind=?1 AND hour_number=?2",
+};
+
 fn replace(tx: &Transaction<'_>, hour: Hour, cells: &Cells) -> Result<(), ReportError> {
-    tx.execute(
-        "DELETE FROM summary_atom_cell WHERE kind=?1 AND hour_number=?2",
-        params![hour.kind, hour.number],
-    )?;
-    let mut stmt = runs_storage::insert(tx, "summary_atom_cell", 5, false)?;
+    let owned = params![hour.kind, hour.number];
+    let mut publication = runs_storage::Publication::open(tx, &CELLS, owned)?;
     let mut dictionary = HashMap::new();
     for ((atom, (provider, model)), figures) in cells {
         let (runner, name) = atom
             .split_once(':')
             .ok_or(ReportError::Integrity("invalid summary atom"))?;
-        runs_storage::write_recorded(
-            tx,
-            &mut stmt,
-            vec![
-                hour.kind.into(),
-                hour.number.into(),
-                local_id(tx, runner, name)?.into(),
-                value_id(tx, &mut dictionary, provider)?.into(),
-                value_id(tx, &mut dictionary, model)?.into(),
-            ],
-            figures,
-        )?;
+        let keys = [
+            hour.kind,
+            hour.number,
+            local_id(tx, runner, name)?,
+            value_id(tx, &mut dictionary, provider)?,
+            value_id(tx, &mut dictionary, model)?,
+        ];
+        publication.push_recorded(&keys, figures)?;
     }
-    Ok(())
+    publication.finish()
 }
 
 struct Build {

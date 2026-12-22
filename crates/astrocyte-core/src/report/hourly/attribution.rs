@@ -1,12 +1,44 @@
 //! Independent projections share ledger reads and revision checks, not report keys.
 use super::valuation::{PlanMember, Recorded, ValuedCell};
-use super::*;
+use super::{row_diff::Table, *};
 pub(crate) use crate::attribution::Attribution;
 use crate::broca::ScopeStamp;
 use serde::{Deserialize, Serialize};
 
-pub(super) const DELETE_CELLS_SQL: &str =
-    "DELETE FROM attribution_cell WHERE kind=?1 AND hour_number=?2";
+pub(super) const CELLS: Table = Table {
+    name: "attribution_cell",
+    keys: &[
+        "kind",
+        "hour_number",
+        "currency",
+        "attribution",
+        "provider",
+        "model",
+    ],
+    values: &["payload"],
+    owned: "kind=?1 AND hour_number=?2",
+};
+pub(super) const VALUATION_CELLS: Table = Table {
+    name: "attribution_valuation_cell",
+    keys: &[
+        "kind",
+        "hour_number",
+        "currency",
+        "attribution",
+        "provider",
+        "model",
+        "plan_key",
+    ],
+    values: &[
+        "plan",
+        "plan_account",
+        "plan_record",
+        "recorded",
+        "list_numerator",
+        "unvalued",
+    ],
+    owned: "kind=?1 AND hour_number=?2",
+};
 
 impl Attribution {
     pub fn dictionary_value(&self) -> Result<Option<String>, ReportError> {
@@ -232,23 +264,21 @@ impl Projection {
         main_revision: i64,
         own_revision: i64,
     ) -> Result<(), ReportError> {
-        tx.execute(DELETE_CELLS_SQL, params![hour.kind, hour.number])?;
         let mut values = HashMap::new();
+        let mut rows = Vec::with_capacity(self.cells.len());
         for (key, cell) in &self.cells {
             let [currency, tuple, provider, model] = key.ids(tx, &mut values)?;
-            tx.execute(
-                "INSERT INTO attribution_cell VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    hour.kind,
-                    hour.number,
-                    currency,
-                    tuple,
-                    provider,
-                    model,
-                    encode(cell)?
-                ],
-            )?;
+            rows.push(vec![
+                hour.kind.into(),
+                hour.number.into(),
+                currency.into(),
+                tuple.into(),
+                provider.into(),
+                model.into(),
+                encode(cell)?.into(),
+            ]);
         }
+        CELLS.publish(tx, params![hour.kind, hour.number], rows)?;
         tx.execute("UPDATE attribution_hour SET summary_revision=?3,summary_attribution_revision=?4 WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,main_revision,own_revision])?;
         Ok(())
     }
@@ -263,11 +293,8 @@ pub(super) fn replace_valuation(
     cells: ValuationProjection,
     fetched: bool,
 ) -> Result<(), ReportError> {
-    tx.execute(
-        "DELETE FROM attribution_valuation_cell WHERE kind=?1 AND hour_number=?2",
-        params![hour.kind, hour.number],
-    )?;
     let mut values = HashMap::new();
+    let mut rows = Vec::new();
     if fetched {
         for ((key, member), cell) in cells {
             let [currency, tuple, provider, model] = key.ids(tx, &mut values)?;
@@ -276,9 +303,24 @@ pub(super) fn replace_valuation(
                 metered: cell.metered,
                 stamp_disagreement_calls: cell.stamp_disagreement_calls,
             };
-            tx.execute("INSERT INTO attribution_valuation_cell VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![hour.kind,hour.number,currency,tuple,provider,model,encode(&member)?,member.plan,member.plan_account,member.record.as_ref().map(encode).transpose()?,encode(&recorded)?,cell.value.numerator.to_string(),encode(&cell.value.unvalued)?])?;
+            rows.push(vec![
+                hour.kind.into(),
+                hour.number.into(),
+                currency.into(),
+                tuple.into(),
+                provider.into(),
+                model.into(),
+                encode(&member)?.into(),
+                member.plan.into(),
+                member.plan_account.into(),
+                member.record.as_ref().map(encode).transpose()?.into(),
+                encode(&recorded)?.into(),
+                cell.value.numerator.to_string().into(),
+                encode(&cell.value.unvalued)?.into(),
+            ]);
         }
     }
+    VALUATION_CELLS.publish(tx, params![hour.kind, hour.number], rows)?;
     tx.execute("UPDATE attribution_hour SET valuation_revision=?3,valuation_attribution_revision=?4 WHERE kind=?1 AND hour_number=?2",params![hour.kind,hour.number,main_revision,own_revision])?;
     Ok(())
 }

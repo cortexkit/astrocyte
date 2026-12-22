@@ -1106,7 +1106,7 @@ fn attribution_report_query_plans_seek_split_hour_cells_for_each_required_shape(
 
 #[test]
 fn attribution_summary_publication_plan_seeks_rowid_logical_key() {
-    use crate::report::hourly::attribution::DELETE_CELLS_SQL;
+    use crate::report::hourly::attribution::CELLS;
     let conn = conn();
     assert_eq!(
         conn.query_row(
@@ -1131,13 +1131,13 @@ fn attribution_summary_publication_plan_seeks_rowid_logical_key() {
     );
     assert!(conn.query_row("SELECT \"unique\" FROM pragma_index_list('attribution_cell') WHERE name='sqlite_autoindex_attribution_cell_1'",[],|row|row.get::<_,bool>(0)).unwrap());
     let plan = conn
-        .prepare(&format!("EXPLAIN QUERY PLAN {DELETE_CELLS_SQL}"))
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", CELLS.stored_sql()))
         .unwrap()
         .query_map(params![0, 1], |row| row.get::<_, String>(3))
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert!(plan.iter().any(|step|step=="SEARCH attribution_cell USING COVERING INDEX sqlite_autoindex_attribution_cell_1 (kind=? AND hour_number=?)"),"{plan:?}");
+    assert!(plan.iter().any(|step|step=="SEARCH attribution_cell USING INDEX sqlite_autoindex_attribution_cell_1 (kind=? AND hour_number=?)"),"{plan:?}");
     assert!(
         !plan
             .iter()

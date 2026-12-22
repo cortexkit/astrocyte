@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::report::ReportError;
+use crate::report::{hourly::row_diff::Table, ReportError};
 use crate::store::{read_sql_integer, sql_integer};
 
 // Format 6 separates runner and host harness in spend cells. Run and spend
@@ -624,6 +624,28 @@ pub(crate) fn observe(
     })
 }
 
+pub(crate) const CELLS: Table = Table {
+    name: "summary_run_cell",
+    keys: &["kind", "hour_number", "run_key", "provider", "model"],
+    values: &[
+        "first_ms",
+        "last_ms",
+        "steps",
+        "input",
+        "output",
+        "reasoning",
+        "cache_read",
+        "cache_write",
+        "priced",
+        "covered",
+        "unpriced",
+        "pending",
+        "reasons",
+        "session",
+        "work_class",
+    ],
+    owned: "kind=?1 AND hour_number=?2",
+};
 const CELL_COLUMNS: &str = "run_key,provider,model,first_ms,last_ms,steps,input,output,reasoning,cache_read,cache_write,priced,covered,unpriced,pending,reasons,session,work_class";
 fn parsed<T: serde::de::DeserializeOwned>(
     row: &rusqlite::Row<'_>,
@@ -672,41 +694,37 @@ pub(crate) fn replace(
     hour: i64,
     cells: &Cells,
 ) -> Result<(), ReportError> {
-    conn.execute(
-        "DELETE FROM summary_run_cell WHERE kind=?1 AND hour_number=?2",
-        params![kind, hour],
-    )?;
-    let mut stmt = conn.prepare("INSERT INTO summary_run_cell VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)")?;
+    let mut rows = Vec::with_capacity(cells.len());
     for ((key, provider, model), cell) in cells {
-        let json = |value| {
-            serde_json::to_string(value).map_err(|_| ReportError::Integrity("invalid run cell"))
-        };
         let tokens = &cell.totals.tokens;
         let cost = &cell.totals.cost;
-        stmt.execute(params![
-            kind,
-            hour,
-            json(key)?,
-            serde_json::to_string(provider).unwrap(),
-            serde_json::to_string(model).unwrap(),
-            cell.first,
-            cell.last,
-            sql_integer(cell.steps)?,
+        rows.push(vec![
+            kind.into(),
+            hour.into(),
+            json(key)?.into(),
+            json(provider)?.into(),
+            json(model)?.into(),
+            cell.first.into(),
+            cell.last.into(),
+            sql_integer(cell.steps)?.into(),
             count_value(tokens.input),
             count_value(tokens.output),
             count_value(tokens.reasoning),
             count_value(tokens.cache_read),
             count_value(tokens.cache_write),
-            serde_json::to_string(&cost.priced).unwrap(),
-            sql_integer(cost.covered_measurements)?,
-            sql_integer(cost.unpriced_measurements)?,
-            sql_integer(cost.pending_measurements)?,
-            serde_json::to_string(&cost.unpriced_by_reason).unwrap(),
-            cell.session,
-            cell.work_class
-        ])?;
+            json(&cost.priced)?.into(),
+            sql_integer(cost.covered_measurements)?.into(),
+            sql_integer(cost.unpriced_measurements)?.into(),
+            sql_integer(cost.pending_measurements)?.into(),
+            json(&cost.unpriced_by_reason)?.into(),
+            cell.session.clone().into(),
+            cell.work_class.clone().into(),
+        ]);
     }
-    Ok(())
+    CELLS.publish(conn, params![kind, hour], rows)
+}
+fn json(value: &impl Serialize) -> Result<String, ReportError> {
+    serde_json::to_string(value).map_err(|_| ReportError::Integrity("invalid run cell"))
 }
 
 #[derive(Serialize, Deserialize)]

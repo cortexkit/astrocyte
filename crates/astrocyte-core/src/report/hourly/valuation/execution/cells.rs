@@ -1,7 +1,24 @@
 //! Runs reads value calls with the same reducer as Explore, but retain the
 //! atom or the ungrouped call's attribution instead of Explore's dimensions.
 use super::*;
-use crate::{execution::local_id, report::hourly::runs_storage};
+use crate::{
+    execution::local_id,
+    report::hourly::{row_diff::Table, runs_storage},
+};
+
+pub(in crate::report::hourly) const CELLS: Table = Table {
+    name: "valuation_run_cell",
+    keys: &[
+        "kind",
+        "hour_number",
+        "owner_id",
+        "provider",
+        "model",
+        "attribution",
+    ],
+    values: runs_storage::CELL_COLUMNS,
+    owned: "kind=?1 AND hour_number=?2",
+};
 
 const UNMANAGED: &[&str] = &[
     "claude-code",
@@ -145,11 +162,8 @@ impl Builder {
         valued: bool,
     ) -> Result<(), ReportError> {
         super::days::queue_hour(tx, hour)?;
-        tx.execute(
-            "DELETE FROM valuation_run_cell WHERE kind=?1 AND hour_number=?2",
-            params![hour.kind, hour.number],
-        )?;
-        let mut insert = runs_storage::insert(tx, "valuation_run_cell", 6, true)?;
+        let owned = params![hour.kind, hour.number];
+        let mut publication = runs_storage::Publication::open(tx, &CELLS, owned)?;
         let mut bucket = tx.prepare_cached(
             "SELECT local_id FROM execution_local_id WHERE (kind,name)=(?1,?2) AND local_id<0",
         )?;
@@ -164,21 +178,17 @@ impl Builder {
             } else {
                 (local_id(tx, &kind, &id)?, 0)
             };
-            runs_storage::write_cell(
-                tx,
-                &mut insert,
-                vec![
-                    hour.kind.into(),
-                    hour.number.into(),
-                    owner.into(),
-                    value_id(tx, &mut dictionary, &provider)?.into(),
-                    value_id(tx, &mut dictionary, &model)?.into(),
-                    attribution.into(),
-                ],
-                &cell,
-                u32::from(cell.pending),
-            )?;
+            let keys = [
+                hour.kind,
+                hour.number,
+                owner,
+                value_id(tx, &mut dictionary, &provider)?,
+                value_id(tx, &mut dictionary, &model)?,
+                attribution,
+            ];
+            publication.push_cell(&keys, &cell, u32::from(cell.pending))?;
         }
+        publication.finish()?;
         tx.execute(
             "INSERT OR REPLACE INTO valuation_run_hour VALUES(?1,?2,?3,?4,?5,?6)",
             params![

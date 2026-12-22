@@ -1,5 +1,5 @@
 //! Independent list-value partitions. Recorded spend uses the summary reducer unchanged.
-use super::*;
+use super::{row_diff::Table, *};
 use crate::pricing::EVENT_PRICING_MODE_SQL;
 use crate::valuation::{list_value_event, EventTokens, ListValue, Unvalued};
 
@@ -59,6 +59,21 @@ pub(crate) struct ValuedCell {
 }
 
 type Cells = BTreeMap<(Key, PlanMember), ValuedCell>;
+
+pub(super) const CELLS: Table = Table {
+    name: "valuation_cell",
+    keys: &["kind", "hour_number", "cell_key"],
+    values: &[
+        "summary_key",
+        "plan",
+        "plan_account",
+        "plan_record",
+        "recorded",
+        "list_numerator",
+        "unvalued",
+    ],
+    owned: "kind=?1 AND hour_number=?2",
+};
 
 /// Plan membership follows subscription coverage, without rewriting the account
 /// or sign-in dimensions recorded by the producer.
@@ -700,29 +715,24 @@ impl ValuationMaintenance {
         }
         let h = pending.hour;
         if pending.main {
-            tx.execute(
-                "DELETE FROM valuation_cell WHERE kind=?1 AND hour_number=?2",
-                params![h.kind, h.number],
-            )?;
+            let mut rows = Vec::new();
             if pending.fetched {
                 for ((key, member), cell) in pending.cells {
-                    tx.execute(
-                        "INSERT INTO valuation_cell VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                        params![
-                            h.kind,
-                            h.number,
-                            encode(&(&key, &member))?,
-                            encode(&key)?,
-                            member.plan,
-                            member.plan_account,
-                            member.record.as_ref().map(encode).transpose()?,
-                            encode(&cell.recorded)?,
-                            cell.numerator.to_string(),
-                            encode(&cell.unvalued)?
-                        ],
-                    )?;
+                    rows.push(vec![
+                        h.kind.into(),
+                        h.number.into(),
+                        encode(&(&key, &member))?.into(),
+                        encode(&key)?.into(),
+                        member.plan.into(),
+                        member.plan_account.into(),
+                        member.record.as_ref().map(encode).transpose()?.into(),
+                        encode(&cell.recorded)?.into(),
+                        cell.numerator.to_string().into(),
+                        encode(&cell.unvalued)?.into(),
+                    ]);
                 }
             }
+            CELLS.publish(tx, params![h.kind, h.number], rows)?;
             tx.execute("UPDATE valuation_hour SET rate_generation=?3,config_generation=?4,plan_generation=?5,state=?6 WHERE kind=?1 AND hour_number=?2",params![h.kind,h.number,pending.generations.rate,pending.generations.config,pending.generations.plan,if pending.fetched {"built"} else {"not_yet_valued"}])?;
         }
         if !pending.attribution_deferred && !attribution_changed {

@@ -2,7 +2,23 @@
 //! An hourly rebuild or moving a run to another execution queues only the
 //! affected days and owners for a daily rebuild.
 use super::{cells::Cell, *};
-use crate::report::hourly::runs_storage;
+use crate::report::hourly::{
+    row_diff::Table,
+    runs_storage::{self, Publication},
+};
+
+pub(in crate::report::hourly) const DAYS: Table = Table {
+    name: "valuation_run_day",
+    keys: &["owner_id", "attribution", "day"],
+    values: runs_storage::CELL_COLUMNS,
+    owned: "owner_id=?1 AND attribution=?2 AND day=?3",
+};
+pub(in crate::report::hourly) const GLOBAL_HOURS: Table = Table {
+    name: "valuation_run_hour_global",
+    keys: &["hour_number", "owner_id"],
+    values: runs_storage::CELL_COLUMNS,
+    owned: "hour_number BETWEEN ?1 AND ?2 AND owner_id=?3",
+};
 
 const BATCH: i64 = 512;
 const UPSERT: &str = "ON CONFLICT(day,owner_id,attribution) DO UPDATE SET revision=revision+1";
@@ -152,44 +168,32 @@ impl Pending {
             "DELETE FROM valuation_run_day_dirty AS d
             WHERE (day,owner_id,attribution,revision)=(?1,?2,?3,?4) AND {HOURS_DRAINED}"
         ))?;
-        let mut write = runs_storage::insert(tx, "valuation_run_day", 3, true)?;
-        let mut clear = tx.prepare_cached(
-            "DELETE FROM valuation_run_day WHERE (owner_id,attribution,day)=(?1,?2,?3)",
-        )?;
         for (key, built) in self.0 {
             if dequeue.execute(params![key.day, key.owner, key.attribution, key.revision])? == 0 {
                 continue;
             }
-            clear.execute(params![key.owner, key.attribution, key.day])?;
+            let owned = params![key.owner, key.attribution, key.day];
+            let mut days = Publication::open(tx, &DAYS, owned)?;
             if let Some(daily) = built.daily {
-                runs_storage::write_cell(
-                    tx,
-                    &mut write,
-                    vec![key.owner.into(), key.attribution.into(), key.day.into()],
-                    &daily.figures,
-                    daily.pending_hours,
-                )?;
+                let keys = [key.owner, key.attribution, key.day];
+                days.push_cell(&keys, &daily.figures, daily.pending_hours)?;
             }
+            days.finish()?;
             if key.kind.starts_with("sum-") {
                 let first = key.day.checked_mul(24).ok_or(ReportError::Arithmetic)?;
                 let last = first.checked_add(23).ok_or(ReportError::Arithmetic)?;
-                tx.prepare_cached(
-                    "DELETE FROM valuation_run_hour_global WHERE hour_number BETWEEN ?1 AND ?2
-                    AND owner_id=?3",
-                )?
-                .execute(params![first, last, key.owner])?;
-                let mut insert = runs_storage::insert(tx, "valuation_run_hour_global", 2, true)?;
+                let owned = params![first, last, key.owner];
+                let mut hours = Publication::open(tx, &GLOBAL_HOURS, owned)?;
                 for (hour, aggregate) in built.hours {
                     if let Some(rollup) = aggregate.finish() {
-                        runs_storage::write_cell(
-                            tx,
-                            &mut insert,
-                            vec![hour.into(), key.owner.into()],
+                        hours.push_cell(
+                            &[hour, key.owner],
                             &rollup.figures,
                             rollup.pending_hours,
                         )?;
                     }
                 }
+                hours.finish()?;
             }
             changed = true;
         }
