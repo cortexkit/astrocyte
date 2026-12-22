@@ -460,6 +460,7 @@ fn v2_rowid_window_seeks_forward_with_a_larger_page() {
             maintenance_through_rowid: None,
             progress: progress.as_ref(),
             limit: 10,
+            time_limit: None,
         };
         let page = opencode_v2::read_page_continuing(&path, &request, now, &STOP, &|_| {
             opencode_v2::SessionPolicy::default()
@@ -525,6 +526,7 @@ fn v2_sweep_does_not_reach_high_water_after_user_top_is_deleted() {
         maintenance_through_rowid: None,
         progress: Some(&progress),
         limit: 10,
+        time_limit: None,
     };
     let last = opencode_v2::read_page_continuing(&path, &request, 41, &STOP, &|_| {
         opencode_v2::SessionPolicy::default()
@@ -828,4 +830,529 @@ fn an_opencode_2_call_stored_under_a_paid_account_name_is_read_again_and_forked(
     assert_eq!((again.recorded, again.skipped_copies), (0, 1));
     assert_eq!(recorded_provider_names(&state), ["anthropic-platform"]);
     assert_eq!(count(&state, "rejected_delivery"), 0);
+}
+
+mod costly_passes {
+    use super::*;
+    use crate::refresher::full_pass_schedule::test_clock;
+
+    const DAY: i64 = 24 * FULL_INTERVAL;
+    /// 10:00 on a UTC day.
+    const MORNING: i64 = 1_000 * DAY + 10 * FULL_INTERVAL;
+    const MINUTE: i64 = 60_000;
+    /// Each read of the clock counts this long. A page looks at the clock
+    /// before each window, so it ends after one.
+    const SLOW: Duration = Duration::from_secs(10);
+
+    fn users(conn: &Connection, from: i64, rows: i64, updated: i64) {
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT ?1 UNION ALL SELECT x+1 FROM n WHERE x+1<?1+?2)
+             INSERT INTO session_message SELECT 'user-'||x,'session','user',x,?3,?3,'{}' FROM n",
+            params![from, rows, updated],
+        )
+        .unwrap();
+    }
+
+    /// A store of 20 windows whose first pass has just ended.
+    fn store(step: Duration) -> (TempDir, Connection, SharedState, OpenCodeV2Source) {
+        let (temp, path, conn) = database();
+        users(&conn, 1, 200, MORNING - DAY);
+        opencode_v2::set_sweep_limits_for_tests(Some((10, 1_000_000)));
+        test_clock::set_step(step);
+        let state = test_state();
+        let source = OpenCodeV2Source::at(path);
+        drain_full_sweep(&source, &state, MORNING);
+        assert!(!source.drain(&state, MORNING, &STOP).unwrap().full);
+        (temp, conn, state, source)
+    }
+
+    fn reset() {
+        opencode_v2::set_sweep_limits_for_tests(None);
+        set_page_limits_for_tests(None);
+        test_clock::set_step(Duration::ZERO);
+    }
+
+    /// The hours after `from`, up to midnight, at which a drain starts a pass.
+    fn passes(source: &OpenCodeV2Source, state: &SharedState, from: i64) -> Vec<i64> {
+        let midnight = (from.div_euclid(DAY) + 1) * DAY;
+        let mut starts = Vec::new();
+        let mut now = from;
+        while now + FULL_INTERVAL < midnight {
+            now += FULL_INTERVAL;
+            if source.drain(state, now, &STOP).unwrap().full {
+                starts.push((now - from) / FULL_INTERVAL);
+                while !source.full_pass_reached_high_water() || source.sweep_probe().in_sweep {
+                    source.drain(state, now, &STOP).unwrap();
+                }
+            }
+        }
+        starts
+    }
+
+    #[test]
+    fn a_store_that_is_read_quickly_keeps_its_hourly_pass() {
+        let (_temp, _conn, state, source) = store(Duration::ZERO);
+        assert_eq!(passes(&source, &state, MORNING), (1..14).collect::<Vec<_>>());
+        reset();
+    }
+
+    /// The tail records new and completed calls at once, however long the
+    /// interval is, and leaves the cursor and mark of the last pass alone.
+    #[test]
+    fn a_costly_pass_waits_until_the_day_changes_while_the_tail_records_calls() {
+        let (_temp, conn, state, source) = store(SLOW);
+        let stored = || {
+            state
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT consumed_ordinal,open_row_floor,sweep_mark_rowid
+                         FROM source_runtime WHERE source_key=?1",
+                        [SOURCE_KEY],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .unwrap()
+        };
+        let before: (i64, Option<i64>, i64) = stored();
+        let mut now = MORNING;
+        for hour in 1..14 {
+            now = MORNING + hour * FULL_INTERVAL;
+            insert(&conn, &format!("new-{hour}"), now, &payload(now, true));
+            insert(&conn, &format!("open-{hour}"), now, &payload(now, false));
+            assert_eq!(poll_replay_tail(&source, &state, now).recorded, 1, "{hour}");
+            conn.execute(
+                "UPDATE session_message SET time_updated=?2,
+                 data=json_set(data,'$.time.completed',?2) WHERE id=?1",
+                params![format!("open-{hour}"), now + MINUTE],
+            )
+            .unwrap();
+            let done = source.drain(&state, now + MINUTE, &STOP).unwrap();
+            assert_eq!((done.full, done.recorded), (false, 1), "{hour}");
+        }
+        assert_eq!(stored(), before);
+        assert_eq!(source.sweep_probe().last_full, Some(MORNING));
+
+        // The interval ends with the UTC day, not after 24 hours.
+        assert_eq!((now + FULL_INTERVAL).rem_euclid(DAY), 0);
+        let midnight = source.drain(&state, now + FULL_INTERVAL, &STOP).unwrap();
+        assert!(midnight.full);
+        drain_full_sweep(&source, &state, now + FULL_INTERVAL);
+        assert!(stored().0 > before.0 && stored().2 > before.2);
+        reset();
+    }
+
+    /// A pass stays hourly while only the next one can settle something.
+    #[test]
+    fn an_owed_pass_stays_hourly_whatever_the_last_one_cost() {
+        // The tail lost its place: the newest rows and every anchor are gone.
+        let (_temp, conn, state, source) = store(SLOW);
+        users(&conn, 201, 100, MORNING);
+        assert!(!poll_replay_tail(&source, &state, MORNING + MINUTE).full);
+        conn.execute("DELETE FROM session_message WHERE rowid>150", [])
+            .unwrap();
+        assert!(!poll_replay_tail(&source, &state, MORNING + 2 * MINUTE).full);
+        assert!(source.sweep_probe().owed);
+        assert_eq!(passes(&source, &state, MORNING), [1], "one pass settles it");
+        reset();
+
+        // More calls were in flight than the tail keeps in mind.
+        let (_temp, conn, state, source) = store(SLOW);
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
+             INSERT INTO session_message
+             SELECT 'open-'||x,'session','assistant',x,?2,?2,?3 FROM n",
+            params![
+                i64::try_from(OPEN_CAP + 1).unwrap(),
+                MORNING,
+                payload(MORNING, false).to_string()
+            ],
+        )
+        .unwrap();
+        set_page_limits_for_tests(Some((OPEN_CAP + 2, 2_000)));
+        poll_replay_tail(&source, &state, MORNING + MINUTE);
+        assert!(source.sweep_probe().owed);
+        conn.execute("DELETE FROM session_message WHERE id LIKE 'open-%'", [])
+            .unwrap();
+        assert_eq!(passes(&source, &state, MORNING), [1], "one pass settles it");
+        reset();
+    }
+
+    /// The states behind `owed` that take many steps to reach in a store.
+    #[test]
+    fn each_state_that_relies_on_the_next_pass_is_owed() {
+        let settled = || Cache {
+            last_sweep_start: Some(100),
+            verified: Some(SweepMark {
+                rowid: 50,
+                message_id: "mark".into(),
+            }),
+            tail_start: Some(50),
+            evicted_at: Some(99),
+            ..Cache::default()
+        };
+        assert!(!settled().pass_owed());
+        let states: [(&str, fn(&mut Cache)); 7] = [
+            ("evicted since the pass began", |c| c.evicted_at = Some(100)),
+            ("unverified shrink", |c| c.unverified_shrink_at = Some(101)),
+            ("a listed row was gone", |c| c.sweep_lost_rows = true),
+            ("cursor held for payer records", |c| c.cursor_held = true),
+            ("nothing proved", |c| c.last_sweep_start = None),
+            ("rowids between mark and tail", |c| c.tail_start = Some(51)),
+            ("no mark below the tail", |c| c.verified = None),
+        ];
+        for (state, change) in states {
+            let mut cache = settled();
+            change(&mut cache);
+            assert!(cache.pass_owed(), "{state}");
+        }
+    }
+
+    /// A page of a repeated pass starts nothing after 500 ms, and the pass goes
+    /// on between ticks. A first read has no such limit.
+    #[test]
+    fn only_a_repeated_pass_ends_its_pages_by_time() {
+        for (step, pages) in [(Duration::ZERO, 1), (SLOW, 20)] {
+            let (_temp, path, conn) = database();
+            users(&conn, 1, 200, MORNING - DAY);
+            opencode_v2::set_sweep_limits_for_tests(Some((10, 1_000_000)));
+            test_clock::set_step(step);
+            let state = test_state();
+            let source = OpenCodeV2Source::at(path);
+            let first = drain_full_sweep(&source, &state, MORNING);
+            assert_eq!(first.recorded, 0);
+            assert_eq!(source.sweep_probe().last_full, Some(MORNING));
+
+            source.require_full_pass();
+            let mut drained = 0;
+            loop {
+                let page = source.drain(&state, MORNING + 1, &STOP).unwrap();
+                assert!(page.full);
+                drained += 1;
+                if !source.sweep_probe().in_sweep {
+                    break;
+                }
+                assert!(source.has_unread_history(), "after {drained} pages");
+            }
+            assert!(!source.has_unread_history());
+            assert!(drained >= pages && (pages > 1 || drained == 1), "{step:?}: {drained}");
+            reset();
+        }
+
+        // The first read of the same store takes as many pages as without a
+        // clock, though each of its windows takes longer than the limit.
+        let pages = [Duration::ZERO, SLOW].map(|step| {
+            let (_temp, path, conn) = database();
+            users(&conn, 1, 200, MORNING - DAY);
+            opencode_v2::set_sweep_limits_for_tests(Some((10, 1_000_000)));
+            test_clock::set_step(step);
+            let state = test_state();
+            let source = OpenCodeV2Source::at(path);
+            let mut pages = 1;
+            source.drain(&state, MORNING, &STOP).unwrap();
+            while !source.full_pass_reached_high_water() {
+                source.drain(&state, MORNING, &STOP).unwrap();
+                pages += 1;
+            }
+            reset();
+            pages
+        });
+        assert!(pages[0] > 1);
+        assert_eq!(pages[0], pages[1]);
+    }
+
+    /// Calls are always in flight here, so only a pass that starts after
+    /// midnight lets the multiplier's day complete. The loop below spends time
+    /// like the refresher: after each page it rests as long as the page took.
+    #[test]
+    fn a_long_interval_does_not_delay_the_multipliers_day() {
+        let (_temp, conn, state, source) = store(SLOW);
+        let midnight = 1_001 * DAY;
+        let drained_through = |end: i64| {
+            state
+                .with_conn(|conn| {
+                    let stale: Vec<String> = conn
+                        .prepare(crate::refresher::STALE_SOURCES_SQL)
+                        .and_then(|mut statement| {
+                            statement.query_map([end], |row| row.get(0))?.collect()
+                        })
+                        .map_err(|error| error.to_string())?;
+                    Ok(!stale.iter().any(|source| source == SOURCE_KEY))
+                })
+                .unwrap()
+        };
+        let mut open: Option<String> = None;
+        let mut turn = |now: i64| {
+            if let Some(id) = open.take() {
+                conn.execute(
+                    "UPDATE session_message SET time_updated=?2,
+                     data=json_set(data,'$.time.completed',?2) WHERE id=?1",
+                    params![id, now],
+                )
+                .unwrap();
+            }
+            let id = format!("call-{now}");
+            insert(&conn, &id, now, &payload(now, false));
+            open = Some(id);
+            poll_replay_tail(&source, &state, now);
+        };
+
+        let mut now = midnight - 3 * FULL_INTERVAL;
+        while now < midnight {
+            turn(now);
+            assert!(!source.drain(&state, now, &STOP).unwrap().full);
+            assert!(!drained_through(midnight), "claimed at {now}");
+            now += 10 * MINUTE;
+        }
+        test_clock::set_step(Duration::from_secs(2));
+        while !drained_through(midnight) {
+            turn(now);
+            let began = test_clock::now();
+            source.drain(&state, now, &STOP).unwrap();
+            let read = i64::try_from((test_clock::now() - began).as_millis()).unwrap();
+            now += (2 * read).max(1_000);
+            // `MULTIPLIER_SOURCE_WAIT_MS`: later, the day is recorded as incomplete.
+            assert!(
+                now < midnight + 2 * FULL_INTERVAL,
+                "the day did not complete: {:?}",
+                source.sweep_probe()
+            );
+        }
+        let ledger = count(&state, "usage_event");
+        assert!(ledger >= 18, "{ledger} calls before midnight");
+
+        // The pass listed calls that finished before it read them. The tail has
+        // read those, so they don't bring the next pass forward.
+        assert!(source.cache.lock().unwrap().sweep_unread);
+        for _ in 0..30 {
+            now += 10 * MINUTE;
+            turn(now);
+            assert!(!source.drain(&state, now, &STOP).unwrap().full);
+        }
+        reset();
+    }
+
+    /// A listed row that is gone from its rowid, or replaced there, leaves the
+    /// tail nothing to look up. Only the next pass finds a message that moved.
+    /// A pass lists the store a second time before it ends, so this matters for
+    /// a row that is lost after the second listing.
+    #[test]
+    fn a_row_lost_during_a_pass_keeps_the_next_one_hourly() {
+        for (change, owed) in [
+            ("UPDATE session_message SET time_updated=time_updated+1 WHERE rowid=150", false),
+            ("DELETE FROM session_message WHERE rowid=150", true),
+            ("UPDATE session_message SET id='other',time_updated=time_updated-1 WHERE rowid=150", true),
+        ] {
+            let (_temp, conn, state, source) = store(SLOW);
+            let now = MORNING + MINUTE;
+            insert(&conn, "last", now, &payload(now, true));
+            let drain_until = |reached: &dyn Fn(&str) -> bool| loop {
+                source.drain(&state, now, &STOP).unwrap();
+                let cache = source.cache.lock().unwrap();
+                if reached(&format!("{:?}", cache.full_progress.as_ref().unwrap())) {
+                    break;
+                }
+            };
+            source.require_full_pass();
+            drain_until(&|pass| !pass.contains("position: ListCurrent"));
+            conn.execute(
+                "UPDATE session_message SET type='assistant',time_updated=?1,data=?2 WHERE rowid=150",
+                params![now - 10, payload(now - 10, true).to_string()],
+            )
+            .unwrap();
+            drain_until(&|pass| pass.contains("position: CatchUp(0)"));
+            assert_eq!(conn.execute(change, []).unwrap(), 1, "{change}");
+            drain_full_sweep(&source, &state, now + 1);
+            assert!(source.cache.lock().unwrap().sweep_unread, "{change}");
+            assert_eq!(source.sweep_probe().owed, owed, "{change}");
+            reset();
+        }
+    }
+
+    /// The fast lane never opens a declared store. Its new calls must not wait
+    /// until a long pass over it ends.
+    #[test]
+    fn a_declared_store_records_new_calls_while_a_pass_repeats_its_history() {
+        let (_temp, path, conn) = database();
+        users(&conn, 1, 200, MORNING - DAY);
+        opencode_v2::set_sweep_limits_for_tests(Some((10, 1_000_000)));
+        test_clock::set_step(SLOW);
+        let state =
+            crate::refresher::thalamus_payer_join::test_state_without_payer_source();
+        let source = v2_declared_source_for_payer_test(&path);
+        let drain = |now| {
+            source
+                .drain_declared(&state, now, &STOP, ReadOptions::default(), &|_| None)
+                .unwrap()
+        };
+        let stored = || {
+            state
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT consumed_ordinal,open_row_floor,sweep_mark_rowid
+                         FROM declared_store_cursor",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .unwrap()
+        };
+        drain(MORNING);
+        while !source.full_pass_reached_high_water() {
+            drain(MORNING);
+        }
+        assert!(!drain(MORNING).full);
+        let before: (i64, Option<i64>, i64) = stored();
+
+        source.require_full_pass();
+        assert!(drain(MORNING + 1).full);
+        for call in 0..5 {
+            let now = MORNING + 2 + call;
+            insert(&conn, &format!("call-{call}"), now, &payload(now, true));
+            let page = drain(now);
+            assert!(page.full && source.sweep_probe().in_sweep, "{call}");
+            assert_eq!(page.recorded, 1, "{call}");
+            assert_eq!(stored(), before, "{call}");
+        }
+        reset();
+    }
+}
+
+/// A step whose tool runs for hours has no tokens and doesn't change until the
+/// tool ends. It then has to be recorded without a full pass, also when the
+/// reader was restarted in the meantime.
+mod sleeping_calls {
+    use super::*;
+
+    /// 01:00 on a UTC day.
+    const START: i64 = 1_000 * 24 * FULL_INTERVAL + FULL_INTERVAL;
+    const MINUTE: i64 = 60_000;
+
+    fn without_tokens(created: i64) -> Value {
+        let mut data = payload(created, false);
+        data["tokens"] = Value::Null;
+        data
+    }
+
+    fn finish(conn: &Connection, id: &str, now: i64) {
+        let changed = conn
+            .execute(
+                "UPDATE session_message SET time_updated=?2,data=json_set(data,
+                 '$.time.completed',?2,'$.tokens',json('{\"input\":1,\"output\":2}')) WHERE id=?1",
+                params![id, now],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    fn sleeping(source: &OpenCodeV2Source) -> Vec<String> {
+        source.cache.lock().unwrap().sleeping.keys().cloned().collect()
+    }
+
+    fn runtime(state: &SharedState) -> (bool, Option<i64>) {
+        state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT pending_unknown,multiplier_covered_through_ms FROM source_runtime
+                     WHERE source_key=?1",
+                    [SOURCE_KEY],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_full_tick_records_a_call_that_finishes_after_hours_of_silence() {
+        for restart in [false, true] {
+            let (_temp, path, conn) = database();
+            insert(&conn, "first", START, &payload(START, true));
+            insert(&conn, "long", START, &without_tokens(START));
+            let state = test_state();
+            let mut source = OpenCodeV2Source::at(&path);
+            drain_full_sweep(&source, &state, START + 1);
+            assert_eq!(poll_replay_tail(&source, &state, START + 2).recorded, 0);
+            assert!(runtime(&state).0, "a call in flight holds the day");
+
+            // Two passes later the durable cursor and floor are past the call.
+            for hour in 1..=2 {
+                let now = START + hour * FULL_INTERVAL + MINUTE;
+                insert(&conn, &format!("later-{hour}"), now, &payload(now, true));
+                poll_replay_tail(&source, &state, now);
+                drain_full_sweep(&source, &state, now + 1);
+                poll_replay_tail(&source, &state, now + 2);
+            }
+            let mut now = START + 2 * FULL_INTERVAL + 2 * MINUTE;
+            if restart {
+                source = OpenCodeV2Source::at(&path);
+                drain_full_sweep(&source, &state, now);
+                now += 1;
+            }
+            assert_eq!(sleeping(&source), ["long"]);
+            assert!(!source.drain(&state, now, &STOP).unwrap().full);
+            assert_eq!(sleeping(&source), ["long"], "a look-up keeps it");
+            assert_eq!(source.sweep_probe().open, 0);
+            assert!(!runtime(&state).0, "it doesn't hold the day any more");
+
+            // It moves again, and is read like any call in flight.
+            now += MINUTE;
+            conn.execute(
+                "UPDATE session_message SET time_updated=?1 WHERE id='long'",
+                [now],
+            )
+            .unwrap();
+            poll_replay_tail(&source, &state, now);
+            assert_eq!(source.sweep_probe().open, 0, "the fast lane skips it");
+            assert!(!source.drain(&state, now, &STOP).unwrap().full);
+            assert_eq!(source.sweep_probe().open, 1);
+            assert!(sleeping(&source).is_empty());
+            finish(&conn, "long", now + 1);
+            assert_eq!(poll_replay_tail(&source, &state, now + 1).recorded, 1);
+        }
+    }
+
+    #[test]
+    fn a_sleeping_call_is_forgotten_after_a_day_or_with_its_row() {
+        let (_temp, path, conn) = database();
+        for id in ["erased", "silent"] {
+            insert(&conn, id, START, &without_tokens(START));
+        }
+        insert(&conn, "finishes", START, &without_tokens(START));
+        let state = test_state();
+        let source = OpenCodeV2Source::at(&path);
+        drain_full_sweep(&source, &state, START + 2 * FULL_INTERVAL);
+        assert_eq!(sleeping(&source), ["erased", "finishes", "silent"]);
+
+        conn.execute("DELETE FROM session_message WHERE id='erased'", [])
+            .unwrap();
+        // The first row was erased, so this tick reads the store once more.
+        drain_full_sweep(&source, &state, START + 2 * FULL_INTERVAL + 1);
+        let now = START + 2 * FULL_INTERVAL + 2;
+        finish(&conn, "finishes", now);
+        assert_eq!(source.drain(&state, now, &STOP).unwrap().recorded, 1);
+        assert_eq!(sleeping(&source), ["silent"]);
+
+        let day = START + 24 * FULL_INTERVAL;
+        drain_full_sweep(&source, &state, day - 1);
+        source.drain(&state, day - 1, &STOP).unwrap();
+        assert_eq!(sleeping(&source), ["silent"]);
+        assert!(!source.drain(&state, day, &STOP).unwrap().full);
+        assert!(sleeping(&source).is_empty());
+    }
+
+    #[test]
+    fn a_full_list_of_sleeping_calls_drops_the_oldest() {
+        let mut calls: BTreeMap<_, _> = (0..=OPEN_CAP)
+            .map(|row| {
+                let rowid = i64::try_from(row).unwrap();
+                (format!("call-{row}"), TailPending { rowid, open: false })
+            })
+            .collect();
+        assert!(drop_oldest(&mut calls));
+        assert_eq!(calls.len(), OPEN_CAP);
+        assert!(!calls.contains_key("call-0") && calls.contains_key("call-1"));
+        assert!(!drop_oldest(&mut calls));
+    }
 }

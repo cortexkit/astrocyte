@@ -73,6 +73,8 @@ mod first_read_measure;
 mod first_read_tests;
 #[path = "refresher/forked_copies.rs"]
 mod forked_copies;
+#[path = "refresher/full_pass_schedule.rs"]
+mod full_pass_schedule;
 #[path = "refresher/harness_drain.rs"]
 pub(crate) mod harness_drain;
 #[path = "refresher/multiplier.rs"]

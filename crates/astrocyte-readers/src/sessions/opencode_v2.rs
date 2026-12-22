@@ -1,13 +1,15 @@
 //! Read-only OpenCode 2 `session_message` usage. The `session_v2` marker is
 //! required because OpenCode 1 also created a `session_message` table.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Deserialize;
 
 use super::opencode::{OpenCodeCursor, OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost};
@@ -21,6 +23,9 @@ use crate::TokenBreakdown;
 /// One quiet hour bounds streaming latency without dropping billed calls whose
 /// process died before settlement. Recent incomplete token snapshots are not final.
 pub const QUIET_WINDOW: i64 = 60 * 60 * 1_000;
+/// How long a call that is quiet and has no tokens can still be waited for. A
+/// tool can run for hours, and OpenCode writes the tokens only when it ends.
+pub const SLEEP_WINDOW: i64 = 24 * 60 * 60 * 1_000;
 
 // Unindexed predicates must only inspect a bounded window of the rowid tree.
 const SWEEP_ROWID_WINDOW: i64 = 8_192;
@@ -70,6 +75,11 @@ pub struct Page {
     pub messages: Vec<OpenCodeMessage>,
     pub set_aside: Vec<OpenCodeSetAside>,
     pub open_rows: Vec<SweepMark<String>>,
+    /// Calls without tokens that have been quiet for more than
+    /// [`QUIET_WINDOW`] but less than [`SLEEP_WINDOW`]. There is nothing to
+    /// record yet, and they don't count as in flight. The caller may look them
+    /// up again; a sweep that starts cold also lists those below its cursor.
+    pub sleeping_rows: Vec<SweepMark<String>>,
     /// Earliest usage time among open rows on this page, or `None` if there
     /// are no open rows or any open row has no valid creation time.
     pub earliest_open_started_at_ms: Option<i64>,
@@ -119,6 +129,10 @@ pub struct Page {
     pub swept_from_ms: Option<i64>,
     /// The pinned snapshot was read, even if newer rowids appeared during catch-up.
     pub reached_sweep_high_water: bool,
+    /// Set on the page that finishes a sweep: a listed row was gone from its
+    /// rowid when its turn came, so there is no message to look up again. It was
+    /// deleted, or it moved to where only another sweep finds it.
+    pub lost_rows: bool,
     pub sweep_coverage: SweepCoverage,
     pub continuation: Option<FullProgress>,
 }
@@ -174,8 +188,13 @@ pub struct FullProgress {
     /// Listed update time of the earliest key whose point lookup found no row,
     /// because the row moved or was deleted after the key list was taken.
     missed_from: Option<i64>,
+    /// One of those rows was gone or replaced, not just changed in place.
+    lost_rows: bool,
     observed_high_water: i64,
     snapshot_observed_high_water: i64,
+    /// Set for a sweep that starts cold: the update time from which it also
+    /// lists sleeping calls that its cursor and floor have passed.
+    sleeping_from: Option<i64>,
 }
 
 impl FullProgress {
@@ -236,6 +255,25 @@ pub struct FullPageRequest<'a> {
     pub maintenance_through_rowid: Option<SweepMark<&'a str>>,
     pub progress: Option<&'a FullProgress>,
     pub limit: usize,
+    /// How long one read transaction of a repeated sweep may keep starting
+    /// work. `None` leaves only the other limits.
+    pub time_limit: Option<TimeLimit<'a>>,
+}
+
+/// Ends a page by time. While a read transaction is open, OpenCode's SQLite
+/// can't reuse its write-ahead log, and the number of SQLite instructions says
+/// little about how long a window takes when its pages come from a slow disk.
+///
+/// The limit applies only to a sweep that starts from a verified mark, which
+/// reads known history again. A sweep without a mark reads history for the
+/// first time and stops only at the instruction and row limits.
+#[derive(Clone, Copy)]
+pub struct TimeLimit<'a> {
+    /// No further window or page starts once the transaction is this old. The
+    /// first one always runs, so every page makes progress.
+    pub after: Duration,
+    /// A clock that never goes backwards, such as time since process start.
+    pub clock: &'a dyn Fn() -> Duration,
 }
 
 #[derive(Default)]
@@ -392,6 +430,7 @@ pub fn read_page_with_sessions(
             maintenance_through_rowid: None,
             progress: None,
             limit,
+            time_limit: None,
         },
         now_ms,
         stop,
@@ -430,6 +469,9 @@ pub fn read_page_with_lineage(
         return Err("OpenCode 2 page limit is zero".to_string().into());
     }
     with_read_snapshot(path, stop, |connection| {
+        let time_limit = request
+            .time_limit
+            .map(|limit| (limit.clock, (limit.clock)().saturating_add(limit.after)));
         let Some(mut page) = begin_page(connection, stop, true)? else {
             return Ok(None);
         };
@@ -464,6 +506,7 @@ pub fn read_page_with_lineage(
                 .progress
                 .filter(|progress| !progress.used_durable_cursor),
             limit: request.limit,
+            time_limit: request.time_limit,
         };
         let progress_invalidated = remount_rejected
             && request
@@ -476,12 +519,14 @@ pub fn read_page_with_lineage(
         };
         let legacy = table_exists(connection, &mut page.cost, "message")
             .map_err(|e| sqlite_error(stop, "detect OpenCode 1 table", e))?;
-        let sweep = FullSweep {
+        let mut sweep = FullSweep {
             connection,
             legacy,
             now_ms,
             stop,
             sessions,
+            time_limit: None,
+            started_work: Cell::new(false),
         };
         let lineage_changed = request
             .cursor
@@ -587,11 +632,16 @@ pub fn read_page_with_lineage(
                 high_water: lower,
                 observed_high_water: lower,
                 snapshot_observed_high_water: lower,
+                sleeping_from: request
+                    .cold_start
+                    .then(|| now_ms.saturating_sub(SLEEP_WINDOW)),
                 replay_from: None,
                 missed_from: None,
+                lost_rows: false,
             }
         };
         progress.lineage.clone_from(&page.lineage);
+        sweep.time_limit = time_limit.filter(|_| progress.verified.is_some());
         page.rowids_invalidated =
             progress_invalidated || renumbered || (lineage_changed && !pruned);
         page.front_pruned = pruned;
@@ -608,9 +658,21 @@ struct FullSweep<'a> {
     now_ms: i64,
     stop: &'a AtomicBool,
     sessions: &'a dyn Fn(&str) -> SessionPolicy,
+    /// The clock, and its time from which no further window or page starts.
+    time_limit: Option<(&'a dyn Fn() -> Duration, Duration)>,
+    /// Whether this page has started a window or a page of rows.
+    started_work: Cell<bool>,
 }
 
 impl FullSweep<'_> {
+    /// Whether another window or page of rows may start, and count it as
+    /// started. The first always may: a transaction that is slow to open would
+    /// otherwise end every page before it read anything.
+    fn may_start(&self) -> bool {
+        !self.started_work.replace(true)
+            || self.time_limit.is_none_or(|(clock, until)| clock() < until)
+    }
+
     fn front_was_pruned(
         &self,
         page: &mut Page,
@@ -776,7 +838,7 @@ impl FullSweep<'_> {
                 .is_some_and(|through| end <= through);
             *read_new_window |= progress.batch_through_rowid.is_some() && !historical;
             self.keys_in_window(
-                &mut page.cost,
+                page,
                 progress,
                 (start, end),
                 replay_max.is_some(),
@@ -826,6 +888,7 @@ impl FullSweep<'_> {
                 progress.replay_from = Some(progress.resume_at().min(first));
             }
             progress.missed_from = None;
+            progress.lost_rows = false;
             FullPosition::CatchUp(0)
         } else {
             progress.high_water = progress.observed_high_water;
@@ -838,17 +901,27 @@ impl FullSweep<'_> {
 
     fn keys_in_window(
         &self,
-        cost: &mut OpenCodeScanCost,
+        page: &mut Page,
         progress: &mut FullProgress,
         (start, end): (i64, i64),
         replaying: bool,
         historical: bool,
     ) -> Result<Vec<FullKey>, OpenCodeReadError> {
+        let sleeping_from = progress.sleeping_from.filter(|_| !replaying);
         // List invalid timestamps alongside current keys instead of walking
         // the rowid tree again. Catch-up only compares integer timestamps.
         let sql = if replaying {
             "SELECT time_updated,rowid,type='assistant',id FROM session_message
              WHERE rowid BETWEEN ?1 AND ?2 AND typeof(time_updated)='integer' AND time_updated>=?3"
+        } else if sleeping_from.is_some() {
+            // Below the cursor, only sleeping calls. The payload is read for
+            // assistant rows of the last day alone.
+            "SELECT CASE WHEN typeof(time_updated)='integer' THEN time_updated END,rowid,type='assistant',id
+             FROM session_message WHERE rowid BETWEEN ?1 AND ?2
+             AND (time_updated>=?3 OR typeof(time_updated)!='integer'
+               OR (time_updated>=?4 AND type='assistant' AND CASE WHEN json_valid(data)
+                   THEN json_extract(data,'$.tokens') IS NULL
+                    AND json_extract(data,'$.time.completed') IS NULL END))"
         } else {
             "SELECT CASE WHEN typeof(time_updated)='integer' THEN time_updated END,rowid,type='assistant'
              FROM session_message WHERE rowid BETWEEN ?1 AND ?2
@@ -859,7 +932,11 @@ impl FullSweep<'_> {
             .prepare(sql)
             .map_err(|e| sqlite_error(self.stop, "prepare OpenCode 2 sweep keys", e))?;
         let mut rows = statement
-            .query(params![start, end, progress.lower])
+            .query(params_from_iter(
+                [start, end, progress.lower]
+                    .into_iter()
+                    .chain(sleeping_from),
+            ))
             .map_err(|e| sqlite_error(self.stop, "query OpenCode 2 sweep keys", e))?;
         let mut keys = Vec::new();
         while let Some(row) = rows
@@ -874,6 +951,15 @@ impl FullSweep<'_> {
                 })
             })()
             .map_err(|e| sqlite_error(self.stop, "read OpenCode 2 sweep key", e))?;
+            if sleeping_from.is_some() && key.updated.is_some_and(|at| at < progress.lower) {
+                page.sleeping_rows.push(SweepMark {
+                    rowid: key.rowid,
+                    message_id: row
+                        .get(3)
+                        .map_err(|e| sqlite_error(self.stop, "read OpenCode 2 sleeping id", e))?,
+                });
+                continue;
+            }
             if let Some(updated) = key.updated {
                 progress.observed_high_water = progress.observed_high_water.max(updated);
                 if key.rowid <= progress.scan_max {
@@ -922,7 +1008,7 @@ impl FullSweep<'_> {
             }
         }
         drop(rows);
-        cost.add_statement(&statement);
+        page.cost.add_statement(&statement);
         Ok(keys)
     }
 
@@ -945,18 +1031,25 @@ impl FullSweep<'_> {
         let mut read_new_window = false;
         loop {
             if let FullPosition::ListCurrent(after) = progress.position {
-                self.list_keys(page, &mut progress, after, None, &mut read_new_window)?;
+                if self.may_start() {
+                    self.list_keys(page, &mut progress, after, None, &mut read_new_window)?;
+                }
             }
             if let FullPosition::Malformed(offset) = progress.position {
-                let end = self.read_malformed(page, &progress, offset, &mut remaining)?;
-                progress.position = if end == progress.malformed_count {
-                    FullPosition::OldAssistant(None)
-                } else {
-                    FullPosition::Malformed(end)
-                };
+                if offset == progress.malformed_count {
+                    progress.position = FullPosition::OldAssistant(None);
+                } else if self.may_start() {
+                    let end = self.read_malformed(page, &progress, offset, &mut remaining)?;
+                    progress.position = if end == progress.malformed_count {
+                        FullPosition::OldAssistant(None)
+                    } else {
+                        FullPosition::Malformed(end)
+                    };
+                }
             }
             if let FullPosition::OldAssistant(after) = progress.position {
-                if remaining > 0 && page.cost.vm_steps < maintenance_vm_steps() {
+                if remaining > 0 && page.cost.vm_steps < maintenance_vm_steps() && self.may_start()
+                {
                     progress.position = self
                         .read_older_window(
                             page,
@@ -981,6 +1074,7 @@ impl FullSweep<'_> {
                 || remaining == 0
                 || read_new_window
                 || page.cost.vm_steps >= maintenance_vm_steps()
+                || !self.may_start()
             {
                 break;
             }
@@ -1025,6 +1119,7 @@ impl FullSweep<'_> {
                 missed.min(progress.high_water.saturating_sub(1))
             });
             page.through_rowid = progress.scan_max;
+            page.lost_rows = progress.lost_rows || page.max_rowid < progress.scan_max;
             page.reached_sweep_high_water = progress.missed_from.is_none()
                 && page.consumed >= progress.snapshot_observed_high_water
                 && page.max_rowid >= progress.scan_max;
@@ -1156,7 +1251,7 @@ impl FullSweep<'_> {
                 FullPosition::Current(offset) => (offset, false),
                 FullPosition::CatchUp(offset) => (offset, true),
                 FullPosition::ListCatchUp { after, max } => {
-                    if page.cost.vm_steps >= maintenance_vm_steps() {
+                    if page.cost.vm_steps >= maintenance_vm_steps() || !self.may_start() {
                         return Ok(false);
                     }
                     if self.list_keys(page, progress, after, Some(max), read_new_window)? {
@@ -1171,9 +1266,11 @@ impl FullSweep<'_> {
                 usize::try_from(*remaining).expect("remaining is bounded by the page limit");
             let end = offset.saturating_add(limit).min(progress.keys.len());
             let keys = &progress.keys[offset..end];
-            if let Some(missed) = self.read_keys(page, keys)? {
-                progress.missed_from = Some(progress.missed_from.map_or(missed, |m| m.min(missed)));
+            if !keys.is_empty() && !self.may_start() {
+                return Ok(false);
             }
+            let missed = self.read_keys(page, keys, &mut progress.lost_rows)?;
+            progress.missed_from = progress.missed_from.into_iter().chain(missed).min();
             *remaining -= i64::try_from(keys.len()).expect("the keys fit the page limit");
             if end < progress.keys.len() {
                 progress.position = if replaying {
@@ -1211,11 +1308,13 @@ impl FullSweep<'_> {
     }
 
     /// Read the listed assistant rows that still have their listed update time.
-    /// Returns the earliest listed update time among keys that found no row.
+    /// Returns the earliest listed update time among keys that found no row, and
+    /// sets `lost` if what is at such a rowid now can't be the listed message.
     fn read_keys(
         &self,
         page: &mut Page,
         keys: &[FullKey],
+        lost: &mut bool,
     ) -> Result<Option<i64>, OpenCodeReadError> {
         let mut missed = None;
         if !keys.iter().any(|key| key.assistant) {
@@ -1242,9 +1341,20 @@ impl FullSweep<'_> {
                 if let Some(updated) = key.updated {
                     missed.get_or_insert(updated);
                 }
-                if let Some(message_id) =
-                    message_id_at(self.connection, &mut page.cost, key.rowid, self.stop)?
-                {
+                let current = counted_query_row(
+                    self.connection,
+                    &mut page.cost,
+                    "SELECT id,typeof(time_updated)='integer' AND time_updated>?2
+                     FROM session_message WHERE rowid=?1",
+                    params![key.rowid, key.updated],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .optional()
+                .map_err(|e| sqlite_error(self.stop, "read OpenCode 2 changed row", e))?;
+                // A change in place moves the update time forward. Any other
+                // time belongs to a different message.
+                *lost |= !current.as_ref().is_some_and(|(_, later)| *later);
+                if let Some((message_id, _)) = current {
                     page.recheck_rows.push(SweepMark {
                         rowid: key.rowid,
                         message_id,
@@ -1803,6 +1913,13 @@ fn take_row(
             return Ok(None);
         }
         let Some(tokens) = message.tokens else {
+            if !completed && !policy.settled && now_ms.saturating_sub(updated_at_ms) < SLEEP_WINDOW
+            {
+                page.sleeping_rows.push(SweepMark {
+                    rowid,
+                    message_id: id.clone(),
+                });
+            }
             return Ok(None);
         };
         // A retained v1 row owns this call, even if the migrated projection

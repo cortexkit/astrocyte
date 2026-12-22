@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use astrocyte_core::fact::{event_id, ChargeBasis};
 use astrocyte_core::ingest::{EventRecordRequest, RecordDisposition, StepDetail};
@@ -15,10 +16,11 @@ use astrocyte_readers::sessions::opencode::{
 };
 use astrocyte_readers::sessions::opencode_v2::{
     self, Page, SessionPolicy, SweepCoverage, SweepLineage, SweepMark, TailPageRequest,
-    TailPending, TailReader,
+    TailPending, TailReader, TimeLimit,
 };
 
 use super::forked_copies::{log_skipped, OpenCodeCopies};
+use super::full_pass_schedule::{read_clock, FullPassSchedule};
 use super::harness_drain::{self, DrainMode, HarnessSource};
 use super::opencode_source::{
     resolve_payer_in_tx, CursorHome, DurableIdentity, FileSignature, PageCursor, ReadOptions,
@@ -30,7 +32,12 @@ use crate::state::SharedState;
 /// Separate update-time cursor and health, but the existing `opencode` config
 /// key and ledger producer govern both generations.
 pub(crate) const SOURCE_KEY: &str = "opencode-v2";
+/// The shortest time between two full passes. `FullPassSchedule` waits longer
+/// where a pass is costly.
 const FULL_INTERVAL: i64 = 60 * 60 * 1_000;
+/// How long one read transaction of a repeated pass may keep starting work.
+/// OpenCode's write-ahead log grows while it is open.
+const PAGE_TIME: Duration = Duration::from_millis(500);
 const OPEN_CAP: usize = 4_096;
 pub(crate) const PAGE_LIMIT: usize = 2_000;
 // Without a verified mark, a new tail starts this many rowids below the top.
@@ -72,7 +79,10 @@ struct Cache {
     reader: Option<TailReader>,
     signature: Option<FileSignature>,
     marker_present: bool,
-    last_full: Option<i64>,
+    schedule: FullPassSchedule,
+    /// The last page of a full pass left the durable cursor where it was,
+    /// because calls were waiting for their payer records.
+    cursor_held: bool,
     /// The verified sweep mark of the last full page: rowids at or below it
     /// were listed by a completed sweep. A tail read that starts at or below
     /// it leaves no unread rowids between the sweep and the tail.
@@ -82,6 +92,9 @@ struct Cache {
     /// left its own pending flag set. A tail keeps that flag set until the
     /// next sweep completes.
     sweep_unread: bool,
+    /// The last completed sweep lost a row it had listed (`Page::lost_rows`).
+    /// Unlike a row that changed in place, the tail can't look it up.
+    sweep_lost_rows: bool,
     /// The start of the last completed sweep, even one that ended with calls
     /// in flight or saw rows change while it ran (see `Page::swept_from_ms`).
     /// Once a tail has looked those rows up again, it can publish this start
@@ -106,6 +119,11 @@ struct Cache {
     /// a sweep that starts afterwards can account for possible earlier reuse.
     unverified_shrink_at: Option<i64>,
     open: BTreeMap<String, TailPending>,
+    /// Calls without tokens that have been quiet for an hour, such as a step
+    /// whose tool still runs (see `Page::sleeping_rows`). They don't hold up
+    /// the multiplier's coverage, and only full ticks look them up. The list
+    /// needs no rowids to stay valid, so it survives `clear_tail`.
+    sleeping: BTreeMap<String, TailPending>,
     #[cfg(test)]
     last_vm_steps: u64,
 }
@@ -142,29 +160,27 @@ impl Cache {
         }
     }
 
-    /// Whether the store holds rows no read has reached yet.
-    ///
-    /// A completed sweep stores a verified mark, and every later sweep walks
-    /// the history below that mark again. That walk is routine, however many
-    /// pages it takes. Rows above the mark are new, unless the tail has already
-    /// read on from the mark to the end of the sweep's range.
-    ///
-    /// Without a mark no sweep is known to have finished. The stored cursor
-    /// and open-row floor cannot replace it: both are also written in the
-    /// middle of a sweep, so they look the same when later rows are unread.
-    /// Such a store counts as unread until its next completed sweep stores a
-    /// mark. This also covers a store last read by a version without marks.
-    fn has_unread_history(&self) -> bool {
-        let Some(sweep) = &self.full_progress else {
-            return self.tail_behind;
-        };
-        let Some(verified) = self.verified_rowid() else {
-            return true;
-        };
-        let end = sweep.sweeps_through_rowid();
-        let tail_read_on = self.tail_start.is_some_and(|start| start <= verified)
-            && self.tail.is_some_and(|tail| tail >= end);
-        self.tail_behind || (end > verified && !tail_read_on)
+    /// Whether the next drain would read on. An unfinished full pass does, even
+    /// if it only repeats known history: its pages are short, so a large store
+    /// has hundreds, and until the last one the multiplier's day stays open.
+    fn reads_on(&self) -> bool {
+        self.full_progress.is_some() || self.tail_behind
+    }
+
+    /// Whether the last completed pass left something that only the next one
+    /// finds or completes. Such a store is read hourly, whatever that costs.
+    fn pass_owed(&self) -> bool {
+        // Rowids between the mark and the tail's start were never read.
+        let gap_below_tail = self
+            .tail_start
+            .is_some_and(|start| start > self.verified_rowid().unwrap_or(0));
+        gap_below_tail
+            || self.cursor_held
+            || self.sweep_lost_rows
+            || self.unverified_shrink_at.is_some()
+            // The pass ended without proving what it had read.
+            || self.last_sweep_start.is_none()
+            || self.evicted_since(self.last_sweep_start)
     }
 
     fn evicted_since(&self, sweep_start: Option<i64>) -> bool {
@@ -188,6 +204,18 @@ pub(crate) struct Outcome {
     pub multiplier_unread: bool,
     #[cfg(test)]
     pub below_cursor_cost: OpenCodeScanCost,
+}
+
+impl Outcome {
+    /// Count what a tail read recorded before this full page.
+    fn add_tail(&mut self, tail: &Self) {
+        self.recorded += tail.recorded;
+        self.skipped_legacy += tail.skipped_legacy;
+        self.skipped_imported += tail.skipped_imported;
+        self.skipped_recorded += tail.skipped_recorded;
+        self.skipped_copies += tail.skipped_copies;
+        self.cost.add_assign_saturating(&tail.cost);
+    }
 }
 
 /// What a tail read says about the source's multiplier state. Only a
@@ -224,6 +252,8 @@ pub(crate) struct OpenCodeV2Source {
 pub(crate) struct SweepProbe {
     pub in_sweep: bool,
     pub last_full: Option<i64>,
+    /// Whether the next pass may not wait longer than an hour.
+    pub owed: bool,
     pub verified: Option<i64>,
     pub vm_steps: u64,
     /// Where the tail started and how far it has read, for failure messages.
@@ -263,7 +293,7 @@ impl OpenCodeV2Source {
 
     /// A reader of a store another module declared, at `database`, keeping
     /// its cursor at `home`. Its source drains it on full refresher ticks, and
-    /// between them while history is unread, but never in the fast lane. It
+    /// between them while it reads on, but never in the fast lane. It
     /// chooses between tail reads and full passes by the same rules as the
     /// user's store.
     pub(crate) fn declared(database: PathBuf, home: CursorHome) -> Self {
@@ -285,7 +315,8 @@ impl OpenCodeV2Source {
         self.cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .last_full = None;
+            .schedule
+            .require();
     }
 
     /// A newly settled session can now emit open rows already visited by an
@@ -293,14 +324,15 @@ impl OpenCodeV2Source {
     pub(crate) fn restart_full_pass(&self) {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.full_progress = None;
-        cache.last_full = None;
+        cache.schedule.abandon();
+        cache.schedule.require();
     }
 
     /// Whether, since the last `require_full_pass`, a full pass has reached
     /// the store's high water or a read found no OpenCode 2 layout at all.
     pub(crate) fn full_pass_reached_high_water(&self) -> bool {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        !cache.marker_present || (!cache.backlog && cache.last_full.is_some())
+        !cache.marker_present || (!cache.backlog && cache.schedule.is_complete())
     }
 
     pub(crate) fn payer_waiting(&self) -> usize {
@@ -313,7 +345,8 @@ impl OpenCodeV2Source {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         SweepProbe {
             in_sweep: cache.backlog,
-            last_full: cache.last_full,
+            last_full: cache.schedule.completed_at(),
+            owed: cache.pass_owed(),
             verified: cache.verified_rowid(),
             vm_steps: cache.last_vm_steps,
             tail: cache.tail_start.zip(cache.tail),
@@ -368,6 +401,13 @@ impl OpenCodeV2Source {
     }
 
     /// One full-tick drain of a declared store, read with `options`.
+    ///
+    /// A page of a full pass doesn't read new rows, and the fast lane, which
+    /// does so for the user's store, never opens a declared one. So while a pass
+    /// repeats known history, each of its pages follows a tail read; otherwise
+    /// new calls would wait until the pass ends. Like in the fast lane, the tail
+    /// leaves the cursor, floor and mark alone. The page still says what the
+    /// drain has proved.
     pub(crate) fn drain_declared(
         &self,
         state: &SharedState,
@@ -376,14 +416,22 @@ impl OpenCodeV2Source {
         options: ReadOptions<'_>,
         imported_through_seq: &dyn Fn(&str) -> Option<u64>,
     ) -> Result<Outcome, SourceDrainError> {
-        self.drain_with_options(
-            state,
-            now,
-            stop,
-            DrainMode::Full,
-            options,
-            imported_through_seq,
-        )
+        let drain =
+            |mode| self.drain_with_options(state, now, stop, mode, options, imported_through_seq);
+        let repeating = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.backlog && cache.verified.is_some()
+        };
+        let tail = if repeating {
+            Some(drain(DrainMode::Fast)?)
+        } else {
+            None
+        };
+        let mut outcome = drain(DrainMode::Full)?;
+        if let Some(tail) = tail {
+            outcome.add_tail(&tail);
+        }
+        Ok(outcome)
     }
 
     fn drain_in_lane(
@@ -461,6 +509,7 @@ impl OpenCodeV2Source {
         if replaced {
             cache.clear_tail();
             cache.full_progress = None;
+            cache.schedule.abandon();
             cache.verified = None;
             cache.completed_sweep_started_at_ms = None;
             cache.last_sweep_start = None;
@@ -472,9 +521,7 @@ impl OpenCodeV2Source {
             && (replaced
                 || cache.front_unverified
                 || cache.backlog
-                || cache
-                    .last_full
-                    .is_none_or(|last| now < last || now.saturating_sub(last) >= FULL_INTERVAL));
+                || cache.schedule.due(now, FULL_INTERVAL, cache.pass_owed()));
         let mut fallback_tail = None;
         // Finality belongs to a session in a shared store, not to the server:
         // another session may still be streaming while a done one is erased.
@@ -512,6 +559,10 @@ impl OpenCodeV2Source {
                     }),
                     progress,
                     limit: page_limit(),
+                    time_limit: Some(TimeLimit {
+                        after: PAGE_TIME,
+                        clock: &read_clock,
+                    }),
                 },
                 SweepLineage {
                     same_file: position.is_some_and(|p| p.identity == DurableIdentity::Same),
@@ -525,7 +576,10 @@ impl OpenCodeV2Source {
             .map_err(read_error)
         };
         let page = if full {
-            full_page(replaced, cache.full_progress.as_ref())?
+            let began = read_clock();
+            let page = full_page(replaced, cache.full_progress.as_ref())?;
+            cache.schedule.page_read(now, read_clock() - began);
+            page
         } else {
             if cache.reader.is_none() {
                 let Some(reader) = TailReader::open(path, stop).map_err(read_error)? else {
@@ -534,6 +588,13 @@ impl OpenCodeV2Source {
                 };
                 cache.reader = Some(reader);
             }
+            let pending = if mode.is_full() && !cache.sleeping.is_empty() {
+                let mut pending = cache.sleeping.clone();
+                pending.extend(cache.open.iter().map(|(id, row)| (id.clone(), *row)));
+                std::borrow::Cow::Owned(pending)
+            } else {
+                std::borrow::Cow::Borrowed(&cache.open)
+            };
             let page = cache
                 .reader
                 .as_ref()
@@ -556,7 +617,7 @@ impl OpenCodeV2Source {
                         previous: &cache.tail_anchors,
                         recent: &cache.tail_recent,
                         verified: cache.verified.as_ref(),
-                        pending: &cache.open,
+                        pending: &pending,
                     },
                     now,
                     stop,
@@ -609,7 +670,10 @@ impl OpenCodeV2Source {
                     }
                     fallback_tail = Some(outcome);
                     full = true;
-                    full_page(false, None)?
+                    let began = read_clock();
+                    let page = full_page(false, None)?;
+                    cache.schedule.page_read(now, read_clock() - began);
+                    page
                 }
                 page => page,
             }
@@ -753,12 +817,14 @@ impl OpenCodeV2Source {
             cache.full_progress = page.continuation;
             cache.verified = page.verified_mark;
             cache.backlog = cache.full_progress.is_some();
+            cache.cursor_held = self.payer_waiting() > 0;
             if !cache.backlog {
-                cache.last_full = Some(now);
+                cache.schedule.complete(now, page.swept_from_ms);
                 cache.completed_sweep_started_at_ms = completed_sweep_started_at_ms;
                 // The same condition the page's own pending flag records.
                 cache.sweep_unread =
                     page.consumed < page.high_water || !page.reached_sweep_high_water;
+                cache.sweep_lost_rows = page.lost_rows;
                 cache.last_sweep_start = page.swept_from_ms;
             }
         } else {
@@ -768,7 +834,21 @@ impl OpenCodeV2Source {
             // The tail checked every pending message id even if the bounded
             // range did not reach its rowid. Only rows still open come back.
             cache.open.clear();
+            if mode.is_full() {
+                // The same goes for the sleeping calls.
+                cache.sleeping.clear();
+            }
         }
+        for row in page.sleeping_rows {
+            cache.sleeping.insert(
+                row.message_id,
+                TailPending {
+                    rowid: row.rowid,
+                    open: false,
+                },
+            );
+        }
+        drop_oldest(&mut cache.sleeping);
         for row in page.open_rows {
             cache.open.insert(
                 row.message_id,
@@ -788,13 +868,7 @@ impl OpenCodeV2Source {
         }
         // Evicted pending rows are rediscovered by the next full pass, even
         // below its durable cursor. They can never pin that cursor forever.
-        if cache.open.len() > OPEN_CAP {
-            let mut rows: Vec<_> = std::mem::take(&mut cache.open).into_iter().collect();
-            let drop = rows.len() - OPEN_CAP;
-            rows.select_nth_unstable_by(drop, |(left, a), (right, b)| {
-                (a.rowid, left).cmp(&(b.rowid, right))
-            });
-            cache.open.extend(rows.into_iter().skip(drop));
+        if drop_oldest(&mut cache.open) {
             cache.evicted_at = Some(now);
         }
         let mut outcome = outcome;
@@ -808,12 +882,7 @@ impl OpenCodeV2Source {
             Some(tail) => tail.pending,
         };
         if let Some(tail) = fallback_tail {
-            outcome.recorded += tail.recorded;
-            outcome.skipped_legacy += tail.skipped_legacy;
-            outcome.skipped_imported += tail.skipped_imported;
-            outcome.skipped_recorded += tail.skipped_recorded;
-            outcome.skipped_copies += tail.skipped_copies;
-            outcome.cost.add_assign_saturating(&tail.cost);
+            outcome.add_tail(&tail);
         }
         #[cfg(test)]
         {
@@ -841,7 +910,7 @@ impl HarnessSource for OpenCodeV2Source {
         self.cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .has_unread_history()
+            .reads_on()
     }
     fn drain_fast(
         &self,
@@ -869,6 +938,20 @@ impl HarnessSource for OpenCodeV2Source {
             "OpenCode 2 drain");
         Ok(None)
     }
+}
+
+/// Bound a list of calls by dropping its lowest rowids. Returns whether any
+/// was dropped.
+fn drop_oldest(calls: &mut BTreeMap<String, TailPending>) -> bool {
+    let Some(drop) = calls.len().checked_sub(OPEN_CAP).filter(|drop| *drop > 0) else {
+        return false;
+    };
+    let mut rows: Vec<_> = std::mem::take(calls).into_iter().collect();
+    rows.select_nth_unstable_by(drop, |(left, a), (right, b)| {
+        (a.rowid, left).cmp(&(b.rowid, right))
+    });
+    calls.extend(rows.into_iter().skip(drop));
+    true
 }
 
 fn read_error(error: OpenCodeReadError) -> SourceDrainError {
@@ -4089,6 +4172,7 @@ pub(crate) mod tests {
                         maintenance_through_rowid: None,
                         progress: progress.as_ref(),
                         limit: LIMIT,
+                        time_limit: None,
                     },
                     100,
                     &STOP,

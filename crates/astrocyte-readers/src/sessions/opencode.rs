@@ -306,6 +306,7 @@ mod tests {
                     maintenance_through_rowid: None,
                     progress,
                     limit: 1,
+                    time_limit: None,
                 },
                 SweepLineage {
                     check_remount: true,
@@ -417,6 +418,7 @@ mod tests {
                     maintenance_through_rowid: None,
                     progress,
                     limit: LIMIT,
+                    time_limit: None,
                 },
                 300,
                 &NEVER_STOP,
@@ -520,6 +522,7 @@ mod tests {
                     maintenance_through_rowid: None,
                     progress,
                     limit: 1,
+                    time_limit: None,
                 },
                 300,
                 &NEVER_STOP,

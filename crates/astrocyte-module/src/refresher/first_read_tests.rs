@@ -518,9 +518,10 @@ fn drain_v2(
     source.drain(state, at, &AtomicBool::new(false)).unwrap()
 }
 
-/// Which OpenCode 2 sweeps count as unread history.
+/// OpenCode 2 is drained between ticks until a sweep ends, whether it reads
+/// history for the first time or again, and while the tail is behind.
 #[test]
-fn only_sweeps_that_reach_new_rows_count_as_unread_history() {
+fn an_unfinished_sweep_and_a_tail_that_is_behind_read_on_between_ticks() {
     const HOUR: i64 = 60 * 60 * 1_000;
     let temp = tempfile::tempdir().unwrap();
     let state = test_state();
@@ -546,15 +547,10 @@ fn only_sweeps_that_reach_new_rows_count_as_unread_history() {
 
     // The next hourly sweep needs several pages for the same rows.
     now += HOUR;
-    let mut pages = 0;
     set_sweep_limits_for_tests(Some((500, 1_000)));
+    source.require_full_pass();
     drain_v2(&source, &state, now);
-    while !source.full_pass_reached_high_water() {
-        assert!(!source.has_unread_history(), "routine page {pages}");
-        drain_v2(&source, &state, now);
-        pages += 1;
-        assert!(pages < 100, "the routine sweep never finished");
-    }
+    let pages = finish(&source, now);
     set_sweep_limits_for_tests(None);
     assert!(pages > 3, "the sweep took only {pages} more pages");
 
@@ -566,18 +562,11 @@ fn only_sweeps_that_reach_new_rows_count_as_unread_history() {
     now += HOUR;
     drain_v2(&restarted, &state, now);
     assert!(restarted.sweep_probe().in_sweep);
-    assert!(restarted.has_unread_history(), "new rows beyond the mark");
     let stop = AtomicBool::new(false);
     for _ in 0..4 {
         restarted.drain_fast(&state, now, &stop).unwrap();
     }
-    assert!(!restarted.has_unread_history(), "the tail has read them");
-    for _ in 0..100 {
-        if restarted.full_pass_reached_high_water() {
-            break;
-        }
-        drain_v2(&restarted, &state, now);
-    }
+    finish(&restarted, now);
 
     // A tail that stops at its limit knows of rows it has not read.
     fill(&path, 2, ROWS + 3_000, 3_000);

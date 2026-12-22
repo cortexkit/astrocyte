@@ -190,8 +190,11 @@ pub(crate) trait HarnessSource: Send + Sync {
     /// The `source_runtime` key and the ledger's `producer`.
     fn source_key(&self) -> &'static str;
 
-    /// Recorded history this source knows of but has not read once. Routine
-    /// re-checks of history that was already read don't count.
+    /// Whether the refresher should also drain this source between full ticks,
+    /// because it knows of recorded history it has not read once. Routine
+    /// re-checks of history that was already read don't count, with one
+    /// exception: a full pass of OpenCode 2 counts until it ends, since its
+    /// pages are short and the multiplier's day waits for the last one.
     fn has_unread_history(&self) -> bool {
         false
     }

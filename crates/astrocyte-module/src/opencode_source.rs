@@ -1,6 +1,7 @@
 //! OpenCode's on-disk SQLite producer and ledger ingest mapping.
 
 use super::forked_copies::{log_skipped, OpenCodeCopies};
+use super::full_pass_schedule::{read_clock, FullPassSchedule};
 use super::harness_drain::DrainMode;
 use super::thalamus_payer_join::{self, Resolution, WaitQueue, WaitingCall};
 use std::collections::{BTreeMap, HashMap};
@@ -319,8 +320,9 @@ impl ReadOptions<'_> {
 /// numbers tune.
 #[derive(Debug, Clone, Copy)]
 struct OpenCodeCadence {
-    /// A full pass runs at least this often, on the drain's `recorded_at_ms`
-    /// clock. It bounds how late the tail's blind spots are caught.
+    /// The shortest time between two full passes, on the drain's
+    /// `recorded_at_ms` clock. `FullPassSchedule` waits longer where a pass is
+    /// costly. Together they bound how late the tail's blind spots are caught.
     full_pass_interval_ms: i64,
     /// An open row is re-read by rowid until it has gone this long without an
     /// update. OpenCode leaves rows open forever when its process dies
@@ -339,7 +341,8 @@ struct OpenCodeCadence {
 /// the whole 25 GB, 1.28 million-message store every tick cost about 0.7 s of
 /// CPU (release build) and 21.8 million SQLite VM steps, because
 /// `time_updated` has no index. A full pass every hour keeps that cost to
-/// about 0.02% of a core while bounding the tail's blind spots to an hour.
+/// about 0.02% of a core. That store was in the system's file cache; where a
+/// pass reads slowly, it runs less often.
 const PRODUCTION_CADENCE: OpenCodeCadence = OpenCodeCadence {
     full_pass_interval_ms: 60 * 60 * 1000,
     open_row_ttl_ms: 24 * 60 * 60 * 1000,
@@ -496,8 +499,16 @@ struct OpenCodeCache {
     /// The front-row fingerprint read in the last full pass's snapshot.
     /// `Some(None)` means that store's `message` table was empty.
     front_row_id: Option<Option<String>>,
-    /// When the last full pass that reached high water ran.
-    last_full_pass_ms: Option<i64>,
+    /// When full passes reach high water, and when the next one is due.
+    schedule: FullPassSchedule,
+    /// The last page of a full pass left the durable cursor where it was,
+    /// because calls were waiting for their billing records.
+    cursor_held: bool,
+    /// When a tail last started without knowing which older rows were open.
+    /// A pass that starts afterwards finds those finished by then.
+    seeded_at: Option<i64>,
+    /// When an open row was last dropped from `open_rows` to bound memory.
+    evicted_at: Option<i64>,
     /// The last full pass stopped at its page limit below high water.
     full_backlog: bool,
     /// A full pass has reached high water since the cursor last started over.
@@ -525,21 +536,33 @@ impl OpenCodeCache {
         now_ms: i64,
         cadence: &OpenCodeCadence,
     ) -> OpenCodePass {
-        let Some(last_full_pass_ms) = self.last_full_pass_ms else {
-            return OpenCodePass::Full;
-        };
         let replaced = self
             .signature
             .is_some_and(|previous| signature.replaces(&previous));
-        // A clock that went backwards also makes a full pass due, rather
-        // than postponing it until the clock passes the old time again.
-        let due = now_ms < last_full_pass_ms
-            || now_ms.saturating_sub(last_full_pass_ms) >= cadence.full_pass_interval_ms;
+        let due = self.schedule.due(
+            now_ms,
+            cadence.full_pass_interval_ms,
+            self.pass_owed(now_ms, cadence),
+        );
         if self.full_backlog || replaced || due {
             OpenCodePass::Full
         } else {
             OpenCodePass::Tail
         }
+    }
+
+    /// Whether only the next full pass finds or completes something the last
+    /// one left. Such a store is read hourly, whatever that costs.
+    fn pass_owed(&self, now_ms: i64, cadence: &OpenCodeCadence) -> bool {
+        self.cursor_held
+            || self
+                .seeded_at
+                .is_some_and(|seeded| self.schedule.last_started_at() <= Some(seeded))
+            // Nothing reads a dropped row again until it changes, so a pass
+            // doesn't settle it. A tail would have watched it this long.
+            || self
+                .evicted_at
+                .is_some_and(|at| now_ms.saturating_sub(at) <= cadence.open_row_ttl_ms)
     }
 
     /// Whether a tail read shows its rowid position no longer describes the
@@ -597,7 +620,7 @@ impl OpenCodeCache {
         self.front_row_id = Some(front_row_id);
         self.full_backlog = consumed_ordinal < high_water_ordinal;
         if !self.full_backlog {
-            self.last_full_pass_ms = Some(now_ms);
+            self.schedule.complete(now_ms, None);
             self.read_through = true;
             self.row_list = None;
         }
@@ -613,6 +636,9 @@ impl OpenCodeCache {
         cadence: &OpenCodeCadence,
     ) {
         self.signature = Some(signature);
+        if self.tail_after_rowid.is_none() && page.start_rowid > 0 {
+            self.seeded_at = Some(now_ms);
+        }
         self.tail_after_rowid = Some(page.scanned_through_rowid);
         self.tail_behind = page.scanned_through_rowid < page.max_rowid;
         for rowid in reread {
@@ -626,6 +652,7 @@ impl OpenCodeCache {
         });
         while self.open_rows.len() > cadence.open_row_cap {
             self.open_rows.pop_first();
+            self.evicted_at = Some(now_ms);
         }
     }
 }
@@ -641,8 +668,9 @@ impl OpenCodeCache {
 ///   large the table is.
 /// - Full: the page read from the durable `time_updated` cursor, unchanged.
 ///   It runs on the first drain in a process, while it has a backlog, when
-///   the file's inode changed or it shrank, and at least every
-///   `full_pass_interval_ms`. It also runs in place of a tail read, in the
+///   the file's inode changed or it shrank, and when `FullPassSchedule` says
+///   that one is due: hourly in a store that is read quickly, and at least
+///   once a UTC day in any other. It also runs in place of a tail read, in the
 ///   same tick, when that read finds a different row at the smallest rowid
 ///   than the last full pass did (a replaced or front-pruned store) or finds
 ///   rowids going backwards; the tail's rows are then dropped uncommitted.
@@ -765,7 +793,8 @@ impl OpenCodeSource {
         self.cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .last_full_pass_ms = None;
+            .schedule
+            .require();
     }
 
     /// Whether a full pass has reached the store's high water since the last
@@ -774,8 +803,8 @@ impl OpenCodeSource {
         self.cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .last_full_pass_ms
-            .is_some()
+            .schedule
+            .is_complete()
     }
 
     pub(crate) fn payer_waiting(&self) -> usize {
@@ -1143,6 +1172,7 @@ impl OpenCodeSource {
             .is_none_or(|previous| signature.replaces(&previous))
         {
             cache.row_list = None;
+            cache.schedule.abandon();
         }
         let cursor = stored.as_ref().map(|position| &position.cursor);
         let check_remount = stored
@@ -1150,6 +1180,7 @@ impl OpenCodeSource {
             .is_some_and(|position| position.identity == DurableIdentity::DeviceChanged);
         #[cfg(test)]
         let read_started = std::time::Instant::now();
+        let began = read_clock();
         let read = self.read_page(
             root,
             cursor,
@@ -1159,6 +1190,7 @@ impl OpenCodeSource {
             &mut cache.row_list,
             stop,
         );
+        let reading = read_clock() - began;
         #[cfg(test)]
         let read_time = read_started.elapsed();
         let page = match read {
@@ -1173,6 +1205,7 @@ impl OpenCodeSource {
                 return Err(read_error(error));
             }
         };
+        cache.schedule.page_read(recorded_at_ms, reading);
         let front_row_id = page.front_row_id.clone();
         let mut set_aside: Vec<_> = page
             .set_aside
@@ -1211,7 +1244,8 @@ impl OpenCodeSource {
         }) {
             cache.read_through = false;
         }
-        cache.reads_on = self.payer_waiting() == 0;
+        cache.cursor_held = self.payer_waiting() > 0;
+        cache.reads_on = !cache.cursor_held;
         cache.after_full_pass(
             signature,
             front_row_id,
@@ -1911,9 +1945,11 @@ mod tests {
             identity: None,
             db_len: 4096,
         };
+        let mut schedule = FullPassSchedule::default();
+        schedule.complete(0, None);
         let cache = OpenCodeCache {
             signature: Some(signature),
-            last_full_pass_ms: Some(0),
+            schedule,
             ..OpenCodeCache::default()
         };
         assert_eq!(
@@ -3203,6 +3239,62 @@ mod tests {
             ledger_count(&state, "SELECT COUNT(*) FROM rejected_delivery"),
             0
         );
+    }
+
+    /// A pass that takes minutes to read runs again after hours, or when the UTC
+    /// day changes. The first one after a tail started without knowing which
+    /// older calls were in flight still comes after an hour.
+    #[test]
+    fn a_costly_full_pass_runs_less_often_once_nothing_is_owed() {
+        use crate::refresher::full_pass_schedule::test_clock;
+        const HOUR: i64 = 60 * 60 * 1_000;
+        const MIDNIGHT: i64 = 1_000 * 24 * HOUR;
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("opencode.db");
+        let connection = create_database(&path);
+        for call in 0..3 {
+            let id = format!("msg-{call}");
+            write_lifecycle(&connection, &id, 20 + call, Lifecycle::Completed);
+        }
+        let state = test_state();
+        let source = OpenCodeSource::with_cadence(
+            OpenCodeRoot::Path(path),
+            OpenCodeCadence {
+                seed_rows: 1,
+                ..PRODUCTION_CADENCE
+            },
+        );
+        test_clock::set_step(std::time::Duration::from_secs(90));
+        let mut passes = Vec::new();
+        for hour in 0..=16 {
+            for minute in [0, 1] {
+                let now = MIDNIGHT + hour * HOUR + minute * 60_000;
+                let drained = source.drain(&state, now, &NEVER_STOP).unwrap();
+                if drained.pass == Some(OpenCodePass::Full) {
+                    passes.push((hour, minute));
+                }
+            }
+        }
+        test_clock::set_step(std::time::Duration::ZERO);
+        // 200 times 90 seconds are five hours.
+        assert_eq!(passes, [(0, 0), (1, 0), (6, 0), (11, 0), (16, 0)]);
+    }
+
+    #[test]
+    fn an_evicted_open_row_keeps_the_pass_hourly_as_long_as_a_tail_would_watch_it() {
+        let ttl = PRODUCTION_CADENCE.open_row_ttl_ms;
+        let cache = OpenCodeCache {
+            evicted_at: Some(1_000),
+            ..OpenCodeCache::default()
+        };
+        assert!(cache.pass_owed(1_000 + ttl, &PRODUCTION_CADENCE));
+        assert!(!cache.pass_owed(1_001 + ttl, &PRODUCTION_CADENCE));
+        let cache = OpenCodeCache {
+            cursor_held: true,
+            ..OpenCodeCache::default()
+        };
+        assert!(cache.pass_owed(0, &PRODUCTION_CADENCE));
+        assert!(!OpenCodeCache::default().pass_owed(0, &PRODUCTION_CADENCE));
     }
 
     /// An ordinary new turn reaches the ledger on the very next tick through

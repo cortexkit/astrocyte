@@ -23,6 +23,12 @@
 // per-drain instruction budget and the page limit are shrunk, so a store of a
 // few thousand rows needs as many windows as a large real one.
 //
+// Two seeds in five also draw what each full pass costs to read, from nothing
+// to hours of the interval that follows it. Costly passes end their pages by
+// time, continue between ticks as the refresher lets them, and are followed by
+// long intervals in which the same edits, deletions and restarts go on. A
+// second generator draws the costs, so the other seeds keep their histories.
+//
 // After every step the checker asserts:
 // (a) every finished call is recorded within a bounded number of maintenance
 //     drains, and never twice;
@@ -35,7 +41,13 @@
 //     of drains plus the drains its new or changed rows need;
 // (d) each drain's SQLite work stays within the configured budget.
 // (e) after a sweep has covered a day, later-starting in-flight calls do not
-//     keep that day blocked past a bounded number of maintenance drains.
+//     keep that day blocked past a bounded number of maintenance drains;
+// (f) no interval between sweeps outlasts the UTC day the last one started in,
+//     and it is at most an hour while the reader says that it owes a sweep;
+// (g) between sweeps, a tail that has read through the newest row and owes no
+//     sweep has recorded every finished call, except the untracked changes of
+//     (b). So a longer interval delays no call that the tail can see;
+// (h) at the end of the history, every finished call is recorded.
 //
 // A failure names the seed. `ASTROCYTE_V2_ORACLE_SEEDS=first..end` replaces
 // the default seed range. The default is kept small because the suite runs on
@@ -51,6 +63,7 @@ const DEFAULT_SEEDS: std::ops::Range<u64> = if cfg!(windows) { 0..4 } else { 0..
 
 mod oracle {
     use super::*;
+    use crate::refresher::full_pass_schedule::test_clock;
     use crate::refresher::harness_drain::HarnessSource;
     use crate::refresher::opencode_thalamus_source::OpenCodeThalamusSource;
     use rusqlite::OptionalExtension;
@@ -71,6 +84,19 @@ mod oracle {
     /// A drain may finish the window it started past the budget, then read
     /// one page of rows.
     const DRAIN_OVERSHOOT: u64 = 25_000;
+    const DAY: i64 = 24 * FULL_INTERVAL;
+    /// Drains between two ticks while a pass goes on.
+    const DRAINS_BETWEEN_TICKS: u64 = 48;
+    /// How far the clock advances, and at every how many looks at it. A page
+    /// looks before each window. Every step but the first ends the page, after
+    /// one window or after a few, and a sweep's steps add up to an interval of
+    /// about an hour, several hours or more than a day.
+    const READING_STEPS: [(Duration, u32); 4] = [
+        (Duration::ZERO, 1),
+        (Duration::from_millis(600), 1),
+        (Duration::from_millis(1_500), 10),
+        (Duration::from_secs(60), 10),
+    ];
     /// One tail page plus point lookups for open rows.
     const TAIL_STEPS_PER_ROW: u64 = 400;
 
@@ -112,11 +138,22 @@ mod oracle {
         /// Set while the call is covered by the between-sweep policy: the
         /// time of the in-place change the module could not track.
         exempt_since: Option<i64>,
+        /// The call was quiet for an hour before it finished, without tokens.
+        /// The gate had stopped waiting for it.
+        slept: bool,
     }
 
     struct OpenCall {
         id: String,
         created_at: i64,
+        /// OpenCode has stored no tokens for it yet.
+        without_tokens: bool,
+    }
+
+    impl OpenCall {
+        fn sleeps(&self, now: i64) -> bool {
+            self.without_tokens && now - self.created_at >= QUIET_WINDOW
+        }
     }
 
     struct Sweep {
@@ -125,6 +162,8 @@ mod oracle {
         mark: Option<i64>,
         lower: i64,
         assistants_above_floor: i64,
+        /// Whether time may have ended its pages, so that each reads one window.
+        costly: bool,
     }
 
     struct World {
@@ -147,6 +186,12 @@ mod oracle {
         /// Whether a new call starts before every maintenance drain while
         /// the call from the preceding tick finishes.
         streaming: bool,
+        /// Draws what each sweep costs, in seeds whose sweeps cost anything.
+        costs: Option<Rng>,
+        /// Whether each finished call's payer record arrives at once. While a
+        /// call waits for one, a sweep can't store its cursor and the next one
+        /// is owed, so a declared store has long intervals only in these seeds.
+        prompt_payers: bool,
         /// The start of the last completed sweep and the mark it stored.
         last_sweep: Option<(i64, i64)>,
         /// The drain since which that sweep's start has been covered.
@@ -198,6 +243,16 @@ mod oracle {
         pub second_shrinks_with_same_poll_append: usize,
         /// Successful checks of (e) with the streaming call still open.
         pub stream_publish_checks: u64,
+        /// Drains without a sweep more than an hour after the last one.
+        pub drains_in_long_intervals: usize,
+        /// The longest time from the end of a sweep to a drain without one.
+        pub longest_interval_ms: i64,
+        /// Drains that ran between ticks to continue a sweep.
+        pub continued_drains: usize,
+        /// Calls that finished after they had been quiet for an hour.
+        pub slept: usize,
+        /// Successful checks of (g).
+        pub tail_checks: usize,
     }
 
     fn payload(created: i64, completed: Option<i64>) -> String {
@@ -266,6 +321,8 @@ mod oracle {
                 disturbed_at: T0,
                 late_rows: false,
                 streaming: false,
+                costs: None,
+                prompt_payers: false,
                 last_sweep: None,
                 covered_since: None,
                 step: 0,
@@ -283,6 +340,10 @@ mod oracle {
             // existing named seeds retain their original writes and drains.
             world.late_rows = seed % 3 == 2;
             world.streaming = seed % 6 == 1;
+            if matches!(seed % 5, 0 | 3) {
+                world.costs = Some(Rng(!seed));
+                world.prompt_payers = lane == Lane::Declared && seed % 2 == 0;
+            }
             world.stats.late_row_seeds = usize::from(world.late_rows);
             world
         }
@@ -358,6 +419,7 @@ mod oracle {
                             completed_at: at,
                             since_drain: 0,
                             exempt_since: None,
+                            slept: false,
                         },
                     );
                 } else {
@@ -472,11 +534,11 @@ mod oracle {
             let finished = self
                 .calls
                 .iter()
-                .filter(|(_, call)| call.exempt_since.is_none())
+                .filter(|(_, call)| call.exempt_since.is_none() && !call.slept)
                 .map(|(id, call)| (id, call.created_at));
             let open = self
                 .open_calls()
-                .filter(|call| !self.moved_open.contains_key(&call.id))
+                .filter(|call| !self.moved_open.contains_key(&call.id) && !call.sleeps(self.now))
                 .map(|call| (&call.id, call.created_at));
             for (id, created) in finished.chain(open) {
                 if !ledger.contains(id) && self.gate_passes(created + 1) {
@@ -514,7 +576,7 @@ mod oracle {
         }
 
         /// (a): a sweep that started after a call finished has read it. Sweeps
-        /// start at least hourly and each is bounded, so this bounds the wait.
+        /// start at least daily and each is bounded, so this bounds the wait.
         fn check_records(&mut self, sweep_started_at: i64) {
             let ledger = self.ledger();
             // A declared store holds a call that has no payer record yet for
@@ -572,6 +634,9 @@ mod oracle {
         }
 
         fn finish(&mut self, id: String, created_at: i64, exempt: bool) {
+            if self.prompt_payers {
+                self.record_payer(&id);
+            }
             let exempt_since = (exempt || self.moved_open.contains_key(&id)).then_some(self.now);
             self.calls.insert(
                 id,
@@ -580,6 +645,7 @@ mod oracle {
                     completed_at: self.now,
                     since_drain: self.drains,
                     exempt_since,
+                    slept: false,
                 },
             );
         }
@@ -589,13 +655,17 @@ mod oracle {
                 .writer
                 .execute(
                     "UPDATE session_message SET time_updated=?1,
-                     data=json_set(data,'$.time.completed',?1) WHERE id=?2",
+                     data=json_set(data,'$.time.completed',?1,
+                                   '$.tokens',json('{\"input\":10,\"output\":1}')) WHERE id=?2",
                     params![self.now, call.id],
                 )
                 .unwrap();
             assert_eq!(changed, 1);
             self.trace(|| format!("complete {} in place", call.id));
-            self.finish(call.id, call.created_at, false);
+            let slept = call.sleeps(self.now);
+            self.finish(call.id.clone(), call.created_at, false);
+            self.calls.get_mut(&call.id).unwrap().slept = slept;
+            self.stats.slept += usize::from(slept);
         }
 
         fn record_payer(&self, step: &str) {
@@ -645,10 +715,19 @@ mod oracle {
                     self.writer.execute_batch("COMMIT").unwrap();
                 }
                 30..=49 => {
-                    let id = self.insert("assistant", now, &payload(now, None));
+                    // In costly seeds, calls store their tokens only when they
+                    // finish, and many take longer than the quiet hour.
+                    let without_tokens = self.costs.is_some();
+                    let mut data = payload(now, None);
+                    if without_tokens {
+                        data = data.replace(r#""tokens":{"input":10,"output":1}"#, r#""tokens":null"#);
+                        assert!(data.contains(r#""tokens":null"#));
+                    }
+                    let id = self.insert("assistant", now, &data);
                     self.open.push(OpenCall {
                         id,
                         created_at: now,
+                        without_tokens,
                     });
                 }
                 50..=61 => {
@@ -882,6 +961,7 @@ mod oracle {
                     self.open.push(OpenCall {
                         id: id.clone(),
                         created_at: self.now,
+                        without_tokens: false,
                     });
                     open = Some((id, rowid));
                 } else {
@@ -1147,6 +1227,7 @@ mod oracle {
             self.open.push(OpenCall {
                 id: id.clone(),
                 created_at,
+                without_tokens: false,
             });
             assert_eq!(self.tail_only().open, 1);
 
@@ -1302,7 +1383,112 @@ mod oracle {
             self.check_gate(&self.ledger());
         }
 
+        /// Draw the cost of the sweep that the next drain may start. The proof
+        /// that a day becomes covered under streaming writes allows few ticks,
+        /// so sweeps cost nothing until then.
+        fn draw_cost(&mut self) {
+            if self.sweep.is_some() || (self.streaming && self.step < STREAM_PROOF_TICKS) {
+                return;
+            }
+            if let Some(costs) = &mut self.costs {
+                let step = usize::try_from(costs.below(READING_STEPS.len() as u64)).unwrap();
+                let (step, every) = READING_STEPS[step];
+                test_clock::set_step_every(step, every);
+            }
+        }
+
+        /// The refresher continues an unfinished sweep between its ticks, as
+        /// often as the rests after each page allow.
+        fn between_ticks(&mut self) {
+            let Some(costs) = &mut self.costs else {
+                return;
+            };
+            for _ in 0..costs.below(DRAINS_BETWEEN_TICKS) {
+                let reads_on = match &self.reader {
+                    Reader::User(source) => source.has_unread_history(),
+                    Reader::Declared(source) => source.has_unread_history(),
+                };
+                if !reads_on {
+                    return;
+                }
+                self.now += 1_000;
+                self.maintenance();
+                self.stats.continued_drains += 1;
+            }
+        }
+
+        /// (f) and (g), after a drain.
+        fn check_interval(
+            &mut self,
+            before: Option<SweepProbe>,
+            after: SweepProbe,
+            ledger: &HashSet<String>,
+        ) {
+            let Some(before) = before else { return };
+            if before.in_sweep || after.in_sweep || before.last_full != after.last_full {
+                return;
+            }
+            // This drain was a tail read.
+            let Some(ended) = after.last_full else {
+                return;
+            };
+            let waited = self.now - ended;
+            self.stats.longest_interval_ms = self.stats.longest_interval_ms.max(waited);
+            self.stats.drains_in_long_intervals += usize::from(waited >= FULL_INTERVAL);
+            if before.owed && waited >= FULL_INTERVAL {
+                self.fail("(f) an owed sweep did not start within the hour");
+            }
+            if let Some((started, _)) = self.last_sweep {
+                if started.div_euclid(DAY) != self.now.div_euclid(DAY) {
+                    self.fail(&format!(
+                        "(f) no sweep has started today; the last one started at {started}"
+                    ));
+                }
+            }
+            let max = self.store_count("SELECT COALESCE(MAX(rowid),0) FROM session_message", []);
+            if after.owed || after.waiting > 0 || after.tail.is_none_or(|(_, end)| end < max) {
+                return;
+            }
+            if let Some((id, call)) = self
+                .calls
+                .iter()
+                .find(|(id, call)| call.exempt_since.is_none() && !ledger.contains(*id))
+            {
+                self.fail(&format!(
+                    "(g) {id} finished at {} and the tail has not recorded it, but no sweep \
+                     is owed; probe {after:?}",
+                    call.completed_at
+                ));
+            }
+            self.stats.tail_checks += 1;
+        }
+
+        /// (h): once every wait has run out, the next sweep leaves no call
+        /// behind, whatever the history did.
+        fn check_all_recorded(&mut self) {
+            self.now += DAY + crate::refresher::thalamus_payer_join::PAYER_WAIT_MS;
+            let sweeps = self.stats.completed_sweeps;
+            // A running sweep ends first; the one that counts starts after it.
+            for _ in 0..4 * self.store_count("SELECT MAX(rowid) FROM session_message", []) {
+                self.maintenance();
+                if self.stats.completed_sweeps >= sweeps + 2 {
+                    break;
+                }
+                if self.sweep.is_none() {
+                    self.now += DAY;
+                }
+            }
+            // A restart begins the wait for a payer record again.
+            self.now += crate::refresher::thalamus_payer_join::PAYER_WAIT_MS;
+            self.maintenance();
+            let ledger = self.ledger();
+            if let Some(id) = self.calls.keys().find(|id| !ledger.contains(*id)) {
+                self.fail(&format!("(h) {id} was never recorded; probe {:?}", self.probe()));
+            }
+        }
+
         fn maintenance(&mut self) {
+            self.draw_cost();
             let before = self.probe();
             let (lower, floor) = self.cursor();
             let stored_mark = self.stored_mark();
@@ -1356,6 +1542,7 @@ mod oracle {
                     },
                     lower,
                     assistants_above_floor,
+                    costly: test_clock::step() > Duration::ZERO,
                 });
             }
             if !after.in_sweep {
@@ -1365,6 +1552,7 @@ mod oracle {
             }
             let ledger = self.ledger();
             self.check_gate(&ledger);
+            self.check_interval(before, after, &ledger);
             self.check_publish(&ledger);
         }
 
@@ -1447,7 +1635,7 @@ mod oracle {
             if drains > unmarked_bound {
                 self.fail(&format!("a sweep took {drains} drains over {max} rowids"));
             }
-            let Some(mark) = sweep.mark else {
+            let Some(mark) = sweep.mark.filter(|_| !sweep.costly) else {
                 return;
             };
             let changed = self.store_count(
@@ -1522,10 +1710,15 @@ mod oracle {
                         // crossing call appears after that sweep but began in-day.
                         let created_at = if crossing { T0 - 180_000 } else { self.now };
                         let id = self.insert("assistant", self.now, &payload(created_at, None));
-                        self.stream_open = Some(OpenCall { id, created_at });
+                        self.stream_open = Some(OpenCall {
+                            id,
+                            created_at,
+                            without_tokens: false,
+                        });
                     }
                 }
                 self.maintenance();
+                self.between_ticks();
                 if crossing && step == 0 && self.gate_passes(T0) {
                     self.fail("(b) the day opened with its cross-interval call still unread");
                 }
@@ -1536,6 +1729,7 @@ mod oracle {
                     self.fail("(e) no day became covered during the uninterrupted stream");
                 }
             }
+            self.check_all_recorded();
             self.stats
         }
     }
@@ -1544,6 +1738,7 @@ mod oracle {
         opencode_v2::set_sweep_limits_for_tests(Some((WINDOW, VM_BUDGET)));
         set_page_limits_for_tests(Some((PAGE, SEED_ROWS)));
         let mut stats = World::new(lane, seed).run();
+        test_clock::set_step(Duration::ZERO);
         if seed.is_multiple_of(8) {
             // Keep the random histories (including named failing seeds)
             // independent of the forced tail interleaving.
@@ -1562,6 +1757,7 @@ mod oracle {
         }
         opencode_v2::set_sweep_limits_for_tests(None);
         set_page_limits_for_tests(None);
+        test_clock::set_step(Duration::ZERO);
         stats
     }
 
@@ -1607,8 +1803,17 @@ mod oracle {
             total.second_shrinks_with_same_poll_append +=
                 stats.second_shrinks_with_same_poll_append;
             total.stream_publish_checks += stats.stream_publish_checks;
+            total.drains_in_long_intervals += stats.drains_in_long_intervals;
+            total.longest_interval_ms = total.longest_interval_ms.max(stats.longest_interval_ms);
+            total.continued_drains += stats.continued_drains;
+            total.slept += stats.slept;
+            total.tail_checks += stats.tail_checks;
         }
         eprintln!("OpenCode 2 oracle, {lane:?} lane: {count} seeds passed, {total:?}");
+        // Without long intervals this test would prove nothing about them.
+        assert!(count < 5 || total.drains_in_long_intervals > 0, "{total:?}");
+        assert!(count < 5 || total.continued_drains > 0, "{total:?}");
+        assert!(count < 5 || total.slept > 0, "{total:?}");
     }
 }
 

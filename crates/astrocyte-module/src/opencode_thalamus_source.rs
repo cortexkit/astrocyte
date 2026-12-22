@@ -176,7 +176,8 @@ struct Cache {
     entries: Vec<Entry>,
     /// Readers by canonical folder path.
     folders: HashMap<PathBuf, Folder>,
-    /// The last pass read a store that holds more unread history. A store it
+    /// The last pass read a store that has more to read: unread history or the
+    /// rest of a full pass (`HarnessSource::has_unread_history`). A store it
     /// could not read, or no longer found, waits for the next full tick.
     unread_history: bool,
     warned: HashSet<String>,
