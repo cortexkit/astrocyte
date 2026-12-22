@@ -235,6 +235,7 @@ fn a_stop_during_a_piece_ends_the_loop_and_leaves_health_alone() {
     );
     let order: Vec<_> = drains.lock().unwrap().iter().map(|read| read.0).collect();
     assert_eq!(order, ["gemini", "goose", "gemini"]);
+    assert!(clock.ms() < 30 * SECOND, "the stop came in a piece");
     assert_eq!(state.producer_degraded_reason("gemini"), None);
 }
 
