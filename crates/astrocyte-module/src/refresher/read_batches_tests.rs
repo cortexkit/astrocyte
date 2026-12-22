@@ -703,6 +703,17 @@ fn batches_match_whole_passes(kind: Kind) {
     let mut seen = Interruptions::default();
     let mut quarantined = 0;
     let mut set_aside = 0;
+    // Pi remembers a call's first copy in this process. A restart forgets it, and
+    // then the best copy on disk is the one that equal contradictions are measured
+    // against. That can be another copy than before if a file was unreadable or
+    // came later. So a pass that restarts midway is only comparable with one that
+    // started with an empty memory too.
+    let forget = |whole: &mut Box<dyn HarnessSource>, batched: &mut Interrupted, phase: i64| {
+        if kind == Kind::Pi && phase > 0 && batched.may_restart {
+            *whole = kind.open(batched.root, BatchLimits::UNLIMITED);
+            batched.restart();
+        }
+    };
     for seed in seeds() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -730,17 +741,8 @@ fn batches_match_whole_passes(kind: Kind) {
                 for _ in 0..scenario.random.below(4) {
                     scenario.add_file();
                 }
-                // Pi remembers a call's first copy in this process. A restart
-                // forgets it, and then the best copy on disk is the one that
-                // equal contradictions are measured against. So a pass over
-                // changed files that restarts midway is only comparable with
-                // one that started with an empty memory too.
                 if kind == Kind::Pi {
                     batched.may_restart = scenario.random.chance(50);
-                    if batched.may_restart {
-                        whole = kind.open(root, BatchLimits::UNLIMITED);
-                        batched.restart();
-                    }
                 }
             }
             #[cfg(unix)]
@@ -753,6 +755,7 @@ fn batches_match_whole_passes(kind: Kind) {
                     for &index in &unreadable {
                         scenario.set_readable(index, false);
                     }
+                    forget(&mut whole, &mut batched, phase);
                     let reason = whole.drain_for_health(&whole_state, now, &never).unwrap();
                     // Gemini doesn't report a JSON document it can't open.
                     assert!(reason.is_some() || kind == Kind::Gemini, "{kind:?}");
@@ -764,6 +767,7 @@ fn batches_match_whole_passes(kind: Kind) {
                 }
             }
             for later in [1, 2] {
+                forget(&mut whole, &mut batched, phase);
                 whole
                     .drain_for_health(&whole_state, now + later, &never)
                     .unwrap();
