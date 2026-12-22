@@ -18,8 +18,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 - **One bad record never stops a source.** It is set aside as evidence with its
   location and reason, and reading continues.
 - **No peer blocks startup or ends the process.** Work that needs a peer waits.
-- **Cost follows new work.** Readers tail what changed; whole-history
-  checks run daily.
+- **Cost follows new work.** Readers tail changes; whole-history checks run daily.
 
 ## Terms
 
