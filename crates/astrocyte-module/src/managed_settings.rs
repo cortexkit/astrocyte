@@ -247,9 +247,10 @@ fn period_limits(title: &str, absent_is_loosest: bool) -> Value {
 
 fn schema() -> &'static Schema {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
-    // The local reviewer validates user values; only the daemon interprets x-ck-fleet.
+    // With the fleet marks: a value for all computers is valid only at a marked
+    // setting, and a review contains such values.
     SCHEMA.get_or_init(|| {
-        Schema::new(document(false)).expect("Spending Tracker settings schema is valid")
+        Schema::new(document(FLEET_MARKS)).expect("Spending Tracker settings schema is valid")
     })
 }
 
@@ -296,18 +297,23 @@ fn review_fields(
         let Some(bytes) = snapshot.bytes else {
             continue;
         };
-        if snapshot.layer.known_layer() != Some(Layer::User) {
+        // The daemon sends the settings for all computers along with this
+        // computer's own whenever such a value exists.
+        let Some(layer @ (Layer::Fleet | Layer::User)) = snapshot.layer.known_layer() else {
             return Err(ConfigReviewRefusal::new(
                 "layer_forbidden",
                 vec![],
-                vec!["Spending Tracker only accepts settings in the user layer".into()],
+                vec![
+                    "Spending Tracker only accepts settings for this computer or for all computers"
+                        .into(),
+                ],
             ));
-        }
+        };
         // Check the original settings document: a JSON object in memory has
         // already discarded duplicates. The typed decode also checks fields together.
         let (document, _) =
             config::decode_document(&bytes).map_err(|error| decode_refusal(&error))?;
-        layers.push(LayerValue::new(Layer::User, document));
+        layers.push(LayerValue::new(layer, document));
     }
     let tuple = schema()
         .review_tuple(&layers, &ValidationContext::new(module_id, None))
@@ -351,14 +357,18 @@ fn review_fields(
 }
 
 fn source(sources: &BTreeMap<String, Layer>, path: &str) -> Layer {
-    // A user-layer child makes the whole group a user edit, even if other
-    // children still have defaults.
+    // The children of a group can come from different layers. The group takes
+    // the strongest one, so a single own value makes it this computer's own,
+    // even if the other children have defaults.
     let prefix = format!("{path}/");
-    sources
-        .iter()
-        .find_map(|(key, layer)| {
-            (key.starts_with(&prefix) && *layer == Layer::User).then_some(*layer)
-        })
+    let child = |wanted: Layer| {
+        sources
+            .iter()
+            .any(|(key, layer)| key.starts_with(&prefix) && *layer == wanted)
+            .then_some(wanted)
+    };
+    child(Layer::User)
+        .or_else(|| child(Layer::Fleet))
         .or_else(|| sources.get(path).copied())
         .or_else(|| {
             path.rsplit_once('/')

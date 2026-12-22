@@ -229,6 +229,80 @@ async fn managed_config_spend_limits_review_reports_a_live_user_change() {
         .is_empty());
 }
 
+/// A review in the shape of the daemon's own sample `fleet-layer.review.request`:
+/// the document for all computers first, without a path, then this computer's.
+fn review_with_fleet_layer(fleet: &Value, user: &Value) -> ConfigReviewRequest {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    let layer = |name: &str, document: &Value| {
+        let bytes = serde_json::to_vec(document).unwrap();
+        json!({"module_id": DEFAULT_MODULE_ID, "layer": name,
+            "bytes": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "digest": format!("sha256:{:x}", Sha256::digest(&bytes))})
+    };
+    let mut own = layer("user", user);
+    own["path"] = json!("never-read-this-file.jsonc");
+    let base = json!({"generation": 2, "status": "active",
+        "effective": {"harness_ingest": {"enabled": true, "exclude": []}, "spend_limits": {
+            "overall": {"day_usd": 10}, "alfonso_default": {}, "alfonso": {}, "project": {},
+            "sign_in": {}, "at_limit": "refuse", "when_unreachable": "keep_going"}},
+        "sources": {"": "default", "/spend_limits/overall/day_usd": "fleet"},
+        "layers": [layer("fleet", fleet)]});
+    serde_json::from_value(
+        json!({"op": "config.review", "base_generation": 2, "base": base,
+        "layers": [layer("fleet", fleet), own]}),
+    )
+    .unwrap()
+}
+
+/// Once a limit for all computers exists, every review carries it. Changing
+/// another setting of this computer, or giving it a limit of its own, must
+/// still be possible.
+#[tokio::test]
+async fn managed_config_review_accepts_own_settings_beside_a_limit_for_all_computers() {
+    let handler = handler();
+    let shared = json!({"spend_limits": {"overall": {"day_usd": 10}}});
+    for (own, day_usd) in [
+        (json!({"spend_limits": {"at_limit": "card"}}), json!(10)),
+        (
+            json!({"spend_limits": {"overall": {"day_usd": 4}}}),
+            json!(4),
+        ),
+    ] {
+        let reply = handler
+            .config_review(review_with_fleet_layer(&shared, &own))
+            .await;
+        assert!(reply.refusals.is_empty(), "{own}: {:?}", reply.refusals);
+        let [field] = reply.fields.as_slice() else {
+            panic!("{own}: expected one change: {:?}", reply.fields);
+        };
+        assert_eq!(field.path, "/spend_limits");
+        assert_eq!(field.old_source, Layer::Fleet, "{own}");
+        assert_eq!(field.new_source, Layer::User, "{own}");
+        let new = serde_json::to_value(&field.new).unwrap();
+        assert_eq!(new["value"]["overall"]["day_usd"], day_usd, "{own}: {new}");
+    }
+
+    let reply = handler
+        .config_review(review_with_fleet_layer(&shared, &json!({})))
+        .await;
+    assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
+    assert!(
+        reply.fields.is_empty(),
+        "nothing changed: {:?}",
+        reply.fields
+    );
+
+    // Which local apps are read is each computer's own choice.
+    let reply = handler
+        .config_review(review_with_fleet_layer(
+            &json!({"harness_ingest": {"enabled": false}}),
+            &json!({}),
+        ))
+        .await;
+    assert_eq!(reply.refusals.len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_config_apply_commits_and_updates_live_exclusion() {
     let handler = handler();
