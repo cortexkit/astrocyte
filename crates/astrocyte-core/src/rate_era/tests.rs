@@ -534,3 +534,5 @@ fn rate_era_migration_seeds_models_from_existing_calls() {
         "a later call is still discovered"
     );
 }
+
+mod mode_names;

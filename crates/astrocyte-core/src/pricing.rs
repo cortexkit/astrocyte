@@ -17,8 +17,8 @@ use serde_json::{json, Value};
 
 use crate::canon::CanonError;
 use crate::catalog_client::{
-    cache_write_ttl, parse_rate_key, stated_mode_condition, tier_thresholds, CatalogClient,
-    CatalogClientError, CatalogLookup, CatalogSnapshot, RATE_ROLES, RATE_UNITS,
+    cache_write_ttl, parse_rate_key, requested_rate_mode, stated_mode_condition, tier_thresholds,
+    CatalogClient, CatalogClientError, CatalogLookup, CatalogSnapshot, RATE_ROLES, RATE_UNITS,
 };
 use crate::fact::ChargeBasis;
 use crate::ingest::INCLUSIVE_OUTPUT_SOURCE;
@@ -717,7 +717,29 @@ fn resolve_reprice_with_catalog(
             None => unconfigured(plan),
         };
     };
-    let read = catalog.get_for_pricing(provider, model, occurred_at_ms)?;
+    let mut read = catalog.get_for_pricing(provider, model, occurred_at_ms)?;
+    let named = if read.lookup.has_no_row() {
+        catalog.mode_base_at(provider, model, occurred_at_ms)?
+    } else {
+        None
+    };
+    let named_plan;
+    let (plan, model, evidence) = match named {
+        Some((base_read, base, mode)) => {
+            read = base_read;
+            // The name is only a request, so a mode the record states wins.
+            let requested = plan.mode.is_none().then_some(mode);
+            named_plan = RepricePlan {
+                mode: requested
+                    .map(|mode| requested_rate_mode(mode).into())
+                    .or_else(|| plan.mode.clone()),
+                ..plan.clone()
+            };
+            let evidence = json!({"base_model": base, "requested_mode": requested});
+            (&named_plan, base, Some(evidence))
+        }
+        None => (plan, model, None),
+    };
     let lookup = |rest: &RepricePlan, window: &WindowAt| match &read.lookup {
         CatalogLookup::PreHistory { .. } => Ok(unpriced_all(
             rest,
@@ -748,6 +770,18 @@ fn resolve_reprice_with_catalog(
             &time_window::window_at(&read.time_windows, provider, model, occurred_at_ms),
         )?,
     };
+    if let Some(evidence) = evidence {
+        for measurement in &mut resolved.measurements {
+            if let ChargeDecision::Priced { catalog_entry, .. }
+            | ChargeDecision::Unpriced {
+                catalog_entry: Some(catalog_entry),
+                ..
+            } = &mut measurement.decision
+            {
+                catalog_entry["mode_name"] = evidence.clone();
+            }
+        }
+    }
     resolved.scheduled_eras = time_window::scheduled_eras(&read.time_windows);
     Ok(resolved)
 }
@@ -2214,6 +2248,7 @@ mod tests {
     include!("pricing_reasoning_billed_as_tests.rs");
     include!("pricing_cache_write_billed_as_tests.rs");
     include!("pricing/time_window_tests.rs");
+    include!("pricing/mode_name_tests.rs");
 
     #[test]
     fn corrupt_head_outcome_names_the_stored_value() {

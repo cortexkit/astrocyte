@@ -198,6 +198,48 @@ pub enum CatalogLookup {
     NoCoverage,
 }
 
+impl CatalogLookup {
+    /// Whether the catalog answered that it has nothing for this name.
+    pub(crate) fn has_no_row(&self) -> bool {
+        match self {
+            Self::Resolved(snapshot) => {
+                snapshot.facts.is_empty()
+                    && snapshot.withheld_facts.is_empty()
+                    && snapshot.uncertain_facts.is_empty()
+            }
+            Self::NoCoverage => true,
+            Self::PreHistory { .. } => false,
+        }
+    }
+}
+
+/// Splits `<base>-<mode>`, the name a harness gives to one mode of a model.
+/// Use it only for a name without a catalog row, and only if
+/// [`serves_mode`] is true for the base's own facts. The base's aliases and
+/// quota proxies do not count. `-low` and `-high` are reasoning levels.
+pub(crate) fn split_mode_name(model: &str) -> Option<(&str, &str)> {
+    let (base, mode) = model.rsplit_once('-')?;
+    (!base.is_empty()
+        && !matches!(mode, "" | "low" | "high")
+        && stated_mode_condition(Some(mode)).is_some())
+    .then_some((base, mode))
+}
+
+pub(crate) fn serves_mode<'a>(keys: impl IntoIterator<Item = &'a String>, mode: &str) -> bool {
+    keys.into_iter().any(|key| {
+        parse_rate_key(key).is_ok_and(|key| key.selectors.get("mode").is_some_and(|m| m == mode))
+    })
+}
+
+/// The mode that prices a call which only requested `mode`. A discount that
+/// the provider did not confirm cannot be counted on.
+pub(crate) fn requested_rate_mode(mode: &str) -> &str {
+    match mode {
+        "flex" | "spot" => "standard",
+        mode => mode,
+    }
+}
+
 /// A dated pricing read: the model's lookup and the price window definitions
 /// the reply served beside it (`time_windows`, empty when it served no window
 /// rate or when no reply was decoded).
@@ -327,6 +369,23 @@ impl CatalogClient {
             }
         }
         self.read_at(provider_id, model_id, Some(at_ms), None, true)
+    }
+
+    /// The dated read of the base of a `<base>-<mode>` name, with the base and
+    /// the mode. Call it only for a name without a row: it makes one request.
+    pub(crate) fn mode_base_at<'a>(
+        &self,
+        provider_id: &str,
+        model_id: &'a str,
+        at_ms: i64,
+    ) -> Result<Option<(PricingRead, &'a str, &'a str)>, CatalogClientError> {
+        let Some((base, mode)) = split_mode_name(model_id) else {
+            return Ok(None);
+        };
+        let read = self.read_at(provider_id, base, Some(at_ms), None, false)?;
+        let served = matches!(&read.lookup, CatalogLookup::Resolved(snapshot)
+            if serves_mode(snapshot.facts.keys(), mode));
+        Ok(served.then_some((read, base, mode)))
     }
 
     /// All calls through this clone share one deadline, including retries.

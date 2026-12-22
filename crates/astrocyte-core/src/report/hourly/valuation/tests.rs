@@ -406,6 +406,71 @@ fn image_token_list_value(
         .list_value
 }
 
+/// The call is stored and its hour is valued before the name has a rate, as in
+/// a store that an earlier release filled. Only the rate cache changes later.
+#[test]
+fn a_stored_call_with_a_mode_name_gets_its_list_value_without_an_event_change() {
+    use crate::test_support::{priced_era, TimelineCatalog};
+    let mut conn = conn();
+    event(
+        &mut conn, "call", 1, "m-fast", None, None, "unknown", 100_000,
+    );
+    let segments = json!({"rate.reasoning":[
+        {"from_ms":0,"until_ms":null,"state":"refused","reason":"no_coverage"}]});
+    let unread = serde_json::from_value(json!({
+        "source":"synthetic","provider_id":"provider","model_id":"m-fast","fact_prefix":"rate.",
+        "eras":[],"served_by_key":segments
+    }))
+    .unwrap();
+    publish(
+        &conn,
+        &fetched(unread, "provider", "m-fast", None).unwrap(),
+        1,
+    )
+    .unwrap();
+    summaries(&mut conn);
+    assert_eq!(drain(&mut conn), [0]);
+    let list = |conn: &Connection| {
+        spend_report(conn, &media_cache_write_report_request(), 2 * fees::DAY_MS)
+            .unwrap()
+            .rows
+            .remove(0)
+            .valuation
+            .list_value
+    };
+    let before = list(&conn);
+    assert_eq!((before.nanos, before.unvalued.measurements), (0, 2));
+    let stored = |conn: &Connection| -> (i64, String) {
+        conn.query_row(
+            "SELECT pricing_generation,model FROM usage_event",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let event_before = stored(&conn);
+
+    let catalog = TimelineCatalog::client(&[(
+        "provider/m",
+        json!({
+            "rate.input": [priced_era(0, None, 2_000_000_000)],
+            "rate.output": [priced_era(0, None, 8_000_000_000)],
+            "rate.input.mode.fast": [priced_era(0, None, 5_000_000_000)],
+            "rate.output.mode.fast": [priced_era(0, None, 20_000_000_000)],
+        }),
+    )]);
+    for model in ["m-fast", "m"] {
+        let read = crate::rate_era::fetch(&catalog, "provider", model).unwrap();
+        publish(&conn, &read, 1).unwrap();
+    }
+    assert_eq!(drain(&mut conn), [0]);
+    let after = list(&conn);
+    // 0.1 million input at $5 and 0.05 million output at $20.
+    assert_eq!(after.nanos, 1_500_000_000);
+    assert_eq!(after.unvalued.measurements, 0);
+    assert_eq!(stored(&conn), event_before);
+}
+
 fn listed_image_token_rate(currency: &str) -> serde_json::Value {
     json!({"from_ms":0,"until_ms":null,"state":"value",
         "value":{"state":"priced","units":1_000_000,"exponent":9,"currency":currency,

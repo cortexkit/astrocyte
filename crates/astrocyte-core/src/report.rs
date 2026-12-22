@@ -2906,6 +2906,20 @@ pub fn explain_charge(
         .optional()?
         .map(|mode| (mode, ModeSource::Requested))
     };
+    // A mode that only the model's name requested is kept with the charge.
+    let mode_with_source = match mode_with_source {
+        None => conn
+            .query_row(
+                "SELECT json_extract(catalog_entry,'$.mode_name.requested_mode') AS mode
+                 FROM priced_charge JOIN usage_event USING(event_key)
+                 WHERE event_id=?1 AND mode IS NOT NULL ORDER BY charge_key DESC LIMIT 1",
+                [&request.event_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .map(|mode| (mode, ModeSource::Requested)),
+        recorded => recorded,
+    };
     let (mode, mode_source) = mode_with_source
         .map(|(mode, source)| (Some(mode), Some(source)))
         .unwrap_or_default();

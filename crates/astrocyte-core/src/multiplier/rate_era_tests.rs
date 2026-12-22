@@ -419,3 +419,59 @@ fn reasoning_billed_as_kimi_uses_the_dated_quota_donor_but_opencode_does_not() {
         assert_eq!(observation.unpriced_tokens[0].tokens, 1_000_000);
     }
 }
+
+#[test]
+fn a_mode_name_belongs_to_the_subset_pool_of_its_base() {
+    use crate::test_support::{priced_era, TimelineCatalog};
+    let conn = conn();
+    fixture_pool_schema_at_genesis(&conn);
+    fixture_vault_plan(&conn, "openai/pro_200");
+    reading(&conn, "acct", 10, 10.0, None);
+    reading(&conn, "acct", 90, 40.0, None);
+    conn.execute(
+        "UPDATE window_sample SET pool_key = ?1,
+         model_scope = 'subset', api_provider = 'openai'",
+        ["extra:5:Focus"],
+    )
+    .unwrap();
+    for model in ["m-fast", "m-slow"] {
+        account_event(
+            &conn,
+            model,
+            "opencode",
+            "openai",
+            model,
+            "subscription_included",
+            20,
+            &[("input", "fixture", 100)],
+        );
+    }
+    let tx = conn.unchecked_transaction().unwrap();
+    let day = pools::capture_pool_day(&tx, "codex", 0, 100).unwrap();
+    tx.commit().unwrap();
+    let lists = [serde_json::from_value(json!({
+        "provider_id": "openai", "pool_id": "Focus", "models": ["openai/m"],
+        "established_at_ms": 0, "review_by_ms": 200, "quote": "test coverage",
+        "source_ref": "https://example.invalid/quota"
+    }))
+    .unwrap()];
+    let planned = pools::plan_pools(&day.readings, &lists);
+    let pool = planned.iter().find(|pool| pool.pool_id == "Focus").unwrap();
+    let catalog = TimelineCatalog::client(&[(
+        "openai/m",
+        json!({
+            "rate.input": [priced_era(0, None, 2_000_000_000)],
+            "rate.input.mode.fast": [priced_era(0, None, 5_000_000_000)],
+        }),
+    )]);
+    let models = day.models_for_subsets(&planned);
+    assert_eq!(models.len(), 2);
+    let (identities, _) = pools::resolve_pool_models(&catalog, &models, 100).unwrap();
+    let selected = day.select_calls(pool, &identities).unwrap();
+    let names: Vec<_> = selected
+        .calls
+        .iter()
+        .map(|call| call.tokens.model.as_deref())
+        .collect();
+    assert_eq!(names, [Some("m-fast")]);
+}
