@@ -20,6 +20,7 @@ set -euo pipefail
 SOURCE_DIR="${1:?usage: $0 <source-dir> <archive>}"
 ARCHIVE="${2:?usage: $0 <source-dir> <archive>}"
 BINARY="ck-astrocyte"
+NOTICES="THIRD-PARTY-NOTICES.md"
 
 fail() {
   echo "$*" >&2
@@ -43,6 +44,7 @@ identity="$(printf '%s\n' "$developer_id" | head -n 1)"
 
 binary_path="${SOURCE_DIR}/${BINARY}"
 [[ -f "$binary_path" ]] || fail "missing release binary: ${binary_path}"
+[[ -s "${SOURCE_DIR}/${NOTICES}" ]] || fail "missing or empty release notices: ${SOURCE_DIR}/${NOTICES}"
 
 # `--options runtime` is required for notarization to be accepted at all.
 codesign --force --options runtime --timestamp --identifier "$BINARY" --sign "$identity" "$binary_path"
@@ -72,7 +74,7 @@ echo "signed binary reports: ${reported}"
 # failure would surface as a missing asset at upload time rather than here.
 archive_path="$(cd "$(dirname "$ARCHIVE")" && pwd)/$(basename "$ARCHIVE")"
 rm -f "$archive_path"
-( cd "$SOURCE_DIR" && zip -q -j "$archive_path" "$BINARY" )
+( cd "$SOURCE_DIR" && zip -q -j "$archive_path" "$BINARY" "$NOTICES" )
 [[ -f "$archive_path" ]] || fail "packaging produced no archive at ${archive_path}"
 ARCHIVE="$archive_path"
 

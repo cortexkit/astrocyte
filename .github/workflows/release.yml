@@ -145,13 +145,9 @@ jobs:
             secrets.APP_STORE_CONNECT_API_KEY != '' &&
             secrets.APP_STORE_CONNECT_API_KEY_ID != '' &&
             secrets.APP_STORE_CONNECT_API_ISSUER_ID != '' }}
-    defaults:
-      run:
-        working-directory: astrocyte
     steps:
+      # The notices action reads license inputs from the workspace root.
       - uses: actions/checkout@v5
-        with:
-          path: astrocyte
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -204,6 +200,14 @@ jobs:
             echo "::error::binary reports '${reported}', release is '${expected}'"
             exit 1
           fi
+
+      - name: Generate third-party notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          manifest-paths: crates/astrocyte-module/Cargo.toml
+          target: ${{ matrix.target }}
+          program-name: ck-astrocyte
+          output: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
 
       # DARWIN SIGNS AND NOTARIZES BEFORE PACKAGING, and the ordering is the
       # whole point -- see scripts/release/macos-sign-notarize.sh. Signing mutates
@@ -261,8 +265,7 @@ jobs:
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: bash scripts/release/macos-sign-notarize.sh "target/${{ matrix.target }}/release" "${{ matrix.asset }}.zip"
 
-      # Binary at the archive ROOT, per the installer contract -- no directory
-      # prefix, so extraction yields the executable directly. The signing step
+      # Keep the executable and its notices at the ZIP root. The signing step
       # owns packaging for Darwin unless the rehearsal lacks credentials.
       - name: Package
         shell: bash
@@ -272,13 +275,22 @@ jobs:
           cd "target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
             python ../../../scripts/release/check_windows_crt.py ck-astrocyte.exe
-            7z a -tzip "../../../${{ matrix.asset }}.zip" ck-astrocyte.exe
+            7z a -tzip "../../../${{ matrix.asset }}.zip" ck-astrocyte.exe THIRD-PARTY-NOTICES.md
           else
             if [ "${{ runner.os }}" = "macOS" ]; then
               echo "::warning::Signing credentials are incomplete; packaging macOS without Developer ID signing or notarization."
             fi
-            zip -j "../../../${{ matrix.asset }}.zip" ck-astrocyte
+            zip -j "../../../${{ matrix.asset }}.zip" ck-astrocyte THIRD-PARTY-NOTICES.md
           fi
+
+      - name: Check third-party notices in the finished ZIP
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          mode: check
+          manifest-paths: crates/astrocyte-module/Cargo.toml
+          target: ${{ matrix.target }}
+          program-name: ck-astrocyte
+          archive: ${{ matrix.asset }}.zip
 
       # shasum format (`<hex>  <filename>`), over the ZIP bytes, so a consumer can
       # verify with `shasum -a 256 -c` without reformatting.
@@ -298,8 +310,8 @@ jobs:
           name: ${{ matrix.asset }}
           if-no-files-found: error
           path: |
-            astrocyte/${{ matrix.asset }}.zip
-            astrocyte/${{ matrix.asset }}.zip.sha256
+            ${{ matrix.asset }}.zip
+            ${{ matrix.asset }}.zip.sha256
 
   draft:
     name: Stage and verify release draft

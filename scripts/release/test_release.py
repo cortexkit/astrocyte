@@ -66,14 +66,16 @@ class ReleaseChecks(unittest.TestCase):
         archive = self.directory / f"ck-astrocyte-{target}.zip"
         with zipfile.ZipFile(archive, "w") as bundle:
             for member in members:
-                bundle.writestr(member, "binary fixture")
+                name, contents = member if isinstance(member, tuple) else (member, "fixture")
+                bundle.writestr(name, contents)
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         archive.with_suffix(".zip.sha256").write_text(f"{checksum}  {archive.name}\n")
         return archive
 
     def write_inventory(self):
         for target in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64"):
-            self.write_archive(target, "ck-astrocyte.exe" if target.startswith("windows") else "ck-astrocyte")
+            binary = "ck-astrocyte.exe" if target.startswith("windows") else "ck-astrocyte"
+            self.write_archive(target, binary, "THIRD-PARTY-NOTICES.md")
         (self.directory / "release-manifest.json").write_text('{"requires_core":"0.21.3"}')
 
     def test_exact_inventory_sidecars_and_root_executable(self):
@@ -85,14 +87,27 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing.*windows-arm64.zip"):
             release.check_assets(self.directory)
 
-        self.write_archive("windows-arm64", "ck-astrocyte.exe", "corpus_drive.exe")
-        with self.assertRaisesRegex(ValueError, "only the nonempty root ck-astrocyte.exe"):
+        self.write_archive("windows-arm64", "ck-astrocyte.exe", "THIRD-PARTY-NOTICES.md", "corpus_drive.exe")
+        with self.assertRaisesRegex(ValueError, "only the nonempty root files"):
             release.check_assets(self.directory)
 
-        self.write_archive("windows-arm64", "ck-astrocyte.exe")
+        self.write_archive("windows-arm64", "ck-astrocyte.exe", "THIRD-PARTY-NOTICES.md")
         archive.write_bytes(archive.read_bytes() + b"tampered")
         with self.assertRaisesRegex(ValueError, "windows-arm64.zip: ZIP checksum mismatch"):
             release.check_assets(self.directory)
+
+    def test_notices_must_be_nonempty_and_at_zip_root(self):
+        self.write_inventory()
+        binary = "ck-astrocyte"
+        notices = "THIRD-PARTY-NOTICES.md"
+        self.write_archive("linux-arm64", notices, binary)
+        release.check_assets(self.directory)
+
+        for members in ((binary,), (binary, f"docs/{notices}"), (binary, (notices, ""))):
+            with self.subTest(members=members):
+                self.write_archive("linux-arm64", *members)
+                with self.assertRaisesRegex(ValueError, f"only the nonempty root files.*{notices}"):
+                    release.check_assets(self.directory)
 
     def test_uploaded_draft_is_complete_and_matches_local_bytes(self):
         self.write_inventory()

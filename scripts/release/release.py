@@ -115,9 +115,12 @@ def check_assets(directory):
         if digest(archive) != match[1].lower():
             raise ValueError(f"{name}: ZIP checksum mismatch")
         binary = "ck-astrocyte.exe" if "-windows-" in name else "ck-astrocyte"
+        notices = "THIRD-PARTY-NOTICES.md"
         with zipfile.ZipFile(archive) as bundle:
-            if bundle.namelist() != [binary] or bundle.getinfo(binary).file_size == 0:
-                raise ValueError(f"{name} must contain only the nonempty root {binary}")
+            if sorted(bundle.namelist()) != sorted([binary, notices]) or any(
+                bundle.getinfo(member).file_size == 0 for member in (binary, notices)
+            ):
+                raise ValueError(f"{name} must contain only the nonempty root files {binary} and {notices}")
             if bundle.testzip() is not None:
                 raise ValueError(f"{name}: ZIP member checksum mismatch")
     print(f"release: checked all {len(ARCHIVES)} ZIPs, sidecars and release-manifest.json")

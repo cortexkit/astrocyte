@@ -83,6 +83,9 @@ supported core version (`requires_core`), and builds all five targets. It signs
 and notarizes the macOS binary when the credentials are available. Download the
 ZIPs and SHA-256 sidecars from the workflow run's artifacts, including
 `ck-astrocyte-linux-arm64` and `ck-astrocyte-windows-arm64`.
+Each ZIP carries a target-specific `THIRD-PARTY-NOTICES.md` next to the executable.
+The workflow regenerates the notices and compares them with the copy in the
+finished ZIP before upload on both release and rehearsal runs.
 
 ## Documentation
 
