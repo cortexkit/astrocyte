@@ -1,5 +1,6 @@
 //! OpenCode's on-disk SQLite producer and ledger ingest mapping.
 
+use super::forked_copies::{log_skipped, OpenCodeCopies};
 use super::harness_drain::DrainMode;
 use super::thalamus_payer_join::{self, Resolution, WaitQueue, WaitingCall};
 use std::collections::{BTreeMap, HashMap};
@@ -340,6 +341,9 @@ pub(crate) struct OpenCodeDrainOutcome {
     pub rows_recorded: usize,
     pub exact_redeliveries: usize,
     pub quarantined_redeliveries: usize,
+    /// Calls not recorded because a fork copied them from another session whose
+    /// copy is already recorded.
+    pub copies_skipped: usize,
     pub consumed_ordinal: Option<i64>,
     pub high_water_ordinal: Option<i64>,
     /// SQLite work this drain did against OpenCode's database.
@@ -680,6 +684,7 @@ impl OpenCodeSource {
         commit_page_in_lane(
             state,
             &self.home,
+            None,
             &[],
             &[],
             None,
@@ -963,6 +968,7 @@ impl OpenCodeSource {
         let committed = commit_page_in_lane(
             state,
             &self.home,
+            Some(root),
             &requests,
             &set_aside,
             None,
@@ -1034,6 +1040,7 @@ impl OpenCodeSource {
         let committed = commit_page_in_lane(
             state,
             &self.home,
+            Some(root),
             &requests,
             &set_aside,
             Some(&PageCursor {
@@ -1132,8 +1139,9 @@ impl crate::refresher::harness_drain::HarnessSource for OpenCodeSource {
 }
 
 impl OpenCodeDrainOutcome {
-    fn count(&mut self, committed: Vec<RecordDisposition>) {
-        for disposition in committed {
+    fn count(&mut self, committed: CommittedPage) {
+        self.copies_skipped = committed.copies_skipped;
+        for disposition in committed.dispositions {
             match disposition {
                 RecordDisposition::Recorded => self.rows_recorded += 1,
                 RecordDisposition::ExactRedelivery => self.exact_redeliveries += 1,
@@ -1186,6 +1194,13 @@ pub(crate) fn stamp_work_class(
         request.runner = Some("thalamus".into());
     }
     request
+}
+
+/// What committing one page did with its calls.
+#[derive(Debug, Default)]
+struct CommittedPage {
+    dispositions: Vec<RecordDisposition>,
+    copies_skipped: usize,
 }
 
 /// Where a fully ingested page moves the durable cursor.
@@ -1252,6 +1267,7 @@ fn commit_page_with_evidence(
     commit_page_in_lane(
         state,
         home,
+        None,
         &calls,
         set_aside,
         cursor,
@@ -1260,6 +1276,7 @@ fn commit_page_with_evidence(
         DrainMode::Full,
         &mut WaitQueue::default(),
     )
+    .map(|committed| committed.dispositions)
 }
 
 #[expect(
@@ -1269,6 +1286,7 @@ fn commit_page_with_evidence(
 fn commit_page_in_lane(
     state: &SharedState,
     home: &CursorHome,
+    database: Option<&Path>,
     calls: &[WaitingCall],
     set_aside: &[crate::refresher::SetAsideRecord],
     cursor: Option<&PageCursor<'_>>,
@@ -1276,9 +1294,9 @@ fn commit_page_in_lane(
     stop_requested: &dyn Fn() -> bool,
     mode: DrainMode,
     waiting: &mut WaitQueue,
-) -> Result<Vec<RecordDisposition>, SourceDrainError> {
+) -> Result<CommittedPage, SourceDrainError> {
     if !mode.has_work(calls.len().saturating_add(waiting.len()), set_aside.len()) {
-        return Ok(Vec::new());
+        return Ok(CommittedPage::default());
     }
     let mut stopped = false;
     let committed = mode.write(state, |tx| {
@@ -1302,6 +1320,7 @@ fn commit_page_in_lane(
         )?;
         let mut dispositions =
             vec![RecordDisposition::ExactRedelivery; resolution.already_recorded];
+        let mut copies = OpenCodeCopies::new(home, database, calls);
         for request in &resolution.ready {
             if stop_requested() {
                 stopped = true;
@@ -1333,6 +1352,9 @@ fn commit_page_in_lane(
                     continue;
                 }
             }
+            if copies.skip(tx, request)? {
+                continue;
+            }
             let result = state
                 .record_read_event_in_tx(tx, request, recorded_at_ms)
                 .map_err(|error| format!("record OpenCode event: {error:?}"))?;
@@ -1351,14 +1373,19 @@ fn commit_page_in_lane(
         if updated != 1 {
             return Err("OpenCode source runtime row disappeared before cursor commit".to_string());
         }
-        Ok(((dispositions, newly_seen, resolution), true))
+        let committed = CommittedPage {
+            dispositions,
+            copies_skipped: copies.skipped,
+        };
+        Ok(((committed, newly_seen, resolution), true))
     });
     match committed {
-        Ok((dispositions, newly_seen, resolution)) => {
+        Ok((page, newly_seen, resolution)) => {
             *waiting = resolution.next;
             thalamus_payer_join::warn_overflow(home.source_key(), resolution.overflow_started);
             crate::refresher::harness_drain::warn_set_aside(home.source_key(), &newly_seen);
-            Ok(dispositions)
+            log_skipped(home.source_key(), page.copies_skipped);
+            Ok(page)
         }
         Err(_) if stopped => Err(SourceDrainError::Stopped),
         Err(reason) => Err(SourceDrainError::Failed(reason)),
@@ -1415,7 +1442,8 @@ fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
         producer: OPENCODE_SOURCE_KEY.to_string(),
         // The live schema declares `message.id` as its table-wide PRIMARY KEY,
         // and corpus measurement found no duplicate ids. A session lineage
-        // would therefore alter identity without disambiguating anything.
+        // would therefore alter identity without disambiguating anything. A
+        // fork copies each message under a new id; `forked_copies` skips those.
         producer_lineage: None,
         producer_ref: message.id.clone(),
         prior_event_ref: None,
@@ -1703,7 +1731,8 @@ mod tests {
                  CREATE TABLE session (
                      id TEXT PRIMARY KEY,
                      directory TEXT NOT NULL,
-                     tokens_output INTEGER NOT NULL
+                     tokens_output INTEGER NOT NULL,
+                     time_created INTEGER
                  );",
             )
             .unwrap();
@@ -1800,6 +1829,225 @@ mod tests {
                     .map_err(|error| error.to_string())
             })
             .unwrap()
+    }
+
+    fn insert_session(connection: &Connection, id: &str, created: Option<i64>) {
+        connection
+            .execute(
+                "INSERT INTO session (id,directory,tokens_output,time_created) VALUES (?1,'/p',0,?2)",
+                params![id, created],
+            )
+            .unwrap();
+    }
+
+    /// What `Session.fork` leaves behind: a session created at 5,000 holding
+    /// both earlier calls of a session created at 500, with new ids.
+    fn insert_original(connection: &Connection) {
+        insert_message(connection, "msg-a1", "original", 1_000, 1_000);
+        insert_message(connection, "msg-a2", "original", 2_000, 2_000);
+    }
+
+    fn insert_fork(connection: &Connection) {
+        insert_message(connection, "msg-b1", "forked", 1_000, 5_001);
+        insert_message(connection, "msg-b2", "forked", 2_000, 5_002);
+    }
+
+    fn fork_database() -> (TempDir, PathBuf, Connection) {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("opencode.db");
+        let db = create_database(&path);
+        insert_session(&db, "original", Some(500));
+        insert_session(&db, "forked", Some(5_000));
+        (temp, path, db)
+    }
+
+    /// `(events, output tokens, step_detail rows, step_message rows)`.
+    fn recorded(state: &SharedState) -> [i64; 4] {
+        [
+            "SELECT count(*) FROM usage_event",
+            "SELECT COALESCE(sum(quantity_units),0) FROM measurement WHERE role='output'",
+            "SELECT count(*) FROM step_detail",
+            "SELECT count(*) FROM step_message",
+        ]
+        .map(|sql| ledger_count(state, sql))
+    }
+
+    /// Two calls with 26 output tokens stay two calls after a fork, whichever
+    /// session is read first, and a skipped copy leaves no step rows either.
+    #[test]
+    fn a_forked_opencode_session_counts_each_call_once() {
+        for order in ["one page", "original first", "copy first"] {
+            let (_temp, path, db) = fork_database();
+            let state = test_state();
+            let source = OpenCodeSource::at(&path);
+            let skipped = match order {
+                "one page" => {
+                    insert_original(&db);
+                    insert_fork(&db);
+                    source.drain(&state, 10_000, &NEVER_STOP).unwrap()
+                }
+                "original first" => {
+                    insert_original(&db);
+                    source.drain(&state, 10_000, &NEVER_STOP).unwrap();
+                    insert_fork(&db);
+                    source.drain(&state, 10_001, &NEVER_STOP).unwrap()
+                }
+                _ => {
+                    insert_fork(&db);
+                    source.drain(&state, 10_000, &NEVER_STOP).unwrap();
+                    insert_original(&db);
+                    source.drain(&state, 10_001, &NEVER_STOP).unwrap()
+                }
+            };
+            assert_eq!(skipped.copies_skipped, 2, "{order}");
+            assert_eq!(recorded(&state), [2, 26, 2, 2], "{order}");
+
+            // Reading the whole store again gives the same two calls.
+            state
+                .ordered_write(|tx| {
+                    tx.execute("DELETE FROM source_runtime", [])
+                        .map(|_| ((), true))
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            let again = OpenCodeSource::at(&path)
+                .drain(&state, 10_002, &NEVER_STOP)
+                .unwrap();
+            assert_eq!(
+                (
+                    again.rows_recorded,
+                    again.exact_redeliveries,
+                    again.quarantined_redeliveries,
+                    again.copies_skipped
+                ),
+                (0, 2, 0, 2),
+                "{order}"
+            );
+            assert_eq!(recorded(&state), [2, 26, 2, 2], "{order}");
+        }
+    }
+
+    #[test]
+    fn a_skipped_opencode_copy_does_not_degrade_health() {
+        use crate::refresher::harness_drain::HarnessSource;
+        let (_temp, path, db) = fork_database();
+        insert_original(&db);
+        insert_fork(&db);
+        let state = test_state();
+        let reason = OpenCodeSource::at(&path)
+            .drain_for_health(&state, 10_000, &NEVER_STOP)
+            .unwrap();
+        assert_eq!(reason, None);
+        assert_eq!(recorded(&state), [2, 26, 2, 2]);
+    }
+
+    /// Copies recorded by an older version stay, and come back as exact
+    /// redeliveries rather than as skips or quarantines.
+    #[test]
+    fn opencode_copies_already_recorded_stay_exact_redeliveries() {
+        let (_temp, path, db) = fork_database();
+        insert_original(&db);
+        insert_fork(&db);
+        // Without session times nothing proves a copy, as before the check.
+        db.execute("UPDATE session SET time_created=NULL", [])
+            .unwrap();
+        let state = test_state();
+        let source = OpenCodeSource::full_pass_every_tick(&path);
+        source.drain(&state, 10_000, &NEVER_STOP).unwrap();
+        assert_eq!(recorded(&state), [4, 52, 4, 4]);
+
+        db.execute("UPDATE session SET time_created=5000 WHERE id='forked'", [])
+            .unwrap();
+        state
+            .ordered_write(|tx| {
+                tx.execute("DELETE FROM source_runtime", [])
+                    .map(|_| ((), true))
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        let again = OpenCodeSource::at(&path)
+            .drain(&state, 10_001, &NEVER_STOP)
+            .unwrap();
+        assert_eq!(
+            (
+                again.exact_redeliveries,
+                again.quarantined_redeliveries,
+                again.copies_skipped
+            ),
+            (4, 0, 0)
+        );
+        assert_eq!(recorded(&state), [4, 52, 4, 4]);
+    }
+
+    /// A script can start the same prompt in two sessions in the same
+    /// millisecond. Neither session is younger than its call, so both are real.
+    #[test]
+    fn identical_opencode_calls_in_the_same_millisecond_are_both_counted() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("opencode.db");
+        let db = create_database(&path);
+        insert_session(&db, "left", Some(999));
+        insert_session(&db, "right", Some(1_000));
+        insert_message(&db, "msg-l", "left", 1_000, 1_002);
+        insert_message(&db, "msg-r", "right", 1_000, 1_003);
+        let state = test_state();
+        let outcome = OpenCodeSource::at(&path)
+            .drain(&state, 10_000, &NEVER_STOP)
+            .unwrap();
+        assert_eq!(outcome.copies_skipped, 0);
+        assert_eq!(recorded(&state), [2, 26, 2, 2]);
+    }
+
+    /// The fork's own session is proof enough once its parent is deleted. With
+    /// both sessions gone nothing proves a copy, and the calls are recorded.
+    #[test]
+    fn an_opencode_fork_of_a_deleted_session_is_skipped_only_while_its_own_session_remains() {
+        for (deleted, expected) in [("id='original'", [2, 26, 2, 2]), ("1", [4, 52, 4, 4])] {
+            let (_temp, path, db) = fork_database();
+            insert_original(&db);
+            let state = test_state();
+            let source = OpenCodeSource::at(&path);
+            source.drain(&state, 10_000, &NEVER_STOP).unwrap();
+            insert_fork(&db);
+            db.execute("DELETE FROM message WHERE session_id='original'", [])
+                .unwrap();
+            db.execute(&format!("DELETE FROM session WHERE {deleted}"), [])
+                .unwrap();
+            source.drain(&state, 10_001, &NEVER_STOP).unwrap();
+            assert_eq!(recorded(&state), expected, "deleted {deleted}");
+        }
+    }
+
+    /// Any stored fact that differs, or a missing completed time, means the
+    /// call is not a copy even though its session is younger.
+    #[test]
+    fn an_opencode_call_that_differs_from_the_original_is_not_a_copy() {
+        for change in [
+            "'$.tokens.cache.read',6",
+            "'$.modelID','claude-opus-5'",
+            "'$.providerID','other'",
+            "'$.finish','length'",
+            "'$.time.created',1001",
+            "'$.time.completed',NULL",
+        ] {
+            let (_temp, path, db) = fork_database();
+            insert_message(&db, "msg-a1", "original", 1_000, 1_000);
+            insert_message(&db, "msg-b1", "forked", 1_000, 5_001);
+            db.execute(
+                &format!("UPDATE message SET data=json_set(data,{change}) WHERE id='msg-b1'"),
+                [],
+            )
+            .unwrap();
+            let state = test_state();
+            let outcome = OpenCodeSource::at(&path)
+                .drain(&state, 10_000, &NEVER_STOP)
+                .unwrap();
+            assert_eq!(
+                (outcome.rows_recorded, outcome.copies_skipped),
+                (2, 0),
+                "{change}"
+            );
+        }
     }
 
     #[test]

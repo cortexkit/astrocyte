@@ -63,6 +63,8 @@ mod catalog;
 mod catalog_trust_tests;
 #[path = "refresher/deferred_basis.rs"]
 mod deferred_basis;
+#[path = "refresher/forked_copies.rs"]
+mod forked_copies;
 #[path = "refresher/harness_drain.rs"]
 pub(crate) mod harness_drain;
 #[path = "refresher/multiplier.rs"]

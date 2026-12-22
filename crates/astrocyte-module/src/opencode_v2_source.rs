@@ -3,7 +3,7 @@
 //! v1 rows remain the v1 reader's responsibility, including migrated copies.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -18,6 +18,7 @@ use astrocyte_readers::sessions::opencode_v2::{
     TailPending, TailReader,
 };
 
+use super::forked_copies::{log_skipped, OpenCodeCopies};
 use super::harness_drain::{self, DrainMode, HarnessSource};
 use super::opencode_source::{
     resolve_payer_in_tx, CursorHome, FileSignature, PageCursor, ReadOptions,
@@ -150,6 +151,8 @@ pub(crate) struct Outcome {
     pub skipped_legacy: usize,
     pub skipped_imported: usize,
     pub skipped_recorded: usize,
+    /// Calls a fork copied from another session whose copy is already recorded.
+    pub skipped_copies: usize,
     pub absent: bool,
     pub full: bool,
     pub cost: OpenCodeScanCost,
@@ -311,6 +314,7 @@ impl OpenCodeV2Source {
         commit(
             state,
             &self.home,
+            None,
             None,
             None,
             None,
@@ -552,6 +556,7 @@ impl OpenCodeV2Source {
                     let mut outcome = commit(
                         state,
                         &self.home,
+                        Some(path),
                         Some(&page),
                         None,
                         None,
@@ -686,6 +691,7 @@ impl OpenCodeV2Source {
         let outcome = commit(
             state,
             &self.home,
+            Some(path),
             Some(&page),
             full.then_some(PageCursor {
                 has_more: page.continuation.is_some(),
@@ -777,6 +783,7 @@ impl OpenCodeV2Source {
             outcome.skipped_legacy += tail.skipped_legacy;
             outcome.skipped_imported += tail.skipped_imported;
             outcome.skipped_recorded += tail.skipped_recorded;
+            outcome.skipped_copies += tail.skipped_copies;
             outcome.cost.add_assign_saturating(&tail.cost);
         }
         #[cfg(test)]
@@ -822,7 +829,7 @@ impl HarnessSource for OpenCodeV2Source {
         let outcome = self.drain(state, now, stop)?;
         tracing::debug!(target: "drain", recorded = outcome.recorded,
             skipped_legacy = outcome.skipped_legacy, skipped_recorded = outcome.skipped_recorded,
-            skipped_imported = outcome.skipped_imported,
+            skipped_imported = outcome.skipped_imported, skipped_copies = outcome.skipped_copies,
             absent = outcome.absent, full = outcome.full, vm_steps = outcome.cost.vm_steps,
             "OpenCode 2 drain");
         Ok(None)
@@ -967,6 +974,7 @@ fn record_sweep_mark_in_tx(
 fn commit(
     state: &SharedState,
     home: &CursorHome,
+    database: Option<&Path>,
     page: Option<&Page>,
     cursor: Option<PageCursor<'_>>,
     covered_through_ms: Option<i64>,
@@ -1062,10 +1070,14 @@ fn commit(
             super::thalamus_payer_join::snapshot_wait_enabled(state),
         )?;
         outcome.skipped_recorded += resolution.already_recorded;
+        let mut copies = OpenCodeCopies::new(home, database, &calls);
         for request in &resolution.ready {
             if stop.load(Ordering::Relaxed) {
                 stopped = true;
                 return Err("OpenCode 2 ingest stopped".into());
+            }
+            if copies.skip(tx, request)? {
+                continue;
             }
             let result = state
                 .record_read_event_in_tx(tx, request, now)
@@ -1074,6 +1086,7 @@ fn commit(
                 outcome.recorded += 1;
             }
         }
+        outcome.skipped_copies = copies.skipped;
         if stop.load(Ordering::Relaxed) {
             stopped = true;
             return Err("OpenCode 2 ingest stopped".into());
@@ -1118,6 +1131,7 @@ fn commit(
             *waiting = resolution.next;
             thalamus_payer_join::warn_overflow(home.source_key(), resolution.overflow_started);
             harness_drain::warn_set_aside(home.source_key(), &newly_seen);
+            log_skipped(home.source_key(), outcome.skipped_copies);
             Ok(outcome)
         }
         Err(_) if stopped => Err(SourceDrainError::Stopped),
@@ -1301,6 +1315,110 @@ pub(crate) mod tests {
                 .map_err(|e| e.to_string())
             })
             .unwrap()
+    }
+
+    /// An OpenCode 2 fork creates its session first, then copies each completed
+    /// message with its old times and data under a new id. `created` is the
+    /// two sessions' created times.
+    fn fork_database(created: [Option<i64>; 2]) -> (TempDir, PathBuf, Connection) {
+        let (temp, path, conn) = database();
+        conn.execute_batch("ALTER TABLE session_v2 ADD COLUMN time_created INTEGER;")
+            .unwrap();
+        for (id, created) in ["original", "forked"].into_iter().zip(created) {
+            conn.execute(
+                "INSERT INTO session_v2 VALUES (?1,'/work','/work',?2)",
+                params![id, created],
+            )
+            .unwrap();
+        }
+        (temp, path, conn)
+    }
+
+    fn insert_in_session(conn: &Connection, id: &str, session: &str, created: i64) {
+        conn.execute(
+            "INSERT INTO session_message VALUES (?1,?2,'assistant',?3,?3,?4,?5)",
+            params![
+                id,
+                session,
+                created,
+                created + 1,
+                payload(created, true).to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_forked_opencode_2_session_counts_each_call_once() {
+        for order in [["original", "forked"], ["forked", "original"]] {
+            let (_temp, path, conn) = fork_database([Some(500), Some(5_000)]);
+            let state = test_state();
+            let source = OpenCodeV2Source::at(&path);
+            let mut skipped = 0;
+            for (tick, session) in (10_000..).zip(order) {
+                for created in [1_000, 2_000] {
+                    insert_in_session(&conn, &format!("{session}_{created}"), session, created);
+                }
+                skipped += source.drain(&state, tick, &STOP).unwrap().skipped_copies;
+            }
+            assert_eq!(skipped, 2, "{order:?}");
+            let rows =
+                ["usage_event", "step_detail", "step_message"].map(|table| count(&state, table));
+            assert_eq!(rows, [2, 2, 2], "{order:?}");
+            assert_eq!(quantity(&state, "output"), 26, "{order:?}");
+
+            // A restart reads the store again and changes nothing.
+            let before = snapshot(&state);
+            assert_eq!(
+                drain_full_sweep(&OpenCodeV2Source::at(&path), &state, 20_000).recorded,
+                0
+            );
+            assert_eq!(snapshot(&state), before);
+        }
+    }
+
+    /// Neither session is younger than its call, or neither has a known created
+    /// time, so nothing proves a copy.
+    #[test]
+    fn identical_opencode_2_calls_without_a_younger_session_are_both_counted() {
+        for created in [[Some(999), Some(1_000)], [None, None]] {
+            let (_temp, path, conn) = fork_database(created);
+            insert_in_session(&conn, "left", "original", 1_000);
+            insert_in_session(&conn, "right", "forked", 1_000);
+            let state = test_state();
+            let outcome = OpenCodeV2Source::at(&path)
+                .drain(&state, 10_000, &STOP)
+                .unwrap();
+            assert_eq!((outcome.recorded, outcome.skipped_copies), (2, 0));
+            assert_eq!(quantity(&state, "output"), 26);
+        }
+    }
+
+    /// A session forked after the store moved to OpenCode 2 can copy a call the
+    /// OpenCode 1 reader recorded. Both readers share one producer.
+    #[test]
+    fn an_opencode_2_fork_of_a_migrated_call_is_skipped() {
+        let (_temp, path, conn) = fork_database([Some(500), Some(5_000)]);
+        let mut data = payload(1_000, true);
+        data["role"] = json!("assistant");
+        data["modelID"] = json!("claude-sonnet-4");
+        data["providerID"] = json!("anthropic");
+        conn.execute(
+            "INSERT INTO message VALUES ('v1-call','original',1000,1001,?1)",
+            [data.to_string()],
+        )
+        .unwrap();
+        let state = test_state();
+        let v1 = super::super::opencode_source::OpenCodeSource::at(&path)
+            .drain(&state, 10_000, &STOP)
+            .unwrap();
+        assert_eq!(v1.rows_recorded, 1);
+        insert_in_session(&conn, "copy", "forked", 1_000);
+        let v2 = OpenCodeV2Source::at(&path)
+            .drain(&state, 10_001, &STOP)
+            .unwrap();
+        assert_eq!((v2.recorded, v2.skipped_copies), (0, 1));
+        assert_eq!(count(&state, "usage_event"), 1);
     }
 
     #[test]

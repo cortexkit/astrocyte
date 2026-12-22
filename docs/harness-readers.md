@@ -419,6 +419,34 @@ Rules that affect what is recorded:
   refused, not merged. Tests:
   `billed_record_without_request_id_is_keyed_by_its_message_id`,
   `message_id_key_equal_to_a_request_id_key_is_refused_not_merged`.
+- Forking an OpenCode session writes its earlier messages again under a new
+  session, with new ids but the same times and token counts. One provider
+  response is one call, whichever copy is read first, so before recording a call
+  for the first time the reader looks for the same call already recorded from
+  another session. A copy matches the stored call's created time, provider,
+  model, every token count, and finish reason where both are known. It must also
+  have a completed time, and one of the two sessions must have been created
+  after the call's created time: a fork's session is younger than the calls copied
+  into it, while a real call never starts before its own session. OpenCode 1 and
+  OpenCode 2 share one producer, so a copy is recognised across both layouts.
+  Two real calls that start in the same millisecond with equal counts therefore
+  both count. If the original session was deleted, the fork's own created time
+  still proves the copy. If neither session is left in the store, nothing proves
+  it and the call is recorded.
+  A skipped copy writes no event, step detail or live-feed step. The drain log
+  says how many were skipped, and health is unaffected. Copies recorded before
+  this check existed stay in the ledger and re-read as exact redeliveries. The
+  check covers the user's own stores only. A declared store has its owner's
+  cutoff for copied history instead. The lookup is one seek in the
+  `usage_event_multiplier_scope_time` index, and session times are read from the
+  OpenCode store only after a stored call matches. Tests:
+  `a_forked_opencode_session_counts_each_call_once`,
+  `a_forked_opencode_2_session_counts_each_call_once`,
+  `an_opencode_2_fork_of_a_migrated_call_is_skipped`,
+  `identical_opencode_calls_in_the_same_millisecond_are_both_counted`,
+  `an_opencode_fork_of_a_deleted_session_is_skipped_only_while_its_own_session_remains`,
+  `opencode_copies_already_recorded_stay_exact_redeliveries`,
+  `the_copy_lookup_is_one_index_seek`.
 - A Codex subagent fork replays its parent's turns; replayed turns are
   skipped, and a moved rollout re-reads as exact redeliveries.
 - A Codex archive uses the same parser and event identities as its plain twin;

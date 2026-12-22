@@ -931,6 +931,55 @@ fn map_stored(
     })
 }
 
+/// When an OpenCode store's sessions were created, read by primary key.
+#[derive(Debug)]
+pub struct OpenCodeSessionTimes {
+    connection: Connection,
+    /// Of `session` (OpenCode 1) and `session_v2` (OpenCode 2), the tables this
+    /// store has with a created time. A migrated store has both.
+    tables: Vec<String>,
+}
+
+impl OpenCodeSessionTimes {
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        let connection =
+            super::sqlite_read::open_read_connection(readonly_uri(db_path)?, db_path, "OpenCode")?;
+        let read = || {
+            connection
+                .prepare(
+                    "SELECT m.name FROM sqlite_schema m, pragma_table_info(m.name) c
+                     WHERE m.type='table' AND m.name IN ('session','session_v2')
+                       AND c.name='time_created'",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+        };
+        let tables = read().map_err(|error| format!("find OpenCode session tables: {error}"))?;
+        Ok(Self { connection, tables })
+    }
+
+    /// The session's created time, or `None` when the store no longer has the
+    /// session or never stored a time for it. If both tables have the session,
+    /// the earlier time counts.
+    pub fn created_ms(&self, session: &str) -> Result<Option<i64>, String> {
+        let mut earliest: Option<i64> = None;
+        for table in &self.tables {
+            let created: Option<i64> = self
+                .connection
+                .prepare_cached(&format!(
+                    "SELECT time_created FROM {table}
+                     WHERE id=?1 AND typeof(time_created)='integer'"
+                ))
+                .and_then(|mut statement| {
+                    statement.query_row([session], |row| row.get(0)).optional()
+                })
+                .map_err(|error| format!("read an OpenCode session's created time: {error}"))?;
+            earliest = earliest.into_iter().chain(created).min();
+        }
+        Ok(earliest)
+    }
+}
+
 pub(super) fn readonly_uri(path: &Path) -> Result<String, String> {
     let raw = path
         .to_str()
