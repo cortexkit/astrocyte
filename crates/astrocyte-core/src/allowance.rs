@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 mod history;
 mod usage;
 pub(crate) use history::{append_history, settings_at};
-pub(crate) use usage::read_dates;
+pub(crate) use usage::{add, measured_quantity, read_dates, recent_window_start_ms};
 pub use usage::{read_usage, KeyUsage, LinkedCall, LinkedUsage, RecentPrice};
 
 pub const UNIT_SCALE: i128 = 1_000_000_000;

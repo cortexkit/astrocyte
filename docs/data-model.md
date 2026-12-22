@@ -1195,6 +1195,55 @@ The implementation is in `crates/astrocyte-core/src/report/hourly.rs`, and the
 refresher schedules it from `crates/astrocyte-module/src/refresher.rs`. The
 original reducers remain available for fallback and byte-equivalence tests.
 
+## Spend-limit totals
+
+`budget.verdict` answers from a published snapshot of this month's metered spend.
+A pass publishes a new snapshot after every committed write that records or prices
+a metered call, after a relevant settings change, and at least every 30 seconds.
+
+The inputs of a snapshot stay in memory between passes, one entry for each hour in
+`summary_hour`. Undated calls share one entry and count at the time they were
+recorded. An entry holds:
+
+- list-price sums grouped by local date, agent, project, sign-in and the
+  credential whose allowance pays;
+- the use of each free allowance by local date, with the individual prices and
+  linked calls that a 30-day window or a reopened hold can split;
+- the priced spend and earliest unresolved call of each budget request; and
+- the number of unresolved metered calls that have no budget link.
+
+Hours that ended both before this month and more than 30 days ago keep only the
+last two. The entries are never stored, because the ledger is their only
+authority.
+
+Each pass reads all rows' `summary_hour.revision` and `attribution_hour.revision`
+in the same read snapshot as the calls, and reads again only the hours where either
+one moved. The first covers new calls, charges and basis corrections. The second
+covers publisher facts, session aliases, BROCA stamps and media callers. A link or
+owner stamp in `budget_event_link` or `budget_event_stamp` advances neither
+revision, so TEMP triggers on the writer record the hour of every such insert and of
+every link that retention deletes. The writer hands those hours to the next pass
+after it commits. Holds and the usage other computers report are not part of an
+entry; each pass applies them afresh.
+
+A change of time zone, or of which credentials have an allowance in which unit,
+discards every entry. Changing only an allowance's amount does not, because entries
+hold quantities and list prices. The billed share of an allowance day is applied
+once to that day's sum over all hours, so the result is rounded exactly as a scan
+of the whole ledger would round it. Entries group by local date inside each hour,
+so a day boundary in the middle of a UTC hour needs no special case.
+
+The first pass reads the whole ledger. The worker's first pass, and one pass an hour
+after that, also adds up the ledger with the full queries. If the two results
+differ, the full one is published, every entry is read again and a warning names
+the hours that differed. In tests every pass makes this comparison and fails on a
+difference.
+
+The implementation is in `crates/astrocyte-core/src/budget_hours.rs`, and
+`crates/astrocyte-module/src/state/budget.rs` runs the passes. The queries that
+adding up the whole ledger uses are in `budget_totals.rs`, `budget_holds/store.rs`
+and `allowance/usage.rs`.
+
 ## Schema 37: media facts and acknowledged progress
 
 Migration 37 adds nullable `usage_event.media_facts`, a JSON object containing

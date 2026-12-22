@@ -1,8 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use astrocyte_core::allowance::{read_usage, Billing, DayFractions};
 use astrocyte_core::budget_holds::{store, MatchedByRequest};
+use astrocyte_core::budget_hours::{install_hour_marks, take_hour_marks, Hour, HourlySpend};
 use astrocyte_core::budget_periods::{previous_month_start_ms, BudgetPeriods, BudgetTimezone};
 use astrocyte_core::budget_totals::{read_billed, read_priced, BudgetTotals};
 use astrocyte_core::ingest::{
@@ -23,7 +26,9 @@ pub use mirror::BudgetLedger;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const MIRROR_INTERVAL: Duration = Duration::from_secs(1);
-const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often a pass also drops old holds and checks the totals kept in memory
+/// against the whole ledger.
+const HOURLY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const EVENT_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 
 pub(super) fn install_writer_marker(conn: &Connection) -> rusqlite::Result<()> {
@@ -58,20 +63,37 @@ pub(super) fn install_writer_marker(conn: &Connection) -> rusqlite::Result<()> {
          WHEN EXISTS (SELECT 1 FROM usage_event e WHERE e.event_key=NEW.event_key AND e.charge_basis='metered_api') BEGIN
              INSERT OR IGNORE INTO budget_dirty VALUES (1);
          END;",
-    )
+    )?;
+    install_hour_marks(conn)
 }
 
-pub(super) fn take_writer_marker(conn: &Connection) -> bool {
-    match conn
-        .prepare_cached("DELETE FROM temp.budget_dirty")
-        .and_then(|mut statement| statement.execute([]))
-    {
-        Ok(changes) => changes != 0,
-        Err(error) => {
-            tracing::warn!(%error, "could not clear the budget reconciliation marker");
-            true
+/// What one write transaction means for the budget, read before it commits and
+/// applied by [`BudgetState::committed`] after.
+#[derive(Default)]
+pub(super) struct Writes {
+    reconcile: bool,
+    /// Hours to read again although their revisions did not move.
+    hours: Vec<Hour>,
+}
+
+pub(super) fn take_writer_marker(conn: &Connection) -> Writes {
+    let take = || -> rusqlite::Result<Writes> {
+        let changes = conn
+            .prepare_cached("DELETE FROM temp.budget_dirty")?
+            .execute([])?;
+        Ok(Writes {
+            reconcile: changes != 0,
+            hours: take_hour_marks(conn)?,
+        })
+    };
+    take().unwrap_or_else(|error| {
+        // The marks stay in the table, so the next write takes them.
+        tracing::warn!(%error, "could not clear the budget reconciliation marker");
+        Writes {
+            reconcile: true,
+            hours: Vec::new(),
         }
-    }
+    })
 }
 
 struct Published {
@@ -122,6 +144,15 @@ pub(super) struct BudgetState {
     allowance_catalog: RwLock<allowance::CatalogUnits>,
     signal: Mutex<Signal>,
     ready: Condvar,
+    /// The spend inputs kept between passes. Only a pass takes this lock, and it
+    /// holds it from before its read snapshot opens until the results are ready.
+    hours: Mutex<HourlySpend>,
+    /// Hours committed writes marked since the last pass took them.
+    marked_hours: Mutex<BTreeSet<Hour>>,
+    /// Tests compare every pass with the whole ledger and fail on a difference.
+    /// Turn it off to run the passes as the service does.
+    #[cfg(test)]
+    check_every_pass: std::sync::atomic::AtomicBool,
 }
 
 impl BudgetState {
@@ -135,6 +166,22 @@ impl BudgetState {
             allowance_catalog: RwLock::default(),
             signal: Mutex::default(),
             ready: Condvar::new(),
+            hours: Mutex::default(),
+            marked_hours: Mutex::default(),
+            #[cfg(test)]
+            check_every_pass: true.into(),
+        }
+    }
+
+    pub(super) fn committed(&self, writes: Writes) {
+        if !writes.hours.is_empty() {
+            self.marked_hours
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(writes.hours);
+        }
+        if writes.reconcile {
+            self.wake();
         }
     }
 
@@ -347,7 +394,12 @@ impl SharedState {
         self.reconcile_budget_inner(now, Some(zone), false);
     }
 
-    fn reconcile_budget_inner(&self, now: i64, zone_override: Option<BudgetTimezone>, prune: bool) {
+    fn reconcile_budget_inner(
+        &self,
+        now: i64,
+        zone_override: Option<BudgetTimezone>,
+        hourly: bool,
+    ) {
         let configured = self
             .0
             .desired
@@ -362,37 +414,31 @@ impl SharedState {
         let result = BudgetPeriods::at(now, zone.zone())
             .ok_or_else(|| "could not resolve the current day and month".to_string())
             .and_then(|periods| {
+                let budget = &self.0.budget;
+                let mut hours = budget
+                    .hours
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Take the marks before the snapshot opens, so it holds every write
+                // they stand for.
+                let marked = std::mem::take(
+                    &mut *budget
+                        .marked_hours
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                for hour in marked {
+                    hours.forget(hour);
+                }
                 self.with_budget_reader(|conn| {
-                    let allowances = self.read_allowances(conn, periods, zone, now, None)?;
+                    let (spend, allowances) =
+                        self.read_ledger_spend(conn, &mut hours, periods, zone, now, hourly)?;
                     let keys = allowances.fractions();
-                    let billing =
-                        (!keys.is_empty()).then_some(astrocyte_core::allowance::Billing {
-                            zone: zone.zone(),
-                            month: periods.month,
-                            keys: &keys,
-                        });
-                    Ok((
-                        match &billing {
-                            Some(billing) => read_billed(conn, periods, billing)?,
-                            None => read_priced(conn, periods)?,
-                        },
-                        store::read_billed_matched(conn, billing.as_ref())?,
-                        store::read_billed_media_charges(conn, billing.as_ref())?,
-                        store::count_unresolved_unmatched(conn)
-                            .map_err(|error| error.to_string())?,
-                        allowances,
-                    ))
+                    let billing = billing(&keys, periods, zone);
+                    let charges = store::read_billed_media_charges(conn, billing.as_ref())?;
+                    Ok((spend, allowances, media::Prices::from(charges)))
                 })
             });
-        let result = result.map(|(totals, matched, charges, unresolved, allowances)| {
-            (
-                totals,
-                matched,
-                media::Prices::from(charges),
-                unresolved,
-                allowances,
-            )
-        });
         // A live edit can arrive during the store read. Do not publish periods from the old setting.
         let desired = self
             .0
@@ -408,36 +454,39 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = result.and_then(|(mut totals, matched, prices, unresolved, allowances)| {
+        let result = result.and_then(|(mut spend, allowances, prices)| {
+            let LedgerSpend {
+                totals, matched, ..
+            } = &mut spend;
             totals.reservations =
                 published
                     .ledger
                     .holds
-                    .reservations(&matched, totals.periods, now)?;
-            if prune {
+                    .reservations(matched, totals.periods, now)?;
+            if hourly {
                 let cutoff = previous_month_start_ms(now, zone.zone())
                     .ok_or("could not resolve the budget retention cutoff")?;
                 let requests =
                     published
                         .ledger
                         .holds
-                        .prunable(&matched, totals.periods, now, cutoff)?;
+                        .prunable(matched, totals.periods, now, cutoff)?;
                 published.ledger.stage_prune(
                     requests,
                     cutoff,
                     now.saturating_sub(EVENT_RETENTION_MS),
                 );
             }
-            Ok((totals, matched, prices, unresolved, allowances))
+            Ok((spend, allowances, prices))
         });
         match result {
-            Ok((totals, matched, prices, unresolved, allowances)) => {
-                published.totals = Some(Arc::new(totals));
-                published.matched = matched;
+            Ok((spend, allowances, prices)) => {
+                published.totals = Some(Arc::new(spend.totals));
+                published.matched = spend.matched;
                 published.allowances = allowances;
                 published.media_prices = prices;
                 published.zone = zone;
-                published.unresolved_unmatched_metered_calls = unresolved;
+                published.unresolved_unmatched_metered_calls = spend.unresolved_unmatched;
                 published.detail = zone.health_detail().map(str::to_owned);
             }
             Err(error) => {
@@ -446,9 +495,94 @@ impl SharedState {
         }
     }
 
+    /// Read this computer's spend from the hours kept in memory, bringing them up
+    /// to date first. With `check`, also add up the whole ledger, and use that
+    /// result and fresh hours if the two differ.
+    fn read_ledger_spend(
+        &self,
+        conn: &Connection,
+        hours: &mut HourlySpend,
+        periods: BudgetPeriods,
+        zone: BudgetTimezone,
+        now: i64,
+        check: bool,
+    ) -> Result<(LedgerSpend, allowance::Snapshot), String> {
+        #[cfg(test)]
+        let every_pass = self
+            .0
+            .budget
+            .check_every_pass
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        let check = check || every_pass;
+        let mut differs = false;
+        let allowances = self.read_allowances(periods, zone, now, None, |units| {
+            hours.refresh(conn, periods, zone.zone(), now, units)?;
+            let kept = hours.usage(periods, now)?;
+            if !check {
+                return Ok(kept);
+            }
+            let whole = read_usage(conn, periods, zone.zone(), now, units)?;
+            differs = whole != kept;
+            Ok(whole)
+        })?;
+        let keys = allowances.fractions();
+        let billing = billing(&keys, periods, zone);
+        let billing = billing.as_ref();
+        let mut spend = LedgerSpend {
+            totals: hours.totals(periods, billing)?,
+            matched: hours.matched(periods, billing)?,
+            unresolved_unmatched: hours.unresolved_unmatched(),
+        };
+        if check {
+            let whole = LedgerSpend {
+                totals: match billing {
+                    Some(billing) => read_billed(conn, periods, billing)?,
+                    None => read_priced(conn, periods)?,
+                },
+                matched: store::read_billed_matched(conn, billing)?,
+                unresolved_unmatched: store::count_unresolved_unmatched(conn)
+                    .map_err(|error| error.to_string())?,
+            };
+            if differs || whole != spend {
+                let hours = hours.rebuild(conn, periods, now)?;
+                let hours = hours.iter().map(Hour::to_string).collect::<Vec<_>>();
+                let hours = hours.join(" ");
+                #[cfg(test)]
+                assert!(!every_pass, "spend kept in memory differed in {hours}");
+                tracing::warn!(
+                    %hours,
+                    "Spend limit totals kept in memory differed from the ledger; replaced them"
+                );
+                spend = whole;
+            }
+        }
+        Ok((spend, allowances))
+    }
+
     pub(crate) fn start_budget_worker(&self) -> Result<BudgetWorker<'_>, String> {
         BudgetWorker::start(self, RECONCILE_INTERVAL)
     }
+}
+
+/// This computer's spend in one read snapshot of the ledger.
+#[derive(PartialEq)]
+struct LedgerSpend {
+    totals: BudgetTotals,
+    matched: MatchedByRequest,
+    unresolved_unmatched: i64,
+}
+
+fn billing<'a>(
+    keys: &'a BTreeMap<String, DayFractions>,
+    periods: BudgetPeriods,
+    zone: BudgetTimezone,
+) -> Option<Billing<'a>> {
+    (!keys.is_empty()).then_some(Billing {
+        zone: zone.zone(),
+        month: periods.month,
+        keys,
+    })
 }
 
 pub(crate) struct BudgetWorker<'a> {
@@ -488,19 +622,19 @@ impl<'a> BudgetWorker<'a> {
 
     fn run(state: &SharedState, interval: Duration) {
         let mut reconcile_at = Instant::now() + interval;
-        let mut prune_at = Instant::now();
-        let mut flush_at = prune_at;
+        let mut hourly_at = Instant::now();
+        let mut flush_at = hourly_at;
         while let Some(pending) = state
             .0
             .budget
-            .wait(reconcile_at.min(flush_at).min(prune_at))
+            .wait(reconcile_at.min(flush_at).min(hourly_at))
         {
-            let prune = Instant::now() >= prune_at;
-            if pending || prune || Instant::now() >= reconcile_at {
-                state.reconcile_budget_inner(now_ms(), None, prune);
+            let hourly = Instant::now() >= hourly_at;
+            if pending || hourly || Instant::now() >= reconcile_at {
+                state.reconcile_budget_inner(now_ms(), None, hourly);
                 reconcile_at = Instant::now() + next_reconcile_delay(state, interval, now_ms());
-                if prune {
-                    prune_at = Instant::now() + PRUNE_INTERVAL;
+                if hourly {
+                    hourly_at = Instant::now() + HOURLY_INTERVAL;
                 }
             }
             if Instant::now() >= flush_at {

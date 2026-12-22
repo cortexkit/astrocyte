@@ -28,13 +28,18 @@ LEFT JOIN priced_charge c ON c.event_key=m.event_key AND c.role=m.role AND c.uni
 LEFT JOIN budget_event_link l ON l.event_id=calls.event_key
 WHERE m.kind<>'observed' AND (calls.unit='usd' OR m.unit=calls.unit)";
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RecentPrice {
     pub nanos: i128,
     pub quantity: i128,
 }
 
 impl RecentPrice {
+    pub(crate) fn add(&mut self, other: Self) -> Result<(), String> {
+        add(&mut self.nanos, other.nanos)?;
+        add(&mut self.quantity, other.quantity)
+    }
+
     /// Round the credit down and the held units up so estimates cannot claim
     /// more credit than the remaining quantity buys.
     pub fn reserve(self, left: i128, estimate: u64) -> (u64, i128) {
@@ -56,7 +61,7 @@ impl RecentPrice {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KeyUsage {
     pub days: Days,
     pub recent_price: RecentPrice,
@@ -64,13 +69,18 @@ pub struct KeyUsage {
 }
 
 /// The part of this month's usage by calls linked to a hold, keyed by the
-/// hold's placement request.
+/// hold's placement request. Each request's calls are in time order.
 pub type LinkedUsage = BTreeMap<String, Vec<LinkedCall>>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LinkedCall {
     pub at_ms: i64,
     pub quantity: i128,
+}
+
+/// The recent price covers the 30 days up to now.
+pub(crate) fn recent_window_start_ms(now: i64) -> i64 {
+    now.saturating_sub(30 * 86_400_000)
 }
 
 pub fn read_usage(
@@ -83,7 +93,7 @@ pub fn read_usage(
     if units.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let since = now.saturating_sub(30 * 86_400_000);
+    let since = recent_window_start_ms(now);
     let month = periods.month.start_ms..periods.month.resets_at_ms;
     let json = serde_json::to_string(units).map_err(|error| error.to_string())?;
     let mut statement = sql(conn.prepare_cached(USAGE_SQL))?;
@@ -110,11 +120,14 @@ pub fn read_usage(
         }
         if (since..=now).contains(&at) {
             if let Some(nanos) = nanos {
-                add(&mut usage.recent_price.nanos, nanos)?;
-                add(&mut usage.recent_price.quantity, quantity)?;
+                usage.recent_price.add(RecentPrice { nanos, quantity })?;
             }
         }
     }
+    keys.retain(|_, usage| {
+        usage.linked.values_mut().for_each(|calls| calls.sort());
+        *usage != KeyUsage::default()
+    });
     Ok(keys)
 }
 
@@ -146,12 +159,21 @@ pub(crate) fn read_dates(
 }
 
 fn quantity(row: &rusqlite::Row<'_>, unit: &str, nanos: Option<i128>) -> Result<i128, String> {
+    let measured = sql(row.get::<_, Option<i64>>(2))?.zip(sql(row.get(3))?);
+    measured_quantity(unit, measured, nanos)
+}
+
+/// The allowance a measurement uses: its price for a dollar allowance, otherwise
+/// its reported units and decimal exponent.
+pub(crate) fn measured_quantity(
+    unit: &str,
+    measured: Option<(i64, i32)>,
+    nanos: Option<i128>,
+) -> Result<i128, String> {
     if unit == "usd" {
         return Ok(nanos.unwrap_or_default().max(0));
     }
-    let Some((units, exponent)) =
-        sql(row.get::<_, Option<i64>>(2))?.zip(sql(row.get::<_, Option<i32>>(3))?)
-    else {
+    let Some((units, exponent)) = measured else {
         return Ok(0);
     };
     // Failing on an inexact or overflowing quantity avoids granting extra credit.
@@ -162,7 +184,7 @@ fn quantity(row: &rusqlite::Row<'_>, unit: &str, nanos: Option<i128>) -> Result<
         .ok_or_else(|| "measurement quantity outside the allowance scale".into())
 }
 
-fn add(value: &mut i128, increment: i128) -> Result<(), String> {
+pub(crate) fn add(value: &mut i128, increment: i128) -> Result<(), String> {
     *value = value
         .checked_add(increment)
         .ok_or("allowance usage overflow")?;

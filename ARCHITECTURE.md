@@ -140,9 +140,12 @@ Details: [data model](docs/data-model.md#hourly-summaries).
 
 `spend.report` values usage from dated rates and ledger plans, not recorded prices.
 Runs v2 combines Model Runner events, payer links and job facts into executions.
-Its atom cells catch up independently without invalidating spend summaries.
-The [data model](docs/data-model.md#execution-projection-for-runs-v2) explains
-how rebuilds preserve paging and how Runs derives status and attribution.
+The [data model](docs/data-model.md#execution-projection-for-runs-v2) covers
+paging, status and attribution.
+
+A budget thread keeps metered spend in memory by UTC hour, re-reads only changed
+hours and checks them hourly. See
+[spend-limit totals](docs/data-model.md#spend-limit-totals).
 
 ## Subscription multiplier
 

@@ -172,7 +172,7 @@ fn run_ordered_transaction<T, E>(
     operation: impl FnOnce(&Transaction<'_>) -> Result<(T, bool), E>,
     skip_unchanged: bool,
     registered: bool,
-) -> Result<(T, bool, bool), StoreFailure<E>> {
+) -> Result<(T, bool, budget::Writes), StoreFailure<E>> {
     #[cfg(test)]
     TRANSACTION_ATTEMPTS.with(|count| count.set(count.get() + 1));
     let tx = conn.unchecked_transaction().map_err(sqlite_write_failure)?;
@@ -188,13 +188,13 @@ fn run_ordered_transaction<T, E>(
     }
     if skip_unchanged && tx.total_changes() == before {
         tx.rollback().map_err(sqlite_write_failure)?;
-        return Ok((output.0, false, false));
+        return Ok((output.0, false, budget::Writes::default()));
     }
-    let budget_dirty = budget::take_writer_marker(&tx);
+    let budget_writes = budget::take_writer_marker(&tx);
     tx.commit().map_err(sqlite_write_failure)?;
     #[cfg(test)]
     TRANSACTION_COMMITS.with(|count| count.set(count.get() + 1));
-    Ok((output.0, output.1, budget_dirty))
+    Ok((output.0, output.1, budget_writes))
 }
 
 #[cfg(test)]
@@ -604,7 +604,7 @@ impl SharedState {
             StoreFailure::Store("store writer fence poisoned".into())
         })?;
         let registered = self.quota_bus().hello_acked();
-        let (value, changed, budget_dirty) = match &self.0.store {
+        let (value, changed, budget_writes) = match &self.0.store {
             StateStore::Leased { store, .. } => {
                 // As in `with_conn`: the store wrapper's own error and the
                 // transaction's error are reported separately, and neither is
@@ -644,9 +644,7 @@ impl SharedState {
                 committed
             }
         };
-        if budget_dirty {
-            self.0.budget.wake();
-        }
+        self.0.budget.committed(budget_writes);
         if changed {
             self.refresh_projection_or_mark_stale();
         }

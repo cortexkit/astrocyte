@@ -3,14 +3,13 @@ use std::time::Duration;
 
 use astrocyte_core::{
     allowance::{
-        day_fractions, format_quantity, read_usage, DayFractions, Days, LinkedUsage, RecentPrice,
-        Setting,
+        day_fractions, format_quantity, read_usage, DayFractions, Days, KeyUsage, LinkedUsage,
+        RecentPrice, Setting,
     },
     budget_holds::AllowanceGrant,
     fact::ChargeBasis,
 };
 use chrono::DateTime;
-use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{fleet::FleetTotals, BudgetPeriods, BudgetTimezone, Published, SharedState};
@@ -100,7 +99,9 @@ impl SharedState {
         let periods = BudgetPeriods::at(now, zone.zone()).ok_or("invalid allowance month")?;
         let selected = ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let snapshot = self.with_budget_reader(|conn| {
-            self.read_allowances(conn, periods, zone, now, Some(&selected))
+            self.read_allowances(periods, zone, now, Some(&selected), |units| {
+                read_usage(conn, periods, zone.zone(), now, units)
+            })
         })?;
         let keys = ids
             .into_iter()
@@ -131,13 +132,15 @@ impl SharedState {
         })
     }
 
+    /// `read` returns the usage of each allowance key it is given, with the
+    /// key's unit. It is called even when no key has an allowance.
     pub(super) fn read_allowances(
         &self,
-        conn: &Connection,
         periods: BudgetPeriods,
         zone: BudgetTimezone,
         now: i64,
         ids: Option<&BTreeSet<&str>>,
+        read: impl FnOnce(&BTreeMap<String, &str>) -> Result<BTreeMap<String, KeyUsage>, String>,
     ) -> Result<Snapshot, String> {
         let month = DateTime::from_timestamp_millis(periods.month.start_ms)
             .ok_or("invalid allowance month")?
@@ -159,14 +162,11 @@ impl SharedState {
                 (entry.first_seen_month <= month).then(|| (id.clone(), entry.clone()))
             })
             .collect();
-        if settings.is_empty() {
-            return Ok(Snapshot::default());
-        }
         let units = settings
             .iter()
             .map(|(id, entry)| (id.clone(), entry.setting.unit.as_str()))
             .collect();
-        let mut usage = read_usage(conn, periods, zone.zone(), now, &units)?;
+        let mut usage = read(&units)?;
         let catalog = self.0.budget.allowance_catalog.read().unwrap();
         let unbilled = |provider: Option<&str>, setting: &Setting| {
             setting.unit != "usd"
@@ -236,7 +236,7 @@ impl SharedState {
 
 fn assemble(
     settings: BTreeMap<String, astrocyte_core::charge_basis::VaultAllowance>,
-    usage: &mut BTreeMap<String, astrocyte_core::allowance::KeyUsage>,
+    usage: &mut BTreeMap<String, KeyUsage>,
     fleet: &FleetTotals,
     periods: BudgetPeriods,
     zone: BudgetTimezone,

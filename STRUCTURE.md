@@ -46,6 +46,7 @@ Internal records live in the ignored `.cortexkit/` folder, which tracks only
 - `step_feed.rs`: the live step feed table, retention and paged read.
 - `capacity.rs`: insula quota windows, readings and freshness.
 - `verdict.rs`: `budget.verdict`.
+- `budget_hours.rs`: metered spend by hour.
 - `money.rs`: signed nanodollar arithmetic with one rounding site.
 - `canon.rs`: canonical JSON and SHA-256 hashing for identity.
 - `test_support.rs`: shared test fixtures.

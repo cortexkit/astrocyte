@@ -48,6 +48,16 @@ pub struct PricedSpend {
     pub month_nanos: i128,
 }
 
+impl PricedSpend {
+    pub(crate) fn add(&mut self, day: bool, nanos: i128) -> Result<(), String> {
+        self.month_nanos = add(self.month_nanos, nanos)?;
+        if day {
+            self.day_nanos = add(self.day_nanos, nanos)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BudgetTotals {
     pub periods: BudgetPeriods,
@@ -147,15 +157,11 @@ fn add_charge(
     day: bool,
     nanos: i128,
 ) -> Result<(), String> {
-    let spend = totals.scopes.entry(scope).or_default();
-    spend.month_nanos = add(spend.month_nanos, nanos)?;
-    if day {
-        spend.day_nanos = add(spend.day_nanos, nanos)?;
-    }
-    Ok(())
+    totals.scopes.entry(scope).or_default().add(day, nanos)
 }
 
-fn attribution(
+/// Resolve who a call was for from the evidence in columns 5 to 12 of `row`.
+pub(crate) fn attribution(
     resolver: &mut Resolver,
     conn: &Connection,
     row: &Row<'_>,
@@ -192,7 +198,7 @@ fn sql<T>(result: rusqlite::Result<T>) -> Result<T, String> {
     result.map_err(|error| error.to_string())
 }
 
-fn add(left: i128, right: i128) -> Result<i128, String> {
+pub(crate) fn add(left: i128, right: i128) -> Result<i128, String> {
     left.checked_add(right)
         .ok_or_else(|| "priced budget total exceeds the signed 128-bit range".into())
 }

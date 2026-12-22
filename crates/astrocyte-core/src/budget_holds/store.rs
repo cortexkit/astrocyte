@@ -243,11 +243,12 @@ pub fn read_billed_media_charges(
 }
 
 // Observations are never priced, so they cannot keep a metered call unresolved.
-const PRICEABLE_MEASUREMENT: &str = "m.kind <> 'observed'";
+pub(crate) const PRICEABLE_MEASUREMENT: &str = "m.kind <> 'observed'";
 // Both reservation matching and the status count use the same current-head test.
-const CURRENT_HEAD: &str = "c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
+pub(crate) const CURRENT_HEAD: &str = "c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
     AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)";
-const UNRESOLVED: &str = "c.charge_key IS NULL OR c.currency IS NOT 'USD' OR c.outcome='unpriced'";
+pub(crate) const UNRESOLVED: &str =
+    "c.charge_key IS NULL OR c.currency IS NOT 'USD' OR c.outcome='unpriced'";
 
 /// Count unmatched metered calls with at least one unresolved measurement.
 pub fn count_unresolved_unmatched(conn: &Connection) -> rusqlite::Result<i64> {
