@@ -19,7 +19,8 @@
 // ingest: headless `codex exec --json` stdout lines, agent/subagent display
 // buckets, OpenClaw ownership, turn-start and duration bookkeeping, the
 // deferred-model queue, and the "stale regression" heuristic (a regressing
-// total is counted and not ingested instead). Divergences inside retained
+// total is counted and not ingested instead, except that Codex's own reset to
+// zero counters starts a new baseline). Divergences inside retained
 // code are marked inline. Archive bounds, request settlement and activity
 // diagnostics are adapted from tokscale v4.20.0 (c1973901fc2f7ba0d134252bfd923c714cc123db).
 
@@ -35,6 +36,11 @@
 //! re-sent in later `token_count` records (rate-limit updates) without a new
 //! response; those repeats are recognised by an unchanged total and skipped.
 //! One advancing `token_count` is one [`CodexCall`].
+//!
+//! When a request exceeds the context window, Codex replaces the running total
+//! with zero counters and a `total_tokens` equal to the window
+//! (`TokenUsageInfo::fill_to_context_window` in codex-rs/protocol). That record
+//! is no response: it is the new baseline for the totals after it.
 //!
 //! Token convention, measured 2026-09-24 over every `token_count` on the
 //! development machine (29 files, 494 `token_count` records, 487 with usage):
@@ -168,6 +174,15 @@ impl CodexTokenUsage {
             .any(|(now, before)| matches!((now, before), (Some(now), Some(before)) if now < before))
     }
 
+    /// True when every token counter is zero, as after a context-window reset.
+    /// `total_tokens` is not one of them: a reset sets it to the window size.
+    fn counters_are_zero(&self) -> bool {
+        matches!((self.input_tokens, self.output_tokens), (Some(0), Some(0)))
+            && self.fields()[..5]
+                .iter()
+                .all(|counter| counter.unwrap_or(0) == 0)
+    }
+
     /// True when `self - previous`, counter by counter, is exactly `last`.
     /// A counter present on one side only cannot be checked, so it fails.
     fn advances_by(&self, previous: &Self, last: &Self) -> bool {
@@ -282,7 +297,8 @@ pub struct CodexCall {
     /// `session_meta.id`: this thread (one rollout file).
     pub thread_id: String,
     /// Stable per call: `<turn_id>:<n>` for the n-th response of the turn
-    /// (1-based). See [`parse_codex_file_resumable`] for why.
+    /// (1-based), or `<turn_id>:after-reset:<n>` for a response below the total
+    /// the thread had before a context-window reset. See [`parse_codex_file_resumable`] for why.
     pub producer_ref: String,
     pub turn_id: Option<String>,
     /// From the latest `turn_context` before the record, verbatim.
@@ -328,6 +344,9 @@ pub struct CodexParseCounts {
     /// `token_count` records whose running total went backwards. Not
     /// ingested; none measured.
     pub regressed_totals: u64,
+    /// `token_count` records that reset the running total to zero counters
+    /// after the context window filled. Not responses.
+    pub total_resets: u64,
     /// Usage records lacking `total_token_usage` or `last_token_usage`.
     /// Not ingested: without the running total a repeat cannot be told from
     /// a new response. None measured.
@@ -363,6 +382,7 @@ impl CodexParseCounts {
         usage_records,
         fork_replays_skipped,
         regressed_totals,
+        total_resets,
         records_without_usage_pair,
         records_unidentifiable,
         last_disagrees_with_total,
@@ -437,7 +457,11 @@ struct CodexParseState {
     current_turn: Option<String>,
     current_model: Option<String>,
     current_cwd: Option<String>,
+    /// The running total the next one is compared with: that of the last
+    /// response, or of the last reset.
     previous_total: Option<CodexTokenUsage>,
+    /// The running total as it stood ignoring every reset; see [`TotalStep`].
+    unreset_total: Option<CodexTokenUsage>,
     responses_in_turn: std::sync::Arc<std::sync::Mutex<TurnHistory>>,
     pending: Option<PendingRequest>,
     confirmations: VecDeque<(Option<String>, ResponseUsage)>,
@@ -445,8 +469,55 @@ struct CodexParseState {
     activity: bool,
 }
 
+/// What a running total says about the `token_count` record that carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TotalStep {
+    /// The same total again: a re-send.
+    Repeat,
+    /// Zero counters after a larger total: a new baseline, not a response.
+    Reset,
+    /// A smaller total that is not a reset: not a response this reader can
+    /// place.
+    Regressed,
+    /// A new response.
+    ///
+    /// `past_reset` is true when its total is still below what the thread had
+    /// reached before a reset. Those responses are numbered on their own, as
+    /// `<turn_id>:after-reset:<n>`, and this second numbering must stay.
+    /// Earlier versions did not recognise a reset: they dropped these
+    /// responses, and numbered only the ones from the point where the new total
+    /// passed the old one. Ledgers hold those later responses as `<turn_id>:1`
+    /// and so on. Counting the recovered responses in the same sequence would
+    /// shift the numbers. A stored reference would then come back with another
+    /// response's usage, which the ledger refuses as a contradiction, and the
+    /// stored response would be recorded a second time under its new number.
+    Response { past_reset: bool },
+}
+
+impl CodexParseState {
+    fn total_step(&self, total: &CodexTokenUsage) -> TotalStep {
+        let advances = |from: &Option<CodexTokenUsage>| {
+            from.as_ref()
+                .is_none_or(|from| from != total && !total.regresses_from(from))
+        };
+        if advances(&self.unreset_total) {
+            TotalStep::Response { past_reset: false }
+        } else if self.previous_total.as_ref() == Some(total) {
+            TotalStep::Repeat
+        } else if total.counters_are_zero() {
+            TotalStep::Reset
+        } else if advances(&self.previous_total) {
+            TotalStep::Response { past_reset: true }
+        } else {
+            TotalStep::Regressed
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct TurnHistory {
+    /// Responses seen, per reference prefix: a turn id, or
+    /// `<turn_id>:after-reset`.
     rows: HashMap<String, u32>,
     active: bool,
     undo: Vec<(String, Option<u32>)>,
@@ -659,22 +730,25 @@ fn parse_line(
         let accepted_last = payload.info.as_ref().and_then(|info| {
             let total = info.total_token_usage.as_ref()?;
             let last = info.last_token_usage.as_ref()?;
-            if state
-                .previous_total
-                .as_ref()
-                .is_some_and(|previous| previous == total || total.regresses_from(previous))
-            {
-                None
-            } else {
-                Some(last)
+            match state.total_step(total) {
+                TotalStep::Response { past_reset } => Some((last, past_reset)),
+                TotalStep::Repeat | TotalStep::Reset | TotalStep::Regressed => None,
             }
         });
-        if let Some(last) = accepted_last {
+        if let Some((last, past_reset)) = accepted_last {
             if state.pending.as_ref().is_some_and(|pending| {
                 pending.call.turn_id == state.current_turn
                     && same_response(&pending.response, last, response_id)
             }) {
-                state.pending = None;
+                if past_reset {
+                    // Earlier versions dropped this record and recorded the
+                    // request under its own identity. Codex writes the request
+                    // record first, so leave it to settle and add no native
+                    // copy of a call that ledgers may already hold.
+                    suppress_token_count = true;
+                } else {
+                    state.pending = None;
+                }
             } else if take_confirmation(&mut state.settled, &state.current_turn, last, response_id)
             {
                 suppress_token_count = true;
@@ -811,38 +885,56 @@ fn parse_line(
                 counts.records_without_usage_pair += 1;
                 return;
             };
-            if let Some(previous) = &state.previous_total {
-                if *previous == total {
+            let past_reset = match state.total_step(&total) {
+                TotalStep::Repeat => {
                     counts.repeated_totals += 1;
                     return;
                 }
-                if total.regresses_from(previous) {
+                TotalStep::Reset => {
+                    counts.total_resets += 1;
+                    state.previous_total = Some(total);
+                    return;
+                }
+                TotalStep::Regressed => {
                     counts.regressed_totals += 1;
                     return;
                 }
-                if !total.advances_by(previous, &last) {
-                    counts.last_disagrees_with_total += 1;
-                }
+                TotalStep::Response { past_reset } => past_reset,
+            };
+            if state
+                .previous_total
+                .as_ref()
+                .is_some_and(|previous| !total.advances_by(previous, &last))
+            {
+                counts.last_disagrees_with_total += 1;
+            }
+            if !past_reset {
+                state.unreset_total = Some(total.clone());
             }
             state.previous_total = Some(total);
             counts.usage_records += 1;
             // Counted before the replay check so a fork's copy of a parent
             // response gets the same position in the turn as the original.
-            let position = state.current_turn.as_ref().map(|turn| {
+            let numbered = state.current_turn.as_ref().map(|turn| {
+                let prefix = if past_reset {
+                    format!("{turn}:after-reset")
+                } else {
+                    turn.clone()
+                };
                 let mut history = state
                     .responses_in_turn
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if history.active {
-                    let old = history.rows.get(turn).copied();
+                    let old = history.rows.get(&prefix).copied();
                     #[cfg(any(test, feature = "test-support"))]
                     HISTORY_COPIES
                         .with(|copies| copies.set(copies.get() + usize::from(old.is_some())));
-                    history.undo.push((turn.clone(), old));
+                    history.undo.push((prefix.clone(), old));
                 }
-                let position = history.rows.entry(turn.clone()).or_default();
+                let position = history.rows.entry(prefix.clone()).or_default();
                 *position += 1;
-                *position
+                format!("{prefix}:{position}")
             });
             if suppress_token_count {
                 return;
@@ -869,10 +961,10 @@ fn parse_line(
                 counts.fork_replays_skipped += 1;
                 return;
             }
-            let producer_ref = match (&state.current_turn, position, entry.ordinal) {
-                (Some(turn), Some(position), _) => format!("{turn}:{position}"),
-                (None, _, Some(ordinal)) => format!("{}:ordinal:{ordinal}", thread.thread_id),
-                _ => {
+            let producer_ref = match (numbered, entry.ordinal) {
+                (Some(numbered), _) => numbered,
+                (None, Some(ordinal)) => format!("{}:ordinal:{ordinal}", thread.thread_id),
+                (None, None) => {
                     counts.records_unidentifiable += 1;
                     return;
                 }
@@ -980,7 +1072,9 @@ pub struct CodexResumableParse {
 /// file order, not the record's `ordinal` or byte offset. UUID-v7 turn ids can
 /// identify a fork's parent replay. Older synthetic turn ids remain scoped by
 /// the session lineage in the ledger; sharing a positional reference alone does
-/// not establish that two calls are copies. Supplementary request keys use a
+/// not establish that two calls are copies. Responses recovered after a
+/// context-window reset have their own sequence, so they never move the numbers
+/// of responses that were recorded without them. Supplementary request keys use a
 /// separate namespace and never consume native response positions.
 pub fn parse_codex_file_resumable(
     path: &Path,
@@ -1203,6 +1297,200 @@ mod tests {
             turn_context(2, TURN, "gpt-5.6-sol", "/work/a.b-c"),
         ]
         .concat()
+    }
+
+    /// Codex answers a request over the context window by replacing its running
+    /// total with zero counters and `total_tokens` set to the window.
+    fn context_window_filled(ordinal: u64) -> String {
+        let block = |total: u64| {
+            format!(
+                r#"{{"input_tokens":0,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":{total}}}"#
+            )
+        };
+        token_count_raw(ordinal, &block(1_150_000), &block(0))
+    }
+
+    /// The `n`-th response of 50,000 input and 1,000 output after a reset, when
+    /// the running total holds only responses since that reset.
+    fn after_reset(ordinal: u64, n: u64) -> String {
+        token_count_raw(
+            ordinal,
+            &format!(
+                r#"{{"input_tokens":{},"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":{},"reasoning_output_tokens":0,"total_tokens":{}}}"#,
+                50_000 * n,
+                1_000 * n,
+                1_150_000 + 51_000 * n
+            ),
+            &usage_block([50_000, 0, 0, 1_000, 0]),
+        )
+    }
+
+    fn refs(calls: &[CodexCall]) -> Vec<&str> {
+        calls
+            .iter()
+            .map(|call| call.producer_ref.as_str())
+            .collect()
+    }
+
+    /// Reading the file in two parts, split after any line, gives the calls and
+    /// counts of one full read.
+    fn assert_every_resume_equals_a_full_read(text: &str) {
+        let (_dir, path) = file_with(text);
+        let full = parse(&path, None);
+        let mut split = 0;
+        for line in text.split_inclusive('\n') {
+            split += line.len();
+            std::fs::write(&path, &text[..split]).unwrap();
+            let first = parse(&path, None);
+            append(&path, &text[split..]);
+            let rest = parse(&path, first.resume);
+            assert!(rest.resumed, "split at byte {split}");
+            let mut counts = first.counts;
+            counts.add(&rest.counts);
+            assert_eq!(counts, full.counts, "split at byte {split}");
+            assert_eq!(
+                [first.calls, rest.calls].concat(),
+                full.calls,
+                "split at byte {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn calls_after_a_context_window_reset_are_recorded() {
+        let big = [1_100_000, 0, 0, 40_000, 0];
+        let mut text = head() + &token_count(3, big, big) + &context_window_filled(4);
+        // The filled total is re-sent with the next rate-limit update.
+        text += &context_window_filled(5);
+        text += &task_started(6, "after-the-error");
+        for n in 1..=10 {
+            text += &after_reset(6 + n, n);
+        }
+        let (_dir, path) = file_with(&text);
+        let parse = parse(&path, None);
+        assert_eq!(
+            parse.calls.len(),
+            11,
+            "ten billed responses follow the error"
+        );
+        assert_eq!(parse.calls[0].producer_ref, format!("{TURN}:1"));
+        assert_eq!(
+            parse.calls[10].producer_ref,
+            "after-the-error:after-reset:10"
+        );
+        assert_eq!(parse.calls[10].usage.input, CodexDerived::Measured(50_000));
+        assert_eq!(
+            (
+                parse.counts.total_resets,
+                parse.counts.repeated_totals,
+                parse.counts.usage_not_ingested(),
+                parse.counts.last_disagrees_with_total
+            ),
+            (1, 1, 0, 0)
+        );
+        assert_every_resume_equals_a_full_read(&text);
+    }
+
+    /// Responses from the point where the new total passes the old one were
+    /// recorded before resets were recognised, numbered as if the earlier ones
+    /// did not exist. They keep those numbers, in a second reset as well.
+    #[test]
+    fn responses_past_the_old_total_keep_their_numbers_across_two_resets() {
+        let old = [120_000, 0, 0, 2_500, 0];
+        let mut text = head() + &token_count(3, old, old) + &context_window_filled(4);
+        for n in 1..=4 {
+            text += &after_reset(4 + n, n);
+        }
+        text += &context_window_filled(9);
+        text += &task_started(10, "second");
+        for n in 1..=5 {
+            text += &after_reset(10 + n, n);
+        }
+        let (_dir, path) = file_with(&text);
+        let parse = parse(&path, None);
+        let own = |suffix: &str| format!("{TURN}:{suffix}");
+        assert_eq!(
+            refs(&parse.calls),
+            [
+                own("1"),
+                own("after-reset:1"),
+                own("after-reset:2"),
+                own("2"),
+                own("3"),
+                "second:after-reset:1".into(),
+                "second:after-reset:2".into(),
+                "second:after-reset:3".into(),
+                "second:after-reset:4".into(),
+                "second:1".into(),
+            ]
+        );
+        assert_eq!(parse.counts.total_resets, 2);
+        assert_every_resume_equals_a_full_read(&text);
+    }
+
+    /// Newer Codex versions write a request record before each `token_count`.
+    /// After a reset those records were already the recorded calls, so no native
+    /// copy is added beside them.
+    #[test]
+    fn request_records_after_a_reset_stay_the_only_copy() {
+        let request = |id: &str, counters: [u64; 5]| {
+            format!(
+                "{{\"type\":\"token_usage_record\",\"payload\":{{\"thread_id\":\"{THREAD}\",\"turn_id\":\"{TURN}\",\"response_id\":\"{id}\",\"usage\":{}}}}}\n",
+                usage_block(counters)
+            )
+        };
+        let big = [1_100_000, 0, 0, 40_000, 0];
+        let small = [50_000, 0, 0, 1_000, 0];
+        let text = [
+            head(),
+            request("a", big),
+            token_count(3, big, big),
+            context_window_filled(4),
+            request("b", small),
+            after_reset(5, 1),
+            request("c", small),
+            after_reset(6, 2),
+            task_started(7, "next"),
+        ]
+        .concat();
+        let (_dir, path) = file_with(&text);
+        let parse = parse(&path, None);
+        assert_eq!(
+            refs(&parse.calls),
+            [
+                format!("{TURN}:1"),
+                format!("{THREAD}:request:response:b"),
+                format!("{THREAD}:request:response:c"),
+            ]
+        );
+        assert_every_resume_equals_a_full_read(&text);
+    }
+
+    /// Only a reset to zero counters is a new baseline. A total that merely
+    /// goes down is still counted and dropped, and does not move the baseline.
+    #[test]
+    fn a_total_that_merely_goes_down_is_still_dropped() {
+        let first = [100, 0, 0, 10, 0];
+        let text = [
+            head(),
+            token_count(3, first, first),
+            token_count(4, [50, 0, 0, 5, 0], [50, 0, 0, 5, 0]),
+            token_count(5, [60, 0, 0, 6, 0], [10, 0, 0, 1, 0]),
+            token_count(6, [0, 0, 0, 5, 0], [0, 0, 0, 5, 0]),
+            token_count(7, [150, 0, 0, 15, 0], [50, 0, 0, 5, 0]),
+        ]
+        .concat();
+        let (_dir, path) = file_with(&text);
+        let parse = parse(&path, None);
+        assert_eq!(
+            refs(&parse.calls),
+            [format!("{TURN}:1"), format!("{TURN}:2")]
+        );
+        assert_eq!(
+            (parse.counts.regressed_totals, parse.counts.total_resets),
+            (3, 0)
+        );
+        assert_every_resume_equals_a_full_read(&text);
     }
 
     #[test]

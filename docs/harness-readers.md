@@ -328,7 +328,7 @@ Each source resolves its store path by these rules, implemented in
 |---|---|---|---|
 | `thalamus-payer` | One row-less attempt, or one entry of its model fallback array | `attempt_id`, or `<attempt_id>#<1-based entry position>` | session |
 | `claude-code` | One API request: the records sharing a `requestId` (or, without one, a `message.id`), folded at the per-field maximum | `requestId`, else `message.id` | none |
-| `codex` | One advancing `token_count` record (`last_token_usage`) | `<turn id>:<n>` for the n-th response of the turn, else `<thread id>:ordinal:<n>` | `session_meta.session_id` |
+| `codex` | One advancing `token_count` record (`last_token_usage`) | `<turn id>:<n>` for the n-th response of the turn, `<turn id>:after-reset:<n>` for one recovered after a context-window reset, else `<thread id>:ordinal:<n>` | `session_meta.session_id` |
 | `codex` | One otherwise unconfirmed `token_usage_record` | `<thread id>:request:response:<response id>`, else `<thread id>:request:ordinal:<n>` | `session_meta.session_id` |
 | `opencode`, `opencode-thalamus` | One assistant `message` row whose tokens are final (`time.completed` or `finish` set) | `message.id` | none |
 | `opencode`, `opencode-thalamus` | One v2-only assistant `session_message` row with tokens, completed or quiet for one hour | `session_message.id` | none |
@@ -478,6 +478,21 @@ Rules that affect what is recorded:
   A change in size or file identity makes the drain try the archive again.
   Activity without supported usage produces a visible set-aside record; its
   token quantities remain unknown.
+- When a Codex request exceeds the context window, Codex replaces its running
+  total with zero counters. That record is a new baseline and no call. Calls
+  after it are recorded as usual. A total that only goes down is still counted
+  as `regressed_totals`, degrades health and is not ingested.
+  Earlier versions dropped every call after a reset until the new total passed
+  the old one, and numbered the calls from there on `<turn id>:1`, `<turn id>:2`
+  and so on. Those calls keep exactly those references, so re-reading them is an
+  exact redelivery. The calls that used to be dropped have a separate sequence,
+  `<turn id>:after-reset:<n>`. Where Codex also wrote a request record, that
+  record was already recorded and stays the only copy. Tests:
+  `calls_after_a_context_window_reset_are_recorded`,
+  `responses_past_the_old_total_keep_their_numbers_across_two_resets`,
+  `request_records_after_a_reset_stay_the_only_copy`,
+  `a_total_that_merely_goes_down_is_still_dropped`,
+  `calls_dropped_after_a_codex_reset_are_added_without_touching_recorded_ones`.
 - Codex request records are matched to native token counts when input and output
   agree, as do any other counters and response IDs reported by both records,
   regardless of which record appears first. A terminal event, new turn or

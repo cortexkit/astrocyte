@@ -1332,6 +1332,103 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    /// A rollout whose running total was reset to zero counters, then grew past
+    /// the old total again. `whole` is false for only the records an older
+    /// version accepted: it dropped the reset and the two responses after it.
+    fn reset_rollout(whole: bool) -> String {
+        let reset = r#"{"timestamp":"2026-07-09T21:12:37.335Z","ordinal":4,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":200},"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":90}}}}"#;
+        // After a reset to a 200-token window, `total_tokens` grows from 200.
+        let step = |ordinal, input: u64, output: u64, last| {
+            token_count(ordinal, [input, 0, 0, output, 0], last).replacen(
+                &format!(r#""total_tokens":{}"#, input + output),
+                &format!(r#""total_tokens":{}"#, 200 + input + output),
+                1,
+            )
+        };
+        let mut text = session_meta(THREAD, None)
+            + &turn(1, TURN)
+            + &token_count(3, [100, 0, 0, 10, 0], [100, 0, 0, 10, 0]);
+        if whole {
+            text += reset;
+            text.push('\n');
+        }
+        text += &turn(5, "later");
+        if whole {
+            text += &step(7, 40, 4, [40, 0, 0, 4, 0]);
+            text += &step(8, 90, 9, [50, 0, 0, 5, 0]);
+        }
+        text += &step(9, 150, 15, [60, 0, 0, 6, 0]);
+        text += &step(10, 220, 22, [70, 0, 0, 7, 0]);
+        text
+    }
+
+    /// A ledger written before resets were recognised holds the calls before
+    /// the reset and those past the old total. Reading the whole file adds only
+    /// the calls that were dropped, whether from the start, from an archive, or
+    /// from a resume point between the reset and the old total.
+    #[test]
+    fn calls_dropped_after_a_codex_reset_are_added_without_touching_recorded_ones() {
+        let recovered = BTreeSet::from([
+            format!("{TURN}:1"),
+            "later:after-reset:1".into(),
+            "later:after-reset:2".into(),
+            "later:1".into(),
+            "later:2".into(),
+        ]);
+        let whole = reset_rollout(true);
+        for read in ["full", "resumed", "archive"] {
+            let temp = TempDir::new().unwrap();
+            let state = test_state();
+            write_file(temp.path(), "sessions/a.jsonl", &reset_rollout(false));
+            assert_eq!(
+                drain(&CodexSource::at(temp.path()), &state, 1).rows_recorded,
+                3
+            );
+            let before = quantities(&state, "later:1");
+
+            let source = CodexSource::at(temp.path());
+            let mut outcomes = Vec::new();
+            match read {
+                "full" => {
+                    write_file(temp.path(), "sessions/a.jsonl", &whole);
+                }
+                "archive" => {
+                    fs::remove_file(temp.path().join("sessions/a.jsonl")).unwrap();
+                    write_archive(temp.path(), "a.jsonl.zst", &whole);
+                }
+                _ => {
+                    let split = whole.find("\"ordinal\":8,").unwrap();
+                    let split = whole[..split].rfind('\n').unwrap() + 1;
+                    let path = write_file(temp.path(), "sessions/a.jsonl", &whole[..split]);
+                    outcomes.push(drain(&source, &state, 2));
+                    append(&path, &whole[split..]);
+                }
+            }
+            outcomes.push(drain(&source, &state, 3));
+            let total =
+                |count: fn(&CodexDrainOutcome) -> usize| outcomes.iter().map(count).sum::<usize>();
+            assert_eq!(total(|outcome| outcome.rows_recorded), 2, "{read}");
+            assert_eq!(total(|outcome| outcome.exact_redeliveries), 3, "{read}");
+            assert_eq!(
+                total(|outcome| outcome.quarantined_redeliveries),
+                0,
+                "{read}"
+            );
+            assert_eq!(event_refs(&state), recovered, "{read}");
+            assert_eq!(quantities(&state, "later:1"), before, "{read}");
+            assert_eq!(
+                count(
+                    &state,
+                    "SELECT sum(quantity_units) FROM measurement WHERE role='input'"
+                ),
+                100 + 40 + 50 + 60 + 70,
+                "{read}"
+            );
+            run_iteration_with_codex(&state, &[], &source, &NEVER_STOP);
+            assert!(state.producer_degraded_reason("codex").is_none(), "{read}");
+        }
+    }
+
     #[cfg(unix)]
     fn set_mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
