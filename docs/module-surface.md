@@ -1009,7 +1009,8 @@ not placed on the timeline). Each step has these fields:
 - `request_body_len` is optional and is not populated by the current readers. On a prompt drop,
   `request_size` is present when both adjacent steps report body lengths:
   `smaller` when the current body is shorter, otherwise `not_smaller`.
-- `prompt`, which is input plus cache read plus cache write.
+- `prompt`, which is input plus cache read plus cache write. It is 0 for a
+  request that failed or was cancelled before any count was reported.
 - `retention`, `verdict` and `prompt_dropped`. `retention` is served
   unrounded and unclamped: a non-negative number that may exceed 1 when a step
   reads more cache than expected.
@@ -1032,12 +1033,13 @@ step's verdict does not depend on the page size. The rules are the Magic
 Context dashboard's:
 
 - A step without a stored cache read is `unknown`. It is also never the
-  baseline the next step is compared with.
+  baseline the next step is compared with, and neither is a step whose `prompt`
+  is 0.
 - In a session where no step ever read a positive number of cached tokens,
   every step is `unknown`. Codex is the exception.
 - The session's first step is `cold_start`.
 - Otherwise, the step is compared with the last earlier step that reported its
-  cache. When there is none, or that step read zero, the verdict is `stable`
+  cache and has a prompt. When there is none, or that step read zero, the verdict is `stable`
   with no `retention`. Otherwise, `expected` is that step's cache read plus its
   growth, which is its cache write when positive and otherwise its uncached
   input. `retention` is this step's cache read divided by `expected`.
@@ -1047,7 +1049,8 @@ Context dashboard's:
 - A cache read of zero is `full_bust`. Otherwise, a `retention` of at least
   0.95 is `stable`, at least 0.80 is `warning`, and anything lower is `bust`.
 - `prompt_dropped` is true when `prompt` is at least 15,000 tokens smaller than
-  that earlier step's prompt.
+  that earlier step's prompt. It is never true when `prompt` is 0: a request
+  without a prompt was not answered, so there is nothing to compare.
 
 The serving side keeps the newest 1,000 steps of up to 200 sessions active in
 the last 24 hours in memory. It loads them at startup and adds each commit's

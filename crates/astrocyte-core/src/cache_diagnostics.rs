@@ -94,14 +94,19 @@ impl StepCounts {
             .saturating_add(self.cache_write.unwrap_or(0))
     }
 
-    /// A step reports its cache when its reader stored a cache read.
-    pub fn reports_cache(&self) -> bool {
-        self.cache_read.is_some()
+    /// Whether later steps are compared with this one: it reported a cache
+    /// read, and its prompt is not empty. A model never answers an empty
+    /// prompt, so a prompt of zero belongs to a request that failed or was
+    /// cancelled, even when its counts are reported zeros. Such a step says
+    /// nothing about the cache the session still has.
+    pub fn is_baseline(&self) -> bool {
+        self.cache_read.is_some() && self.prompt() > 0
     }
 }
 
 /// What the verdict rules need to know about the steps before a run of
-/// steps: whether there are any, and the last one that reported its cache.
+/// steps: whether there are any, and the last one they are compared with (see
+/// [`StepCounts::is_baseline`]).
 /// Folding every earlier step of the session with [`Lead::advance`] gives the
 /// lead of the next one, so a window's lead carries the whole session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,7 +119,7 @@ pub struct Lead {
 impl Lead {
     pub fn advance(&mut self, step: &StepCounts) {
         self.earlier_steps = true;
-        if step.reports_cache() {
+        if step.is_baseline() {
             self.baseline = Some(*step);
         }
     }
@@ -215,12 +220,14 @@ fn derive_step(
             },
         },
     };
-    let prompt_dropped = lead.baseline.is_some_and(|previous| {
-        previous
-            .prompt()
-            .checked_sub(prompt)
-            .is_some_and(|drop| drop >= DROP_MIN_TOKENS)
-    });
+    // An empty prompt is a failed or cancelled request, not a smaller prompt.
+    let prompt_dropped = prompt > 0
+        && lead.baseline.is_some_and(|previous| {
+            previous
+                .prompt()
+                .checked_sub(prompt)
+                .is_some_and(|drop| drop >= DROP_MIN_TOKENS)
+        });
     Derived {
         prompt,
         retention,
@@ -349,6 +356,34 @@ macro_rules! step_columns {
     };
 }
 
+/// Whether the event with key `$key` stored a positive prompt count.
+macro_rules! has_prompt {
+    ($key:literal) => {
+        concat!(
+            " AND EXISTS (SELECT 1 FROM measurement q WHERE q.event_key=",
+            $key,
+            " AND q.role IN ('input','cache_read','cache_write') AND q.unit IN ",
+            cache_token_units_sql!(),
+            " AND q.quantity_exponent=0 AND q.quantity_units>0)"
+        )
+    };
+}
+
+macro_rules! baseline_sql {
+    ($($filter:tt)*) => {
+        concat!(
+            "SELECT ",
+            step_columns!(),
+            " WHERE e.event_key=(SELECT r.event_key FROM cache_read_session c",
+            " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
+            " WHERE c.producer=?2 AND c.session=?1 AND r.occurred_at_ms<=?3",
+            " AND (r.occurred_at_ms,r.cursor)<(?3,?4)",
+            $($filter)*,
+            " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
+        )
+    };
+}
+
 /// The newest dated steps of one session: `?1` session, `?2` producer,
 /// `?3` limit.
 const WINDOW_SQL: &str = concat!(
@@ -369,15 +404,11 @@ const EARLIER_SQL: &str = "SELECT EXISTS (SELECT 1 FROM usage_event e
 /// cache read. Asking the ledger instead walked every earlier step of the
 /// session when none had reported one. The `<=` bound lets the seek start at
 /// `?3`; the row-value test then drops the steps at `?3` from `?4` on.
-const BASELINE_SQL: &str = concat!(
-    "SELECT ",
-    step_columns!(),
-    " WHERE e.event_key=(SELECT r.event_key FROM cache_read_session c",
-    " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
-    " WHERE c.producer=?2 AND c.session=?1 AND r.occurred_at_ms<=?3",
-    " AND (r.occurred_at_ms,r.cursor)<(?3,?4)",
-    " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
-);
+const BASELINE_SQL: &str = baseline_sql!("");
+/// [`BASELINE_SQL`], passing over steps with an empty prompt. Few steps have
+/// one, so this runs only when the last cache-reporting step does, and the
+/// usual read stays free of the extra probe.
+const PROMPTED_BASELINE_SQL: &str = baseline_sql!(has_prompt!("r.event_key"));
 /// Whether a dated step of the session read a positive number of cached
 /// tokens, from the session's row in the cache-read projection.
 const READS_CACHE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM cache_read_session
@@ -548,15 +579,40 @@ fn lead_before(
     if !earlier_steps {
         return Ok(Lead::default());
     }
-    let baseline = conn
-        .prepare_cached(projection_sql!(BASELINE_SQL, WALK_BASELINE_SQL))?
-        .query_row(params![session, producer, occurred_at_ms, cursor], step_row)
-        .optional()?;
+    let baseline = baseline_before(conn, producer, session, occurred_at_ms, cursor)?;
     Ok(Lead {
         earlier_steps,
-        baseline: baseline.map(|step| step.counts()),
+        baseline: baseline.map(|(_, counts)| counts),
         request_body_len: None,
     })
+}
+
+/// The time and counts of the last recorded step before `(occurred_at_ms, cursor)` that
+/// later steps are compared with.
+fn baseline_before(
+    conn: &Connection,
+    producer: &str,
+    session: &str,
+    occurred_at_ms: i64,
+    cursor: i64,
+) -> rusqlite::Result<Option<(i64, StepCounts)>> {
+    let read = |sql: &str| {
+        conn.prepare_cached(sql)?
+            .query_row(params![session, producer, occurred_at_ms, cursor], |row| {
+                step_row(row).map(|step| (step.occurred_at_ms, step.counts()))
+            })
+            .optional()
+    };
+    let Some(last) = read(projection_sql!(BASELINE_SQL, WALK_BASELINE_SQL))? else {
+        return Ok(None);
+    };
+    if last.1.is_baseline() {
+        return Ok(Some(last));
+    }
+    read(projection_sql!(
+        PROMPTED_BASELINE_SQL,
+        WALK_PROMPTED_BASELINE_SQL
+    ))
 }
 
 /// The newest time of a dated step before `(?3 time, ?4 key)`, or NULL.
@@ -599,10 +655,7 @@ pub fn unrecorded_step(
         None
     };
     let recorded_baseline = match recorded_latest {
-        Some(_) => conn
-            .prepare_cached(projection_sql!(BASELINE_SQL, WALK_BASELINE_SQL))?
-            .query_row(params![session, producer, at, i64::MAX], step_row)
-            .optional()?,
+        Some(_) => baseline_before(conn, producer, session, at, i64::MAX)?,
         None => None,
     };
     let earlier: Vec<&UnrecordedStep> = unrecorded
@@ -612,15 +665,15 @@ pub fn unrecorded_step(
     let latest_unrecorded = earlier.iter().max_by_key(|step| step.occurred_at_ms);
     let unrecorded_baseline = earlier
         .iter()
-        .filter(|step| step.counts.reports_cache())
+        .filter(|step| step.counts.is_baseline())
         .max_by_key(|step| step.occurred_at_ms);
     // The later of the two baselines is the session's last cache report; on
     // equal times the recorded one is kept, as recorded steps sort first.
     let baseline = match (recorded_baseline, unrecorded_baseline) {
-        (Some(recorded), Some(other)) if other.occurred_at_ms > recorded.occurred_at_ms => {
+        (Some((recorded_at, _)), Some(other)) if other.occurred_at_ms > recorded_at => {
             Some(other.counts)
         }
-        (Some(recorded), _) => Some(recorded.counts()),
+        (Some((_, recorded)), _) => Some(recorded),
         (None, other) => other.map(|other| other.counts),
     };
     // The ledger stores no request body lengths, so the previous step's
@@ -1389,17 +1442,25 @@ mod tests {
     /// The reads the cache-read projection replaced, as they were. Each walks
     /// the session's history in the ledger; the differential tests use them
     /// as the reference answers.
-    pub(super) const WALK_BASELINE_SQL: &str = concat!(
-        "SELECT ",
-        step_columns!(),
-        " WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms IS NOT NULL",
-        " AND (e.occurred_at_ms,s.cursor)<(?3,?4)",
-        " AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=e.event_key",
-        " AND m.role='cache_read' AND m.unit IN ",
-        cache_token_units_sql!(),
-        " AND m.quantity_exponent=0)",
-        " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT 1"
-    );
+    macro_rules! walk_baseline_sql {
+        ($($filter:tt)*) => {
+            concat!(
+                "SELECT ",
+                step_columns!(),
+                " WHERE e.session=?1 AND e.producer=?2 AND e.occurred_at_ms IS NOT NULL",
+                " AND (e.occurred_at_ms,s.cursor)<(?3,?4)",
+                " AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=e.event_key",
+                " AND m.role='cache_read' AND m.unit IN ",
+                cache_token_units_sql!(),
+                " AND m.quantity_exponent=0)",
+                $($filter)*,
+                " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT 1"
+            )
+        };
+    }
+    pub(super) const WALK_BASELINE_SQL: &str = walk_baseline_sql!("");
+    pub(super) const WALK_PROMPTED_BASELINE_SQL: &str =
+        walk_baseline_sql!(has_prompt!("e.event_key"));
     pub(super) const WALK_READS_CACHE_SQL: &str = concat!(
         "SELECT EXISTS (SELECT 1 FROM usage_event e
          JOIN measurement m ON m.event_key=e.event_key
@@ -1618,6 +1679,80 @@ mod tests {
             .2,
             "the first step has nothing to drop from"
         );
+    }
+
+    /// A failed or cancelled request has an empty prompt, with absent counts
+    /// or reported zeros. It is no dropped prompt, and the step after it is
+    /// compared with the last answered one.
+    #[test]
+    fn an_empty_prompt_neither_drops_nor_becomes_the_baseline() {
+        use Verdict::*;
+        let warm = counts(Some(1_000), Some(40_000), None);
+        for failed in [
+            counts(None, None, None),
+            counts(Some(0), Some(0), Some(0)),
+            counts(None, Some(0), None),
+        ] {
+            let derived = run(
+                CacheModel::Explicit,
+                true,
+                &[warm, failed, counts(Some(500), Some(10_000), None)],
+            );
+            assert!(!derived[1].2, "{failed:?} is no drop: {derived:?}");
+            assert_eq!(
+                derived[2],
+                (Bust, r("0.2439"), true),
+                "compared with the step before {failed:?}"
+            );
+        }
+
+        // The same from the store, for a window that starts after the failed
+        // step and for a step a runner announced.
+        let mut conn = conn();
+        for (session, failed) in [
+            ("absent", counts(None, None, None)),
+            ("zero", counts(Some(0), Some(0), Some(0))),
+        ] {
+            record(
+                &mut conn,
+                &[
+                    step("pi", session, 0, Some(10), warm),
+                    step("pi", session, 1, Some(20), failed),
+                    step("pi", session, 2, Some(30), failed),
+                    step(
+                        "pi",
+                        session,
+                        3,
+                        Some(40),
+                        counts(Some(500), Some(10_000), None),
+                    ),
+                ],
+            );
+            let all = steps_from_store(&conn, &query("pi", session, 10, None)).unwrap();
+            assert!(all.steps[..3].iter().all(|step| !step.prompt_dropped));
+            assert_eq!(all.steps[3].verdict, Bust, "{session}");
+            assert!(all.steps[3].prompt_dropped, "{session}");
+            let last = steps_from_store(&conn, &query("pi", session, 1, None)).unwrap();
+            assert_eq!(last.steps[0], all.steps[3], "{session}");
+            let announced = StepRow {
+                cursor: 0,
+                step_ref: "announced".into(),
+                occurred_at_ms: 35,
+                input: Some(500),
+                cache_read: Some(10_000),
+                cache_write: None,
+                output: None,
+                reasoning: None,
+                provider: None,
+                model: None,
+                finish: None,
+                context_limit: None,
+                request_body_len: None,
+            };
+            let live = unrecorded_step(&conn, "pi", session, announced, &[]).unwrap();
+            assert_eq!(live.verdict, Bust, "{session}");
+            assert!(live.prompt_dropped, "{session}");
+        }
     }
 
     /// Codex: retention is the cached share of the step's own prompt.
@@ -2276,13 +2411,15 @@ mod tests {
 
     /// Every statement the cache-diagnostics reads prepare, including the
     /// ledger walks the cache-read projection replaced.
-    const ALL_SQL: [&str; 14] = [
+    const ALL_SQL: [&str; 16] = [
         WINDOW_SQL,
         EARLIER_SQL,
         BASELINE_SQL,
+        PROMPTED_BASELINE_SQL,
         READS_CACHE_SQL,
         READ_CACHE_THROUGH_SQL,
         WALK_BASELINE_SQL,
+        WALK_PROMPTED_BASELINE_SQL,
         WALK_READS_CACHE_SQL,
         WALK_READ_CACHE_THROUGH_SQL,
         UNDATED_SQL,

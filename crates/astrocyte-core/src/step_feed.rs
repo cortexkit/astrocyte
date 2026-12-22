@@ -336,11 +336,25 @@ const RUNNER_PREVIOUS_SQL: &str = "SELECT e.latest_feed_cursor,f.row_json FROM s
     WHERE e.harness=?1 AND e.session=?2 AND e.step_ref<>?3 AND e.feed_source='runner'
       AND e.latest_feed_cursor IS NOT NULL AND e.occurred_at_ms<?4
     ORDER BY e.occurred_at_ms DESC,e.latest_feed_cursor DESC LIMIT 1";
-const RUNNER_CACHE_SQL: &str = "SELECT e.latest_feed_cursor,f.row_json FROM step_evidence e
+macro_rules! runner_cache_sql {
+    ($filter:literal) => {
+        concat!(
+            "SELECT e.latest_feed_cursor,f.row_json FROM step_evidence e
     JOIN step_feed f ON f.feed_cursor=e.latest_feed_cursor
     WHERE e.harness=?1 AND e.session=?2 AND e.step_ref<>?3 AND e.feed_source='runner'
-      AND e.latest_feed_cursor IS NOT NULL AND e.reports_cache=1 AND e.occurred_at_ms<?4
-    ORDER BY e.occurred_at_ms DESC,e.latest_feed_cursor DESC LIMIT 1";
+      AND e.latest_feed_cursor IS NOT NULL AND e.reports_cache=1 AND e.occurred_at_ms<?4",
+            $filter,
+            "
+    ORDER BY e.occurred_at_ms DESC,e.latest_feed_cursor DESC LIMIT 1"
+        )
+    };
+}
+const RUNNER_CACHE_SQL: &str = runner_cache_sql!("");
+/// [`RUNNER_CACHE_SQL`], passing over failed requests, whose empty prompt is no
+/// baseline. It decodes stored rows, so it runs only when the last
+/// cache-reporting step is such a request.
+const RUNNER_PROMPTED_CACHE_SQL: &str =
+    runner_cache_sql!(" AND json_extract(f.row_json,'$.prompt')>0");
 const RUNNER_POSITIVE_SQL: &str = "SELECT e.latest_feed_cursor,f.row_json FROM step_evidence e
     JOIN step_feed f ON f.feed_cursor=e.latest_feed_cursor
     WHERE e.harness=?1 AND e.session=?2 AND e.step_ref<>?3 AND e.feed_source='runner'
@@ -369,7 +383,8 @@ fn unrecorded_body(body: &str) -> rusqlite::Result<cache::UnrecordedStep> {
 }
 
 /// The verdict needs three witnesses: the latest earlier step, the latest
-/// earlier cache report, and any positive cache read (even a later one).
+/// earlier cache report with a prompt, and any positive cache read (even a
+/// later one).
 /// These chains span runners, unlike the runner-scoped rewrite comparison.
 fn runner_only_steps(
     conn: &Connection,
@@ -378,29 +393,30 @@ fn runner_only_steps(
     step_ref: &str,
     at: i64,
 ) -> rusqlite::Result<Vec<cache::UnrecordedStep>> {
-    let mut bodies = std::collections::BTreeMap::new();
-    for sql in [RUNNER_PREVIOUS_SQL, RUNNER_CACHE_SQL, RUNNER_POSITIVE_SQL] {
+    let mut witnesses = std::collections::BTreeMap::new();
+    let mut witness = |sql: &str| {
         let mut statement = conn.prepare_cached(sql)?;
+        let read = |row: &rusqlite::Row<'_>| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
         let stored = if sql == RUNNER_POSITIVE_SQL {
-            statement
-                .query_row(params![harness, session, step_ref], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .optional()?
+            statement.query_row(params![harness, session, step_ref], read)
         } else {
-            statement
-                .query_row(params![harness, session, step_ref, at], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .optional()?
+            statement.query_row(params![harness, session, step_ref, at], read)
         };
-        if let Some((cursor, body)) = stored {
-            bodies.insert(cursor, body);
-        }
+        let Some((cursor, body)) = stored.optional()? else {
+            return Ok::<_, rusqlite::Error>(None);
+        };
+        let step = unrecorded_body(&body)?;
+        witnesses.insert(cursor, step);
+        Ok(Some(step))
+    };
+    witness(RUNNER_PREVIOUS_SQL)?;
+    if witness(RUNNER_CACHE_SQL)?.is_some_and(|step| !step.counts.is_baseline()) {
+        witness(RUNNER_PROMPTED_CACHE_SQL)?;
     }
+    witness(RUNNER_POSITIVE_SQL)?;
     // max_by_key keeps the last equal-time row. Preserve the old list's feed
     // cursor order when two different witnesses share an occurrence time.
-    bodies.values().map(|body| unrecorded_body(body)).collect()
+    Ok(witnesses.into_values().collect())
 }
 
 /// Add a step a runner announced to the feed as a `runner` row, unless the
@@ -1508,6 +1524,34 @@ mod tests {
         assert!(costs[1] < costs[0] * 125, "{costs:?}");
     }
 
+    /// A failed live request has an empty prompt: it is no dropped prompt, and
+    /// the next live step is compared with the last answered one.
+    #[test]
+    fn an_empty_live_prompt_neither_drops_nor_becomes_the_baseline() {
+        let conn = conn();
+        let mut warm = runner_step("warm", 1);
+        warm.step.cache_read = Some(40_000);
+        append_runner_step(&conn, 10, &warm).unwrap();
+        for (step_ref, at, count) in [("absent", 2, None), ("zero", 3, Some(0))] {
+            let mut failed = runner_step(step_ref, at);
+            failed.step.input = count;
+            failed.step.cache_read = count;
+            append_runner_step(&conn, 10, &failed).unwrap();
+        }
+        let mut lost = runner_step("lost", 4);
+        lost.step.cache_read = Some(10_000);
+        append_runner_step(&conn, 10, &lost).unwrap();
+        let served = |step_ref: &str| -> Value {
+            serde_json::from_str(&newest_body(&conn, "pi", step_ref).unwrap().unwrap()).unwrap()
+        };
+        for step_ref in ["absent", "zero"] {
+            assert_eq!(served(step_ref)["prompt"], 0);
+            assert_eq!(served(step_ref)["prompt_dropped"], false, "{step_ref}");
+        }
+        assert_eq!(served("lost")["verdict"], "bust");
+        assert_eq!(served("lost")["prompt_dropped"], true);
+    }
+
     #[test]
     fn rewrite_runner_append_work_is_independent_of_session_history() {
         let mut costs = Vec::new();
@@ -1559,6 +1603,7 @@ mod tests {
         for (sql, index) in [
             (RUNNER_PREVIOUS_SQL, "step_evidence_runner_previous"),
             (RUNNER_CACHE_SQL, "step_evidence_runner_cache"),
+            (RUNNER_PROMPTED_CACHE_SQL, "step_evidence_runner_cache"),
             (RUNNER_POSITIVE_SQL, "step_evidence_runner_positive"),
         ] {
             let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
@@ -1625,7 +1670,7 @@ mod tests {
         (
             earlier().max_by_key(|row| row.occurred_at_ms),
             earlier()
-                .filter(|row| row.counts.reports_cache())
+                .filter(|row| row.counts.is_baseline())
                 .max_by_key(|row| row.occurred_at_ms),
             rows.iter()
                 .any(|row| row.counts.cache_read.is_some_and(|read| read > 0)),
@@ -1656,6 +1701,9 @@ mod tests {
                 1 => Some(0),
                 _ => Some(10 + next() % 100),
             };
+            if next() % 2 == 0 {
+                step.step.input = None;
+            }
             step.step.request_body_len = Some(next() % 10_000);
             let full =
                 full_runner_only_steps(&conn, &step.harness, &step.session, &step.step.step_ref);
