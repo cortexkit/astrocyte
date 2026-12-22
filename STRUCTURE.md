@@ -102,7 +102,7 @@ A library shared by three binaries: `main.rs` (`ck-astrocyte`) and two tools,
 - `provider_identity.rs`, `file_identity.rs`, `sqlite_uri.rs`, `read_io.rs`:
   provider names, opened-file identity, read-only SQLite URIs and read counters.
 
-Most parsers are adapted from tokscale; see `licenses/tokscale.md`.
+Most parsers are adapted from tokscale; see `THIRD-PARTY-NOTICES.md`.
 
 ## Tests and vectors
 

@@ -1,9 +1,1 @@
-[
-  {
-    "name": "tokscale parsers (source files adapted into ck-astrocyte, not a linked library)",
-    "version": "4.17.0, with selected adaptations from 4.20.0",
-    "license": "MIT",
-    "source": "https://github.com/junhoyeo/tokscale/tree/dcf8d3656bbcecf05d112c6f35f9be328e4f66b7/crates/tokscale-core",
-    "text_file": "tokscale.md"
-  }
-]
+[]

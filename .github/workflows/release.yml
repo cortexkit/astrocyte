@@ -121,6 +121,8 @@ jobs:
       # hides whichever would have finished second.
       fail-fast: false
       matrix:
+        # `glibc` and `linker` describe how a Linux program is linked. The
+        # notices need both, because Zig links its own libraries into it.
         include:
           - asset: ck-astrocyte-darwin-arm64
             runner: macos-latest
@@ -128,9 +130,13 @@ jobs:
           - asset: ck-astrocyte-linux-x64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            glibc: '.2.28'
+            linker: zig
           - asset: ck-astrocyte-linux-arm64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            glibc: '.2.28'
+            linker: zig
           - asset: ck-astrocyte-windows-x64
             runner: windows-2025
             target: x86_64-pc-windows-msvc
@@ -160,8 +166,8 @@ jobs:
       - name: Build Linux release binary for glibc 2.28
         if: runner.os == 'Linux'
         env:
-          RUST_TARGET: ${{ matrix.target }}
-        run: cargo zigbuild --locked --release --workspace --bin ck-astrocyte --target "$RUST_TARGET.2.28"
+          ZIG_TARGET: ${{ matrix.target }}${{ matrix.glibc }}
+        run: cargo zigbuild --locked --release --workspace --bin ck-astrocyte --target "$ZIG_TARGET"
 
       - name: Verify Linux release binary glibc requirements
         if: runner.os == 'Linux'
@@ -202,10 +208,11 @@ jobs:
           fi
 
       - name: Generate third-party notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@e36fa565524e713f5c04b8fd5cb64c5f213291cf
         with:
           manifest-paths: crates/astrocyte-module/Cargo.toml
-          target: ${{ matrix.target }}
+          target: ${{ matrix.target }}${{ matrix.glibc }}
+          linker: ${{ matrix.linker }}
           program-name: ck-astrocyte
           output: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
 
@@ -284,11 +291,12 @@ jobs:
           fi
 
       - name: Check third-party notices in the finished ZIP
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@e36fa565524e713f5c04b8fd5cb64c5f213291cf
         with:
           mode: check
           manifest-paths: crates/astrocyte-module/Cargo.toml
-          target: ${{ matrix.target }}
+          target: ${{ matrix.target }}${{ matrix.glibc }}
+          linker: ${{ matrix.linker }}
           program-name: ck-astrocyte
           archive: ${{ matrix.asset }}.zip
 

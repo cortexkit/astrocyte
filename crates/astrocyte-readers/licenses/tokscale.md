@@ -1,8 +1,7 @@
 # Third-party notices
 
-This file records notices for code adapted in astrocyte. astrocyte itself is
-licensed under the MIT License in [LICENSE](LICENSE). Dependencies retain their
-own licenses.
+This file records notices for code adapted in astrocyte. Release downloads
+print it, so it names files instead of linking to them.
 
 ## tokscale — MIT
 
@@ -11,8 +10,8 @@ Source: https://github.com/junhoyeo/tokscale, release v4.17.0 (tag commit
 
 Selected reader behavior is also adapted from release v4.20.0 (tag commit
 `c1973901fc2f7ba0d134252bfd923c714cc123db`): bounded Codex archive reads,
-request-usage settlement and missing-usage diagnostics, Pi billed operations,
-and Codestral/Devstral provider inference. Astrocyte retains its own immutable
+deciding when the usage of a Codex request is final, missing-usage diagnostics,
+Pi billed operations, and Codestral/Devstral provider inference. Astrocyte retains its own immutable
 event identities, optional measurements and ingestion scheduling.
 
 These files in `crates/astrocyte-readers/src/` are copied from the
@@ -40,9 +39,8 @@ approach of tokscale's Codex incremental cache (`codex_prefix_matches` in
 `sessions/sqlite_read.rs`, `file_identity.rs` and `sqlite_uri.rs` are astrocyte
 code.
 
-The full upstream license is in
-[crates/astrocyte-readers/LICENSE-tokscale](../crates/astrocyte-readers/LICENSE-tokscale),
-which the file headers reference by relative path:
+The full upstream license, which the file headers reference as
+`LICENSE-tokscale`:
 
 ```text
 MIT License
