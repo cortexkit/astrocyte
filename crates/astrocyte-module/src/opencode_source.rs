@@ -15,9 +15,11 @@ use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, RecordDisposition, StepDetail};
 use astrocyte_readers::file_identity::{file_identity, same_identity};
 #[cfg(test)]
-use astrocyte_readers::sessions::opencode::read_opencode_page;
 use astrocyte_readers::sessions::opencode::{
-    read_opencode_page_with_list, OpenCodeCursor, OpenCodeMessage, OpenCodeReadError,
+    read_opencode_page, read_opencode_page_with_identity_check,
+};
+use astrocyte_readers::sessions::opencode::{
+    read_opencode_page_with_list, OpenCodeCursor, OpenCodeMessage, OpenCodePage, OpenCodeReadError,
     OpenCodeRowList, OpenCodeScanCost, OpenCodeTailPage, OpenCodeTailReader, OpenCodeTailRequest,
     OpenCodeTotals,
 };
@@ -374,6 +376,9 @@ pub(crate) struct OpenCodeDrainOutcome {
     pub high_water_ordinal: Option<i64>,
     /// SQLite work this drain did against OpenCode's database.
     pub cost: OpenCodeScanCost,
+    /// How long a full pass spent reading its page.
+    #[cfg(test)]
+    pub read_time: std::time::Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -1139,21 +1144,24 @@ impl OpenCodeSource {
         {
             cache.row_list = None;
         }
+        let cursor = stored.as_ref().map(|position| &position.cursor);
+        let check_remount = stored
+            .as_ref()
+            .is_some_and(|position| position.identity == DurableIdentity::DeviceChanged);
         #[cfg(test)]
-        if self.scans_every_page {
-            cache.row_list = None;
-        }
-        let page = match read_opencode_page_with_list(
+        let read_started = std::time::Instant::now();
+        let read = self.read_page(
             root,
-            stored.as_ref().map(|position| &position.cursor),
-            stored
-                .as_ref()
-                .is_some_and(|position| position.identity == DurableIdentity::DeviceChanged),
+            cursor,
+            check_remount,
             page_limit,
             recorded_at_ms,
             &mut cache.row_list,
             stop,
-        ) {
+        );
+        #[cfg(test)]
+        let read_time = read_started.elapsed();
+        let page = match read {
             Ok(page) => page,
             Err(error) => {
                 if self.skip_v2_only_store(state, cache, root, stop)? {
@@ -1221,10 +1229,47 @@ impl OpenCodeSource {
             consumed_ordinal: Some(page.consumed_ordinal),
             high_water_ordinal: Some(page.high_water_ordinal),
             cost: page.cost,
+            #[cfg(test)]
+            read_time,
             ..OpenCodeDrainOutcome::default()
         };
         outcome.count(committed);
         Ok(outcome)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the reader's own arguments, passed on"
+    )]
+    fn read_page(
+        &self,
+        root: &Path,
+        cursor: Option<&OpenCodeCursor>,
+        check_remount: bool,
+        page_limit: usize,
+        now_ms: i64,
+        row_list: &mut Option<OpenCodeRowList>,
+        stop: &AtomicBool,
+    ) -> Result<OpenCodePage, OpenCodeReadError> {
+        #[cfg(test)]
+        if self.scans_every_page {
+            return read_opencode_page_with_identity_check(
+                root,
+                cursor,
+                check_remount,
+                page_limit,
+                stop,
+            );
+        }
+        read_opencode_page_with_list(
+            root,
+            cursor,
+            check_remount,
+            page_limit,
+            now_ms,
+            row_list,
+            stop,
+        )
     }
 
     fn skip_v2_only_store(

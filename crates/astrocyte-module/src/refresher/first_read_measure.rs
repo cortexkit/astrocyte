@@ -1,10 +1,10 @@
 //! Measures how long the refresher loop needs to read large new OpenCode
-//! stores, and how much of its work is the reader's own. OpenCode names no sign-in, so its calls have no known charge basis
-//! and leave the pricing queue without a price. Run on request:
+//! stores, and how much of its work is the reader's own. OpenCode does not
+//! record how the person signed in, so whether its calls are billed is unknown,
+//! and they leave the pricing queue without a price. Run on request:
 //! `cargo test --release --workspace first_read_measure -- --ignored --nocapture`.
 
 use super::*;
-use harness_drain::HarnessSource as _;
 use rusqlite::Connection;
 use std::cell::Cell;
 
@@ -154,6 +154,9 @@ struct Reads {
     pages: u32,
     time: Duration,
     slowest: Duration,
+    /// The part of `time` spent reading the store. The rest writes the ledger.
+    reading: Duration,
+    slowest_read: Duration,
     vm_steps: u64,
 }
 
@@ -179,6 +182,8 @@ impl harness_drain::HarnessSource for Timed {
         full.pages += 1;
         full.time += time;
         full.slowest = full.slowest.max(time);
+        full.reading += outcome.read_time;
+        full.slowest_read = full.slowest_read.max(outcome.read_time);
         full.vm_steps += outcome.cost.vm_steps;
         Ok(None)
     }
@@ -235,13 +240,17 @@ fn measure_opencode_1(rows: i64) {
     let full = source.full.lock().unwrap();
     println!(
         "{rows} rows: read after {} ticks and {:.1?}, {:.1?} of it work: \
-         {:.1?} in {} full drains (slowest {:.2?}, {} million SQLite steps), {:.1?} in the fast lane",
+         {:.1?} in {} full drains (slowest {:.2?}), \
+         of which {:.1?} reads the store (slowest {:.2?}, {} million SQLite steps); \
+         {:.1?} in the fast lane",
         state.interval_waits_for_test(),
         elapsed(),
         started.elapsed(),
         full.time,
         full.pages,
         full.slowest,
+        full.reading,
+        full.slowest_read,
         full.vm_steps / 1_000_000,
         source.fast.lock().unwrap(),
     );

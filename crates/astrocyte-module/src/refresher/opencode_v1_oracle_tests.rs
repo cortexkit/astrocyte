@@ -73,7 +73,8 @@ impl World {
         let store = Connection::open(&path).unwrap();
         store
             .execute_batch(&format!(
-                "CREATE TABLE message {TABLE};
+                "PRAGMA synchronous=OFF;
+                 CREATE TABLE message {TABLE};
                  CREATE TABLE session (id TEXT PRIMARY KEY, time_created INTEGER);"
             ))
             .unwrap();
