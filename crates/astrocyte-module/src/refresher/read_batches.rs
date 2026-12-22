@@ -8,8 +8,12 @@
 //! the reader remember how far it read those files. A failed write therefore
 //! loses one batch, and its files are read again.
 //!
-//! A pass that reaches its time limit while some file was never read stops
-//! there, and the next drain continues it. [`ReadPass`] holds which files the
+//! One file can hold most of a history, because a session can go on for months.
+//! So a long file is read in parts too. Each part ends at a line boundary and
+//! leaves the same resume point as a file that ends there.
+//!
+//! A pass that reaches its time limit in the middle of a file, or while some file
+//! was never read, stops there, and the next drain continues it. [`ReadPass`] holds which files the
 //! pass already settled, so a continued pass neither checks them again nor
 //! forgets what they reported.
 //!
@@ -25,36 +29,52 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{DrainMode, ResumeCache};
+use astrocyte_readers::sessions::jsonl_resume::PartLimit;
+
+use super::{DrainMode, FileStat, ResumeCache};
 use crate::refresher::SourceDrainError;
 
 /// When a full pass writes what it collected, and when it stops for now.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BatchLimits {
-    /// Write a batch once it holds this many calls and set-aside records. One
-    /// file is never split, so a batch can hold more.
+    /// Write a batch once it holds this many calls and set-aside records.
     pub records: usize,
-    /// End the pass after this much work if a file that was never read remains.
+    /// Write a batch once this much of one file was read. Tool output between
+    /// two calls can be long, and reading it takes time although it is not kept.
+    pub bytes: u64,
+    /// End the pass after this much work if some history was never read.
     pub work: Duration,
 }
 
 impl BatchLimits {
     const RECORDS: usize = 2_000;
+    const BYTES: u64 = 32 * 1024 * 1024;
     /// The refresher thread also prices calls, polls quotas and answers bus
     /// events, so one piece of a long history must stay short.
     pub(crate) const WORK: Duration = Duration::from_secs(2);
 
     /// Everything in one batch.
+    #[cfg(test)]
     pub(crate) const UNLIMITED: Self = Self {
         records: usize::MAX,
+        bytes: u64::MAX,
         work: Duration::MAX,
     };
+
+    /// How much of the next file still fits into a batch that holds `records`.
+    fn part(self, records: usize) -> PartLimit {
+        PartLimit {
+            records: self.records.saturating_sub(records).max(1),
+            bytes: self.bytes,
+        }
+    }
 }
 
 impl Default for BatchLimits {
     fn default() -> Self {
         Self {
             records: Self::RECORDS,
+            bytes: Self::BYTES,
             // A test decides itself where a pass ends; the speed of the machine
             // that runs it must not.
             work: if cfg!(test) {
@@ -84,7 +104,24 @@ struct Progress<O> {
     unread_history: bool,
 }
 
+/// How a drain goes through its files.
+pub(crate) enum Lane<'a, O> {
+    /// Every file to its end, in batches, over as many drains as it takes.
+    Full(&'a ReadPass<O>),
+    /// At most one part of each file, in one transaction. The rest of a longer
+    /// file is left to the next full pass.
+    Once(PartLimit),
+}
+
 impl<O: Default> ReadPass<O> {
+    pub(crate) fn lane(&self, mode: DrainMode) -> Lane<'_, O> {
+        if mode.is_full() {
+            Lane::Full(self)
+        } else {
+            Lane::Once(self.limits.part(0))
+        }
+    }
+
     /// The last drain stopped before files that were never read. False after a
     /// failed drain: the next ordinary tick retries it, and a store that keeps
     /// refusing writes is not retried without a pause.
@@ -115,6 +152,25 @@ impl<O: Default> ReadPass<O> {
     }
 }
 
+/// Where one read of a file stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilePart {
+    /// At its end, or nothing was due, or it can't be read now.
+    Finished,
+    /// At the part limit.
+    MoreToRead,
+}
+
+impl FilePart {
+    pub(crate) fn of(more: bool) -> Self {
+        if more {
+            Self::MoreToRead
+        } else {
+            Self::Finished
+        }
+    }
+}
+
 /// How one reader reads a file, writes a batch and remembers how far it read.
 pub(crate) trait BatchReader {
     /// What was read and not yet written, with the resume state of its files.
@@ -128,13 +184,15 @@ pub(crate) trait BatchReader {
     /// the ledger does not have yet.
     fn never_read(&self, path: &Path) -> bool;
 
-    /// Read one file into the batch. An error abandons the batch and the drain.
+    /// Read one file, or its next part, into the batch. An error abandons the
+    /// batch and the drain. A batch holds at most one part of each file.
     fn read_file(
         &mut self,
         path: &Path,
+        part: PartLimit,
         batch: &mut Self::Batch,
         outcome: &mut Self::Outcome,
-    ) -> Result<(), SourceDrainError>;
+    ) -> Result<FilePart, SourceDrainError>;
 
     /// Calls and set-aside records waiting in the batch.
     fn records(batch: &Self::Batch) -> usize;
@@ -160,25 +218,48 @@ pub(crate) trait BatchReader {
     fn complete(&mut self, files: &[PathBuf]);
 }
 
-/// Read `files` in the given order. `pass` is `None` for a drain that must be
-/// one transaction, such as the fast lane's short tails.
-///
-/// The outcome counts the whole pass so far, including earlier drains of it.
+/// Read `files` in the given order. The outcome counts the whole pass so far,
+/// including earlier drains of it.
 pub(crate) fn read_in_batches<R: BatchReader>(
     reader: &mut R,
-    pass: Option<&ReadPass<R::Outcome>>,
+    lane: Lane<'_, R::Outcome>,
     files: &[PathBuf],
     stop: &AtomicBool,
 ) -> Result<R::Outcome, SourceDrainError> {
-    let mut progress =
-        pass.map_or_else(Progress::default, |pass| std::mem::take(&mut *pass.lock()));
-    let limits = pass.map_or(BatchLimits::UNLIMITED, |pass| pass.limits);
-    let result = read_pass(reader, &mut progress, limits, files, stop);
-    if let Some(pass) = pass {
-        // Also after a failure: the batches before it are committed.
-        *pass.lock() = progress;
+    match lane {
+        Lane::Full(pass) => {
+            let mut progress = std::mem::take(&mut *pass.lock());
+            let result = read_pass(reader, &mut progress, pass.limits, files, stop);
+            // Also after a failure: the batches before it are committed.
+            *pass.lock() = progress;
+            result
+        }
+        Lane::Once(part) => read_once(reader, part, files, stop),
     }
-    result
+}
+
+fn read_once<R: BatchReader>(
+    reader: &mut R,
+    part: PartLimit,
+    files: &[PathBuf],
+    stop: &AtomicBool,
+) -> Result<R::Outcome, SourceDrainError> {
+    let mut outcome = R::Outcome::default();
+    let mut batch = R::Batch::default();
+    for path in files {
+        let read = if stop.load(Ordering::Relaxed) {
+            Err(SourceDrainError::Stopped)
+        } else {
+            reader.read_file(path, part, &mut batch, &mut outcome)
+        };
+        if let Err(error) = read {
+            reader.roll_back(batch);
+            return Err(error);
+        }
+    }
+    commit(reader, batch, &mut outcome, false)?;
+    reader.complete(files);
+    Ok(outcome)
 }
 
 fn read_pass<R: BatchReader>(
@@ -198,30 +279,42 @@ fn read_pass<R: BatchReader>(
     let mut batch = R::Batch::default();
     let mut batch_files = Vec::new();
     for (index, path) in open.iter().enumerate() {
-        if stop.load(Ordering::Relaxed) {
-            reader.roll_back(batch);
-            return Err(SourceDrainError::Stopped);
-        }
         unread -= usize::from(reader.never_read(path));
-        if let Err(error) = reader.read_file(path, &mut batch, &mut outcome) {
-            reader.roll_back(batch);
-            return Err(error);
-        }
-        batch_files.push((*path).clone());
-        if index + 1 == open.len() {
-            break;
-        }
-        // Checking files that were read before is routine work. It runs to the
-        // end of the list: stopping there each time would starve the last files.
-        let pause = unread > 0 && started.elapsed() >= limits.work;
-        if pause || R::records(&batch) >= limits.records {
-            commit(reader, std::mem::take(&mut batch), &mut outcome, true)?;
-            progress.settled.extend(batch_files.drain(..));
-            progress.outcome.clone_from(&outcome);
-        }
-        if pause {
-            progress.unread_history = true;
-            return Ok(outcome);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                reader.roll_back(batch);
+                return Err(SourceDrainError::Stopped);
+            }
+            let part = limits.part(R::records(&batch));
+            let finished = match reader.read_file(path, part, &mut batch, &mut outcome) {
+                Ok(read) => read == FilePart::Finished,
+                Err(error) => {
+                    reader.roll_back(batch);
+                    return Err(error);
+                }
+            };
+            if finished {
+                batch_files.push((*path).clone());
+                if index + 1 == open.len() {
+                    break;
+                }
+            }
+            // Checking files that were read before is routine work. It runs to
+            // the end of the list: stopping there each time would starve the
+            // last files. A file read in part does go on where it stopped.
+            let pause = (unread > 0 || !finished) && started.elapsed() >= limits.work;
+            if pause || !finished || R::records(&batch) >= limits.records {
+                commit(reader, std::mem::take(&mut batch), &mut outcome, true)?;
+                progress.settled.extend(batch_files.drain(..));
+                progress.outcome.clone_from(&outcome);
+            }
+            if pause {
+                progress.unread_history = true;
+                return Ok(outcome);
+            }
+            if finished {
+                break;
+            }
         }
     }
     commit(reader, batch, &mut outcome, false)?;
@@ -292,6 +385,7 @@ impl<P> ResumeCache<P> {
     pub(crate) fn adopt(&mut self, staged: StagedFiles<P>, mode: DrainMode) {
         for path in &staged.paths {
             self.resume.remove(path);
+            self.unfinished.remove(path);
             // The fast lane verifies nothing, so what it does not replace stands.
             if mode.is_full() {
                 self.prefix_verified_ms.remove(path);
@@ -302,6 +396,14 @@ impl<P> ResumeCache<P> {
         self.prefix_verified_ms
             .extend(staged.next.prefix_verified_ms);
         self.windows.extend(staged.next.windows);
+        self.unfinished.extend(staged.next.unfinished);
+    }
+
+    /// Whether the fast lane leaves this file alone. It follows files that grow.
+    /// The unread rest of a long file can be most of a history, and belongs to
+    /// the full pass.
+    pub(crate) fn skipped_by_fast_lane(&self, path: &Path, stat: &FileStat, now: i64) -> bool {
+        self.unfinished.contains(path) || !stat.fast_changed(self.windows.get(path), now)
     }
 
     /// A failed batch whose parser took its resume points out of this cache:
@@ -309,6 +411,7 @@ impl<P> ResumeCache<P> {
     pub(crate) fn forget_consumed(&mut self, paths: &[PathBuf], mode: DrainMode) {
         for path in paths {
             self.resume.remove(path);
+            self.unfinished.remove(path);
             if mode.is_full() {
                 self.prefix_verified_ms.remove(path);
                 self.windows.remove(path);
@@ -320,6 +423,7 @@ impl<P> ResumeCache<P> {
         retain_paths(&mut self.resume, files);
         retain_paths(&mut self.prefix_verified_ms, files);
         self.windows.retain(|path| files.contains(path));
+        self.unfinished.retain(|path| files.contains(path));
     }
 }
 
@@ -331,6 +435,6 @@ pub(crate) fn retain_paths<T>(map: &mut HashMap<PathBuf, T>, files: &HashSet<&Pa
 #[path = "read_batches_tests.rs"]
 mod tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "read_batches_memory_tests.rs"]
 mod memory_tests;

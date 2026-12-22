@@ -138,14 +138,15 @@ impl OmpSource {
                 path.extension()
                     .is_some_and(|extension| extension == "jsonl")
             },
-            |path, previous, check| {
-                let parse = try_parse_omp_file_resumable(path, previous, check, stop)?;
+            |path, previous, check, part| {
+                let parse = try_parse_omp_file_resumable(path, previous, check, stop, part)?;
                 Ok(JsonlRead {
                     resumed: parse.resumed,
                     hashed_bytes: parse.hashed_bytes,
                     counts: parse.counts,
                     calls: parse.calls,
                     resume: parse.resume,
+                    more: parse.more,
                 })
             },
             |call| call.entry_id.as_str(),

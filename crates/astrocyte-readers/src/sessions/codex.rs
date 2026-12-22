@@ -1050,6 +1050,8 @@ pub struct CodexResumableParse {
     pub hashed_bytes: u64,
     /// Decoded archive bytes, including records not used for accounting.
     pub decompressed_bytes: u64,
+    /// The read stopped at its part limit, before the end of the file.
+    pub more: bool,
     pub counts: CodexParseCounts,
 }
 
@@ -1102,6 +1104,7 @@ pub fn parse_codex_file_transactional(
         previous,
         check,
         &std::sync::atomic::AtomicBool::new(false),
+        super::jsonl_resume::PartLimit::WHOLE_FILE,
     )
 }
 
@@ -1110,6 +1113,7 @@ pub fn parse_codex_file_with_stop(
     previous: Option<CodexResumePoint>,
     check: CodexPrefixCheck,
     stop: &std::sync::atomic::AtomicBool,
+    part: super::jsonl_resume::PartLimit,
 ) -> (CodexResumableParse, super::claudecode::ReadTransaction) {
     let mut transaction = super::claudecode::ReadTransaction::default();
     if is_codex_archive(path) {
@@ -1124,10 +1128,11 @@ pub fn parse_codex_file_with_stop(
     let mut set_aside = Vec::new();
     let mut calls = Vec::new();
     let mut buffer = Vec::with_capacity(4096);
+    let collected = std::cell::Cell::new(0);
     let read = super::jsonl_resume::read_appended_lines(
         path,
         previous.map(|point| point.0),
-        super::jsonl_resume::ReadOptions::live(check, stop),
+        super::jsonl_resume::ReadOptions::live(check, stop, part, &collected),
         || fresh,
         |state, _, payload, _| {
             state.lines += 1;
@@ -1136,12 +1141,14 @@ pub fn parse_codex_file_with_stop(
             let Some(payload) = payload else {
                 counts.skipped_lines += 1;
                 set_aside.push((state.lines, "Codex JSONL record exceeds 16 MiB".into()));
+                collected.set(calls.len() + set_aside.len());
                 return;
             };
             parse_line(payload, &mut buffer, state, &mut counts, &mut calls);
             if counts.skipped_lines > skipped {
                 set_aside.push((state.lines, "Codex record could not be decoded".into()));
             }
+            collected.set(calls.len() + set_aside.len());
         },
     );
     let read = match read {
@@ -1167,6 +1174,7 @@ pub fn parse_codex_file_with_stop(
             hashed_bytes: read.hashed_bytes,
             decompressed_bytes: 0,
             counts,
+            more: read.more,
         },
         transaction,
     )

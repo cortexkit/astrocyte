@@ -27,13 +27,26 @@ The Pi, Claude Code, Codex, Oh My Pi, Kimi and Gemini readers save a full pass
 in batches (`read_batches.rs`). They read files in a fixed order. When about
 2,000 calls are collected, one transaction commits them with their set-aside
 records and the source's progress, and only then does the reader keep the resume
-points of exactly those files. One file is never split, so a very long
-transcript makes a larger batch. A failed write or a stop loses only its own
+points of exactly those files. A failed write or a stop loses only its own
 batch: earlier batches stay recorded, and the next drain reads the lost batch's
 files again.
 
-A pass that has worked for two seconds ends early if some file was never read
-in this process, as after a start. The source then reports
+One session can go on for months and hold most of a history, so a long file is
+read in parts. A part ends at a line boundary, after about 2,000 calls or 32 MB,
+and leaves the same resume point as a file that ends there. The pass goes on
+from that point, and it can pause there too. A file that was changed, cut or
+replaced between two parts is treated as it is between two ticks. Until the
+last part is read, the fast lane leaves the file alone. Claude Code writes several
+lines for one call, so a part does not hand over calls whose newest line is
+among its last 256 lines; they wait for the next part. A line that comes later
+than that is compared with the recorded call, as in a file that grew. Codex
+archives and Gemini JSON documents are still read whole: a compressed archive
+has no place to resume at, and a document is one JSON value that Gemini CLI
+writes again each time. So are the Claude Code and Pi folders that
+thalamus-harness declares, because their acknowledgements depend on it.
+
+A pass that has worked for two seconds ends early in the middle of a long file,
+or if some file was never read in this process, as after a start. The source then reports
 `has_unread_history`, and the next drain continues the same pass. It skips the
 files the pass already settled, including unreadable ones, whose reasons stay in
 the health report until the pass ends. Until the last batch, `source_runtime`
@@ -43,9 +56,7 @@ clears the flag. Checking files that were read before is routine work: it never
 ends a pass early and does not count as unread history. After a failed drain
 `has_unread_history` is false, so the next ordinary tick does the retry. Between
 full ticks the fast lane, described below, reads only lines appended to files
-that changed recently; it commits them in one transaction. Declared Claude Code
-and Pi folders are still read in one pass, because their acknowledgements cover
-the whole pass.
+that changed recently; it commits them in one transaction.
 
 Batches don't change what is recorded. Claude Code, Codex, Oh My Pi, Kimi and
 Gemini compare each call only with the ledger, in file order. Pi gives a call
@@ -53,8 +64,9 @@ that several files contain to the best-ranked session: earliest header time,
 then session id, then project root. It reads the headers of new files first and
 then the files in that order, so the first copy to arrive already is the best
 one. A header without a time comes after all others. An owner that is already
-recorded never changes, even if a better-ranked copy appears later. One Pi file
-that can't be opened still fails the pass, and nothing after it is read.
+recorded never changes, even if a better-ranked copy appears later. That is also
+so for a call in a file that could not be read at first: if another file holds a
+copy, the call was recorded with that file's session, and it stays there.
 Tests: `pi_batches_match_whole_passes` and one like it for every other reader,
 `a_failed_batch_keeps_the_earlier_ones_and_the_next_pass_finishes`,
 `a_pass_pauses_at_its_time_limit_only_while_history_is_unread`.
@@ -63,8 +75,19 @@ To recognise copies, Pi keeps two short digests and a shared session rank for
 every call, less than 200 bytes per call. The digest covers exactly the fields
 that must agree between copies; a copy that differs in one of them reaches
 quarantine. The other readers' resume points also keep something for every call:
-Claude Code its whole aggregated call, Kimi and Gemini JSONL each message's
-counts, and Codex up to 512 recent responses per file.
+Claude Code 80 bytes, Gemini JSONL two digests, Kimi each message's counts, and
+Codex up to 512 recent responses per file.
+
+A Claude Code transcript never says that a call is finished: lines of a call
+follow the one with its `stop_reason`, and a compaction copies old lines much
+later. So the reader takes a call as finished only once the ledger holds it.
+From then on a line can only repeat or contradict the call. The reader keeps the
+call's counters, times, stop reason and a digest of its texts, and compares a
+late line with them exactly as with the whole call: a repeat changes nothing, a
+grown counter is sent again and quarantined, and a smaller counter or another
+session, folder, message or model refuses the call. A call that does not fit
+the short form, such as one with a counter above 32 bits, is kept whole. Test:
+`late_lines_give_the_same_result_with_short_and_whole_calls`.
 
 Pi replaces its in-memory identity inventory for a file after a complete
 reread commits, even if the file now contains no calls. A partial reread does
@@ -102,10 +125,11 @@ quiet files. Rewrites before the window are detected within 24 hours. Add
 full-drain latency to these bounds. Changed payloads with existing event identities
 reach quarantine rather than replacing ledger facts. Even an entirely deferred
 full drain commits and advances `source_runtime.last_success_ms`. A file that
-cannot be read does not hold back the others in the Claude Code, Codex, Kimi and
-Oh My Pi readers: the readable files are recorded, health is degraded with that
+cannot be read does not hold back the others in the Pi, Claude Code, Codex, Kimi
+and Oh My Pi readers: the readable files are recorded, health is degraded with that
 file's reason, and the drain preserves the previous success time and sets
-`pending_unknown` in the same transaction as the records it did read. Claude
+`pending_unknown` in the same transaction as the records it did read. A Pi file
+that disappears between the listing and the read is not an error. Pi, Claude
 Code and Codex keep the bad file's resume point and its last full-check time, so
 the next full drain resumes it, or runs its overdue daily check, once it can be
 read. A store root, or a directory below it, that cannot be listed still fails

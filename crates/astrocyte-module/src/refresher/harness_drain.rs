@@ -152,14 +152,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput, RecordDisposition};
-use astrocyte_readers::sessions::jsonl_resume::PrefixCheck;
+use astrocyte_readers::sessions::jsonl_resume::{PartLimit, PrefixCheck};
 use astrocyte_readers::sessions::roles::DerivedRole;
 use rusqlite::params;
 
 use super::forked_copies::{log_skipped, CopyRule};
 use super::SourceDrainError;
 use crate::state::SharedState;
-use read_batches::{read_in_batches, with_cache, BatchReader, ReadPass, StagedFiles};
+use read_batches::{read_in_batches, with_cache, BatchReader, FilePart, ReadPass, StagedFiles};
 
 #[derive(Default)]
 pub(crate) struct WakeDrainOutcome {
@@ -367,6 +367,9 @@ pub(crate) struct ResumeCache<P> {
     pub resume: HashMap<PathBuf, P>,
     pub prefix_verified_ms: HashMap<PathBuf, i64>,
     pub windows: WindowSchedules,
+    /// Files whose resume point is not at the end that was there to read: they
+    /// are read in parts, and more parts follow.
+    pub unfinished: std::collections::HashSet<PathBuf>,
 }
 
 impl<P> Default for ResumeCache<P> {
@@ -375,6 +378,7 @@ impl<P> Default for ResumeCache<P> {
             resume: HashMap::new(),
             prefix_verified_ms: HashMap::new(),
             windows: WindowSchedules::default(),
+            unfinished: std::collections::HashSet::new(),
         }
     }
 }
@@ -967,11 +971,13 @@ pub(crate) struct JsonlRead<P, C, Call> {
     pub counts: C,
     pub calls: Vec<Call>,
     pub resume: Option<P>,
+    /// The read stopped at its part limit.
+    pub more: bool,
 }
 
-/// Read one file after its resume point.
+/// Read one file, or a part of it, after its resume point.
 type ParseJsonl<'a, P, C, Call> =
-    &'a dyn Fn(&Path, Option<P>, PrefixCheck) -> std::io::Result<JsonlRead<P, C, Call>>;
+    &'a dyn Fn(&Path, Option<P>, PrefixCheck, PartLimit) -> std::io::Result<JsonlRead<P, C, Call>>;
 
 /// OMP and Kimi share commit and resume ordering, not their record formats.
 /// Their readers consume resume points; failed drains conservatively reread.
@@ -1019,9 +1025,10 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
     fn read_file(
         &mut self,
         path: &Path,
+        part: PartLimit,
         batch: &mut Self::Batch,
         outcome: &mut Self::Outcome,
-    ) -> Result<(), SourceDrainError> {
+    ) -> Result<FilePart, SourceDrainError> {
         let (mode, now, label) = (self.mode, self.recorded_at_ms, self.label);
         let stat = match FileStat::read_in_lane(path, mode) {
             Ok(stat) => stat,
@@ -1030,12 +1037,12 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
                     .read_errors
                     .push(format!("stat {label} session {}: {error}", path.display()));
                 batch.files.paths.push(path.to_path_buf());
-                return Ok(());
+                return Ok(FilePart::Finished);
             }
         };
         let window = self.cache.windows.get(path);
-        if !mode.is_full() && !stat.fast_changed(window, now) {
-            return Ok(());
+        if !mode.is_full() && self.cache.skipped_by_fast_lane(path, &stat, now) {
+            return Ok(FilePart::Finished);
         }
         let resumable = self.cache.resume.contains_key(path);
         let verified = self.cache.prefix_verified_ms.get(path).copied();
@@ -1043,12 +1050,12 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
         if resumable
             && window.is_some_and(|window| window.defer(&stat, now, check == PrefixCheck::Full))
         {
-            return Ok(());
+            return Ok(FilePart::Finished);
         }
         batch.files.paths.push(path.to_path_buf());
         let point = self.cache.resume.remove(path);
         let previous_offset = point.as_ref().map(self.offset);
-        let parsed = match (self.parse)(path, point, check) {
+        let parsed = match (self.parse)(path, point, check, part) {
             Ok(parsed) => parsed,
             Err(_) if self.stop.load(std::sync::atomic::Ordering::Relaxed) => {
                 return Err(SourceDrainError::Stopped)
@@ -1063,7 +1070,7 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
                     path.to_path_buf(),
                     WindowSchedule::after_read(window, stat, now, false, false),
                 );
-                return Ok(());
+                return Ok(FilePart::Finished);
             }
         };
         let next_offset = parsed.resume.as_ref().map(self.offset);
@@ -1084,14 +1091,19 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
                 .prefix_verified_ms
                 .insert(path.to_path_buf(), verified);
         }
-        outcome.files_read += 1;
-        outcome.files_resumed += usize::from(parsed.resumed);
+        if parsed.more {
+            batch.files.next.unfinished.insert(path.to_path_buf());
+        } else {
+            outcome.files_read += 1;
+            outcome.files_resumed += usize::from(parsed.resumed);
+        }
         outcome.hashed_bytes += parsed.hashed_bytes;
         let skipped = (self.add_counts)(&mut outcome.counts, &parsed.counts);
         if skipped > 0 {
-            outcome
+            *outcome
                 .skipped_lines_by_file
-                .insert(path.to_path_buf(), skipped);
+                .entry(path.to_path_buf())
+                .or_default() += skipped;
         }
         outcome.calls_emitted += parsed.calls.len();
         if let Some(point) = parsed.resume {
@@ -1110,7 +1122,7 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
                 }
             }
         }
-        Ok(())
+        Ok(FilePart::of(parsed.more))
     }
 
     fn records(batch: &Self::Batch) -> usize {
@@ -1167,7 +1179,7 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
     recorded_at_ms: i64,
     stop: &AtomicBool,
     keep: &dyn Fn(&Path) -> bool,
-    parse: impl Fn(&Path, Option<P>, PrefixCheck) -> std::io::Result<JsonlRead<P, C, Call>>,
+    parse: impl Fn(&Path, Option<P>, PrefixCheck, PartLimit) -> std::io::Result<JsonlRead<P, C, Call>>,
     reference: impl Fn(&Call) -> &str,
     map: impl Fn(Call) -> Result<EventRecordRequest, String>,
     add_counts: impl Fn(&mut C, &C) -> u64,
@@ -1205,7 +1217,7 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
             copies,
             mode,
         };
-        read_in_batches(&mut reader, mode.is_full().then_some(pass), &files, stop)
+        read_in_batches(&mut reader, pass.lane(mode), &files, stop)
     })
 }
 
@@ -1238,7 +1250,7 @@ mod tests {
             200,
             &AtomicBool::new(false),
             &|_| true,
-            |path, _, _| {
+            |path, _, _, _| {
                 if path != good {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
@@ -1248,6 +1260,7 @@ mod tests {
                     hashed_bytes: 0,
                     resumed: false,
                     resume: None,
+                    more: false,
                 })
             },
             |id| id,

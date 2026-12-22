@@ -40,7 +40,9 @@
 //! `input` underivable. No record reports reasoning separately; `output` is
 //! stored as reported and no reasoning role is emitted.
 
-use super::jsonl_resume::{read_appended_lines, JsonlResumePoint, PrefixCheck, ReadOptions};
+use super::jsonl_resume::{
+    read_appended_lines, JsonlResumePoint, PartLimit, PrefixCheck, ReadOptions,
+};
 use super::roles::DerivedRole;
 use super::utils::parse_json_line;
 use serde::Deserialize;
@@ -298,6 +300,8 @@ pub struct KimiResumableParse {
     pub resume: Option<KimiResumePoint>,
     /// Bytes fed to SHA-256 by this call: O(window + appended) on a resume.
     pub hashed_bytes: u64,
+    /// The read stopped at its part limit, before the end of the file.
+    pub more: bool,
     pub counts: KimiParseCounts,
 }
 
@@ -327,6 +331,7 @@ pub fn parse_kimi_wire_resumable(
         previous,
         check,
         &std::sync::atomic::AtomicBool::new(false),
+        PartLimit::WHOLE_FILE,
     ) {
         Ok(parsed) => parsed,
         Err(error) => KimiResumableParse {
@@ -341,15 +346,17 @@ pub fn try_parse_kimi_wire_resumable(
     previous: Option<KimiResumePoint>,
     check: PrefixCheck,
     stop: &std::sync::atomic::AtomicBool,
+    part: PartLimit,
 ) -> std::io::Result<KimiResumableParse> {
     let session_id = session_id_of(path);
     let mut counts = KimiParseCounts::default();
     let mut calls = Vec::new();
     let mut buffer = Vec::with_capacity(4096);
+    let collected = std::cell::Cell::new(0);
     let read = read_appended_lines(
         path,
         previous.map(|point| point.0),
-        ReadOptions::live(check, stop),
+        ReadOptions::live(check, stop, part, &collected),
         KimiParseState::default,
         |state, _, payload, _| {
             counts.lines += 1;
@@ -365,6 +372,7 @@ pub fn try_parse_kimi_wire_resumable(
             } else {
                 counts.skipped_lines += 1;
             }
+            collected.set(calls.len());
         },
     )?;
     Ok(KimiResumableParse {
@@ -374,6 +382,7 @@ pub fn try_parse_kimi_wire_resumable(
         resume: Some(KimiResumePoint(read.cursor.with_state(read.state))),
         hashed_bytes: read.hashed_bytes,
         counts,
+        more: read.more,
     })
 }
 

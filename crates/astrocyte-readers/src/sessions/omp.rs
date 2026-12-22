@@ -38,7 +38,9 @@
 //! own `totalTokens` shows it was added on top. `reasoningTokens` is absent
 //! from 9 records; there `output` is stored gross (see [`OmpOutput`]).
 
-use super::jsonl_resume::{read_appended_lines, JsonlResumePoint, PrefixCheck, ReadOptions};
+use super::jsonl_resume::{
+    read_appended_lines, JsonlResumePoint, PartLimit, PrefixCheck, ReadOptions,
+};
 use super::normalize_workspace_key;
 use super::roles::DerivedRole;
 use super::utils::parse_json_line_with_probe;
@@ -354,6 +356,8 @@ pub struct OmpResumableParse {
     pub resume: Option<OmpResumePoint>,
     /// Bytes fed to SHA-256 by this call: O(window + appended) on a resume.
     pub hashed_bytes: u64,
+    /// The read stopped at its part limit, before the end of the file.
+    pub more: bool,
     pub counts: OmpParseCounts,
 }
 
@@ -373,6 +377,7 @@ pub fn parse_omp_file_resumable(
         previous,
         check,
         &std::sync::atomic::AtomicBool::new(false),
+        PartLimit::WHOLE_FILE,
     ) {
         Ok(parsed) => parsed,
         Err(error) => OmpResumableParse {
@@ -387,14 +392,16 @@ pub fn try_parse_omp_file_resumable(
     previous: Option<OmpResumePoint>,
     check: PrefixCheck,
     stop: &std::sync::atomic::AtomicBool,
+    part: PartLimit,
 ) -> std::io::Result<OmpResumableParse> {
     let mut counts = OmpParseCounts::default();
     let mut calls = Vec::new();
     let mut buffer = Vec::with_capacity(4096);
+    let collected = std::cell::Cell::new(0);
     let read = read_appended_lines(
         path,
         previous.map(|point| point.0),
-        ReadOptions::live(check, stop),
+        ReadOptions::live(check, stop, part, &collected),
         OmpParseState::default,
         |state, _, payload, _| {
             counts.lines += 1;
@@ -403,6 +410,7 @@ pub fn try_parse_omp_file_resumable(
             } else {
                 counts.skipped_lines += 1;
             }
+            collected.set(calls.len());
         },
     )?;
     Ok(OmpResumableParse {
@@ -412,6 +420,7 @@ pub fn try_parse_omp_file_resumable(
         resume: Some(OmpResumePoint(read.cursor.with_state(read.state))),
         hashed_bytes: read.hashed_bytes,
         counts,
+        more: read.more,
     })
 }
 

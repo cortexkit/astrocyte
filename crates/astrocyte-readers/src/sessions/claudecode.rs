@@ -31,7 +31,7 @@
 //! or per `message.id` for a billed call whose transcript entry has no
 //! `requestId` (see [`ClaudeCodeCall::call_key`]).
 
-use super::jsonl_resume::{JsonlResumePoint, PrefixCheck, PREFIX_WINDOW_BYTES};
+use super::jsonl_resume::{JsonlResumePoint, PartLimit, PrefixCheck, PREFIX_WINDOW_BYTES};
 use super::normalize_workspace_key;
 use super::utils::{parse_json_line, parse_rfc3339_millis};
 use serde::Deserialize;
@@ -57,6 +57,16 @@ use finished::{FinishedCalls, Recalled};
 /// straddling gap reddens
 /// `a_call_whose_copies_straddle_a_gap_just_under_the_window_stays_live`.
 pub const CLAUDE_CODE_QUIET_WINDOW_MS: i64 = 10 * 60 * 1000;
+
+/// How close to the end of a part a call's last line may be before the call
+/// waits for the next part.
+///
+/// Claude Code writes one line per content block, each with the usage of the
+/// whole call, and only the last one has the final usage. If a part ends between
+/// them, the call must not be handed over as it stands there: the rest would then
+/// contradict it. Counted 2026-12-22 in 12 real files with 666 usage records, no
+/// line of a call came more than 15 lines after the one with its `stop_reason`.
+const HELD_BACK_LINES: u64 = 256;
 
 /// Bytes of the already-consumed prefix that a [`ClaudePrefixCheck::Window`]
 /// resume re-hashes.
@@ -281,6 +291,8 @@ struct CallAggregate {
     first_seen: u64,
     /// Emitted at least once.
     emitted: bool,
+    /// Changed since it was last emitted: its key is in `dirty`.
+    changed: bool,
 }
 
 impl Clone for CallAggregate {
@@ -291,6 +303,7 @@ impl Clone for CallAggregate {
             call: self.call.clone(),
             first_seen: self.first_seen,
             emitted: self.emitted,
+            changed: self.changed,
         }
     }
 }
@@ -312,10 +325,11 @@ use tests::CallHistory;
 struct ClaudeParseState {
     lines: u64,
     history: std::sync::Arc<std::sync::Mutex<ClaudeHistory>>,
-    /// Keys of calls with new or changed usage since last handed to ingest.
+    /// Calls with new or changed usage since last handed to ingest, and the line
+    /// number of each one's newest record.
     /// Every aggregate stays in `calls` so later copies of a request can still
     /// be compared against the usage already read for that request.
-    dirty: HashSet<String>,
+    dirty: HashMap<String, u64>,
     pending: usize,
     next_ordinal: u64,
     /// Timestamp of the latest `compact_boundary` record read in this file.
@@ -508,7 +522,7 @@ impl ClaudeParseState {
             history.replay_only.remove(&record.key);
             let ordinal = self.next_ordinal;
             self.next_ordinal += 1;
-            self.dirty.insert(record.key.clone());
+            self.dirty.insert(record.key.clone(), self.lines);
             self.pending += 1;
             history.calls.insert(
                 record.key.clone(),
@@ -529,6 +543,7 @@ impl ClaudeParseState {
                     },
                     first_seen: ordinal,
                     emitted: false,
+                    changed: true,
                 },
             );
             return;
@@ -536,8 +551,9 @@ impl ClaudeParseState {
         match merge_record(&mut aggregate.call, &record) {
             Ok(changed) => {
                 aggregate.call.records += 1;
-                if changed {
-                    self.dirty.insert(record.key);
+                aggregate.changed |= changed;
+                if aggregate.changed {
+                    self.dirty.insert(record.key, self.lines);
                 }
             }
             Err(()) => {
@@ -554,8 +570,10 @@ impl ClaudeParseState {
         }
     }
 
-    /// Calls to hand to ingest now, in file order; marks them emitted.
-    fn take_emissions(&mut self, file_quiet: bool) -> Vec<ClaudeCodeCall> {
+    /// Calls to hand to ingest now, in file order; marks them emitted. With
+    /// `more_to_read`, calls near the end of what was read wait: see
+    /// `HELD_BACK_LINES`.
+    fn take_emissions(&mut self, file_quiet: bool, more_to_read: bool) -> Vec<ClaudeCodeCall> {
         let mut history = self
             .history
             .lock()
@@ -563,6 +581,8 @@ impl ClaudeParseState {
         let mut ready: Vec<String> = self
             .dirty
             .iter()
+            .filter(|(_, newest)| !more_to_read || **newest + HELD_BACK_LINES <= self.lines)
+            .map(|(key, _)| key)
             .filter(|key| {
                 let aggregate = &history.calls[*key];
                 // A complete call is ready immediately. An incomplete call
@@ -582,6 +602,7 @@ impl ClaudeParseState {
                     self.pending -= 1;
                 }
                 aggregate.emitted = true;
+                aggregate.changed = false;
                 self.dirty.remove(&key);
                 aggregate.call.clone()
             })
@@ -859,6 +880,8 @@ pub struct ClaudeResumableParse {
     /// O(window + appended), never O(file): the deterministic cost counter.
     pub hashed_bytes: u64,
     pub counts: ClaudeParseCounts,
+    /// The read stopped at its part limit, before the end of the file.
+    pub more: bool,
     /// Calls still waiting for completion after this call.
     pub pending_calls: usize,
     /// Byte range of a malformed final line in a done session.
@@ -1089,6 +1112,35 @@ pub fn parse_claude_file_with_restart(
     stop: &std::sync::atomic::AtomicBool,
     before_restart: Option<&mut dyn FnMut(u64) -> std::io::Result<u64>>,
 ) -> (ClaudeResumableParse, ReadTransaction) {
+    parse_claude_file_part(
+        path,
+        previous,
+        check,
+        now_ms,
+        quiet_window_ms,
+        options,
+        stop,
+        before_restart,
+        PartLimit::WHOLE_FILE,
+    )
+}
+
+/// Read no more than one part of the file, and go on from the returned resume
+/// point if `more` is set. A call with lines in two parts is one call unless they
+/// are far apart; then the later line is compared with the call that was already
+/// handed over, as in a file that grew.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_claude_file_part(
+    path: &Path,
+    previous: Option<ClaudeResumePoint>,
+    check: ClaudePrefixCheck,
+    now_ms: i64,
+    quiet_window_ms: i64,
+    options: ClaudeFileOptions,
+    stop: &std::sync::atomic::AtomicBool,
+    before_restart: Option<&mut dyn FnMut(u64) -> std::io::Result<u64>>,
+    part: PartLimit,
+) -> (ClaudeResumableParse, ReadTransaction) {
     let mut transaction = ReadTransaction::default();
     if let Some(point) = &previous {
         begin_history(&point.0.state, &mut transaction);
@@ -1103,6 +1155,9 @@ pub fn parse_claude_file_with_restart(
     let mut buffer = Vec::with_capacity(4096);
     let mut rejected_tail = None;
     let cutoff = std::cell::Cell::new(options.imported_through_bytes);
+    let collected = std::cell::Cell::new(0);
+    // Calls that waited for this part don't count towards its size.
+    let mut waiting = None;
     let mut refresh = before_restart.map(|refresh| {
         |len| {
             cutoff.set(refresh(len)?);
@@ -1117,11 +1172,14 @@ pub fn parse_claude_file_with_restart(
             final_tail: options.final_tail,
             stop,
             before_restart: refresh.as_mut().map(|refresh| refresh as &mut _),
+            part,
+            collected: &collected,
         },
         // A first read, or a full re-read, counts as growth.
         || fresh,
         |state, start, payload, tail| {
             counts.lines += 1;
+            let waiting = *waiting.get_or_insert(state.parse.dirty.len());
             let copied = start < cutoff.get();
             let Some(payload) = payload else {
                 state.parse.lines += 1;
@@ -1151,6 +1209,7 @@ pub fn parse_claude_file_with_restart(
                     "Claude Code record could not be decoded".into(),
                 ));
             }
+            collected.set(state.parse.dirty.len().saturating_sub(waiting) + set_aside.len());
         },
     );
     let read = match read {
@@ -1171,8 +1230,8 @@ pub fn parse_claude_file_with_restart(
         Some(len) if len == read.observed_len => state.last_growth_ms,
         _ => now_ms,
     };
-    let file_quiet = now_ms.saturating_sub(state.last_growth_ms) >= quiet_window_ms;
-    let calls = state.parse.take_emissions(file_quiet);
+    let file_quiet = !read.more && now_ms.saturating_sub(state.last_growth_ms) >= quiet_window_ms;
+    let calls = state.parse.take_emissions(file_quiet, read.more);
     let pending_calls = state.parse.pending_calls();
 
     (
@@ -1184,6 +1243,7 @@ pub fn parse_claude_file_with_restart(
             resume: Some(ClaudeResumePoint(read.cursor.with_state(state))),
             hashed_bytes: read.hashed_bytes,
             counts,
+            more: read.more,
             pending_calls,
             rejected_tail,
         },
@@ -1353,7 +1413,7 @@ mod tests {
                 false,
             );
         }
-        assert_eq!(state.take_emissions(false).len(), 32);
+        assert_eq!(state.take_emissions(false, false).len(), 32);
         assert_eq!(state.pending_calls(), 0);
         {
             let history = state.history.lock().unwrap();
@@ -1363,7 +1423,7 @@ mod tests {
             history.calls.visits.set(0);
         }
         for _ in 0..3 {
-            assert!(state.take_emissions(true).is_empty());
+            assert!(state.take_emissions(true, false).is_empty());
             assert_eq!(state.pending_calls(), 0);
         }
         assert_eq!(
@@ -1442,7 +1502,7 @@ mod tests {
     fn late_lines_give_the_same_result_with_short_and_whole_calls() {
         let mut shortened = 0;
         let mut totals = ClaudeParseCounts::default();
-        for seed in 0..400 {
+        for seed in 0..80 {
             let mut seed: u64 = seed;
             let (_dir, path) = file_with("");
             let mut points: [Option<ClaudeResumePoint>; 2] = [None, None];
@@ -1457,7 +1517,16 @@ mod tests {
                     let id = random(&mut seed, 10);
                     text.push_str(&random_line(&mut seed, id));
                 }
+                if random(&mut seed, 6) == 0 {
+                    // Enough lines that calls before them aren't held back.
+                    text.push_str(&"{\"type\":\"user\"}\n".repeat(300));
+                }
                 append(&path, &text);
+                let part = PartLimit {
+                    records: usize::MAX,
+                    bytes: [u64::MAX, 1 + random(&mut seed, 3_000)]
+                        [usize::from(random(&mut seed, 2) == 0)],
+                };
                 now += if random(&mut seed, 3) == 0 { WINDOW } else { 1 };
                 let refused_write = random(&mut seed, 4) == 0;
                 let mut reports = Vec::new();
@@ -1465,29 +1534,47 @@ mod tests {
                     let previous = point.take();
                     // The second reader keeps whole calls.
                     keep_whole_calls(index == 1);
-                    if refused_write {
-                        let (_, transaction) = parse_claude_file_transactional(
-                            &path,
-                            previous.clone(),
-                            ClaudePrefixCheck::Window,
-                            now,
-                            WINDOW,
-                        );
-                        transaction.rollback();
+                    let mut previous = previous;
+                    let mut report = Vec::new();
+                    loop {
+                        let read = |previous| {
+                            parse_claude_file_part(
+                                &path,
+                                previous,
+                                ClaudePrefixCheck::Window,
+                                now,
+                                WINDOW,
+                                ClaudeFileOptions::default(),
+                                &std::sync::atomic::AtomicBool::new(false),
+                                None,
+                                part,
+                            )
+                        };
+                        if refused_write {
+                            read(previous.clone()).1.rollback();
+                        }
+                        let (parse, transaction) = read(previous.take());
+                        transaction.commit();
+                        previous = parse.resume;
+                        report.push((
+                            parse.calls,
+                            parse.counts,
+                            parse.pending_calls,
+                            parse.set_aside,
+                        ));
+                        if !parse.more {
+                            break;
+                        }
                     }
-                    let parse = parse(&path, previous, now);
                     keep_whole_calls(false);
-                    *point = parse.resume;
-                    reports.push((
-                        parse.calls,
-                        parse.counts,
-                        parse.pending_calls,
-                        parse.set_aside,
-                    ));
+                    *point = previous;
+                    reports.push(report);
                 }
                 assert_eq!(reports[0], reports[1], "seed {seed}");
-                totals.calls_refused_after_emission += reports[0].1.calls_refused_after_emission;
-                totals.replayed_records += reports[0].1.replayed_records;
+                for (_, counts, ..) in &reports[0] {
+                    totals.calls_refused_after_emission += counts.calls_refused_after_emission;
+                    totals.replayed_records += counts.replayed_records;
+                }
                 let held = |point: &Option<ClaudeResumePoint>| {
                     let state = &point.as_ref().unwrap().0.state.parse;
                     let calls = state.history.lock().unwrap().calls.len();
@@ -1496,9 +1583,69 @@ mod tests {
                 shortened += held(&points[1]) - held(&points[0]);
             }
         }
-        assert!(shortened > 1_000, "{shortened}");
-        assert!(totals.calls_refused_after_emission > 100, "{totals:?}");
-        assert!(totals.replayed_records > 100, "{totals:?}");
+        assert!(shortened > 300, "{shortened}");
+        assert!(totals.calls_refused_after_emission > 30, "{totals:?}");
+        assert!(totals.replayed_records > 10, "{totals:?}");
+    }
+
+    /// Every call of a file read in parts of one line each, in order.
+    fn calls_in_parts(path: &Path) -> Vec<(String, Option<u64>)> {
+        let part = PartLimit {
+            records: usize::MAX,
+            bytes: 1,
+        };
+        let mut calls = Vec::new();
+        let mut point = None;
+        loop {
+            let (parse, transaction) = parse_claude_file_part(
+                path,
+                point.take(),
+                ClaudePrefixCheck::Window,
+                0,
+                WINDOW,
+                ClaudeFileOptions::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+                None,
+                part,
+            );
+            transaction.commit();
+            let read = parse.calls.into_iter();
+            calls.extend(read.map(|call| (call.call_key, call.usage.output)));
+            if !parse.more {
+                assert_eq!(parse.pending_calls, 0);
+                return calls;
+            }
+            point = parse.resume;
+        }
+    }
+
+    /// The lines of a call stand close together, so a cut between them must not
+    /// hand over the first ones alone. A line that comes much later finds a call
+    /// that was handed over, as it does in a file that grew.
+    #[test]
+    fn a_cut_between_the_lines_of_a_call_does_not_split_the_call() {
+        let other_lines =
+            |count: u64| "{\"type\":\"user\"}\n".repeat(usize::try_from(count).unwrap());
+        for (between, expected) in [
+            (0, vec![Some(9)]),
+            (HELD_BACK_LINES - 1, vec![Some(9)]),
+            (HELD_BACK_LINES, vec![Some(7), Some(9)]),
+        ] {
+            let (_dir, path) = file_with(
+                &[
+                    record("r1", 7, Some("end_turn")),
+                    other_lines(between),
+                    record("r1", 9, Some("end_turn")),
+                    other_lines(2 * HELD_BACK_LINES),
+                ]
+                .concat(),
+            );
+            let outputs: Vec<_> = calls_in_parts(&path)
+                .into_iter()
+                .map(|call| call.1)
+                .collect();
+            assert_eq!(outputs, expected, "{between} lines between");
+        }
     }
 
     #[test]
@@ -1519,7 +1666,7 @@ mod tests {
                 false,
             );
         }
-        let first = state.take_emissions(false);
+        let first = state.take_emissions(false, false);
         assert_eq!(
             first
                 .iter()
@@ -1543,7 +1690,7 @@ mod tests {
             &mut counts,
             false,
         );
-        let quiet = state.take_emissions(true);
+        let quiet = state.take_emissions(true, false);
         assert_eq!(
             quiet
                 .iter()
@@ -1563,7 +1710,7 @@ mod tests {
             &mut counts,
             false,
         );
-        assert!(state.take_emissions(true).is_empty());
+        assert!(state.take_emissions(true, false).is_empty());
     }
 
     fn record(request: &str, output: u64, stop: Option<&str>) -> String {

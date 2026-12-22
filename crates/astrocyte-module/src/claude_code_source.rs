@@ -16,13 +16,14 @@ use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::EventRecordRequest;
 use astrocyte_readers::provider_identity::inferred_provider_from_model;
 use astrocyte_readers::sessions::claudecode::{
-    parse_claude_file_with_restart, ClaudeCodeCall, ClaudeFileOptions, ClaudeParseCounts,
+    parse_claude_file_part, ClaudeCodeCall, ClaudeFileOptions, ClaudeParseCounts,
     ClaudePrefixCheck, ClaudeResumePoint, ReadTransaction, CLAUDE_CODE_QUIET_WINDOW_MS,
 };
+use astrocyte_readers::sessions::jsonl_resume::PartLimit;
 use rusqlite::params;
 
 use crate::refresher::harness_drain::read_batches::{
-    read_in_batches, with_cache, BatchReader, ReadPass, StagedFiles,
+    read_in_batches, with_cache, BatchReader, FilePart, ReadPass, StagedFiles,
 };
 use crate::refresher::harness_drain::{keep_file_state, Coverage, DrainMode, ResumeCache};
 use crate::refresher::thalamus_payer_join::{self, WaitQueue, WaitingCall};
@@ -259,8 +260,7 @@ impl ClaudeCodeSource {
                     before_restart: None,
                 },
             };
-            let pass = mode.is_full().then_some(&self.pass);
-            read_in_batches(&mut reader, pass, &files, stop)
+            read_in_batches(&mut reader, self.pass.lane(mode), &files, stop)
         })
     }
 }
@@ -288,9 +288,14 @@ impl BatchReader for ClaudeCodeFiles<'_> {
     fn read_file(
         &mut self,
         path: &Path,
+        part: PartLimit,
         batch: &mut ClaudeCodeBatch,
         outcome: &mut ClaudeCodeDrainOutcome,
-    ) -> Result<(), SourceDrainError> {
+    ) -> Result<FilePart, SourceDrainError> {
+        let read = self.files.read(path, part, self.cache, batch, outcome)?;
+        if matches!(read, FileRead::Replaced(FilePart::MoreToRead)) {
+            return Ok(FilePart::MoreToRead);
+        }
         let depth = path
             .strip_prefix(self.root)
             .expect("listed path below root")
@@ -298,9 +303,7 @@ impl BatchReader for ClaudeCodeFiles<'_> {
             .count()
             .saturating_sub(1);
         *outcome.files_by_depth.entry(depth).or_default() += 1;
-        self.files
-            .read(path, self.cache, batch, outcome)
-            .map(|_| ())
+        Ok(FilePart::Finished)
     }
 
     fn records(batch: &ClaudeCodeBatch) -> usize {
@@ -411,10 +414,16 @@ pub(crate) fn read_projects(
         let read = if stop.load(Ordering::Relaxed) {
             Err(SourceDrainError::Stopped)
         } else {
-            reader.read(&path, previous, &mut batch, &mut outcome)
+            reader.read(
+                &path,
+                PartLimit::WHOLE_FILE,
+                previous,
+                &mut batch,
+                &mut outcome,
+            )
         };
         match read {
-            Ok(FileRead::Replaced) => {}
+            Ok(FileRead::Replaced(_)) => {}
             Ok(FileRead::Kept) => {
                 let next = &mut batch.files.next;
                 keep_file_state(
@@ -447,8 +456,8 @@ pub(crate) fn read_projects(
 enum FileRead {
     /// Not due, or not readable now: the earlier state stands.
     Kept,
-    /// The batch holds the new state.
-    Replaced,
+    /// The batch holds the new state, after a whole file or a part of it.
+    Replaced(FilePart),
 }
 
 /// How to read each file of one projects directory.
@@ -467,6 +476,7 @@ impl ProjectFiles<'_, '_> {
     fn read(
         &mut self,
         path: &Path,
+        part: PartLimit,
         previous: &ClaudeCodeCache,
         batch: &mut ClaudeCodeBatch,
         outcome: &mut ClaudeCodeDrainOutcome,
@@ -480,7 +490,7 @@ impl ProjectFiles<'_, '_> {
             }
         };
         let window = previous.windows.get(path);
-        if !mode.is_full() && !stat.fast_changed(window, now) {
+        if !mode.is_full() && previous.skipped_by_fast_lane(path, &stat, now) {
             return Ok(FileRead::Kept);
         }
         let point = previous.resume.get(path);
@@ -504,7 +514,7 @@ impl ProjectFiles<'_, '_> {
                 Ok(*cutoff)
             }
         });
-        let (parse, transaction) = parse_claude_file_with_restart(
+        let (parse, transaction) = parse_claude_file_part(
             path,
             point.map(|point| ClaudeResumePoint::clone(point)),
             check,
@@ -513,6 +523,7 @@ impl ProjectFiles<'_, '_> {
             file_options,
             stop,
             refresh.as_mut().map(|refresh| refresh as &mut _),
+            part,
         );
         if let Some(reason) = parse.io_error {
             // Undo this file's staged call history at once, so its old resume
@@ -562,18 +573,21 @@ impl ProjectFiles<'_, '_> {
         if let Some(verified) = mode.verified_after(check, parse.resumed, verified, now) {
             next.prefix_verified_ms.insert(path.to_path_buf(), verified);
         }
-        outcome.files_read += 1;
-        if parse.resumed {
-            outcome.files_resumed += 1;
+        if parse.more {
+            next.unfinished.insert(path.to_path_buf());
+        } else {
+            outcome.files_read += 1;
+            outcome.files_resumed += usize::from(parse.resumed);
+            outcome.calls_pending += parse.pending_calls;
         }
         outcome.hashed_bytes += parse.hashed_bytes;
         add_counts(&mut outcome.counts, &parse.counts);
         if parse.counts.skipped_lines > 0 {
-            outcome
+            *outcome
                 .skipped_lines_by_file
-                .insert(path.to_path_buf(), parse.counts.skipped_lines);
+                .entry(path.to_path_buf())
+                .or_default() += parse.counts.skipped_lines;
         }
-        outcome.calls_pending += parse.pending_calls;
         outcome.calls_emitted += parse.calls.len();
         if let Some(point) = parse.resume {
             next.resume.insert(path.to_path_buf(), Arc::new(point));
@@ -594,7 +608,7 @@ impl ProjectFiles<'_, '_> {
                     .push(crate::refresher::SetAsideRecord { locator, reason }),
             }
         }
-        Ok(FileRead::Replaced)
+        Ok(FileRead::Replaced(FilePart::of(parse.more)))
     }
 
     fn unreadable(

@@ -24,6 +24,7 @@
 use super::utils::try_hash_file_range;
 use crate::file_identity::{inode_of, same_identity};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +47,31 @@ pub enum PrefixCheck {
     Window,
     /// Re-hash every consumed byte.
     Full,
+}
+
+/// How much of a file one read takes before it stops at a line boundary. The
+/// next read goes on from there, as it does behind a file that has grown.
+///
+/// A session can grow for months, to hundreds of megabytes and tens of
+/// thousands of calls. Its caller saves it part by part.
+#[derive(Clone, Copy, Debug)]
+pub struct PartLimit {
+    /// Stop once this many calls and set-aside records were found.
+    pub records: usize,
+    /// Stop once this many bytes were read, for files with few calls.
+    pub bytes: u64,
+}
+
+impl PartLimit {
+    pub const WHOLE_FILE: Self = Self {
+        records: usize::MAX,
+        bytes: u64::MAX,
+    };
+
+    /// A part always holds at least one line, so every read makes progress.
+    pub(crate) fn is_reached(self, records: usize, bytes: u64) -> bool {
+        records >= self.records || bytes >= self.bytes
+    }
 }
 
 /// Where a previous [`read_appended_lines`] stopped, and the parser state
@@ -104,6 +130,8 @@ pub(crate) struct JsonlRead<S> {
     pub observed_len: u64,
     /// `observed_len` of the previous point, when this read resumed from it.
     pub previous_observed_len: Option<u64>,
+    /// The read stopped at its part limit, before the end of the file.
+    pub more: bool,
 }
 
 pub(crate) struct ReadOptions<'a> {
@@ -112,15 +140,25 @@ pub(crate) struct ReadOptions<'a> {
     pub final_tail: bool,
     pub stop: &'a AtomicBool,
     pub before_restart: Option<&'a mut dyn FnMut(u64) -> io::Result<()>>,
+    pub part: PartLimit,
+    /// How many records the callback has collected, for `part`.
+    pub collected: &'a Cell<usize>,
 }
 
 impl<'a> ReadOptions<'a> {
-    pub(crate) fn live(check: PrefixCheck, stop: &'a AtomicBool) -> Self {
+    pub(crate) fn live(
+        check: PrefixCheck,
+        stop: &'a AtomicBool,
+        part: PartLimit,
+        collected: &'a Cell<usize>,
+    ) -> Self {
         Self {
             check,
             final_tail: false,
             stop,
             before_restart: None,
+            part,
+            collected,
         }
     }
 }
@@ -193,8 +231,18 @@ pub(crate) fn read_appended_lines<S>(
     let mut raw = Vec::new();
     let mut consumed = start;
     let mut observed_len = start;
+    let mut more = false;
     let bom = "\u{feff}".as_bytes();
     'lines: loop {
+        if consumed > start
+            && options
+                .part
+                .is_reached(options.collected.get(), consumed - start)
+            && !reader.fill_buf()?.is_empty()
+        {
+            more = true;
+            break;
+        }
         raw.clear();
         let mut oversized_hasher: Option<Sha256> = None;
         let terminated = loop {
@@ -291,6 +339,7 @@ pub(crate) fn read_appended_lines<S>(
         hashed_bytes,
         observed_len,
         previous_observed_len,
+        more,
     })
 }
 
@@ -317,7 +366,12 @@ mod tests {
         let read = read_appended_lines(
             directory.path(),
             None,
-            ReadOptions::live(PrefixCheck::Window, &AtomicBool::new(false)),
+            ReadOptions::live(
+                PrefixCheck::Window,
+                &AtomicBool::new(false),
+                PartLimit::WHOLE_FILE,
+                &Cell::new(0),
+            ),
             Vec::<Vec<u8>>::new,
             |lines, _, payload, _| lines.push(payload.unwrap().to_vec()),
         );
@@ -354,7 +408,12 @@ mod tests {
         let result = read_appended_lines(
             &path,
             None,
-            ReadOptions::live(PrefixCheck::Window, &stop),
+            ReadOptions::live(
+                PrefixCheck::Window,
+                &stop,
+                PartLimit::WHOLE_FILE,
+                &Cell::new(0),
+            ),
             || (),
             |_, _, _, _| {
                 lines_seen += 1;
@@ -376,7 +435,12 @@ mod tests {
         read_appended_lines(
             path,
             previous,
-            ReadOptions::live(check, &AtomicBool::new(false)),
+            ReadOptions::live(
+                check,
+                &AtomicBool::new(false),
+                PartLimit::WHOLE_FILE,
+                &Cell::new(0),
+            ),
             Vec::new,
             |seen, _, line, _| {
                 seen.push(line.map_or_else(
@@ -532,5 +596,44 @@ mod tests {
         let shrunk = lines(&path, Some(point), PrefixCheck::Window);
         assert!(!shrunk.resumed);
         assert_eq!(shrunk.state, ["x"]);
+    }
+
+    #[test]
+    fn parts_of_any_size_read_every_line_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        std::fs::write(&path, "one\ntwo\n\nthree\nunfinished").unwrap();
+        for bytes in 0..25 {
+            let part = PartLimit {
+                records: usize::MAX,
+                bytes,
+            };
+            let mut point = None;
+            for reads in 1.. {
+                assert!(reads < 10, "{bytes} bytes: the file does not end");
+                let read = read_appended_lines(
+                    &path,
+                    point.take(),
+                    ReadOptions::live(
+                        PrefixCheck::Window,
+                        &AtomicBool::new(false),
+                        part,
+                        &Cell::new(0),
+                    ),
+                    Vec::<Vec<u8>>::new,
+                    |lines, _, payload, _| lines.push(payload.unwrap().to_vec()),
+                )
+                .unwrap();
+                let more = read.more;
+                let next = read.cursor.with_state(read.state);
+                if !more {
+                    assert_eq!(next.offset(), 15);
+                    assert_eq!(next.state, [&b"one"[..], b"two", b"", b"three"]);
+                    break;
+                }
+                assert!(next.offset() < 15 || bytes <= 15);
+                point = Some(next);
+            }
+        }
     }
 }

@@ -1,4 +1,6 @@
-//! Peak memory of a first read, on request and on Linux only.
+//! Peak memory of a first read, on request. Only Linux tells a process its own
+//! peak; elsewhere run a child with `/usr/bin/time -l` and one of the requests
+//! below, such as `ASTROCYTE_MEASURE_LONG_FILE=pi`.
 //!
 //! Each reader and size runs in a child process of its own, because memory that
 //! one measurement freed would hide what the next one needs.
@@ -94,8 +96,11 @@ fn write_history(reader: &str, root: &Path, calls: usize) {
     }
 }
 
-/// One line of `/proc/self/status`, in KiB.
+/// One line of `/proc/self/status`, in KiB, or 0 where there is none.
 fn status_kib(name: &str) -> u64 {
+    if !cfg!(target_os = "linux") {
+        return 0;
+    }
     std::fs::read_to_string("/proc/self/status")
         .unwrap()
         .lines()
@@ -120,7 +125,9 @@ fn measure(request: &str) {
     let never = AtomicBool::new(false);
     let before = status_kib("VmRSS");
     // Start the peak again from here.
-    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    if cfg!(target_os = "linux") {
+        std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    }
     let started = std::time::Instant::now();
     source
         .drain_for_health(&state, 1_788_300_000_000, &never)
@@ -177,4 +184,121 @@ fn first_read_memory_stays_bounded() {
         }
     }
     assert!(too_much.is_empty(), "{too_much:?}");
+}
+
+const LONG_REQUEST: &str = "ASTROCYTE_MEASURE_LONG_FILE";
+const LONG_TEST: &str = "one_long_file_stays_bounded";
+const LONG_CALLS: usize = 60_000;
+
+/// One session with `LONG_CALLS` calls and 10 KB of other text before each.
+fn write_long_file(reader: &str, root: &Path) {
+    let path = root.join("project/session.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    if reader == "pi" {
+        writeln!(out, r#"{{"type":"session","version":3,"id":"long","timestamp":"2026-08-01T00:00:00Z","cwd":"/work"}}"#).unwrap();
+    }
+    let text = "word ".repeat(2_000);
+    for call in 0..LONG_CALLS {
+        let time = format!(
+            "2026-08-{:02}T{:02}:{:02}:{:02}.000Z",
+            call / 86_400 + 1,
+            call / 3600 % 24,
+            call / 60 % 60,
+            call % 60
+        );
+        let id = format!("msg_01{call:022x}");
+        if reader == "pi" {
+            writeln!(out, r#"{{"type":"message","id":"u{call:07x}","timestamp":"{time}","message":{{"role":"toolResult","content":[{{"type":"text","text":"{text}"}}]}}}}"#).unwrap();
+            writeln!(out, r#"{{"type":"message","id":"{call:08x}","timestamp":"{time}","message":{{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4","responseId":"{id}","stopReason":"toolUse","usage":{{"input":{call},"output":7,"cacheRead":20000,"cacheWrite":300}}}}}}"#).unwrap();
+        } else {
+            writeln!(out, r#"{{"type":"user","sessionId":"long","cwd":"/work","message":{{"role":"user","content":"{text}"}}}}"#).unwrap();
+            writeln!(out, r#"{{"type":"assistant","timestamp":"{time}","requestId":"req_{id}","sessionId":"long","cwd":"/work","message":{{"id":"{id}","model":"claude-sonnet-4","stop_reason":"tool_use","usage":{{"input_tokens":{call},"output_tokens":7,"cache_read_input_tokens":20000}}}}}}"#).unwrap();
+        }
+    }
+    out.flush().unwrap();
+}
+
+/// Print the peak in KiB, and the milliseconds of the longest drain and of all.
+fn measure_long_file(reader: &str) {
+    let transcripts = tempfile::tempdir().unwrap();
+    write_long_file(reader, transcripts.path());
+    let store = tempfile::tempdir().unwrap();
+    let state = crate::state::leased_test_state(&store);
+    // The limits of the running module, which tests otherwise don't use.
+    let limits = super::BatchLimits {
+        work: super::BatchLimits::WORK,
+        ..super::BatchLimits::default()
+    };
+    let source: Box<dyn HarnessSource> = if reader == "pi" {
+        let mut source = PiSource::at(transcripts.path());
+        source.pass.limits = limits;
+        Box::new(source)
+    } else {
+        let mut source = ClaudeCodeSource::at(transcripts.path());
+        source.pass.limits = limits;
+        Box::new(source)
+    };
+    let never = AtomicBool::new(false);
+    let before = status_kib("VmRSS");
+    if cfg!(target_os = "linux") {
+        std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    }
+    let mut drains = Vec::new();
+    loop {
+        let started = std::time::Instant::now();
+        source
+            .drain_for_health(&state, 1_788_300_000_000, &never)
+            .unwrap();
+        drains.push(started.elapsed().as_millis());
+        if !source.has_unread_history() {
+            break;
+        }
+        assert!(drains.len() < 10_000, "the file does not end");
+    }
+    let events: i64 = state
+        .with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM usage_event", [], |row| row.get(0))
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(usize::try_from(events).unwrap(), LONG_CALLS);
+    println!(
+        "measured {} {} {} {}",
+        status_kib("VmHWM").saturating_sub(before),
+        drains.iter().max().unwrap(),
+        drains.iter().sum::<u128>(),
+        drains.len()
+    );
+}
+
+#[test]
+#[ignore = "reads two 600 MB files; run it alone, in release mode"]
+fn one_long_file_stays_bounded() {
+    if let Ok(reader) = std::env::var(LONG_REQUEST) {
+        return measure_long_file(&reader);
+    }
+    for reader in ["pi", "claude-code"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([LONG_TEST, "--ignored", "--nocapture"])
+            .env(LONG_REQUEST, reader)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let measured: Vec<u64> = text
+            .lines()
+            .find_map(|line| line.split_once("measured ").map(|(_, numbers)| numbers))
+            .unwrap_or_else(|| panic!("{reader}: {output:?}"))
+            .split(' ')
+            .map(|number| number.parse().unwrap())
+            .collect();
+        let [peak, longest, all, drains] = measured[..] else {
+            panic!("{text}")
+        };
+        println!(
+            "LONG {reader} calls={LONG_CALLS} peak={} MB longest_drain={longest} ms all={all} ms drains={drains}",
+            peak / 1000
+        );
+        assert!(peak < 150_000, "{reader}: {peak} KiB");
+    }
 }

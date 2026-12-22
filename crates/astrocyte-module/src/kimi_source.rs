@@ -129,14 +129,15 @@ impl KimiSource {
             recorded_at_ms,
             stop,
             &|path| path.file_name().is_some_and(|name| name == "wire.jsonl"),
-            |path, previous, check| {
-                let parse = try_parse_kimi_wire_resumable(path, previous, check, stop)?;
+            |path, previous, check, part| {
+                let parse = try_parse_kimi_wire_resumable(path, previous, check, stop, part)?;
                 Ok(JsonlRead {
                     resumed: parse.resumed,
                     hashed_bytes: parse.hashed_bytes,
                     counts: parse.counts,
                     calls: parse.calls,
                     resume: parse.resume,
+                    more: parse.more,
                 })
             },
             |call| call.message_id.as_str(),

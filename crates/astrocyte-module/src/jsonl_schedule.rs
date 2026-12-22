@@ -376,7 +376,7 @@ mod tests {
     }
 
     enum Reader {
-        Pi(PiSource),
+        Pi(Box<PiSource>),
         Claude(ClaudeCodeSource),
         Codex(CodexSource),
         Omp(OmpSource),
@@ -441,7 +441,7 @@ mod tests {
         let session = "{\"type\":\"session\",\"version\":3,\"id\":\"session\",\"cwd\":\"/work\",\"timestamp\":\"2026-09-01T00:00:00Z\"}\n";
         let mut result = Vec::new();
         for (reader, relative, header) in [
-            (Reader::Pi(PiSource::at(root.join("pi"))), "pi/session.jsonl", session),
+            (Reader::Pi(Box::new(PiSource::at(root.join("pi")))), "pi/session.jsonl", session),
             (Reader::Claude(ClaudeCodeSource::at(root.join("claude"))), "claude/project/session.jsonl", ""),
             (Reader::Codex(CodexSource::at(root.join("codex"))), "codex/sessions/rollout.jsonl", "{\"type\":\"session_meta\",\"payload\":{\"id\":\"session\",\"cwd\":\"/work\",\"model_provider\":\"openai\"}}\n"),
             (Reader::Omp(OmpSource::at(root.join("omp"))), "omp/session.jsonl", session),

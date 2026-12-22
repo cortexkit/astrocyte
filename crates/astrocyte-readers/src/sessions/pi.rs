@@ -16,6 +16,7 @@
 //! parser changes remain comparable. Parser caching and daemon ingestion are not
 //! part of this reader crate.
 
+use super::jsonl_resume::PartLimit;
 use super::utils::{
     for_each_json_line_with_bytes, hash_file_range, parse_json_line, JsonLineBytes,
 };
@@ -1182,6 +1183,8 @@ impl PiResumePoint {
 /// Result of one [`parse_pi_file_resumable`] call.
 #[derive(Debug, Default)]
 pub struct PiResumableParse {
+    /// The read stopped at its part limit, before the end of the file.
+    pub more: bool,
     /// Why the file could not be read to its end. What was read before that is
     /// still returned.
     pub io_error: Option<String>,
@@ -1311,6 +1314,19 @@ pub fn parse_pi_file_resumable_with_restart(
     check: PiPrefixCheck,
     before_restart: impl FnOnce() -> bool,
 ) -> PiResumableParse {
+    parse_pi_file_part(path, previous, check, before_restart, PartLimit::WHOLE_FILE)
+}
+
+/// Read no more than one part of the file, and go on from the returned resume
+/// point if `more` is set. No Pi record depends on a later line, so the parts hold
+/// what one read of the whole file holds.
+pub fn parse_pi_file_part(
+    path: &Path,
+    previous: Option<&PiResumePoint>,
+    check: PiPrefixCheck,
+    before_restart: impl FnOnce() -> bool,
+    part: PartLimit,
+) -> PiResumableParse {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
     let unread = |error: std::io::Error| PiResumableParse {
@@ -1392,8 +1408,16 @@ pub fn parse_pi_file_resumable_with_restart(
     let mut skipped_lines = 0_u64;
     let mut set_aside = Vec::new();
     let mut io_error = None;
+    let mut more = false;
     let bom = "\u{feff}".as_bytes();
     loop {
+        if consumed > start
+            && part.is_reached(messages.len() + set_aside.len(), consumed - start)
+            && reader.fill_buf().is_ok_and(|rest| !rest.is_empty())
+        {
+            more = true;
+            break;
+        }
         raw.clear();
         match reader.read_until(b'\n', &mut raw) {
             Ok(0) => break,
@@ -1471,6 +1495,7 @@ pub fn parse_pi_file_resumable_with_restart(
                 // A rejected header discards the whole transcript, exactly as
                 // the full parser does; no resume point, so it is read again.
                 return PiResumableParse {
+                    more: false,
                     io_error,
                     set_aside,
                     messages: Vec::new(),
@@ -1509,6 +1534,7 @@ pub fn parse_pi_file_resumable_with_restart(
         // unreadable. The messages already parsed remain valid; without a
         // resume point the next call reads the file in full.
         return PiResumableParse {
+            more: false,
             io_error: io_error.or(Some("read the end of the file".into())),
             set_aside,
             messages,
@@ -1525,6 +1551,7 @@ pub fn parse_pi_file_resumable_with_restart(
         .and_then(|metadata| inode_of(&file, metadata));
 
     PiResumableParse {
+        more,
         io_error,
         set_aside,
         messages,

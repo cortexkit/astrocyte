@@ -19,10 +19,10 @@ use astrocyte_readers::sessions::pi::{
     parse_pi_file, parse_pi_file_resumable, PI_PREFIX_WINDOW_BYTES,
 };
 use astrocyte_readers::sessions::pi::{
-    parse_pi_file_resumable_with_restart, read_pi_session_origin, PiPrefixCheck, PiResumableParse,
-    PiResumePoint, PiUsageRecord,
+    parse_pi_file_part, read_pi_session_origin, PiPrefixCheck, PiResumableParse, PiResumePoint,
+    PiUsageRecord,
 };
-use astrocyte_readers::sessions::UnifiedMessage;
+use astrocyte_readers::sessions::{jsonl_resume::PartLimit, UnifiedMessage};
 use chrono::DateTime;
 #[cfg(test)]
 use rusqlite::params;
@@ -31,7 +31,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::refresher::harness_drain::read_batches::{
-    read_in_batches, retain_paths, with_cache, BatchReader, ReadPass, StagedFiles,
+    read_in_batches, retain_paths, with_cache, BatchReader, FilePart, Lane, ReadPass, StagedFiles,
 };
 use crate::refresher::jsonl_schedule::{full_due, FileStat, WindowSchedule};
 use crate::refresher::SourceDrainError;
@@ -225,6 +225,21 @@ impl PiFileState {
         resumable: bool,
         before_restart: impl FnOnce() -> bool,
     ) -> Result<PiFileRead, String> {
+        let whole = PartLimit::WHOLE_FILE;
+        self.read_part(path, at, mode, resumable, before_restart, whole)
+    }
+
+    /// `read`, up to a part limit. The returned state is then the one to read the
+    /// next part from.
+    fn read_part(
+        &self,
+        path: &Path,
+        at: i64,
+        mode: DrainMode,
+        resumable: bool,
+        before_restart: impl FnOnce() -> bool,
+        part: PartLimit,
+    ) -> Result<PiFileRead, String> {
         let stat = FileStat::read_in_lane(path, mode)
             .map_err(|e| format!("open Pi session file {}: {e}", path.display()))?;
         if !mode.is_full() && !stat.fast_changed(self.window.as_ref(), at) {
@@ -257,7 +272,7 @@ impl PiFileState {
                 has_unread_tail: false,
             });
         }
-        let parsed = parse_pi_file_resumable_with_restart(path, previous, check, before_restart);
+        let parsed = parse_pi_file_part(path, previous, check, before_restart, part);
         let offset = parsed.resume.as_ref().map(PiResumePoint::offset);
         let start = previous
             .filter(|_| parsed.resumed)
@@ -307,6 +322,9 @@ struct PiCache {
     /// Every observed copy keeps its call's identity live, even after the
     /// file where that call was first seen has been removed.
     identities_by_file: HashMap<PathBuf, HashSet<CallKey>>,
+    /// The new inventory of each file that is being read from its start again and
+    /// has more parts to come.
+    rereads: HashMap<PathBuf, HashSet<CallKey>>,
     /// Some file lost calls, so `identities` can hold calls no file has.
     identities_stale: bool,
     /// Numbers of the newest pass and of the newest full pass.
@@ -495,7 +513,12 @@ impl PiSource {
                 unreadable,
                 pass: number,
             };
-            read_in_batches(&mut reader, pass, &files, stop)
+            let lane = if resumable {
+                self.pass.lane(mode)
+            } else {
+                Lane::Once(PartLimit::WHOLE_FILE)
+            };
+            read_in_batches(&mut reader, lane, &files, stop)
         })
     }
 
@@ -634,12 +657,19 @@ struct PiBatch {
     ranks: HashMap<PathBuf, Arc<SessionRank>>,
     observations: Vec<Observation>,
     observed_identities: HashMap<PathBuf, HashSet<CallKey>>,
-    /// Files read from the start to their end: what they hold replaces their
-    /// earlier inventory.
-    reread_files: Vec<PathBuf>,
+    reads: Vec<PiRead>,
     set_aside: Vec<crate::refresher::SetAsideRecord>,
     additions: HashMap<CallKey, CachedIdentity>,
     resubmitted: Vec<CallKey>,
+}
+
+/// How one read of a file bears on the inventory of its calls.
+struct PiRead {
+    path: PathBuf,
+    from_start: bool,
+    /// More parts follow.
+    more: bool,
+    has_unread_tail: bool,
 }
 
 impl PiFiles<'_> {
@@ -673,12 +703,18 @@ impl BatchReader for PiFiles<'_> {
     fn read_file(
         &mut self,
         path: &Path,
+        part: PartLimit,
         batch: &mut PiBatch,
         outcome: &mut PiDrainOutcome,
-    ) -> Result<(), SourceDrainError> {
+    ) -> Result<FilePart, SourceDrainError> {
         if let Some(reason) = self.unreadable.remove(path) {
             report_unreadable(path, reason, outcome);
-            return Ok(());
+            return Ok(FilePart::Finished);
+        }
+        // The fast lane follows files that grow; the unread rest of a long file
+        // belongs to the full pass.
+        if !self.mode.is_full() && self.cache.files.unfinished.contains(path) {
+            return Ok(FilePart::Finished);
         }
         let resumable = self.resumable();
         let previous = PiFileState {
@@ -686,20 +722,27 @@ impl BatchReader for PiFiles<'_> {
             prefix_verified_ms: self.cache.files.prefix_verified_ms.get(path).copied(),
             window: self.cache.files.windows.get(path).cloned(),
         };
-        let read = match previous.read(path, self.recorded_at_ms, self.mode, resumable, || true) {
+        let read = match previous.read_part(
+            path,
+            self.recorded_at_ms,
+            self.mode,
+            resumable,
+            || true,
+            part,
+        ) {
             Ok(read) => read,
             Err(reason) => {
                 report_unreadable(path, reason, outcome);
-                return Ok(());
+                return Ok(FilePart::Finished);
             }
         };
         let Some(parse) = read.parsed else {
-            return Ok(());
+            return Ok(FilePart::Finished);
         };
         if let Some(error) = parse.io_error {
             let reason = format!("read Pi session file {}: {error}", path.display());
             report_unreadable(path, reason, outcome);
-            return Ok(());
+            return Ok(FilePart::Finished);
         }
         // The next drain re-hashes the bytes before this file's new resume
         // offset before it resumes. A header-search result is cached only
@@ -727,7 +770,7 @@ impl BatchReader for PiFiles<'_> {
                 Ok(header) => Some(header),
                 Err(reason) => {
                     report_unreadable(path, reason, outcome);
-                    return Ok(());
+                    return Ok(FilePart::Finished);
                 }
             }
         };
@@ -743,6 +786,9 @@ impl BatchReader for PiFiles<'_> {
             if let Some(verified) = read.state.prefix_verified_ms {
                 next.prefix_verified_ms.insert(path.to_path_buf(), verified);
             }
+            if parse.more {
+                next.unfinished.insert(path.to_path_buf());
+            }
         }
         batch
             .set_aside
@@ -752,27 +798,34 @@ impl BatchReader for PiFiles<'_> {
                     reason,
                 }
             }));
-        if parse.resumed {
-            outcome.files_resumed += 1;
-        }
         outcome.hashed_bytes += parse.hashed_bytes;
         outcome.read_bytes += parse.read_bytes;
         if parse.skipped_lines > 0 {
-            outcome
+            *outcome
                 .skipped_lines_by_file
-                .insert(path.to_path_buf(), parse.skipped_lines);
+                .entry(path.to_path_buf())
+                .or_default() += parse.skipped_lines;
         }
-        outcome.files_read += 1;
-        if resumable && !parse.resumed && parse.resume.is_some() && !read.has_unread_tail {
-            batch.reread_files.push(path.to_path_buf());
+        if !parse.more {
+            outcome.files_read += 1;
+            outcome.files_resumed += usize::from(parse.resumed);
         }
+        if resumable && parse.resume.is_some() {
+            batch.reads.push(PiRead {
+                path: path.to_path_buf(),
+                from_start: !parse.resumed,
+                more: parse.more,
+                has_unread_tail: read.has_unread_tail,
+            });
+        }
+        let read = FilePart::of(parse.more);
         let Some(header) = header else {
             // The verified prefix only grew, so the earlier header-search
             // result still holds under the new resume point.
             if let (Some(scan), Some(_)) = (previous_header_scan, header_cacheable_to) {
                 batch.header_scans.insert(path.to_path_buf(), scan);
             }
-            return Ok(());
+            return Ok(read);
         };
         outcome.header_scan_bytes += header.scanned_bytes;
         if let Some(scan) = header.scan {
@@ -819,7 +872,7 @@ impl BatchReader for PiFiles<'_> {
         if let Some(rank) = rank {
             batch.ranks.insert(path.to_path_buf(), rank);
         }
-        Ok(())
+        Ok(read)
     }
 
     fn records(batch: &PiBatch) -> usize {
@@ -865,7 +918,7 @@ impl BatchReader for PiFiles<'_> {
         )
     }
 
-    fn adopt(&mut self, batch: PiBatch, payer_wait: super::thalamus_payer_join::WaitQueue) {
+    fn adopt(&mut self, mut batch: PiBatch, payer_wait: super::thalamus_payer_join::WaitQueue) {
         let cache = &mut *self.cache;
         for path in &batch.files.paths {
             cache.header_scans.remove(path);
@@ -880,9 +933,25 @@ impl BatchReader for PiFiles<'_> {
         }
         cache.identities.extend(batch.additions);
         // A complete reread replaces this path's inventory. Include files
-        // that no longer contain any requests, but leave partial reads alone.
-        for path in batch.reread_files {
-            cache.identities_stale |= cache.identities_by_file.remove(&path).is_some();
+        // that no longer contain any requests. If the file is read in parts, its
+        // new inventory grows beside the old one until the last part.
+        for read in batch.reads {
+            let started = cache.rereads.remove(&read.path);
+            let mut keys = match started {
+                _ if read.from_start => HashSet::new(),
+                Some(keys) => keys,
+                None => continue,
+            };
+            let found = batch.observed_identities.remove(&read.path);
+            keys.extend(found.unwrap_or_default());
+            if read.more {
+                cache.rereads.insert(read.path, keys);
+                continue;
+            }
+            if !read.has_unread_tail {
+                cache.identities_stale |= cache.identities_by_file.remove(&read.path).is_some();
+            }
+            batch.observed_identities.insert(read.path, keys);
         }
         for (path, mut keys) in batch.observed_identities {
             // Kept for as long as the file exists, so give back spare room.
@@ -922,12 +991,18 @@ impl BatchReader for PiFiles<'_> {
             }
             let before = cache.identities_by_file.len();
             retain_paths(&mut cache.identities_by_file, &files);
+            retain_paths(&mut cache.rereads, &files);
             cache.identities_stale |= cache.identities_by_file.len() != before;
         }
         // Only now: until the last file is read, a call that left one file can
         // still turn up in another.
         if std::mem::take(&mut cache.identities_stale) {
-            let live: HashSet<_> = cache.identities_by_file.values().flatten().collect();
+            let live: HashSet<_> = cache
+                .identities_by_file
+                .values()
+                .chain(cache.rereads.values())
+                .flatten()
+                .collect();
             cache.identities.retain(|key, _| live.contains(key));
         }
     }

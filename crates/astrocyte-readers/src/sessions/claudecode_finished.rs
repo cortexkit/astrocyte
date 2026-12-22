@@ -94,13 +94,15 @@ impl FinishedCall {
 }
 
 impl FinishedCalls {
-    /// The short form of a call, or `None` for one that does not fit into it,
-    /// such as a counter above 32 bits. That call stays as it is.
+    /// The short form of a call, or `None` for one that still waits to be handed
+    /// over or does not fit, such as one with a counter above 32 bits. That call
+    /// stays as it is.
     pub(super) fn shorten(&mut self, aggregate: &CallAggregate) -> Option<FinishedCall> {
         let CallAggregate {
             call,
             first_seen,
             emitted: true,
+            changed: false,
         } = aggregate
         else {
             return None;
@@ -223,6 +225,7 @@ impl FinishedCalls {
             },
             first_seen: row.first_seen.into(),
             emitted: true,
+            changed: false,
         }))
     }
 
@@ -283,6 +286,7 @@ mod tests {
             },
             first_seen: 2,
             emitted: true,
+            changed: false,
         }
     }
 
@@ -343,8 +347,9 @@ mod tests {
 
     #[test]
     fn a_call_that_does_not_fit_stays_whole() {
-        let changes: [fn(&mut CallAggregate); 5] = [
+        let changes: [fn(&mut CallAggregate); 6] = [
             |it| it.emitted = false,
+            |it| it.changed = true,
             |it| it.call.usage.input = Some(u64::from(u32::MAX) + 1),
             |it| it.call.completed_at_ms = Some(i64::from(u32::MAX) + 1_001),
             |it| it.call.completed_at_ms = Some(999),

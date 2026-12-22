@@ -21,9 +21,10 @@ use astrocyte_readers::sessions::codex::{
     is_codex_archive, parse_codex_file_with_stop, CodexCall, CodexDerived, CodexParseCounts,
     CodexResumePoint,
 };
+use astrocyte_readers::sessions::jsonl_resume::{PartLimit, PrefixCheck};
 
 use crate::refresher::harness_drain::read_batches::{
-    read_in_batches, retain_paths, with_cache, BatchReader, ReadPass, StagedFiles,
+    read_in_batches, retain_paths, with_cache, BatchReader, FilePart, ReadPass, StagedFiles,
 };
 use crate::refresher::harness_drain::{DrainMode, ResumeCache};
 use crate::refresher::SourceDrainError;
@@ -257,8 +258,7 @@ impl CodexSource {
                 stop,
                 mode,
             };
-            let pass = mode.is_full().then_some(&self.pass);
-            read_in_batches(&mut reader, pass, &files, stop)
+            read_in_batches(&mut reader, self.pass.lane(mode), &files, stop)
         })?;
         outcome.files_by_directory = files_by_directory;
         Ok(outcome)
@@ -296,15 +296,14 @@ impl BatchReader for CodexFiles<'_> {
     fn read_file(
         &mut self,
         path: &Path,
+        part: PartLimit,
         batch: &mut CodexBatch,
         outcome: &mut CodexDrainOutcome,
-    ) -> Result<(), SourceDrainError> {
-        use astrocyte_readers::sessions::jsonl_resume::PrefixCheck;
-
+    ) -> Result<FilePart, SourceDrainError> {
         let (mode, now) = (self.mode, self.recorded_at_ms);
         let archive = is_codex_archive(path);
         if archive && !mode.is_full() {
-            return Ok(());
+            return Ok(FilePart::Finished);
         }
         let stat = match crate::refresher::harness_drain::FileStat::read_in_lane(path, mode) {
             Ok(stat) => stat,
@@ -313,18 +312,18 @@ impl BatchReader for CodexFiles<'_> {
                     .archive_retries
                     .push(format!("inspect Codex archive {}: {error}", path.display()));
                 batch.files.paths.push(path.to_path_buf());
-                return Ok(());
+                return Ok(FilePart::Finished);
             }
             Err(error) => {
                 outcome
                     .read_errors
                     .push(format!("stat Codex session {}: {error}", path.display()));
-                return Ok(());
+                return Ok(FilePart::Finished);
             }
         };
         let window = self.cache.files.windows.get(path);
-        if !mode.is_full() && !stat.fast_changed(window, now) {
-            return Ok(());
+        if !mode.is_full() && self.cache.files.skipped_by_fast_lane(path, &stat, now) {
+            return Ok(FilePart::Finished);
         }
         let previous = self.cache.files.resume.get(path);
         let previous_failure = self
@@ -333,7 +332,7 @@ impl BatchReader for CodexFiles<'_> {
             .get(path)
             .filter(|failure| stat.same_file_and_size(&failure.stat));
         if previous_failure.is_some_and(|failure| failure.handled) {
-            return Ok(());
+            return Ok(FilePart::Finished);
         }
         let verified = self.cache.files.prefix_verified_ms.get(path).copied();
         let check = mode.prefix_check(
@@ -348,7 +347,7 @@ impl BatchReader for CodexFiles<'_> {
                 || (previous.is_some() && window.defer(&stat, now, full_check))
         });
         if deferred {
-            return Ok(());
+            return Ok(FilePart::Finished);
         }
         let previous_offset = previous.map(|point| point.offset());
         let (parse, transaction) = parse_codex_file_with_stop(
@@ -356,6 +355,7 @@ impl BatchReader for CodexFiles<'_> {
             previous.map(|point| CodexResumePoint::clone(point)),
             check,
             self.stop,
+            part,
         );
         if let Some(reason) = parse.io_error {
             transaction.rollback();
@@ -381,14 +381,14 @@ impl BatchReader for CodexFiles<'_> {
                 batch
                     .failed_archives
                     .push((path.to_path_buf(), FailedArchive { stat, handled }));
-                return Ok(());
+                return Ok(FilePart::Finished);
             }
             // The old resume point and full-check time stand.
             outcome.read_errors.push(format!(
                 "read Codex session file {}: {reason}",
                 path.display()
             ));
-            return Ok(());
+            return Ok(FilePart::Finished);
         }
         batch.transactions.push(transaction);
         batch.files.paths.push(path.to_path_buf());
@@ -415,17 +415,20 @@ impl BatchReader for CodexFiles<'_> {
         if let Some(verified) = mode.verified_after(check, parse.resumed, verified, now) {
             next.prefix_verified_ms.insert(path.to_path_buf(), verified);
         }
-        outcome.files_read += 1;
-        if parse.resumed {
-            outcome.files_resumed += 1;
+        if parse.more {
+            next.unfinished.insert(path.to_path_buf());
+        } else {
+            outcome.files_read += 1;
+            outcome.files_resumed += usize::from(parse.resumed);
         }
         outcome.hashed_bytes += parse.hashed_bytes;
         outcome.decompressed_bytes += parse.decompressed_bytes;
         outcome.counts.add(&parse.counts);
         if parse.counts.skipped_lines > 0 {
-            outcome
+            *outcome
                 .skipped_lines_by_file
-                .insert(path.to_path_buf(), parse.counts.skipped_lines);
+                .entry(path.to_path_buf())
+                .or_default() += parse.counts.skipped_lines;
         }
         outcome.calls_emitted += parse.calls.len();
         if let Some(point) = parse.resume {
@@ -444,7 +447,7 @@ impl BatchReader for CodexFiles<'_> {
                     .push(crate::refresher::SetAsideRecord { locator, reason }),
             }
         }
-        Ok(())
+        Ok(FilePart::of(parse.more))
     }
 
     fn records(batch: &CodexBatch) -> usize {

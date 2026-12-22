@@ -27,9 +27,10 @@ use astrocyte_readers::sessions::gemini::{
     is_gemini_chat_recording, read_gemini_json_document, try_parse_gemini_jsonl_resumable,
     GeminiCall, GeminiParseCounts, GeminiResumePoint,
 };
+use astrocyte_readers::sessions::jsonl_resume::PartLimit;
 
 use crate::refresher::harness_drain::read_batches::{
-    read_in_batches, retain_paths, with_cache, BatchReader, ReadPass, StagedFiles,
+    read_in_batches, retain_paths, with_cache, BatchReader, FilePart, ReadPass, StagedFiles,
 };
 use crate::refresher::harness_drain::{
     derived_measurement, files_below, health_reason, present_root_in_lane,
@@ -200,8 +201,8 @@ impl GeminiSource {
                 stop,
                 mode,
             };
-            let pass = mode.is_full().then_some(&self.pass);
-            let mut outcome = read_in_batches(&mut reader, pass, &files, stop)?;
+            let lane = self.pass.lane(mode);
+            let mut outcome = read_in_batches(&mut reader, lane, &files, stop)?;
             outcome.files_found = files.len();
             Ok(outcome)
         })
@@ -232,9 +233,10 @@ impl GeminiFiles<'_> {
     fn read_jsonl(
         &mut self,
         path: &Path,
+        part: PartLimit,
         staged: &mut StagedFiles<GeminiResumePoint>,
         outcome: &mut GeminiDrainOutcome,
-    ) -> Result<Option<DocumentCalls>, SourceDrainError> {
+    ) -> Result<Option<(DocumentCalls, FilePart)>, SourceDrainError> {
         let (mode, now) = (self.mode, self.recorded_at_ms);
         let cache = &mut self.cache.jsonl;
         let stat = match FileStat::read_in_lane(path, mode) {
@@ -248,7 +250,7 @@ impl GeminiFiles<'_> {
             }
         };
         let window = cache.windows.get(path);
-        if !mode.is_full() && !stat.fast_changed(window, now) {
+        if !mode.is_full() && cache.skipped_by_fast_lane(path, &stat, now) {
             return Ok(None);
         }
         let resumable = cache.resume.contains_key(path);
@@ -261,7 +263,7 @@ impl GeminiFiles<'_> {
         staged.paths.push(path.to_path_buf());
         let previous = cache.resume.remove(path);
         let previous_offset = previous.as_ref().map(GeminiResumePoint::offset);
-        let parse = match try_parse_gemini_jsonl_resumable(path, previous, check, self.stop) {
+        let parse = match try_parse_gemini_jsonl_resumable(path, previous, check, self.stop, part) {
             Ok(parse) => parse,
             Err(_) if self.stop.load(Ordering::Relaxed) => return Err(SourceDrainError::Stopped),
             Err(error) => {
@@ -292,13 +294,18 @@ impl GeminiFiles<'_> {
                 .prefix_verified_ms
                 .insert(path.to_path_buf(), verified);
         }
-        outcome.jsonl_read += 1;
-        outcome.jsonl_resumed += usize::from(parse.resumed);
+        if parse.more {
+            staged.next.unfinished.insert(path.to_path_buf());
+        } else {
+            outcome.jsonl_read += 1;
+            outcome.jsonl_resumed += usize::from(parse.resumed);
+        }
         outcome.hashed_bytes += parse.hashed_bytes;
         if let Some(point) = parse.resume {
             staged.next.resume.insert(path.to_path_buf(), point);
         }
-        Ok(Some((parse.calls, parse.counts)))
+        let read = FilePart::of(parse.more);
+        Ok(Some(((parse.calls, parse.counts), read)))
     }
 }
 
@@ -314,31 +321,35 @@ impl BatchReader for GeminiFiles<'_> {
     fn read_file(
         &mut self,
         path: &Path,
+        part: PartLimit,
         batch: &mut GeminiBatch,
         outcome: &mut GeminiDrainOutcome,
-    ) -> Result<(), SourceDrainError> {
+    ) -> Result<FilePart, SourceDrainError> {
         let read = if path
             .extension()
             .is_some_and(|extension| extension == "jsonl")
         {
-            self.read_jsonl(path, &mut batch.jsonl, outcome)?
+            self.read_jsonl(path, part, &mut batch.jsonl, outcome)?
         } else if self.mode.is_full() {
             let previous = self.cache.documents.get(path);
             let read = read_document(path, previous, self.recorded_at_ms, outcome);
             let (mark, parsed) = read.map_or((None, None), |(mark, parsed)| (Some(mark), parsed));
             batch.documents.push((path.to_path_buf(), mark));
-            parsed
+            // One JSON value, which Gemini CLI writes again as a whole. It has no
+            // place to stop at.
+            parsed.map(|calls| (calls, FilePart::Finished))
         } else {
             None
         };
-        let Some((calls, counts)) = read else {
-            return Ok(());
+        let Some(((calls, counts), read)) = read else {
+            return Ok(FilePart::Finished);
         };
         outcome.counts.add(&counts);
         if counts.skipped_lines > 0 {
-            outcome
+            *outcome
                 .skipped_lines_by_file
-                .insert(path.to_path_buf(), counts.skipped_lines);
+                .entry(path.to_path_buf())
+                .or_default() += counts.skipped_lines;
         }
         outcome.calls_emitted += calls.len();
         for call in calls {
@@ -351,7 +362,7 @@ impl BatchReader for GeminiFiles<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(read)
     }
 
     fn records(batch: &GeminiBatch) -> usize {

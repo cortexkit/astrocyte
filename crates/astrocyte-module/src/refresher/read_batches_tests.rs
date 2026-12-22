@@ -67,7 +67,11 @@ impl Kind {
 }
 
 const fn limits(records: usize, work: Duration) -> BatchLimits {
-    BatchLimits { records, work }
+    BatchLimits {
+        records,
+        bytes: u64::MAX,
+        work,
+    }
 }
 
 /// Stops after every file.
@@ -618,10 +622,16 @@ struct Interrupted<'a> {
 impl Interrupted<'_> {
     fn any_limits(random: &mut Random) -> BatchLimits {
         let records = 1 + random.below(6);
-        match random.below(3) {
-            0 => limits(records, Duration::MAX),
-            1 => limits(records, Duration::ZERO),
-            _ => PIECES,
+        let work = [Duration::MAX, Duration::ZERO][random.below(2)];
+        match random.below(4) {
+            // Parts of a few lines, also between calls.
+            0 => BatchLimits {
+                records: usize::MAX,
+                bytes: 1 + u64::try_from(random.below(900)).unwrap(),
+                work,
+            },
+            1 => PIECES,
+            _ => limits(records, work),
         }
     }
 
@@ -1084,5 +1094,109 @@ fn a_pi_file_that_disappears_is_not_an_error() {
         assert_eq!(source.drain_for_health(&state, 200, &never).unwrap(), None);
         assert_eq!(events(&state), if already_read { 3 } else { 2 });
         assert_eq!(progress(&state, Kind::Pi), (Some(200), false));
+    }
+}
+
+/// One transcript with `calls` calls.
+fn one_long_file(kind: Kind, root: &Path, calls: usize) -> Transcript {
+    let mut file = one_call_files(kind, root, 1).remove(0);
+    file.lines = (0..calls)
+        .map(|index| Line::Call {
+            id: format!("call-{index}"),
+            input: 10 + index,
+            second: index,
+            finish: "stop",
+        })
+        .collect();
+    file.save(kind);
+    file
+}
+
+/// Each drain records what one part holds. The fast lane leaves the rest alone,
+/// and the pass goes on in the middle of the file, also behind lines that came
+/// meanwhile.
+#[test]
+fn a_long_file_is_read_in_parts() {
+    for kind in KINDS {
+        // Claude Code holds calls back near the end of a part, so it needs a
+        // file that is longer than that.
+        let (calls, records) = if kind == Kind::Claude {
+            (900, 300)
+        } else {
+            (9, 3)
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let mut file = one_long_file(kind, temp.path(), calls);
+        let state = test_state();
+        let never = AtomicBool::new(false);
+        let source = kind.open(temp.path(), limits(records, Duration::ZERO));
+        let mut recorded = 0;
+        for now in 100.. {
+            assert!(now < 110, "{kind:?}: the file does not end");
+            assert_eq!(source.drain_for_health(&state, now, &never).unwrap(), None);
+            let added = events(&state) - recorded;
+            recorded += added;
+            let more = source.has_unread_history();
+            assert_eq!(progress(&state, kind), (Some(now), more), "{kind:?}");
+            if !more {
+                break;
+            }
+            assert!(
+                added <= i64::try_from(records).unwrap(),
+                "{kind:?}: {added}"
+            );
+            source.drain_fast(&state, now, &never).unwrap();
+            assert_eq!(events(&state), recorded, "{kind:?}: the fast lane read on");
+            if now == 100 {
+                file.lines.push(Line::Call {
+                    id: "later".into(),
+                    input: 1,
+                    second: 5_000,
+                    finish: "stop",
+                });
+                file.save(kind);
+            }
+        }
+        assert_eq!(recorded, i64::try_from(calls).unwrap() + 1, "{kind:?}");
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM rejected_delivery"), 0);
+        // Once the file was read to its end, the fast lane follows it again.
+        file.lines.push(Line::Call {
+            id: "last".into(),
+            input: 1,
+            second: 5_001,
+            finish: "stop",
+        });
+        file.save(kind);
+        source.drain_fast(&state, 120, &never).unwrap();
+        assert_eq!(events(&state), recorded + 1, "{kind:?}");
+    }
+}
+
+/// A file that is replaced or cut between two parts is read from its start, and
+/// one that can't be read goes on later from where it stopped.
+#[test]
+fn a_file_may_change_between_two_parts() {
+    for kind in KINDS {
+        let temp = tempfile::tempdir().unwrap();
+        let mut file = one_long_file(kind, temp.path(), 9);
+        let state = test_state();
+        let never = AtomicBool::new(false);
+        let source = kind.open(temp.path(), limits(3, Duration::ZERO));
+        source.drain_for_health(&state, 100, &never).unwrap();
+        assert!(source.has_unread_history(), "{kind:?}");
+        let before = events(&state);
+        file.lines.truncate(1);
+        file.lines.push(Line::Call {
+            id: "new".into(),
+            input: 500,
+            second: 500,
+            finish: "stop",
+        });
+        file.save(kind);
+        read_everything(source.as_ref(), &state, 200);
+        // The first call was recorded before, or is recorded now.
+        assert_eq!(events(&state), before.max(1) + 1, "{kind:?}");
+        assert_eq!(progress(&state, kind), (Some(200), false), "{kind:?}");
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM rejected_delivery"), 0);
     }
 }
