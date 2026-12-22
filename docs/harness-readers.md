@@ -137,7 +137,8 @@ OpenCode 2 full reads commit an open-row floor alongside the timestamp cursor,
 in `source_runtime` or the declared store's `declared_store_cursor` row. The
 floor normally points at the oldest tracked open call, or at the latest row
 when none is open. If catch-up crosses snapshots, the floor also retains rows
-that could have become assistant replies after their catch-up window was read.
+that could have become assistant replies after their catch-up window was read:
+those updated less than an hour before the sweep began, or since.
 A partial scan below the cursor keeps the previous floor. The sweep
 pages through assistant rows below the timestamp cursor at
 or above that floor, including completed rows. This picks up calls that finish

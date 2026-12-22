@@ -711,3 +711,47 @@ fn new_call_below_regrown_top(delete_boundary: bool) {
     assert_eq!(completion.recorded, 1);
     assert_eq!(quantity(&state, "output"), 13);
 }
+
+#[test]
+fn v2_sweep_after_a_first_full_read_does_not_read_the_history_again() {
+    const HISTORY: i64 = 600;
+    let now = 10 * opencode_v2::QUIET_WINDOW;
+    let (_temp, path, conn) = database();
+    for n in 1..=HISTORY {
+        insert(&conn, &format!("old-{n}"), n, &payload(n, true));
+    }
+    conn.execute(
+        "UPDATE session_message SET type='user' WHERE rowid%2=1",
+        [],
+    )
+    .unwrap();
+    // This message is recent enough to become a reply behind the cursor, which
+    // the call after it moves past the message's update time.
+    insert(&conn, "recent", now - 1_000, &payload(now - 1_000, false));
+    conn.execute(
+        "UPDATE session_message SET type='user' WHERE id='recent'",
+        [],
+    )
+    .unwrap();
+    insert(&conn, "latest", now - 500, &payload(now - 500, true));
+
+    let state = test_state();
+    let source = OpenCodeV2Source::at(&path);
+    // Small windows make the catch-up of the first read cross snapshots.
+    opencode_v2::set_sweep_limits_for_tests(Some((64, 1_000)));
+    let first = drain_full_sweep(&source, &state, now);
+    assert_eq!(first.recorded, usize::try_from(HISTORY / 2 + 1).unwrap());
+    assert_eq!(stored_floor(&state), Some(HISTORY + 1));
+
+    conn.execute(
+        "UPDATE session_message SET type='assistant',time_updated=?1,
+         data=json_set(data,'$.time.completed',?1) WHERE id='recent'",
+        [now - 900],
+    )
+    .unwrap();
+    source.require_full_pass();
+    let second = drain_full_sweep(&source, &state, now + opencode_v2::QUIET_WINDOW);
+    opencode_v2::set_sweep_limits_for_tests(None);
+    assert_eq!(second.recorded, 1, "the message that became a reply");
+    assert_eq!(second.skipped_recorded, 1, "only the call at the cursor");
+}

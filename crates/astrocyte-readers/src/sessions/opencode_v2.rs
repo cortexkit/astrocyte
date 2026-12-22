@@ -875,9 +875,17 @@ impl FullSweep<'_> {
                     progress.snapshot_observed_high_water =
                         progress.snapshot_observed_high_water.max(updated);
                 }
-                if replaying && !key.assistant && updated < progress.high_water {
-                    // A row can become an assistant reply after this window
-                    // closes. Keep it inside the next sweep's older-row scan.
+                if replaying
+                    && !key.assistant
+                    && updated < progress.high_water
+                    && updated >= progress.started_at_ms.saturating_sub(QUIET_WINDOW)
+                {
+                    // A recent row can become an assistant reply after this
+                    // window closes. Keep it inside the next sweep's older-row
+                    // scan. A message older than that doesn't turn into a
+                    // reply. A sweep that starts from nothing lists the whole
+                    // history here, and a floor at its first message would make
+                    // the next sweep read all of it a second time.
                     progress.catch_up_floor = Some(
                         progress
                             .catch_up_floor
