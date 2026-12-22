@@ -4,6 +4,14 @@ type ModeNameCharge = (String, Option<i64>, Option<String>);
 /// Prices one metered call of `model` against a base row `provider/model`, and
 /// returns its charges, its explanation and the number of catalog requests.
 fn mode_name_charges(model: &str) -> (Vec<ModeNameCharge>, Value, usize) {
+    recorded_mode_charges(model, None)
+}
+
+/// Like [`mode_name_charges`], but the call's record also states a mode.
+fn recorded_mode_charges(
+    model: &str,
+    recorded: Option<&str>,
+) -> (Vec<ModeNameCharge>, Value, usize) {
     let mut conn = conn();
     let event_id = record_for_model(
         &mut conn,
@@ -16,11 +24,18 @@ fn mode_name_charges(model: &str) -> (Vec<ModeNameCharge>, Value, usize) {
             measurement("cache_read", Some(1_000)),
         ],
     );
+    conn.execute(
+        "INSERT INTO event_requested_mode(event_key,mode)
+         SELECT event_key,?1 FROM usage_event WHERE ?1 IS NOT NULL",
+        [recorded],
+    )
+    .unwrap();
     let fake = FakeCatalog::new(BTreeMap::from([
         ("rate.input".into(), rate(3_000_000_000)),
         ("rate.cache_read".into(), rate(1_000_000_000)),
         ("rate.input.mode.fast".into(), rate(7_000_000_000)),
         ("rate.input.mode.flex".into(), rate(2_000_000_000)),
+        ("rate.input.mode.ultrafast".into(), rate(9_000_000_000)),
     ]));
     reprice_event(
         &mut conn,
@@ -77,6 +92,14 @@ fn a_metered_call_with_a_discount_name_is_charged_the_standard_rate() {
     assert_eq!(rows[0], ("input".into(), Some(3_000_000), None));
     assert_eq!(explained["mode"], "flex");
     assert_eq!(explained["mode_source"], "requested");
+}
+
+/// The model name asks for `fast`, the record of the call for `ultrafast`.
+#[test]
+fn a_metered_call_is_charged_the_mode_its_record_states_not_the_one_in_its_name() {
+    let (rows, explained, _) = recorded_mode_charges("model-fast", Some("ultrafast"));
+    assert_eq!(rows[0], ("input".into(), Some(9_000_000), None));
+    assert_eq!(explained["mode"], "ultrafast");
 }
 
 #[test]

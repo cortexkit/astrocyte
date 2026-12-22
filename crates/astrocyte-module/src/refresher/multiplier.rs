@@ -712,10 +712,11 @@ fn disclose_stale_sources(
 /// full ticks until none is left, as the summary backlog does.
 const RATE_FETCH_PASS_BUDGET: Duration = Duration::from_millis(1500);
 /// The deadline for one model's read, which is up to three fusiform calls
-/// (current identity, its served history, and either its API-key plane or the
-/// history of a `<base>-<mode>` name's base). Each model gets its own: when
-/// models shared the pass deadline, the first model's calls left the next too
-/// little time, and its read timed out on this side, not fusiform's.
+/// (current identity, its served history, and either the row that applies to
+/// API keys or the history of a `<base>-<mode>` name's base). Each model gets
+/// its own: when models shared the pass deadline, the first model's calls left
+/// the next too little time, and its read timed out on this side, not
+/// fusiform's.
 const RATE_FETCH_MODEL_BUDGET: Duration = Duration::from_secs(5);
 
 /// Refresh served timelines before multiplier work. The writer is held only for

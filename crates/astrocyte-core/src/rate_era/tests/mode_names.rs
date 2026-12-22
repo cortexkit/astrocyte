@@ -337,6 +337,33 @@ fn an_alias_never_gives_a_mode() {
     assert_eq!(value(&catalog, "other-fast", 10, &roles).numerator, 0);
 }
 
+/// A base can have its own row and still be an alias today. The mode was found
+/// in the base's own row, so its rate comes from there, too.
+#[test]
+fn a_mode_comes_from_the_base_itself_not_from_what_the_base_is_an_alias_of() {
+    let mut target = base_card();
+    target["rate.input.mode.fast"] = json!([priced_era(0, None, 9 * DOLLAR)]);
+    let rows = [("p/m-1", base_card()), ("p/target", target)];
+    let aliases = [("p/m-1", "p/target")];
+    let catalog = CatalogClient::new(TimelineCatalog::with_aliases(&rows, &aliases), 0);
+    let value = value(&catalog, "m-1-fast", 10, &[("input", 100_000)]);
+    assert_eq!(nanos(&value), 500_000_000);
+}
+
+/// The catalog knows this name and states no price for it. That is not the
+/// same as not knowing it.
+#[test]
+fn an_exact_row_without_any_price_does_not_take_the_mode_of_its_base() {
+    let context = json!([{"from_ms":0,"until_ms":null,"state":"value","value":200_000}]);
+    let catalog = TimelineCatalog::client(&[
+        ("p/m-1", base_card()),
+        ("p/m-1-fast", json!({"limit.context": context})),
+    ]);
+    let value = value(&catalog, "m-1-fast", 10, &[("input", 100_000)]);
+    assert_eq!(value.numerator, 0);
+    assert_eq!(value.unvalued.by_reason[&UnvaluedReason::NoRate], 1);
+}
+
 /// A quota proxy differs from an alias: the name has its own row.
 #[test]
 fn a_quota_proxy_to_the_base_gives_no_mode() {

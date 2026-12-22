@@ -213,11 +213,15 @@ impl crate::catalog_client::CatalogConnection for TimelineCatalog {
     ) -> Result<fusiform_protocol::HistoryResponse, crate::catalog_client::CatalogCallError> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let name = format!("{}/{}", request.provider_id, request.model_id);
-        let segments = self.rows.get(&name).cloned().unwrap_or_else(|| {
+        let mut segments = self.rows.get(&name).cloned().unwrap_or_else(|| {
             serde_json::json!({"rate.reasoning":[
                 {"from_ms":0,"until_ms":null,"state":"refused","reason":"no_coverage"}
             ]})
         });
+        segments
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| key.starts_with("rate."));
         Ok(serde_json::from_value(serde_json::json!({
             "source":"synthetic","provider_id":request.provider_id,
             "model_id":request.model_id,"fact_prefix":"rate.",
