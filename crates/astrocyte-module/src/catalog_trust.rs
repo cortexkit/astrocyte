@@ -66,6 +66,8 @@ struct Current {
     /// Absent when no catalog is configured, and then nothing ever waits.
     source: Option<Arc<Source>>,
     waiting: Option<Waiting>,
+    /// What the log last said about `waiting`; see `Finding::NotAsked`.
+    logged: Option<Waiting>,
     /// When the present withdrawal began, once the trust file has said so.
     withdrawn_since_ms: Option<i64>,
     /// The id this store's copies were read under and the last state seen.
@@ -112,6 +114,8 @@ enum Finding {
     Trust(CatalogTrust),
     OlderCatalog,
     Unreadable(String),
+    /// The file is missing, and Model Catalog could not be asked yet.
+    NotAsked,
 }
 
 impl Gate {
@@ -121,6 +125,11 @@ impl Gate {
 
     pub(crate) fn waiting(&self) -> Option<Waiting> {
         self.current().waiting
+    }
+
+    #[cfg(test)]
+    pub(crate) fn logged(&self) -> Option<Waiting> {
+        self.current().logged
     }
 
     /// Changes when the catalog copies are dropped. Anything derived from them
@@ -182,20 +191,27 @@ impl Gate {
     }
 
     fn set_waiting(&self, next: Option<Waiting>, since_ms: Option<i64>) {
-        let mut current = self.current();
-        let previous = std::mem::replace(&mut current.waiting, next);
-        current.withdrawn_since_ms = since_ms;
-        if next.is_none() && previous.is_some() {
-            current.reread_due = true;
-        }
-        drop(current);
-        if previous != next {
+        let logged = self.replace_waiting(next, since_ms);
+        self.current().logged = next;
+        if logged != next {
             match next {
                 Some(waiting) => tracing::warn!(target: "pricing", reason = waiting.reason(),
                     "Model Catalog data is not used; pricing and charge-basis decisions wait"),
                 None => tracing::info!(target: "pricing", "Model Catalog data is usable again"),
             }
         }
+    }
+
+    /// Set what catalog work waits for without a log line. Returns what the log
+    /// said last.
+    fn replace_waiting(&self, next: Option<Waiting>, since_ms: Option<i64>) -> Option<Waiting> {
+        let mut current = self.current();
+        let previous = std::mem::replace(&mut current.waiting, next);
+        current.withdrawn_since_ms = since_ms;
+        if next.is_none() && previous.is_some() {
+            current.reread_due = true;
+        }
+        current.logged
     }
 
     fn note_stored(&self, trust: &HeldTrust) {
@@ -258,7 +274,7 @@ impl Gate {
             Ok(trust) => Finding::Trust(trust),
             Err(error) if !missing => Finding::Unreadable(error.to_string()),
             Err(_) if older => Finding::OlderCatalog,
-            Err(_) if !ask_status => Finding::Unreadable("the trust file is missing".into()),
+            Err(_) if !ask_status => Finding::NotAsked,
             Err(_) => match source
                 .status
                 .catalog_status_with_timeout(StatusRequest::default(), STATUS_TIMEOUT)
@@ -379,12 +395,19 @@ impl SharedState {
             Finding::Trust(trust) => trust,
             // A missing file and an older catalog's reply don't end a
             // withdrawal. Only a verified state does.
-            Finding::OlderCatalog | Finding::Unreadable(_) if withdrawn => {
+            Finding::OlderCatalog | Finding::Unreadable(_) | Finding::NotAsked if withdrawn => {
                 return self.hold_withdrawal(held, since_ms);
             }
             Finding::OlderCatalog => return gate.set_waiting(None, None),
+            // A Model Catalog that writes no trust file is ordinary, and the
+            // first full check asks it a moment later. Until then nothing may
+            // use its data, but nothing is wrong either, so say nothing.
+            Finding::NotAsked => {
+                gate.replace_waiting(Some(Waiting::Unreadable), None);
+                return;
+            }
             Finding::Unreadable(error) => {
-                if waiting != Some(Waiting::Unreadable) {
+                if gate.current().logged != Some(Waiting::Unreadable) {
                     tracing::warn!(target: "pricing", %error, "Model Catalog trust could not be checked");
                 }
                 return gate.set_waiting(Some(Waiting::Unreadable), None);

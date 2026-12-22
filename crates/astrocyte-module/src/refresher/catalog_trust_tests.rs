@@ -820,8 +820,16 @@ fn catalog_trust_missing_file_without_a_status_reply_waits_without_claiming_a_wi
 
     *peer.status.lock().unwrap() = None;
     let mut tracker = Tracker::start(&directory, &peer);
+    // A missing file is no warning until the Model Catalog has been asked.
+    let gate = tracker.state.catalog_trust();
+    assert_eq!(gate.waiting(), Some(Waiting::Unreadable));
+    assert_eq!(gate.logged(), None);
     tracker.call("call", METERED);
     tracker.tick();
+    assert_eq!(
+        tracker.state.catalog_trust().logged(),
+        Some(Waiting::Unreadable)
+    );
     tracker.assert_recorded("call", "unknown", "catalog_trust_unreadable", &[]);
     let coverage = tracker.coverage();
     assert_eq!(
