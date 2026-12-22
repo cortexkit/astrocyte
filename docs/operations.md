@@ -82,8 +82,8 @@ file and matching binary for rollback; old binaries cannot read schema 23.
 
 ### SQLite log and temporary files
 
-The writer automatically checkpoints after the write-ahead log reaches 8,000
-pages (about 32 MiB at 4 KiB per page). This combines more writes to the same
+The writer automatically checkpoints after the write-ahead log reaches 16,000
+pages (about 63 MiB at 4 KiB per page). This combines more writes to the same
 pages without changing the flush on every commit. A commit that triggers a
 checkpoint can take longer, and crash recovery can have more log to replay.
 The 64 MiB size limit still applies when SQLite restarts a checkpointed log.

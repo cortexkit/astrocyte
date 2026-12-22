@@ -1534,7 +1534,7 @@ mod report_reader_tests {
                         .pragma_query_value(None, name, |row| row.get::<_, i64>(0))
                         .unwrap()
                 };
-                assert_eq!(pragma("wal_autocheckpoint"), 8_000);
+                assert_eq!(pragma("wal_autocheckpoint"), 16_000);
                 assert_eq!(pragma("journal_size_limit"), 64 * 1024 * 1024);
                 assert_eq!(pragma("synchronous"), 2, "the writer must stay at FULL");
                 Ok(())
