@@ -659,7 +659,7 @@ mod tests {
         ));
         let mut list = None;
         let first = store.page(None, 50, &mut list);
-        assert_eq!(list.as_ref().unwrap().rows.len(), 250);
+        let listed = list.as_ref().unwrap().rows.len();
         // An answer from the first page is completed late.
         store.write(&format!(
             "UPDATE message SET time_updated={},data=json_set(data,'$.tokens.output',9999)
@@ -668,6 +668,10 @@ mod tests {
         ));
         let page = store.page(Some(&cursor(&first)), 50, &mut list);
         assert_eq!(page.cost.fullscan_steps, 0, "read from the list");
-        assert!(finish(&store, page, 50, &mut list).contains(&9_999));
+        assert!(
+            finish(&store, page, 50, &mut list).contains(&9_999),
+            "the late change was lost"
+        );
+        assert_eq!(listed, 250);
     }
 }
