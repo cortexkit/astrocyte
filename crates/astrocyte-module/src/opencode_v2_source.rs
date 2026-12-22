@@ -21,7 +21,7 @@ use astrocyte_readers::sessions::opencode_v2::{
 use super::forked_copies::{log_skipped, OpenCodeCopies};
 use super::harness_drain::{self, DrainMode, HarnessSource};
 use super::opencode_source::{
-    resolve_payer_in_tx, CursorHome, FileSignature, PageCursor, ReadOptions,
+    resolve_payer_in_tx, CursorHome, DurableIdentity, FileSignature, PageCursor, ReadOptions,
 };
 use super::thalamus_payer_join::{self, WaitQueue, WaitingCall};
 use super::{SetAsideRecord, SourceDrainError};
@@ -459,27 +459,25 @@ impl OpenCodeV2Source {
             None
         };
         let cold_start = cache.signature.is_none();
+        let previous_signature = cache.signature;
+        let shrank = previous_signature.is_some_and(|previous| signature.shrank(&previous));
         let full_page = |reset_floor: bool, progress: Option<&opencode_v2::FullProgress>| {
-            let (cursor, floor) = if identity_changed {
-                (None, None)
-            } else {
-                self.home
-                    .read_cursor_with_open_row_floor(state, identity.as_deref())?
-            };
-            let (same_file, mark) = if cursor.is_some() {
-                read_sweep_identity_and_mark(state, &self.home, identity.as_deref())?
-            } else {
-                (false, None)
-            };
-            let floor = floor.as_ref();
+            let position = self
+                .home
+                .read_position(state, signature, previous_signature)?;
+            let position = position.as_ref();
+            let check_remount =
+                position.is_some_and(|p| p.identity == DurableIdentity::DeviceChanged);
+            let floor = position.and_then(|p| p.floor.as_ref());
+            let mark = position.and_then(|p| p.mark.as_ref());
             opencode_v2::read_page_with_lineage(
                 path,
                 &opencode_v2::FullPageRequest {
-                    cursor: cursor.as_ref(),
+                    cursor: position.map(|p| &p.cursor),
                     open_row_floor: floor.map(|floor| floor.rowid),
                     open_row_floor_id: floor.and_then(|floor| floor.message_id.as_deref()),
                     cold_start,
-                    maintenance_through_rowid: mark.as_ref().map(|mark| SweepMark {
+                    maintenance_through_rowid: mark.map(|mark| SweepMark {
                         rowid: mark.rowid,
                         message_id: mark.message_id.as_str(),
                     }),
@@ -487,8 +485,9 @@ impl OpenCodeV2Source {
                     limit: page_limit(),
                 },
                 SweepLineage {
-                    same_file,
-                    reset_floor,
+                    same_file: position.is_some_and(|p| p.identity == DurableIdentity::Same),
+                    check_remount,
+                    reset_floor: reset_floor && (!check_remount || shrank),
                 },
                 now,
                 stop,
@@ -841,51 +840,6 @@ fn read_error(error: OpenCodeReadError) -> SourceDrainError {
         OpenCodeReadError::Stopped => SourceDrainError::Stopped,
         OpenCodeReadError::Failed(reason) => SourceDrainError::Failed(reason),
     }
-}
-
-/// A front deletion can keep the cursor only when both file identities are known.
-fn read_sweep_identity_and_mark(
-    state: &SharedState,
-    home: &CursorHome,
-    identity: Option<&str>,
-) -> Result<(bool, Option<SweepMark<String>>), String> {
-    use rusqlite::OptionalExtension;
-    let read = |row: &rusqlite::Row<'_>| {
-        let mark = row
-            .get::<_, Option<i64>>(0)?
-            .zip(row.get::<_, Option<String>>(1)?);
-        let stored_identity = row.get::<_, Option<String>>(2)?;
-        Ok((
-            identity.is_some() && identity == stored_identity.as_deref(),
-            mark,
-        ))
-    };
-    state
-        .with_conn(|connection| {
-            match home {
-                CursorHome::Runtime(key) => connection.query_row(
-                    "SELECT sweep_mark_rowid,sweep_mark_id,file_identity FROM source_runtime WHERE source_key=?1",
-                    [key],
-                    read,
-                ),
-                CursorHome::Declared {
-                    source_key,
-                    store,
-                    layout,
-                } => connection.query_row(
-                    "SELECT sweep_mark_rowid,sweep_mark_id,file_identity FROM declared_store_cursor
-                     WHERE source_key=?1 AND store_path=?2 AND layout=?3",
-                    rusqlite::params![source_key, store, layout],
-                    read,
-                ),
-            }
-            .optional()
-            .map_err(|error| format!("read OpenCode 2 sweep mark: {error}"))
-        })
-        .map(|row| {
-            let (same_file, mark) = row.unwrap_or_default();
-            (same_file, mark.map(|(rowid, message_id)| SweepMark { rowid, message_id }))
-        })
 }
 
 /// Whether a tail's multiplier state differs from what the source's runtime
@@ -2434,6 +2388,176 @@ pub(crate) mod tests {
             assert_eq!(runtime(&state).1, 30);
             assert_eq!(stored_floor(&state), Some(2));
             assert_eq!(source.cache.lock().unwrap().open["restored-open"].rowid, 2);
+        }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn opencode_v2_device_change_keeps_cursor_on_restart_and_remount() {
+        use crate::refresher::opencode_source::fixtures::{
+            change_cursor_device, cursor_identity, cursor_test_home,
+        };
+
+        for declared in [false, true] {
+            for restart in [false, true] {
+                let (_temp, path, conn) = database();
+                insert(&conn, "front", 10, &payload(10, true));
+                insert(&conn, "open", 20, &payload(20, false));
+                insert(&conn, "boundary", 30, &payload(30, true));
+                let state = test_state();
+                let home = cursor_test_home(declared, SOURCE_KEY, "v2");
+                let open = || OpenCodeV2Source::declared(path.clone(), home.clone());
+                let mut source = open();
+                assert_eq!(source.drain(&state, 100, &STOP).unwrap().recorded, 2);
+                let actual = cursor_identity(&state, &home).unwrap();
+                assert!(change_cursor_device(&state, &home));
+                if restart {
+                    source = open();
+                } else {
+                    source.drain(&state, 110, &STOP).unwrap();
+                    let mut cache = source.cache.lock().unwrap();
+                    assert!(cache.tail.is_some());
+                    assert_eq!(cache.reader.is_some(), home.retains_connection());
+                    cache.signature.as_mut().unwrap().change_device_for_test();
+                    cache.open.insert(
+                        "old-handle".into(),
+                        TailPending {
+                            rowid: 999,
+                            open: true,
+                        },
+                    );
+                }
+
+                insert(&conn, "new", 40, &payload(40, true));
+                let page = source.drain(&state, 200, &STOP).unwrap();
+                assert!(page.full);
+                assert_eq!(page.recorded, 1);
+                assert_eq!(
+                    page.skipped_recorded, 1,
+                    "declared: {declared}, restart: {restart}"
+                );
+                assert_eq!(cursor_identity(&state, &home), Some(actual));
+                let cache = source.cache.lock().unwrap();
+                assert!(cache.reader.is_none() && cache.tail.is_none());
+                assert_eq!(cache.open.len(), 1);
+                assert_eq!(cache.open["open"].rowid, 2);
+                assert_eq!(cache.verified.as_ref().unwrap().message_id, "new");
+                drop(cache);
+
+                conn.execute(
+                    "UPDATE session_message SET data=?1 WHERE id='open'",
+                    [payload(20, true).to_string()],
+                )
+                .unwrap();
+                insert(&conn, "after-match", 50, &payload(50, true));
+                let page = open().drain(&state, 300, &STOP).unwrap();
+                // The exact match rereads the inclusive boundary and catches
+                // up the older completed call above the saved open-row floor.
+                assert_eq!(page.skipped_recorded, 2);
+                assert_eq!(page.recorded, 2);
+                assert_eq!(count(&state, "usage_event"), 5);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn opencode_v2_device_change_requires_the_cursor_message() {
+        v2_device_change_replays_with_changed_anchor("front", None);
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn opencode_v2_device_change_requires_the_floor_and_mark() {
+        v2_device_change_replays_with_changed_anchor("floor", Some("other-floor"));
+        v2_device_change_replays_with_changed_anchor("mark", Some("other-mark"));
+    }
+
+    #[cfg(any(unix, windows))]
+    fn v2_device_change_replays_with_changed_anchor(anchor: &str, replacement: Option<&str>) {
+        use crate::refresher::opencode_source::fixtures::{change_cursor_device, cursor_test_home};
+
+        for declared in [false, true] {
+            let (_temp, path, conn) = database();
+            insert(&conn, "front", 10, &payload(10, true));
+            insert(&conn, "seen", 15, &payload(15, true));
+            insert(&conn, "below-cursor", 20, &payload(20, true));
+            conn.execute(
+                "UPDATE session_message SET type='user' WHERE id='below-cursor'",
+                [],
+            )
+            .unwrap();
+            insert(&conn, "floor", 25, &payload(25, false));
+            insert(&conn, "mark", 30, &payload(30, true));
+            let state = test_state();
+            let home = cursor_test_home(declared, SOURCE_KEY, "v2");
+            let open = || OpenCodeV2Source::declared(path.clone(), home.clone());
+            let source = open();
+            assert_eq!(source.drain(&state, 100, &STOP).unwrap().recorded, 3);
+            let cache = source.cache.lock().unwrap();
+            assert_eq!(cache.open["floor"].rowid, 4);
+            assert_eq!(cache.verified.as_ref().unwrap().message_id, "mark");
+            drop(cache);
+
+            assert!(change_cursor_device(&state, &home));
+            if let Some(replacement) = replacement {
+                conn.execute(
+                    "UPDATE session_message SET id=?2 WHERE id=?1",
+                    params![anchor, replacement],
+                )
+                .unwrap();
+            } else {
+                conn.execute("DELETE FROM session_message WHERE id=?1", [anchor])
+                    .unwrap();
+            }
+            conn.execute(
+                "UPDATE session_message SET type='assistant' WHERE id='below-cursor'",
+                [],
+            )
+            .unwrap();
+
+            let page = open().drain(&state, 200, &STOP).unwrap();
+            let renamed_call = i64::from(anchor == "mark");
+            assert!(page.full);
+            assert_eq!(page.skipped_recorded, if anchor == "floor" { 3 } else { 2 });
+            assert_eq!(
+                count(&state, "usage_event WHERE producer_ref='below-cursor'"),
+                1,
+                "declared: {declared}, changed anchor: {anchor}"
+            );
+            assert_eq!(count(&state, "usage_event"), 4 + renamed_call);
+        }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn opencode_v2_device_change_with_replaced_database_replays_history() {
+        use crate::refresher::opencode_source::fixtures::{cursor_test_home, set_cursor_identity};
+
+        for declared in [false, true] {
+            let (temp, path, conn) = database();
+            insert(&conn, "front", 10, &payload(10, true));
+            insert(&conn, "boundary", 30, &payload(30, true));
+            let state = test_state();
+            let home = cursor_test_home(declared, SOURCE_KEY, "v2");
+            let open = || OpenCodeV2Source::declared(path.clone(), home.clone());
+            assert_eq!(open().drain(&state, 100, &STOP).unwrap().recorded, 2);
+            drop(conn);
+            let (_staged_temp, staged, conn) = database();
+            insert(&conn, "other-front", 15, &payload(15, true));
+            insert(&conn, "other-tail", 20, &payload(20, true));
+            drop(conn);
+            std::fs::rename(&path, temp.path().join("old.db")).unwrap();
+            std::fs::rename(staged, &path).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let mut signature = FileSignature::capture(&file, &file.metadata().unwrap());
+            signature.change_device_for_test();
+            set_cursor_identity(&state, &home, &signature.identity_key().unwrap());
+
+            let page = open().drain(&state, 200, &STOP).unwrap();
+            assert!(page.full);
+            assert_eq!(page.recorded, 2);
+            assert_eq!(count(&state, "usage_event"), 4);
         }
     }
 

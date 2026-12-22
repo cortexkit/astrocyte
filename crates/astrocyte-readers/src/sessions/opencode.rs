@@ -86,7 +86,19 @@ pub fn read_opencode_page(
     limit: usize,
     stop: &AtomicBool,
 ) -> Result<OpenCodePage, OpenCodeReadError> {
-    super::opencode_schema::read_page(db_path, since, limit, stop)
+    read_opencode_page_with_identity_check(db_path, since, false, limit, stop)
+}
+
+/// If only the device changed, verify that the saved cursor's message still
+/// exists in the same read transaction that uses the cursor.
+pub fn read_opencode_page_with_identity_check(
+    db_path: &Path,
+    since: Option<&OpenCodeCursor>,
+    check_remount: bool,
+    limit: usize,
+    stop: &AtomicBool,
+) -> Result<OpenCodePage, OpenCodeReadError> {
+    super::opencode_schema::read_page(db_path, since, check_remount, limit, stop)
 }
 
 /// Read the newest rows and re-read known open rows by rowid, at a cost that

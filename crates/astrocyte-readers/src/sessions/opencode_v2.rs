@@ -12,8 +12,9 @@ use serde::Deserialize;
 
 use super::opencode::{OpenCodeCursor, OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost};
 use super::opencode_schema::{
-    counted_query_row, in_read_snapshot, readonly_uri, sqlite_error, with_read_snapshot,
-    OpenCodeSetAside, OpenCodeTailRequest,
+    counted_query_row, in_read_snapshot, readonly_uri, remount_matches,
+    session_message_id_at as message_id_at, sqlite_error, with_read_snapshot, OpenCodeSetAside,
+    OpenCodeTailRequest, V2_LINEAGE_LOOKUP,
 };
 use crate::TokenBreakdown;
 
@@ -145,6 +146,7 @@ pub struct SweepMark<Id> {
 /// timestamp and open-row floor, not the position within a key list.
 #[derive(Debug, Clone)]
 pub struct FullProgress {
+    used_durable_cursor: bool,
     lineage: String,
     lower: i64,
     floor: Option<i64>,
@@ -235,6 +237,9 @@ pub struct FullPageRequest<'a> {
 pub struct SweepLineage {
     /// The current database file has the same known identity as the cursor's file.
     pub same_file: bool,
+    /// Only the device changed. Require the durable message anchors to match
+    /// in this page's read transaction before reusing the cursor or rowids.
+    pub check_remount: bool,
     /// A file shrink can renumber rowids. Drop the anchors unless they still
     /// match after a front-row deletion.
     pub reset_floor: bool,
@@ -423,6 +428,47 @@ pub fn read_page_with_lineage(
         let Some(mut page) = begin_page(connection, stop, true)? else {
             return Ok(None);
         };
+        let remount_verified =
+            if let Some(cursor) = request.cursor.filter(|_| lineage.check_remount) {
+                let floor = request.open_row_floor.zip(request.open_row_floor_id);
+                let mark = request
+                    .maintenance_through_rowid
+                    .as_ref()
+                    .map(|mark| (mark.rowid, mark.message_id));
+                remount_matches(
+                    connection,
+                    &mut page.cost,
+                    stop,
+                    V2_LINEAGE_LOOKUP,
+                    cursor,
+                    floor.into_iter().chain(mark),
+                )?
+            } else {
+                false
+            };
+        let remount_rejected = lineage.check_remount && !remount_verified;
+        let from_start = FullPageRequest {
+            cursor: None,
+            open_row_floor: None,
+            open_row_floor_id: None,
+            cold_start: request.cold_start,
+            maintenance_through_rowid: None,
+            // A payer wait can leave the old cursor on disk across several
+            // pages. Keep progress from a replay that already discarded it.
+            progress: request
+                .progress
+                .filter(|progress| !progress.used_durable_cursor),
+            limit: request.limit,
+        };
+        let progress_invalidated = remount_rejected
+            && request
+                .progress
+                .is_some_and(|progress| progress.used_durable_cursor);
+        let request = if remount_rejected {
+            &from_start
+        } else {
+            request
+        };
         let legacy = table_exists(connection, &mut page.cost, "message")
             .map_err(|e| sqlite_error(stop, "detect OpenCode 1 table", e))?;
         let sweep = FullSweep {
@@ -435,8 +481,9 @@ pub fn read_page_with_lineage(
         let lineage_changed = request
             .cursor
             .is_some_and(|cursor| cursor.lineage != page.lineage);
-        let pruned =
-            lineage_changed && lineage.same_file && sweep.front_was_pruned(&mut page, request)?;
+        let pruned = lineage_changed
+            && (lineage.same_file || remount_verified)
+            && sweep.front_was_pruned(&mut page, request)?;
         let represented = request.cursor.filter(|_| !lineage_changed || pruned);
         let previous = request
             .progress
@@ -508,6 +555,7 @@ pub fn read_page_with_lineage(
                 floor_anchor = None;
             }
             FullProgress {
+                used_durable_cursor: represented.is_some(),
                 lineage: page.lineage.clone(),
                 lower,
                 floor,
@@ -539,7 +587,8 @@ pub fn read_page_with_lineage(
             }
         };
         progress.lineage.clone_from(&page.lineage);
-        page.rowids_invalidated = renumbered || (lineage_changed && !pruned);
+        page.rowids_invalidated =
+            progress_invalidated || renumbered || (lineage_changed && !pruned);
         page.front_pruned = pruned;
         page.consumed = progress.resume_at();
         page.high_water = progress.observed_high_water;
@@ -1550,23 +1599,6 @@ fn read_tail_top_page(
     }
     page.cost.add_statement(&statement);
     Ok(oldest)
-}
-
-fn message_id_at(
-    connection: &Connection,
-    cost: &mut OpenCodeScanCost,
-    rowid: i64,
-    stop: &AtomicBool,
-) -> Result<Option<String>, OpenCodeReadError> {
-    counted_query_row(
-        connection,
-        cost,
-        "SELECT id FROM session_message WHERE rowid=?1",
-        [rowid],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(|e| sqlite_error(stop, "read OpenCode 2 row anchor", e))
 }
 
 fn read_recent_tail_ids(

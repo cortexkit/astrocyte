@@ -70,7 +70,7 @@ copies that timeout without running the table-creating probes.
 | `match_attempt` | Each row records a statement-line match attempt and the amounts captured for that attempt. | insert only |
 | `statement_import` | Each row records CSV import provenance and its content digest for idempotency. | insert only |
 | `desired_config` | The row records the committed desired-configuration generation. | one row |
-| `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and pending disclosure. OpenCode stores its file identity in `file_identity`. | upsert |
+| `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and pending disclosure. OpenCode stores the device and inode (volume serial and file index on Windows) in `file_identity` on full-pass commits. | upsert |
 | `media_feed_cursor` | The row records colliculus's committed unsigned feed sequence, last seen feed id, skipped-local count and `pending_ack` flag for an identified feed. | upsert with each page or feed reset; clear the flag after acknowledgment |
 | `thalamus_payer_cursor` | The row records the payer store incarnation, committed sequence and the separate progress of the run-link backfill. | upsert with each mirror page |
 | `thalamus_payer_session` | Each row preserves the declared owner of a THALAMUS session. | insert once per harness and session |
@@ -80,7 +80,7 @@ copies that timeout without running the table-creating probes.
 | `thalamus_payer_first_seen` | Each row preserves when a transcript call first waited for its payer when its reported time was absent or in the future. | insert once per event |
 | `thalamus_payer_coverage` | Each row identifies one payer coverage exception, so replay cannot count it twice. | insert once per kind and identity |
 | `set_aside_record` | Each row records an unreadable producer record by source and locator, including its reason and observation times. | upsert |
-| `declared_store_cursor` | Each row records the durable read position of one store that another module declared, per source and on-disk layout. OpenCode stores its file identity in `file_identity`. | upsert; deleted when the store is no longer declared |
+| `declared_store_cursor` | Each row records the durable read position of one store that another module declared, per source and on-disk layout. In either cursor table, when only the device or volume component of `file_identity` changes, OpenCode keeps its position only if the cursor's message still exists and any saved message IDs for the oldest row to recheck and last row covered by a sweep still match at their saved rowids. | upsert; deleted when the store is no longer declared |
 | `read_watermark` | Each row records a reader source's read watermark, the time before which everything in its declared stores is recorded. | upsert that only moves forward |
 | `capacity_runtime` | The row records whether the capacity axis is disabled, configured but unavailable, or active. | upsert |
 | `capacity_window` | Each row records a provider account's latest QTA quota window. | upsert |

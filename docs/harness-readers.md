@@ -97,8 +97,12 @@ A fast read uses the same event mapping, identities and commit ordering as a ful
 drain, so later full reads deduplicate it normally. BROCA advances its durable
 fact cursor with new facts; each OpenCode reader retains its own in-memory rowid cursor.
 After startup or a detected store replacement, OpenCode waits for a full pass to
-compare the file identity with the one stored alongside its cursor and restart
-from the beginning if the identity changed.
+compare the file identity with the one stored alongside its cursor. If only the
+device number or volume serial changed, the full pass keeps its position only
+if the cursor's message still exists and any saved message IDs for OpenCode 2's
+oldest row to recheck and last row covered by a sweep still match at their saved
+rowids in the page's read snapshot; a different inode or file index starts the
+read over.
 An idle fast cycle commits nothing, including when
 OpenCode's initial tail seed returns only exact redeliveries. Fast reads never
 advance `last_success_ms` or clear degraded health for transcript sources. Committed events refresh the

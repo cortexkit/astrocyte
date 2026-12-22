@@ -181,6 +181,7 @@ mod oracle {
         /// The most drains (e) waited for the gate to pass once covered.
         pub max_publish_delay: i64,
         pub late_row_seeds: usize,
+        pub device_restarts: usize,
         pub anchor_session_deletions: usize,
         pub oldest_session_deletions: usize,
         pub front_prunes_during_sweep: usize,
@@ -628,7 +629,8 @@ mod oracle {
 
         fn mutate(&mut self) {
             let now = self.now;
-            match self.rng.below(100) {
+            let operation = self.rng.below(100);
+            match operation {
                 0..=29 => {
                     let rows = if self.rng.chance(15) {
                         PAGE as u64 * 2 + self.rng.below(PAGE as u64 * 4)
@@ -689,7 +691,11 @@ mod oracle {
                     }
                 }
                 89..=91 => {
-                    self.trace(|| "restart".into());
+                    if operation == 91 {
+                        self.restart_with_changed_device();
+                    } else {
+                        self.trace(|| "restart".into());
+                    }
                     self.restarted_at = now;
                     self.disturbed_at = now;
                     self.reader = Self::open_reader(self.lane, &self.home);
@@ -728,6 +734,31 @@ mod oracle {
                 }
             }
             self.check_gate(&self.ledger());
+        }
+
+        fn restart_with_changed_device(&mut self) {
+            self.trace(|| "restart with changed device".into());
+            let table = match self.lane {
+                Lane::User => "source_runtime",
+                Lane::Declared => "declared_store_cursor",
+            };
+            // Both lanes have one cursor. Change only the first device digit.
+            let changed = self
+                .state
+                .with_conn(|conn| {
+                    conn.execute(
+                        &format!(
+                            "UPDATE {table} SET file_identity=
+                         (CASE substr(file_identity,1,1) WHEN '0' THEN '1' ELSE '0' END)
+                         || substr(file_identity,2)
+                         WHERE source_key=?1 AND file_identity IS NOT NULL"
+                        ),
+                        [self.source_key()],
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap();
+            self.stats.device_restarts += changed;
         }
 
         fn delete_oldest_session(&mut self) {
@@ -1559,6 +1590,7 @@ mod oracle {
             total.covered_checks += stats.covered_checks;
             total.max_publish_delay = total.max_publish_delay.max(stats.max_publish_delay);
             total.late_row_seeds += stats.late_row_seeds;
+            total.device_restarts += stats.device_restarts;
             total.anchor_session_deletions += stats.anchor_session_deletions;
             total.oldest_session_deletions += stats.oldest_session_deletions;
             total.front_prunes_during_sweep += stats.front_prunes_during_sweep;

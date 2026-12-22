@@ -295,6 +295,7 @@ where
 pub(super) fn read_page(
     db_path: &Path,
     since: Option<&OpenCodeCursor>,
+    check_remount: bool,
     limit: usize,
     stop: &AtomicBool,
 ) -> Result<OpenCodePage, OpenCodeReadError> {
@@ -302,7 +303,7 @@ pub(super) fn read_page(
         return Err("OpenCode page limit must be positive".to_string().into());
     }
     with_read_snapshot(db_path, stop, |connection| {
-        read_snapshot(connection, since, limit, stop)
+        read_snapshot(connection, since, check_remount, limit, stop)
     })
 }
 
@@ -419,9 +420,56 @@ pub(super) fn in_read_snapshot<T>(
     }
 }
 
+pub(super) const V1_LINEAGE_LOOKUP: &str = "SELECT 1 FROM message WHERE id=?1";
+pub(super) const V2_LINEAGE_LOOKUP: &str = "SELECT 1 FROM session_message WHERE id=?1";
+const V2_ROW_ANCHOR_LOOKUP: &str = "SELECT id FROM session_message WHERE rowid=?1";
+
+pub(super) fn session_message_id_at(
+    connection: &Connection,
+    cost: &mut OpenCodeScanCost,
+    rowid: i64,
+    stop: &AtomicBool,
+) -> Result<Option<String>, OpenCodeReadError> {
+    counted_query_row(connection, cost, V2_ROW_ANCHOR_LOOKUP, [rowid], |row| {
+        row.get(0)
+    })
+    .optional()
+    .map_err(|e| sqlite_error(stop, "read OpenCode 2 row anchor", e))
+}
+
+/// Inodes are local to a device. When only the device changed, check every
+/// saved message anchor before the page uses any part of the durable position.
+pub(super) fn remount_matches<'a>(
+    connection: &Connection,
+    cost: &mut OpenCodeScanCost,
+    stop: &AtomicBool,
+    lineage_lookup: &str,
+    cursor: &OpenCodeCursor,
+    row_anchors: impl IntoIterator<Item = (i64, &'a str)>,
+) -> Result<bool, OpenCodeReadError> {
+    // The empty-store lineage names no message and cannot prove continuity.
+    if cursor.lineage == "empty"
+        || counted_query_row(connection, cost, lineage_lookup, [&cursor.lineage], |_| {
+            Ok(())
+        })
+        .optional()
+        .map_err(|e| sqlite_error(stop, "verify OpenCode cursor message", e))?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    for (rowid, expected) in row_anchors {
+        if session_message_id_at(connection, cost, rowid, stop)?.as_deref() != Some(expected) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn read_snapshot(
     connection: &Connection,
     since: Option<&OpenCodeCursor>,
+    check_remount: bool,
     limit: usize,
     stop: &AtomicBool,
 ) -> Result<OpenCodePage, OpenCodeReadError> {
@@ -431,6 +479,22 @@ fn read_snapshot(
     // causes a conservative full replay; content-derived event ids make that
     // extra work safe, while retaining the old cursor could skip live rows.
     let mut cost = OpenCodeScanCost::default();
+    let since = match since {
+        Some(cursor)
+            if check_remount
+                && !remount_matches(
+                    connection,
+                    &mut cost,
+                    stop,
+                    V1_LINEAGE_LOOKUP,
+                    cursor,
+                    [],
+                )? =>
+        {
+            None
+        }
+        since => since,
+    };
     let lineage = counted_query_row(
         connection,
         &mut cost,
@@ -990,6 +1054,42 @@ pub(super) fn readonly_uri(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn opencode_remount_anchor_query_plans_are_point_lookups() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message(id TEXT PRIMARY KEY, time_updated INTEGER, data TEXT);
+             CREATE TABLE session_message(id TEXT PRIMARY KEY, time_updated INTEGER, data TEXT);",
+        )
+        .unwrap();
+        for (sql, table, lookup) in [
+            (
+                V1_LINEAGE_LOOKUP,
+                "message",
+                "USING COVERING INDEX sqlite_autoindex_message_1 (id=?)",
+            ),
+            (
+                V2_LINEAGE_LOOKUP,
+                "session_message",
+                "USING COVERING INDEX sqlite_autoindex_session_message_1 (id=?)",
+            ),
+            (
+                V2_ROW_ANCHOR_LOOKUP,
+                "session_message",
+                "USING INTEGER PRIMARY KEY (rowid=?)",
+            ),
+        ] {
+            let mut query = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plans = query
+                .query_map([1], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            eprintln!("{sql}: {plans:?}");
+            assert_eq!(plans, [format!("SEARCH {table} {lookup}")]);
+        }
+    }
+
+    #[test]
     fn tail_limits_raw_rows_before_filtering_non_assistants() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("opencode.db");
@@ -1032,7 +1132,7 @@ mod tests {
             let time = i64::try_from(ordinal + 1).unwrap();
             conn.execute("INSERT INTO message VALUES (?1,'s',?2,?2,?3)", params![id, time, data]).unwrap();
         }
-        let page = read_page(&path, None, 10, &AtomicBool::new(false)).unwrap();
+        let page = read_page(&path, None, false, 10, &AtomicBool::new(false)).unwrap();
         assert_eq!(
             page.messages
                 .iter()
@@ -1073,13 +1173,13 @@ mod tests {
         )
         .unwrap();
         let stop = AtomicBool::new(false);
-        let first = read_page(&path, None, 4, &stop).unwrap();
+        let first = read_page(&path, None, false, 4, &stop).unwrap();
         assert_eq!(first.consumed_ordinal, 10);
         let cursor = OpenCodeCursor {
             lineage: first.lineage.clone(),
             ordinal: first.consumed_ordinal,
         };
-        let second = read_page(&path, Some(&cursor), 4, &stop).unwrap();
+        let second = read_page(&path, Some(&cursor), false, 4, &stop).unwrap();
         assert_eq!(second.consumed_ordinal, 20, "the cursor must pass the tie");
         assert!(second.messages.iter().any(|row| row.id == "later"));
         assert_eq!(
