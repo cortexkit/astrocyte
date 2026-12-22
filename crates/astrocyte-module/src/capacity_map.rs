@@ -795,6 +795,7 @@ mod tests {
                     id: Some("gemini-pro".into()),
                     window: Some(extra_window),
                 }]),
+                ..Usage::default()
             },
         )];
         let snapshot = map_usage_array(&entries, None).unwrap();
@@ -826,6 +827,7 @@ mod tests {
                         secondary: None,
                         tertiary: None,
                         extra_rate_windows: None,
+                        ..Usage::default()
                     },
                 ),
                 ProviderUsage::healthy(
@@ -837,6 +839,7 @@ mod tests {
                         secondary: None,
                         tertiary: None,
                         extra_rate_windows: None,
+                        ..Usage::default()
                     },
                 ),
             ],
@@ -859,6 +862,7 @@ mod tests {
                     secondary: None,
                     tertiary: None,
                     extra_rate_windows: Some(vec![duplicate(), duplicate()]),
+                    ..Usage::default()
                 },
             ),
             ProviderUsage::healthy(
@@ -870,6 +874,7 @@ mod tests {
                     secondary: None,
                     tertiary: None,
                     extra_rate_windows: None,
+                    ..Usage::default()
                 },
             ),
         ];
@@ -916,6 +921,7 @@ mod tests {
                         secondary: None,
                         tertiary: None,
                         extra_rate_windows: None,
+                        ..Usage::default()
                     },
                 ),
                 ProviderUsage::healthy(
@@ -927,6 +933,7 @@ mod tests {
                         secondary: None,
                         tertiary: None,
                         extra_rate_windows: None,
+                        ..Usage::default()
                     },
                 ),
             ],
@@ -944,6 +951,7 @@ mod tests {
                     secondary: Some(window(20.0)),
                     tertiary: None,
                     extra_rate_windows: None,
+                    ..Usage::default()
                 },
             ),
             ProviderUsage::healthy(
@@ -955,6 +963,7 @@ mod tests {
                     secondary: None,
                     tertiary: None,
                     extra_rate_windows: None,
+                    ..Usage::default()
                 },
             ),
         ];
@@ -1019,6 +1028,7 @@ mod tests {
                 secondary: Some(window(40.0)),
                 tertiary: None,
                 extra_rate_windows: None,
+                ..Usage::default()
             },
         );
         let invalid = ProviderUsage::healthy(
@@ -1030,6 +1040,7 @@ mod tests {
                 secondary: None,
                 tertiary: None,
                 extra_rate_windows: None,
+                ..Usage::default()
             },
         );
         let healthy = ProviderUsage::healthy(
@@ -1041,6 +1052,7 @@ mod tests {
                 secondary: None,
                 tertiary: None,
                 extra_rate_windows: None,
+                ..Usage::default()
             },
         );
         let snapshot = map_usage_array(&[partial, invalid, healthy], None).unwrap();
