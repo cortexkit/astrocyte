@@ -25,6 +25,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Files and lines are all a failing test's backtrace shows here. The full
+  # debug information would only make the builds and their caches larger.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   NATS_SERVER_VERSION: "2.15.0"
   NATS_SERVER_SHA256_LINUX_AMD64: 5d2c51caca950333aba84911df7d377f826f3a59ec36061c6539105084f65c92
   NATS_SERVER_SHA256_WINDOWS_AMD64: 2d0861dc2ca3567d17f7d19611d7b346cc2ccbd7086a0a77cc957a2c71663200
@@ -88,18 +91,14 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
-      - name: Record Rust compiler for cache
-        id: rust-version
-        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      # Keeps the compiled outside crates; this repo's crates are rebuilt in
+      # every run anyway. Only master saves. Every branch can restore master's
+      # caches, but none can restore those of a train/** branch, and all caches
+      # of the repository share 10 GB. Saving there would only push out master's.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-checks-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-checks-${{ steps.rust-version.outputs.version }}-
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # A path dependency on a sibling checkout builds against whatever that
       # checkout holds, so the lock goes stale whenever the sibling moves.
@@ -123,8 +122,8 @@ jobs:
 
       - name: Doctor log manifest is current
         run: |
-          cargo install --locked --version '=0.3.1' --root target/astrocyte-tools cortexkit-log-manifest
-          target/astrocyte-tools/bin/cortexkit-log-manifest --crate crates/astrocyte-module --check
+          cargo install --locked --version '=0.3.1' cortexkit-log-manifest
+          cortexkit-log-manifest --crate crates/astrocyte-module --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -138,10 +137,10 @@ jobs:
   test-windows:
     name: Test (windows)
     runs-on: windows-2025
-    # Tests take about 15 minutes here, and saving the Cargo cache afterwards
-    # takes another 10 to 12 when the cache key is new. A 30-minute limit
-    # cancelled runs whose tests had all passed. A wedged test still stops
-    # long before the 6-hour default.
+    # The tests took 18 to 28 minutes here in December 2026, and a run without
+    # a cache also compiles every outside crate. A 30-minute limit cancelled
+    # runs whose tests had all passed. A wedged test still stops long before
+    # the 6-hour default.
     timeout-minutes: 45
     env:
       ASTROCYTE_REQUIRE_NATS_SERVER: "1"
@@ -170,20 +169,9 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - name: Record Rust compiler for cache
-        shell: pwsh
-        id: rust-version
-        run: |
-          $rustVersion = (rustc --version).Split(' ')[1]
-          "version=$rustVersion" >> $env:GITHUB_OUTPUT
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-checks-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-checks-${{ steps.rust-version.outputs.version }}-
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
@@ -210,17 +198,9 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - name: Record Rust compiler for cache
-        id: rust-version
-        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-checks-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-checks-${{ steps.rust-version.outputs.version }}-
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
