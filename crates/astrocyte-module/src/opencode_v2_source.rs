@@ -80,9 +80,6 @@ struct Cache {
     signature: Option<FileSignature>,
     marker_present: bool,
     schedule: FullPassSchedule,
-    /// The last page of a full pass left the durable cursor where it was,
-    /// because calls were waiting for their payer records.
-    cursor_held: bool,
     /// The verified sweep mark of the last full page: rowids at or below it
     /// were listed by a completed sweep. A tail read that starts at or below
     /// it leaves no unread rowids between the sweep and the tail.
@@ -175,7 +172,6 @@ impl Cache {
             .tail_start
             .is_some_and(|start| start > self.verified_rowid().unwrap_or(0));
         gap_below_tail
-            || self.cursor_held
             || self.sweep_lost_rows
             || self.unverified_shrink_at.is_some()
             // The pass ended without proving what it had read.
@@ -817,9 +813,13 @@ impl OpenCodeV2Source {
             cache.full_progress = page.continuation;
             cache.verified = page.verified_mark;
             cache.backlog = cache.full_progress.is_some();
-            cache.cursor_held = self.payer_waiting() > 0;
             if !cache.backlog {
-                cache.schedule.complete(now, page.swept_from_ms);
+                // While a call waits for its payer record, no page stores the
+                // cursor, so a restart would read the call again.
+                let cursor_stored = self.payer_waiting() == 0;
+                cache
+                    .schedule
+                    .complete(now, page.swept_from_ms, cursor_stored);
                 cache.completed_sweep_started_at_ms = completed_sweep_started_at_ms;
                 // The same condition the page's own pending flag records.
                 cache.sweep_unread =

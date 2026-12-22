@@ -37,8 +37,9 @@
 //     ledger, except where the documented between-sweep policy applies: an
 //     in-place change the module could not have tracked is guaranteed seen
 //     only by a sweep that starts after it;
-// (c) a sweep that starts from a verified mark finishes within a fixed number
-//     of drains plus the drains its new or changed rows need;
+// (c) a sweep that starts from a verified mark finishes within the drains that
+//     two walks over the store's keys need, plus those for its new or changed
+//     rows, unless time ends its pages;
 // (d) each drain's SQLite work stays within the configured budget.
 // (e) after a sweep has covered a day, later-starting in-flight calls do not
 //     keep that day blocked past a bounded number of maintenance drains;
@@ -81,6 +82,9 @@ mod oracle {
     const MIN_TICK: i64 = 2 * 60_000;
     /// Drains for a sweep over history at or below the mark, with nothing new.
     const HISTORY_SWEEP_DRAINS: i64 = 10;
+    /// SQLite steps to list one key. A sweep that starts cold also looks for
+    /// sleeping calls, which takes a third more than otherwise.
+    const KEY_STEPS_PER_ROW: i64 = 14;
     /// A drain may finish the window it started past the budget, then read
     /// one page of rows.
     const DRAIN_OVERSHOOT: u64 = 25_000;
@@ -188,9 +192,8 @@ mod oracle {
         streaming: bool,
         /// Draws what each sweep costs, in seeds whose sweeps cost anything.
         costs: Option<Rng>,
-        /// Whether each finished call's payer record arrives at once. While a
-        /// call waits for one, a sweep can't store its cursor and the next one
-        /// is owed, so a declared store has long intervals only in these seeds.
+        /// Whether each finished call's payer record arrives at once. (g) can
+        /// say nothing about a declared store while a call waits for one.
         prompt_payers: bool,
         /// The start of the last completed sweep and the mark it stored.
         last_sweep: Option<(i64, i64)>,
@@ -1642,7 +1645,12 @@ mod oracle {
                 "SELECT COUNT(*) FROM session_message WHERE time_updated>=?1",
                 [sweep.lower],
             );
-            let bound = HISTORY_SWEEP_DRAINS
+            // A sweep walks the keys of the whole store once, and once more if
+            // rows changed meanwhile. In a store that has grown to several times
+            // its first size, these walks take more than the usual few drains.
+            let walk = ceil(max * KEY_STEPS_PER_ROW, i64::try_from(VM_BUDGET).unwrap());
+            let history = HISTORY_SWEEP_DRAINS.max(2 * walk + 2);
+            let bound = history
                 + 3 * ceil(max - mark, WINDOW)
                 + 2 * ceil(changed, page)
                 + ceil(sweep.assistants_above_floor, page);
@@ -1651,7 +1659,7 @@ mod oracle {
             self.stats.max_history_part = self
                 .stats
                 .max_history_part
-                .max(drains - (bound - HISTORY_SWEEP_DRAINS));
+                .max(drains - (bound - history));
             if drains > bound {
                 self.fail(&format!(
                     "(c) a sweep from mark {mark} took {drains} drains, over its bound {bound} \

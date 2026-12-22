@@ -198,11 +198,6 @@ pub struct FullProgress {
 }
 
 impl FullProgress {
-    /// The highest rowid this sweep reads. Later rows are left to the tail.
-    pub fn sweeps_through_rowid(&self) -> i64 {
-        self.scan_max
-    }
-
     /// The inclusive update time a restart may resume from before this pass
     /// finishes. Update times only move forward (the reader already assumes no
     /// backward clock steps), so a row that moved after the key list was taken

@@ -992,11 +992,10 @@ mod costly_passes {
             ..Cache::default()
         };
         assert!(!settled().pass_owed());
-        let states: [(&str, fn(&mut Cache)); 7] = [
+        let states: [(&str, fn(&mut Cache)); 6] = [
             ("evicted since the pass began", |c| c.evicted_at = Some(100)),
             ("unverified shrink", |c| c.unverified_shrink_at = Some(101)),
             ("a listed row was gone", |c| c.sweep_lost_rows = true),
-            ("cursor held for payer records", |c| c.cursor_held = true),
             ("nothing proved", |c| c.last_sweep_start = None),
             ("rowids between mark and tail", |c| c.tail_start = Some(51)),
             ("no mark below the tail", |c| c.verified = None),

@@ -13,12 +13,18 @@ use super::multiplier_stage::DAY_MS;
 /// How long a store waits for its next pass, in multiples of the time the last
 /// one spent reading: half a percent of the time.
 const INTERVAL_PER_READING: u32 = 200;
+/// How long passes may end without storing their cursor before the next one is
+/// owed. A start reads every row again that was updated since the stored one.
+const HELD_CURSOR_LIMIT_MS: i64 = 2 * DAY_MS;
 
 /// Kept in memory only, so a reader starts with a pass that is due.
 #[derive(Debug, Default)]
 pub(crate) struct FullPassSchedule {
     completed: Option<CompletedPass>,
     running: Option<RunningPass>,
+    /// When a pass first ended without storing its cursor, because a call was
+    /// waiting for its payer record. Cleared by a pass that stores it.
+    cursor_held_since: Option<i64>,
     /// A pass was asked for, whatever the interval says.
     required: bool,
 }
@@ -51,7 +57,10 @@ impl FullPassSchedule {
         let Some(last) = self.completed.filter(|_| !self.required) else {
             return true;
         };
-        let interval_ms = if owed {
+        let held_too_long = self
+            .cursor_held_since
+            .is_some_and(|since| now_ms.saturating_sub(since) >= HELD_CURSOR_LIMIT_MS);
+        let interval_ms = if owed || held_too_long {
             shortest_ms
         } else {
             let costly = last.reading.saturating_mul(INTERVAL_PER_READING);
@@ -76,7 +85,13 @@ impl FullPassSchedule {
 
     /// The running pass has reached the end of the store. `started_at_ms` says
     /// from when its rows were read, if the reader started over on the way.
-    pub(crate) fn complete(&mut self, now_ms: i64, started_at_ms: Option<i64>) {
+    /// `cursor_stored` says whether the ledger holds the pass's cursor now.
+    pub(crate) fn complete(
+        &mut self,
+        now_ms: i64,
+        started_at_ms: Option<i64>,
+        cursor_stored: bool,
+    ) {
         let running = self.running.take().unwrap_or(RunningPass {
             started_at_ms: now_ms,
             reading: Duration::ZERO,
@@ -86,6 +101,11 @@ impl FullPassSchedule {
             ended_at_ms: now_ms,
             reading: running.reading,
         });
+        self.cursor_held_since = if cursor_stored {
+            None
+        } else {
+            self.cursor_held_since.or(Some(now_ms))
+        };
         self.required = false;
     }
 
@@ -204,7 +224,7 @@ mod tests {
         // The time between the two pages is a rest and doesn't count.
         schedule.page_read(started, reading / 4);
         schedule.page_read(ended, reading - reading / 4);
-        schedule.complete(ended, None);
+        schedule.complete(ended, None, true);
         schedule
     }
 
@@ -238,7 +258,7 @@ mod tests {
         // Unless the reader started over after midnight.
         let mut schedule = FullPassSchedule::default();
         schedule.page_read(midnight - 1, costly);
-        schedule.complete(midnight + 1, Some(midnight));
+        schedule.complete(midnight + 1, Some(midnight), true);
         assert!(!schedule.due(midnight + 2, HOUR, false));
     }
 
@@ -250,6 +270,25 @@ mod tests {
         assert!(schedule.due(MORNING + HOUR, HOUR, true));
     }
 
+    /// Calls can always be waiting for payer records in a busy store, so a held
+    /// cursor alone doesn't bring the next pass forward. Its age does.
+    #[test]
+    fn a_cursor_held_for_two_days_keeps_the_pass_hourly_until_it_is_stored() {
+        let costly = Duration::from_secs(1_000);
+        let mut schedule = FullPassSchedule::default();
+        let mut pass = |at: i64, stored: bool| {
+            schedule.page_read(at, costly);
+            schedule.complete(at, None, stored);
+            schedule.due(at + HOUR, HOUR, false)
+        };
+        assert!(!pass(MORNING, false));
+        assert!(!pass(MORNING + DAY_MS, false));
+        assert!(pass(MORNING + 2 * DAY_MS, false));
+        assert!(pass(MORNING + 2 * DAY_MS + HOUR, false));
+        assert!(!pass(MORNING + 2 * DAY_MS + 2 * HOUR, true));
+        assert!(!pass(MORNING + 3 * DAY_MS, false), "the age starts again");
+    }
+
     #[test]
     fn a_clock_set_back_or_a_required_pass_is_due_at_once() {
         let mut schedule = after_pass(MORNING, MORNING + 5, Duration::from_secs(1_000));
@@ -259,7 +298,7 @@ mod tests {
         schedule.require();
         assert!(schedule.due(MORNING + 6, HOUR, false));
         assert!(!schedule.is_complete());
-        schedule.complete(MORNING + 6, None);
+        schedule.complete(MORNING + 6, None, true);
         assert!(schedule.is_complete());
     }
 
@@ -269,7 +308,7 @@ mod tests {
         schedule.page_read(MORNING, Duration::from_secs(1_000));
         schedule.abandon();
         schedule.page_read(MORNING + 7, Duration::ZERO);
-        schedule.complete(MORNING + 8, None);
+        schedule.complete(MORNING + 8, None, true);
         assert_eq!(schedule.last_started_at(), Some(MORNING + 7));
         assert!(schedule.due(MORNING + 8 + HOUR, HOUR, false));
     }

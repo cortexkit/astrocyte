@@ -501,9 +501,6 @@ struct OpenCodeCache {
     front_row_id: Option<Option<String>>,
     /// When full passes reach high water, and when the next one is due.
     schedule: FullPassSchedule,
-    /// The last page of a full pass left the durable cursor where it was,
-    /// because calls were waiting for their billing records.
-    cursor_held: bool,
     /// When a tail last started without knowing which older rows were open.
     /// A pass that starts afterwards finds those finished by then.
     seeded_at: Option<i64>,
@@ -554,10 +551,8 @@ impl OpenCodeCache {
     /// Whether only the next full pass finds or completes something the last
     /// one left. Such a store is read hourly, whatever that costs.
     fn pass_owed(&self, now_ms: i64, cadence: &OpenCodeCadence) -> bool {
-        self.cursor_held
-            || self
-                .seeded_at
-                .is_some_and(|seeded| self.schedule.last_started_at() <= Some(seeded))
+        self.seeded_at
+            .is_some_and(|seeded| self.schedule.last_started_at() <= Some(seeded))
             // Nothing reads a dropped row again until it changes, so a pass
             // doesn't settle it. A tail would have watched it this long.
             || self
@@ -620,7 +615,8 @@ impl OpenCodeCache {
         self.front_row_id = Some(front_row_id);
         self.full_backlog = consumed_ordinal < high_water_ordinal;
         if !self.full_backlog {
-            self.schedule.complete(now_ms, None);
+            // A page that doesn't read on didn't store its cursor.
+            self.schedule.complete(now_ms, None, self.reads_on);
             self.read_through = true;
             self.row_list = None;
         }
@@ -1244,8 +1240,7 @@ impl OpenCodeSource {
         }) {
             cache.read_through = false;
         }
-        cache.cursor_held = self.payer_waiting() > 0;
-        cache.reads_on = !cache.cursor_held;
+        cache.reads_on = self.payer_waiting() == 0;
         cache.after_full_pass(
             signature,
             front_row_id,
@@ -1946,7 +1941,7 @@ mod tests {
             db_len: 4096,
         };
         let mut schedule = FullPassSchedule::default();
-        schedule.complete(0, None);
+        schedule.complete(0, None, true);
         let cache = OpenCodeCache {
             signature: Some(signature),
             schedule,
@@ -3289,11 +3284,6 @@ mod tests {
         };
         assert!(cache.pass_owed(1_000 + ttl, &PRODUCTION_CADENCE));
         assert!(!cache.pass_owed(1_001 + ttl, &PRODUCTION_CADENCE));
-        let cache = OpenCodeCache {
-            cursor_held: true,
-            ..OpenCodeCache::default()
-        };
-        assert!(cache.pass_owed(0, &PRODUCTION_CADENCE));
         assert!(!OpenCodeCache::default().pass_owed(0, &PRODUCTION_CADENCE));
     }
 
