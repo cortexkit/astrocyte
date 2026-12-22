@@ -1,13 +1,17 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use astrocyte_core::{
+    budget_periods::BudgetPeriods,
     execution::read::{self, DetailRequest, ListRequest},
     fleet_quota::{self, QuotaPart},
     fleet_runs::{self, Computer, Reason, RunsPart, Walk},
     quota_history::{quota_part, QuotaHistoryRequest},
     report::{
         allowances::{Plan, UsagePart},
-        fleet as report, ReportRequest,
+        fleet as report, ReportError, ReportRequest,
     },
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -197,6 +201,7 @@ impl Session {
         let mut rejected = BTreeMap::new();
         let mut peers = Vec::new();
         if !queries.is_empty() {
+            let mut answered = BTreeSet::new();
             let jobs = self
                 .roster
                 .others(&self.local)
@@ -210,11 +215,28 @@ impl Session {
                     plan.peer_usage(parts)
                         .ok_or_else(|| Failure::Invalid("invalid allowance usage".into()))
                 }) {
-                    Ok(usage) => peers.push(usage),
+                    Ok(usage) => {
+                        answered.insert(id);
+                        peers.push(usage);
+                    }
                     Err(failure) => {
                         rejected.insert(id, failure);
                     }
                 }
+            }
+            // A computer that doesn't answer still used its share of this month's
+            // allowance. Count what it last synced, as spend limits do, or the
+            // calls reported here would look free until it wakes. A live answer
+            // covers the same calls, so it replaces the synced usage.
+            let month = BudgetPeriods::at(now, zone)
+                .ok_or(ReportError::Calendar)
+                .map_err(map_report_error)?;
+            let keys = plan.keys_in(month.month).map_err(map_report_error)?;
+            for synced in state.synced_allowance_usage(&answered, &keys, month, zone.name()) {
+                peers.push(
+                    plan.synced_usage(month.month, synced)
+                        .map_err(map_report_error)?,
+                );
             }
         }
         let billing = plan.billing(usage, peers).map_err(map_report_error)?;

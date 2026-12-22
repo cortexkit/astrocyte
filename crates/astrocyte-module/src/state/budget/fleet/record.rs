@@ -7,7 +7,7 @@ use subc_protocol::MachineId;
 
 use super::{LocalSpend, Spend};
 use crate::config::SpendLimits;
-use crate::state::budget::BudgetTimezone;
+use crate::state::budget::{BudgetPeriods, BudgetTimezone};
 
 const VERSION: u8 = 1;
 const SIZE_LIMIT: usize = 64 * 1024;
@@ -285,6 +285,24 @@ impl Record {
         let record: Self = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         record.validate_metadata()?;
         Ok(record)
+    }
+
+    /// Usage this record reports for one allowance in the current month, or `None`
+    /// when it reports another month, time zone or unit.
+    pub(super) fn usage_in_month(
+        &self,
+        id: &str,
+        unit: &str,
+        periods: BudgetPeriods,
+        time_zone: &str,
+    ) -> Option<allowance::Days> {
+        if self.month_start_ms != periods.month.start_ms || self.time_zone != time_zone {
+            return None;
+        }
+        self.allowance_usage
+            .get(id)
+            .filter(|usage| usage.unit == unit)?
+            .decode_days()
     }
 
     fn validate_metadata(&self) -> Result<(), &'static str> {

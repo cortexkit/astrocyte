@@ -1811,9 +1811,13 @@ See the [share-read-v1 schema and request vectors](../crates/astrocyte-module/te
 | `allowance_usage` | `keys` (1–64 distinct `{credential, unit}` entries), `time_zone`, `from_ms`, `to_ms` (1–14 whole local months, end exclusive). | An object keyed by credential, with per-local-date `["YYYY-MM-DD", usage]` pairs. Usage is an exact decimal string in the requested unit (`usd` is nanos). Keys with no usage have an empty array. |
 
 For fleet allowance reports, the asker uses its allowance history to ask each
-computer for the whole months needed to price the selected rows. It excludes a
-computer with a failed allowance read just as it excludes one with a failed
-report read. From the usage received it computes the keyed, per-date fractions
+computer for the whole months needed to price the selected rows. A computer
+that doesn't answer is excluded, as it is after a failed report read: its rows
+are left out and it is listed as unavailable. It still uses up the shared
+allowance for the current month with the usage it last synced in that month's
+totals record, in the same time zone and unit. A live answer replaces the synced
+usage. For past months only live answers count. From this usage the asker
+computes the keyed, per-date fractions
 and sends `allowance {time_zone, fractions}` with each report request. The
 sparse `fractions` object maps credential to local date to `[billed, total]`,
 both exact integer strings. The callee applies those fractions only to its own
@@ -1936,7 +1940,8 @@ retry that fits can still be allowed. Before the first totals for the current
 period are available, a limited request with a positive estimate refuses
 without recording a card or event.
 
-Under `keep_going`, stale records still count when their period starts match.
+Under `keep_going`, stale records still count when their period starts match,
+including the monthly allowance usage they report.
 Under `stop`, a limited request with a positive estimate also refuses when this
 computer has not both published its totals and read the fleet totals within the
 last 60 seconds. This refusal reports the most specific applicable limit, its
@@ -2089,9 +2094,13 @@ in `stop` mode.
   `used` and `left` in that unit. A `unit_not_billed` entry has the allowance
   but no usage figures: the catalog confirms that the provider does not bill
   in that unit. Unknown keys and keys without a metered allowance return
-  `none`. Figures count only computers whose usage is known. Each computer
-  publishes its own per-key daily usage for the month with its spend totals,
-  so other computers' usage is counted once their records have synced.
+  `none`. Each computer publishes its own per-key daily usage for the month with
+  its spend totals, so other computers' usage is counted once their records have
+  synced. It then counts for the rest of the month, even when the record is stale
+  or its computer's clock is ahead. `computers_missing` lists the computers whose
+  usage may be incomplete: those with no matching record and those whose record
+  is stale (more than five minutes old). `spend.limits.status` and
+  `budget.verdict` use the same usage.
 
   `spend.limits.status` shows billed period totals and adds `{amount, unit,
   used, left}` as `allowance` on sign-in rows for those keys. Allowances apply

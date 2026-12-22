@@ -7,11 +7,11 @@ const DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/test-vectors/analytics-allowance-v1"
 );
-const AT: i64 = 1_736_942_400_000; // 2025-01-15 12:00 UTC
-const NOW: i64 = AT + 86_400_000;
-const KEY: &str = "apikey:anthropic:fixture-allowance";
+pub(super) const AT: i64 = 1_736_942_400_000; // 2025-01-15 12:00 UTC
+pub(super) const NOW: i64 = AT + 86_400_000;
+pub(super) const KEY: &str = "apikey:anthropic:fixture-allowance";
 
-fn seed(state: &SharedState, allowance: bool) {
+pub(super) fn seed(state: &SharedState, allowance: bool) {
     state.ordered_write(|tx| {
         if allowance {
             tx.execute("INSERT INTO vault_allowance_history VALUES(?1,'2025-01','0.01','usd',?2)", (KEY, AT))

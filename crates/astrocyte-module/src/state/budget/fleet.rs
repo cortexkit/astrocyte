@@ -22,6 +22,12 @@ const SYNC_WINDOW_MS: i64 = 60_000;
 // refuses the whole record, so its computer stops counting this one's spend.
 const PUBLISH_ALLOWANCE_USAGE: bool = true;
 
+/// A record dated in the future came from a computer whose clock is ahead of
+/// this one, so it is not stale.
+fn is_stale(written_at_ms: i64, now: i64) -> bool {
+    now.saturating_sub(written_at_ms) > STALE_AFTER_MS
+}
+
 #[derive(Default)]
 pub(super) struct FleetTotals {
     own: Option<MachineId>,
@@ -124,7 +130,7 @@ impl FleetTotals {
         now: i64,
     ) -> impl Iterator<Item = ComputerStatus> + '_ {
         let fingerprint = settings.fingerprint();
-        let stale = move |written_at_ms| now.saturating_sub(written_at_ms) > STALE_AFTER_MS;
+        let stale = move |written_at_ms| is_stale(written_at_ms, now);
         self.own
             .iter()
             .map(move |computer| {
@@ -238,6 +244,13 @@ impl FleetTotals {
         })
     }
 
+    /// Usage for one allowance as every computer last reported it for this month,
+    /// and the computers whose current usage is unknown.
+    ///
+    /// Reported usage counts whatever its record's age, as reported spend does.
+    /// Dropping it when a computer goes to sleep would make other computers'
+    /// later calls look free and reopen a limit that was already reached. A stale
+    /// computer may have used more since, so it is also listed as missing.
     pub(super) fn allowance_usage(
         &self,
         id: &str,
@@ -253,21 +266,15 @@ impl FleetTotals {
         }
         for (id_of_peer, peer) in &self.remotes {
             let record = &peer.record;
-            let usage = (record.month_start_ms == periods.month.start_ms
-                && record.time_zone == time_zone
-                && (now.saturating_sub(STALE_AFTER_MS)..=now).contains(&record.written_at_ms))
-            .then(|| record.allowance_usage.get(id))
-            .flatten()
-            .filter(|usage| usage.unit == unit)
-            .and_then(record::AllowanceUsage::decode_days);
-            if let Some(usage) = usage {
-                for (day, quantity) in usage {
-                    let total = local.entry(day).or_default();
-                    *total = total.saturating_add(quantity);
-                }
+            let usage = record.usage_in_month(id, unit, periods, time_zone);
+            if usage.is_some() && !is_stale(record.written_at_ms, now) {
                 missing.remove(id_of_peer.as_str());
             } else {
                 missing.insert(id_of_peer.as_str().to_owned());
+            }
+            for (day, quantity) in usage.into_iter().flatten() {
+                let total = local.entry(day).or_default();
+                *total = total.saturating_add(quantity);
             }
         }
         (local, missing.into_iter().collect())
@@ -446,6 +453,35 @@ impl SharedState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fleet
             .identify(computer);
+    }
+
+    /// This month's allowance usage as last synced by each computer outside
+    /// `answered`, for a fleet report. `keys` pairs each credential with its unit.
+    pub(crate) fn synced_allowance_usage(
+        &self,
+        answered: &BTreeSet<String>,
+        keys: &[(&str, &str)],
+        periods: BudgetPeriods,
+        time_zone: &str,
+    ) -> Vec<BTreeMap<String, Days>> {
+        self.0
+            .budget
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fleet
+            .remotes
+            .iter()
+            .filter(|(computer, _)| !answered.contains(computer.as_str()))
+            .map(|(_, peer)| {
+                keys.iter()
+                    .filter_map(|&(id, unit)| {
+                        let days = peer.record.usage_in_month(id, unit, periods, time_zone)?;
+                        Some((id.to_owned(), days))
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     pub(crate) fn attested_computer(&self) -> Option<String> {

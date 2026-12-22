@@ -15,6 +15,8 @@ use tokio::io::AsyncWriteExt;
 
 #[cfg(test)]
 mod allowance_vectors;
+#[cfg(test)]
+mod synced_allowance;
 
 #[cfg(test)]
 use super::client::{self, Discovery, Failure};

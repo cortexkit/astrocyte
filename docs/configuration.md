@@ -112,7 +112,8 @@ affect one-off allowances.
 
 **When this computer can't reach the others** controls how spend limits work
 without a current fleet connection. `keep_going` (the default) checks against
-the last known totals for matching periods, even if those totals are stale.
+the last known totals for matching periods, even if those totals are stale. The
+same applies to the monthly allowance usage other computers reported.
 `stop` refuses new paid requests under an ordinary limit without asking for
 approval unless this computer has published its totals and read the fleet
 totals within the last 60 seconds. Requests with no applicable limit or a zero

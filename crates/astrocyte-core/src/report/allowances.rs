@@ -7,7 +7,10 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::{analytics, ParsedReport, ReportError, ReportRequest};
-use crate::allowance::{billed_fraction, format_quantity, parse_quantity, BilledFraction, Setting};
+use crate::allowance::{
+    billed_fraction, format_quantity, parse_quantity, BilledFraction, Days, Setting,
+};
+use crate::budget_periods::PeriodBounds;
 use crate::calendar::{local_date, local_midnight_ms};
 
 const MAX_KEYS: usize = 64;
@@ -408,6 +411,39 @@ impl Plan {
             add_usage(&mut usage, request.decode(self.zone, part)?).ok()?;
         }
         Some(UsageTotals(usage))
+    }
+
+    /// Credentials and units with an allowance in `month`, or none when the report
+    /// does not price that month.
+    pub fn keys_in(&self, month: PeriodBounds) -> Result<Vec<(&str, &str)>, ReportError> {
+        let first = local_date(month.start_ms, self.zone).ok_or(ReportError::Calendar)?;
+        Ok(self
+            .settings
+            .get(&first)
+            .into_iter()
+            .flatten()
+            .map(|(key, setting)| (key.as_str(), setting.unit.as_str()))
+            .collect())
+    }
+
+    /// Convert usage by day of `month` to the dated usage a live answer gives.
+    pub fn synced_usage(
+        &self,
+        month: PeriodBounds,
+        keys: BTreeMap<String, Days>,
+    ) -> Result<UsageTotals, ReportError> {
+        let first = local_date(month.start_ms, self.zone).ok_or(ReportError::Calendar)?;
+        keys.into_iter()
+            .map(|(key, days)| {
+                let dates = days
+                    .into_iter()
+                    .map(|(day, quantity)| Some((first.with_day(day)?, quantity)))
+                    .collect::<Option<_>>()
+                    .ok_or(ReportError::Calendar)?;
+                Ok((key, dates))
+            })
+            .collect::<Result<_, _>>()
+            .map(UsageTotals)
     }
 
     pub fn billing(

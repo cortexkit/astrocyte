@@ -380,7 +380,92 @@ fn allowance_fleet_day_usage_round_trips_and_reallocates_monday_on_each_computer
         );
         assert_eq!(status["overall"]["month"]["priced_nanos"], 4 * NANOS);
         let stale = read(&local, OP_ALLOWANCE_LEFT, request, now + 301_000);
-        assert_eq!(stale["keys"][0]["used"], "6");
+        assert_eq!(stale["keys"][0]["used"], "14");
         assert_eq!(stale["keys"][0]["computers_missing"], json!([PEER]));
+    }
+}
+
+/// This computer used 6 requests on the 12th and the other one 8 on the 11th, on a
+/// key with 10 free a month. Four are billed here, which reaches the $4 limit.
+fn computers_sharing_an_allowance(now: i64) -> (SharedState, SharedState) {
+    let new_box = |computer, day, units| {
+        let state = test_state();
+        state.0.desired.write().unwrap().config.spend_limits = serde_json::from_value(json!({
+            "time_zone": "UTC", "overall": {"month_usd": 4}, "at_limit":"refuse"
+        }))
+        .unwrap();
+        state.identify_budget_computer(Some(MachineId::parse(computer).unwrap()));
+        state.replace_vault_answers(BTreeMap::from([(
+            KEY.into(),
+            answer("10", "request", "tavily", date(12)),
+        )]));
+        seed_call(&state, KEY, date(day), units, units * NANOS);
+        state.reconcile_budget_at(now, zone("UTC"));
+        state
+    };
+    (new_box(OWN, 12, 6), new_box(PEER, 11, 8))
+}
+
+#[test]
+fn allowance_usage_from_a_sleeping_or_clock_ahead_computer_keeps_counting_this_month() {
+    let now = date(14);
+    let (local, peer) = computers_sharing_an_allowance(now);
+    local
+        .receive_fleet_totals(
+            &MachineId::parse(PEER).unwrap(),
+            &peer.fleet_totals_record_with_allowances(now),
+            now,
+        )
+        .unwrap();
+    let last_of_month = date(31);
+    for (at, missing) in [
+        (now, json!([])),
+        (now - 60_000, json!([])),
+        (now + 301_000, json!([PEER])),
+        (last_of_month, json!([PEER])),
+    ] {
+        local.reconcile_budget_at(at, zone("UTC"));
+        let status = read(&local, OP_LIMITS_STATUS, json!({}), at);
+        assert_eq!(status["overall"]["month"]["priced_nanos"], 4 * NANOS);
+        assert_eq!(
+            status["sign_in"][KEY]["allowance"],
+            json!({"amount":"10","unit":"request","used":"14","left":"0"})
+        );
+        let left = read(&local, OP_ALLOWANCE_LEFT, json!({"credentials":[KEY]}), at);
+        assert_eq!(left["keys"][0]["used"], "14");
+        assert_eq!(left["keys"][0]["left"], "0");
+        assert_eq!(left["keys"][0]["computers_missing"], missing);
+        let verdict = read(&local, OP_VERDICT, cost(&format!("run-{at}")), at);
+        assert_eq!(verdict["decision"], "refuse");
+        assert_eq!(verdict["limit"]["spent_nanos"], 4 * NANOS);
+    }
+}
+
+#[test]
+fn allowance_usage_from_another_month_or_time_zone_does_not_count() {
+    let now = date(14);
+    let (_, peer) = computers_sharing_an_allowance(now);
+    let record: Value =
+        serde_json::from_slice(&peer.fleet_totals_record_with_allowances(now)).unwrap();
+    let mut other_zone = record.clone();
+    other_zone["time_zone"] = json!("Etc/GMT");
+    let mut other_month = record;
+    other_month["month_start_ms"] =
+        json!(other_month["month_start_ms"].as_i64().unwrap() - 31 * 86_400_000);
+    for record in [other_zone, other_month] {
+        let (local, _) = computers_sharing_an_allowance(now);
+        assert!(local
+            .receive_fleet_totals(
+                &MachineId::parse(PEER).unwrap(),
+                &serde_json::to_vec(&record).unwrap(),
+                now,
+            )
+            .unwrap());
+        local.reconcile_budget_at(now, zone("UTC"));
+        let left = read(&local, OP_ALLOWANCE_LEFT, json!({"credentials":[KEY]}), now);
+        assert_eq!(left["keys"][0]["used"], "6");
+        assert_eq!(left["keys"][0]["computers_missing"], json!([PEER]));
+        let status = read(&local, OP_LIMITS_STATUS, json!({}), now);
+        assert_eq!(status["overall"]["month"]["priced_nanos"], 0);
     }
 }
