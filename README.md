@@ -12,7 +12,7 @@ events in signed nanodollars against the fusiform price catalog, applies
 subscriptions, and serves spend reports, statement reconciliation and a
 subscription multiplier. It keeps daily and monthly spending limits across your
 paired computers: modules ask `budget.verdict` before they start paid work. It
-runs as a module of the CortexKit service (subc).
+runs as a module of the CortexKit service, whose daemon is called subc.
 
 ## Repository map
 

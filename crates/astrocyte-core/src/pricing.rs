@@ -183,9 +183,10 @@ pub(crate) const OUTPUT_EXCLUSIVE_BEFORE_FIX_PROVIDER: &str = "xai";
 ///
 /// BROCA stamped the corrected facts with `usage_policy_version`, but stopped
 /// in October 2026, and the stamp isn't stored on the event. The time tells
-/// the two kinds apart for every fact. On the store where the change happened,
-/// reasoning exceeds output in 274 of the 389 older calls with this source, and
-/// in none of the 886 newer ones.
+/// the two kinds apart for every fact. Measured on a ledger that holds BROCA's
+/// facts from before and after that time (December 2026): reasoning exceeds
+/// output in 274 of the 389 earlier xAI calls with [`INCLUSIVE_OUTPUT_SOURCE`],
+/// and in none of the 886 later ones.
 pub(crate) const XAI_OUTPUT_INCLUDES_REASONING_FROM_MS: i64 = 1_786_637_876_050;
 
 /// Whether the output that BROCA reported for a call includes its reasoning.
