@@ -173,8 +173,8 @@ copy that health reads; network and file I/O happen before the lock.
 `with_read_op` gives each served read its own snapshot, so a long report
 blocks nothing.
 
-Direct ledger writes have a daemon confirmation gate, off until release; enabling
-it refuses writes wherever the deployed daemon cannot confirm the person.
+Direct ledger writes need the person's confirmation through the daemon and are
+refused wherever it cannot confirm the person.
 A flow's route may call only the manifest's `flow_operations`, where run
 reads keep their principal checks; all other operations are refused
 `flow_scopes_unsupported` before dispatch. Declaring scope-federated/v1

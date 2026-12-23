@@ -135,7 +135,6 @@ async fn expect_confirmation(stream: &mut TcpStream, method: &str, target: &str)
     assert_eq!(body["route_channel"], 5);
     assert_eq!(body["route_epoch"], 1);
     let summary = body["summary"].as_str().unwrap();
-    assert!(summary.contains(method), "{summary}");
     assert!(summary.contains(target), "{summary}");
     assert!(summary.chars().count() <= 200, "{summary}");
     frame
@@ -378,50 +377,54 @@ fn ledger_confirmation_manifest_declares_only_the_routine_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ledger_confirmation_all_nine_writes_name_their_targets_without_secrets() {
+async fn ledger_confirmation_all_nine_writes_say_what_they_change_without_secrets() {
     let mut rig = ConfirmationRig::start(true, true).await;
     let before = store_snapshot(&rig.state);
     let cases = [
         (
             "spend.event.ingest",
             json!({"producer": "p", "producer_ref": "r", "charge_basis": "unknown", "auth_selection": "SECRET"}),
-            "producer p, event r",
+            "add a call to your recorded spending, reported by p as r",
         ),
         (
             "spend.correction.ingest",
             json!({"correction_id": "c", "event_id": "e", "currency": "USD", "amount_nanos": 100, "reason": "refund", "occurred_at_ms": 1, "note": "SECRET"}),
-            "event e",
+            "change the recorded cost of call e by 0.0000001 USD",
         ),
         (
             "spend.chargeability.settle",
             json!({"event_id": "e", "to_state": "written_off", "reason": "SECRET"}),
-            "event e",
+            "mark call e as written off",
         ),
         (
             "spend.statement.import",
             json!({"path": "SECRET", "provider": "provider", "account_ref": "account", "period_start": 1, "period_end": 2, "amount_exponent": 2, "currency": "USD"}),
-            "provider provider, account account",
+            "import a statement of provider, account account",
         ),
         (
             "spend.subscription.set",
             subscription_params("account"),
-            "provider provider, account account",
+            "add a plan that you pay for: provider plan, 1.00 USD per month, account account",
         ),
         (
             "spend.subscription.close",
             json!({"provider": "provider", "account_ref": "account", "effective_to": 2}),
-            "provider provider, account account",
+            "end a plan that was entered by hand: provider, account account",
         ),
-        ("spend.event.reprice", json!({"event_id": "e"}), "event e"),
+        (
+            "spend.event.reprice",
+            json!({"event_id": "e"}),
+            "work out the price of call e again",
+        ),
         (
             "spend.basis.correct",
             json!({"event_id": "e", "corrected_basis": "unknown", "reason": "SECRET"}),
-            "event e",
+            "count call e as paid in an unknown way",
         ),
         (
             "spend.multiplier.recompute",
             json!({"observation_day": "2026-07-10", "quota_provider": "provider"}),
-            "day 2026-07-10, provider provider",
+            "measure again what provider plans were worth on 2026-07-10",
         ),
     ];
     for (index, (method, params, target)) in cases.into_iter().enumerate() {
@@ -429,7 +432,7 @@ async fn ledger_confirmation_all_nine_writes_name_their_targets_without_secrets(
         send(&mut rig.stream, request_frame(5, corr, method, params)).await;
         let prompt = expect_confirmation(&mut rig.stream, method, target).await;
         let body: Value = serde_json::from_slice(&prompt.body).unwrap();
-        assert_eq!(body["summary"], format!("{method}: {target}"));
+        assert_eq!(body["summary"], target);
         assert!(!body["summary"].as_str().unwrap().contains("SECRET"));
         send(
             &mut rig.stream,
@@ -505,31 +508,96 @@ async fn ledger_confirmation_enabled_flow_write_keeps_existing_refusal() {
 
 #[test]
 fn ledger_confirmation_summary_bounds_unicode_and_preserves_both_target_parts() {
-    let params =
-        json!({"provider": format!("p\n{}", "供".repeat(200)), "account_ref": "賬".repeat(200)});
+    let params = json!({"provider": format!("p\n{}", "供".repeat(200)), "account_ref": "賬".repeat(200),
+        "plan_name": "名".repeat(200), "currency": "幣".repeat(200), "period": "期".repeat(200),
+        "recurring_cost_minor": i64::MIN, "amount_exponent": 9});
     let summary = ledger_write_summary(&RouteRequest {
         method: ops::OP_SUBSCRIPTION_SET.into(),
         params,
     });
-    assert!(summary.starts_with("spend.subscription.set: provider p "));
+    assert!(summary.starts_with("add a plan that you pay for: p 供"));
     assert!(summary.contains(", account 賬"));
-    assert!(summary.ends_with('…'));
+    assert!(
+        summary.ends_with('…'),
+        "{} {summary}",
+        summary.chars().count()
+    );
     assert!(!summary.contains('\n'));
     assert!(summary.chars().count() <= 200);
-    let all = ledger_write_summary(&RouteRequest {
-        method: ops::OP_MULTIPLIER_RECOMPUTE.into(),
-        params: json!({"observation_day": "2026-07-10"}),
-    });
+}
+
+#[test]
+fn ledger_confirmation_summary_says_amounts_and_payers_in_words() {
+    let summary = |method: &str, params: Value| {
+        ledger_write_summary(&RouteRequest {
+            method: method.into(),
+            params,
+        })
+    };
+    for (nanos, amount) in [
+        (json!(-3_500_000_000_i64), "-3.50 USD"),
+        (json!(0), "0.00 USD"),
+        (json!(-1), "-0.000000001 USD"),
+        (json!(1_234_000_000_000_i64), "1234.00 USD"),
+        (json!("12"), "(no amount) USD"),
+    ] {
+        assert_eq!(
+            summary(
+                ops::OP_CORRECTION_INGEST,
+                json!({"event_id": "e", "currency": "USD", "amount_nanos": nanos})
+            ),
+            format!("change the recorded cost of call e by {amount}")
+        );
+    }
+    for (basis, words) in [
+        ("metered_api", "pay per use"),
+        ("subscription_included", "covered by a plan"),
+        ("unknown", "paid in an unknown way"),
+    ] {
+        assert_eq!(
+            summary(
+                ops::OP_BASIS_CORRECT,
+                json!({"event_id": "e", "corrected_basis": basis})
+            ),
+            format!("count call e as {words}")
+        );
+    }
     assert_eq!(
-        all,
-        "spend.multiplier.recompute: day 2026-07-10, provider all"
+        summary(
+            ops::OP_SUBSCRIPTION_SET,
+            json!({"provider": "p", "plan_name": "n", "recurring_cost_minor": 200, "amount_exponent": 0,
+                "currency": "JPY", "period": "year", "account_ref": "a"})
+        ),
+        "add a plan that you pay for: p n, 200.00 JPY per year, account a"
+    );
+    assert_eq!(
+        summary(
+            ops::OP_MULTIPLIER_RECOMPUTE,
+            json!({"observation_day": "2026-07-10"})
+        ),
+        "measure again what all plans were worth on 2026-07-10"
+    );
+    assert_eq!(
+        summary(ops::OP_EVENT_INGEST, json!({"producer_ref": 7})),
+        "add a call to your recorded spending, reported by (not given) as (not given)"
     );
 }
 
-// This deliberate release tripwire pins production policy, not gate behaviour.
-// Whoever enables confirmation must update this assertion in the same release
-// commit; all serving fixtures inject their own policy independently.
+/// The person is asked in words, so a new write needs a sentence of its own.
 #[test]
-fn ledger_confirmation_release_tripwire_requires_gate_off_until_approved_release() {
-    assert!(!ledger_write_confirmation_required());
+fn ledger_confirmation_every_write_has_a_sentence() {
+    for method in ops::LEDGER_WRITE_OPERATIONS {
+        let summary = ledger_write_summary(&RouteRequest {
+            method: method.into(),
+            params: json!({}),
+        });
+        assert!(!summary.contains(method), "{summary}");
+    }
+}
+
+// Every serving fixture injects its own policy, so only this test notices when
+// the shipped program stops asking the person.
+#[test]
+fn ledger_confirmation_is_on_in_the_shipped_program() {
+    assert!(ledger_write_confirmation_required());
 }

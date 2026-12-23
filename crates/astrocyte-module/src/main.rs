@@ -1121,54 +1121,109 @@ fn is_mutating_operation(name: &str) -> bool {
 }
 
 /// Gates the nine direct ledger writes through daemon operator confirmation.
-/// It stays off during development, because a gate that refuses writes where
-/// the daemon can't prompt would block development work, and is turned on at
-/// release by changing only this function. Enabling it refuses direct writes
-/// wherever the deployed daemon cannot confirm operator presence, including
-/// Linux without an available presence provider.
+/// Without it, any program that runs as the person could lower the recorded
+/// spending and so get past a limit. There is no setting to turn it off,
+/// because such a program could change that setting, too. A direct write is
+/// refused wherever the daemon can't confirm that the person is there.
 fn ledger_write_confirmation_required() -> bool {
-    false
+    true
 }
 
-/// Only identifiers belong in prompts, never free-form reasons, notes,
-/// credentials, statement paths or the full request. Bound each identifier so
-/// both parts of a compound target remain visible within the daemon's limit.
+/// What a write will change, in words for the person who is asked. The daemon
+/// puts it after "approve a request from Spending Tracker:". It holds
+/// identifiers and amounts, never free-form reasons, notes, credentials,
+/// statement paths or the full request. Each identifier is bounded, so that
+/// every part of the sentence stays visible within the daemon's limit.
 fn ledger_write_summary(request: &RouteRequest) -> String {
-    let target = |field: &str, absent: &str| {
-        let text = request.params[field].as_str().unwrap_or(absent);
+    let params = &request.params;
+    let short = |field: &str, absent: &str, max: usize| {
+        let Some(text) = params[field].as_str() else {
+            return absent.to_owned();
+        };
         let mut chars = text
             .chars()
             .map(|ch| if ch.is_control() { ' ' } else { ch });
-        let mut short: String = chars.by_ref().take(59).collect();
+        let mut short: String = chars.by_ref().take(max - 1).collect();
         if chars.next().is_some() {
             short.push('…');
         }
         short
     };
-    let description = match request.method.as_str() {
-        ops::OP_EVENT_INGEST => format!(
-            "producer {}, event {}",
-            target("producer", "(not supplied)"),
-            target("producer_ref", "(not supplied)")
-        ),
-        ops::OP_STATEMENT_IMPORT | ops::OP_SUBSCRIPTION_SET | ops::OP_SUBSCRIPTION_CLOSE => {
-            format!(
-                "provider {}, account {}",
-                target("provider", "(not supplied)"),
-                target("account_ref", "(not supplied)")
-            )
+    let target = |field: &str| short(field, "(not given)", 60);
+    let money = |field: &str, exponent: u64| {
+        let currency = short("currency", "(no currency)", 5);
+        match params[field].as_i64() {
+            Some(units) => format!("{} {currency}", decimal(units, exponent)),
+            None => format!("(no amount) {currency}"),
         }
-        ops::OP_MULTIPLIER_RECOMPUTE => format!(
-            "day {}, provider {}",
-            target("observation_day", "(not supplied)"),
-            target("quota_provider", "all")
-        ),
-        _ => format!("event {}", target("event_id", "(not supplied)")),
     };
-    format!("{}: {description}", request.method)
-        .chars()
-        .take(200)
-        .collect()
+    let sentence = match request.method.as_str() {
+        ops::OP_EVENT_INGEST => format!(
+            "add a call to your recorded spending, reported by {} as {}",
+            target("producer"),
+            target("producer_ref")
+        ),
+        ops::OP_CORRECTION_INGEST => format!(
+            "change the recorded cost of call {} by {}",
+            target("event_id"),
+            money("amount_nanos", 9)
+        ),
+        ops::OP_CHARGEABILITY_SETTLE => format!(
+            "mark call {} as {}",
+            target("event_id"),
+            short("to_state", "(not given)", 20).replace('_', " ")
+        ),
+        ops::OP_STATEMENT_IMPORT => format!(
+            "import a statement of {}, account {}",
+            target("provider"),
+            target("account_ref")
+        ),
+        ops::OP_SUBSCRIPTION_SET => format!(
+            "add a plan that you pay for: {} {}, {} per {}, account {}",
+            short("provider", "(no provider)", 24),
+            short("plan_name", "(no name)", 24),
+            money(
+                "recurring_cost_minor",
+                params["amount_exponent"].as_u64().unwrap_or(0)
+            ),
+            short("period", "(no period)", 6),
+            target("account_ref")
+        ),
+        ops::OP_SUBSCRIPTION_CLOSE => format!(
+            "end a plan that was entered by hand: {}, account {}",
+            target("provider"),
+            target("account_ref")
+        ),
+        ops::OP_EVENT_REPRICE => {
+            format!("work out the price of call {} again", target("event_id"))
+        }
+        ops::OP_BASIS_CORRECT => format!(
+            "count call {} as {}",
+            target("event_id"),
+            match params["corrected_basis"].as_str() {
+                Some("metered_api") => "pay per use",
+                Some("subscription_included") => "covered by a plan",
+                _ => "paid in an unknown way",
+            }
+        ),
+        ops::OP_MULTIPLIER_RECOMPUTE => format!(
+            "measure again what {} plans were worth on {}",
+            short("quota_provider", "all", 60),
+            target("observation_day")
+        ),
+        // A write without a sentence of its own is still named.
+        method => method.to_owned(),
+    };
+    sentence.chars().take(200).collect()
+}
+
+/// `units` of 10^-`exponent` as a decimal with at least two places.
+fn decimal(units: i64, exponent: u64) -> String {
+    let places = exponent.min(18) as usize;
+    let digits = format!("{:0>1$}", units.unsigned_abs(), places + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - places);
+    let sign = if units < 0 { "-" } else { "" };
+    format!("{sign}{whole}.{:0<2}", fraction.trim_end_matches('0'))
 }
 
 /// The client reduces daemon failures to typed reasons. Do not echo daemon
@@ -1552,17 +1607,26 @@ fn manifest(module_id: &str) -> ModuleManifest {
             "callosum": {
                 "version": 1,
                 "phone_operations": [
-                    {"surface": "management", "name": ops::OP_CACHE_SESSIONS, "audience": ["app"]},
-                    {"surface": "management", "name": ops::OP_CACHE_STEPS, "audience": ["app", "phone"]},
-                    {"surface": "management", "name": ops::OP_STEPS_READ, "audience": ["app", "phone"]},
-                    {"surface": "management", "name": ops::OP_STEPS_SUBSCRIBE, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_CACHE_SESSIONS, "audience": ["app"],
+                     "title": "Chats with cache data", "description": "List the chats whose use of the prompt cache was recorded."},
+                    {"surface": "management", "name": ops::OP_CACHE_STEPS, "audience": ["app", "phone"],
+                     "title": "Cache use of a chat", "description": "Show for each request how much of the prompt came from the cache."},
+                    {"surface": "management", "name": ops::OP_STEPS_READ, "audience": ["app", "phone"],
+                     "title": "Recent requests", "description": "Read the latest model requests of the chats, with tokens and cache use."},
+                    {"surface": "management", "name": ops::OP_STEPS_SUBSCRIBE, "audience": ["app", "phone"],
+                     "title": "New requests", "description": "Tell when a chat has made another model request."},
                     {"surface": "management", "name": ops::OP_SPEED_READ, "audience": ["app"],
                      "title": "Output speed", "description": "Read how many tokens per second this computer's agents produce."},
-                    {"surface": "management", "name": ops::OP_LIMITS_STATUS, "audience": ["app", "phone"]},
-                    {"surface": "management", "name": ops::OP_ALLOWANCE_LEFT, "audience": ["app", "phone"]},
-                    {"surface": "management", "name": ops::OP_LIMITS_MEDIA_CHECK, "audience": ["app", "phone"]},
-                    {"surface": "management", "name": ops::OP_LIMITS_EVENTS, "audience": ["app", "phone"]},
-                    {"surface": "management", "name": ops::OP_LIMITS_SUBSCRIBE, "audience": ["app", "phone"]},
+                    {"surface": "management", "name": ops::OP_LIMITS_STATUS, "audience": ["app", "phone"],
+                     "title": "Spending limits", "description": "Show each limit and what is spent today and this month."},
+                    {"surface": "management", "name": ops::OP_ALLOWANCE_LEFT, "audience": ["app", "phone"],
+                     "title": "Free usage left", "description": "Show how much monthly free usage each API key has left."},
+                    {"surface": "management", "name": ops::OP_LIMITS_MEDIA_CHECK, "audience": ["app", "phone"],
+                     "title": "Limits for media", "description": "Check whether an image, video or voice job fits the limits."},
+                    {"surface": "management", "name": ops::OP_LIMITS_EVENTS, "audience": ["app", "phone"],
+                     "title": "Limit history", "description": "List when a limit stopped a request or asked for approval."},
+                    {"surface": "management", "name": ops::OP_LIMITS_SUBSCRIBE, "audience": ["app", "phone"],
+                     "title": "Limit updates", "description": "Tell when spending or a limit has changed."},
                     {"surface": "management", "name": ops::OP_REPORT, "audience": ["app", "phone"],
                      "title": "Spending report", "description": "Read spending totals and trends."},
                     {"surface": "management", "name": ops::OP_QUOTA_HISTORY, "audience": ["app", "phone"],
@@ -4057,11 +4121,21 @@ mod tests {
             ops::OP_LIMITS_SUBSCRIBE,
         ] {
             assert!(
-                relayed.contains(
-                    &json!({"surface":"management", "name":name, "audience":["app", "phone"]})
-                ),
+                relayed.iter().any(|entry| {
+                    entry["surface"] == "management"
+                        && entry["name"] == name
+                        && entry["audience"] == json!(["app", "phone"])
+                }),
                 "{name}"
             );
+        }
+        // The page "What this phone may do" shows these words. Without them the
+        // person would read the operation's name.
+        for entry in relayed {
+            for (field, longest) in [("title", 60), ("description", 120)] {
+                let words = entry[field].as_str().unwrap_or_default();
+                assert!((1..=longest).contains(&words.chars().count()), "{entry}");
+            }
         }
         let concurrency = manifest
             .provides

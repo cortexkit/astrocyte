@@ -30,6 +30,9 @@ target/debug/spend_drive <connection-file> <operation> '<json params>'
 | 1 | The module refused, the transport failed, or the call timed out. Ledger write calls have a 300-second deadline; other calls have 15 seconds. | `<code>: <message>` on stderr; a transport failure has code `transport`. |
 | 2 | Wrong argument count, or the params are not valid JSON. | A usage line on stderr. |
 
+Every write asks the person at the computer to verify it's them, one question per
+write, and is refused after five minutes without an answer.
+
 `spend_drive` never retries. A timeout means the outcome of a write is
 unknown: check with the verification step below before sending it again.
 Tests: `refusal_exits_nonzero_with_code_and_message_on_stderr`,
