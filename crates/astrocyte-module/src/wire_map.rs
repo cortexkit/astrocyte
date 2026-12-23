@@ -906,12 +906,11 @@ mod tests {
         }
     }
 
-    /// A batch fact's input prices through the normal pricing pass. Its
-    /// reported output, against a provider's own stated zero, stays unpriced
-    /// as `stated_zero_requires_policy`: the existing rule for a stated zero,
-    /// pinned here for batch facts rather than changed.
+    /// A batch fact's input prices through the normal pricing pass. The
+    /// provider charges for input and states output as zero, so the output it
+    /// reports is charged zero.
     #[test]
-    fn a_system_one_fact_prices_input_and_leaves_a_stated_zero_output_unpriced() {
+    fn a_system_one_fact_prices_input_and_charges_a_stated_zero_output_zero() {
         use astrocyte_core::pricing;
         let mut wire = system_one_fixture();
         wire["usage"]["output_tokens"] = 20.into();
@@ -976,10 +975,10 @@ mod tests {
                 ),
                 (
                     "output".into(),
-                    "unpriced".into(),
-                    Some("stated_zero_requires_policy".into()),
+                    "priced".into(),
                     None,
-                    None
+                    Some("USD".into()),
+                    Some(0)
                 ),
             ]
         );

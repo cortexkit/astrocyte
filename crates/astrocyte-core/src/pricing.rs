@@ -69,6 +69,9 @@ pub enum UnpricedReason {
     RateTimeBanded,
     RateWithheld,
     RateUncertain,
+    /// The provider states the rate as zero and none of its own token rates for
+    /// the model is above zero, so the zero may mean "free" or "not known".
+    /// Beside a token rate above zero it is a price; see [`price_stated_zero`].
     StatedZeroRequiresPolicy,
     ArithmeticOutOfRange,
     /// The catalog served a rate the serving provider did not publish,
@@ -1418,15 +1421,32 @@ fn resolve_catalog_snapshot(
                 resolved_at_ms: Some(snapshot.resolved_at_ms),
                 catalog_entry: None,
             },
-            Some((quantity_units, quantity_exponent)) => resolve_measurement(
-                snapshot,
-                measurement,
-                rate_role,
-                mode,
-                active,
-                quantity_units,
-                quantity_exponent,
-            )?,
+            Some((quantity_units, quantity_exponent)) => {
+                match resolve_measurement(
+                    snapshot,
+                    measurement,
+                    rate_role,
+                    mode,
+                    active,
+                    quantity_units,
+                    quantity_exponent,
+                )? {
+                    ChargeDecision::Unpriced {
+                        reason: UnpricedReason::StatedZeroRequiresPolicy,
+                        catalog_entry: Some(entry),
+                        ..
+                    } => price_stated_zero(
+                        snapshot,
+                        measurement,
+                        rate_role,
+                        mode,
+                        active,
+                        (quantity_units, quantity_exponent),
+                        entry,
+                    ),
+                    decision => decision,
+                }
+            }
         };
         measurements.push(ResolvedMeasurement {
             role: measurement.role.clone(),
@@ -1557,6 +1577,95 @@ pub(crate) fn measurement_list_numerator(
         | Err(_) => Err(UnvaluedReason::ValuationError),
         Ok(_) => Err(UnvaluedReason::NoRate),
     }
+}
+
+/// Decide a measurement whose rate the provider itself states as zero.
+///
+/// Public price lists write 0 both for "free" and for "we don't know". When the
+/// same reply holds a token rate of the provider's own above zero, the provider
+/// did price this model, so its zero is a price and the charge is 0. When every
+/// rate is zero, borrowed or absent, the measurement stays unpriced.
+///
+/// Only ledger pricing applies this rule. List valuation
+/// ([`measurement_list_numerator`]) keeps such a measurement unvalued, because
+/// its cached hours were computed that way.
+///
+/// A zero names no currency, so the row takes the currency of that other rate,
+/// which is also the currency of the event's rows priced from the same reply.
+fn price_stated_zero(
+    snapshot: &CatalogSnapshot,
+    measurement: &MeasurementPlan,
+    rate_role: &str,
+    recorded_mode: Option<&str>,
+    window: Option<&ActiveWindow>,
+    (quantity_units, quantity_exponent): (i64, i32),
+    mut entry: Value,
+) -> ChargeDecision {
+    let unpriced = |reason, entry| ChargeDecision::Unpriced {
+        reason,
+        catalog_source: Some(snapshot.source.clone()),
+        resolved_at_ms: Some(snapshot.resolved_at_ms),
+        catalog_entry: Some(entry),
+    };
+    let Some(own_rate) = own_token_rate_above_zero(snapshot) else {
+        return unpriced(UnpricedReason::StatedZeroRequiresPolicy, entry);
+    };
+    if let Some(window) = window {
+        let (key, base) = window_base(snapshot, measurement, rate_role, recorded_mode);
+        let base_is_zero = base.is_some_and(|base| {
+            matches!(
+                serde_json::from_value::<RateValue>(base.clone()),
+                Ok(RateValue::StatedZero {
+                    inherited_from: None
+                })
+            )
+        });
+        if !base_is_zero {
+            // A window rate is the base rate times a multiplier, so a zero
+            // beside any other base contradicts the reply's own definition.
+            entry["base"] = json!({"fact_key": key, "value": base});
+            entry["multiplier"] = json!(window.multiplier);
+            return unpriced(UnpricedReason::RateUncertain, entry);
+        }
+    }
+    ChargeDecision::Priced {
+        charge_nanos: 0,
+        priced_quantity: (i128::from(quantity_units), quantity_exponent),
+        amount: Amount {
+            units: 0,
+            exponent: NANO_EXPONENT,
+            ..own_rate
+        },
+        // The catalog says nothing about a minimum charge beside a stated zero.
+        floor: Floor::Unknown,
+        catalog_source: snapshot.source.clone(),
+        resolved_at_ms: snapshot.resolved_at_ms,
+        catalog_entry: entry,
+    }
+}
+
+/// A token rate above zero that the provider itself published for the model,
+/// under any condition. A rate the catalog withholds or marks uncertain is not
+/// established, so it shows nothing.
+fn own_token_rate_above_zero(snapshot: &CatalogSnapshot) -> Option<Amount> {
+    snapshot
+        .facts
+        .iter()
+        .filter(|(key, _)| {
+            parse_rate_key(key).is_ok_and(|key| key.unit.is_none())
+                && !snapshot.withheld_facts.contains_key(*key)
+                && !snapshot.uncertain_facts.contains_key(*key)
+        })
+        .find_map(
+            |(_, entry)| match serde_json::from_value::<RateValue>(entry.clone()).ok()? {
+                RateValue::Priced {
+                    amount,
+                    inherited_from: None,
+                    ..
+                } if amount.units > 0 => Some(amount),
+                _ => None,
+            },
+        )
 }
 
 fn resolve_measurement(
@@ -2027,14 +2136,7 @@ fn window_base_mismatch(
     window: &ActiveWindow,
     amount: &Amount,
 ) -> Option<Value> {
-    let base_key = measurement_rate_key(snapshot, measurement, rate_role, recorded_mode, None);
-    let base_entry = base_key
-        .as_deref()
-        .filter(|key| {
-            !snapshot.withheld_facts.contains_key(*key)
-                && !snapshot.uncertain_facts.contains_key(*key)
-        })
-        .and_then(|key| snapshot.facts.get(key));
+    let (base_key, base_entry) = window_base(snapshot, measurement, rate_role, recorded_mode);
     let exact = base_entry
         .and_then(|entry| serde_json::from_value::<RateValue>(entry.clone()).ok())
         .is_some_and(|base| {
@@ -2042,6 +2144,25 @@ fn window_base_mismatch(
                 if time_window::is_exact_multiple(base_amount, amount, window.multiplier))
         });
     (!exact).then(|| json!({"fact_key": base_key, "value": base_entry}))
+}
+
+/// The key that prices `measurement` outside any window, and its rate as served.
+/// The rate is absent when it is not served, withheld or uncertain.
+fn window_base<'a>(
+    snapshot: &'a CatalogSnapshot,
+    measurement: &MeasurementPlan,
+    rate_role: &str,
+    recorded_mode: Option<&str>,
+) -> (Option<String>, Option<&'a Value>) {
+    let key = measurement_rate_key(snapshot, measurement, rate_role, recorded_mode, None);
+    let entry = key
+        .as_deref()
+        .filter(|key| {
+            !snapshot.withheld_facts.contains_key(*key)
+                && !snapshot.uncertain_facts.contains_key(*key)
+        })
+        .and_then(|key| snapshot.facts.get(key));
+    (key, entry)
 }
 
 /// Keeps decimal quantities exact until money reaches its single rounding site.
@@ -2295,6 +2416,7 @@ mod tests {
     include!("pricing_cache_write_billed_as_tests.rs");
     include!("pricing/time_window_tests.rs");
     include!("pricing/mode_name_tests.rs");
+    include!("pricing/stated_zero_tests.rs");
 
     #[test]
     fn corrupt_head_outcome_names_the_stored_value() {
@@ -5211,9 +5333,9 @@ mod tests {
         assert_eq!(entry["value"]["inherited_from"]["basis"], "open_weights");
     }
 
-    /// The provider's own stated zero (no `inherited_from`) is still unpriced
-    /// as `stated_zero_requires_policy`, unchanged by the inherited-zero rule,
-    /// and its stored entry carries no origin.
+    /// The provider's own stated zero (no `inherited_from`) is unpriced as
+    /// `stated_zero_requires_policy` when none of its own token rates is above
+    /// zero, and its stored entry carries no origin.
     #[test]
     fn own_stated_zero_still_requires_policy() {
         let mut conn = conn();
