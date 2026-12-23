@@ -1160,19 +1160,22 @@ fn media_voice_call_v1_pinned_reply_prices_each_record_at_its_model_rates() {
     }).unwrap();
 }
 
-/// The `usage.read` reply bodies Voice and Media's real handler served for
-/// three GPT-Live calls, each read from its own fresh store, checked against
-/// the folder's pinned SHA256SUMS. Returns `(file name, body bytes)`.
-fn gpt_live_v1_replies() -> Vec<(&'static str, Vec<u8>)> {
+/// The `usage.read` reply bodies in a sample folder that Voice and Media's real
+/// handler produced, each from its own fresh store. `manifest_digest` pins the
+/// folder's SHA256SUMS, which must list exactly README.md and `files`. Returns
+/// `(file name, body bytes)`.
+fn pinned_call_replies(
+    folder: &str,
+    manifest_digest: &str,
+    files: &[&'static str],
+) -> Vec<(&'static str, Vec<u8>)> {
     use sha2::{Digest, Sha256};
 
-    let directory =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/colliculus-gpt-live-v1");
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors")
+        .join(folder);
     let manifest = std::fs::read(directory.join("SHA256SUMS")).unwrap();
-    assert_eq!(
-        format!("{:x}", Sha256::digest(&manifest)),
-        "f248413e8a09b511891d1167e939e3e806b6b9ad184695f57afd8a5b816ae963"
-    );
+    assert_eq!(format!("{:x}", Sha256::digest(&manifest)), manifest_digest);
     let mut listed = Vec::new();
     for line in std::str::from_utf8(&manifest).unwrap().lines() {
         let (expected, file) = line.split_once("  ").unwrap();
@@ -1184,23 +1187,24 @@ fn gpt_live_v1_replies() -> Vec<(&'static str, Vec<u8>)> {
         );
         listed.push(file.to_owned());
     }
-    assert_eq!(
-        listed,
-        [
-            "README.md",
+    assert_eq!(listed[0], "README.md");
+    assert_eq!(listed[1..], *files);
+    files
+        .iter()
+        .map(|file| (*file, std::fs::read(directory.join(file)).unwrap()))
+        .collect()
+}
+
+fn gpt_live_v1_replies() -> Vec<(&'static str, Vec<u8>)> {
+    pinned_call_replies(
+        "colliculus-gpt-live-v1",
+        "f248413e8a09b511891d1167e939e3e806b6b9ad184695f57afd8a5b816ae963",
+        &[
             "call_with_camera.json",
             "call_with_standby.json",
-            "call_without_camera.json"
-        ]
-    );
-    [
-        "call_with_camera.json",
-        "call_with_standby.json",
-        "call_without_camera.json",
-    ]
-    .into_iter()
-    .map(|file| (file, std::fs::read(directory.join(file)).unwrap()))
-    .collect()
+            "call_without_camera.json",
+        ],
+    )
 }
 
 /// A peer that serves `body` verbatim as the first `usage.read` reply, so the
@@ -1300,11 +1304,55 @@ fn media_gpt_live_v1_served_pages_record_without_set_aside() {
     }
 }
 
-/// Model Catalog's live GPT-Live facts: $0.05 a minute of audio, $0.02 a
-/// minute of camera on top of the audio, and $0.02 a minute of standby.
-struct GptLiveCatalog;
+/// Serves the given facts for one model at every instant.
+struct CallModelCatalog {
+    model: &'static str,
+    facts: Value,
+}
 
-impl CatalogConnection for GptLiveCatalog {
+/// Model Catalog's price of `units` nanodollars a minute.
+fn per_minute(units: i64) -> Value {
+    json!({"state":"priced", "units":units, "exponent":9, "per":60,
+        "currency":"USD", "unit_provenance":{"kind":"stated"},
+        "increment":{"kind":"none"}, "minimum_quantity":{"kind":"none"}})
+}
+
+impl CallModelCatalog {
+    /// $0.05 a minute of audio, $0.02 a minute of camera on top of the audio,
+    /// and $0.02 a minute of standby.
+    fn gpt_live() -> Self {
+        Self {
+            model: "openai/gpt-live-1.2",
+            facts: json!({
+                "rate.input_audio.per_second":per_minute(50_000_000),
+                "rate.input_video.per_second":per_minute(20_000_000),
+                "rate.standby.per_second":per_minute(20_000_000)
+            }),
+        }
+    }
+
+    /// $0.09 a minute of audio and $0.015 a minute of camera on top of it. Text
+    /// is billed in tokens, and reasoning at the output rate.
+    fn gemini_live_duplex() -> Self {
+        let per_million = |units: i64| {
+            json!({"state":"priced", "units":units, "exponent":9, "currency":"USD",
+                "unit_provenance":{"kind":"stated"}})
+        };
+        Self {
+            model: "google/gemini-live-duplex-1",
+            facts: json!({
+                "rate.input_audio.per_second":per_minute(90_000_000),
+                "rate.input_video.per_second":per_minute(15_000_000),
+                "rate.input":per_million(1_500_000_000),
+                "rate.cache_read":per_million(75_000_000),
+                "rate.output":per_million(7_500_000_000),
+                "rate.reasoning":{"state":"billed_as", "key":"rate.output"}
+            }),
+        }
+    }
+}
+
+impl CatalogConnection for CallModelCatalog {
     fn catalog_status(
         &self,
         _: fusiform_protocol::StatusRequest,
@@ -1312,7 +1360,7 @@ impl CatalogConnection for GptLiveCatalog {
         // The sampled calls start at 0 ms (the producer's test clock), so the
         // catalog's history must cover 0 ms for them to price at all.
         Ok(serde_json::from_value(json!({
-            "source":"gpt-live-fixture", "catalog_version":1,
+            "source":"call-model-fixture", "catalog_version":1,
             "model_count":1, "era_count":1, "recent_polls":[],
             "history_begins_at_ms":0
         }))
@@ -1323,19 +1371,10 @@ impl CatalogConnection for GptLiveCatalog {
         &self,
         request: fusiform_protocol::CatalogGetRequest,
     ) -> Result<fusiform_protocol::CatalogGetResponse, CatalogCallError> {
-        let per_minute = |units: i64| {
-            json!({"state":"priced", "units":units, "exponent":9, "per":60,
-                "currency":"USD", "unit_provenance":{"kind":"stated"},
-                "increment":{"kind":"none"}, "minimum_quantity":{"kind":"none"}})
-        };
         Ok(serde_json::from_value(json!({
-            "source":"gpt-live-fixture", "resolved_at_ms":request.at_ms,
+            "source":"call-model-fixture", "resolved_at_ms":request.at_ms,
             "catalog_version":1,
-            "models":{"openai/gpt-live-1.2":{
-                "rate.input_audio.per_second":per_minute(50_000_000),
-                "rate.input_video.per_second":per_minute(20_000_000),
-                "rate.standby.per_second":per_minute(20_000_000)
-            }},
+            "models":{self.model:self.facts},
             "withheld":[], "uncertain":[], "overridden":[]
         }))
         .unwrap())
@@ -1367,41 +1406,74 @@ fn media_gpt_live_v1_served_pages_price_each_role_from_its_own_key() {
             "{file}"
         );
         reply["result"]["entries"][0]["record"]["provider"] = json!("openai");
-        let peer = single_page_peer(serde_json::to_vec(&reply).unwrap());
-        let state = test_state();
-        tick(&state, &peer.source());
-        assert_eq!(count(&state, "usage_event"), 1, "{file}");
-        state
-            .install_catalog(Some(
-                CatalogClient::connect(Arc::new(GptLiveCatalog)).unwrap(),
-            ))
-            .unwrap();
-        let pass =
-            crate::refresher::run_pricing_pass(&state, 5_000, &AtomicBool::new(false)).unwrap();
-        assert_eq!(pass.priced, 1, "{file}");
-        let stored = state
-            .with_conn(|conn| {
-                let rows = conn
-                    .prepare(
-                        "SELECT role,charge_nanos,json_extract(catalog_entry,'$.fact_key')
-                         FROM priced_charge ORDER BY role",
-                    )
-                    .unwrap()
-                    .query_map([], |row| {
-                        Ok(json!([
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<i64>>(1)?,
-                            row.get::<_, Option<String>>(2)?
-                        ]))
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
-                Ok(json!(rows))
-            })
-            .unwrap();
-        assert_eq!(stored, charges, "{file}");
+        let body = serde_json::to_vec(&reply).unwrap();
+        assert_eq!(
+            recorded_charges(body, CallModelCatalog::gpt_live()),
+            charges,
+            "{file}"
+        );
     }
+}
+
+/// Records the one call in `body`, prices it and returns `[role, charge in
+/// nanodollars, catalog key]` of every charge, by role.
+fn recorded_charges(body: Vec<u8>, catalog: CallModelCatalog) -> Value {
+    let peer = single_page_peer(body);
+    let state = test_state();
+    tick(&state, &peer.source());
+    assert_eq!(count(&state, "usage_event"), 1);
+    assert_eq!(count(&state, "set_aside_record"), 0);
+    state
+        .install_catalog(Some(CatalogClient::connect(Arc::new(catalog)).unwrap()))
+        .unwrap();
+    let pass = crate::refresher::run_pricing_pass(&state, 5_000, &AtomicBool::new(false)).unwrap();
+    assert_eq!(pass.priced, 1);
+    state
+        .with_conn(|conn| {
+            let rows = conn
+                .prepare(
+                    "SELECT role,charge_nanos,json_extract(catalog_entry,'$.fact_key')
+                     FROM priced_charge ORDER BY role",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok(json!([
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<String>>(2)?
+                    ]))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            Ok(json!(rows))
+        })
+        .unwrap()
+}
+
+/// A call on Gemini Live Duplex reports seconds and tokens at once: 88 seconds
+/// of audio, 69 of them also with the camera, and the text beside them.
+#[test]
+fn media_gemini_live_duplex_v1_served_page_prices_seconds_and_tokens() {
+    let replies = pinned_call_replies(
+        "colliculus-gemini-live-duplex-v1",
+        "25dd184063e64e674707e97918d46d2a19f00f8bb27dcc118889054a57be154c",
+        &["call_with_camera.json"],
+    );
+    let [(_, body)] = &replies[..] else {
+        panic!("one sample")
+    };
+    assert_eq!(
+        recorded_charges(body.clone(), CallModelCatalog::gemini_live_duplex()),
+        json!([
+            ["cache_read", 37_500, "rate.cache_read"],
+            ["input", 1_050_000, "rate.input"],
+            ["input_audio", 132_000_000, "rate.input_audio.per_second"],
+            ["input_video", 17_250_000, "rate.input_video.per_second"],
+            ["output", 60_000, "rate.output"],
+            ["reasoning", 885_000, "rate.output"]
+        ])
+    );
 }
 
 #[test]
