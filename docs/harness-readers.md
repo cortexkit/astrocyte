@@ -844,10 +844,15 @@ Rules that affect what is recorded:
   `usage_by_model` is absent, the request is recorded without measurements or
   charges. The outcome is kept verbatim and does not affect pricing. Attempt
   shares use the same credential and cache-write mapping as session facts.
-  The served speed, or the share's served tier if speed is absent, selects
-  the rate mode. An explicit `standard` or `default` selects standard rates.
-  If neither served field is reported, pricing and list value use the requested
-  tier, except that requested-only `flex` and `spot` use standard rates so that
+  The first of these that is present selects the rate mode: `served_speed`;
+  `service_tier_served`, the reply's level in the catalog's words, if the request
+  has one share; the share's own `served_service_tier`. An explicit `standard`
+  or `default` selects standard rates. If none is reported, pricing and list
+  value use the level that was sent: `service_tier_applied`, or
+  `requested_service_tier` in facts of Model Runner before 0.4.279. A fact with
+  neither was sent at standard; a `service_tier_requested` alone names a level
+  that was chosen but not sent. A level that was sent but not reported selects its
+  own rates, except that requested-only `flex` and `spot` use standard rates so that
   spending does not assume an unconfirmed discount. Any other non-standard
   pricing mode with no matching rate stays unpriced (`no_rate`).
 - A session segment with `usage_in_attempts: true` records only evidence, not a
@@ -868,7 +873,10 @@ Rules that affect what is recorded:
   `system_one` fact that is missing a required member or
   carries both or neither of `run_id` and `flow_id`. Such a row is never
   decoded as a session fact. A non-text or non-UTF-8 SQLite payload is also set aside. The rows around it are recorded and the cursor
-  moves past it. Tests:
+  moves past it. After each start, full reads try the set-aside facts once more,
+  1,000 at a time, so a form that an earlier version could not decode is recorded
+  as soon as this one can. The set-aside rows stay as evidence. Tests:
+  `facts_that_were_set_aside_are_recorded_exactly_once`,
   `session_and_system_one_facts_in_one_store_are_both_recorded`,
   `set_aside_unknown_kind_and_malformed_system_one_rows_keep_good_rows_and_progress`.
 

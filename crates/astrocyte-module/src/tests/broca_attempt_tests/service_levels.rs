@@ -102,6 +102,41 @@ fn an_unknown_reported_level_has_no_price() {
     );
 }
 
+/// Model Runner names no level if nobody chose one, and `service_tier_requested`
+/// alone if the chosen level was not sent. Both went out at Standard.
+#[test]
+fn a_call_without_a_sent_level_counts_at_standard() {
+    for chosen in [None, Some("fast")] {
+        let mut attempts = attempts("openai-fast-attempt.json");
+        let attempt = attempts[0].as_object_mut().unwrap();
+        for member in [
+            "service_tier_requested",
+            "service_tier_applied",
+            "service_tier_served",
+        ] {
+            attempt.remove(member).unwrap();
+        }
+        attempt["usage_by_model"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("served_service_tier")
+            .unwrap();
+        if let Some(chosen) = chosen {
+            attempt.insert("service_tier_requested".into(), json!(chosen));
+        }
+        let state = priced(&attempts);
+        assert_eq!(recorded_mode(&state), None, "{chosen:?}");
+        assert_eq!(
+            charges(&state),
+            [
+                ("input".to_owned(), Some(3_000)),
+                ("output".to_owned(), Some(1_000))
+            ],
+            "{chosen:?}"
+        );
+    }
+}
+
 /// The first request was refused. The second one was answered by another model
 /// id, so nothing proves the discount, and the call counts at Standard.
 #[test]
