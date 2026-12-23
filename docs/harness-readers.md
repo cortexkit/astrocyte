@@ -483,7 +483,7 @@ Rules that affect what is recorded:
   Completed or interrupted rows without tokens record no usage. `time.streamed`
   and `finish` alone do not settle a recent row. Output excludes reasoning, which
   is retained as a separate measurement. Agent, provider and model keep their
-  producer spelling, and completed `finish` is stored in `step_detail`.
+  producer spelling, except for the names of paid accounts below, and completed `finish` is stored in `step_detail`.
 - A v2 row whose ID remains in v1 `message` is owned by the v1 reader and skipped
   through a primary-key lookup. A v2 call already in the ledger under producer
   `opencode`, absent lineage and the same reference is also skipped, through its
@@ -549,8 +549,8 @@ Rules that affect what is recorded:
   session, with new ids but the same times and token counts. One provider
   response is one call, whichever copy is read first, so before recording a call
   for the first time the reader looks for the same call already recorded from
-  another session. A copy matches the stored call's created time, provider,
-  model, every token count, and finish reason where both are known. It must also
+  another session. A copy matches the stored call's created time, provider
+  (including the name an earlier paid-account call is stored under), model, every token count, and finish reason where both are known. It must also
   have a completed time, and one of the two sessions must have been created
   after the call's created time: a fork's session is younger than the calls copied
   into it, while a real call never starts before its own session. OpenCode 1 and
@@ -864,6 +864,19 @@ record none, so it is inferred from the model name by
 `inferred_provider_from_model`; Pi assistant messages do the same when the record
 has no provider. This includes Codestral and Devstral in the Mistral family.
 Pi operations and Kimi CLI keep missing model and provider fields absent.
+
+When a subscription of a vendor is configured beside a paid key of the same vendor,
+OpenCode sends the paid key's calls as `anthropic-platform`, `google-platform` or
+`openai-platform`. The Model Catalog knows only the vendor's name, so both OpenCode
+readers record `anthropic`, `google` or `openai` for exactly these three. Calls
+recorded before the readers did so keep OpenCode's name. Reading such a call again
+is an exact redelivery, not a contradiction, and a copy of it in a forked session is
+still recognised. Tests:
+`an_opencode_call_of_a_paid_account_is_recorded_under_the_vendor`,
+`an_opencode_2_call_of_a_paid_account_is_recorded_under_the_vendor`,
+`an_opencode_call_stored_under_a_paid_account_name_is_read_again_and_forked`,
+`an_opencode_2_call_stored_under_a_paid_account_name_is_read_again_and_forked`,
+`only_an_opencode_call_stored_under_a_paid_account_name_accepts_the_vendor`.
 
 ## Colliculus media usage
 

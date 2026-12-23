@@ -887,6 +887,24 @@ between measured and billed usage, including uncertainty about rounding rules.
 A sourced catalog fact override is retained under `fact_override`. The subscription multiplier
 values only token measurements and ignores unit-rate facts beside token rates.
 
+Public price lists write 0 both for "free" and for "not known", and the catalog
+serves such a rate as `stated_zero`. Pricing takes it as a price of 0 when the
+same reply has a token rate above zero for the model that the provider itself
+published, for example a model that charges for input and states output as zero.
+A borrowed rate (`inherited_from`), a rate per request or other unit, and a rate
+the catalog withholds or marks uncertain don't establish that. The charge is an
+ordinary `priced` row with `rate_units` 0 and `charge_nanos` 0. Its currency is the
+one of the token rate above zero, because a stated zero names none, and
+`catalog_entry.value` keeps the served `{"state": "stated_zero"}`. When every rate
+of the model is zero or absent, the measurement stays unpriced with
+`stated_zero_requires_policy`. A borrowed zero stays `rate_inherited`. Inside a
+price window, a stated zero counts only when the base rate is a stated zero too;
+otherwise the reply contradicts itself and the row is `rate_uncertain`. List
+values and the subscription multiplier still leave every stated zero without a
+rate. Tests: `a_stated_zero_beside_an_own_rate_is_an_ordinary_charge_of_zero`,
+`a_stated_zero_without_an_own_rate_above_zero_stays_unpriced`,
+`list_valuation_still_has_no_rate_for_a_stated_zero`.
+
 ### Monetary representation
 
 Money is a signed 64-bit integer count of nanounits (10^-9) of the row's
@@ -1305,10 +1323,17 @@ recorded. An entry holds:
 - the use of each free allowance by local date, with the individual prices and
   linked calls that a 30-day window or a reopened hold can split;
 - the priced spend and earliest unresolved call of each budget request; and
-- the number of unresolved metered calls that have no budget link.
+- the number of dated, unresolved metered calls that have no budget link, by local
+  date.
+
+A call is unresolved while the USD amount of one of its billed measurements is not
+known. An examined measurement without a price whose stated quantity is exactly
+zero is worth nothing at any rate, so it leaves nothing open, as in event totals.
+A missing quantity stays open, and so does a measurement that no pricing pass has
+examined. The status counts only the calls of the current local month.
 
 Hours that ended both before this month and more than 30 days ago keep only the
-last two. The entries are never stored, because the ledger is their only
+priced spend and earliest unresolved call of each budget request. The entries are never stored, because the ledger is their only
 authority.
 
 Each pass reads all rows' `summary_hour.revision` and `attribution_hour.revision`

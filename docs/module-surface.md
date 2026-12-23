@@ -1672,7 +1672,8 @@ unpriced_by_reason, pending_measurements}`. `priced` maps currency to signed
 integer nanos and includes only current `priced` charges; it is `{}` if none.
 Covered/unpriced/pending counts are never folded into money. Reasons are the
 ledger's closed set, including `no_rate`, `no_catalog_coverage`, `rate_tiered`,
-`rate_inherited`, and `stated_zero_requires_policy`.
+`rate_inherited`, and `stated_zero_requires_policy` (the provider states the rate
+as zero and none of its own token rates for the model is above zero).
 Observed measurements count as unpriced under `unpriced_by_reason.observed_only`,
 never as pending or free.
 A billed measurement with no charge head is `unpriced` with reason
@@ -2265,6 +2266,14 @@ in `stop` mode.
    cost. A hold counts from expiry until its reported metered usage is priced,
    so the number can go down. A released hold counts only if usage was reported
    and has no price yet. The unknown part adds nothing to any money total.
+   `unresolved_unmatched_metered_calls` counts this computer's metered calls that
+   have no matched hold and may make this month's real amounts higher than shown:
+   at least one of their measurements has no known USD amount. It covers only calls
+   whose start time is in the current calendar month of `time_zone`; a call without
+   a start time is not counted. A measurement that was examined and has no price
+   does not count when its stated quantity is exactly zero, because nothing at any
+   rate is nothing. One without a stated quantity counts, and so does one that no
+   pricing pass has examined yet. A hold uses the same test for its matched calls.
    `media` is always present: it lists the rules, each as the media verdict's `rule`
    plus its settings `rule_id`, and is `[]` when no rules are configured. Allowance rows also include `priced_nanos`,
     `held_nanos`, `estimated_nanos` and `reached` for the fleet, and `by_computer`
