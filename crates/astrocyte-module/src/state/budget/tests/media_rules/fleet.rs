@@ -18,6 +18,15 @@ pub(super) fn receive(state: &SharedState, record: &Value, now: i64) {
         .unwrap());
 }
 
+/// Removes `differs` from each computer of a status. The media sample sets and
+/// the fleet sets up to v1.3 are older than that member.
+pub(super) fn take_differs(status: &mut Value) -> Vec<Option<Value>> {
+    let computers = status["computers"].as_array_mut().unwrap().iter_mut();
+    computers
+        .map(|computer| computer.as_object_mut().unwrap().remove("differs"))
+        .collect()
+}
+
 pub(in crate::state::budget::tests) fn shared_zone_samples() -> (Value, Value, Vec<u8>) {
     let make = |id, zone, name: &str, spend| {
         let state = computer(id);
@@ -44,9 +53,9 @@ pub(in crate::state::budget::tests) fn shared_zone_samples() -> (Value, Value, V
     own.note_fleet_totals_published(NOW, NOW, Some("Studio Desk".into()));
     receive(&own, &serde_json::from_slice(&peer).unwrap(), NOW);
     own.note_fleet_totals_read(NOW);
-    let shared = status(&own, NOW);
+    let mut shared = status(&own, NOW);
     receive(&own, &serde_json::from_slice(&other).unwrap(), NOW + 1);
-    let mismatch = status(&own, NOW + 1);
+    let mut mismatch = status(&own, NOW + 1);
     let computers = mismatch["computers"].as_array().unwrap();
     assert_eq!(computers.len(), 3);
     assert_eq!(computers[2]["time_zone"], "America/New_York");
@@ -59,6 +68,13 @@ pub(in crate::state::budget::tests) fn shared_zone_samples() -> (Value, Value, V
     assert!(mismatch["overall"]["day"]["by_computer"]
         .get(OTHER)
         .is_none());
+    let zones = json!([{"what":"time_zone", "here":"Europe/Madrid", "there":"America/New_York"}]);
+    assert_eq!(take_differs(&mut shared), [None, Some(json!([]))]);
+    assert_eq!(
+        take_differs(&mut mismatch),
+        [None, Some(json!([])), Some(zones)]
+    );
+    let own_record = super::super::verdict::fleet::vectors::without_settings(own_record);
     (shared, mismatch, own_record)
 }
 

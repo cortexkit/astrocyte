@@ -1,0 +1,84 @@
+{
+  "result": {
+    "alfonso": {},
+    "alfonso_default": {},
+    "at_limit": "refuse",
+    "computers": [
+      {
+        "computer": "00000000000000000000000000000001",
+        "limits_match": true,
+        "name": "Studio Desk",
+        "stale": false,
+        "this": true,
+        "time_zone": "Europe/Madrid",
+        "written_at_ms": 1767340800000
+      },
+      {
+        "computer": "00000000000000000000000000000002",
+        "differs": [
+          {
+            "here": "refuse",
+            "there": "some_later_choice",
+            "what": "at_limit"
+          }
+        ],
+        "limits_match": false,
+        "name": "Workshop Desk",
+        "stale": false,
+        "this": false,
+        "time_zone": "Europe/Madrid",
+        "written_at_ms": 1767340800000
+      }
+    ],
+    "media": [],
+    "mirror_lag_ms": 0,
+    "overall": {
+      "day": {
+        "by_computer": {
+          "00000000000000000000000000000001": {
+            "estimated_nanos": 0,
+            "held_nanos": 0,
+            "priced_nanos": 0
+          },
+          "00000000000000000000000000000002": {
+            "estimated_nanos": 0,
+            "held_nanos": 0,
+            "priced_nanos": 0
+          }
+        },
+        "estimated_nanos": 0,
+        "held_nanos": 0,
+        "limit_nanos": 1000000000000,
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1767394800000
+      },
+      "month": {
+        "by_computer": {
+          "00000000000000000000000000000001": {
+            "estimated_nanos": 0,
+            "held_nanos": 0,
+            "priced_nanos": 0
+          },
+          "00000000000000000000000000000002": {
+            "estimated_nanos": 0,
+            "held_nanos": 0,
+            "priced_nanos": 0
+          }
+        },
+        "estimated_nanos": 0,
+        "held_nanos": 0,
+        "priced_nanos": 0,
+        "reached": false,
+        "resets_at_ms": 1769900400000
+      }
+    },
+    "project": {},
+    "sign_in": {},
+    "status_revision": 1767340800000,
+    "synced_at_ms": 1767340800000,
+    "time_zone": "Europe/Madrid",
+    "unresolved_unmatched_metered_calls": 0,
+    "when_unreachable": "keep_going"
+  }
+}

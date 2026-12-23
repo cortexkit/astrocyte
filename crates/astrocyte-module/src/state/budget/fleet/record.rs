@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subc_protocol::MachineId;
 
 use super::{LocalSpend, Spend};
-use crate::config::SpendLimits;
+use crate::config::{ComparedLimits, SpendLimits};
 use crate::state::budget::{BudgetPeriods, BudgetTimezone};
 
 const VERSION: u8 = 1;
@@ -32,6 +32,9 @@ pub(super) struct Record {
     pub(super) day_start_ms: i64,
     pub(super) month_start_ms: i64,
     pub(super) limits_fingerprint: String,
+    /// The settings behind the fingerprint; older Spending Trackers omit them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) settings: Option<ComparedLimits>,
     #[serde(with = "scope_rows")]
     pub(super) scopes: BTreeMap<Scope, PeriodSpend>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -253,6 +256,7 @@ impl Record {
             day_start_ms: spend.periods.day.start_ms,
             month_start_ms: spend.periods.month.start_ms,
             limits_fingerprint: settings.fingerprint(),
+            settings: Some(settings.compared()),
             scopes,
             media,
             allowance_usage: BTreeMap::new(),
@@ -270,6 +274,7 @@ impl Record {
             && self.day_start_ms == other.day_start_ms
             && self.month_start_ms == other.month_start_ms
             && self.limits_fingerprint == other.limits_fingerprint
+            && self.settings == other.settings
             && self.scopes == other.scopes
             && self.media == other.media
             && self.allowance_usage == other.allowance_usage

@@ -204,6 +204,20 @@ fn configured_zone<'de, D: serde::Deserializer<'de>>(
     ConfiguredZone::deserialize(input).map(Some)
 }
 
+/// What two computers compare, as one of them publishes it. The choices are
+/// plain text, because a newer Spending Tracker may have one that this version
+/// doesn't know. They are left out without any limit, where they make no
+/// difference.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct ComparedLimits {
+    /// Digest of the overall, per-Fonso, per-project and per-sign-in limits.
+    pub(crate) amounts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) at_limit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) when_unreachable: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpendLimits {
@@ -256,11 +270,33 @@ impl SpendLimits {
         } else {
             &no_limits
         };
-        let mut value = serde_json::to_value(compared).expect("spend limits serialize to JSON");
         // The record carries the zone and media identities separately from ordinary limits.
+        compared.digest_without(&["media", "time_zone"])
+    }
+
+    /// The settings behind [`Self::fingerprint`] one by one, so that another
+    /// computer can tell the person what is different.
+    pub(crate) fn compared(&self) -> ComparedLimits {
+        fn name(value: impl Serialize) -> String {
+            match serde_json::to_value(value) {
+                Ok(serde_json::Value::String(name)) => name,
+                other => unreachable!("a choice serializes as its name, not {other:?}"),
+            }
+        }
+        let limited = self.sets_a_limit();
+        ComparedLimits {
+            amounts: self.digest_without(&["media", "time_zone", "at_limit", "when_unreachable"]),
+            at_limit: limited.then(|| name(self.at_limit)),
+            when_unreachable: limited.then(|| name(self.when_unreachable)),
+        }
+    }
+
+    fn digest_without(&self, left_out: &[&str]) -> String {
+        let mut value = serde_json::to_value(self).expect("spend limits serialize to JSON");
         let members = value.as_object_mut().expect("spend limits are an object");
-        members.remove("media");
-        members.remove("time_zone");
+        for member in left_out {
+            members.remove(*member);
+        }
         value.sort_all_objects();
         let bytes = serde_json::to_vec(&value).expect("JSON values serialize to bytes");
         format!("{:x}", Sha256::digest(bytes))

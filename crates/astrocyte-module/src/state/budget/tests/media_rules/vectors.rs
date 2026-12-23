@@ -65,7 +65,12 @@ fn samples(include_peer: bool) -> BTreeMap<&'static str, Value> {
     assert!(allow["hold_id"].is_string());
     allow["hold_id"] = json!("example-hold");
     state.reset_budget_watch_clock_for_test();
-    let status = status(&state, NOW);
+    let mut status = status(&state, NOW);
+    let differs = super::fleet::take_differs(&mut status);
+    assert_eq!(
+        differs,
+        [None, Some(json!([]))][..if include_peer { 2 } else { 0 }]
+    );
     let check = check(&state, Some(PROJECT), NOW);
     assert_eq!(
         check["media"]["video"]["limits"][0]["remaining_nanos"],

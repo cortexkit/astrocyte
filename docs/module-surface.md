@@ -2014,6 +2014,11 @@ system time zone, including daylight saving.
 For each scope and period, Astrocyte adds the latest known spend from other
 computers whose zone and period start match the local ones. A different limits
 fingerprint does not exclude spend; each computer enforces its own settings.
+The computers can run different versions, so a Tracker ignores members and scope
+kinds that it doesn't know in another computer's totals record or
+`multiplier_hours` reply. A change that an older version must not read past
+needs a new `v` in the record or the request. Test:
+`budget_fleet_record_from_a_newer_tracker_still_counts`.
 Ordinary admission reads memory only. Fonso media admission also resolves
 the project's current workspace from stored placement facts. Ledger rows remain
 local; fleet spend reports exchange only the report and allowance figures above.
@@ -2298,6 +2303,15 @@ in `stop` mode.
   is null until it publishes. An entry is stale after five minutes.
    `limits_match` compares the settings fingerprints and the time zones. What
    happens at a limit only counts as a difference when a limit is set.
+   For another computer, the optional `differs` lists what is set differently
+   there, in this order: `{what: "limits"}` for the amounts, and
+   `{what, here, there}` for `at_limit`, `when_unreachable` and `time_zone`,
+   with this computer's value and the other one's. `at_limit` and
+   `when_unreachable` are listed only when both computers have a limit. An empty
+   list means that nothing differs. The member is absent when the other
+   computer's Spending Tracker is too old to publish its settings. Readers must
+   expect other names and values. Media rules aren't compared. Test:
+   `budget_fleet_differs_vectors_match_real_dispatch_and_sha256sums`.
   `overall` is a row; `alfonso`, `project` and `sign_in` map ids to rows. They
   cover configured limits and current-month spend, with sign-ins keyed by
   vault credential id. Each row has `day` and `month`, each with
@@ -2408,7 +2422,8 @@ empty or null.
 
 Synthetic frame bodies for these operations and the pushed report are in
 `crates/astrocyte-module/test-vectors/budget-owner-v1.5/`. Current fleet status
-and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1.3/`.
+and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1.3/`,
+and those for `differs` in `budget-fleet-v1.4/`.
 Media card and status examples are in `crates/astrocyte-module/test-vectors/budget-media-v1.7/`.
 Status examples with `unknown_payer` are in
 `crates/astrocyte-module/test-vectors/budget-unknown-payer-v1/`.

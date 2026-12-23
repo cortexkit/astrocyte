@@ -1,15 +1,22 @@
 use super::*;
 use std::fmt::Write as _;
-use std::path::Path;
 
 fn status_bytes(state: &SharedState, now: i64) -> Vec<u8> {
     reply_bytes(status(state, now))
 }
 
-fn reply_bytes(reply: Value) -> Vec<u8> {
+pub(super) fn reply_bytes(reply: Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec_pretty(&json!({"result":reply})).unwrap();
     bytes.push(b'\n');
     bytes
+}
+
+/// A totals record as it was before `settings`, which the sets up to v1.3 hold.
+pub(in crate::state::budget::tests) fn without_settings(record: Vec<u8>) -> Vec<u8> {
+    let text = String::from_utf8(record).unwrap();
+    let start = text.find(",\"settings\":{").unwrap();
+    let end = start + text[start..].find('}').unwrap() + 1;
+    [&text[..start], &text[end..]].concat().into_bytes()
 }
 
 fn original_scenarios() -> Vec<(&'static str, Vec<u8>)> {
@@ -91,11 +98,15 @@ fn original_scenarios() -> Vec<(&'static str, Vec<u8>)> {
         ("status-stale-rollover.reply.json", reply_bytes(rolled)),
         ("verdict-stop-unsynced.reply.json", reply_bytes(stopped)),
         ("verdict-keep-going-stale.reply.json", reply_bytes(allowed)),
-        ("totals-record.json", record_bytes),
+        ("totals-record.json", without_settings(record_bytes)),
     ]
 }
 
-fn check_exact_set(dir: &Path, live: &BTreeMap<&str, Vec<u8>>) {
+/// `live` with the set's own texts, and the checksums of all of it.
+fn with_texts<'a>(
+    dir: &Path,
+    live: &BTreeMap<&'a str, Vec<u8>>,
+) -> (BTreeMap<&'a str, Vec<u8>>, String) {
     let mut files = live.clone();
     for name in ["README.md", "SOURCE.md"] {
         files.insert(name, std::fs::read(dir.join(name)).unwrap());
@@ -104,10 +115,12 @@ fn check_exact_set(dir: &Path, live: &BTreeMap<&str, Vec<u8>>) {
     for (name, bytes) in &files {
         writeln!(hashes, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
     }
+    (files, hashes)
+}
+
+pub(super) fn check_exact_set(dir: &Path, live: &BTreeMap<&str, Vec<u8>>) {
+    let (files, hashes) = with_texts(dir, live);
     for (name, bytes) in &files {
-        if matches!(*name, "README.md" | "SOURCE.md") {
-            continue;
-        }
         assert_eq!(&std::fs::read(dir.join(name)).unwrap(), bytes, "{name}");
     }
     assert_eq!(
@@ -115,6 +128,15 @@ fn check_exact_set(dir: &Path, live: &BTreeMap<&str, Vec<u8>>) {
         hashes.as_bytes(),
         "SHA256SUMS"
     );
+}
+
+pub(super) fn write_exact_set(dir: &Path, output: &Path, live: &BTreeMap<&str, Vec<u8>>) {
+    let (_, hashes) = with_texts(dir, live);
+    std::fs::create_dir_all(output).unwrap();
+    for (name, bytes) in live {
+        std::fs::write(output.join(name), bytes).unwrap();
+    }
+    std::fs::write(output.join("SHA256SUMS"), hashes).unwrap();
 }
 
 fn without_computer_zones(mut reply: Value) -> Value {
@@ -159,7 +181,6 @@ fn budget_fleet_vectors_match_real_dispatch_and_sha256sums() {
         "budget-fleet-v1.2",
         "09d6d0663d96eea8f11f889af01d41b9f06a651905eb5650666abbe6b81be5ab",
     );
-    let export = std::env::var_os("ASTROCYTE_WRITE_FLEET_VECTORS").map(PathBuf::from);
     let mut live: BTreeMap<_, _> = original_scenarios().into_iter().collect();
     check_v1_1_set(&sample_dir("budget-fleet-v1.1"), &live);
     let mut previous = live.clone();
@@ -174,25 +195,5 @@ fn budget_fleet_vectors_match_real_dispatch_and_sha256sums() {
     live.insert("status-shared-zone.reply.json", reply_bytes(shared));
     live.insert("status-zone-mismatch.reply.json", reply_bytes(mismatch));
     live.insert("totals-media-record.json", media_record);
-    if let Some(output) = &export {
-        let dir = sample_dir("budget-fleet-v1.3");
-        std::fs::create_dir_all(output).unwrap();
-        let mut files = live;
-        for name in ["README.md", "SOURCE.md"] {
-            files.insert(name, std::fs::read(dir.join(name)).unwrap());
-        }
-        let mut hashes = String::new();
-        for (name, bytes) in &files {
-            writeln!(hashes, "{:x}  {name}", Sha256::digest(bytes)).unwrap();
-        }
-        for (name, bytes) in &files {
-            if matches!(*name, "README.md" | "SOURCE.md") {
-                continue;
-            }
-            std::fs::write(output.join(name), bytes).unwrap();
-        }
-        std::fs::write(output.join("SHA256SUMS"), hashes.as_bytes()).unwrap();
-        return;
-    }
     check_exact_set(&sample_dir("budget-fleet-v1.3"), &live);
 }

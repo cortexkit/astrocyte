@@ -1,8 +1,10 @@
 use super::*;
 use cortexkit_role_budget::MAX_NANOS;
+use std::path::Path;
 use subc_protocol::MachineId;
 
-mod vectors;
+mod differs;
+pub(in crate::state::budget::tests) mod vectors;
 
 const OWN: &str = "00000000000000000000000000000001";
 const PEER: &str = "00000000000000000000000000000002";

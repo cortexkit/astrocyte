@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use subc_protocol::MachineId;
 
 use super::{admission::wire_amount, BudgetPeriods, SharedState};
-use crate::config::SpendLimits;
+use crate::config::{ComparedLimits, SpendLimits};
 
 mod record;
 mod sync;
@@ -60,6 +60,50 @@ pub(super) struct ComputerStatus {
     written_at_ms: Option<i64>,
     stale: bool,
     limits_match: bool,
+    /// Absent for this computer, and for one whose Spending Tracker is too old
+    /// to publish its settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    differs: Option<Vec<Difference>>,
+}
+
+/// One setting that another computer has differently. The values are the
+/// setting's names, so a reader must expect one that it doesn't know.
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+enum Difference {
+    Limits,
+    AtLimit { here: String, there: String },
+    WhenUnreachable { here: String, there: String },
+    TimeZone { here: String, there: String },
+}
+
+/// What differs between this computer's settings and those in `record`, or
+/// `None` when the record doesn't carry them.
+fn differences(ours: &ComparedLimits, time_zone: &str, record: &Record) -> Option<Vec<Difference>> {
+    let theirs = record.settings.as_ref()?;
+    // A choice counts only where both computers have a limit that it applies to.
+    let choice = |here: &Option<String>, there: &Option<String>| {
+        here.clone()
+            .zip(there.clone())
+            .filter(|(here, there)| here != there)
+    };
+    let mut found = Vec::new();
+    if ours.amounts != theirs.amounts {
+        found.push(Difference::Limits);
+    }
+    if let Some((here, there)) = choice(&ours.at_limit, &theirs.at_limit) {
+        found.push(Difference::AtLimit { here, there });
+    }
+    if let Some((here, there)) = choice(&ours.when_unreachable, &theirs.when_unreachable) {
+        found.push(Difference::WhenUnreachable { here, there });
+    }
+    if record.time_zone != time_zone {
+        found.push(Difference::TimeZone {
+            here: time_zone.into(),
+            there: record.time_zone.clone(),
+        });
+    }
+    Some(found)
 }
 
 impl FleetTotals {
@@ -130,6 +174,7 @@ impl FleetTotals {
         now: i64,
     ) -> impl Iterator<Item = ComputerStatus> + '_ {
         let fingerprint = settings.fingerprint();
+        let compared = settings.compared();
         let stale = move |written_at_ms| is_stale(written_at_ms, now);
         self.own
             .iter()
@@ -146,6 +191,7 @@ impl FleetTotals {
                     written_at_ms,
                     stale: written_at_ms.is_some_and(stale),
                     limits_match: true,
+                    differs: None,
                 }
             })
             .chain(self.remotes.values().map(move |received| {
@@ -159,6 +205,7 @@ impl FleetTotals {
                     stale: stale(record.written_at_ms),
                     limits_match: record.limits_fingerprint == fingerprint
                         && record.time_zone == time_zone,
+                    differs: differences(&compared, time_zone, record),
                 }
             }))
     }

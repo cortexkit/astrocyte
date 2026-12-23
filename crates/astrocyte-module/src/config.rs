@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod spend_limits;
+pub(crate) use spend_limits::ComparedLimits;
 pub(crate) use spend_limits::MAX_LIMIT_USD;
 pub use spend_limits::{AtLimit, LimitAmount, PeriodLimits, SpendLimits, WhenUnreachable};
 pub use spend_limits::{MediaAllowance, MediaRule, MediaRuleKind, MediaRuleMode, MediaRuleScope};
