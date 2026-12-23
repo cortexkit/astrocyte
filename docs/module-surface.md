@@ -173,7 +173,13 @@ prompt. No config, environment or feature switch turns this off: a program that
 could lower the recorded spending could turn such a switch off as well. Test:
 `ledger_confirmation_is_on_in_the_shipped_program`.
 
-Only a `Principal::Direct` caller (a local program) is asked, once for each
+Ledger writes are accepted only from this computer: from a local program
+(`Principal::Direct`) or a module's own route. A route that Connected Devices
+relays for a phone or another computer, and a caller the daemon couldn't
+identify, are refused `not_permitted` before anybody is asked. Test:
+`ledger_confirmation_relayed_and_unidentified_writes_are_refused`.
+
+Only a `Principal::Direct` caller is asked, once for each
 in-flight write. The deployed daemon chooses its OS presence provider.
 Module-route calls and the refresher never prompt; flow routes keep their
 existing `flow_scopes_unsupported` refusal. The prompt says in words what the

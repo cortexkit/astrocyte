@@ -333,6 +333,61 @@ async fn ledger_confirmation_module_write_never_prompts() {
     rig.finish().await;
 }
 
+/// Neither a paired device behind Connected Devices nor a caller the daemon
+/// couldn't identify may change the ledger or a budget, and nobody is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn ledger_confirmation_relayed_and_unidentified_writes_are_refused() {
+    let mut rig = ConfirmationRig::start(true, true).await;
+    let callosum = Principal::Reserved {
+        module_id: "callosum".into(),
+    };
+    let phone = "fed-phone:0123456789abcdef0123456789abcdef";
+    let desktop = "fed-app:fedcba9876543210fedcba9876543210";
+    bind_as(&mut rig.stream, 6, 2, callosum.clone(), phone).await;
+    bind_as(&mut rig.stream, 7, 3, callosum.clone(), desktop).await;
+    bind_as(&mut rig.stream, 8, 4, callosum, "callosum").await;
+    bind_as(&mut rig.stream, 9, 5, Principal::Unverified, "h").await;
+    // A bind without any principal, as a daemon that stamps none would send it.
+    let mut unstamped: Value = serde_json::from_slice(&bind_body(10, 1, None)).unwrap();
+    assert!(unstamped
+        .as_object_mut()
+        .unwrap()
+        .remove("principal")
+        .is_some());
+    send(
+        &mut rig.stream,
+        control_request(6, serde_json::to_vec(&unstamped).unwrap()),
+    )
+    .await;
+    let bound = frame_for(&mut rig.stream, 0, 6).await;
+    assert_eq!(bound.header.ty, FrameType::Response, "route.bind refused");
+    let before = store_snapshot(&rig.state);
+    let mut corr = 20;
+    for channel in 6..=10 {
+        for method in ops::LEDGER_WRITE_OPERATIONS.into_iter().chain([
+            ops::OP_VERDICT,
+            ops::OP_BUDGET_RELEASE,
+            ops::OP_BUDGET_WITHDRAW,
+        ]) {
+            corr += 1;
+            send(
+                &mut rig.stream,
+                request_frame(channel, corr, method, subscription_params("relayed")),
+            )
+            .await;
+            let reply = next_frame(&mut rig.stream).await;
+            assert_eq!(
+                (reply.header.channel, reply.header.corr),
+                (channel, corr),
+                "{method} asked the person or got no answer"
+            );
+            assert_eq!(refusal_code_of(&reply), "not_permitted", "{method}");
+        }
+    }
+    assert_eq!(store_snapshot(&rig.state), before);
+    rig.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ledger_confirmation_direct_read_never_prompts() {
     let mut rig = ConfirmationRig::start(true, true).await;

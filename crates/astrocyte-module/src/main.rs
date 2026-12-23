@@ -885,7 +885,9 @@ impl ModuleHandler for AstrocyteHandler {
         {
             return refused;
         }
-        if let Some(refused) = refuse_budget_principal(&request.method, route.principal.as_ref()) {
+        if let Some(refused) = refuse_budget_principal(&request.method, route.principal.as_ref())
+            .or_else(|| refuse_ledger_writer(&request.method, route.principal.as_ref()))
+        {
             return refused;
         }
         if request.method == ops::OP_CHARGE_BASIS_COMPARE
@@ -899,7 +901,7 @@ impl ModuleHandler for AstrocyteHandler {
         if ops::is_spend_limits_read(&request.method)
             && route.flow.is_none()
             && !route.may_read_feed
-            && !matches!(&route.principal, Some(Principal::Reserved { module_id }) if module_id != "callosum")
+            && !is_module_itself(route.principal.as_ref())
         {
             return refusal(
                 "not_permitted",
@@ -1500,13 +1502,35 @@ fn refuse_unsupported_flow_operation(method: &str, flow: Option<&str>) -> Option
 }
 
 fn refuse_budget_principal(method: &str, principal: Option<&Principal>) -> Option<HandlerOutcome> {
-    (ops::is_budget_operation(method) && !matches!(principal, Some(Principal::Reserved { .. })))
-        .then(|| {
-            refusal(
-                cortexkit_role_budget::NOT_PERMITTED,
-                "Budget operations require a reserved module principal".into(),
-            )
-        })
+    (ops::is_budget_operation(method) && !is_module_itself(principal)).then(|| {
+        refusal(
+            cortexkit_role_budget::NOT_PERMITTED,
+            "Budget operations require a reserved module principal".into(),
+        )
+    })
+}
+
+/// Whether a module of this computer makes the call on its own account.
+/// Connected Devices never does: it relays calls of phones and other computers
+/// under its own principal.
+fn is_module_itself(principal: Option<&Principal>) -> bool {
+    matches!(principal, Some(Principal::Reserved { module_id }) if module_id != "callosum")
+}
+
+/// Ledger writes come from this computer: from a module, or from a program
+/// whose write the person confirms. The manifest offers no write to paired
+/// devices, but the ledger doesn't rely on the relay to keep to that. A caller
+/// the daemon couldn't identify is refused, too, because nobody would be asked.
+fn refuse_ledger_writer(method: &str, principal: Option<&Principal>) -> Option<HandlerOutcome> {
+    (ops::LEDGER_WRITE_OPERATIONS.contains(&method)
+        && !is_module_itself(principal)
+        && !matches!(principal, Some(Principal::Direct)))
+    .then(|| {
+        refusal(
+            "not_permitted",
+            "Ledger writes are accepted only from programs and modules of this computer".into(),
+        )
+    })
 }
 
 /// The manifest is the public operation authority. Its operation entries and
