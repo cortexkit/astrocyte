@@ -22,6 +22,7 @@ mod fleet;
 mod media;
 mod mirror;
 mod status;
+mod unknown_payer;
 pub use mirror::BudgetLedger;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
@@ -142,6 +143,7 @@ pub(super) struct BudgetState {
     card_gates: cards::Gates,
     status_watch: status::StatusWatch,
     allowance_catalog: RwLock<allowance::CatalogUnits>,
+    unknown_payers: Mutex<Option<unknown_payer::Counts>>,
     signal: Mutex<Signal>,
     ready: Condvar,
     /// The spend inputs kept between passes. Only a pass takes this lock, and it
@@ -164,6 +166,7 @@ impl BudgetState {
             card_gates: cards::Gates::default(),
             status_watch: status::StatusWatch::default(),
             allowance_catalog: RwLock::default(),
+            unknown_payers: Mutex::default(),
             signal: Mutex::default(),
             ready: Condvar::new(),
             hours: Mutex::default(),
@@ -624,6 +627,7 @@ impl<'a> BudgetWorker<'a> {
         let mut reconcile_at = Instant::now() + interval;
         let mut hourly_at = Instant::now();
         let mut flush_at = hourly_at;
+        let mut unknown_payers_at = hourly_at;
         while let Some(pending) = state
             .0
             .budget
@@ -641,6 +645,7 @@ impl<'a> BudgetWorker<'a> {
                 if let Err(error) = state.flush_budget_mirror() {
                     tracing::warn!(%error, "could not flush the budget ledger");
                 }
+                state.count_unknown_payers_when_due(now_ms(), &mut unknown_payers_at);
                 state.sample_budget_watch(now_ms());
                 flush_at = Instant::now() + MIRROR_INTERVAL;
             }

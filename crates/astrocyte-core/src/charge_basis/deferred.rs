@@ -3,7 +3,7 @@
 
 use rusqlite::{params, Connection, Transaction};
 
-use super::{decide_call, CallFacts, ChargeBasisFacts, VaultBasis};
+use super::{decide_call, vault_plan_key, CallFacts, ChargeBasisFacts, VaultBasis};
 use crate::fact::ChargeBasis;
 use crate::ingest::stored_value_error;
 
@@ -34,7 +34,6 @@ impl DeferredCall {
         facts: &ChargeBasisFacts,
     ) -> rusqlite::Result<ChargeBasis> {
         let decided = decide_call(
-            conn,
             &CallFacts {
                 provider: self.provider.as_deref(),
                 credential: self.credential.as_deref(),
@@ -44,6 +43,7 @@ impl DeferredCall {
             },
             vault,
             self.catalog_judges.then_some(facts),
+            |credential, provider, at_ms| vault_plan_key(conn, credential, provider, at_ms),
         )?;
         Ok(decided.map_or(self.producer_basis, |(basis, _)| basis))
     }

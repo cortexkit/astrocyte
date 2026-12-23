@@ -1,10 +1,14 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{atomic::Ordering, Arc},
+};
 
 use astrocyte_core::{
     charge_basis::{
-        credential_sign_in_method, paying_credential, vault_sign_in_method, DecisionInputs,
-        Deferral, DeferralCause, VaultAnswer,
+        credential_sign_in_method, decide_next_call, paying_credential, vault_sign_in_method,
+        ChargeBasisFacts, DecisionInputs, Deferral, DeferralCause, KeyUse, VaultAnswer, VaultBasis,
     },
+    fact::ChargeBasis,
     ingest::{
         record_event_with_facts_in_tx, DeliveryPath, EventRecordOutcome, EventRecordRequest,
         IngestError,
@@ -22,7 +26,45 @@ struct SignInMethod<'a> {
     catalog_judges: bool,
 }
 
+impl<'a> SignInMethod<'a> {
+    /// Only a vault credential id names a sign-in method the catalog can
+    /// judge. For any other paying value, such as a sign-in plugin's own
+    /// selection, the producer's basis stands unless the vault answers for
+    /// that exact value.
+    fn of(credential: &'a str) -> Option<Self> {
+        credential_sign_in_method(credential).map(|name| Self {
+            name,
+            catalog_judges: vault_sign_in_method(credential).is_some(),
+        })
+    }
+}
+
+/// What decides the charge basis of one call, read from memory.
+struct Judgement<'a> {
+    method: &'a str,
+    vault: Option<VaultBasis>,
+    facts: Option<Arc<ChargeBasisFacts>>,
+    deferral: Option<Deferral>,
+}
+
+impl Judgement<'_> {
+    fn inputs(&self) -> DecisionInputs<'_> {
+        DecisionInputs {
+            method: self.method,
+            vault: self.vault,
+            facts: self.facts.as_deref(),
+            deferral: self.deferral,
+        }
+    }
+}
+
 impl SharedState {
+    /// Take the answers of a vault listing read since this start.
+    pub(crate) fn apply_vault_listing(&self, answers: BTreeMap<String, VaultAnswer>) {
+        self.replace_vault_answers(answers);
+        self.0.vault_listed.store(true, Ordering::Release);
+    }
+
     pub(crate) fn replace_vault_answers(&self, answers: BTreeMap<String, VaultAnswer>) {
         let mut current = self.0.vault_charge_bases.write().unwrap();
         if *current != answers {
@@ -60,17 +102,7 @@ impl SharedState {
         at: i64,
         delivery: DeliveryPath,
     ) -> Result<EventRecordOutcome, IngestError> {
-        // Only a vault credential id names a sign-in method the catalog can
-        // judge. For any other paying value, such as a sign-in plugin's own
-        // selection, the producer's basis stands unless the vault answers for
-        // that exact value.
-        let catalog_judges = paying_credential(event)
-            .and_then(vault_sign_in_method)
-            .is_some();
-        let method = credential_sign_in_method(event).map(|name| SignInMethod {
-            name,
-            catalog_judges,
-        });
+        let method = paying_credential(event).and_then(SignInMethod::of);
         self.record_decided_call_in_tx(tx, event, at, delivery, None, method)
     }
 
@@ -101,58 +133,87 @@ impl SharedState {
         media: Option<&MediaEvidence>,
         method: Option<SignInMethod<'_>>,
     ) -> Result<EventRecordOutcome, IngestError> {
-        let answer = paying_credential(event).and_then(|id| self.vault_answer(id));
+        let judgement = self.judge(paying_credential(event), event.provider.as_deref(), method);
+        let inputs = judgement.as_ref().map(Judgement::inputs);
+        record_event_with_facts_in_tx(tx, event, at, delivery, media, inputs)
+    }
+
+    /// Whether intake would decide right now that the basis of another call
+    /// through `key` is unknown. It would not if it postponed the decision.
+    ///
+    /// `plan_key` is the plan that the vault's history last named for the key.
+    pub(super) fn next_call_has_unknown_basis(
+        &self,
+        key: &KeyUse,
+        plan_key: Option<&str>,
+        now: i64,
+    ) -> bool {
+        let method = SignInMethod::of(&key.credential);
+        self.judge(Some(&key.credential), key.provider.as_deref(), method)
+            .and_then(|judgement| decide_next_call(key, plan_key, now, judgement.inputs()))
+            == Some(ChargeBasis::Unknown)
+    }
+
+    /// Whether enough has been read to say that nobody knows how a key is paid:
+    /// the vault's answers, and facts from a Model Catalog that is trusted.
+    pub(super) fn can_tell_unknown_payers(&self) -> bool {
+        let vault_known = self.0.vault_listed.load(Ordering::Acquire)
+            || !self.0.vault_charge_bases.read().unwrap().is_empty();
+        vault_known
+            && self.charge_basis_deferral().is_none()
+            && self.charge_basis_cache().snapshot().is_some()
+    }
+
+    /// Gather what decides a call's basis. `None` means that nothing but its
+    /// producer says how it is paid.
+    fn judge<'a>(
+        &self,
+        credential: Option<&'a str>,
+        provider: Option<&str>,
+        method: Option<SignInMethod<'a>>,
+    ) -> Option<Judgement<'a>> {
+        let answer = credential.and_then(|id| self.vault_answer(id));
         // A vault answer decides on its own, so it needs only a method to record.
         let method = method.or_else(|| {
             answer
                 .as_ref()
-                .and_then(|_| credential_sign_in_method(event))
+                .and_then(|_| credential_sign_in_method(credential?))
                 .map(|name| SignInMethod {
                     name,
                     catalog_judges: false,
                 })
-        });
+        })?;
         let vault = answer.as_ref().and_then(VaultAnswer::usable);
         let unusable = self.charge_basis_deferral();
         // A retired answer is replaced by the vault's next listing. Until then
         // the catalog's rules may decide the call, but not the producer. A call
         // that neither the vault nor the catalog would judge has no decision to
         // postpone.
-        let deferral = method.as_ref().and_then(|method| {
-            // The catalog has rules only for named providers. The vault answers
-            // for a credential, whatever the call names.
-            let catalog_judges =
-                method.catalog_judges && event.provider.as_deref().is_some_and(|id| !id.is_empty());
-            let cause = match unusable {
-                // The vault answered in this trust period, before the catalog.
-                Some(DeferralCause::TrustChanged) if vault.is_some() => None,
-                Some(cause) => (catalog_judges || answer.is_some()).then_some(cause),
-                None => {
-                    (answer.is_some() && vault.is_none()).then_some(DeferralCause::TrustChanged)
-                }
-            }?;
-            Some(Deferral {
-                cause,
-                catalog_judges,
-            })
+        // The catalog has rules only for named providers. The vault answers
+        // for a credential, whatever the call names.
+        let catalog_judges = method.catalog_judges && provider.is_some_and(|id| !id.is_empty());
+        let cause = match unusable {
+            // The vault answered in this trust period, before the catalog.
+            Some(DeferralCause::TrustChanged) if vault.is_some() => None,
+            Some(cause) => (catalog_judges || answer.is_some()).then_some(cause),
+            None => (answer.is_some() && vault.is_none()).then_some(DeferralCause::TrustChanged),
+        };
+        let deferral = cause.map(|cause| Deferral {
+            cause,
+            catalog_judges,
         });
         // Without catalog facts, the decision keeps the producer's basis.
-        let snapshot = method
-            .as_ref()
-            .filter(|method| {
-                method.catalog_judges
-                    && vault.is_none()
-                    && unusable.is_none()
-                    && event.provider.is_some()
-            })
-            .and_then(|_| self.charge_basis_cache().snapshot());
-        let inputs = method.map(|method| DecisionInputs {
+        let facts =
+            (method.catalog_judges && vault.is_none() && unusable.is_none() && provider.is_some())
+                .then(|| self.charge_basis_cache().snapshot())
+                .flatten()
+                .map(|(_, facts)| facts);
+        Some(Judgement {
             method: method.name,
             vault,
-            facts: snapshot.as_ref().map(|(_, facts)| facts.as_ref()),
+            facts,
             deferral,
-        });
-        record_event_with_facts_in_tx(tx, event, at, delivery, media, inputs)
+        })
     }
 
     /// The vault's last answer for a credential.

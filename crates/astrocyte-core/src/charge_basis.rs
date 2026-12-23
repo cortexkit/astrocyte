@@ -1,6 +1,7 @@
 //! Dated charge-basis facts for intake, independent of the pricing catalog.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 
 use fusiform_protocol::{ChargeAuthMethod, PlanPricesResponse};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -12,10 +13,12 @@ use crate::ingest::EventRecordRequest;
 mod cache;
 mod comparison;
 mod deferred;
+mod unknown_keys;
 pub(crate) use cache::retire_vault_answers_in_tx;
 pub use cache::{load_vault_answers, replace_vault_answers};
 pub use comparison::{compare, CompareRequest, CompareRow};
 pub use deferred::{deferred_calls, deferred_count, resolve_deferred_in_tx, DeferredCall};
+pub use unknown_keys::{count_unknown_calls, unknown_key_uses, KeyUse};
 
 #[cfg(test)]
 mod tests;
@@ -165,7 +168,7 @@ pub fn decide<'a>(
 /// vault plan reconciler reads it. A hand-recorded plan is not consulted. It can
 /// take precedence for plan fees, but its name is the operator's own text, not
 /// a Model Catalog tier, so it cannot select a catalog fact.
-fn vault_plan_key(
+pub fn vault_plan_key(
     conn: &Connection,
     credential: &str,
     provider: &str,
@@ -212,10 +215,10 @@ pub fn vault_sign_in_method(credential: &str) -> Option<&str> {
     (VAULT_SIGN_IN_METHODS.contains(&method) && !provider.is_empty()).then_some(method)
 }
 
-/// The text before the paying credential's first `:`, which a decision
-/// records as its sign-in method whatever form the credential has.
-pub fn credential_sign_in_method(event: &EventRecordRequest) -> Option<&str> {
-    paying_credential(event)?
+/// The text before a credential's first `:`, which a decision records as its
+/// sign-in method whatever form the credential has.
+pub fn credential_sign_in_method(credential: &str) -> Option<&str> {
+    credential
         .split(':')
         .next()
         .filter(|method| !method.is_empty())
@@ -350,13 +353,7 @@ pub(crate) fn decide_event<'a>(
     event: &EventRecordRequest,
     inputs: DecisionInputs<'a>,
 ) -> rusqlite::Result<Option<EventDecision<'a>>> {
-    let DecisionInputs {
-        method,
-        vault,
-        facts,
-        deferral,
-    } = inputs;
-    if method.is_empty() {
+    if inputs.method.is_empty() {
         return Ok(None);
     }
     let call = CallFacts {
@@ -364,17 +361,64 @@ pub(crate) fn decide_event<'a>(
         credential: paying_credential(event),
         occurred_at_ms: event.occurred_at_ms,
         producer_basis: event.charge_basis,
-        method,
+        method: inputs.method,
     };
+    decide_or_defer(&call, inputs, |credential, provider, at_ms| {
+        vault_plan_key(tx, credential, provider, at_ms)
+    })
+}
+
+/// The basis intake would record at `at_ms` for another call through a key
+/// whose calls so far have an unknown basis, or `None` while it would postpone
+/// the decision. The producer is taken to report an unknown basis again.
+///
+/// `plan_key` is what [`vault_plan_key`] last said. Taking it as a value lets
+/// the caller decide without reading the store.
+pub fn decide_next_call(
+    key: &KeyUse,
+    plan_key: Option<&str>,
+    at_ms: i64,
+    inputs: DecisionInputs<'_>,
+) -> Option<ChargeBasis> {
+    let call = CallFacts {
+        provider: key.provider.as_deref(),
+        credential: Some(&key.credential),
+        occurred_at_ms: Some(at_ms),
+        producer_basis: ChargeBasis::Unknown,
+        method: inputs.method,
+    };
+    let Ok(decision) = decide_or_defer(&call, inputs, |_, _, _| {
+        Ok::<_, Infallible>(plan_key.map(str::to_owned))
+    });
+    match decision {
+        Some(decision) if decision.deferral.is_some() => None,
+        Some(decision) => Some(decision.basis),
+        None => Some(call.producer_basis),
+    }
+}
+
+/// Decide a call, or postpone the decision when `inputs` say that it must wait
+/// for the Model Catalog.
+fn decide_or_defer<'a, E>(
+    call: &CallFacts<'_>,
+    inputs: DecisionInputs<'a>,
+    plan_key: impl FnOnce(&str, &str, i64) -> Result<Option<String>, E>,
+) -> Result<Option<EventDecision<'a>>, E> {
+    let DecisionInputs {
+        method,
+        vault,
+        facts,
+        deferral,
+    } = inputs;
     let decided = match deferral {
-        None => decide_call(tx, &call, vault, facts)?,
+        None => decide_call(call, vault, facts, plan_key)?,
         // The vault derives its other answers from the catalog.
         Some(_) if vault.is_some_and(|vault| vault.source == Some(VaultBasisSource::Override)) => {
-            decide_call(tx, &call, vault, None)?
+            decide_call(call, vault, None, plan_key)?
         }
         Some(deferral) => {
             let known = match facts {
-                Some(_) => decide_call(tx, &call, None, facts)?
+                Some(_) => decide_call(call, None, facts, plan_key)?
                     .filter(|(basis, _)| *basis != ChargeBasis::Unknown),
                 None => None,
             };
@@ -390,13 +434,15 @@ pub(crate) fn decide_event<'a>(
 }
 
 /// Decide one call from the vault's answer, then the catalog's rules. `None`
-/// means that nothing judges it and the producer's basis stands.
-fn decide_call(
-    conn: &Connection,
+/// means that nothing judges it and the producer's basis stands. `plan_key`
+/// finds the plan of a credential and provider at a time, as
+/// [`vault_plan_key`] does.
+fn decide_call<E>(
     call: &CallFacts<'_>,
     vault: Option<VaultBasis>,
     facts: Option<&ChargeBasisFacts>,
-) -> rusqlite::Result<Option<(ChargeBasis, String)>> {
+    plan_key: impl FnOnce(&str, &str, i64) -> Result<Option<String>, E>,
+) -> Result<Option<(ChargeBasis, String)>, E> {
     if let Some(vault) = vault {
         let source = match vault.source {
             Some(VaultBasisSource::Override) => "vault:override",
@@ -416,7 +462,7 @@ fn decide_call(
     }
     let plan_key = match (call.occurred_at_ms, call.credential) {
         // Use the time the call occurred, with no fallback for an undated event.
-        (Some(at), Some(credential)) => vault_plan_key(conn, credential, provider, at)?,
+        (Some(at), Some(credential)) => plan_key(credential, provider, at)?,
         _ => None,
     };
     let plan = plan_key.as_deref().and_then(|key| {

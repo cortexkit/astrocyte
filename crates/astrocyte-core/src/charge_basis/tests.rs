@@ -142,9 +142,12 @@ fn charge_basis_prefers_the_resolved_credential_for_sign_in_method() {
         "auth_selection":"gateway:anthropic:route",
     }))
     .unwrap();
-    assert_eq!(credential_sign_in_method(&event), Some("gateway"));
+    fn method(event: &crate::ingest::EventRecordRequest) -> Option<&str> {
+        paying_credential(event).and_then(credential_sign_in_method)
+    }
+    assert_eq!(method(&event), Some("gateway"));
     event.resolved_credential = Some("oauth:anthropic:login".into());
-    assert_eq!(credential_sign_in_method(&event), Some("oauth"));
+    assert_eq!(method(&event), Some("oauth"));
 }
 
 #[test]

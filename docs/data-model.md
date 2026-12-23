@@ -595,6 +595,10 @@ then groups decisions from both sets together.
 | `subscription_included` | Covered by a subscription plan | `covered` at zero when a plan is in force at the event's instant; else `unpriced` with `no_subscription_in_force`. |
 | `unknown` | No basis was established | `unpriced` with `charge_basis_unknown` |
 
+Calls with the basis `unknown` count toward no spend limit, so
+`spend.limits.status` lists the API keys behind them as
+[`unknown_payer`](module-surface.md#status-events-and-watch).
+
 ### Catalog trust
 
 The Model Catalog withdraws its trust when a signing key is compromised. Its

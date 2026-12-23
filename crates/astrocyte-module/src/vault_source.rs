@@ -618,7 +618,7 @@ impl Stage {
                     let result = self
                         .append_snapshot(state, &mut listing)
                         .and_then(|changes| {
-                            state.replace_vault_answers(listing.charge_bases);
+                            state.apply_vault_listing(listing.charge_bases);
                             state.catalog_trust().note_vault_listed(listing.trust_epoch);
                             self.invalid_plan_tier_since = listing.invalid_plan_tier_since;
                             self.vault_tiers = listing
@@ -630,6 +630,7 @@ impl Stage {
                                 })
                                 .collect();
                             self.available = true;
+                            state.refresh_unknown_payer_plans(now)?;
                             self.process(state, source, now, changes)?;
                             self.publish(state);
                             Ok(())

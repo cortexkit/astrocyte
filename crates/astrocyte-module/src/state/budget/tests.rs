@@ -22,6 +22,7 @@ mod kept_hours;
 mod long_prompts;
 mod media_rules;
 mod mirror;
+mod unknown_payer;
 mod verdict;
 
 #[test]

@@ -2260,7 +2260,8 @@ in `stop` mode.
   use), `at_limit` (`refuse` or `card`), `when_unreachable` (`keep_going` or
   `stop`), `synced_at_ms`, `computers`, `overall`, `alfonso_default`, `alfonso`,
    `project`, `sign_in`, `media`, `unresolved_unmatched_metered_calls`, `mirror_lag_ms`
-   and, only when it is above zero, `unknown_cost_requests`.
+   and, only when they have something to say, `unknown_cost_requests` and
+   `unknown_payer`.
    `unknown_cost_requests` counts one per hold on this computer that expired this
    calendar month with an unknown-cost placement or step and still has an unknown
    cost. A hold counts from expiry until its reported metered usage is priced,
@@ -2274,6 +2275,8 @@ in `stop` mode.
    does not count when its stated quantity is exactly zero, because nothing at any
    rate is nothing. One without a stated quantity counts, and so does one that no
    pricing pass has examined yet. A hold uses the same test for its matched calls.
+   `unknown_payer` lists API keys whose calls cost nothing here and count toward no
+   limit, because nobody has said how the key is paid. Its rules follow this list.
    `media` is always present: it lists the rules, each as the media verdict's `rule`
    plus its settings `rule_id`, and is `[]` when no rules are configured. Allowance rows also include `priced_nanos`,
     `held_nanos`, `estimated_nanos` and `reached` for the fleet, and `by_computer`
@@ -2362,10 +2365,43 @@ in `stop` mode.
   without advancing `events_cursor`, which only tracks committed events.
   Re-read status and page events from the last cursor the client has read.
 
+`unknown_payer` in `spend.limits.status` is an array of `{credential_id,
+calls_this_month}`, for example `[{"credential_id": "apikey:nano-gpt",
+"calls_this_month": 412}]`. It is absent when there is nothing to list, never
+empty or null.
+
+- **Which keys.** A key is listed while a new call through it would be recorded
+  with the [basis `unknown`](data-model.md#charge-basis): neither the Vault nor the
+  Model Catalog says how it is paid. The catalog is asked about the provider that
+  the key's calls named, so a key used with several providers counts only the
+  calls to those whose payer is unknown. Only Vault ids of the form
+  `<method>:<provider>[:<label>]` with the method `apikey` or `gateway` are
+  listed, including keys that have since left the Vault. Other sign-ins are never
+  listed, because a plan covers them and only its name can be unknown.
+- **When it says nothing.** The member is absent until the Vault has been read
+  since the start or an earlier run has saved its answers. It is also absent while
+  no catalog facts are loaded or the catalog's
+  [trust](data-model.md#catalog-trust) is withdrawn or can't be checked. So its
+  absence doesn't prove that every payer is known.
+- **What is counted.** `calls_this_month` counts this computer's calls with the
+  basis `unknown` and that key as `auth_selection`, in the same month as the month
+  limits. A key without such a call this month isn't listed. The list is sorted by
+  calls, most first, then by id, and ends after 20 keys.
+- **How far it lags.** Every reply checks again whether each key's payer is still
+  unknown, so a key leaves with the first reply after the Vault or the catalog
+  answers. The counts come from the hourly summaries, are taken in the background
+  at most every five minutes, and can lag. Hours still being rebuilt can be missing
+  until the next count. After a month starts or `time_zone` changes, the member is
+  absent until the next count. Summaries cover whole UTC hours, so in a time zone
+  with a half-hour offset the hours that the month's start and end split are left
+  out.
+
 Synthetic frame bodies for these operations and the pushed report are in
 `crates/astrocyte-module/test-vectors/budget-owner-v1.5/`. Current fleet status
 and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1.3/`.
 Media card and status examples are in `crates/astrocyte-module/test-vectors/budget-media-v1.7/`.
+Status examples with `unknown_payer` are in
+`crates/astrocyte-module/test-vectors/budget-unknown-payer-v1/`.
 
 ## 5. Calls astrocyte makes
 

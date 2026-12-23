@@ -10,6 +10,7 @@ use subc_protocol::MachineId;
 use tokio::sync::watch;
 
 use super::fleet::{configured_scopes, ComputerStatus, FleetTotals, LocalSpend, Spend, WideSpend};
+use super::unknown_payer::{MonthPayers, UnknownPayer};
 use super::{admission::wire_amount, now_ms, BudgetLedger, BudgetPeriods, Published, SharedState};
 use crate::config::{AtLimit, PeriodLimits, SpendLimits, WhenUnreachable};
 
@@ -53,6 +54,10 @@ pub(super) struct StatusBody {
     /// Left out at zero, so replies without such requests are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     unknown_cost_requests: Option<NonZeroUsize>,
+    /// Left out when empty, which also covers the time before anything can be
+    /// said about a key's payer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unknown_payer: Vec<UnknownPayer>,
     mirror_lag_ms: i64,
 }
 
@@ -273,6 +278,7 @@ impl SharedState {
     }
 
     fn refresh_budget_status(&self, now: i64) -> Result<(u64, Arc<StatusBody>), String> {
+        let unknown_payers = self.unknown_payers(now);
         // Use the same lock order as verdicts. The status uses the last reconciled
         // prices, but a grant or expiry can change reservations between reconciliations.
         let desired = self
@@ -285,7 +291,7 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let status = published.status(&desired.config.spend_limits, now)?;
+        let status = published.status(&desired.config.spend_limits, unknown_payers, now)?;
         let sender = &budget.status_watch.0;
         let previous = *sender.borrow();
         let events_cursor = published.ledger.newest_committed_cursor();
@@ -310,7 +316,12 @@ impl SharedState {
 }
 
 impl Published {
-    fn status(&self, settings: &SpendLimits, now: i64) -> Result<StatusBody, String> {
+    fn status(
+        &self,
+        settings: &SpendLimits,
+        unknown_payers: Option<MonthPayers>,
+        now: i64,
+    ) -> Result<StatusBody, String> {
         let time_zone = self.zone.zone().name();
         let periods = BudgetPeriods::at(now, self.zone.zone())
             .ok_or("could not resolve spend limit periods")?;
@@ -369,6 +380,12 @@ impl Published {
                 periods.month,
                 now,
             )),
+            // A count from before a new month or another time zone says nothing
+            // about the month shown here.
+            unknown_payer: unknown_payers
+                .filter(|counted| counted.month == periods.month)
+                .map(|counted| counted.payers)
+                .unwrap_or_default(),
             mirror_lag_ms: self.ledger.mirror_lag_ms(now),
         };
         for key in scopes {

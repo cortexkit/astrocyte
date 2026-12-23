@@ -69,6 +69,9 @@ struct Inner {
     charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache,
     catalog_trust: Arc<crate::catalog_trust::Gate>,
     vault_charge_bases: RwLock<BTreeMap<String, VaultAnswer>>,
+    /// Whether the vault has answered a listing since this start. Until then
+    /// `vault_charge_bases` holds the answers saved before the start.
+    vault_listed: std::sync::atomic::AtomicBool,
     producer_degraded: RwLock<BTreeMap<String, String>>,
     set_aside_watch: crate::set_aside_watch::SetAsideWatch,
     projection: RwLock<ProjectionSnapshot>,
@@ -391,6 +394,7 @@ impl SharedState {
             charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache::default(),
             catalog_trust: Arc::default(),
             vault_charge_bases: RwLock::default(),
+            vault_listed: std::sync::atomic::AtomicBool::new(false),
             producer_degraded: RwLock::new(BTreeMap::new()),
             set_aside_watch: crate::set_aside_watch::SetAsideWatch::default(),
             projection_degraded: RwLock::new(None),
