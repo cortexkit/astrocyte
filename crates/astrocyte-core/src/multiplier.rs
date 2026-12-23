@@ -1179,6 +1179,7 @@ fn for_events(
                 tokens: EventTokens {
                     producer: row.get(1)?,
                     provider: row.get(2)?,
+                    occurred_at_ms: row.get(9)?,
                     model: row.get(3)?,
                     mode: row.get(13)?,
                     broca_attempt: row.get(12)?,
@@ -2335,6 +2336,36 @@ mod tests {
         assert_eq!(observation.tokens_outside_quota_coverage, 22);
     }
 
+    #[test]
+    fn xai_reasoning_counts_once_in_the_multiplier() {
+        let from = crate::pricing::XAI_OUTPUT_INCLUDES_REASONING_FROM_MS;
+        for (at, output) in [(from - 1, 42), (from, 2)] {
+            let conn = conn();
+            event(
+                &conn,
+                "grok",
+                "broca",
+                "xai",
+                "m",
+                "subscription_included",
+                at,
+                &[
+                    ("output", "usage.output_tokens", 42),
+                    ("reasoning", "usage.reasoning", 40),
+                ],
+            );
+            let range = (from - 10, from + 10);
+            let observation = measured_usage(
+                &test_calls(&conn, range.0, range.1),
+                range,
+                &rates_for(&[("xai", "m")], 1_000_000, None),
+            )
+            .unwrap();
+            assert_eq!(observation.tokens.output, output, "at {at}");
+            assert_eq!(observation.tokens.reasoning, 40, "at {at}");
+        }
+    }
+
     fn assert_failed_day(conn: &Connection, reason: Option<String>) {
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM multiplier_observation", [], |row| {
@@ -2793,6 +2824,7 @@ mod tests {
             let event = EventTokens {
                 producer: "claude-code".into(),
                 provider: "anthropic".into(),
+                occurred_at_ms: None,
                 model: Some("m".into()),
                 mode: mode.map(str::to_owned),
                 broca_attempt: false,
@@ -3078,6 +3110,7 @@ mod tests {
         let event = EventTokens {
             producer: "claude-code".into(),
             provider: "openai".into(),
+            occurred_at_ms: None,
             model: Some("m".into()),
             mode: mode.map(str::to_string),
             broca_attempt: false,
@@ -3124,6 +3157,7 @@ mod tests {
         let event = EventTokens {
             producer: "claude-code".into(),
             provider: "openai".into(),
+            occurred_at_ms: None,
             model: Some("m".into()),
             mode: None,
             broca_attempt: false,

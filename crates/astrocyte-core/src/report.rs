@@ -892,14 +892,15 @@ pub(crate) fn reported_quantity_sql() -> String {
     format!(
         "CASE WHEN m.role='output' AND m.unit='token' AND m.quantity_exponent=0
              AND m.source='{}' AND EXISTS (SELECT 1 FROM usage_event e WHERE e.event_key=m.event_key
-                 AND e.producer='broca' AND e.provider IS NOT '{}')
+                 AND e.producer='broca' AND (e.provider IS NOT '{}' OR e.occurred_at_ms>={}))
          THEN (SELECT CASE WHEN r.quantity_units>m.quantity_units THEN NULL
                            ELSE m.quantity_units-COALESCE(r.quantity_units,0) END
                FROM (SELECT 1) seed LEFT JOIN measurement r ON r.event_key=m.event_key
                  AND r.role='reasoning' AND r.unit='token' AND r.quantity_exponent=0)
          ELSE m.quantity_units END",
         crate::ingest::INCLUSIVE_OUTPUT_SOURCE,
-        crate::pricing::OUTPUT_EXCLUSIVE_BEFORE_FIX_PROVIDER
+        crate::pricing::OUTPUT_EXCLUSIVE_BEFORE_FIX_PROVIDER,
+        crate::pricing::XAI_OUTPUT_INCLUDES_REASONING_FROM_MS
     )
 }
 

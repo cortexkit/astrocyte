@@ -132,6 +132,7 @@ fn reasoning_billed_as_history_controls_list_value_and_multiplier_at_call_time()
     let call = EventTokens {
         producer: "opencode".into(),
         provider: "openai".into(),
+        occurred_at_ms: None,
         model: Some(model.into()),
         mode: None,
         broca_attempt: false,
@@ -226,6 +227,7 @@ fn reasoning_billed_as_valuation(
     let call = EventTokens {
         producer: "opencode".into(),
         provider: "openai".into(),
+        occurred_at_ms: None,
         model: Some("gpt-6.1-sol".into()),
         mode: mode.map(str::to_owned),
         broca_attempt: false,
@@ -382,6 +384,7 @@ fn reasoning_billed_as_kimi_uses_the_dated_quota_donor_but_opencode_does_not() {
         let call = EventTokens {
             producer: "opencode".into(),
             provider: provider.into(),
+            occurred_at_ms: None,
             model: Some(model.into()),
             mode: None,
             broca_attempt: false,

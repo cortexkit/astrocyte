@@ -2,6 +2,7 @@ fn shared_event(measurements: &[(&str, &str, i64)]) -> EventTokens {
     EventTokens {
         producer: "codex".into(),
         provider: "openai".into(),
+        occurred_at_ms: None,
         model: Some("m".into()),
         mode: None,
         broca_attempt: false,
@@ -17,6 +18,22 @@ fn shared_event(measurements: &[(&str, &str, i64)]) -> EventTokens {
                 )
             })
             .collect(),
+    }
+}
+
+/// List value follows the rule of the ledger. A call without a time is one of
+/// BROCA's first.
+#[test]
+fn early_xai_output_is_valued_as_stored() {
+    let from = crate::pricing::XAI_OUTPUT_INCLUDES_REASONING_FROM_MS;
+    for (occurred_at_ms, removed) in [(None, 0), (Some(from - 1), 0), (Some(from), 40)] {
+        let mut event = shared_event(&[("output", "token", 42), ("reasoning", "token", 40)]);
+        event.producer = "broca".into();
+        event.provider = "xai".into();
+        event.occurred_at_ms = occurred_at_ms;
+        event.roles[0].2 = crate::ingest::INCLUSIVE_OUTPUT_SOURCE.into();
+        let value = crate::valuation::value_event(None, &event).unwrap();
+        assert_eq!(value.inclusive_output_adjustment, removed, "{occurred_at_ms:?}");
     }
 }
 

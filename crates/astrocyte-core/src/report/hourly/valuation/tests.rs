@@ -1708,6 +1708,58 @@ fn valuation_randomized_cells_equal_per_call_ledger_and_split_recorded_spend() {
     }
 }
 
+/// The report values a call by when it happened: an early xAI output is all
+/// output, and a later one repeats the reasoning.
+#[test]
+fn xai_reasoning_counts_once_in_list_value() {
+    let from = crate::pricing::XAI_OUTPUT_INCLUDES_REASONING_FROM_MS;
+    for (occurred_at_ms, nanos) in [(from - 1, 42 + 40), (from, 42)] {
+        let mut conn = conn();
+        let output = json!([{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"priced","units":1_000_000,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]);
+        let history = serde_json::from_value(json!({
+            "source":"test","provider_id":"xai","model_id":"grok","fact_prefix":"rate.","eras":[],
+            "served_by_key":{
+                "rate.output":output,
+                "rate.reasoning":[{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"billed_as","key":"rate.output"}}]
+            }
+        }))
+        .unwrap();
+        publish(&conn, &fetched(history, "xai", "grok", None).unwrap(), 1).unwrap();
+        let request = serde_json::from_value(json!({
+            "producer":"broca","producer_ref":"grok","provider":"xai","model":"grok",
+            "occurred_at_ms":occurred_at_ms,"charge_basis":"subscription_included",
+            "measurements":[
+                {"role":"output","unit":"token","kind":"billed","source":"usage.output_tokens","quantity_units":42,"quantity_exponent":0},
+                {"role":"reasoning","unit":"token","kind":"billed","source":"usage.reasoning_tokens","quantity_units":40,"quantity_exponent":0}
+            ]
+        }))
+        .unwrap();
+        ingest::record_event(&mut conn, &request, 1).unwrap();
+        let day = occurred_at_ms - occurred_at_ms % fees::DAY_MS;
+        let request = ReportRequest {
+            from_ms: Some(day),
+            to_ms: Some(day + fees::DAY_MS),
+            grain: "day".into(),
+            timezone: "UTC".into(),
+            ..ReportRequest::default()
+        };
+        for built in [false, true] {
+            if built {
+                summaries(&mut conn);
+                drain(&mut conn);
+            }
+            let row = spend_report(&conn, &request, day + 2 * fees::DAY_MS)
+                .unwrap()
+                .rows
+                .remove(0);
+            assert_eq!(
+                row.valuation.list_value.nanos, nanos,
+                "at {occurred_at_ms}, built={built}"
+            );
+        }
+    }
+}
+
 #[test]
 fn valuation_event_error_discards_partial_value_without_stopping_hour() {
     let mut conn = conn();

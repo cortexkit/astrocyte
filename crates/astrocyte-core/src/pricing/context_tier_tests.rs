@@ -332,6 +332,7 @@ fn list_value(
     let event = EventTokens {
         producer: call.producer.clone(),
         provider,
+        occurred_at_ms: None,
         model: Some(model),
         mode: call.step_detail.requested_mode.clone(),
         broca_attempt: false,

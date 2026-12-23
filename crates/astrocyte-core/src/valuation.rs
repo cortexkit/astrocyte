@@ -42,6 +42,8 @@ pub type MeasuredRole = (String, String, String, Option<i64>, Option<i32>);
 pub struct EventTokens {
     pub producer: String,
     pub provider: String,
+    /// When the call happened. Early xAI calls count reasoning differently.
+    pub occurred_at_ms: Option<i64>,
     pub model: Option<String>,
     /// The effective catalog mode, including `standard` for requested-only
     /// discounts. `None` means no mode was recorded.
@@ -234,6 +236,7 @@ pub(crate) fn event_quantities<'a>(
         match effective_output(
             &event.producer,
             Some(&event.provider),
+            event.occurred_at_ms,
             source,
             output,
             reasoning,

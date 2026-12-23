@@ -257,6 +257,7 @@ fn reduce_both(
             provider: key.0[Grouping::Provider as usize]
                 .clone()
                 .unwrap_or_default(),
+            occurred_at_ms: event.occurred_at_ms,
             model: key.0[Grouping::Model as usize].clone(),
             mode,
             broca_attempt,

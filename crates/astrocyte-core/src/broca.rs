@@ -458,8 +458,8 @@ pub fn record_attempt_with_in_tx<'a>(
 }
 
 mod segment_check;
-pub use segment_check::check_segments_in_tx;
 pub(crate) use segment_check::segment_usage_mismatches;
+pub use segment_check::{check_segments_in_tx, SegmentChecks};
 
 #[cfg(test)]
 mod tests {
@@ -574,7 +574,9 @@ mod tests {
             };
             record_segment_in_tx(&tx, &segment, 1).unwrap();
         }
-        assert_eq!(check_segments_in_tx(&tx, 3_600_002).unwrap(), 2);
+        let checks = check_segments_in_tx(&tx, 3_600_002).unwrap();
+        assert_eq!((checks.checked, checks.newly_differing), (2, 2));
+        assert_eq!(checks.example.as_deref(), Some("still-different"));
         tx.commit().unwrap();
         assert_eq!(segment_usage_mismatches(&conn).unwrap(), 2);
 
@@ -588,7 +590,14 @@ mod tests {
         tx.commit().unwrap();
 
         let tx = conn.transaction().unwrap();
-        check_segments_in_tx(&tx, 3_600_004).unwrap();
+        // One agrees now, and the other one was reported before.
+        assert_eq!(
+            check_segments_in_tx(&tx, 3_600_004).unwrap(),
+            SegmentChecks {
+                checked: 2,
+                ..Default::default()
+            }
+        );
         tx.commit().unwrap();
         assert_eq!(segment_usage_mismatches(&conn).unwrap(), 1);
         assert_eq!(

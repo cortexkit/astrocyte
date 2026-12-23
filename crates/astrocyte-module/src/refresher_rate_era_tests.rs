@@ -386,6 +386,7 @@ fn a_mode_name_an_earlier_release_left_unpriced_gets_its_price_at_the_next_rates
     let call = astrocyte_core::valuation::EventTokens {
         producer: "opencode".into(),
         provider: "openai".into(),
+        occurred_at_ms: None,
         model: Some("m-fast".into()),
         mode: None,
         broca_attempt: false,

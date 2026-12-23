@@ -175,26 +175,28 @@ pub(crate) enum EffectiveOutput {
     ReasoningExceedsOutput,
 }
 
-/// BROCA provider whose older facts cannot be read as inclusive from the
-/// stored row alone.
-///
-/// BROCA stamps each fact it exports with a `usage_policy_version`. Before
-/// version 2, BROCA reported xAI output WITHOUT reasoning; from version 2 on,
-/// with it, as for every other provider. The astrocyte wire mapping stores pre-fix xAI facts verbatim under
-/// `usage.output_tokens` because their output is already disjoint, and facts
-/// ingested before that mapping existed also carry `usage.output_tokens` but
-/// may be either kind. `usage_policy_version` is not stored on the event, so
-/// a stored xAI row with the inclusive source cannot be told apart, and
-/// subtracting reasoning from a pre-fix one would undercount it.
-///
-/// xAI is therefore left out of the subtraction. Measured on a copy of the
-/// live store on 2026-09-26: 1,601 BROCA xAI events carry output source
-/// `usage.output_tokens`, all 1,601 with a reasoning measurement, and none of
-/// them can be charged: 1,197 are `subscription_included`, 404 are `unknown`,
-/// none is `metered_api`, and none has ever had a priced charge row. A basis
-/// correction to `metered_api` on one of them would make this ambiguity
-/// matter again and needs its own decision.
+/// The provider whose output BROCA first reported WITHOUT reasoning.
 pub(crate) const OUTPUT_EXCLUSIVE_BEFORE_FIX_PROVIDER: &str = "xai";
+
+/// When BROCA's first xAI fact whose output includes reasoning occurred
+/// (2026-08-13T16:17:56.050Z). The last one before it is 16 hours older.
+///
+/// BROCA stamped the corrected facts with `usage_policy_version`, but stopped
+/// in October 2026, and the stamp isn't stored on the event. The time tells
+/// the two kinds apart for every fact. On the store where the change happened,
+/// reasoning exceeds output in 274 of the 389 older calls with this source, and
+/// in none of the 886 newer ones.
+pub(crate) const XAI_OUTPUT_INCLUDES_REASONING_FROM_MS: i64 = 1_786_637_876_050;
+
+/// Whether the output that BROCA reported for a call includes its reasoning.
+/// A call without a time is one of BROCA's first, from before the change.
+pub fn broca_output_includes_reasoning(
+    provider: Option<&str>,
+    occurred_at_ms: Option<i64>,
+) -> bool {
+    provider != Some(OUTPUT_EXCLUSIVE_BEFORE_FIX_PROVIDER)
+        || occurred_at_ms.is_some_and(|at| at >= XAI_OUTPUT_INCLUDES_REASONING_FROM_MS)
+}
 
 /// The output quantity ledger pricing charges and the multiplier values for
 /// one event. Both must call this so neither counts a token the other does
@@ -209,7 +211,7 @@ pub(crate) const OUTPUT_EXCLUSIVE_BEFORE_FIX_PROVIDER: &str = "xai";
 ///
 /// The rule applies exactly when ALL of these hold:
 /// - `producer` is `broca`;
-/// - `provider` is not `xai` (see [`OUTPUT_EXCLUSIVE_BEFORE_FIX_PROVIDER`]);
+/// - [`broca_output_includes_reasoning`] holds, so not for early xAI calls;
 /// - the output measurement's source is exactly [`INCLUSIVE_OUTPUT_SOURCE`];
 /// - the event has a reasoning measurement with a whole token quantity
 ///   (`reasoning_tokens` is `Some`).
@@ -234,6 +236,7 @@ pub(crate) const OUTPUT_EXCLUSIVE_BEFORE_FIX_PROVIDER: &str = "xai";
 pub(crate) fn effective_output(
     producer: &str,
     provider: Option<&str>,
+    occurred_at_ms: Option<i64>,
     output_source: &str,
     output_tokens: i64,
     reasoning_tokens: Option<i64>,
@@ -242,7 +245,7 @@ pub(crate) fn effective_output(
         return EffectiveOutput::AsStored;
     };
     if producer != "broca"
-        || provider == Some(OUTPUT_EXCLUSIVE_BEFORE_FIX_PROVIDER)
+        || !broca_output_includes_reasoning(provider, occurred_at_ms)
         || output_source != INCLUSIVE_OUTPUT_SOURCE
     {
         return EffectiveOutput::AsStored;
@@ -2042,6 +2045,7 @@ fn priced_quantity(plan: &RepricePlan, measurement: &MeasurementPlan) -> Option<
     match effective_output(
         &plan.producer,
         plan.provider.as_deref(),
+        plan.occurred_at_ms,
         &measurement.source,
         units,
         reasoning,
@@ -6145,6 +6149,16 @@ mod tests {
         measurements: Vec<MeasurementInput>,
         facts: BTreeMap<String, Value>,
     ) -> (Connection, String) {
+        price_broca_measurements_at(700, producer_ref, provider, measurements, facts)
+    }
+
+    fn price_broca_measurements_at(
+        occurred_at_ms: i64,
+        producer_ref: &str,
+        provider: &str,
+        measurements: Vec<MeasurementInput>,
+        facts: BTreeMap<String, Value>,
+    ) -> (Connection, String) {
         let mut conn = conn();
         let event_id = record_event(
             &mut conn,
@@ -6160,7 +6174,7 @@ mod tests {
                 flow_ref: None,
                 runner: None,
                 work_class: None,
-                occurred_at_ms: Some(700),
+                occurred_at_ms: Some(occurred_at_ms),
                 emitted_at_ms: None,
                 terminal_status: Some("failed".into()),
                 attempt_ordinal: None,
@@ -6371,19 +6385,51 @@ mod tests {
         .unwrap()
     }
 
-    /// A stored xAI fact under the inclusive source may be a pre-fix fact
-    /// whose output already excludes reasoning, and the stored row cannot
-    /// tell. It is priced as stored, never reduced.
+    /// The output of an early xAI call already excludes reasoning, and that of a
+    /// later one includes it under the same source. The charge and the SQL
+    /// that reports read agree on which is which.
     #[test]
-    fn inclusive_source_xai_output_is_priced_as_stored() {
-        let (conn, event_id) = price_broca_output("xai", "xai", "usage.output_tokens", 42, 40);
-        assert_eq!(
-            event_pricing_outcome(&conn, &event_id).unwrap(),
-            EventPricingOutcome::Priced {
-                measurement_count: 2,
-                charge_nanos: (42 * OUTPUT_RATE + 40 * REASONING_RATE) / 1_000_000,
-            }
-        );
+    fn an_xai_output_loses_its_reasoning_only_after_broca_changed_its_count() {
+        for (occurred_at_ms, output) in [
+            (XAI_OUTPUT_INCLUDES_REASONING_FROM_MS - 1, 42),
+            (XAI_OUTPUT_INCLUDES_REASONING_FROM_MS, 2),
+        ] {
+            let (conn, event_id) = price_broca_measurements_at(
+                occurred_at_ms,
+                "xai",
+                "xai",
+                vec![
+                    MeasurementInput {
+                        source: INCLUSIVE_OUTPUT_SOURCE.into(),
+                        ..measurement("output", Some(42))
+                    },
+                    measurement("reasoning", Some(40)),
+                ],
+                BTreeMap::from([
+                    ("rate.output".into(), rate(OUTPUT_RATE)),
+                    ("rate.reasoning".into(), rate(REASONING_RATE)),
+                ]),
+            );
+            assert_eq!(
+                event_pricing_outcome(&conn, &event_id).unwrap(),
+                EventPricingOutcome::Priced {
+                    measurement_count: 2,
+                    charge_nanos: (output * OUTPUT_RATE + 40 * REASONING_RATE) / 1_000_000,
+                },
+                "{occurred_at_ms}"
+            );
+            let reported: i64 = conn
+                .query_row(
+                    &format!(
+                        "SELECT {} FROM measurement m WHERE m.role='output'",
+                        crate::report::reported_quantity_sql()
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(reported, output, "{occurred_at_ms}");
+        }
     }
 
     /// A historical read the catalog refuses as outside its coverage is an

@@ -53,6 +53,7 @@ fn call(model: &str, roles: &[(&str, i64)]) -> EventTokens {
     EventTokens {
         producer: "opencode".into(),
         provider: "p".into(),
+        occurred_at_ms: None,
         model: Some(model.into()),
         mode: None,
         broca_attempt: false,

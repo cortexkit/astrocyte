@@ -111,12 +111,34 @@ fn check_wide_segment(
     Ok(differing)
 }
 
+/// What one batch of comparisons did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SegmentChecks {
+    pub checked: usize,
+    /// Segments that differ now and didn't at their previous comparison.
+    pub newly_differing: usize,
+    /// The BROCA fact of one of them.
+    pub example: Option<String>,
+}
+
+impl SegmentChecks {
+    fn count(&mut self, fact_id: String, newly_differing: bool) {
+        self.checked += 1;
+        if newly_differing {
+            self.newly_differing += 1;
+            self.example = Some(fact_id);
+        }
+    }
+}
+
+/// Compare one segment. Returns whether it differs for the first time since it
+/// last agreed.
 fn refresh_segment(
     tx: &Transaction<'_>,
     key: i64,
     fact_id: &str,
     now_ms: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let mut check = tx.prepare_cached(CHECK_SEGMENT)?;
     let mut insert = tx.prepare_cached(INSERT_MISMATCH)?;
     let mut rows = check.query(params![key, fact_id])?;
@@ -152,13 +174,14 @@ fn refresh_segment(
     } else {
         "DELETE FROM broca_segment_current_mismatch WHERE segment_key=?1"
     };
-    tx.prepare_cached(update)?.execute([key])?;
-    Ok(())
+    let changed = tx.prepare_cached(update)?.execute([key])?;
+    Ok(differing && changed != 0)
 }
 
 /// Compare at most one batch of mature segments. The caller commits the
 /// cursor and queued rechecks with the evidence, so a failed batch is safe to retry.
-pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Result<usize> {
+pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Result<SegmentChecks> {
+    let mut checks = SegmentChecks::default();
     let (after, mut repair_through, repair_ceiling): (i64, i64, i64) = tx.query_row(
         "SELECT checked_through,repair_through,repair_ceiling FROM broca_segment_check_state WHERE id=1",
         [],
@@ -177,11 +200,11 @@ pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Resu
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut clear = tx.prepare_cached("DELETE FROM broca_segment_recheck WHERE segment_key=?1")?;
-    for (key, fact_id) in &queued {
-        refresh_segment(tx, *key, fact_id, now_ms)?;
+    for (key, fact_id) in queued {
+        let newly = refresh_segment(tx, key, &fact_id, now_ms)?;
+        checks.count(fact_id, newly);
         clear.execute([key])?;
     }
-    let mut checked = queued.len();
     if repair_through < repair_ceiling {
         let mut repair = tx.prepare_cached(
             "SELECT segment_key,fact_id FROM broca_segment_evidence
@@ -193,15 +216,15 @@ pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Resu
         while let Some(row) = repairs.next()? {
             repair_through = row.get(0)?;
             let fact_id: String = row.get(1)?;
-            refresh_segment(tx, repair_through, &fact_id, now_ms)?;
+            let newly = refresh_segment(tx, repair_through, &fact_id, now_ms)?;
+            checks.count(fact_id, newly);
             repaired += 1;
         }
-        checked += repaired;
         if repaired < usize::try_from(limit).expect("repair batch fits usize") {
             repair_through = repair_ceiling;
         }
     }
-    let remaining = CHECK_BATCH - u32::try_from(checked).expect("rechecks fit batch limit");
+    let remaining = CHECK_BATCH - u32::try_from(checks.checked).expect("rechecks fit batch limit");
     let mut next = tx.prepare_cached(NEXT_SEGMENTS)?;
     let mut candidates = next.query(params![after, remaining])?;
     let mut through = after;
@@ -214,9 +237,9 @@ pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Resu
         }
         let key: i64 = candidate.get(0)?;
         let fact_id: String = candidate.get(1)?;
-        refresh_segment(tx, key, &fact_id, now_ms)?;
+        let newly = refresh_segment(tx, key, &fact_id, now_ms)?;
+        checks.count(fact_id, newly);
         through = key;
-        checked += 1;
     }
     if through != after || repair_through != repair_after {
         tx.execute(
@@ -224,7 +247,7 @@ pub fn check_segments_in_tx(tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Resu
             params![through, repair_through],
         )?;
     }
-    Ok(checked)
+    Ok(checks)
 }
 
 pub(crate) fn segment_usage_mismatches(conn: &Connection) -> Result<u64, ReportError> {
@@ -312,7 +335,7 @@ mod tests {
         let vm = VmCounter::start(&conn);
         let tx = conn.unchecked_transaction().unwrap();
         assert_eq!(
-            check_segments_in_tx(&tx, GRACE_MS + 2).unwrap(),
+            check_segments_in_tx(&tx, GRACE_MS + 2).unwrap().checked,
             usize::try_from(CHECK_BATCH).unwrap()
         );
         tx.commit().unwrap();

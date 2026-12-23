@@ -22,6 +22,7 @@ fn cache_write_call(quantity: i64, unit: &str) -> EventTokens {
     EventTokens {
         producer: "opencode".into(),
         provider: "xai".into(),
+        occurred_at_ms: None,
         model: Some(XAI_MODEL.into()),
         mode: None,
         broca_attempt: false,

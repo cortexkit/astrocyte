@@ -61,6 +61,7 @@ fn numerator(
     let event = EventTokens {
         producer: "opencode".into(),
         provider: provider.into(),
+        occurred_at_ms: None,
         model: Some(model.into()),
         mode: None,
         broca_attempt: false,
@@ -201,6 +202,7 @@ fn rate_era_speed_twin_history_values_fast_calls_from_the_twins_start() {
         let event = EventTokens {
             producer: "broca".into(),
             provider: "moonshotai".into(),
+            occurred_at_ms: None,
             model: Some("kimi-k3.1-pro".into()),
             mode: mode.map(str::to_owned),
             broca_attempt: false,

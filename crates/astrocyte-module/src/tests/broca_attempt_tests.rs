@@ -865,6 +865,30 @@ mod midrun {
     }
 }
 
+/// A total whose calls never arrived leaves spending out. Nobody reads the
+/// comparison's tables, so the log has to say it, and only once.
+#[test]
+fn a_total_that_differs_from_its_calls_is_logged_once() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "attempt-vectors", 1);
+    for (seq, row) in (1..).zip(sample_rows(HANDOFF)) {
+        if row["kind"] != "model_attempt" {
+            let fact_id = row["fact_id"].as_str().unwrap().to_owned();
+            add_segment(&path, seq, &fact_id, &row.to_string());
+        }
+    }
+    let state = test_state();
+    drain(&state, &path);
+    let (_listener, problems) = crate::test_support::listen_to_problems();
+    for _ in 0..2 {
+        check_segments(&state, 3_603_001);
+        let problems = problems.lock().unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("total differs from the sum of its calls"));
+    }
+}
+
 #[test]
 fn broca_attempt_vectors_bill_attempts_without_double_billing() {
     // These are separate captures. Two deliberately reuse the same run and segment id.

@@ -1146,13 +1146,21 @@ fn check_broca_segments_tick(
     }
     // This advances only the coverage cursor and writes diagnostic evidence;
     // no usage or pricing projections need refreshing.
-    state.ordered_tail_write(|tx| {
-        let checked = interrupt_on_stop(tx, stop, || {
+    let checks = state.ordered_tail_write(|tx| {
+        let checks = interrupt_on_stop(tx, stop, || {
             astrocyte_core::broca::check_segments_in_tx(tx, now_ms)
         })
         .map_err(|error| error.to_string())?;
-        Ok((checked, false))
-    })
+        Ok((checks, false))
+    })?;
+    if let Some(example) = checks.example {
+        tracing::warn!(
+            runs = checks.newly_differing,
+            %example,
+            "a Model Runner run's total differs from the sum of its calls"
+        );
+    }
+    Ok(checks.checked)
 }
 
 /// Test fixture over `run_iteration_full` with capacity and catalog absent.

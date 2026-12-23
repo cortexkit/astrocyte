@@ -81,9 +81,9 @@ pub struct WireSpendSegmentFact {
     #[serde(default)]
     pub charge_basis_overrides: Option<String>,
     /// The version of BROCA's usage interpretation that normalized `usage`.
-    /// BROCA stamps it only on facts whose provider needed the separate-
-    /// reasoning fix (so far only xAI, at version 2) and omits it everywhere
-    /// else, so absence alone does not mean "old". It is an input to
+    /// BROCA stamped it only on facts whose provider needed the separate-
+    /// reasoning fix (only xAI, at version 2) and only until October 2026, so
+    /// absence alone does not mean "old". It is an input to
     /// [`map_fact`] and is not stored: see [`reasoning_is_inside_output`].
     #[serde(default)]
     pub usage_policy_version: Option<u32>,
@@ -117,26 +117,17 @@ pub use astrocyte_core::ingest::DERIVED_OUTPUT_SOURCE;
 /// Whether BROCA's `output_tokens` already contains `reasoning_tokens` for
 /// this fact.
 ///
-/// BROCA's canonical form makes reasoning a subset of output, but the rule
-/// has a start date. From broca-protocol `usage.rs`: "`reasoning_tokens >
-/// output_tokens` is arithmetically impossible under subset semantics, and
-/// broca's own export lane contains rows that violate it: xAI was read as a
-/// subset before its sibling shape was found by live probe, so 324 of 487
-/// pre-fix xAI facts are lopsided enough to expose it. Facts written after the
-/// fix carry `usage_policy_version`." and "Scoped to the affected provider it
-/// is exact: zero xAI rows carry an absent version after the first stamped
-/// one, so `provider = 'xai' AND version IS NULL` selects precisely the
-/// pre-fix population and nothing else."
-///
-/// So a pre-fix xAI fact's output is visible output only, and subtracting
-/// reasoning from it again would undercount. The predicate follows BROCA's
-/// documented query for the affected facts (`usage_policy_version IS NULL OR
-/// usage_policy_version < 2`); BROCA only ever writes 2 or nothing, so the
-/// `< 2` arm matches no real fact and only keeps the two definitions equal.
-fn reasoning_is_inside_output(provider: &str, usage_policy_version: Option<u32>) -> bool {
-    let pre_fix_xai =
-        provider == "xai" && !matches!(usage_policy_version, Some(version) if version >= 2);
-    !pre_fix_xai
+/// BROCA's canonical form makes reasoning a subset of output, but its first
+/// xAI facts reported output without it. Subtracting reasoning from one of
+/// those would undercount. BROCA stamped the corrected facts with version 2,
+/// until it dropped the stamp in October 2026, so a fact without one is
+/// judged by its time.
+fn reasoning_is_inside_output(wire: &WireSpendSegmentFact) -> bool {
+    matches!(wire.usage_policy_version, Some(version) if version >= 2)
+        || astrocyte_core::pricing::broca_output_includes_reasoning(
+            Some(&wire.provider),
+            wire.occurred_at_ms.and_then(|at| i64::try_from(at).ok()),
+        )
 }
 
 /// The output measurement in disjoint form, so output and reasoning can be
@@ -285,10 +276,7 @@ fn usage_measurements(
 }
 
 pub fn map_fact(wire: WireSpendSegmentFact) -> Result<EventRecordRequest, String> {
-    let measurements = usage_measurements(
-        &wire.usage,
-        reasoning_is_inside_output(&wire.provider, wire.usage_policy_version),
-    )?;
+    let measurements = usage_measurements(&wire.usage, reasoning_is_inside_output(&wire))?;
     Ok(EventRecordRequest {
         producer: BROCA_PRODUCER.into(),
         // BROCA's content-hash references survive restarts. Adding an instance
@@ -329,13 +317,11 @@ pub(crate) use broca_attempt::{map_attempt, WireModelAttempt, MODEL_ATTEMPT_KIND
 pub(crate) fn map_marked_segment(
     wire: WireSpendSegmentFact,
 ) -> Result<astrocyte_core::broca::MarkedSegment, String> {
+    let measurements = usage_measurements(&wire.usage, reasoning_is_inside_output(&wire))?;
     Ok(astrocyte_core::broca::MarkedSegment {
         fact_id: wire.fact_id,
         run_id: wire.run_id,
-        measurements: usage_measurements(
-            &wire.usage,
-            reasoning_is_inside_output(&wire.provider, wire.usage_policy_version),
-        )?,
+        measurements,
     })
 }
 
@@ -772,10 +758,10 @@ mod tests {
         );
     }
 
-    /// Pre-fix xAI facts (no `usage_policy_version`) report output WITHOUT
-    /// reasoning, so they are stored as sent; a stamped xAI fact follows the
-    /// subset rule like every other provider. Both cases are asserted so the
-    /// exception cannot silently widen to every xAI fact.
+    /// The first xAI facts report output WITHOUT reasoning, so they are stored
+    /// as sent; a stamped xAI fact follows the subset rule like every other
+    /// provider. Both cases are asserted so the exception cannot silently
+    /// widen to every xAI fact.
     #[test]
     fn pre_fix_xai_output_is_stored_as_sent_and_stamped_xai_is_split() {
         assert_eq!(
@@ -795,6 +781,33 @@ mod tests {
             stored_output_and_reasoning(fact("xai", Some(2), 100, Some(30)))[0],
             row("output", "usage.output_tokens-reasoning_tokens", Some(70))
         );
+    }
+
+    /// BROCA dropped the stamp in October 2026. Without one, the time decides.
+    #[test]
+    fn an_unstamped_xai_fact_is_split_when_it_occurred_after_the_change() {
+        const FIRST_CORRECTED_MS: u64 = 1_786_637_876_050;
+        for (occurred_at_ms, source, output) in [
+            (Some(FIRST_CORRECTED_MS - 1), "usage.output_tokens", 100),
+            (
+                Some(FIRST_CORRECTED_MS),
+                "usage.output_tokens-reasoning_tokens",
+                70,
+            ),
+            (None, "usage.output_tokens", 100),
+        ] {
+            let mut wire = fact("xai", None, 100, Some(30));
+            wire.occurred_at_ms = occurred_at_ms;
+            // The total of a run whose calls are recorded one by one follows
+            // the same rule, or the two would seem to differ.
+            let total = map_marked_segment(wire.clone()).unwrap().measurements;
+            assert_eq!(map_fact(wire.clone()).unwrap().measurements, total);
+            assert_eq!(
+                stored_output_and_reasoning(wire)[0],
+                row("output", source, Some(output)),
+                "{occurred_at_ms:?}"
+            );
+        }
     }
 
     /// An unreported reasoning count is a floor, not a measurement, so output
