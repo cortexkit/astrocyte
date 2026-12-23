@@ -404,6 +404,10 @@ impl EventPayload {
     /// When a correction left no record of the producer's charge basis, that
     /// field is not compared. Every other field must still match.
     ///
+    /// An OpenCode call stored under OpenCode's name for a paid account, such as
+    /// `google-platform`, is restated by the same call under the vendor's name,
+    /// which is how the readers map it now. See [`crate::opencode_provider`].
+    ///
     /// One more exception: a BROCA output stored with reasoning included is
     /// restated by the same output re-sent with reasoning subtracted, which is
     /// how the current wire mapping represents it. See
@@ -426,7 +430,7 @@ impl EventPayload {
             || self.terminal_status != incoming.terminal_status
             || self.attempt_ordinal != incoming.attempt_ordinal
             || self.vendor_request_id != incoming.vendor_request_id
-            || self.provider != incoming.provider
+            || !self.provider_restated_by(incoming)
             || self.model != incoming.model
             || self.account_ref != incoming.account_ref
             || self
@@ -454,6 +458,18 @@ impl EventPayload {
                 .all(|(stored, incoming)| {
                     stored == incoming || (stored.role == "output" && restated_output.is_some())
                 })
+    }
+
+    fn provider_restated_by(&self, incoming: &EventRecordRequest) -> bool {
+        let incoming_provider = incoming.provider.as_deref();
+        let stored = self.provider.as_deref();
+        stored == incoming_provider
+            || (stored.is_some()
+                && stored
+                    == crate::opencode_provider::earlier_name(
+                        &incoming.producer,
+                        incoming_provider,
+                    ))
     }
 }
 
@@ -3419,6 +3435,39 @@ mod tests {
                 1
             )
         );
+    }
+
+    /// OpenCode calls recorded under OpenCode's name for a paid account agree
+    /// with the vendor's name they are read under now. Nothing else does.
+    #[test]
+    fn only_an_opencode_call_stored_under_a_paid_account_name_accepts_the_vendor() {
+        let exact = RecordDisposition::ExactRedelivery;
+        let quarantined = RecordDisposition::QuarantinedRedelivery;
+        for (producer, stored, incoming, expected) in [
+            ("opencode", "anthropic-platform", "anthropic", exact),
+            ("opencode", "google-platform", "google", exact),
+            ("opencode", "openai-platform", "openai", exact),
+            ("opencode", "google-platform", "openai", quarantined),
+            ("opencode", "google", "google-platform", quarantined),
+            ("opencode", "other-platform", "other", quarantined),
+            ("pi", "google-platform", "google", quarantined),
+        ] {
+            let mut conn = conn();
+            let mut call = request("call", None, vec![measurement("input", Some(1))]);
+            call.producer = producer.into();
+            call.provider = Some(stored.into());
+            record_event(&mut conn, &call, 2_000).unwrap();
+            call.provider = Some(incoming.into());
+            let outcome = record_event(&mut conn, &call, 3_000).unwrap();
+            let provider: String = conn
+                .query_row("SELECT provider FROM usage_event", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                (outcome.disposition, provider.as_str()),
+                (expected, stored),
+                "{producer}: {stored} read again as {incoming}"
+            );
+        }
     }
 
     #[test]

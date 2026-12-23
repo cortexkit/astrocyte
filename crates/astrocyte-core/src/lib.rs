@@ -27,6 +27,7 @@ pub mod ingest;
 pub mod media;
 pub mod money;
 pub mod multiplier;
+pub mod opencode_provider;
 pub mod pricing;
 pub mod quota_history;
 pub mod quota_retention;

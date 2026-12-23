@@ -15,6 +15,7 @@ use std::path::Path;
 
 use astrocyte_core::fact::event_id;
 use astrocyte_core::ingest::EventRecordRequest;
+use astrocyte_core::opencode_provider;
 use astrocyte_readers::sessions::opencode::OpenCodeSessionTimes;
 use rusqlite::{params, OptionalExtension, Transaction};
 
@@ -41,7 +42,9 @@ struct RecordedCall {
 
 /// Recorded calls that could be the original of `request`. A call without a
 /// start time or a session has none: neither can be compared, and looking for
-/// undated calls would read every undated call of the producer.
+/// undated calls would read every undated call of the producer. The original of
+/// an OpenCode call can be recorded under OpenCode's own name for the provider,
+/// so that name is looked up too.
 fn recorded_at_same_start(
     tx: &Transaction<'_>,
     request: &EventRecordRequest,
@@ -50,16 +53,10 @@ fn recorded_at_same_start(
     else {
         return Ok(Vec::new());
     };
-    let read = || {
+    let read = |provider: Option<&str>| {
         tx.prepare_cached(SAME_START_SQL)?
             .query_map(
-                params![
-                    request.producer,
-                    request.provider,
-                    started,
-                    request.model,
-                    session
-                ],
+                params![request.producer, provider, started, request.model, session],
                 |row| {
                     Ok(RecordedCall {
                         event_key: row.get(0)?,
@@ -72,7 +69,13 @@ fn recorded_at_same_start(
             )?
             .collect::<rusqlite::Result<Vec<_>>>()
     };
-    read().map_err(|error| format!("look up a copied call: {error}"))
+    let provider = request.provider.as_deref();
+    let earlier = opencode_provider::earlier_name(&request.producer, provider);
+    let mut calls = Vec::new();
+    for provider in std::iter::once(provider).chain(earlier.map(Some)) {
+        calls.extend(read(provider).map_err(|error| format!("look up a copied call: {error}"))?);
+    }
+    Ok(calls)
 }
 
 /// Whether both calls report the same token counts, and at least one count.

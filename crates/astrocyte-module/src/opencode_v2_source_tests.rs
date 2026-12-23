@@ -755,3 +755,77 @@ fn v2_sweep_after_a_first_full_read_does_not_read_the_history_again() {
     assert_eq!(second.recorded, 1, "the message that became a reply");
     assert_eq!(second.skipped_recorded, 1, "only the call at the cursor");
 }
+
+fn recorded_provider_names(state: &SharedState) -> Vec<String> {
+    state
+        .with_conn(|conn| {
+            conn.prepare("SELECT provider FROM usage_event ORDER BY event_key")
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()
+                })
+                .map_err(|e| e.to_string())
+        })
+        .unwrap()
+}
+
+/// OpenCode names a paid account differently from the vendor when a
+/// subscription of the vendor is configured beside it.
+#[test]
+fn an_opencode_2_call_of_a_paid_account_is_recorded_under_the_vendor() {
+    let (_temp, path, conn) = database();
+    for (created, name) in (1_000..).zip([
+        "anthropic-platform",
+        "google-platform",
+        "openai-platform",
+        "other-platform",
+    ]) {
+        let mut data = payload(created, true);
+        data["model"]["providerID"] = json!(name);
+        insert(&conn, name, created, &data);
+    }
+    let state = test_state();
+    OpenCodeV2Source::at(path)
+        .drain(&state, 10_000, &STOP)
+        .unwrap();
+    assert_eq!(
+        recorded_provider_names(&state),
+        ["anthropic", "google", "openai", "other-platform"]
+    );
+}
+
+/// A call recorded before the reader used the vendor's name is neither recorded
+/// again nor rewritten, and a copy of it in a forked session is recognised.
+#[test]
+fn an_opencode_2_call_stored_under_a_paid_account_name_is_read_again_and_forked() {
+    let (_temp, path, conn) = fork_database([Some(500), Some(5_000)]);
+    insert_in_session(&conn, "old", "original", 1_000);
+    let state = test_state();
+    OpenCodeV2Source::at(&path)
+        .drain(&state, 10_000, &STOP)
+        .unwrap();
+    state
+        .ordered_write(|tx| {
+            tx.execute_batch(
+                "DROP TRIGGER usage_event_update_guard;
+                 UPDATE usage_event SET provider='anthropic-platform';
+                 DELETE FROM source_runtime;",
+            )
+            .map(|()| ((), true))
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    insert_in_session(&conn, "copy", "forked", 1_000);
+    conn.execute(
+        "UPDATE session_message SET data=json_set(data,'$.model.providerID','anthropic-platform')",
+        [],
+    )
+    .unwrap();
+    let again = OpenCodeV2Source::at(&path)
+        .drain(&state, 20_000, &STOP)
+        .unwrap();
+    assert_eq!((again.recorded, again.skipped_copies), (0, 1));
+    assert_eq!(recorded_provider_names(&state), ["anthropic-platform"]);
+    assert_eq!(count(&state, "rejected_delivery"), 0);
+}

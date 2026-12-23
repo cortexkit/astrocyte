@@ -1664,7 +1664,9 @@ fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
         terminal_status: None,
         attempt_ordinal: None,
         vendor_request_id: None,
-        provider: Some(message.provider_id),
+        provider: Some(astrocyte_core::opencode_provider::vendor(
+            message.provider_id,
+        )),
         model: Some(message.model_id),
         account_ref: None,
         auth_selection: None,
@@ -2198,6 +2200,88 @@ mod tests {
             .drain(&state, 10_000, &NEVER_STOP)
             .unwrap();
         assert_eq!(outcome.copies_skipped, 0);
+        assert_eq!(recorded(&state), [2, 26, 2, 2]);
+    }
+
+    /// OpenCode names a paid account differently from the vendor when a
+    /// subscription of the vendor is configured beside it.
+    #[test]
+    fn an_opencode_call_of_a_paid_account_is_recorded_under_the_vendor() {
+        for (name, vendor) in [
+            ("anthropic-platform", "anthropic"),
+            ("google-platform", "google"),
+            ("openai-platform", "openai"),
+            ("other-platform", "other-platform"),
+        ] {
+            let data = payload("build", "/producer/root", 13, 17, 1_000).replace(
+                r#""providerID":"anthropic""#,
+                &format!(r#""providerID":"{name}""#),
+            );
+            assert!(data.contains(name));
+            let (_temp, state) = drain_one(&data, 0);
+            assert_eq!(recorded_providers(&state), [vendor]);
+        }
+    }
+
+    fn recorded_providers(state: &SharedState) -> Vec<String> {
+        state
+            .with_conn(|conn| {
+                conn.prepare("SELECT provider FROM usage_event ORDER BY event_key")
+                    .and_then(|mut statement| {
+                        statement
+                            .query_map([], |row| row.get(0))?
+                            .collect::<rusqlite::Result<_>>()
+                    })
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    }
+
+    /// Leave the ledger as it was before the readers used the vendor's name.
+    fn store_under_paid_account_name(state: &SharedState) {
+        state
+            .ordered_write(|tx| {
+                tx.execute_batch(
+                    "DROP TRIGGER usage_event_update_guard;
+                     UPDATE usage_event SET provider=provider||'-platform';
+                     DELETE FROM source_runtime;",
+                )
+                .map(|()| ((), true))
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+    }
+
+    /// Reading an old call again neither sets it aside nor rewrites it, and a
+    /// copy of it in a forked session is still recognised.
+    #[test]
+    fn an_opencode_call_stored_under_a_paid_account_name_is_read_again_and_forked() {
+        let (_temp, path, db) = fork_database();
+        insert_original(&db);
+        let state = test_state();
+        OpenCodeSource::at(&path)
+            .drain(&state, 10_000, &NEVER_STOP)
+            .unwrap();
+        store_under_paid_account_name(&state);
+        insert_fork(&db);
+        db.execute(
+            "UPDATE message SET data=json_set(data,'$.providerID','anthropic-platform')",
+            [],
+        )
+        .unwrap();
+        let again = OpenCodeSource::at(&path)
+            .drain(&state, 10_001, &NEVER_STOP)
+            .unwrap();
+        assert_eq!(
+            (
+                again.rows_recorded,
+                again.exact_redeliveries,
+                again.quarantined_redeliveries,
+                again.copies_skipped
+            ),
+            (0, 2, 0, 2)
+        );
+        assert_eq!(recorded_providers(&state), ["anthropic-platform"; 2]);
         assert_eq!(recorded(&state), [2, 26, 2, 2]);
     }
 
