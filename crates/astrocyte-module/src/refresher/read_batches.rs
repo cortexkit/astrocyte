@@ -306,14 +306,18 @@ fn read_pass<R: BatchReader>(
             // the end of the list: stopping there each time would starve the
             // last files. A file read in part does go on where it stopped.
             // The pass also stops if a batch like the last one no longer fits.
-            let pause = (unread > 0 || !finished)
-                && started.elapsed().saturating_add(last_batch) >= limits.work;
+            let is_due = |last_batch| {
+                (unread > 0 || !finished)
+                    && started.elapsed().saturating_add(last_batch) >= limits.work
+            };
+            let mut pause = is_due(last_batch);
             if pause || !finished || R::records(&batch) >= limits.records {
                 commit(reader, std::mem::take(&mut batch), &mut outcome, true)?;
                 progress.settled.extend(batch_files.drain(..));
                 progress.outcome.clone_from(&outcome);
                 last_batch = batch_started.elapsed();
                 batch_started = Instant::now();
+                pause = pause || is_due(last_batch);
             }
             if pause {
                 progress.unread_history = true;
