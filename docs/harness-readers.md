@@ -42,8 +42,10 @@ among its last 256 lines; they wait for the next part. A line that comes later
 than that is compared with the recorded call, as in a file that grew. Codex
 archives and Gemini JSON documents are still read whole: a compressed archive
 has no place to resume at, and a document is one JSON value that Gemini CLI
-writes again each time. So are the Claude Code and Pi folders that
-thalamus-harness declares, because their acknowledgements depend on it.
+writes again each time. So are the files in the
+Claude Code and Pi folders that thalamus-harness declares. The reader tells
+thalamus-harness when such a folder was read completely, and it can only say
+that after one pass over all of the folder's files.
 
 A pass that has worked for two seconds ends early in the middle of a long file,
 or if some file was never read in this process, as after a start. The source then reports

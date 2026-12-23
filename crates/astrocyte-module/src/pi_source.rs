@@ -678,8 +678,8 @@ impl PiFiles<'_> {
     }
 }
 
-/// Report a file that can't be read now. What was known about it stands, so it
-/// is read from there once it is readable again.
+/// Report a file that can't be read now. Its resume point stays as it is, so the
+/// next pass that can open the file goes on from there.
 fn report_unreadable(path: &Path, reason: String, outcome: &mut PiDrainOutcome) {
     let gone = matches!(
         astrocyte_readers::read_io::symlink_metadata(path),
