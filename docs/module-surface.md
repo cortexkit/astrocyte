@@ -807,8 +807,10 @@ dropping a successful computer.
   segment. The refresher checks a bounded batch per tick and waits until a
   segment has been in the ledger for more than an hour, giving its attempts
   time to arrive. It records each differing role and unit once; an unreported
-  quantity is distinct from zero. This is a consistency check, not a pricing
-  input.
+  quantity is distinct from zero. A segment that starts to differ is also logged
+  as a warning, because spending may be missing. This is a consistency check, not
+  a pricing input. Tests: `a_total_that_differs_from_its_calls_is_logged_once`,
+  `broca_late_attempt_reconciles_current_mismatch_without_erasing_evidence`.
   `catalog_trust` is present only while something waits for the Model Catalog's
   trust. `deferred_basis_calls` counts recorded calls whose charge basis is still
   to be decided. `waiting`, absent once the catalog is usable, holds the `reason`

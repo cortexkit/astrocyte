@@ -12,7 +12,7 @@ events in signed nanodollars against the fusiform price catalog, applies
 subscriptions, and serves spend reports, statement reconciliation and a
 subscription multiplier. It keeps daily and monthly spending limits across your
 paired computers: modules ask `budget.verdict` before they start paid work. It
-runs as a supervised module of the subconscious daemon (subc).
+runs as a module of the CortexKit service (subc).
 
 ## Repository map
 
@@ -94,7 +94,7 @@ finished ZIP before upload on both release and rehearsal runs.
 - [Harness readers](docs/harness-readers.md): where each harness store is found and what one event is.
 - [Module surface](docs/module-surface.md): the served operations and the peer calls.
 - [Money ingest](docs/money-ingest.md): caller corrections and statement attribution.
-- [Configuration](docs/configuration.md): daemon-managed Spending Tracker settings.
+- [Configuration](docs/configuration.md): the Spending Tracker settings.
 - [Operations](docs/operations.md): subscriptions, repricing, basis corrections and multiplier recomputes.
 - [CONTRIBUTING.md](CONTRIBUTING.md): contribution workflow and verification.
 - [SECURITY.md](SECURITY.md): private reporting and the local threat model.
