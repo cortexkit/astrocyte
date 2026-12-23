@@ -5,16 +5,12 @@ use super::*;
 /// How long after one pricing queue check finishes the next one starts. The
 /// last completion is durable, so restarting does not repeat a recent check.
 ///
-/// The check re-runs the old whole-ledger selection. It is expensive: on the
-/// production store (1.26 million events, 6.3 million measurements, 251
-/// chunks) a full pass took about four minutes of wall time in the running
-/// daemon, roughly one second per chunk, almost all of it inside
-/// `reconcile_pending_range_in_tx`; on an idle copy of that store it took
-/// 146 seconds, 0.3 to 1.5 seconds per chunk with a median of 0.5. That is
-/// why a pass is spread over loop ticks under `QUEUE_RECONCILE_TICK_BUDGET`
-/// instead of run in one go: run in one go it held up every drain for those
-/// four minutes. Spread out, the copy's pass took 88 ticks, about 45 minutes
-/// at a 30-second poll.
+/// The check re-runs the old whole-ledger selection. On a store of 6.6 million
+/// events it reads about 5.5 GB in one to two minutes of work. That is why a
+/// pass is spread over loop ticks under `QUEUE_RECONCILE_TICK_BUDGET` instead of
+/// run in one go, which would hold up every drain for that long. A restart
+/// starts an unfinished pass over, so one has to end well within the hours that
+/// a process lives.
 ///
 /// What it guards against is a write path that records an event without
 /// enqueuing it; such an event would otherwise never be priced and nothing
@@ -25,17 +21,15 @@ use super::*;
 const QUEUE_RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Events per reconciliation chunk. Each chunk is one short write transaction
-/// over a range of event ids, so the whole-ledger check never holds the store
+/// over a range of event keys, so the whole-ledger check never holds the store
 /// for longer than one chunk and a stop is noticed between chunks.
 pub(super) const QUEUE_RECONCILE_CHUNK: NonZeroUsize = NonZeroUsize::new(5_000).unwrap();
 
 /// Wall time one loop tick may spend on the pricing queue check before it
 /// returns to the loop and lets the next tick drain the sources.
 ///
-/// A chunk costs about half a second to one second on the production store
-/// (see `QUEUE_RECONCILE_INTERVAL`), so two seconds is two to four chunks per
-/// tick: small next to a poll interval of tens of
-/// seconds, so ingest stays fresh, while still making steady progress. A tick
+/// Two seconds are small next to a poll interval of tens of seconds, so ingest
+/// stays fresh, and hold 20 or more chunks of a large store. A tick
 /// always runs at least one chunk, so a pass finishes however slow a chunk
 /// is, and it starts another only when the slowest chunk seen this tick would
 /// still fit, so a tick overruns the budget by less than one chunk only when
@@ -94,45 +88,37 @@ fn reconcile_pricing_queue_in_chunks(
 enum ChunkStep {
     /// The stop flag ended the chunk; it committed nothing.
     Stopped,
-    /// The chunk committed. `through` is the last event id it covered, or
+    /// The chunk committed. `through` is the last event key it covered, or
     /// `None` when it was the final, open-ended chunk.
     Advanced {
-        through: Option<String>,
+        through: Option<i64>,
         added: usize,
         examined: usize,
     },
 }
 
-/// Check the events in the id range after `after` (from the start when
-/// `None`), up to `chunk_events` of them, in one write transaction. A stop
+/// Check the events with a key after `after`, up to `chunk_events` of them, in
+/// one write transaction. A stop
 /// during the chunk interrupts its SQLite statement, which rolls it back.
 fn reconcile_chunk(
     state: &SharedState,
     stop: &AtomicBool,
-    after: Option<&str>,
+    after: i64,
     chunk_events: NonZeroUsize,
 ) -> Result<ChunkStep, String> {
     let mut stopped = false;
     let chunk = state.ordered_write(|tx| {
         let result = interrupt_on_stop(tx, stop, || {
             let through = astrocyte_core::pricing::reconcile_chunk_end(tx, after, chunk_events)?;
-            let added = astrocyte_core::pricing::reconcile_pending_range_in_tx(
-                tx,
-                after,
-                through.as_deref(),
-            )?;
+            let added = astrocyte_core::pricing::reconcile_pending_range_in_tx(tx, after, through)?;
             // A bounded chunk covers exactly `chunk_events` events by
             // construction; only the open-ended last one has to be counted.
             let examined = match through {
                 Some(_) => chunk_events.get(),
                 None => {
-                    let (comparison, cursor) = match after {
-                        Some(after) => (">", after),
-                        None => (">=", ""),
-                    };
                     let count: i64 = tx.query_row(
-                        &format!("SELECT COUNT(*) FROM usage_event WHERE event_id {comparison} ?1"),
-                        [cursor],
+                        "SELECT COUNT(*) FROM usage_event WHERE event_key > ?1",
+                        [after],
                         |row| row.get(0),
                     )?;
                     usize::try_from(count).unwrap_or(0)
@@ -182,20 +168,17 @@ enum WalkProgress {
     Stopped,
 }
 
-/// A pass over the ledger in event-id chunks that can be paused between any
+/// A pass over the ledger in event-key chunks that can be paused between any
 /// two chunks and resumed later.
 ///
-/// The chunks are contiguous id ranges `(after, through]`, each starting where
-/// the last one ended, so a pass examines every event that existed when its
-/// chunk ran exactly once, whether the chunks ran in one tick or in many, the
-/// same as the old whole-ledger selection. Events recorded while a pass is
-/// paused may fall behind the cursor and not be seen until the next pass;
-/// that is fine, because every write path enqueues its own events and this
-/// walk is only the backstop for one that does not.
+/// The chunks are contiguous key ranges `(after, through]`, each starting where
+/// the last one ended, so a pass examines every event once, whether the chunks
+/// ran in one tick or in many, the same as the old whole-ledger selection. New
+/// events get higher keys, so a pass also sees those recorded while it is paused.
 #[derive(Debug, Default)]
 struct ReconcileWalk {
-    /// Last event id checked; `None` before the first chunk.
-    after: Option<String>,
+    /// Last event key checked; 0 before the first chunk.
+    after: i64,
     enqueued: usize,
     examined: usize,
     ticks: usize,
@@ -220,7 +203,7 @@ impl ReconcileWalk {
                 break Ok(WalkProgress::Stopped);
             }
             let chunk_started = std::time::Instant::now();
-            match reconcile_chunk(state, stop, self.after.as_deref(), chunk_events) {
+            match reconcile_chunk(state, stop, self.after, chunk_events) {
                 Err(error) => break Err(error),
                 Ok(ChunkStep::Stopped) => break Ok(WalkProgress::Stopped),
                 Ok(ChunkStep::Advanced {
@@ -231,7 +214,7 @@ impl ReconcileWalk {
                     self.enqueued += added;
                     self.examined += examined;
                     match through {
-                        Some(through) => self.after = Some(through),
+                        Some(through) => self.after = through,
                         None => break Ok(WalkProgress::Completed),
                     }
                 }
@@ -341,7 +324,7 @@ impl QueueReconciler {
                 tracing::error!(
                     target: "pricing",
                     %error,
-                    after = walk.after.as_deref().unwrap_or(""),
+                    after = walk.after,
                     examined = walk.examined,
                     ticks = walk.ticks,
                     "pricing queue reconciliation failed; the pass is abandoned and the next one starts after the interval"
@@ -759,24 +742,30 @@ mod tests {
         assert_eq!(price_unpriced_events(&state, 1, &NEVER_STOP).unwrap(), 1);
         state
             .ordered_write(|tx| {
+                // In the order of their names, because the walk follows recording.
                 for event_id in [
+                    "ev-02-queued",
                     "ev-03-missed",
                     "ev-04-missed",
+                    "ev-05-queued",
                     "ev-06-missed",
                     "ev-07-missed",
+                    "ev-08-queued",
                 ] {
-                    insert_event_unqueued(
-                        tx,
-                        event_id,
-                        PROVIDER,
-                        ACCOUNT,
-                        1_800_000_000_000,
-                        "metered_api",
-                        "claude",
-                    )?;
-                }
-                for event_id in ["ev-02-queued", "ev-05-queued", "ev-08-queued"] {
-                    insert_account_event(tx, event_id, 1_800_000_000_000, "metered_api", "claude")?;
+                    let at = 1_800_000_000_000;
+                    if event_id.ends_with("queued") {
+                        insert_account_event(tx, event_id, at, "metered_api", "claude")?;
+                    } else {
+                        insert_event_unqueued(
+                            tx,
+                            event_id,
+                            PROVIDER,
+                            ACCOUNT,
+                            at,
+                            "metered_api",
+                            "claude",
+                        )?;
+                    }
                 }
                 Ok(((), true))
             })
@@ -795,7 +784,7 @@ mod tests {
                     Duration::ZERO,
                 )
                 .unwrap();
-            progress.push((step, walk.after.clone()));
+            progress.push((step, walk.after));
             if step == WalkProgress::Completed {
                 break;
             }
@@ -803,9 +792,9 @@ mod tests {
         assert_eq!(
             progress,
             vec![
-                (WalkProgress::Paused, Some("ev-03-missed".to_string())),
-                (WalkProgress::Paused, Some("ev-06-missed".to_string())),
-                (WalkProgress::Completed, Some("ev-06-missed".to_string())),
+                (WalkProgress::Paused, 3),
+                (WalkProgress::Paused, 6),
+                (WalkProgress::Completed, 6),
             ]
         );
         assert_eq!(walk.examined, 8, "every event examined once");

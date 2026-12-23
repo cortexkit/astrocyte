@@ -225,7 +225,7 @@ fn observed_only_media_ingest_does_not_queue_pricing() {
 #[test]
 fn observed_only_media_reconciliation_does_not_queue_pricing() {
     let mut conn = conn();
-    let id = media_price_record(
+    media_price_record(
         &mut conn,
         "observed-reconcile",
         json!({}),
@@ -235,10 +235,7 @@ fn observed_only_media_reconciliation_does_not_queue_pricing() {
     // Start with the queue empty to exercise reconciliation independently of ingest.
     conn.execute("DELETE FROM pricing_pending", []).unwrap();
     let tx = conn.transaction().unwrap();
-    assert_eq!(
-        reconcile_pending_range_in_tx(&tx, None, Some(&id)).unwrap(),
-        0
-    );
+    assert_eq!(reconcile_pending_range_in_tx(&tx, 0, None).unwrap(), 0);
     tx.commit().unwrap();
     assert!(pending_events(&conn, PendingRun::After(0), 10)
         .unwrap()

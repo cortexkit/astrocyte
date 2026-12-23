@@ -1240,29 +1240,27 @@ pub fn pending_events(
     Ok((events, steps))
 }
 
-/// The id of the event `chunk` events after `after` (or after the start when
-/// `after` is absent), or `None` when fewer than `chunk` events remain. The
-/// reconciliation walks the ledger in these id ranges so it never holds the
+/// The key of the event `chunk` events after `after`, or `None` when fewer than
+/// `chunk` events remain. Keys start at 1, so a walk starts after 0. The
+/// reconciliation walks the ledger in these key ranges so it never holds the
 /// store for a whole-ledger scan at once. A chunk of zero events has no last
 /// event, so the type rules it out rather than this answering for it.
+///
+/// The walk follows `event_key`, not `event_id`: rows, measurements and charges
+/// of neighbouring keys lie together in the file, while ids are hashes. By id,
+/// each event cost several random page reads, 200 GB for 6.6 million events.
 pub fn reconcile_chunk_end(
     conn: &Connection,
-    after: Option<&str>,
+    after: i64,
     chunk: std::num::NonZeroUsize,
-) -> rusqlite::Result<Option<String>> {
+) -> rusqlite::Result<Option<i64>> {
     let offset = i64::try_from(chunk.get() - 1).unwrap_or(i64::MAX);
-    let (comparison, cursor) = match after {
-        Some(after) => (">", after),
-        None => (">=", ""),
-    };
     conn.query_row(
-        &format!(
-            "SELECT event_id FROM usage_event
-             WHERE event_id {comparison} ?1
-             ORDER BY event_id
-             LIMIT 1 OFFSET ?2"
-        ),
-        params![cursor, offset],
+        "SELECT event_key FROM usage_event
+         WHERE event_key > ?1
+         ORDER BY event_key
+         LIMIT 1 OFFSET ?2",
+        params![after, offset],
         |row| row.get(0),
     )
     .optional()
@@ -1290,9 +1288,9 @@ pub fn mark_queue_reconcile_completed_in_tx(
     Ok(())
 }
 
-/// Enqueue every event in the id range `(after, through]` that needs pricing
-/// and is not already queued; either bound may be absent. Returns how many
-/// were enqueued.
+/// Enqueue every event in the key range `(after, through]` that needs pricing
+/// and is not already queued; without `through` the range has no end. Returns
+/// how many were enqueued.
 ///
 /// This is the old whole-ledger selection, kept as a check on the queue
 /// rather than as the way work is found. Every event it enqueues is one that
@@ -1300,30 +1298,20 @@ pub fn mark_queue_reconcile_completed_in_tx(
 /// defect to report, not routine work.
 pub fn reconcile_pending_range_in_tx(
     conn: &Connection,
-    after: Option<&str>,
-    through: Option<&str>,
+    after: i64,
+    through: Option<i64>,
 ) -> rusqlite::Result<usize> {
-    let (lower, lower_value) = match after {
-        Some(after) => (">", after),
-        None => (">=", ""),
-    };
-    let upper = if through.is_some() {
-        "AND event.event_id <= ?2"
-    } else {
-        "AND ?2 IS NULL"
-    };
     let headless = billed_measurement_has_no_head!();
     conn.execute(
         &format!(
             "INSERT OR IGNORE INTO pricing_pending (event_key)
              SELECT DISTINCT measurement.event_key
              FROM usage_event event JOIN measurement USING(event_key)
-              WHERE event.event_id {lower} ?1
-                {upper}
+              WHERE event.event_key > ?1 AND event.event_key <= ?2
                 AND event.charge_basis <> 'unknown'
                 AND {headless}"
         ),
-        params![lower_value, through],
+        params![after, through.unwrap_or(i64::MAX)],
     )
 }
 
@@ -3164,27 +3152,71 @@ mod tests {
 
     /// A chunk of `n` ends at the `n`th event after the cursor, so a chunk of
     /// one ends at the very next event; a chunk longer than what remains has
-    /// no end and is the walk's last.
+    /// no end and is the walk's last. Chunks follow the order of recording,
+    /// whatever the ids are.
     #[test]
     fn a_reconcile_chunk_ends_at_its_nth_event_and_none_past_the_end() {
         let conn = conn();
-        for event_id in ["ev-a", "ev-b", "ev-c"] {
+        let keys = ["ev-c", "ev-a", "ev-b"].map(|event_id| {
             conn.execute(
                 "INSERT INTO usage_event (event_id,producer,producer_ref,recorded_at_ms,charge_basis)
                  VALUES (?1,'broca',?1,1,'unknown')",
                 [event_id],
             )
             .unwrap();
-        }
+            conn.last_insert_rowid()
+        });
         let chunk = |events: usize| std::num::NonZeroUsize::new(events).unwrap();
-        let end = |after: Option<&str>, events: usize| {
-            reconcile_chunk_end(&conn, after, chunk(events)).unwrap()
+        let end =
+            |after: i64, events: usize| reconcile_chunk_end(&conn, after, chunk(events)).unwrap();
+        assert_eq!(end(0, 1), Some(keys[0]));
+        assert_eq!(end(keys[0], 1), Some(keys[1]));
+        assert_eq!(end(0, 3), Some(keys[2]));
+        assert_eq!(end(0, 4), None);
+        assert_eq!(end(keys[1], 2), None);
+    }
+
+    /// A range holds the events recorded after `after` up to `through`, and
+    /// SQLite reaches them without the index of the hashed ids.
+    #[test]
+    fn a_reconcile_range_follows_the_order_of_recording() {
+        let mut conn = conn();
+        for name in ["one", "two", "three"] {
+            let measurements = vec![measurement("input", Some(1))];
+            record(
+                &mut conn,
+                name,
+                ChargeBasis::MeteredApi,
+                Some(700),
+                measurements,
+            );
+        }
+        let mut keys = conn
+            .prepare("SELECT event_key FROM usage_event ORDER BY event_key")
+            .unwrap();
+        let keys = keys
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let queued = |after: i64, through: Option<i64>| {
+            conn.execute("DELETE FROM pricing_pending", []).unwrap();
+            let added = reconcile_pending_range_in_tx(&conn, after, through).unwrap();
+            let mut queued = conn
+                .prepare("SELECT event_key FROM pricing_pending ORDER BY event_key")
+                .unwrap();
+            let queued = queued
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(added, queued.len());
+            queued
         };
-        assert_eq!(end(None, 1).as_deref(), Some("ev-a"));
-        assert_eq!(end(Some("ev-a"), 1).as_deref(), Some("ev-b"));
-        assert_eq!(end(None, 3).as_deref(), Some("ev-c"));
-        assert_eq!(end(None, 4), None);
-        assert_eq!(end(Some("ev-b"), 2), None);
+        assert_eq!(queued(0, None), keys);
+        assert_eq!(queued(keys[0], Some(keys[1])), [keys[1]]);
+        assert_eq!(queued(keys[1], None), [keys[2]]);
+        assert!(queued(keys[2], None).is_empty());
     }
 
     #[test]
