@@ -19,11 +19,14 @@ use serde_json::{json, Value};
 use crate::canon::CanonError;
 use crate::catalog_client::{
     cache_write_ttl, parse_rate_key, requested_rate_mode, stated_mode_condition, tier_thresholds,
-    CatalogClient, CatalogClientError, CatalogLookup, CatalogSnapshot, RATE_ROLES, RATE_UNITS,
+    token_rate_key, CatalogClient, CatalogClientError, CatalogLookup, CatalogSnapshot, RATE_ROLES,
+    RATE_UNITS,
 };
 use crate::fact::ChargeBasis;
 use crate::ingest::INCLUSIVE_OUTPUT_SOURCE;
 use crate::money::{round_nano_num, MoneyError, NUMERATOR_SCALE};
+use crate::multiplier::{rates_from_snapshot, ModelResolution};
+use crate::valuation::{is_one_request, RateSelection};
 
 mod time_window;
 
@@ -359,6 +362,9 @@ pub struct RepricePlan {
     charge_basis: ChargeBasis,
     currency: Option<String>,
     pricing_generation: u64,
+    /// Whether the event is exactly one request to the provider, so that its
+    /// prompt decides which context tier applies.
+    one_request: bool,
     /// The effective catalog mode, or `None` when no mode was recorded.
     /// A media fact's `speed_mode` takes precedence over the call mode.
     mode: Option<String>,
@@ -480,7 +486,8 @@ fn read_plan_in_tx(
         &format!(
             "SELECT e.provider,e.model,e.account_ref,e.occurred_at_ms,e.charge_basis,e.currency,
                     e.pricing_generation,e.producer,e.event_key,e.media_facts,
-                    COALESCE(e.resolved_credential,e.auth_selection),{EVENT_PRICING_MODE_SQL}
+                    COALESCE(e.resolved_credential,e.auth_selection),{EVENT_PRICING_MODE_SQL},
+                    b.event_key IS NOT NULL
              FROM usage_event e LEFT JOIN broca_attempt_detail b USING(event_key)
              LEFT JOIN event_requested_mode r USING(event_key)
              WHERE e.event_id=?1"
@@ -514,6 +521,7 @@ fn read_plan_in_tx(
                 crate::media::read_facts(row, 9)?,
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, Option<String>>(11)?,
+                row.get::<_, bool>(12)?,
             ))
         },
     )
@@ -605,6 +613,7 @@ fn read_plan_in_tx(
         basis_correction: corrected_basis.is_some(),
         event_id: event_id.to_string(),
         event_key: event.8,
+        one_request: is_one_request(&event.7, event.12),
         producer: event.7,
         provider: event.0,
         model: event.1,
@@ -1323,6 +1332,11 @@ fn resolve_catalog_snapshot(
     snapshot: &CatalogSnapshot,
     window: &WindowAt,
 ) -> Result<ResolvedReprice, PricingError> {
+    // A call above a context threshold is priced at the tier's rates when it is
+    // one request. An event above one is refused as `rate_tiered` when it can
+    // sum up several requests, because none of them need be above it, and any
+    // event is refused when its prompt is unknown.
+    //
     // Tier refusals leave `catalog_entry` NULL. That column holds
     // only what the catalog sent, as on a priced row; an object built here
     // (the model key with the tier thresholds or the unreadable tier key)
@@ -1346,6 +1360,8 @@ fn resolve_catalog_snapshot(
             None,
         ));
     };
+    // The call's prompt and the model's rates, when the prompt crosses a threshold.
+    let mut crossed = None;
     if !thresholds.is_empty() {
         // The threshold is tested against the whole prompt, measured from
         // every measurement of the event, not only the ones being priced
@@ -1358,12 +1374,28 @@ fn resolve_catalog_snapshot(
                 measurement.quantity_exponent,
             )
         }));
-        let crosses_or_lacks_selector = prompt.is_none_or(|prompt| {
+        let crosses = |prompt: &PromptSize| {
             thresholds
                 .iter()
                 .any(|threshold| prompt.exceeds(*threshold))
-        });
-        if crosses_or_lacks_selector {
+        };
+        if let Some(prompt) = prompt.filter(crosses) {
+            // The sum of several requests says nothing about the size of one,
+            // and media selectors are no part of the tier selection.
+            let decidable = plan.one_request
+                && plan
+                    .all_measurements
+                    .iter()
+                    .all(|measurement| measurement.price_selectors.is_empty());
+            if let (true, ModelResolution::Rates(rates)) =
+                (decidable, rates_from_snapshot(snapshot))
+            {
+                crossed = Some((prompt, rates));
+            }
+        }
+        // A sum below every threshold leaves no request above one, so the base
+        // rates price it.
+        if crossed.is_none() && prompt.as_ref().is_none_or(crosses) {
             return Ok(unpriced_all(
                 plan,
                 UnpricedReason::RateTiered,
@@ -1388,6 +1420,12 @@ fn resolve_catalog_snapshot(
             _ => None,
         };
         let window_name = active.map(|active| active.name.as_str());
+        let selection = crossed
+            .as_ref()
+            .map(|(prompt, rates)| {
+                RateSelection::new(rates, Some(*prompt), stated_mode_condition(mode))
+            })
+            .filter(|_| is_token_measurement(&measurement.role, &measurement.unit));
         let rate_role = match measurement.role.as_str() {
             "reasoning"
                 if reasoning_rule
@@ -1405,6 +1443,10 @@ fn resolve_catalog_snapshot(
                 "input"
             }
             role => role,
+        };
+        let choice = match &selection {
+            Some(selection) => RateChoice::tiered(snapshot, selection, measurement, window_name),
+            None => RateChoice::recorded(snapshot, measurement, rate_role, mode, window_name),
         };
         let decision = match priced_quantity(plan, measurement) {
             None => ChargeDecision::Unpriced {
@@ -1425,7 +1467,7 @@ fn resolve_catalog_snapshot(
                 match resolve_measurement(
                     snapshot,
                     measurement,
-                    rate_role,
+                    &choice,
                     mode,
                     active,
                     quantity_units,
@@ -1437,9 +1479,7 @@ fn resolve_catalog_snapshot(
                         ..
                     } => price_stated_zero(
                         snapshot,
-                        measurement,
-                        rate_role,
-                        mode,
+                        &choice,
                         active,
                         (quantity_units, quantity_exponent),
                         entry,
@@ -1542,7 +1582,7 @@ pub(crate) fn measurement_list_numerator(
     match resolve_measurement(
         snapshot,
         &measurement,
-        rate_role,
+        &RateChoice::recorded(snapshot, &measurement, rate_role, mode, None),
         mode,
         None,
         units,
@@ -1594,9 +1634,7 @@ pub(crate) fn measurement_list_numerator(
 /// which is also the currency of the event's rows priced from the same reply.
 fn price_stated_zero(
     snapshot: &CatalogSnapshot,
-    measurement: &MeasurementPlan,
-    rate_role: &str,
-    recorded_mode: Option<&str>,
+    choice: &RateChoice<'_>,
     window: Option<&ActiveWindow>,
     (quantity_units, quantity_exponent): (i64, i32),
     mut entry: Value,
@@ -1611,7 +1649,7 @@ fn price_stated_zero(
         return unpriced(UnpricedReason::StatedZeroRequiresPolicy, entry);
     };
     if let Some(window) = window {
-        let (key, base) = window_base(snapshot, measurement, rate_role, recorded_mode);
+        let base = choice.window_base(snapshot);
         let base_is_zero = base.is_some_and(|base| {
             matches!(
                 serde_json::from_value::<RateValue>(base.clone()),
@@ -1623,7 +1661,7 @@ fn price_stated_zero(
         if !base_is_zero {
             // A window rate is the base rate times a multiplier, so a zero
             // beside any other base contradicts the reply's own definition.
-            entry["base"] = json!({"fact_key": key, "value": base});
+            entry["base"] = json!({"fact_key": choice.base_key, "value": base});
             entry["multiplier"] = json!(window.multiplier);
             return unpriced(UnpricedReason::RateUncertain, entry);
         }
@@ -1668,10 +1706,80 @@ fn own_token_rate_above_zero(snapshot: &CatalogSnapshot) -> Option<Amount> {
         )
 }
 
+/// The rate key that prices one measurement.
+struct RateChoice<'a> {
+    /// The role of the rate: another one than measured when a billing rule
+    /// names it.
+    role: &'a str,
+    /// `None` when no key can describe the measurement, or two keys do.
+    key: Option<String>,
+    /// The key that would price it outside any price window.
+    base_key: Option<String>,
+}
+
+impl<'a> RateChoice<'a> {
+    /// By the conditions the record states, for a prompt below every threshold.
+    fn recorded(
+        snapshot: &CatalogSnapshot,
+        measurement: &MeasurementPlan,
+        role: &'a str,
+        mode: Option<&str>,
+        window: Option<&str>,
+    ) -> Self {
+        let key = |window| measurement_rate_key(snapshot, measurement, role, mode, window);
+        Self {
+            role,
+            key: key(window),
+            base_key: key(None),
+        }
+    }
+
+    /// For a prompt above a threshold, by the same selection as the list value.
+    /// A call that is also inside a price window needs a rate that names both.
+    fn tiered(
+        snapshot: &CatalogSnapshot,
+        selection: &RateSelection<'a>,
+        measurement: &'a MeasurementPlan,
+        window: Option<&str>,
+    ) -> Self {
+        let ttl = cache_write_ttl(&measurement.unit);
+        let selected = selection.select(&measurement.role, ttl);
+        let base = token_rate_key(selected.role, &BTreeMap::new());
+        let key = |selectors| served_rate_key(snapshot, selected.role, None, &base, selectors);
+        let mut in_window = selected.selectors.clone();
+        if let Some(window) = window {
+            in_window.insert("window".into(), window.into());
+        }
+        Self {
+            role: selected.role,
+            key: key(in_window),
+            base_key: key(selected.selectors),
+        }
+    }
+
+    /// The rate outside any price window as served, or `None` when it is not
+    /// served, withheld or uncertain.
+    fn window_base<'s>(&self, snapshot: &'s CatalogSnapshot) -> Option<&'s Value> {
+        self.base_key
+            .as_deref()
+            .filter(|key| {
+                !snapshot.withheld_facts.contains_key(*key)
+                    && !snapshot.uncertain_facts.contains_key(*key)
+            })
+            .and_then(|key| snapshot.facts.get(key))
+    }
+}
+
+/// True when the catalog prices the measurement per million tokens. Only a cache
+/// write is recorded in units that name a lifetime.
+fn is_token_measurement(role: &str, unit: &str) -> bool {
+    unit == "token" || (role == "cache_write" && cache_write_ttl(unit).is_some())
+}
+
 fn resolve_measurement(
     snapshot: &CatalogSnapshot,
     measurement: &MeasurementPlan,
-    rate_role: &str,
+    choice: &RateChoice<'_>,
     recorded_mode: Option<&str>,
     window: Option<&ActiveWindow>,
     quantity_units: i64,
@@ -1698,10 +1806,7 @@ fn resolve_measurement(
     // than pricing it at the standard rate. A request recorded as standard,
     // or with no recorded mode, prices at the unconditional rate. A call
     // inside a price window likewise prices only at the window's rate.
-    let window_name = window.map(|window| window.name.as_str());
-    let fact_key =
-        measurement_rate_key(snapshot, measurement, rate_role, recorded_mode, window_name);
-    let Some(fact_key) = fact_key.as_deref() else {
+    let Some(fact_key) = choice.key.as_deref() else {
         return Ok(ChargeDecision::Unpriced {
             reason: UnpricedReason::NoRate,
             catalog_source: Some(snapshot.source.clone()),
@@ -1761,8 +1866,7 @@ fn resolve_measurement(
         ..
     } = &rate
     {
-        let is_token = measurement.unit == "token"
-            || (rate_role == "cache_write" && cache_write_ttl(&measurement.unit).is_some());
+        let is_token = is_token_measurement(choice.role, &measurement.unit);
         if (is_token && per.is_some())
             || (!is_token && !per.is_some_and(|per| per > 0))
             || matches!(increment, Increment::Quantum { quantity: 0 })
@@ -1775,14 +1879,7 @@ fn resolve_measurement(
         }
     }
     if let (Some(window), RateValue::Priced { amount, .. }) = (window, &rate) {
-        if let Some(base) = window_base_mismatch(
-            snapshot,
-            measurement,
-            rate_role,
-            recorded_mode,
-            window,
-            amount,
-        ) {
+        if let Some(base) = window_base_mismatch(snapshot, choice, window, amount) {
             // The window rate is not exactly the base rate times the
             // window's multiplier, so the reply contradicts itself and
             // neither price is taken.
@@ -2087,8 +2184,21 @@ fn measurement_rate_key(
     if let Some(window) = window.filter(|_| token) {
         selectors.insert("window".into(), window.into());
     }
+    let unit = (!token).then_some(measurement.unit.as_str());
+    served_rate_key(snapshot, role, unit, &base, selectors)
+}
+
+/// The catalog's key for exactly these conditions. When it serves none, the
+/// key it would have, starting with `base`; when it serves two, `None`.
+fn served_rate_key(
+    snapshot: &CatalogSnapshot,
+    role: &str,
+    unit: Option<&str>,
+    base: &str,
+    selectors: BTreeMap<String, String>,
+) -> Option<String> {
     if selectors.is_empty() {
-        return Some(base);
+        return Some(base.to_owned());
     }
     // Selector ordering is not a pricing dimension. Match the complete set,
     // including catalog refusals, and never fall back to a less specific price.
@@ -2100,14 +2210,7 @@ fn measurement_rate_key(
         .collect();
     let mut matches = keys.into_iter().filter(|key| {
         parse_rate_key(key).is_ok_and(|parsed| {
-            parsed.role == role
-                && parsed.unit
-                    == if token {
-                        None
-                    } else {
-                        Some(measurement.unit.as_str())
-                    }
-                && parsed.selectors == selectors
+            parsed.role == role && parsed.unit == unit && parsed.selectors == selectors
         })
     });
     let first = matches.next();
@@ -2115,7 +2218,7 @@ fn measurement_rate_key(
         return None;
     }
     Some(first.cloned().unwrap_or_else(|| {
-        let mut absent = base;
+        let mut absent = base.to_owned();
         for (selector, value) in selectors {
             absent.push_str(&format!(".{selector}.{value}"));
         }
@@ -2130,39 +2233,18 @@ fn measurement_rate_key(
 /// catalog_entry.
 fn window_base_mismatch(
     snapshot: &CatalogSnapshot,
-    measurement: &MeasurementPlan,
-    rate_role: &str,
-    recorded_mode: Option<&str>,
+    choice: &RateChoice<'_>,
     window: &ActiveWindow,
     amount: &Amount,
 ) -> Option<Value> {
-    let (base_key, base_entry) = window_base(snapshot, measurement, rate_role, recorded_mode);
+    let base_entry = choice.window_base(snapshot);
     let exact = base_entry
         .and_then(|entry| serde_json::from_value::<RateValue>(entry.clone()).ok())
         .is_some_and(|base| {
             matches!(base, RateValue::Priced { amount: ref base_amount, .. }
                 if time_window::is_exact_multiple(base_amount, amount, window.multiplier))
         });
-    (!exact).then(|| json!({"fact_key": base_key, "value": base_entry}))
-}
-
-/// The key that prices `measurement` outside any window, and its rate as served.
-/// The rate is absent when it is not served, withheld or uncertain.
-fn window_base<'a>(
-    snapshot: &'a CatalogSnapshot,
-    measurement: &MeasurementPlan,
-    rate_role: &str,
-    recorded_mode: Option<&str>,
-) -> (Option<String>, Option<&'a Value>) {
-    let key = measurement_rate_key(snapshot, measurement, rate_role, recorded_mode, None);
-    let entry = key
-        .as_deref()
-        .filter(|key| {
-            !snapshot.withheld_facts.contains_key(*key)
-                && !snapshot.uncertain_facts.contains_key(*key)
-        })
-        .and_then(|key| snapshot.facts.get(key));
-    (key, entry)
+    (!exact).then(|| json!({"fact_key": choice.base_key, "value": base_entry}))
 }
 
 /// Keeps decimal quantities exact until money reaches its single rounding site.
@@ -2417,6 +2499,7 @@ mod tests {
     include!("pricing/time_window_tests.rs");
     include!("pricing/mode_name_tests.rs");
     include!("pricing/stated_zero_tests.rs");
+    include!("pricing/context_tier_tests.rs");
 
     #[test]
     fn corrupt_head_outcome_names_the_stored_value() {
@@ -4308,6 +4391,8 @@ mod tests {
         }
     }
 
+    /// The producer here can sum up several requests in one event, so nothing
+    /// says whether one of them was above the threshold.
     #[test]
     fn cache_write_ttl_tiered_snapshot_still_refuses_the_whole_event() {
         let mut conn = conn();
@@ -4421,8 +4506,9 @@ mod tests {
         assert_eq!(charged, Some(3_000_000));
     }
 
+    /// The producer here can sum up several requests in one event.
     #[test]
-    fn threshold_crossing_request_is_unpriced_instead_of_guessing_scheme() {
+    fn threshold_crossing_sum_of_requests_is_unpriced_instead_of_guessing_their_sizes() {
         let mut conn = conn();
         let event_id = record(
             &mut conn,
@@ -4494,7 +4580,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Records a metered event and prices it against a catalog serving
+    /// Records a metered event of a producer that can sum up several requests in
+    /// one event and prices it against a catalog serving
     /// `rate.input` and `rate.cache_read` with a tier above 272,000 tokens.
     fn price_against_272k_tier(
         conn: &mut Connection,
@@ -4592,7 +4679,7 @@ mod tests {
     }
 
     /// The threshold applies to the whole prompt: a cache read large enough
-    /// to carry the prompt past it refuses the request even though its
+    /// to carry the summed prompt past it refuses the event even though its
     /// uncached input alone is far below.
     #[test]
     fn cached_prompt_over_the_threshold_is_refused_though_input_alone_is_under() {
@@ -4702,8 +4789,9 @@ mod tests {
             .into_iter()
             .map(|(reason, _, _, _, charge)| (reason, charge))
             .collect();
-        // Cache writes bring the whole prompt to 260,000 tokens, so the tier
-        // refuses even the roles that have unconditional rates.
+        // Cache writes bring the whole prompt to 260,000 tokens. The event can
+        // sum up several requests, so the tier refuses even the roles that
+        // have unconditional rates.
         assert_eq!(
             charges,
             vec![(Some("rate_tiered".into()), None); 3],

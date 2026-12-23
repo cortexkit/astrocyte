@@ -9,8 +9,14 @@ use crate::catalog_client::{
     RATE_ROLES,
 };
 use crate::money::MoneyError;
-use crate::multiplier::{ModelResolution, MultiplierError, RateState, RoleTokens};
-use crate::pricing::{effective_output, prompt_size, EffectiveOutput};
+use crate::multiplier::{ModelRates, ModelResolution, MultiplierError, RateState, RoleTokens};
+use crate::pricing::{effective_output, prompt_size, EffectiveOutput, PromptSize};
+
+/// Whether an event is exactly one model call. The ledger and the list value
+/// both place only such an event in a context tier.
+pub(crate) fn is_one_request(producer: &str, broca_attempt: bool) -> bool {
+    broca_attempt || PER_REQUEST_PRODUCERS.contains(&producer)
+}
 
 /// Producers whose usage event is exactly one model call, so a tiered rate
 /// (`.above_context.<size>`) can be decided from the event's own prompt. Every
@@ -273,6 +279,134 @@ fn quantity_measurements(event: &EventTokens, role: &str, ttl: Option<&str>) -> 
         .collect()
 }
 
+/// The rate that prices one measurement of a call.
+pub(crate) struct SelectedRate<'a> {
+    /// The role of the rate: another one than measured when a billing rule
+    /// names it.
+    pub(crate) role: &'a str,
+    /// The conditions in the rate's key; none for the base rate.
+    pub(crate) selectors: BTreeMap<String, String>,
+    /// The rate, `None` when the catalog serves none, or the reason why no other
+    /// rate stands in for it.
+    state: Result<Option<&'a RateState>, &'static str>,
+}
+
+/// Picks the rate of each measurement by the call's prompt, mode and cache
+/// lifetime. The list value and the ledger both use it, so that they price a
+/// call above a context threshold by the same rates.
+pub(crate) struct RateSelection<'a> {
+    rates: &'a ModelRates,
+    /// `None` when the event sums up several requests, whose sizes are unknown.
+    prompt: Option<PromptSize>,
+    stated_mode: Option<&'a str>,
+    reasoning_rule: bool,
+    cache_write_rule: bool,
+}
+
+impl<'a> RateSelection<'a> {
+    pub(crate) fn new(
+        rates: &'a ModelRates,
+        prompt: Option<PromptSize>,
+        stated_mode: Option<&'a str>,
+    ) -> Self {
+        Self {
+            rates,
+            prompt,
+            stated_mode,
+            reasoning_rule: matches!(
+                rates.base.get("reasoning"),
+                Some(RateState::BilledAs {
+                    key: BillingRateKey::Output
+                })
+            ),
+            cache_write_rule: matches!(
+                rates.base.get("cache_write"),
+                Some(RateState::BilledAs {
+                    key: BillingRateKey::Input
+                })
+            ),
+        }
+    }
+
+    /// The rate for a measurement of `role`, after the catalog's billing rules.
+    pub(crate) fn select(&self, role: &'a str, ttl: Option<&str>) -> SelectedRate<'a> {
+        let selected = self.of_role(role, ttl);
+        if role == "reasoning" && self.reasoning_rule {
+            match selected.state {
+                // A specific reasoning verdict takes precedence over the base rule.
+                Ok(Some(state)) if !matches!(state, RateState::BilledAs { .. }) => selected,
+                _ => self.of_role("output", ttl),
+            }
+        } else if role == "cache_write" && ttl.is_none() {
+            match selected.state {
+                // A tier rule names its precise input key. A different input
+                // tier might otherwise be selected for the same prompt.
+                Ok(Some(RateState::BilledAs {
+                    key: BillingRateKey::InputAboveContext(threshold),
+                })) => SelectedRate {
+                    role: "input",
+                    selectors: BTreeMap::from([("above_context".into(), threshold.to_string())]),
+                    state: Ok(self
+                        .rates
+                        .tiers
+                        .get(threshold)
+                        .and_then(|rates| rates.get("input"))),
+                },
+                Ok(Some(RateState::BilledAs {
+                    key: BillingRateKey::Input,
+                })) => self.of_role("input", ttl),
+                Ok(None) | Err(_) if self.cache_write_rule => self.of_role("input", ttl),
+                _ => selected,
+            }
+        } else {
+            selected
+        }
+    }
+
+    /// The rate of `role` itself. It uses its own largest exceeded threshold.
+    fn of_role(&self, role: &'a str, ttl: Option<&str>) -> SelectedRate<'a> {
+        let rates = self.rates;
+        let tier = self
+            .prompt
+            .and_then(|prompt| rates.context_tier_for_role(role, prompt, self.stated_mode));
+        let mut selectors = BTreeMap::new();
+        if let Some(ttl) = ttl {
+            selectors.insert("ttl".into(), ttl.into());
+        }
+        if let Some(mode) = self.stated_mode {
+            selectors.insert("mode".into(), mode.into());
+        }
+        if let Some(threshold) = tier {
+            selectors.insert("above_context".into(), threshold.to_string());
+        }
+        let exact = rates.conditional.get(&token_rate_key(role, &selectors));
+        let state = match (ttl, self.stated_mode, tier) {
+            // A lifetime is a measurement dimension, never a hint to use the
+            // vendor's default write price or a less-specific condition set.
+            (Some(_), _, _) => Ok(exact),
+            // Without a complete mode/tier rate, neither condition's
+            // price alone describes the recorded request.
+            (None, Some(_), Some(_)) => exact.map(Some).ok_or("mode_rate_above_tier"),
+            // A stated mode is priced at its own rate or not at all.
+            (None, Some(mode), None) => Ok(rates.modes.get(mode).and_then(|rates| rates.get(role))),
+            // A role without a crossed tier uses its base rate. Conditional
+            // tiers alone do not supply an unconditional tier price.
+            (None, None, _) => Ok(tier
+                .and_then(|threshold| rates.tiers.get(&threshold))
+                .and_then(|tier_rates| tier_rates.get(role))
+                .or_else(|| {
+                    selectors.clear();
+                    rates.base.get(role)
+                })),
+        };
+        SelectedRate {
+            role,
+            selectors,
+            state,
+        }
+    }
+}
+
 /// Value one event without mutating a multiplier line or rounding its numerator.
 pub fn value_event(
     resolution: Option<&ModelResolution>,
@@ -335,8 +469,7 @@ pub fn value_event(
     // one call. Each role uses its own largest exceeded threshold.
     // The prompt is read from the event's measurements as stored, including
     // lifetime-split cache writes, using the ledger's prompt-size function.
-    let per_request =
-        event.broca_attempt || PER_REQUEST_PRODUCERS.contains(&event.producer.as_str());
+    let per_request = is_one_request(&event.producer, event.broca_attempt);
     let prompt =
         prompt_size(event.roles.iter().map(|(role, unit, _, units, exponent)| {
             (role.as_str(), unit.as_str(), *units, *exponent)
@@ -388,93 +521,12 @@ pub fn value_event(
             .checked_add(event_total)
             .ok_or(MoneyError::OutOfRange)?;
     }
-    let mode_rates = stated_mode.map(|mode| model_rates.modes.get(mode));
-    let select_rate = |rate_role: &str, ttl: Option<&str>| {
-        let tier = if per_request {
-            prompt.and_then(|prompt| {
-                model_rates.context_tier_for_role(rate_role, prompt, stated_mode)
-            })
-        } else {
-            None
-        };
-        let mut selectors = BTreeMap::new();
-        if let Some(ttl) = ttl {
-            selectors.insert("ttl".into(), ttl.into());
-        }
-        if let Some(mode) = stated_mode {
-            selectors.insert("mode".into(), mode.into());
-        }
-        if let Some(threshold) = tier {
-            selectors.insert("above_context".into(), threshold.to_string());
-        }
-        let exact = model_rates
-            .conditional
-            .get(&token_rate_key(rate_role, &selectors));
-        if ttl.is_some() {
-            // A lifetime is a measurement dimension, never a hint to use the
-            // vendor's default write price or a less-specific condition set.
-            Ok(exact)
-        } else {
-            match mode_rates {
-                // Without a complete mode/tier rate, neither condition's
-                // price alone describes the recorded request.
-                Some(_) if tier.is_some() && exact.is_none() => Err("mode_rate_above_tier"),
-                // A stated mode is priced at its own rate or not at all.
-                Some(_) if tier.is_some() => Ok(exact),
-                Some(rates) => Ok(rates.and_then(|rates| rates.get(rate_role))),
-                // A role without a crossed tier uses its base rate. Conditional
-                // tiers alone do not supply an unconditional tier price.
-                None => Ok(tier
-                    .and_then(|threshold| model_rates.tiers.get(&threshold))
-                    .and_then(|tier_rates| tier_rates.get(rate_role))
-                    .or_else(|| model_rates.base.get(rate_role))),
-            }
-        }
-    };
-    let reasoning_rule = matches!(
-        model_rates.base.get("reasoning"),
-        Some(RateState::BilledAs {
-            key: BillingRateKey::Output
-        })
-    );
-    let cache_write_rule = matches!(
-        model_rates.base.get("cache_write"),
-        Some(RateState::BilledAs {
-            key: BillingRateKey::Input
-        })
-    );
+    let selection = RateSelection::new(model_rates, prompt.filter(|_| per_request), stated_mode);
     for ((role, ttl), quantity) in quantities {
         if quantity == 0 {
             continue;
         }
-        let state = if role == "reasoning" && reasoning_rule {
-            match select_rate(role, ttl) {
-                // A specific reasoning verdict takes precedence over the base rule.
-                selected @ Ok(Some(state)) if !matches!(state, RateState::BilledAs { .. }) => {
-                    selected
-                }
-                _ => select_rate("output", ttl),
-            }
-        } else if role == "cache_write" && ttl.is_none() {
-            match select_rate(role, ttl) {
-                // A tier rule names its precise input key. A different input
-                // tier might otherwise be selected for the same prompt.
-                Ok(Some(RateState::BilledAs {
-                    key: BillingRateKey::InputAboveContext(threshold),
-                })) => Ok(model_rates
-                    .tiers
-                    .get(threshold)
-                    .and_then(|rates| rates.get("input"))),
-                Ok(Some(RateState::BilledAs {
-                    key: BillingRateKey::Input,
-                })) => select_rate("input", ttl),
-                Ok(None) | Err(_) if cache_write_rule => select_rate("input", ttl),
-                selected => selected,
-            }
-        } else {
-            select_rate(role, ttl)
-        };
-        match state {
+        match selection.select(role, ttl).state {
             Ok(Some(RateState::Priced { units_per_million })) => {
                 let product = i128::from(*units_per_million)
                     .checked_mul(i128::from(quantity))

@@ -1860,6 +1860,8 @@ fn broca_attempt_fast_mode_uses_only_fast_rates_and_retains_payer_and_split() {
 
 #[test]
 fn broca_attempt_same_model_shares_price_on_individual_prompt_sizes() {
+    // Two shares of one attempt have 160 tokens together, but each is below the
+    // threshold of 100. The third share is above it and pays the tier's rate.
     let mut rows = sample_rows(POOLED);
     rows[0]["usage"] = json!({"input_tokens":261});
     let share = |input| {
@@ -1893,7 +1895,7 @@ fn broca_attempt_same_model_shares_price_on_individual_prompt_sizes() {
         |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, i64>(2)?,r.get::<_, String>(3)?,r.get::<_, i64>(4)?,r.get::<_, Option<i64>>(5)?,r.get::<_, Option<String>>(6)?))),
         [("att_20".into(),"a_new_outcome".into(),0,"claude".into(),70,Some(70_000),None),
          ("att_20".into(),"a_new_outcome".into(),1,"claude".into(),90,Some(90_000),None),
-         ("att_40".into(),"complete".into(),0,"claude".into(),101,None,Some("rate_tiered".into()))]);
+         ("att_40".into(),"complete".into(),0,"claude".into(),101,Some(202_000),None)]);
 }
 
 #[test]

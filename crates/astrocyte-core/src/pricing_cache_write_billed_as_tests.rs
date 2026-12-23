@@ -45,6 +45,8 @@ fn cache_write_billed_as_ledger(
     Ok(rows)
 }
 
+/// The producer here can sum up several requests, so a sum above the threshold
+/// is refused.
 #[test]
 fn cache_write_billed_as_ledger_uses_input_below_tier_but_refuses_the_whole_crossing_event() {
     let reply = cache_write_vector();

@@ -82,6 +82,8 @@ fn reasoning_billed_as_anthropic_dated_ledger() {
     assert_reasoning_billed_as_sample("anthropic-dated.json", None, 20_000_000_000, "rate.output");
 }
 
+/// The producer here can sum up several requests, so a sum above the threshold
+/// is refused.
 #[test]
 fn reasoning_billed_as_ledger_follows_fast_mode_but_still_refuses_crossed_tiers() {
     let response = crate::test_support::reasoning_vector("openai-dated.json");

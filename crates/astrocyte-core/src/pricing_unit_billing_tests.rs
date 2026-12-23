@@ -596,8 +596,8 @@ fn cache_lifetime_golden_prices_each_anthropic_write_at_its_lifetime() {
 
 /// GPT-6.1 Sol as fusiform serves it carries lifetime prices on its
 /// above-272k tier too (`rate.cache_write.above_context.272000.ttl.12h`).
-/// The reply must decode, and the ledger still refuses a tiered model's
-/// event whole rather than choosing a tier.
+/// The reply must decode, and the ledger refuses the event whole, because its
+/// producer can sum up several requests and the sum is above the threshold.
 #[test]
 fn cache_lifetime_golden_tiered_openai_reply_decodes_and_refuses_as_tiered() {
     let response = cache_lifetime_vector(
@@ -656,7 +656,7 @@ fn dated_cache_lifetime_golden_prices_each_anthropic_write_at_its_lifetime() {
 }
 
 /// GPT-6.1 Sol's dated reply carries its lifetime prices, including the
-/// above-272k tier's, and the ledger still refuses the tiered model whole.
+/// above-272k tier's, and the ledger still refuses a sum above it whole.
 #[test]
 fn dated_cache_lifetime_golden_tiered_openai_reply_decodes_and_refuses_as_tiered() {
     let response = cache_lifetime_vector(
