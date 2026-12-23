@@ -144,17 +144,35 @@ fn a_prompt_above_the_threshold_is_charged_at_the_tier_and_names_its_key() {
 fn a_summed_event_is_charged_only_when_no_request_can_be_above_the_threshold() {
     let roles = ["cache_read", "cache_write", "input", "output", "reasoning"];
     let mut conn = conn();
-    let below = astra_call("summing-producer", ASTRA_THRESHOLD);
-    let event_id = price_tier_call(&mut conn, &below, reply_for(ASTRA, astra()));
-    let rows = window_rows(&conn, &event_id);
-    assert_eq!(rows[2], priced_row("input", 16_000_000, "rate.input"));
-    assert!(rows.iter().all(|row| row.1 == "priced"));
+    for producer in ["goose", "broca"] {
+        let below = astra_call(producer, ASTRA_THRESHOLD);
+        let event_id = price_tier_call(&mut conn, &below, reply_for(ASTRA, astra()));
+        let rows = window_rows(&conn, &event_id);
+        assert_eq!(rows[2], priced_row("input", 16_000_000, "rate.input"));
+        assert!(rows.iter().all(|row| row.1 == "priced"));
 
-    let above = astra_call("summing-producer", ASTRA_THRESHOLD + 1);
-    let event_id = price_tier_call(&mut conn, &above, reply_for(ASTRA, astra()));
-    assert_eq!(window_rows(&conn, &event_id), all_refused_as_tiered(&roles));
-    let (numerator, unvalued) = list_value(&above, &reply_for(ASTRA, astra()));
-    assert!(numerator > 0 && unvalued.is_empty());
+        let above = astra_call(producer, ASTRA_THRESHOLD + 1);
+        let event_id = price_tier_call(&mut conn, &above, reply_for(ASTRA, astra()));
+        assert_eq!(window_rows(&conn, &event_id), all_refused_as_tiered(&roles));
+        let (numerator, unvalued) = list_value(&above, &reply_for(ASTRA, astra()));
+        assert!(numerator > 0 && unvalued.is_empty());
+    }
+}
+
+/// A request that thalamus-harness records without a transcript, such as a
+/// compaction, is one request, like a transcript's call.
+#[test]
+fn every_source_of_single_requests_is_charged_at_the_tier() {
+    let mut conn = conn();
+    for producer in ["claude-code", "codex", "gemini", "omp", "opencode", "pi", "thalamus-harness"] {
+        let call = astra_call(producer, ASTRA_THRESHOLD + 1);
+        let event_id = price_tier_call(&mut conn, &call, reply_for(ASTRA, astra()));
+        assert_eq!(
+            window_rows(&conn, &event_id)[2],
+            priced_row("input", 32_016_000, "rate.input.above_context.272000"),
+            "{producer}"
+        );
+    }
 }
 
 #[test]
@@ -460,7 +478,8 @@ fn random_call(dice: &mut Dice, reference: &str) -> EventRecordRequest {
     let output = (!dice.one_in(12)).then(|| dice.below(500));
     measurements.push(measurement("output", output));
     measurements.push(measurement("reasoning", Some(dice.below(500))));
-    let producer = ["opencode", "pi", "claude-code", "codex"][usize::try_from(dice.below(4)).unwrap()];
+    let producer = crate::valuation::PER_REQUEST_PRODUCERS
+        [usize::try_from(dice.below(7)).unwrap()];
     // The catalog never serves "priority" here.
     let mode = [None, Some("standard"), Some("fast"), Some("slow"), Some("priority")]
         [usize::try_from(dice.below(5)).unwrap()];

@@ -850,7 +850,8 @@ coverage and whole-event `rate_tiered` refusals precede selection.
 
 The ledger and the list value choose the rate of a call above a context threshold
 with the same code (`RateSelection` in `valuation.rs`). When the event is one
-request (a harness call or a BROCA attempt), each role takes the price above its
+request (a harness call except Goose's session totals, a request from
+thalamus-harness's payer store, or a BROCA attempt), each role takes the price above its
 own largest exceeded threshold, with the call's mode and cache lifetime. A role
 without a crossed tier keeps its base rate. A stated mode without a price for
 that tier is `no_rate`, and `billed_as` rules follow the tier. The charge's

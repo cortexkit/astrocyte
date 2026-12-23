@@ -19,11 +19,21 @@ pub(crate) fn is_one_request(producer: &str, broca_attempt: bool) -> bool {
 }
 
 /// Producers whose usage event is exactly one model call, so a tiered rate
-/// (`.above_context.<size>`) can be decided from the event's own prompt. Every
-/// other producer (BROCA) may bundle many calls into one event -- BROCA events
-/// reach prompts of 10.7M tokens, ten times any context limit -- so its events
-/// are priced at the base rate and their tokens are counted as flagged.
-const PER_REQUEST_PRODUCERS: [&str; 4] = ["opencode", "pi", "claude-code", "codex"];
+/// (`.above_context.<size>`) can be decided from the event's own prompt.
+/// `docs/harness-readers.md` says for each source what one event is. The others
+/// may bundle many calls into one event: Goose reports a whole session, and a
+/// BROCA run without attempt facts reaches prompts of 10.7M tokens, ten times
+/// any context limit. Their list value uses the base rate, and their tokens are
+/// counted as flagged.
+pub(crate) const PER_REQUEST_PRODUCERS: [&str; 7] = [
+    "claude-code",
+    "codex",
+    "gemini",
+    "omp",
+    "opencode",
+    "pi",
+    "thalamus-harness",
+];
 
 /// `(role, unit, source, quantity units, quantity exponent)` of one measurement.
 pub type MeasuredRole = (String, String, String, Option<i64>, Option<i32>);
