@@ -847,6 +847,26 @@ uses the selected output rate, including mode and context tiers where supported,
 unless an applicable reasoning variant states its own verdict. Without that
 rule, reasoning needs its own rate; if none applies it is unpriced. Ledger
 coverage and whole-event `rate_tiered` refusals precede selection.
+
+The ledger and the list value choose the rate of a call above a context threshold
+with the same code (`RateSelection` in `valuation.rs`). When the event is one
+request (a harness call or a BROCA attempt), each role takes the price above its
+own largest exceeded threshold, with the call's mode and cache lifetime. A role
+without a crossed tier keeps its base rate. A stated mode without a price for
+that tier is `no_rate`, and `billed_as` rules follow the tier. The charge's
+`catalog_entry.fact_key` names the tier's key, such as
+`rate.input.above_context.272000`. When an event can sum up several requests, its
+size says nothing about one of them: a sum below every threshold is priced at base
+rates, and a sum above one is refused whole with `rate_tiered`. An event with an
+unknown prompt on a tiered model is refused the same way. A call that is also
+inside a price window needs a rate that names both the tier and the window;
+without one it is `no_rate`. Calls refused before the ledger chose tiers keep their
+refusal until an operator reprices them with `spend.event.reprice`. Tests:
+`the_ledger_charges_what_the_list_value_says_for_random_replies_and_calls`,
+`a_prompt_above_the_threshold_is_charged_at_the_tier_and_names_its_key`,
+`a_summed_event_is_charged_only_when_no_request_can_be_above_the_threshold`,
+`a_tier_inside_a_price_window_needs_a_rate_for_both`,
+`an_old_tier_refusal_is_superseded_by_a_reprice_exactly_once`.
 A served `rate.cache_write` billed as `rate.input` uses the selected input rate
 for plain writes unless an applicable cache-write variant states its own verdict.
 A tier rule must name the same-tier input key, and lifetime-tagged writes still

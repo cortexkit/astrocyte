@@ -1671,7 +1671,9 @@ are omitted from integer totals without rounding and preserved exactly in detail
 unpriced_by_reason, pending_measurements}`. `priced` maps currency to signed
 integer nanos and includes only current `priced` charges; it is `{}` if none.
 Covered/unpriced/pending counts are never folded into money. Reasons are the
-ledger's closed set, including `no_rate`, `no_catalog_coverage`, `rate_tiered`,
+ledger's closed set, including `no_rate`, `no_catalog_coverage`, `rate_tiered`
+(the prompt is unknown, or it is above a context threshold and the event can sum up
+several requests; one request above a threshold is priced at that tier),
 `rate_inherited`, and `stated_zero_requires_policy` (the provider states the rate
 as zero and none of its own token rates for the model is above zero).
 Observed measurements count as unpriced under `unpriced_by_reason.observed_only`,
