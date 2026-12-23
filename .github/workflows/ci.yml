@@ -116,6 +116,12 @@ jobs:
         run: |
           python3 scripts/release/test_glibc_floor.py
           python3 scripts/release/test_windows_crt.py
+          python3 scripts/release/test_release_paths.py
+
+      # The release driver runs only on Linux and macOS.
+      - name: Release driver checks
+        if: runner.os == 'Linux'
+        run: python3 scripts/release/test_release.py
 
       - name: Format check
         run: scripts/fmt-check.sh

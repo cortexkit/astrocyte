@@ -179,11 +179,24 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/release/install-zig-tools.sh "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
+      # Without this, the program's panic messages name this runner's folders.
+      - name: Rename build folders in the program
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          python=python3
+          [ "${{ runner.os }}" = "Windows" ] && python=python
+          "$python" scripts/release/release_paths.py config "$RUST_TARGET" > target/release-paths.toml
+          cat target/release-paths.toml
+
       - name: Build Linux release binary for glibc 2.28
         if: runner.os == 'Linux'
         env:
           ZIG_TARGET: ${{ matrix.target }}${{ matrix.glibc }}
-        run: cargo zigbuild --locked --release --workspace --bin ck-astrocyte --target "$ZIG_TARGET"
+        run: cargo zigbuild --locked --release --workspace --bin ck-astrocyte --target "$ZIG_TARGET" --config target/release-paths.toml
 
       - name: Verify Linux release binary glibc requirements
         if: runner.os == 'Linux'
@@ -193,13 +206,13 @@ jobs:
 
       - name: Build release binary
         if: runner.os != 'Linux'
-        run: cargo build --locked --release -p astrocyte-module --bin ck-astrocyte --target ${{ matrix.target }}
+        run: cargo build --locked --release -p astrocyte-module --bin ck-astrocyte --target ${{ matrix.target }} --config target/release-paths.toml
 
       # Push CI runs the full Windows suite on x64. Exercise the installer-facing
       # commands on a native ARM64 runner too before packaging that target.
       - name: Test native Windows ARM64 placement commands
         if: matrix.target == 'aarch64-pc-windows-msvc'
-        run: cargo test --workspace --locked --target ${{ matrix.target }} --test version
+        run: cargo test --workspace --locked --target ${{ matrix.target }} --config target/release-paths.toml --test version
 
       # RUN THE BINARY, DO NOT ASSUME IT RUNS. An asset that cannot execute on
       # the platform it is named for is indistinguishable from a good one until a
@@ -222,6 +235,9 @@ jobs:
             echo "::error::binary reports '${reported}', release is '${expected}'"
             exit 1
           fi
+          python=python3
+          [ "${{ runner.os }}" = "Windows" ] && python=python
+          "$python" scripts/release/release_paths.py check "$bin"
 
       - name: Generate third-party notices
         uses: cortexkit/commons/.github/actions/third-party-notices@515876ab5958063bb4d0a41f7d2fa00908c88d6e
@@ -368,6 +384,8 @@ jobs:
         run: |
           set -euo pipefail
           cp astrocyte/release-manifest.json assets/
+          cp astrocyte/docs/module/astrocyte.md assets/module-astrocyte.md
+          (cd assets && sha256sum module-astrocyte.md > module-astrocyte.md.sha256)
           python3 astrocyte/scripts/release/release.py assets assets
 
       - name: Create an unpublished draft and verify the uploaded bytes

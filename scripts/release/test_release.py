@@ -101,6 +101,20 @@ class ReleaseChecks(unittest.TestCase):
         (self.directory / "release-manifest.json").write_text(
             '{"requires_core":"0.21.3","stores":{"store.db":3}}'
         )
+        page = self.directory / "module-astrocyte.md"
+        page.write_text("# Spending Tracker\n")
+        checksum = hashlib.sha256(page.read_bytes()).hexdigest()
+        (self.directory / "module-astrocyte.md.sha256").write_text(f"{checksum}  {page.name}\n")
+
+    def test_docs_page_is_released_with_its_checksum(self):
+        self.write_inventory()
+        page = self.directory / "module-astrocyte.md"
+        page.write_text("# Another page\n")
+        with self.assertRaisesRegex(ValueError, "module-astrocyte.md: checksum mismatch"):
+            release.check_assets(self.directory)
+        page.unlink()
+        with self.assertRaisesRegex(ValueError, "missing.*module-astrocyte.md"):
+            release.check_assets(self.directory)
 
     def test_exact_inventory_sidecars_and_root_executable(self):
         self.write_inventory()
@@ -117,7 +131,7 @@ class ReleaseChecks(unittest.TestCase):
 
         self.write_archive("windows-arm64", "ck-astrocyte.exe", "THIRD-PARTY-NOTICES.md")
         archive.write_bytes(archive.read_bytes() + b"tampered")
-        with self.assertRaisesRegex(ValueError, "windows-arm64.zip: ZIP checksum mismatch"):
+        with self.assertRaisesRegex(ValueError, "windows-arm64.zip: checksum mismatch"):
             release.check_assets(self.directory)
 
     def test_notices_must_be_nonempty_and_at_zip_root(self):
@@ -151,7 +165,7 @@ class ReleaseChecks(unittest.TestCase):
             release.subprocess, "Popen", side_effect=download
         ) as requests:
             release.verify_draft("owner/repo", "v0.1.0", self.directory)
-            self.assertEqual(requests.call_count, 11)
+            self.assertEqual(requests.call_count, 13)
             with self.assertRaisesRegex(ValueError, "already has a GitHub release or draft"):
                 release.check_new_draft("owner/repo", "v0.1.0")
             wrong_asset = "ck-astrocyte-windows-x64.zip.sha256"

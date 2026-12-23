@@ -14,7 +14,10 @@ import zipfile
 CRATES = ("astrocyte-core", "astrocyte-module", "astrocyte-readers")
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 ARCHIVES = {f"ck-astrocyte-{target}.zip" for target in TARGETS}
-ASSETS = ARCHIVES | {f"{name}.sha256" for name in ARCHIVES} | {"release-manifest.json"}
+# The documentation site takes a module's page from its release, under this name.
+PAGE = "module-astrocyte.md"
+CHECKSUMMED = ARCHIVES | {PAGE}
+ASSETS = CHECKSUMMED | {f"{name}.sha256" for name in CHECKSUMMED} | {"release-manifest.json"}
 
 
 def semver(value):
@@ -122,19 +125,24 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def check_sidecar(path):
+    sidecar = path.with_name(f"{path.name}.sha256").read_text().strip()
+    match = re.fullmatch(r"([a-fA-F0-9]{64}) [ *](.+)", sidecar)
+    if not match or match[2] != path.name:
+        raise ValueError(f"{path.name}.sha256 must name {path.name}")
+    if digest(path) != match[1].lower():
+        raise ValueError(f"{path.name}: checksum mismatch")
+
+
 def check_assets(directory):
     directory = Path(directory)
     check_inventory([path.name for path in directory.iterdir()])
     core_floor(directory / "release-manifest.json")
     check_stores(directory / "release-manifest.json")
+    check_sidecar(directory / PAGE)
     for name in sorted(ARCHIVES):
         archive = directory / name
-        sidecar = archive.with_suffix(".zip.sha256").read_text().strip()
-        match = re.fullmatch(r"([a-fA-F0-9]{64}) [ *](.+)", sidecar)
-        if not match or match[2] != name:
-            raise ValueError(f"{name}.sha256 must name {name}")
-        if digest(archive) != match[1].lower():
-            raise ValueError(f"{name}: ZIP checksum mismatch")
+        check_sidecar(archive)
         binary = "ck-astrocyte.exe" if "-windows-" in name else "ck-astrocyte"
         notices = "THIRD-PARTY-NOTICES.md"
         with zipfile.ZipFile(archive) as bundle:
@@ -144,7 +152,7 @@ def check_assets(directory):
                 raise ValueError(f"{name} must contain only the nonempty root files {binary} and {notices}")
             if bundle.testzip() is not None:
                 raise ValueError(f"{name}: ZIP member checksum mismatch")
-    print(f"release: checked all {len(ARCHIVES)} ZIPs, sidecars and release-manifest.json")
+    print(f"release: checked all {len(ARCHIVES)} ZIPs, the docs page, sidecars and release-manifest.json")
 
 
 def releases_for(repo, tag):

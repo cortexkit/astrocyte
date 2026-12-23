@@ -47,6 +47,17 @@ fi
 step "Release binary check fixtures"
 python3 scripts/release/test_glibc_floor.py
 python3 scripts/release/test_windows_crt.py
+python3 scripts/release/test_release_paths.py
+step "Release driver checks"
+release_python=""
+for candidate in python3 python3.14 python3.13 python3.12 python3.11; do
+  if "$candidate" -c 'import tomllib' >/dev/null 2>&1; then
+    release_python="$candidate"
+    break
+  fi
+done
+[ -n "$release_python" ] || { echo "The release driver needs Python 3.11 or newer" >&2; exit 1; }
+"$release_python" scripts/release/test_release.py
 
 if [ "$fast_only" = 1 ]; then
   echo "ASTROCYTE_GATE_FAST_OK $(git rev-parse HEAD)"
