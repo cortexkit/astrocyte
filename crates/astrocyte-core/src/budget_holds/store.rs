@@ -6,6 +6,8 @@ use rusqlite::{params, Connection, Transaction};
 
 use super::{checked_add, Hold, HoldIndex, HoldOwner, Increment, MatchedByRequest, RequestTerms};
 use crate::allowance::{BilledFraction, Billing};
+use crate::budget_periods::BudgetPeriods;
+use crate::report::reported_quantity_sql;
 use serde::{de::DeserializeOwned, Serialize};
 
 mod mirror;
@@ -247,21 +249,44 @@ pub(crate) const PRICEABLE_MEASUREMENT: &str = "m.kind <> 'observed'";
 // Both reservation matching and the status count use the same current-head test.
 pub(crate) const CURRENT_HEAD: &str = "c.event_key=m.event_key AND c.role=m.role AND c.unit=m.unit
     AND NOT EXISTS (SELECT 1 FROM priced_charge next WHERE next.supersedes=c.charge_key)";
-pub(crate) const UNRESOLVED: &str =
-    "c.charge_key IS NULL OR c.currency IS NOT 'USD' OR c.outcome='unpriced'";
 
-/// Count unmatched metered calls with at least one unresolved measurement.
-pub fn count_unresolved_unmatched(conn: &Connection) -> rusqlite::Result<i64> {
+/// True when a measurement's USD amount is not known. Never NULL.
+///
+/// Like event totals in `report`, a declined measurement of exactly zero is worth
+/// nothing at any rate, so it leaves nothing open. An absent quantity is not a
+/// zero, and a measurement that no pricing pass has examined stays open whatever
+/// its quantity. A charge in another currency can be above zero without usage
+/// when the rate has a minimum quantity, so only a zero amount settles it.
+pub(crate) fn unresolved_sql() -> String {
+    format!(
+        "c.charge_key IS NULL
+         OR ((c.outcome='unpriced' OR c.currency IS NOT 'USD')
+             AND (COALESCE(c.charge_nanos,0)<>0 OR ({}) IS NOT 0))",
+        reported_quantity_sql()
+    )
+}
+
+/// Count the metered calls dated in the current month that have no budget link
+/// and at least one unresolved measurement. The month totals leave out what
+/// these calls cost. An undated call belongs to no month and is not counted.
+pub fn count_unresolved_unmatched(
+    conn: &Connection,
+    periods: BudgetPeriods,
+) -> rusqlite::Result<i64> {
+    let unresolved = unresolved_sql();
     conn.prepare_cached(&format!(
         "SELECT COUNT(*) FROM usage_event e INDEXED BY usage_event_budget_occurred
-         WHERE e.charge_basis='metered_api'
+         WHERE e.charge_basis='metered_api' AND e.occurred_at_ms>=?1 AND e.occurred_at_ms<?2
            AND NOT EXISTS (SELECT 1 FROM budget_event_link l WHERE l.event_id=e.event_key)
            AND EXISTS (
                SELECT 1 FROM measurement m LEFT JOIN priced_charge c ON {CURRENT_HEAD}
-               WHERE m.event_key=e.event_key AND {PRICEABLE_MEASUREMENT} AND ({UNRESOLVED})
+               WHERE m.event_key=e.event_key AND {PRICEABLE_MEASUREMENT} AND ({unresolved})
            )"
     ))?
-    .query_row([], |row| row.get(0))
+    .query_row(
+        [periods.month.start_ms, periods.month.resets_at_ms],
+        |row| row.get(0),
+    )
 }
 
 /// Recompute reservation inputs for linked calls, including any without a durable hold yet.
@@ -274,13 +299,14 @@ pub fn read_billed_matched(
     conn: &Connection,
     billing: Option<&Billing<'_>>,
 ) -> Result<MatchedByRequest, String> {
+    let unresolved = unresolved_sql();
     // Starting from links avoids a ledger-wide scan. An inner measurement join
     // skips calls without priceable measurements: they are already resolved at zero.
     let mut statement = conn.prepare_cached(&format!(
             "SELECT l.request_id,COALESCE(e.occurred_at_ms,e.recorded_at_ms),
                     CASE WHEN c.outcome='priced' AND c.currency='USD' AND c.charge_basis='metered_api'
                          THEN c.charge_nanos END,
-                     ({UNRESOLVED}),e.resolved_credential,e.auth_selection
+                     ({unresolved}),e.resolved_credential,e.auth_selection
              FROM budget_event_link l
              CROSS JOIN usage_event e ON e.event_key=l.event_id
              CROSS JOIN measurement m ON m.event_key=e.event_key

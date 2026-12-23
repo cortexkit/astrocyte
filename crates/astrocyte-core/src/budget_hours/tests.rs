@@ -193,6 +193,10 @@ struct Seen {
     rounded: usize,
     matched: usize,
     unresolved: usize,
+    /// Unresolved calls the month's count leaves out: kept ones of another
+    /// month, and undated ones.
+    unresolved_elsewhere: usize,
+    unresolved_undated: usize,
     owners: usize,
     linked_usage: usize,
     reservations: usize,
@@ -524,8 +528,29 @@ impl World<'_> {
             reservations,
             self.holds.reservations(&whole, periods, now).unwrap()
         );
-        let unresolved = self.spend.unresolved_unmatched();
-        assert_eq!(unresolved, store::count_unresolved_unmatched(tx).unwrap());
+        let unresolved = self.spend.unresolved_unmatched(periods).unwrap();
+        assert_eq!(
+            unresolved,
+            store::count_unresolved_unmatched(tx, periods).unwrap()
+        );
+        let kept: i64 = self
+            .spend
+            .hours
+            .values()
+            .flat_map(|entry| &entry.unresolved)
+            .map(|(_, calls)| calls)
+            .sum();
+        let undated: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM usage_event e JOIN measurement m USING(event_key)
+                 WHERE e.occurred_at_ms IS NULL AND e.charge_basis='metered_api'
+                   AND m.kind<>'observed'
+                   AND NOT EXISTS (SELECT 1 FROM priced_charge c WHERE c.event_key=e.event_key)
+                   AND NOT EXISTS (SELECT 1 FROM budget_event_link l WHERE l.event_id=e.event_key))",
+            )
+            .unwrap()
+            .query_row([], |row| row.get(0))
+            .unwrap();
 
         // Bill each hour's share of a discounted day by itself, then the whole day.
         let mut days = BTreeMap::<_, (i128, i128)>::new();
@@ -551,6 +576,8 @@ impl World<'_> {
         seen.rounded += rounded;
         seen.matched += usize::from(matched.values().any(|spend| spend.priced_nanos > 0));
         seen.unresolved += usize::from(unresolved > 0);
+        seen.unresolved_elsewhere += usize::from(kept > unresolved);
+        seen.unresolved_undated += usize::from(undated);
         seen.owners += totals.scopes.len() - 1;
         seen.linked_usage += usize::from(usage.values().any(|usage| !usage.linked.is_empty()));
         seen.reservations += reservations.len();
@@ -597,6 +624,8 @@ fn simulate(seeds: std::ops::Range<u64>, steps: usize) {
         rounded,
         matched,
         unresolved,
+        unresolved_elsewhere,
+        unresolved_undated,
         owners,
         linked_usage,
         reservations,
@@ -608,6 +637,8 @@ fn simulate(seeds: std::ops::Range<u64>, steps: usize) {
             rounded,
             matched,
             unresolved,
+            unresolved_elsewhere,
+            unresolved_undated,
             owners,
             linked_usage,
             reservations,
@@ -690,6 +721,61 @@ fn budget_hours_read_only_the_hours_that_changed() {
     let later = at("2026-05-02T00:00:00Z");
     assert_eq!(refresh(later), (0, 0));
     assert_eq!(refresh(now), (40, 213));
+}
+
+/// In India a month starts at half past a UTC hour, so one UTC hour can hold
+/// calls of two months.
+#[test]
+fn budget_hours_count_unresolved_calls_of_the_current_local_month() {
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    let zone: Tz = "Asia/Kolkata".parse().unwrap();
+    let unpriced = |reference: &str, moment: Option<i64>, recorded: &str| {
+        let event = record(&tx, reference, &plain_call("run"), moment, at(recorded));
+        price(&tx, event, "metered_api", "USD", || Some(None));
+    };
+    for (reference, moment) in [
+        ("mid-march", "2026-03-15T12:00:00Z"),
+        ("last-of-march", "2026-03-31T18:20:00Z"),
+        ("first-of-april", "2026-03-31T18:30:00Z"),
+        ("april-same-hour", "2026-03-31T18:40:00Z"),
+    ] {
+        unpriced(reference, Some(at(moment)), moment);
+    }
+    for recorded in ["2026-03-20T12:00:00Z", "2026-04-01T12:00:00Z"] {
+        unpriced(recorded, None, recorded);
+    }
+
+    let mut spend = HourlySpend::default();
+    let mut refresh = |now: &str| {
+        let now = at(now);
+        let periods = BudgetPeriods::at(now, zone).unwrap();
+        let read = spend
+            .refresh(&tx, periods, zone, now, &BTreeMap::new())
+            .unwrap();
+        let unresolved = spend.unresolved_unmatched(periods).unwrap();
+        assert_eq!(
+            unresolved,
+            store::count_unresolved_unmatched(&tx, periods).unwrap()
+        );
+        (read, unresolved)
+    };
+    // Two dated hours and the undated calls are read once. A month that turns
+    // changes the count without another read.
+    assert_eq!(refresh("2026-03-31T18:29:00Z"), (3, 2));
+    assert_eq!(refresh("2026-03-31T18:30:00Z"), (0, 2));
+    unpriced(
+        "later-in-april",
+        Some(at("2026-04-02T00:00:00Z")),
+        "2026-04-02T00:00:00Z",
+    );
+    assert_eq!(refresh("2026-04-02T00:00:00Z"), (1, 3));
+    assert_eq!(refresh("2026-04-30T18:29:00Z"), (0, 3));
+    assert_eq!(refresh("2026-04-30T18:30:00Z"), (0, 0));
+    // By June the details of these hours are dropped, and a clock set back
+    // reads them again.
+    assert_eq!(refresh("2026-06-15T00:00:00Z"), (0, 0));
+    assert_eq!(refresh("2026-03-31T18:29:00Z"), (3, 2));
 }
 
 #[test]

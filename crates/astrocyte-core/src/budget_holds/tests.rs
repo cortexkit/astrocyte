@@ -36,21 +36,25 @@ fn event(tx: &Transaction<'_>, id: &str, basis: &str, date: i64, measures: usize
         .take(measures)
         .map(|role| crate::test_support::measurement(role, Some(1)))
         .collect();
-    event_with_measurements(tx, id, basis, date, &measurements)
+    record(
+        tx,
+        json!({"producer_ref":id, "charge_basis":basis, "measurements":measurements}),
+        date,
+    )
 }
 
-fn event_with_measurements(
-    tx: &Transaction<'_>,
-    id: &str,
-    basis: &str,
-    date: i64,
-    measurements: &[MeasurementInput],
-) -> i64 {
-    let request: EventRecordRequest = serde_json::from_value(json!({
-        "producer":"fixture", "producer_ref":id, "charge_basis":basis,
-        "measurements": measurements,
-    }))
-    .unwrap();
+/// A metered call dated `date`.
+fn dated_call(tx: &Transaction<'_>, id: &str, date: i64, measurements: &[MeasurementInput]) -> i64 {
+    let call = json!({"producer_ref":id, "charge_basis":"metered_api",
+        "occurred_at_ms":date, "measurements":measurements});
+    record(tx, call, date)
+}
+
+fn record(tx: &Transaction<'_>, mut call: serde_json::Value, date: i64) -> i64 {
+    if call.get("producer").is_none() {
+        call["producer"] = json!("fixture");
+    }
+    let request: EventRecordRequest = serde_json::from_value(call).unwrap();
     let recorded = record_event_in_tx(tx, &request, date, DeliveryPath::Pushed).unwrap();
     tx.query_row(
         "SELECT event_key FROM usage_event WHERE event_id=?1",
@@ -111,8 +115,8 @@ fn budget_holds_observed_measurements_do_not_keep_an_estimate_unresolved() {
     let measurements = [crate::test_support::measurement("input", Some(1)), observed];
     let tx = conn.unchecked_transaction().unwrap();
     durable::save_hold(&tx, hold).unwrap();
-    let linked = event_with_measurements(&tx, "linked", "metered_api", NOW, &measurements);
-    let unmatched = event_with_measurements(&tx, "unmatched", "metered_api", NOW, &measurements);
+    let linked = dated_call(&tx, "linked", NOW, &measurements);
+    let unmatched = dated_call(&tx, "unmatched", NOW, &measurements);
     durable::save_link(&tx, linked, "request", &owner(), NOW).unwrap();
     tx.commit().unwrap();
 
@@ -125,13 +129,13 @@ fn budget_holds_observed_measurements_do_not_keep_an_estimate_unresolved() {
         counted[&Scope::Overall].day.estimated_nanos,
         i128::from(7 * DOLLAR)
     );
-    assert_eq!(durable::count_unresolved_unmatched(&conn).unwrap(), 1);
+    assert_eq!(unresolved_this_month(&conn), 1);
 
     let tx = conn.unchecked_transaction().unwrap();
     for key in [linked, unmatched] {
         price(&tx, key, "input", 1, Some(3 * DOLLAR), "USD");
     }
-    event_with_measurements(&tx, "observed-only", "metered_api", NOW, &measurements[1..]);
+    dated_call(&tx, "observed-only", NOW, &measurements[1..]);
     tx.commit().unwrap();
 
     let matched = durable::read_matched(&conn).unwrap();
@@ -142,12 +146,114 @@ fn budget_holds_observed_measurements_do_not_keep_an_estimate_unresolved() {
     let estimated = counted
         .get(&Scope::Overall)
         .map_or(0, |overall| overall.day.estimated_nanos);
-    let unresolved = durable::count_unresolved_unmatched(&conn).unwrap();
+    let unresolved = unresolved_this_month(&conn);
     assert_eq!(
         (estimated, unresolved),
         (0, 0),
         "closed estimate, unmatched unresolved calls"
     );
+}
+
+fn unresolved_this_month(conn: &Connection) -> i64 {
+    durable::count_unresolved_unmatched(conn, periods(NOW)).unwrap()
+}
+
+/// A run used three dollars of input and reports a cache read that has no
+/// price. A cache read of zero tokens costs nothing at any price, so the run
+/// closes at its exact amount.
+#[test]
+fn budget_holds_close_when_only_a_zero_quantity_has_no_price() {
+    for (cache_read, estimated, unresolved) in [
+        (Some(0), 0, 0),
+        (Some(5), 4 * DOLLAR, 1),
+        // A producer that states no quantity has not said zero.
+        (None, 4 * DOLLAR, 1),
+    ] {
+        let conn = crate::test_support::conn();
+        let mut index = HoldIndex::default();
+        index
+            .place("hold".into(), owner(), grant("request", 7, "a", NOW))
+            .unwrap();
+        let after_close = index.release("hold", NOW + 1).unwrap().deadline_ms();
+        let measurements = [
+            crate::test_support::measurement("input", Some(1)),
+            crate::test_support::measurement("cache_read", cache_read),
+        ];
+        let tx = conn.unchecked_transaction().unwrap();
+        let linked = dated_call(&tx, "linked", NOW, &measurements);
+        let unmatched = dated_call(&tx, "unmatched", NOW, &measurements);
+        durable::save_link(&tx, linked, "request", &owner(), NOW).unwrap();
+        for key in [linked, unmatched] {
+            price(&tx, key, "input", 1, Some(3 * DOLLAR), "USD");
+        }
+        // No pricing pass has looked at the cache read yet.
+        let matched = durable::read_matched(&tx).unwrap();
+        assert_eq!(matched["request"].earliest_unresolved_ms, Some(NOW));
+        assert_eq!(unresolved_this_month(&tx), 1, "{cache_read:?}");
+
+        for key in [linked, unmatched] {
+            price(&tx, key, "cache_read", 2, None, "USD");
+        }
+        let matched = durable::read_matched(&tx).unwrap();
+        assert_eq!(matched["request"].priced_nanos, i128::from(3 * DOLLAR));
+        let counted = index
+            .reservations(&matched, periods(after_close), after_close)
+            .unwrap();
+        let day = counted
+            .get(&Scope::Overall)
+            .map(|scope| scope.day)
+            .unwrap_or_default();
+        assert_eq!(
+            (day.estimated_nanos, unresolved_this_month(&tx)),
+            (i128::from(estimated), unresolved),
+            "{cache_read:?}"
+        );
+    }
+}
+
+/// A rate with a minimum quantity charges for no usage. In another currency
+/// that amount is not known in dollars.
+#[test]
+fn budget_holds_zero_usage_in_another_currency_is_settled_only_at_a_zero_amount() {
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    let nothing = [crate::test_support::measurement("input", Some(0))];
+    for (id, charge, unresolved) in [("nothing", 0, 0), ("minimum", 5, 1)] {
+        let key = dated_call(&tx, id, NOW, &nothing);
+        price(&tx, key, "input", 1, Some(charge), "EUR");
+        assert_eq!(unresolved_this_month(&tx), unresolved, "{id}");
+    }
+}
+
+/// Older broca calls store an output count that includes reasoning. What counts
+/// is the output without it, as in the event totals.
+#[test]
+fn budget_holds_judge_an_inclusive_output_by_the_quantity_without_reasoning() {
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    // Output, reasoning, and whether the call stays unresolved. Less output
+    // than reasoning is a contradiction, not a zero.
+    for (index, (output, reasoning, unresolved)) in
+        [(4, 4, false), (9, 4, true), (0, 4, true), (0, 0, false)]
+            .into_iter()
+            .enumerate()
+    {
+        let before = unresolved_this_month(&tx);
+        let mut inclusive = crate::test_support::measurement("output", Some(output));
+        inclusive.source = crate::ingest::INCLUSIVE_OUTPUT_SOURCE.into();
+        let call = json!({"producer":"broca", "producer_ref":index.to_string(),
+            "provider":"anthropic", "charge_basis":"metered_api", "occurred_at_ms":NOW,
+            "measurements":[inclusive,
+                crate::test_support::measurement("reasoning", Some(reasoning))]});
+        let key = record(&tx, call, NOW);
+        price(&tx, key, "reasoning", 1, Some(DOLLAR), "USD");
+        price(&tx, key, "output", 2, None, "USD");
+        assert_eq!(
+            unresolved_this_month(&tx) - before,
+            i64::from(unresolved),
+            "output {output}, reasoning {reasoning}"
+        );
+    }
 }
 
 #[test]

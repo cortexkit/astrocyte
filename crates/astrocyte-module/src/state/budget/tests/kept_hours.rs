@@ -51,6 +51,24 @@ fn budget_kept_hours_follow_a_link_that_commits_during_a_pass_and_its_removal() 
     assert_eq!(unresolved(&state), 1);
 }
 
+/// NOW is 2 January. December's unpriced call can no longer change the month
+/// that the status shows.
+#[test]
+fn budget_status_counts_unpriced_calls_of_this_month_only() {
+    let state = test_state();
+    ingest(&state, "december", NOW - 2 * 86_400_000, "metered_api");
+    ingest(&state, "january", NOW, "metered_api");
+    let mut shown = Vec::new();
+    for now in [NOW, NOW + 31 * 86_400_000] {
+        state.reconcile_budget_at(now, zone("UTC"));
+        let status =
+            crate::ops::dispatch_with_clock(&state, "spend.limits.status", json!({}), || now)
+                .unwrap();
+        shown.push(status["unresolved_unmatched_metered_calls"].clone());
+    }
+    assert_eq!(shown, [json!(1), json!(0)]);
+}
+
 #[test]
 fn budget_hourly_pass_replaces_kept_hours_that_missed_a_write_and_names_them() {
     let state = test_state();

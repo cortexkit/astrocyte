@@ -26,7 +26,7 @@ use crate::allowance::{
     RecentPrice,
 };
 use crate::attribution::Resolver;
-use crate::budget_holds::store::{CURRENT_HEAD, PRICEABLE_MEASUREMENT, UNRESOLVED};
+use crate::budget_holds::store::{unresolved_sql, CURRENT_HEAD, PRICEABLE_MEASUREMENT};
 use crate::budget_holds::{MatchedByRequest, MatchedSpend};
 use crate::budget_periods::BudgetPeriods;
 use crate::budget_totals::{self, BudgetTotals, PricedSpend, Scope};
@@ -156,18 +156,20 @@ struct Building {
     charges: BTreeMap<ChargeKey, i128>,
     usage: BTreeMap<Arc<str>, HourUsage>,
     matched: BTreeMap<MatchedKey, MatchedSpend>,
-    unresolved: i64,
+    unresolved: BTreeMap<NaiveDate, i64>,
 }
 
 struct Entry {
     revisions: Revisions,
-    /// Calls before this are left out of `charges` and `usage`.
+    /// Calls before this are left out of `charges`, `usage` and `unresolved`.
     detail_from_ms: i64,
     charges: Box<[(ChargeKey, i128)]>,
     usage: Box<[(Arc<str>, HourUsage)]>,
     matched: Box<[(MatchedKey, MatchedSpend)]>,
-    /// Metered calls without a budget link that have an unresolved measurement.
-    unresolved: i64,
+    /// Dated metered calls without a budget link that have an unresolved
+    /// measurement, by local date. In a zone with a half-hour offset a month
+    /// starts inside a UTC hour, so one number per hour would not do.
+    unresolved: Box<[(NaiveDate, i64)]>,
 }
 
 impl Entry {
@@ -186,7 +188,7 @@ impl Entry {
                 })
                 .collect(),
             matched: built.matched.into_iter().collect(),
-            unresolved: built.unresolved,
+            unresolved: built.unresolved.into_iter().collect(),
         }
     }
 
@@ -257,6 +259,7 @@ impl HourlySpend {
                         entry.detail_from_ms = from;
                         entry.charges = Box::default();
                         entry.usage = Box::default();
+                        entry.unresolved = Box::default();
                     }
                     continue;
                 }
@@ -442,8 +445,15 @@ impl HourlySpend {
 
     /// The result of `budget_holds::store::count_unresolved_unmatched` at the
     /// last refresh.
-    pub fn unresolved_unmatched(&self) -> i64 {
-        self.hours.values().map(|entry| entry.unresolved).sum()
+    pub fn unresolved_unmatched(&self, periods: BudgetPeriods) -> Result<i64, String> {
+        let month = self.month(periods)?;
+        Ok(self
+            .hours
+            .values()
+            .flat_map(|entry| &entry.unresolved)
+            .filter(|(date, _)| month.contains(*date))
+            .map(|(_, calls)| calls)
+            .sum())
     }
 
     /// Read every hour from the ledger again, and return the hours whose facts
@@ -550,6 +560,7 @@ const UNDATED_CALLS: &str = "SELECT event_key,recorded_at_ms AS budget_date
 /// One row per measurement, with a call's measurements next to each other.
 /// Columns 5 to 12 are the attribution evidence `budget_totals::attribution` reads.
 fn calls_sql(calls: &str) -> String {
+    let unresolved = unresolved_sql();
     format!(
         "SELECT calls.budget_date,
                 CASE WHEN c.charge_basis='metered_api' AND c.currency='USD' THEN c.charge_nanos END,
@@ -558,7 +569,7 @@ fn calls_sql(calls: &str) -> String {
                 e.runner,e.session,e.run_ref,e.flow_ref,b.agent_id,b.agent_run_id,b.flow_id,b.call_kind,
                 COALESCE(e.resolved_credential,e.auth_selection),l.request_id,
                 calls.event_key,{PRICEABLE_MEASUREMENT},m.unit,m.quantity_units,m.quantity_exponent,
-                c.outcome IS 'priced',({UNRESOLVED})
+                c.outcome IS 'priced',({unresolved})
          FROM ({calls}) calls
          CROSS JOIN usage_event e ON e.event_key=calls.event_key
          LEFT JOIN budget_event_link l ON l.event_id=calls.event_key
@@ -767,7 +778,13 @@ impl CallReader<'_> {
 impl Call {
     fn finish(self, hours: &mut BTreeMap<Hour, Building>) {
         let hour = hours.entry(self.hour).or_default();
-        hour.unresolved += i64::from(self.unresolved);
+        // An undated call has no month, so it is in no month's count.
+        if let Some(date) = self
+            .date
+            .filter(|_| self.unresolved && self.hour.is_dated())
+        {
+            *hour.unresolved.entry(date).or_default() += 1;
+        }
         if let (Some(payer), Some(price)) = (&self.payer, self.price) {
             hour.usage
                 .entry(payer.clone())

@@ -532,7 +532,7 @@ impl SharedState {
         let mut spend = LedgerSpend {
             totals: hours.totals(periods, billing)?,
             matched: hours.matched(periods, billing)?,
-            unresolved_unmatched: hours.unresolved_unmatched(),
+            unresolved_unmatched: hours.unresolved_unmatched(periods)?,
         };
         if check {
             let whole = LedgerSpend {
@@ -541,7 +541,7 @@ impl SharedState {
                     None => read_priced(conn, periods)?,
                 },
                 matched: store::read_billed_matched(conn, billing)?,
-                unresolved_unmatched: store::count_unresolved_unmatched(conn)
+                unresolved_unmatched: store::count_unresolved_unmatched(conn, periods)
                     .map_err(|error| error.to_string())?,
             };
             if differs || whole != spend {
