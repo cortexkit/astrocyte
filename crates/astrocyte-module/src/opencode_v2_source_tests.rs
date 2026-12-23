@@ -1217,6 +1217,42 @@ mod costly_passes {
         }
         reset();
     }
+
+    /// While a finished call waits for its payer record, a pass can't store its
+    /// cursor, and a restart would read everything since the stored one again.
+    /// After two days of that, the next pass comes after an hour.
+    #[test]
+    fn a_cursor_held_for_payer_records_keeps_a_costly_pass_hourly() {
+        for held in [true, false] {
+            let (_temp, path, conn) = database();
+            users(&conn, 1, 200, MORNING - DAY);
+            opencode_v2::set_sweep_limits_for_tests(Some((10, 1_000_000)));
+            test_clock::set_step(SLOW);
+            let state = test_state();
+            let source = v2_declared_source_for_payer_test(&path);
+            let drain = |now| {
+                source
+                    .drain_declared(&state, now, &STOP, ReadOptions::default(), &|_| None)
+                    .unwrap()
+            };
+            for day in 0..3 {
+                let now = MORNING + day * DAY;
+                if held {
+                    // Yesterday's call has given up waiting; this one starts.
+                    insert(&conn, &format!("call-{day}"), now, &payload(now, true));
+                }
+                assert!(drain(now).full, "{held}, day {day}");
+                while !source.full_pass_reached_high_water() || source.sweep_probe().in_sweep {
+                    drain(now);
+                }
+                assert_eq!(source.payer_waiting(), usize::from(held), "day {day}");
+                let next = drain(now + FULL_INTERVAL);
+                assert_eq!(next.full, held && day == 2, "{held}, day {day}");
+                assert!(!source.sweep_probe().owed, "{held}, day {day}");
+            }
+            reset();
+        }
+    }
 }
 
 /// A step whose tool runs for hours has no tokens and doesn't change until the
