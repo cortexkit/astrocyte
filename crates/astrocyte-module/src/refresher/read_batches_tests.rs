@@ -1101,6 +1101,33 @@ fn a_pi_file_that_disappears_is_not_an_error() {
     }
 }
 
+/// A file that can be listed but no longer opened when its turn comes is
+/// reported, not taken for one that was read to its end.
+#[cfg(unix)]
+#[test]
+fn a_pi_file_that_becomes_unreadable_before_its_read_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let files = one_call_files(Kind::Pi, temp.path(), 1);
+    let state = test_state();
+    let never = AtomicBool::new(false);
+    let source = Kind::Pi.open(temp.path(), BatchLimits::UNLIMITED);
+    let path = files[0].path.clone();
+    let set_mode = move |mode| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let lock = set_mode.clone();
+    after_next_stat(move || lock(0));
+    let reason = source.drain_for_health(&state, 100, &never).unwrap();
+    let reason = reason.expect("the file is reported");
+    assert!(reason.contains("project/a.jsonl"), "{reason}");
+    assert_eq!((events(&state), progress(&state, Kind::Pi).1), (0, true));
+    set_mode(0o600);
+    assert_eq!(source.drain_for_health(&state, 200, &never).unwrap(), None);
+    assert_eq!(events(&state), 1);
+    assert_eq!(progress(&state, Kind::Pi), (Some(200), false));
+}
+
 /// One transcript with `calls` calls.
 fn one_long_file(kind: Kind, root: &Path, calls: usize) -> Transcript {
     let mut file = one_call_files(kind, root, 1).remove(0);
@@ -1149,8 +1176,7 @@ fn a_long_file_is_read_in_parts() {
                 added <= i64::try_from(records).unwrap(),
                 "{kind:?}: {added}"
             );
-            source.drain_fast(&state, now, &never).unwrap();
-            assert_eq!(events(&state), recorded, "{kind:?}: the fast lane read on");
+            // The fast lane looks at a file only when it has changed.
             if now == 100 {
                 file.lines.push(Line::Call {
                     id: "later".into(),
@@ -1160,6 +1186,8 @@ fn a_long_file_is_read_in_parts() {
                 });
                 file.save(kind);
             }
+            source.drain_fast(&state, now, &never).unwrap();
+            assert_eq!(events(&state), recorded, "{kind:?}: the fast lane read on");
         }
         assert_eq!(recorded, i64::try_from(calls).unwrap() + 1, "{kind:?}");
         assert_eq!(count(&state, "SELECT COUNT(*) FROM rejected_delivery"), 0);
