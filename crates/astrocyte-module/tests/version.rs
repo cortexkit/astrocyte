@@ -130,8 +130,20 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
         &serde_json::json!({"manifest":&manifest}),
     )
     .unwrap();
+    // Pinned here is who may call what. The words that the pages show for each
+    // operation may change freely; a test beside the manifest checks them.
+    let mut declarations = manifest["provider_declarations"].clone();
+    for operation in declarations["callosum"]["phone_operations"]
+        .as_array_mut()
+        .unwrap()
+    {
+        operation
+            .as_object_mut()
+            .unwrap()
+            .retain(|member, _| member != "title" && member != "description");
+    }
     assert_eq!(
-        manifest["provider_declarations"],
+        declarations,
         serde_json::json!({
             "claustrum": {
                 "v": 1,
@@ -149,27 +161,19 @@ fn manifest_prints_the_hello_manifest_and_starts_nothing() {
                 {"surface": "management", "name": "usage.cache.steps", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "usage.steps.read", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "usage.steps.subscribe", "audience": ["app", "phone"]},
-                {"surface": "management", "name": "usage.speed.read", "audience": ["app"],
-                 "title": "Output speed", "description": "Read how many tokens per second this computer's agents produce."},
+                {"surface": "management", "name": "usage.speed.read", "audience": ["app"]},
                 {"surface": "management", "name": "spend.limits.status", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "allowance.left", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.limits.media_check", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.limits.events", "audience": ["app", "phone"]},
                 {"surface": "management", "name": "spend.limits.subscribe", "audience": ["app", "phone"]},
-                {"surface": "management", "name": "spend.report", "audience": ["app", "phone"],
-                 "title": "Spending report", "description": "Read spending totals and trends."},
-                {"surface": "management", "name": "spend.quota.history", "audience": ["app", "phone"],
-                 "title": "Quota history", "description": "Read recorded quota usage over time."},
-                {"surface": "management", "name": "spend.multiplier.report", "audience": ["app", "phone"],
-                 "title": "Multiplier report", "description": "Read the latest and past subscription multiplier measurements."},
-                {"surface": "management", "name": "usage.runs.list", "audience": ["app", "phone"],
-                 "title": "Run list", "description": "List runs and their recorded usage and costs."},
-                {"surface": "management", "name": "usage.runs.rows", "audience": ["app", "phone"],
-                 "title": "Selected runs", "description": "Refresh usage and costs for selected runs."},
-                {"surface": "management", "name": "usage.runs.detail", "audience": ["app", "phone"],
-                 "title": "Run details", "description": "Read the usage and cost breakdown for a run."},
-                {"surface": "management", "name": "usage.runs.subscribe", "audience": ["app", "phone"],
-                 "title": "Run updates", "description": "Watch for changes to runs and their costs."}
+                {"surface": "management", "name": "spend.report", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "spend.quota.history", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "spend.multiplier.report", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "usage.runs.list", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "usage.runs.rows", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "usage.runs.detail", "audience": ["app", "phone"]},
+                {"surface": "management", "name": "usage.runs.subscribe", "audience": ["app", "phone"]}
             ]
         }})
     );

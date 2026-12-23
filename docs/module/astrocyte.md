@@ -53,7 +53,7 @@ Copies of a call in forked, resumed or moved sessions count once.
 
 **Who can ask it.** The Alfonso apps on this computer and your paired devices can read your spending. Other modules can read what they need for their work and ask whether they may spend. An automation can only read.
 
-**What needs approval.** Raising or removing a limit asks you to verify it's you. A request over a limit asks you with a card, if you chose that; otherwise it is refused.
+**What needs approval.** Raising or removing a limit asks you to verify it's you. A request over a limit asks you with a card, if you chose that; otherwise it is refused. When a program on this computer wants to add to or correct your recorded spending, you verify that it's you first, and the question says what will change. On a computer that has no way to ask you, such a change is refused.
 
 **Known limits.**
 

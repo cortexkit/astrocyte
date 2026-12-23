@@ -237,8 +237,26 @@ impl SpendLimits {
         *self == Self::default()
     }
 
+    /// Whether any limit is set. Without one, `at_limit` and `when_unreachable`
+    /// make no difference.
+    fn sets_a_limit(&self) -> bool {
+        !(self.overall.is_empty()
+            && self.alfonso_default.is_empty()
+            && self.alfonso.is_empty()
+            && self.project.is_empty()
+            && self.sign_in.is_empty()
+            && self.media.is_empty())
+    }
+
+    /// Two computers with the same fingerprint treat paid usage alike.
     pub(crate) fn fingerprint(&self) -> String {
-        let mut value = serde_json::to_value(self).expect("spend limits serialize to JSON");
+        let no_limits = Self::default();
+        let compared = if self.sets_a_limit() {
+            self
+        } else {
+            &no_limits
+        };
+        let mut value = serde_json::to_value(compared).expect("spend limits serialize to JSON");
         // The record carries the zone and media identities separately from ordinary limits.
         let members = value.as_object_mut().expect("spend limits are an object");
         members.remove("media");

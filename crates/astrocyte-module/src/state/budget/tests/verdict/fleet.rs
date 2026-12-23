@@ -58,6 +58,42 @@ fn scoped_request(request_id: &str, dollars: u64) -> Value {
     params
 }
 
+/// What happens at a limit differs between the computers. That is only worth a
+/// warning once there is a limit.
+#[test]
+fn budget_fleet_computers_without_a_limit_match_whatever_happens_at_one() {
+    let fingerprint = |settings: Value| {
+        let state = test_state();
+        limits(&state, settings);
+        settings_fingerprint(&state)
+    };
+    let with = |limit: Value, at_limit: &str| {
+        let mut settings = limit;
+        settings["at_limit"] = json!(at_limit);
+        fingerprint(settings)
+    };
+    let untouched = fingerprint(json!({}));
+    assert_eq!(with(json!({}), "card"), untouched);
+    assert_eq!(
+        with(json!({"alfonso":{},"when_unreachable":"stop"}), "card"),
+        untouched
+    );
+    for limit in [
+        json!({"overall":{"day_usd":10}}),
+        json!({"alfonso_default":{"month_usd":10}}),
+        json!({"alfonso":{"fonso":{"day_usd":10}}}),
+        json!({"project":{"project":{"day_usd":10}}}),
+        json!({"sign_in":{"apikey:one":{"day_usd":10}}}),
+        json!({"media":[{"id":"one","scope":{"overall":true},"kind":"image","mode":"ask"}]}),
+    ] {
+        assert_ne!(
+            with(limit.clone(), "card"),
+            with(limit.clone(), "refuse"),
+            "{limit}"
+        );
+    }
+}
+
 #[test]
 fn budget_fleet_configured_zone_matches_peers_and_excludes_other_zones() {
     let computer = |id, time_zone| {

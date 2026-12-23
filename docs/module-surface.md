@@ -185,7 +185,7 @@ store. The message includes the daemon's reason, not request secrets. Any
 confirmation error refuses the write, on every platform, for example on a Linux
 computer whose daemon has no way to ask the person; there is no platform bypass.
 
-`spend_drive` allows 300 seconds for these writes; its reads and authentication
+The command-line client `spend_drive` allows 300 seconds for these writes; its reads and authentication
 retain their 15-second deadlines.
 
 ### 3.1 `spend.event.ingest`
@@ -2287,7 +2287,8 @@ in `stop` mode.
    entries with `computer`, `this`, `time_zone`, `written_at_ms`, `stale`, `limits_match`, and
   an optional `name` from Connected Devices. The local entry's `written_at_ms`
   is null until it publishes. An entry is stale after five minutes.
-   `limits_match` compares the settings fingerprints and the time zones.
+   `limits_match` compares the settings fingerprints and the time zones. What
+   happens at a limit only counts as a difference when a limit is set.
   `overall` is a row; `alfonso`, `project` and `sign_in` map ids to rows. They
   cover configured limits and current-month spend, with sign-ins keyed by
   vault credential id. Each row has `day` and `month`, each with
