@@ -53,16 +53,42 @@ fn capture_interval(conn: &Connection, start: i64, end: i64) -> PoolDayCapture {
     capture
 }
 
+/// Adds a member that this version doesn't know to every object of a reply
+/// except `by_producer`, whose keys are producers.
+fn add_newer_members(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => items.iter_mut().for_each(add_newer_members),
+        serde_json::Value::Object(members) => {
+            for (name, member) in members.iter_mut() {
+                if name == "by_producer" {
+                    let producers = member.as_object_mut().unwrap();
+                    producers.values_mut().for_each(add_newer_members);
+                } else {
+                    add_newer_members(member);
+                }
+            }
+            members.insert("added_later".into(), true.into());
+        }
+        _ => {}
+    }
+}
+
 fn reply(conn: &Connection, day: &PoolDayCapture, caught_up_at_ms: i64) -> MultiplierHoursReply {
     let request = day.readings.multiplier_hours_request(SNAPSHOT);
     let tx = conn.unchecked_transaction().unwrap();
     let reply = read_multiplier_hours(&tx, &request, caught_up_at_ms).unwrap();
     tx.commit().unwrap();
     reply.validate_for(&request).unwrap();
-    let wire = serde_json::to_value(&reply).unwrap();
+    let mut wire = serde_json::to_value(&reply).unwrap();
+    assert_eq!(
+        serde_json::from_value::<MultiplierHoursReply>(wire.clone()).unwrap(),
+        reply
+    );
+    add_newer_members(&mut wire);
     assert_eq!(
         serde_json::from_value::<MultiplierHoursReply>(wire).unwrap(),
-        reply
+        reply,
+        "a newer Tracker's reply must stay readable"
     );
     reply
 }

@@ -929,7 +929,6 @@ fn fusiform_price(served: &PlanPricesResponse, plan: &str, at_ms: i64, used: &mu
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct RoleTokens {
     pub input: i64,
     pub cache_read: i64,
@@ -992,7 +991,6 @@ pub struct ModelLine {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UnpricedTokens {
     pub reason: String,
     pub model: String,

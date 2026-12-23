@@ -4,6 +4,8 @@
 //! The reply's caught-up time is an exclusive call horizon. Slices name raw
 //! account, payer and model fields, not pool membership. Each has exact usage
 //! and fee figures split by producer to preserve the served model lines.
+//! The request is closed. The reply isn't: it can come from a computer with a
+//! newer Spending Tracker, and members that it adds are ignored.
 
 use std::borrow::Cow;
 
@@ -69,7 +71,6 @@ impl MultiplierHoursRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MultiplierHoursReply {
     pub caught_up_at_ms: i64,
     pub slices: Vec<MultiplierSlice>,
@@ -131,7 +132,6 @@ pub enum SliceState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MultiplierSlice {
     pub account: Option<String>,
     pub payer: Option<String>,
@@ -148,7 +148,6 @@ pub struct MultiplierSlice {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SliceUsage {
     pub tokens: RoleTokens,
     pub by_producer: BTreeMap<String, SliceModelFigures>,
@@ -156,7 +155,6 @@ pub struct SliceUsage {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SliceModelFigures {
     #[serde(with = "decimal")]
     pub numerator: i128,

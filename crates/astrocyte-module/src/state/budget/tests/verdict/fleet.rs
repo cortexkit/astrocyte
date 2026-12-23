@@ -426,6 +426,55 @@ fn budget_fleet_record_keeps_configured_scopes_and_nonzero_default_alfonsos() {
     );
 }
 
+/// Adds a member that this version doesn't know to every object in `value`.
+fn with_newer_members(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(with_newer_members),
+        Value::Object(members) => {
+            members.values_mut().for_each(with_newer_members);
+            members.insert("added_later".into(), json!({"any": [1, null]}));
+        }
+        _ => {}
+    }
+}
+
+/// People update their computers one after the other. Until this one is
+/// updated, too, the other one's spending still counts toward its limits.
+#[test]
+fn budget_fleet_record_from_a_newer_tracker_still_counts() {
+    let state = tracked_state();
+    let usual = record(
+        PEER,
+        NOW,
+        vec![
+            json!({"scope":"overall", "day":amounts(3, 2, 1), "month":amounts(4, 2, 1)}),
+            json!({"scope":"alfonso", "id":"example-agent", "day":amounts(3, 0, 0)}),
+        ],
+    );
+    assert!(receive(&state, &usual, NOW).unwrap());
+    let expected = status(&state, NOW);
+
+    let mut newer = usual.clone();
+    newer["media"] = json!([{
+        "rule_id":"rule", "rule_digest":"a".repeat(64), "window_start_ms":0,
+        "priced_nanos":1, "held_nanos":0, "estimated_nanos":0,
+    }]);
+    let usage = json!({"unit":"usd", "days":[[1, "5"]]});
+    let scopes = newer["scopes"].as_array_mut().unwrap();
+    scopes.push(json!({"scope":"some_later_scope", "day":amounts(9, 0, 0)}));
+    scopes.push(json!({"scope":"some_later_scope", "id":"other", "day":amounts(0, 0, 0)}));
+    with_newer_members(&mut newer);
+    // Its keys are credential ids, so a later version can't add members to it.
+    newer["allowance_usage"] = json!({"apikey:example": usage});
+    with_newer_members(&mut newer["allowance_usage"]["apikey:example"]);
+
+    let other = tracked_state();
+    assert!(receive(&other, &newer, NOW).unwrap());
+    let read = status(&other, NOW);
+    assert_eq!(read["overall"], expected["overall"]);
+    assert_eq!(read["alfonso"], expected["alfonso"]);
+}
+
 #[test]
 fn budget_fleet_decoder_rejects_bad_records_without_changing_totals() {
     let state = tracked_state();
@@ -435,7 +484,6 @@ fn budget_fleet_decoder_rejects_bad_records_without_changing_totals() {
     for (field, invalid) in [
         ("v", json!(2)),
         ("v", json!("1")),
-        ("unknown", json!(false)),
         ("name", Value::Null),
         ("name", json!("")),
         ("limits_fingerprint", json!("not-a-digest")),
@@ -456,10 +504,6 @@ fn budget_fleet_decoder_rejects_bad_records_without_changing_totals() {
         (
             "scopes",
             json!([{"scope":"overall", "day":{"priced_nanos":-1, "held_nanos":0, "estimated_nanos":0}}]),
-        ),
-        (
-            "scopes",
-            json!([{"scope":"overall", "day":{"priced_nanos":1, "held_nanos":0, "estimated_nanos":0, "other":0}}]),
         ),
     ] {
         let mut bad = good.clone();

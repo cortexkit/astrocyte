@@ -282,7 +282,6 @@ impl FleetTotals {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Spend {
     pub(super) priced_nanos: u64,
     pub(super) held_nanos: u64,

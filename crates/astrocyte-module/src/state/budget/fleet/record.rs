@@ -12,8 +12,12 @@ use crate::state::budget::{BudgetPeriods, BudgetTimezone};
 const VERSION: u8 = 1;
 const SIZE_LIMIT: usize = 64 * 1024;
 
+/// One computer's spend totals on the hub. A person's computers are updated at
+/// different times, so a record can come from a newer Spending Tracker. Members
+/// it adds are ignored here and in the nested rows: refusing the record would
+/// leave that computer's spending out of the limits. A change that an older
+/// Tracker must not read past needs a new `v`.
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Record {
     v: u8,
     pub(super) computer: MachineId,
@@ -39,7 +43,6 @@ pub(super) struct Record {
 pub(super) const MAX_ALLOWANCE_KEYS: usize = 32;
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct AllowanceUsage {
     pub(super) unit: String,
     pub(super) days: Vec<(u32, String)>,
@@ -82,7 +85,6 @@ impl AllowanceUsage {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(in crate::state::budget) struct MediaSpend {
     pub(in crate::state::budget) rule_id: String,
     pub(in crate::state::budget) rule_digest: String,
@@ -129,10 +131,9 @@ mod scope_rows {
         amounts: &'a PeriodSpend,
     }
 
-    // Deserialize the combined object without flattening so unknown and duplicate
+    // Deserialize the combined object without flattening so that duplicate
     // members cannot be silently consumed by either half of the row.
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct InputRow {
         scope: ScopeName,
         #[serde(default, deserialize_with = "present")]
@@ -150,6 +151,10 @@ mod scope_rows {
         Alfonso,
         Project,
         SignIn,
+        /// A kind of scope that only newer Trackers have. No limit here can
+        /// count it, so its row is skipped.
+        #[serde(other, skip_serializing)]
+        Newer,
     }
 
     pub(super) fn serialize<S: Serializer>(
@@ -179,6 +184,7 @@ mod scope_rows {
                 (ScopeName::Alfonso, Some(id)) => Scope::Alfonso(id),
                 (ScopeName::Project, Some(id)) => Scope::Project(id),
                 (ScopeName::SignIn, Some(id)) => Scope::SignIn(id),
+                (ScopeName::Newer, _) => continue,
                 _ => return Err(D::Error::custom("invalid scope ID")),
             };
             let amounts = PeriodSpend {
