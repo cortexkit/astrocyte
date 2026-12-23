@@ -18,8 +18,9 @@ pub(super) fn receive(state: &SharedState, record: &Value, now: i64) {
         .unwrap());
 }
 
-/// Removes `differs` from each computer of a status. The media sample sets and
-/// the fleet sets up to v1.3 are older than that member.
+/// Removes `differs` from each computer of a status. The replies pinned in
+/// `test-vectors/budget-media-*` and up to `budget-fleet-v1.3` are older than
+/// that member.
 pub(super) fn take_differs(status: &mut Value) -> Vec<Option<Value>> {
     let computers = status["computers"].as_array_mut().unwrap().iter_mut();
     computers

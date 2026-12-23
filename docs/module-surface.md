@@ -1984,7 +1984,7 @@ computer for the whole months needed to price the selected rows. A computer
 that doesn't answer is excluded, as it is after a failed report read: its rows
 are left out and it is listed as unavailable. It still uses up the shared
 allowance for the current month with the usage it last synced in that month's
-totals record, in the same time zone and unit. A live answer replaces the synced
+totals record, for a month that started at the same moment, in the same unit. A live answer replaces the synced
 usage. For past months only live answers count. From this usage the asker
 computes the keyed, per-date fractions
 and sends `allowance {time_zone, fractions}` with each report request. The
@@ -2012,7 +2012,9 @@ Astrocyte advertises `budget/v1`, `budget-media/v1`, `budget-card-wait/v1`,
 count. Periods follow `spend_limits.time_zone` or, when unset, the computer's
 system time zone, including daylight saving.
 For each scope and period, Astrocyte adds the latest known spend from other
-computers whose zone and period start match the local ones. A different limits
+computers whose period started at the same moment as the local one. The names
+of the time zones aren't compared, because Madrid and Paris share their
+midnight and some zones have two names. A different limits
 fingerprint does not exclude spend; each computer enforces its own settings.
 The computers can run different versions, so a Tracker ignores members and scope
 kinds that it doesn't know in another computer's totals record or
@@ -2261,8 +2263,7 @@ are no allowance rules. Each entry has `rule_id`, `rule_digest`,
 spend counts only when the rule ID, digest and window start all match. The
 digest covers scope, kind and period, including `since_ms` for one-off
 allowances, but not the amount. An older record without `media` contributes no
-media spend. Calendar allowances also require the same time zone. Records are
-still limited to 64 KiB. When unsynced, `stop` refuses media requests covered by
+media spend. Records are still limited to 64 KiB. When unsynced, `stop` refuses media requests covered by
 an ordinary limit through the ordinary `totals_unsynced` path. Without an
 ordinary limit, a media allowance checks the last known matching totals even
 in `stop` mode.
@@ -2301,12 +2302,14 @@ in `stop` mode.
    entries with `computer`, `this`, `time_zone`, `written_at_ms`, `stale`, `limits_match`, and
   an optional `name` from Connected Devices. The local entry's `written_at_ms`
   is null until it publishes. An entry is stale after five minutes.
-   `limits_match` compares the settings fingerprints and the time zones. What
+   `limits_match` compares the settings fingerprints, and whether the current day
+   and month start and end at the same moments in both time zones. What
    happens at a limit only counts as a difference when a limit is set.
    For another computer, the optional `differs` lists what is set differently
    there, in this order: `{what: "limits"}` for the amounts, and
    `{what, here, there}` for `at_limit`, `when_unreachable` and `time_zone`,
-   with this computer's value and the other one's. `at_limit` and
+   with this computer's value and the other one's. `time_zone` is listed by the
+   same rule as for `limits_match`, not when only the names differ. `at_limit` and
    `when_unreachable` are listed only when both computers have a limit. An empty
    list means that nothing differs. The member is absent when the other
    computer's Spending Tracker is too old to publish its settings. Readers must

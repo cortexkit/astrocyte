@@ -217,7 +217,6 @@ impl SharedState {
             &mut usage,
             &published.fleet,
             periods,
-            zone,
             now,
             unbilled,
         ))
@@ -277,7 +276,6 @@ fn assemble(
     usage: &mut BTreeMap<String, KeyUsage>,
     fleet: &FleetTotals,
     periods: BudgetPeriods,
-    zone: BudgetTimezone,
     now: i64,
     unbilled: impl Fn(Option<&str>, &Setting) -> bool,
 ) -> Snapshot {
@@ -287,14 +285,8 @@ fn assemble(
             let amount = entry.setting.quantity()?;
             let unbilled = unbilled(entry.provider.as_deref(), &entry.setting);
             let local = usage.remove(&id).unwrap_or_default();
-            let (days, missing) = fleet.allowance_usage(
-                &id,
-                &entry.setting.unit,
-                periods,
-                zone.zone().name(),
-                now,
-                local.days.clone(),
-            );
+            let (days, missing) =
+                fleet.allowance_usage(&id, &entry.setting.unit, periods, now, local.days.clone());
             Some((
                 id,
                 Key {

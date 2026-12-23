@@ -512,13 +512,29 @@ fn allowance_usage_from_a_sleeping_or_clock_ahead_computer_keeps_counting_this_m
 }
 
 #[test]
-fn allowance_usage_from_another_month_or_time_zone_does_not_count() {
+fn allowance_usage_counts_only_for_a_month_that_started_at_the_same_moment() {
     let now = date(14);
     let (_, peer) = computers_sharing_an_allowance(now);
     let record: Value =
         serde_json::from_slice(&peer.fleet_totals_record_with_allowances(now)).unwrap();
+    let used_with = |record: &Value| {
+        let (local, _) = computers_sharing_an_allowance(now);
+        let id = MachineId::parse(PEER).unwrap();
+        let bytes = serde_json::to_vec(record).unwrap();
+        assert!(local.receive_fleet_totals(&id, &bytes, now).unwrap());
+        local.reconcile_budget_at(now, zone("UTC"));
+        read(&local, OP_ALLOWANCE_LEFT, json!({"credentials":[KEY]}), now)["keys"][0].clone()
+    };
+    let mut other_name = record.clone();
+    other_name["time_zone"] = json!("Etc/GMT");
+    assert_eq!(used_with(&other_name), used_with(&record));
+    assert_eq!(used_with(&other_name)["computers_missing"], json!([]));
+
     let mut other_zone = record.clone();
-    other_zone["time_zone"] = json!("Etc/GMT");
+    other_zone["time_zone"] = json!("America/New_York");
+    for start in ["day_start_ms", "month_start_ms"] {
+        other_zone[start] = json!(other_zone[start].as_i64().unwrap() + 5 * 3_600_000);
+    }
     let mut other_month = record;
     other_month["month_start_ms"] =
         json!(other_month["month_start_ms"].as_i64().unwrap() - 31 * 86_400_000);

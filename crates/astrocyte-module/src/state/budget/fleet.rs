@@ -7,7 +7,7 @@ use cortexkit_role_budget::{Period, MAX_NANOS};
 use serde::{Deserialize, Serialize};
 use subc_protocol::MachineId;
 
-use super::{admission::wire_amount, BudgetPeriods, SharedState};
+use super::{admission::wire_amount, BudgetPeriods, BudgetTimezone, SharedState};
 use crate::config::{ComparedLimits, SpendLimits};
 
 mod record;
@@ -77,9 +77,23 @@ enum Difference {
     TimeZone { here: String, there: String },
 }
 
+/// Whether the day and the month in `zone_name` start and end when `periods` do.
+/// The names aren't compared: Madrid and Paris share their midnight, and some
+/// zones have two names.
+fn same_calendar(zone_name: &str, periods: BudgetPeriods, now: i64) -> bool {
+    BudgetTimezone::from_iana(zone_name)
+        .and_then(|zone| BudgetPeriods::at(now, zone.zone()))
+        .is_some_and(|theirs| theirs == periods)
+}
+
 /// What differs between this computer's settings and those in `record`, or
 /// `None` when the record doesn't carry them.
-fn differences(ours: &ComparedLimits, time_zone: &str, record: &Record) -> Option<Vec<Difference>> {
+fn differences(
+    ours: &ComparedLimits,
+    time_zone: &str,
+    same_calendar: bool,
+    record: &Record,
+) -> Option<Vec<Difference>> {
     let theirs = record.settings.as_ref()?;
     // A choice counts only where both computers have a limit that it applies to.
     let choice = |here: &Option<String>, there: &Option<String>| {
@@ -97,7 +111,7 @@ fn differences(ours: &ComparedLimits, time_zone: &str, record: &Record) -> Optio
     if let Some((here, there)) = choice(&ours.when_unreachable, &theirs.when_unreachable) {
         found.push(Difference::WhenUnreachable { here, there });
     }
-    if record.time_zone != time_zone {
+    if !same_calendar {
         found.push(Difference::TimeZone {
             here: time_zone.into(),
             there: record.time_zone.clone(),
@@ -171,6 +185,7 @@ impl FleetTotals {
         &self,
         settings: &SpendLimits,
         time_zone: &'static str,
+        periods: BudgetPeriods,
         now: i64,
     ) -> impl Iterator<Item = ComputerStatus> + '_ {
         let fingerprint = settings.fingerprint();
@@ -196,6 +211,7 @@ impl FleetTotals {
             })
             .chain(self.remotes.values().map(move |received| {
                 let record = &received.record;
+                let same_calendar = same_calendar(&record.time_zone, periods, now);
                 ComputerStatus {
                     computer: record.computer.clone(),
                     name: record.name.clone(),
@@ -203,44 +219,33 @@ impl FleetTotals {
                     time_zone: record.time_zone.clone(),
                     written_at_ms: Some(record.written_at_ms),
                     stale: stale(record.written_at_ms),
-                    limits_match: record.limits_fingerprint == fingerprint
-                        && record.time_zone == time_zone,
-                    differs: differences(&compared, time_zone, record),
+                    limits_match: record.limits_fingerprint == fingerprint && same_calendar,
+                    differs: differences(&compared, time_zone, same_calendar, record),
                 }
             }))
     }
 
-    pub(super) fn scopes(
-        &self,
-        periods: BudgetPeriods,
-        time_zone: &'static str,
-    ) -> impl Iterator<Item = &Scope> {
-        self.remotes
-            .values()
-            .filter(move |received| received.record.time_zone == time_zone)
-            .flat_map(move |received| {
-                let record = &received.record;
-                record.scopes.iter().filter_map(move |(scope, spend)| {
-                    ((spend.day.is_some() && record.day_start_ms == periods.day.start_ms)
-                        || (spend.month.is_some()
-                            && record.month_start_ms == periods.month.start_ms))
-                        .then_some(scope)
-                })
+    pub(super) fn scopes(&self, periods: BudgetPeriods) -> impl Iterator<Item = &Scope> {
+        self.remotes.values().flat_map(move |received| {
+            let record = &received.record;
+            record.scopes.iter().filter_map(move |(scope, spend)| {
+                ((spend.day.is_some() && record.day_start_ms == periods.day.start_ms)
+                    || (spend.month.is_some() && record.month_start_ms == periods.month.start_ms))
+                    .then_some(scope)
             })
+        })
     }
 
+    /// Each other computer's spend in the current period. It counts when its
+    /// period started at the same moment as ours, whatever its zone is called.
     pub(super) fn contributions<'a>(
         &'a self,
         key: &'a Scope,
         period: &'a Period,
         periods: BudgetPeriods,
-        time_zone: &'static str,
     ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
         self.remotes.iter().filter_map(move |(computer, received)| {
             let record = &received.record;
-            if record.time_zone != time_zone {
-                return None;
-            }
             let scope = record.scopes.get(key);
             let spend = match period {
                 Period::Day if record.day_start_ms == periods.day.start_ms => {
@@ -255,14 +260,8 @@ impl FleetTotals {
         })
     }
 
-    pub(super) fn counted(
-        &self,
-        key: &Scope,
-        period: Period,
-        periods: BudgetPeriods,
-        time_zone: &'static str,
-    ) -> i128 {
-        self.contributions(key, &period, periods, time_zone)
+    pub(super) fn counted(&self, key: &Scope, period: Period, periods: BudgetPeriods) -> i128 {
+        self.contributions(key, &period, periods)
             .map(|(_, spend)| spend.counted())
             .sum()
     }
@@ -272,13 +271,9 @@ impl FleetTotals {
         rule_id: &'a str,
         rule_digest: &'a str,
         window_start_ms: i64,
-        calendar_zone: Option<&'static str>,
     ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
         self.remotes.iter().filter_map(move |(computer, received)| {
             let record = &received.record;
-            if calendar_zone.is_some_and(|zone| record.time_zone != zone) {
-                return None;
-            }
             record
                 .media
                 .iter()
@@ -303,7 +298,6 @@ impl FleetTotals {
         id: &str,
         unit: &str,
         periods: BudgetPeriods,
-        time_zone: &str,
         now: i64,
         mut local: Days,
     ) -> (Days, Vec<String>) {
@@ -313,7 +307,7 @@ impl FleetTotals {
         }
         for (id_of_peer, peer) in &self.remotes {
             let record = &peer.record;
-            let usage = record.usage_in_month(id, unit, periods, time_zone);
+            let usage = record.usage_in_month(id, unit, periods);
             if usage.is_some() && !is_stale(record.written_at_ms, now) {
                 missing.remove(id_of_peer.as_str());
             } else {
@@ -508,7 +502,6 @@ impl SharedState {
         answered: &BTreeSet<String>,
         keys: &[(&str, &str)],
         periods: BudgetPeriods,
-        time_zone: &str,
     ) -> Vec<BTreeMap<String, Days>> {
         self.0
             .budget
@@ -522,7 +515,7 @@ impl SharedState {
             .map(|(_, peer)| {
                 keys.iter()
                     .filter_map(|&(id, unit)| {
-                        let days = peer.record.usage_in_month(id, unit, periods, time_zone)?;
+                        let days = peer.record.usage_in_month(id, unit, periods)?;
                         Some((id.to_owned(), days))
                     })
                     .collect()

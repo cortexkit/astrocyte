@@ -232,7 +232,7 @@ impl Session {
                 .ok_or(ReportError::Calendar)
                 .map_err(map_report_error)?;
             let keys = plan.keys_in(month.month).map_err(map_report_error)?;
-            for synced in state.synced_allowance_usage(&answered, &keys, month, zone.name()) {
+            for synced in state.synced_allowance_usage(&answered, &keys, month) {
                 peers.push(
                     plan.synced_usage(month.month, synced)
                         .map_err(map_report_error)?,

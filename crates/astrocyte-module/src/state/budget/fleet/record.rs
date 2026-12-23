@@ -299,15 +299,14 @@ impl Record {
     }
 
     /// Usage this record reports for one allowance in the current month, or `None`
-    /// when it reports another month, time zone or unit.
+    /// when it reports a month that started at another moment, or another unit.
     pub(super) fn usage_in_month(
         &self,
         id: &str,
         unit: &str,
         periods: BudgetPeriods,
-        time_zone: &str,
     ) -> Option<allowance::Days> {
-        if self.month_start_ms != periods.month.start_ms || self.time_zone != time_zone {
+        if self.month_start_ms != periods.month.start_ms {
             return None;
         }
         self.allowance_usage

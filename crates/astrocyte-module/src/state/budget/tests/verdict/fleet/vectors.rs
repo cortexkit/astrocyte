@@ -11,7 +11,8 @@ pub(super) fn reply_bytes(reply: Value) -> Vec<u8> {
     bytes
 }
 
-/// A totals record as it was before `settings`, which the sets up to v1.3 hold.
+/// A totals record as it was before `settings`, which is how it is pinned in
+/// `test-vectors` up to `budget-fleet-v1.3`.
 pub(in crate::state::budget::tests) fn without_settings(record: Vec<u8>) -> Vec<u8> {
     let text = String::from_utf8(record).unwrap();
     let start = text.find(",\"settings\":{").unwrap();

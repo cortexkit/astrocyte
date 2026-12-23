@@ -183,7 +183,6 @@ impl SharedState {
             local: &local,
             ledger: &published.ledger,
             fleet: &published.fleet,
-            time_zone: published.zone.zone().name(),
         };
         let alfonso = rows.row(
             &Scope::Alfonso(agent.clone()),
@@ -339,7 +338,7 @@ impl Published {
             .filter(|scope| {
                 reservations.contains_key(*scope) || local.month(scope) != WideSpend::default()
             })
-            .chain(self.fleet.scopes(periods, time_zone))
+            .chain(self.fleet.scopes(periods))
             .cloned()
             .collect();
         configured_scopes(settings, &mut scopes);
@@ -350,7 +349,6 @@ impl Published {
                 ledger: &self.ledger,
                 local: &local,
                 fleet: &self.fleet,
-                time_zone,
             }
             .row(key, caps, default)
         };
@@ -360,7 +358,10 @@ impl Published {
             at_limit: settings.at_limit,
             when_unreachable: settings.when_unreachable,
             synced_at_ms: self.fleet.synced_at_ms(),
-            computers: self.fleet.computers(settings, time_zone, now).collect(),
+            computers: self
+                .fleet
+                .computers(settings, time_zone, periods, now)
+                .collect(),
             overall: row(&Scope::Overall, Some(&settings.overall), None),
             alfonso_default,
             alfonso: BTreeMap::new(),
@@ -423,7 +424,6 @@ struct RowSpend<'a> {
     ledger: &'a BudgetLedger,
     local: &'a LocalSpend<'a>,
     fleet: &'a FleetTotals,
-    time_zone: &'static str,
 }
 
 impl RowSpend<'_> {
@@ -446,10 +446,7 @@ impl RowSpend<'_> {
             if let Some(own) = self.fleet.own() {
                 by_computer.insert(own.clone(), totals);
             }
-            for (computer, spend) in self
-                .fleet
-                .contributions(key, &kind, periods, self.time_zone)
-            {
+            for (computer, spend) in self.fleet.contributions(key, &kind, periods) {
                 totals = totals.add(spend);
                 by_computer.insert(computer.clone(), spend);
             }

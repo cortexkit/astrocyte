@@ -97,7 +97,7 @@ fn budget_fleet_computers_without_a_limit_match_whatever_happens_at_one() {
 }
 
 #[test]
-fn budget_fleet_configured_zone_matches_peers_and_excludes_other_zones() {
+fn budget_fleet_counts_every_computer_whose_day_starts_at_the_same_moment() {
     let computer = |id, time_zone| {
         let state = test_state();
         state.identify_budget_computer(Some(MachineId::parse(id).unwrap()));
@@ -109,9 +109,9 @@ fn budget_fleet_configured_zone_matches_peers_and_excludes_other_zones() {
         state
     };
     let own = computer(OWN, "Europe/Madrid");
-    let peer = computer(PEER, "Europe/Madrid");
-    // Paris and Madrid have the same period starts, but different configured names.
-    let other = computer(OTHER, "Europe/Paris");
+    // Paris and Madrid have the same midnight under two names.
+    let peer = computer(PEER, "Europe/Paris");
+    let other = computer(OTHER, "America/New_York");
     let now = NOW;
     assert_eq!(settings_fingerprint(&own), settings_fingerprint(&other));
     for (state, id, spend) in [(&own, OWN, 2), (&peer, PEER, 3), (&other, OTHER, 8)] {
@@ -129,10 +129,8 @@ fn budget_fleet_configured_zone_matches_peers_and_excludes_other_zones() {
     }
     for state in [&own, &peer] {
         let status = status(state, now);
-        assert_eq!(status["time_zone"], "Europe/Madrid");
-        assert_eq!(status["computers"][0]["time_zone"], "Europe/Madrid");
-        assert_eq!(status["computers"][1]["time_zone"], "Europe/Madrid");
         assert_eq!(status["computers"][1]["limits_match"], true);
+        assert_eq!(status["computers"][1]["differs"], json!([]));
         assert_eq!(status["overall"]["day"]["held_nanos"], 5 * DOLLAR);
         assert_eq!(
             status["overall"]["day"]["by_computer"][OWN],
@@ -144,13 +142,54 @@ fn budget_fleet_configured_zone_matches_peers_and_excludes_other_zones() {
         );
         assert!(status["overall"]["day"]["by_computer"].get(OTHER).is_none());
     }
-    let excluded = &status(&own, now)["computers"][2];
-    assert_eq!(excluded["time_zone"], "Europe/Paris");
+    assert_eq!(
+        status(&peer, now)["computers"][1]["time_zone"],
+        "Europe/Madrid"
+    );
+    let shown = status(&own, now);
+    assert_eq!(shown["time_zone"], "Europe/Madrid");
+    assert_eq!(shown["computers"][1]["time_zone"], "Europe/Paris");
+    let excluded = &shown["computers"][2];
+    assert_eq!(excluded["time_zone"], "America/New_York");
     assert_eq!(excluded["limits_match"], false);
+    assert_eq!(
+        excluded["differs"],
+        json!([{"what":"time_zone", "here":"Europe/Madrid", "there":"America/New_York"}])
+    );
     assert_eq!(
         verdict(&own, request("fleet-crossing", 6), now)["limit"]["spent_nanos"],
         5 * DOLLAR
     );
+}
+
+/// Two zones can share today's midnight and still end the month at different
+/// moments. Then the month's spend counts from its common start, and `differs`
+/// says that the calendars aren't the same.
+#[test]
+fn budget_fleet_zones_that_part_later_this_month_still_differ() {
+    // 10 March 2026, 12:00 UTC. Madrid changes its clocks on the 29th, Lagos never.
+    let now = 1_773_144_000_000;
+    let computer = |id, time_zone| {
+        let state = test_state();
+        state.identify_budget_computer(Some(MachineId::parse(id).unwrap()));
+        limits(
+            &state,
+            json!({"time_zone":time_zone,"overall":{"month_usd":10}}),
+        );
+        state.reconcile_budget_inner(now, None, false);
+        state
+    };
+    let own = computer(OWN, "Europe/Madrid");
+    let peer = computer(PEER, "Africa/Lagos");
+    hold(&verdict(&peer, request("peer", 3), now));
+    let bytes = peer.fleet_totals_record(now, None).unwrap().unwrap();
+    assert!(own
+        .receive_fleet_totals(&MachineId::parse(PEER).unwrap(), &bytes, now)
+        .unwrap());
+    let status = status(&own, now);
+    assert_eq!(status["overall"]["month"]["held_nanos"], 3 * DOLLAR);
+    assert_eq!(status["computers"][1]["limits_match"], false);
+    assert_eq!(status["computers"][1]["differs"][0]["what"], "time_zone");
 }
 
 #[test]
