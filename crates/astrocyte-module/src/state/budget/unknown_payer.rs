@@ -3,7 +3,7 @@
 //! say how such a key is paid.
 //!
 //! A background pass counts the calls. Each status reply only checks, in memory,
-//! that intake would still not know the payer.
+//! that the vault still holds the key and intake would still not know its payer.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -56,7 +56,7 @@ impl SharedState {
         // A key can be counted once for each provider its calls named.
         let mut calls = BTreeMap::<&str, i64>::new();
         for counted in &counts.keys {
-            if self.next_call_has_unknown_basis(&counted.key, counted.plan_key.as_deref(), now) {
+            if self.held_key_has_unknown_payer(&counted.key, counted.plan_key.as_deref(), now) {
                 *calls.entry(&counted.key.credential).or_default() += counted.calls;
             }
         }
@@ -107,7 +107,7 @@ impl SharedState {
     }
 
     /// Reading the calls of a month costs table rows, so it runs only when one
-    /// of the month's keys has an unknown payer now.
+    /// of the month's keys is in the vault and has an unknown payer now.
     fn read_unknown_payers(
         &self,
         conn: &Connection,
@@ -118,7 +118,7 @@ impl SharedState {
         let mut plan_keys = Vec::new();
         for key in unknown_key_uses(conn, month)? {
             let plan_key = read_plan_key(conn, &key, now)?;
-            if self.next_call_has_unknown_basis(&key, plan_key.as_deref(), now) {
+            if self.held_key_has_unknown_payer(&key, plan_key.as_deref(), now) {
                 open.push(key);
                 plan_keys.push(plan_key);
             }

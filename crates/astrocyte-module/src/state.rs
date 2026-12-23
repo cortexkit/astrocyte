@@ -1,7 +1,7 @@
 //! Shared serving state, desired configuration, and public projections.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
@@ -60,6 +60,17 @@ struct DesiredSnapshot {
     degraded: Option<String>,
 }
 
+/// What the vault says about its credentials. One lock covers both members, so
+/// that no reader sees the ids of one listing with the answers of another.
+#[derive(Default)]
+struct VaultCredentials {
+    /// How each credential is paid, where the vault knows. Until the first
+    /// listing after a start, these are the answers saved before it.
+    answers: BTreeMap<String, VaultAnswer>,
+    /// Every credential in the last listing read since this start.
+    listed: Option<BTreeSet<String>>,
+}
+
 struct Inner {
     store: StateStore,
     writer: Mutex<()>,
@@ -68,17 +79,14 @@ struct Inner {
     catalog: RwLock<Option<CatalogClient>>,
     charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache,
     catalog_trust: Arc<crate::catalog_trust::Gate>,
-    vault_charge_bases: RwLock<BTreeMap<String, VaultAnswer>>,
-    /// Whether the vault has answered a listing since this start. Until then
-    /// `vault_charge_bases` holds the answers saved before the start.
-    vault_listed: std::sync::atomic::AtomicBool,
+    vault: RwLock<VaultCredentials>,
     producer_degraded: RwLock<BTreeMap<String, String>>,
     set_aside_watch: crate::set_aside_watch::SetAsideWatch,
     projection: RwLock<ProjectionSnapshot>,
     projection_degraded: RwLock<Option<String>>,
     spend_last_attempt_ms: Mutex<Option<i64>>,
     multiplier_plan_refusal: Mutex<Option<String>>,
-    multiplier_reopened_days: Mutex<std::collections::BTreeSet<(String, String)>>,
+    multiplier_reopened_days: Mutex<BTreeSet<(String, String)>>,
     crash: tokio::sync::watch::Sender<Option<String>>,
     /// Last observed store presence per source, kept after an absent store deletes
     /// its runtime row so the change is logged only once.
@@ -393,8 +401,7 @@ impl SharedState {
             catalog: RwLock::new(None),
             charge_basis_cache: crate::charge_basis_cache::ChargeBasisCache::default(),
             catalog_trust: Arc::default(),
-            vault_charge_bases: RwLock::default(),
-            vault_listed: std::sync::atomic::AtomicBool::new(false),
+            vault: RwLock::default(),
             producer_degraded: RwLock::new(BTreeMap::new()),
             set_aside_watch: crate::set_aside_watch::SetAsideWatch::default(),
             projection_degraded: RwLock::new(None),
@@ -766,9 +773,7 @@ impl SharedState {
         &self.0.fleet_client
     }
 
-    pub(crate) fn multiplier_reopened_days(
-        &self,
-    ) -> &Mutex<std::collections::BTreeSet<(String, String)>> {
+    pub(crate) fn multiplier_reopened_days(&self) -> &Mutex<BTreeSet<(String, String)>> {
         &self.0.multiplier_reopened_days
     }
 

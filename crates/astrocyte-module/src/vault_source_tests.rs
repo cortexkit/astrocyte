@@ -1035,6 +1035,7 @@ fn vault_shared_account_uses_latest_record_without_tick_order_churn() {
         &state,
         vec![Ok(Listing {
             trust_epoch: 0,
+            ids: BTreeSet::new(),
             plans: vec![older.clone(), current.clone()],
             charge_bases: BTreeMap::new(),
             month: "1970-01".into(),
@@ -1052,6 +1053,7 @@ fn vault_shared_account_uses_latest_record_without_tick_order_churn() {
             &state,
             vec![Ok(Listing {
                 trust_epoch: 0,
+                ids: BTreeSet::new(),
                 plans,
                 charge_bases: BTreeMap::new(),
                 month: "1970-01".into(),

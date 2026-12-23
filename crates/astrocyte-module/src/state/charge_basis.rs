@@ -1,6 +1,6 @@
 use std::{
-    collections::BTreeMap,
-    sync::{atomic::Ordering, Arc},
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
 use astrocyte_core::{
@@ -59,16 +59,32 @@ impl Judgement<'_> {
 }
 
 impl SharedState {
-    /// Take the answers of a vault listing read since this start.
-    pub(crate) fn apply_vault_listing(&self, answers: BTreeMap<String, VaultAnswer>) {
-        self.replace_vault_answers(answers);
-        self.0.vault_listed.store(true, Ordering::Release);
+    /// Take a vault listing read since this start: the ids of all its
+    /// credentials, and its answers for those whose payer it knows.
+    pub(crate) fn apply_vault_listing(
+        &self,
+        ids: BTreeSet<String>,
+        answers: BTreeMap<String, VaultAnswer>,
+    ) {
+        self.set_vault_credentials(Some(ids), answers);
     }
 
+    /// Take answers that don't come with a listing, such as the saved ones.
     pub(crate) fn replace_vault_answers(&self, answers: BTreeMap<String, VaultAnswer>) {
-        let mut current = self.0.vault_charge_bases.write().unwrap();
-        if *current != answers {
-            *current = answers;
+        self.set_vault_credentials(None, answers);
+    }
+
+    fn set_vault_credentials(
+        &self,
+        listed: Option<BTreeSet<String>>,
+        answers: BTreeMap<String, VaultAnswer>,
+    ) {
+        let mut vault = self.0.vault.write().unwrap();
+        if listed.is_some() {
+            vault.listed = listed;
+        }
+        if vault.answers != answers {
+            vault.answers = answers;
             self.0.budget.wake();
         }
     }
@@ -133,33 +149,48 @@ impl SharedState {
         media: Option<&MediaEvidence>,
         method: Option<SignInMethod<'_>>,
     ) -> Result<EventRecordOutcome, IngestError> {
-        let judgement = self.judge(paying_credential(event), event.provider.as_deref(), method);
+        let credential = paying_credential(event);
+        let answer = credential.and_then(|id| self.vault_answer(id));
+        let judgement = self.judge(credential, answer, event.provider.as_deref(), method);
         let inputs = judgement.as_ref().map(Judgement::inputs);
         record_event_with_facts_in_tx(tx, event, at, delivery, media, inputs)
     }
 
-    /// Whether intake would decide right now that the basis of another call
-    /// through `key` is unknown. It would not if it postponed the decision.
+    /// Whether the vault holds `key`, and intake would decide right now that the
+    /// basis of another call through it is unknown. It would not if it
+    /// postponed the decision.
+    ///
+    /// Only for a key in the vault can a person say how it is paid. An id that
+    /// isn't there can also be the name of a key pool, whose calls are paid by
+    /// the pool's own keys.
     ///
     /// `plan_key` is the plan that the vault's history last named for the key.
-    pub(super) fn next_call_has_unknown_basis(
+    pub(super) fn held_key_has_unknown_payer(
         &self,
         key: &KeyUse,
         plan_key: Option<&str>,
         now: i64,
     ) -> bool {
+        let answer = {
+            let vault = self.0.vault.read().unwrap();
+            let held = |ids: &BTreeSet<String>| ids.contains(&key.credential);
+            if !vault.listed.as_ref().is_some_and(held) {
+                return false;
+            }
+            vault.answers.get(&key.credential).cloned()
+        };
         let method = SignInMethod::of(&key.credential);
-        self.judge(Some(&key.credential), key.provider.as_deref(), method)
+        let provider = key.provider.as_deref();
+        self.judge(Some(&key.credential), answer, provider, method)
             .and_then(|judgement| decide_next_call(key, plan_key, now, judgement.inputs()))
             == Some(ChargeBasis::Unknown)
     }
 
     /// Whether enough has been read to say that nobody knows how a key is paid:
-    /// the vault's answers, and facts from a Model Catalog that is trusted.
+    /// a vault listing, and facts from a Model Catalog that is trusted.
     pub(super) fn can_tell_unknown_payers(&self) -> bool {
-        let vault_known = self.0.vault_listed.load(Ordering::Acquire)
-            || !self.0.vault_charge_bases.read().unwrap().is_empty();
-        vault_known
+        let vault_listed = self.0.vault.read().unwrap().listed.is_some();
+        vault_listed
             && self.charge_basis_deferral().is_none()
             && self.charge_basis_cache().snapshot().is_some()
     }
@@ -169,10 +200,10 @@ impl SharedState {
     fn judge<'a>(
         &self,
         credential: Option<&'a str>,
+        answer: Option<VaultAnswer>,
         provider: Option<&str>,
         method: Option<SignInMethod<'a>>,
     ) -> Option<Judgement<'a>> {
-        let answer = credential.and_then(|id| self.vault_answer(id));
         // A vault answer decides on its own, so it needs only a method to record.
         let method = method.or_else(|| {
             answer
@@ -219,9 +250,10 @@ impl SharedState {
     /// The vault's last answer for a credential.
     pub(crate) fn vault_answer(&self, credential: &str) -> Option<VaultAnswer> {
         self.0
-            .vault_charge_bases
+            .vault
             .read()
             .unwrap()
+            .answers
             .get(credential)
             .cloned()
     }
@@ -229,14 +261,14 @@ impl SharedState {
     /// Stop the answers derived from the Model Catalog from deciding calls. The
     /// stored copies are retired separately.
     pub(crate) fn retire_vault_answers(&self) {
-        for answer in self.0.vault_charge_bases.write().unwrap().values_mut() {
+        for answer in self.0.vault.write().unwrap().answers.values_mut() {
             answer.retire();
         }
     }
 
     pub(crate) fn vault_answers_retired(&self) -> bool {
-        let answers = self.0.vault_charge_bases.read().unwrap();
-        answers.values().any(|answer| answer.retired)
+        let vault = self.0.vault.read().unwrap();
+        vault.answers.values().any(|answer| answer.retired)
     }
 }
 

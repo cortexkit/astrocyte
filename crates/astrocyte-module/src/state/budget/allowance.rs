@@ -185,9 +185,10 @@ impl SharedState {
             .to_string();
         let settings: BTreeMap<_, _> = self
             .0
-            .vault_charge_bases
+            .vault
             .read()
             .unwrap()
+            .answers
             .iter()
             .filter(|(id, answer)| {
                 answer.decision.basis == ChargeBasis::MeteredApi
@@ -230,9 +231,10 @@ impl SharedState {
     pub(crate) fn refresh_allowance_catalog(&self) {
         let providers: BTreeSet<_> = self
             .0
-            .vault_charge_bases
+            .vault
             .read()
             .unwrap()
+            .answers
             .values()
             .filter_map(|answer| answer.allowance.as_ref())
             .filter(|entry| entry.setting.unit != "usd")

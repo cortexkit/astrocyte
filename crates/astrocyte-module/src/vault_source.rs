@@ -33,6 +33,8 @@ type Snapshot = Result<Listing, String>;
 
 #[derive(Debug)]
 pub(crate) struct Listing {
+    /// Every credential in the listing, whatever its category.
+    ids: BTreeSet<String>,
     plans: Vec<VaultPlan>,
     charge_bases: BTreeMap<String, VaultAnswer>,
     month: String,
@@ -112,6 +114,10 @@ fn decode_listing_in_zone(value: Value, now: i64, zone: BudgetTimezone) -> Snaps
         .with_timezone(&zone.zone())
         .format("%Y-%m")
         .to_string();
+    let ids = raw
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
     let mut invalid_allowances = Vec::new();
     let charge_bases = raw
         .iter()
@@ -226,6 +232,7 @@ fn decode_listing_in_zone(value: Value, now: i64, zone: BudgetTimezone) -> Snaps
         })
         .collect();
     Ok(Listing {
+        ids,
         plans,
         charge_bases,
         month,
@@ -618,7 +625,15 @@ impl Stage {
                     let result = self
                         .append_snapshot(state, &mut listing)
                         .and_then(|changes| {
-                            state.apply_vault_listing(listing.charge_bases);
+                            // The plan history now has this listing's plans, so
+                            // intake uses them already. The spend limit status
+                            // must know them before it sees the listing. Without
+                            // them it only lists a key for a few minutes longer,
+                            // which is no reason to refuse the listing.
+                            if let Err(error) = state.refresh_unknown_payer_plans(now) {
+                                tracing::warn!(%error, "could not read the plans of API keys with an unknown payer");
+                            }
+                            state.apply_vault_listing(listing.ids, listing.charge_bases);
                             state.catalog_trust().note_vault_listed(listing.trust_epoch);
                             self.invalid_plan_tier_since = listing.invalid_plan_tier_since;
                             self.vault_tiers = listing
@@ -630,7 +645,6 @@ impl Stage {
                                 })
                                 .collect();
                             self.available = true;
-                            state.refresh_unknown_payer_plans(now)?;
                             self.process(state, source, now, changes)?;
                             self.publish(state);
                             Ok(())

@@ -77,14 +77,44 @@ fn answers(ids: &[&str]) -> BTreeMap<String, VaultAnswer> {
         .collect()
 }
 
-/// A Tracker that has read the vault and the catalog, neither of which knows
-/// how any key is paid.
-fn tracker(zone_name: &str, now: i64) -> SharedState {
+/// Apply a vault listing of `ids` that knows how the keys in `known` are paid.
+fn list_vault(state: &SharedState, ids: &[&str], known: &[&str]) {
+    let ids = ids.iter().map(|id| (*id).to_owned()).collect();
+    state.apply_vault_listing(ids, answers(known));
+}
+
+/// Apply a vault reply with these credential rows, the way the reader does.
+fn read_vault(state: &SharedState, credentials: &Value) {
+    let never = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::vault_source::Stage::new(never).apply_reply_for_test(
+        state,
+        json!({"result":{"grants":1, "view":"opaque", "grant_tuples":[
+                {"selector_kind":"category", "selector":"llm-provider", "operation":"list"}],
+            "credentials":credentials}}),
+        state.catalog_trust().epoch(),
+    );
+}
+
+fn credential(id: &str, category: &str) -> Value {
+    json!({"id":id, "categories":[category], "type":"apikey", "serves":[],
+        "provider_ids":["my-provider"], "state":"active", "record_version":1,
+        "operations":["list"]})
+}
+
+fn on_team_plan(mut credential: Value) -> Value {
+    credential["plan_tier"] = json!("team");
+    credential["plan_tier_since_ms"] = json!(1);
+    credential
+}
+
+/// A Tracker that has read the vault, which holds `held`, and the catalog.
+/// Neither knows how any key is paid.
+fn tracker(zone_name: &str, now: i64, held: &[&str]) -> SharedState {
     let state = test_state();
     state.0.desired.write().unwrap().config.spend_limits =
         serde_json::from_value(json!({"time_zone": zone_name})).unwrap();
     state.reconcile_budget_at(now, zone(zone_name));
-    state.apply_vault_listing(BTreeMap::new());
+    list_vault(&state, held, &[]);
     load_facts(&state, &[], &[]);
     state
 }
@@ -124,7 +154,7 @@ fn row(key: &str, calls: i64) -> Value {
 
 #[test]
 fn unknown_payer_leaves_in_the_next_reply_after_the_vault_or_the_catalog_answers() {
-    let state = tracker("UTC", NOW);
+    let state = tracker("UTC", NOW, &[NANO, WORK]);
     call(&state, NANO, "nano-gpt", NOW - 2);
     call(&state, NANO, "nano-gpt", NOW - 1);
     call(&state, WORK, "my-provider", NOW - 1);
@@ -135,7 +165,7 @@ fn unknown_payer_leaves_in_the_next_reply_after_the_vault_or_the_catalog_answers
     assert_eq!(first.get("unknown_payer").cloned(), both);
 
     // None of the steps below counts again.
-    state.apply_vault_listing(answers(&[NANO]));
+    list_vault(&state, &[NANO, WORK], &[NANO]);
     let second = status(&state, NOW);
     assert_eq!(second["unknown_payer"], json!([row(WORK, 1)]));
     assert!(second["status_revision"].as_u64() > first["status_revision"].as_u64());
@@ -148,10 +178,10 @@ fn unknown_payer_leaves_in_the_next_reply_after_the_vault_or_the_catalog_answers
     load_facts(&state, &[], &[]);
     let mut old = answers(&[NANO]);
     old.values_mut().for_each(|answer| answer.retired = true);
-    state.apply_vault_listing(old);
+    state.replace_vault_answers(old);
     assert_eq!(listed(&state, NOW), Some(json!([row(WORK, 1)])));
 
-    state.apply_vault_listing(BTreeMap::new());
+    list_vault(&state, &[NANO, WORK], &[]);
     assert_eq!(listed(&state, NOW), both);
 }
 
@@ -159,32 +189,104 @@ fn unknown_payer_leaves_in_the_next_reply_after_the_vault_or_the_catalog_answers
 /// intake asks the catalog about the plan.
 #[test]
 fn unknown_payer_leaves_in_the_next_reply_after_a_vault_listing_names_a_known_plan() {
-    let state = tracker("UTC", NOW);
+    let state = tracker("UTC", NOW, &[WORK]);
     call(&state, WORK, "my-provider", NOW - 1);
     count(&state, NOW);
     load_facts(&state, &[], &[("my-provider", "team")]);
     assert_eq!(listed(&state, NOW), Some(json!([row(WORK, 1)])));
 
-    let never = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    crate::vault_source::Stage::new(never).apply_reply_for_test(
-        &state,
-        json!({"result":{"grants":1, "view":"opaque", "grant_tuples":[
-                {"selector_kind":"category", "selector":"llm-provider", "operation":"list"}],
-            "credentials":[{"id":WORK, "categories":["llm-provider"], "type":"apikey",
-                "serves":[], "provider_ids":["my-provider"], "state":"active",
-                "record_version":1, "operations":["list"], "plan_tier":"team",
-                "plan_tier_since_ms":1}]}}),
-        state.catalog_trust().epoch(),
-    );
+    let work = on_team_plan(credential(WORK, "llm-provider"));
+    read_vault(&state, &json!([work]));
     assert_eq!(listed(&state, NOW), None);
+}
+
+/// Plans, prices and payers all hang on the vault listing, so a failed read of
+/// the counted keys' plans must not refuse it.
+#[test]
+fn unknown_payer_plan_read_failure_does_not_refuse_the_vault_listing() {
+    let state = tracker("UTC", NOW, &[]);
+    call(&state, NANO, "nano-gpt", NOW - 1);
+    call(&state, WORK, "my-provider", NOW - 1);
+    let [nano, work] = [NANO, WORK].map(|id| credential(id, "llm-provider"));
+    read_vault(&state, &json!([nano, work]));
+    count(&state, NOW);
+    let both = json!([row(WORK, 1), row(NANO, 1)]);
+    assert_eq!(listed(&state, NOW), Some(both));
+
+    // The next listing states nothing new, so it only reads: first to compare
+    // itself with the store, then the plans of the counted keys. That second
+    // read runs in a transaction, so its failure brings the index back.
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (seen, again) = (Arc::clone(&failed), state.clone());
+    state.pause_next_read_for_test(move |_| {
+        again.pause_next_read_for_test(move |conn| {
+            assert!(!conn.is_autocommit());
+            conn.execute_batch("DROP INDEX vault_plan_credential_latest")
+                .unwrap();
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    read_vault(&state, &json!([work]));
+    assert!(failed.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        state.vault_report()["vault_read_status"],
+        json!({"status":"available"})
+    );
+    assert_eq!(listed(&state, NOW), Some(json!([row(WORK, 1)])));
+}
+
+/// Nobody can say how a key is paid that isn't in the vault any more.
+#[test]
+fn unknown_payer_leaves_in_the_next_reply_after_the_key_leaves_the_vault() {
+    let state = tracker("UTC", NOW, &[]);
+    call(&state, NANO, "nano-gpt", NOW - 1);
+    call(&state, WORK, "my-provider", NOW - 1);
+    // The category doesn't matter, only that the vault holds the key.
+    let work = credential(WORK, "search-provider");
+    read_vault(&state, &json!([credential(NANO, "llm-provider"), work]));
+    count(&state, NOW);
+    assert_eq!(
+        listed(&state, NOW),
+        Some(json!([row(WORK, 1), row(NANO, 1)]))
+    );
+
+    read_vault(&state, &json!([work]));
+    assert_eq!(listed(&state, NOW), Some(json!([row(WORK, 1)])));
+
+    read_vault(&state, &json!([]));
+    assert_eq!(listed(&state, NOW), None);
+    let reads = SummaryReads::watch(&state);
+    count(&state, NOW);
+    let columns = reads.take();
+    assert!(!columns.contains("payload"), "{columns:?}");
+}
+
+/// A call through a key pool names the pool as its `auth_selection`. The pool's
+/// own keys pay, so nobody ever answers for the pool's name.
+#[test]
+fn unknown_payer_never_lists_a_name_that_the_vault_does_not_hold() {
+    let state = tracker("UTC", NOW, &["apikey:pool:one", "apikey:pool:two"]);
+    call(&state, "apikey:pool", "my-provider", NOW - 1);
+    rebuild_summaries_for_test(&state);
+    let reads = SummaryReads::watch(&state);
+    state.count_unknown_payers_when_due(NOW, &mut Instant::now());
+    let columns = reads.take();
+    assert!(columns.contains("auth_selection"), "{columns:?}");
+    assert!(!columns.contains("payload"), "{columns:?}");
+    assert_eq!(listed(&state, NOW), None);
+
+    // The pool's calls are there. Only the vault decides that they don't show.
+    list_vault(&state, &["apikey:pool"], &[]);
+    count(&state, NOW);
+    assert_eq!(listed(&state, NOW), Some(json!([row("apikey:pool", 1)])));
 }
 
 /// The catalog judges a call by the provider it named, not by the one in the
 /// key's id.
 #[test]
 fn unknown_payer_is_decided_for_each_provider_the_calls_named() {
-    let state = tracker("UTC", NOW);
     let route = "apikey:pool-route";
+    let state = tracker("UTC", NOW, &[route, "gateway:my-gateway"]);
     call(&state, route, "pool-route", NOW - 1);
     call(&state, route, "my-provider", NOW - 1);
     call(&state, route, "my-provider", NOW - 2);
@@ -203,15 +305,16 @@ fn unknown_payer_is_decided_for_each_provider_the_calls_named() {
 
 #[test]
 fn unknown_payer_never_lists_a_sign_in_or_another_id_form() {
-    let state = tracker("UTC", NOW);
-    for key in [
+    let keys = [
         "oauth:nano-gpt:login",
         "chatgpt:nano-gpt",
         "antigravity:nano-gpt:login",
         "cred-1",
         "apikey",
         "apikey:",
-    ] {
+    ];
+    let state = tracker("UTC", NOW, &keys);
+    for key in keys {
         call(&state, key, "nano-gpt", NOW - 1);
     }
     count(&state, NOW);
@@ -239,7 +342,7 @@ fn unknown_payer_counts_only_the_local_month() {
     let february = new_york("2026-02-01T00:00:00-05:00");
     let march = new_york("2026-03-01T00:00:00-05:00");
     let now = new_york("2026-02-10T12:00:00-05:00");
-    let state = tracker("America/New_York", now);
+    let state = tracker("America/New_York", now, &[NANO]);
     call(&state, NANO, "nano-gpt", february - 1);
     // In UTC this is already February.
     call(&state, NANO, "nano-gpt", february - 5 * 3_600_000);
@@ -313,7 +416,7 @@ impl SummaryReads {
 
 #[test]
 fn unknown_payer_reads_the_calls_only_for_an_open_key() {
-    let state = tracker("UTC", NOW);
+    let state = tracker("UTC", NOW, &[NANO]);
     call(&state, NANO, "nano-gpt", NOW - 1);
     rebuild_summaries_for_test(&state);
     let count = || {
@@ -323,13 +426,13 @@ fn unknown_payer_reads_the_calls_only_for_an_open_key() {
     };
     let reads = SummaryReads::watch(&state);
 
-    state.apply_vault_listing(answers(&[NANO]));
+    list_vault(&state, &[NANO], &[NANO]);
     count();
     let columns = reads.take();
     assert!(columns.contains("auth_selection"), "{columns:?}");
     assert!(!columns.contains("payload"), "no key was open: {columns:?}");
 
-    state.apply_vault_listing(BTreeMap::new());
+    list_vault(&state, &[NANO], &[]);
     let before = Instant::now();
     let mut due = count();
     assert!(reads.take().contains("payload"));
@@ -341,12 +444,12 @@ fn unknown_payer_reads_the_calls_only_for_an_open_key() {
     assert_eq!(reads.take(), BTreeSet::new());
 }
 
-/// Without the vault's answers, trust in the catalog, or catalog facts, nobody
-/// can say whether a payer is unknown. A count from before doesn't change that.
+/// Without a vault listing, trust in the catalog, or catalog facts, nobody can
+/// say whether a payer is unknown. A count from before doesn't change that.
 #[test]
 fn unknown_payer_is_absent_and_reads_nothing_while_payers_cannot_be_known() {
     let open_key = || {
-        let state = tracker("UTC", NOW);
+        let state = tracker("UTC", NOW, &[NANO]);
         call(&state, NANO, "nano-gpt", NOW - 1);
         count(&state, NOW);
         assert_eq!(listed(&state, NOW), Some(json!([row(NANO, 1)])));
@@ -362,14 +465,18 @@ fn unknown_payer_is_absent_and_reads_nothing_while_payers_cannot_be_known() {
         assert_eq!(due, start, "{reason}: the count stays due");
     };
 
-    let state = open_key();
-    state
-        .0
-        .vault_listed
-        .store(false, std::sync::atomic::Ordering::Release);
-    assert_silent(&state, "the vault was not read and no answer was saved");
-    // One saved answer shows that the vault was read before the start.
+    // A start loads the saved answers, but they don't tell which keys the vault
+    // holds now.
+    let state = test_state();
+    state.0.desired.write().unwrap().config.spend_limits =
+        serde_json::from_value(json!({"time_zone": "UTC"})).unwrap();
     state.replace_vault_answers(answers(&[WORK]));
+    load_facts(&state, &[], &[]);
+    call(&state, NANO, "nano-gpt", NOW - 1);
+    rebuild_summaries_for_test(&state);
+    assert_silent(&state, "the vault was not read since the start");
+    list_vault(&state, &[NANO, WORK], &[WORK]);
+    count(&state, NOW);
     assert_eq!(listed(&state, NOW), Some(json!([row(NANO, 1)])));
 
     let state = open_key();
@@ -395,8 +502,10 @@ fn unknown_payer_is_absent_and_reads_nothing_while_payers_cannot_be_known() {
 
 #[test]
 fn unknown_payer_lists_twenty_keys_by_calls_then_id() {
-    let state = tracker("UTC", NOW);
     let key = |number: usize| format!("apikey:provider-{number:02}");
+    let keys: Vec<_> = (0..23).map(key).collect();
+    let held: Vec<_> = keys.iter().map(String::as_str).collect();
+    let state = tracker("UTC", NOW, &held);
     // Recorded in descending order, so neither the order of recording nor the
     // order of the summary dictionary can pass for the order of the ids.
     for number in (0..23).rev() {
@@ -425,7 +534,7 @@ fn unknown_payer_is_counted_by_the_budget_worker() {
     rebuild_summaries_for_test(&state);
     let _worker = BudgetWorker::start(&state, Duration::from_secs(3_600)).unwrap();
     // The vault and the catalog usually answer after the worker starts.
-    state.apply_vault_listing(BTreeMap::new());
+    list_vault(&state, &[NANO], &[]);
     load_facts(&state, &[], &[]);
     wait_until("the budget worker counting the key's call", || {
         listed(&state, now_ms()) == Some(json!([row(NANO, 1)]))
@@ -435,7 +544,7 @@ fn unknown_payer_is_counted_by_the_budget_worker() {
 #[test]
 fn budget_unknown_payer_v1_served_vectors() {
     let sample = |keys: &[(&str, &str, usize)]| {
-        let state = tracker("UTC", NOW);
+        let state = tracker("UTC", NOW, &[NANO, WORK, "oauth:my-provider:login"]);
         for (key, provider, calls) in keys {
             for _ in 0..*calls {
                 call(&state, key, provider, NOW - 1);

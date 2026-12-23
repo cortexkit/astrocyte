@@ -596,7 +596,7 @@ then groups decisions from both sets together.
 | `unknown` | No basis was established | `unpriced` with `charge_basis_unknown` |
 
 Calls with the basis `unknown` count toward no spend limit, so
-`spend.limits.status` lists the API keys behind them as
+`spend.limits.status` lists those of their API keys that the Vault holds as
 [`unknown_payer`](module-surface.md#status-events-and-watch).
 
 ### Catalog trust

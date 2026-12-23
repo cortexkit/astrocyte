@@ -2370,17 +2370,20 @@ calls_this_month}`, for example `[{"credential_id": "apikey:nano-gpt",
 "calls_this_month": 412}]`. It is absent when there is nothing to list, never
 empty or null.
 
-- **Which keys.** A key is listed while a new call through it would be recorded
-  with the [basis `unknown`](data-model.md#charge-basis): neither the Vault nor the
-  Model Catalog says how it is paid. The catalog is asked about the provider that
-  the key's calls named, so a key used with several providers counts only the
-  calls to those whose payer is unknown. Only Vault ids of the form
+- **Which keys.** A key is listed while the Vault holds it and a new call through
+  it would be recorded with the [basis `unknown`](data-model.md#charge-basis):
+  neither the Vault nor the Model Catalog says how it is paid. The catalog is
+  asked about the provider that the key's calls named, so a key used with several
+  providers counts only the calls to those whose payer is unknown. Only Vault ids of the form
   `<method>:<provider>[:<label>]` with the method `apikey` or `gateway` are
-  listed, including keys that have since left the Vault. Other sign-ins are never
-  listed, because a plan covers them and only its name can be unknown.
+  listed. Other sign-ins are never listed, because a plan covers them and only its
+  name can be unknown. The Vault's last listing decides which keys it holds,
+  whatever their category. A call through a Model Runner key pool names the pool
+  instead of one of these keys, so it isn't listed.
 - **When it says nothing.** The member is absent until the Vault has been read
-  since the start or an earlier run has saved its answers. It is also absent while
-  no catalog facts are loaded or the catalog's
+  since the start. Answers saved by an earlier run are not enough, because they
+  don't tell which keys the Vault still holds. It is also absent while no catalog
+  facts are loaded or the catalog's
   [trust](data-model.md#catalog-trust) is withdrawn or can't be checked. So its
   absence doesn't prove that every payer is known.
 - **What is counted.** `calls_this_month` counts this computer's calls with the
@@ -2389,10 +2392,11 @@ empty or null.
   calls, most first, then by id, and ends after 20 keys.
 - **How far it lags.** Every reply checks again whether each key's payer is still
   unknown, so a key leaves with the first reply after the Vault or the catalog
-  answers. The counts come from the hourly summaries, are taken in the background
-  at most every five minutes, and can lag. Hours still being rebuilt can be missing
-  until the next count. After a month starts or `time_zone` changes, the member is
-  absent until the next count. Summaries cover whole UTC hours, so in a time zone
+  answers, or after a listing without the key. The counts come from the hourly
+  summaries, are taken in the background at most every five minutes, and can lag.
+  Hours still being rebuilt can be missing until the next count, and so can a key
+  that was just added to the Vault. After a month starts or `time_zone` changes,
+  the member is absent until the next count. Summaries cover whole UTC hours, so in a time zone
   with a half-hour offset the hours that the month's start and end split are left
   out.
 

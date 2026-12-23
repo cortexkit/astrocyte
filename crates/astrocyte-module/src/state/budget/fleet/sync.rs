@@ -255,9 +255,10 @@ impl SharedState {
 
         if !self
             .0
-            .vault_charge_bases
+            .vault
             .read()
             .unwrap()
+            .answers
             .values()
             .any(|answer| answer.allowance.is_some())
         {
