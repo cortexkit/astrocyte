@@ -330,6 +330,7 @@ fn open_state_at_store(store_path: &str) -> Result<Arc<SharedState>, ModuleError
         "store ready"
     );
     refuse_store_ahead_of_binary(&outcome)?;
+    astrocyte_module::backup_list::write_beside(Path::new(store_path));
     SharedState::from_store(store)
         .map(Arc::new)
         .map_err(ModuleError::Message)
@@ -5577,6 +5578,46 @@ mod tests {
         ));
         drop(first);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Backup and Restore skips a folder without this file, so a new computer
+    /// has to get one without anybody's help.
+    #[test]
+    fn every_start_writes_the_list_that_backup_and_restore_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("store.db");
+        let list = directory.path().join("engram-catalog.json");
+        for earlier in [None, Some("{\"schema_version\":1}")] {
+            if let Some(earlier) = earlier {
+                std::fs::write(&list, earlier).unwrap();
+            }
+            drop(open_state_at_store(store.to_str().unwrap()).unwrap());
+            let written: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+            assert_eq!(written["module_id"], DEFAULT_MODULE_ID);
+            let entries = written["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{written}");
+            assert!(directory
+                .path()
+                .join(entries[0]["path"].as_str().unwrap())
+                .is_file());
+        }
+    }
+
+    #[test]
+    fn a_backup_list_that_cannot_be_written_does_not_stop_the_start() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("store.db");
+        std::fs::create_dir_all(directory.path().join("engram-catalog.json/in the way")).unwrap();
+        assert!(open_state_at_store(store.to_str().unwrap()).is_ok());
+        // No half-written file stays behind.
+        assert!(std::fs::read_dir(directory.path())
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")));
     }
 
     #[test]

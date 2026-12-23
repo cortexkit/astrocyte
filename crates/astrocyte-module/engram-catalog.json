@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "module_id": "astrocyte",
+  "entries": [
+    {
+      "entry_id": "astrocyte/store",
+      "class": "portable",
+      "mechanism": "page-db",
+      "path": "store.db",
+      "writer_interaction": "read-transaction-live"
+    }
+  ]
+}

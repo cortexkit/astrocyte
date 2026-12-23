@@ -6,6 +6,7 @@
 #[doc(hidden)]
 pub mod abandoned_read;
 mod absent_backoff;
+pub mod backup_list;
 mod bus_publications;
 #[cfg(test)]
 mod cache_steps_vectors;

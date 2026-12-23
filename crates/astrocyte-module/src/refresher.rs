@@ -18,7 +18,7 @@ mod codex_source;
 #[path = "colliculus_source.rs"]
 pub(crate) mod colliculus_source;
 #[path = "declared_roots.rs"]
-mod declared_roots;
+pub(crate) mod declared_roots;
 #[cfg(test)]
 #[path = "refresher_event_wakes_tests.rs"]
 mod event_wakes_tests;

@@ -29,7 +29,15 @@ pub(crate) struct ReadThrough {
 }
 
 pub(crate) fn write_ack(path: &Path, ack: &impl Serialize) -> std::io::Result<()> {
-    let folder = path.parent().expect("ack parent");
+    let mut bytes = serde_json::to_vec(ack)?;
+    bytes.push(b'\n');
+    write_private(path, &bytes)
+}
+
+/// Replace a file in one step, so that a reader sees the old or the new content
+/// and never a part. Only this account can read it.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let folder = path.parent().expect("a file in a folder");
     fs::create_dir_all(folder)?;
     #[cfg(unix)]
     {
@@ -40,10 +48,7 @@ pub(crate) fn write_ack(path: &Path, ack: &impl Serialize) -> std::io::Result<()
     static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (temporary, mut file) = loop {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = folder.join(format!(
-            ".claude-code-{}-{sequence}.tmp",
-            std::process::id()
-        ));
+        let temporary = folder.join(format!(".astrocyte-{}-{sequence}.tmp", std::process::id()));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -58,8 +63,7 @@ pub(crate) fn write_ack(path: &Path, ack: &impl Serialize) -> std::io::Result<()
         }
     };
     let result = (|| {
-        serde_json::to_writer(&mut file, ack)?;
-        file.write_all(b"\n")?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)
