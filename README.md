@@ -9,10 +9,10 @@ astrocyte meters the AI usage on one machine. It reads the session stores of
 local coding harnesses and broca's run index store directly, accepts usage pushed by peer
 modules, and records each request as an immutable usage event. It prices
 events in signed nanodollars against the fusiform price catalog, applies
-declared subscriptions, and serves spend reports, statement reconciliation and
-a subscription multiplier. It runs as a supervised module of the subconscious
-daemon (subc) and never sits on a request's hot path. `budget.verdict` always
-returns `allow`: cap enforcement is not built.
+subscriptions, and serves spend reports, statement reconciliation and a
+subscription multiplier. It keeps daily and monthly spending limits across your
+paired computers: modules ask `budget.verdict` before they start paid work. It
+runs as a supervised module of the subconscious daemon (subc).
 
 ## Repository map
 
@@ -89,6 +89,7 @@ finished ZIP before upload on both release and rehearsal runs.
 
 ## Documentation
 
+- [Spending Tracker](docs/module/astrocyte.md): what it does and how to use it, for people who use CortexKit.
 - [Data model](docs/data-model.md): ledger tables, event identity, the priced-charge chain and money.
 - [Harness readers](docs/harness-readers.md): where each harness store is found and what one event is.
 - [Module surface](docs/module-surface.md): the served operations and the peer calls.
