@@ -25,7 +25,8 @@ this." The state ends when an hour has passed or when recorded calls outnumber
 the unread records again, also when no drain runs.
 
 - The counts are kept in memory only, per minute (`set_aside_watch.rs`). After a
-  restart, records that were set aside before are not new.
+  restart, records that were set aside before are not new. Calls recorded from
+  those records after a restart don't count either.
 - Set-aside records whose spending is not missing don't count: a BROCA segment or
   share that is already billed or contradicts recorded evidence, a copied Pi call
   that disagrees with the recorded one, a THALAMUS payer row's unreadable run

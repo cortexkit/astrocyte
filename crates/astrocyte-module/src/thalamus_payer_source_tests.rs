@@ -200,5 +200,13 @@ fn unread_payer_rows_degrade_health_only_when_they_outnumber_the_rows_read() {
                  CortexKit usually fixes this."
             )
         );
+
+        // Nothing can be wrong any more with a store that is gone.
+        drop(store);
+        std::fs::remove_file(&source.path).unwrap();
+        source
+            .drain_for_health(&state, 3000, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(state.set_aside_watch().counted(SOURCE_KEY), (0, 0));
     }
 }

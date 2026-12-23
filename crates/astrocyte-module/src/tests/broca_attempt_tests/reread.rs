@@ -73,6 +73,11 @@ fn facts_that_were_set_aside_are_recorded_exactly_once() {
     full_tick(&state, &Arc::new(source(&path)));
     assert_eq!(calls(&state), calls(&expected));
     assert_eq!(
+        state.set_aside_watch().counted(BROCA_SOURCE_KEY),
+        (0, 0),
+        "health counts new records only"
+    );
+    assert_eq!(
         count(&state, "broca_attempt_detail"),
         count(&expected, "broca_attempt_detail")
     );
