@@ -992,7 +992,8 @@ mod costly_passes {
             ..Cache::default()
         };
         assert!(!settled().pass_owed());
-        let states: [(&str, fn(&mut Cache)); 6] = [
+        type Change = fn(&mut Cache);
+        let states: [(&str, Change); 6] = [
             ("evicted since the pass began", |c| c.evicted_at = Some(100)),
             ("unverified shrink", |c| c.unverified_shrink_at = Some(101)),
             ("a listed row was gone", |c| c.sweep_lost_rows = true),

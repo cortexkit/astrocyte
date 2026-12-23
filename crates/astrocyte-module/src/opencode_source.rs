@@ -615,7 +615,8 @@ impl OpenCodeCache {
         self.front_row_id = Some(front_row_id);
         self.full_backlog = consumed_ordinal < high_water_ordinal;
         if !self.full_backlog {
-            // A page that doesn't read on didn't store its cursor.
+            // The next page continues after this one (`reads_on`) only if this
+            // one stored its cursor.
             self.schedule.complete(now_ms, None, self.reads_on);
             self.read_through = true;
             self.row_list = None;

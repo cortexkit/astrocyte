@@ -170,7 +170,7 @@ mod oracle {
         costly: bool,
         /// A compaction renumbered the rows while it ran.
         compacted: bool,
-        /// The store's first message when it started.
+        /// The store's first message when this sweep started.
         front: String,
     }
 
@@ -354,7 +354,7 @@ mod oracle {
             world.streaming = seed % 6 == 1;
             if matches!(seed % 5, 0 | 3) {
                 world.costs = Some(Rng(!seed));
-                world.prompt_payers = lane == Lane::Declared && seed % 2 == 0;
+                world.prompt_payers = lane == Lane::Declared && seed.is_multiple_of(2);
             }
             world.stats.late_row_seeds = usize::from(world.late_rows);
             world
