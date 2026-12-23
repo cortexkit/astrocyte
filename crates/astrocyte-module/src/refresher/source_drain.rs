@@ -96,76 +96,22 @@ pub(super) fn drain_once_in_lane(
                 events_recorded += 1;
             }
             let mut set_aside = page.set_aside;
-            for (seq, fact) in &page.broca_facts {
-                let locator = || format!("{discovery_path:?}:{}:export_seq:{seq}", cursor.lineage);
-                let keep_stamp = match fact {
-                    broca_source::BrocaFact::Attempt(attempt, _) => {
-                        let outcome =
-                            broca::record_attempt_with_in_tx(tx, attempt, now_ms, |event| {
-                                let outcome = state.record_credential_event_in_tx(
-                                    tx,
-                                    event,
-                                    now_ms,
-                                    DeliveryPath::Read,
-                                )?;
-                                state.link_budget_event(
-                                    tx,
-                                    &outcome,
-                                    event.run_ref.as_deref(),
-                                    now_ms,
-                                )?;
-                                Ok(outcome)
-                            })
-                            .map_err(|error| format!("record BROCA attempt: {error:?}"))?;
-                        events_recorded += attempt.calls.len() - outcome.skipped_shares.len();
-                        if outcome.disposition == RecordDisposition::QuarantinedRedelivery {
-                            quarantined_redeliveries += 1;
-                        }
-                        for (index, segment) in outcome.skipped_shares {
-                            set_aside.push(SetAsideRecord {
-                                locator: format!("{}:share:{index}", locator()),
-                                reason: format!("segment_already_billed: {segment}"),
-                            });
-                        }
-                        outcome.disposition != RecordDisposition::QuarantinedRedelivery
-                    }
-                    broca_source::BrocaFact::MarkedSegment(segment, _) => {
-                        let accepted = broca::record_segment_in_tx(tx, segment, now_ms)
-                            .map_err(|error| format!("record BROCA segment evidence: {error}"))?;
-                        if !accepted {
-                            set_aside.push(SetAsideRecord {
-                                locator: locator(),
-                                reason: format!(
-                                    "conflicting evidence for BROCA segment {}",
-                                    segment.fact_id
-                                ),
-                            });
-                        }
-                        accepted
-                    }
-                    broca_source::BrocaFact::Event(event, _, _) => {
-                        if broca::segment_has_attempts(tx, &event.producer_ref)
-                            .map_err(|error| format!("look up BROCA segment's shares: {error}"))?
-                        {
-                            set_aside.push(SetAsideRecord {
-                                locator: locator(),
-                                reason: format!("segment_already_billed: {}", event.producer_ref),
-                            });
-                            false
-                        } else {
-                            let quarantined = record_read_call(state, tx, event, now_ms, true)?;
-                            quarantined_redeliveries += usize::from(quarantined);
-                            events_recorded += 1;
-                            !quarantined
-                        }
-                    }
-                };
-                if keep_stamp {
-                    let (id, kind, stamp) = fact.scope();
-                    broca::record_scope_in_tx(tx, id, kind, stamp)
-                        .map_err(|error| format!("record BROCA scope stamp: {error:?}"))?;
-                }
-            }
+            let recorded = record_broca_facts(
+                state,
+                tx,
+                &page.broca_facts,
+                |seq| {
+                    broca_source::locator(
+                        std::path::Path::new(&discovery_path),
+                        &cursor.lineage,
+                        seq,
+                    )
+                },
+                &mut set_aside,
+                now_ms,
+            )?;
+            events_recorded += recorded.events;
+            quarantined_redeliveries += recorded.quarantined;
             let newly_seen =
                 harness_drain::record_set_aside_in_tx(tx, &source_key, &set_aside, now_ms)?;
             let updated = tx
@@ -206,6 +152,90 @@ pub(super) fn drain_once_in_lane(
         .map_err(PullError::Store)?;
     harness_drain::warn_set_aside(&source_key, &newly_seen);
     Ok(outcome)
+}
+
+#[derive(Default)]
+pub(crate) struct RecordedFacts {
+    pub(crate) events: usize,
+    pub(crate) quarantined: usize,
+}
+
+/// Record decoded facts of Model Runner, with their scope stamps and budget
+/// links. A fact that was recorded before changes nothing.
+pub(crate) fn record_broca_facts(
+    state: &SharedState,
+    tx: &Transaction<'_>,
+    facts: &[(i64, broca_source::BrocaFact)],
+    locate: impl Fn(i64) -> String,
+    set_aside: &mut Vec<SetAsideRecord>,
+    now_ms: i64,
+) -> Result<RecordedFacts, String> {
+    let mut recorded = RecordedFacts::default();
+    for (seq, fact) in facts {
+        let locator = || locate(*seq);
+        let keep_stamp = match fact {
+            broca_source::BrocaFact::Attempt(attempt, _) => {
+                let outcome = broca::record_attempt_with_in_tx(tx, attempt, now_ms, |event| {
+                    let outcome = state.record_credential_event_in_tx(
+                        tx,
+                        event,
+                        now_ms,
+                        DeliveryPath::Read,
+                    )?;
+                    state.link_budget_event(tx, &outcome, event.run_ref.as_deref(), now_ms)?;
+                    Ok(outcome)
+                })
+                .map_err(|error| format!("record BROCA attempt: {error:?}"))?;
+                recorded.events += attempt.calls.len() - outcome.skipped_shares.len();
+                if outcome.disposition == RecordDisposition::QuarantinedRedelivery {
+                    recorded.quarantined += 1;
+                }
+                for (index, segment) in outcome.skipped_shares {
+                    set_aside.push(SetAsideRecord {
+                        locator: format!("{}:share:{index}", locator()),
+                        reason: format!("segment_already_billed: {segment}"),
+                    });
+                }
+                outcome.disposition != RecordDisposition::QuarantinedRedelivery
+            }
+            broca_source::BrocaFact::MarkedSegment(segment, _) => {
+                let accepted = broca::record_segment_in_tx(tx, segment, now_ms)
+                    .map_err(|error| format!("record BROCA segment evidence: {error}"))?;
+                if !accepted {
+                    set_aside.push(SetAsideRecord {
+                        locator: locator(),
+                        reason: format!(
+                            "conflicting evidence for BROCA segment {}",
+                            segment.fact_id
+                        ),
+                    });
+                }
+                accepted
+            }
+            broca_source::BrocaFact::Event(event, _, _) => {
+                if broca::segment_has_attempts(tx, &event.producer_ref)
+                    .map_err(|error| format!("look up BROCA segment's shares: {error}"))?
+                {
+                    set_aside.push(SetAsideRecord {
+                        locator: locator(),
+                        reason: format!("segment_already_billed: {}", event.producer_ref),
+                    });
+                    false
+                } else {
+                    let quarantined = record_read_call(state, tx, event, now_ms, true)?;
+                    recorded.quarantined += usize::from(quarantined);
+                    recorded.events += 1;
+                    !quarantined
+                }
+            }
+        };
+        if keep_stamp {
+            let (id, kind, stamp) = fact.scope();
+            broca::record_scope_in_tx(tx, id, kind, stamp)
+                .map_err(|error| format!("record BROCA scope stamp: {error:?}"))?;
+        }
+    }
+    Ok(recorded)
 }
 
 fn record_read_call(

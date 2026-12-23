@@ -137,6 +137,19 @@ fn segment_already_billed(conn: &Connection, fact_id: &str) -> Result<bool, Inge
     Ok(conn.query_row(SEGMENT_IS_BILLED, [legacy_event_id], |row| row.get(0))?)
 }
 
+/// Whether the ledger holds this fact in any form: as a call, as a request's
+/// shares, as a request without a billable share, or as segment evidence.
+pub fn fact_is_recorded(conn: &Connection, fact_id: &str) -> Result<bool, IngestError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM broca_attempt_detail WHERE fact_id=?1)
+                 OR EXISTS(SELECT 1 FROM broca_empty_attempt WHERE fact_id=?1)
+                 OR EXISTS(SELECT 1 FROM broca_segment_evidence WHERE fact_id=?1)",
+        )?
+        .query_row([fact_id], |row| row.get(0))?
+        || segment_already_billed(conn, fact_id)?)
+}
+
 /// An already seen segment is safe to skip only if its evidence is unchanged.
 pub fn record_segment_in_tx(
     tx: &Transaction<'_>,

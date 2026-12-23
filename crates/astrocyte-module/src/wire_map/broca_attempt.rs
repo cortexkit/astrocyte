@@ -25,7 +25,15 @@ pub(crate) struct WireModelAttempt {
     #[serde(default)]
     estimated: Vec<UsageCounter>,
     reasoning_included_in_output: bool,
-    requested_service_tier: String,
+    /// The level the request went out with. Model Runner before 0.4.279 always
+    /// wrote `requested_service_tier`. Since then it writes
+    /// `service_tier_applied`, and nothing for a standard request.
+    requested_service_tier: Option<String>,
+    service_tier_applied: Option<String>,
+    /// The level of the reply in the catalog's words. A share's
+    /// `served_service_tier` keeps the provider's own: OpenAI answers a fast
+    /// request with `priority`.
+    service_tier_served: Option<String>,
     served_speed: Option<String>,
     content_received: bool,
     response_bytes: u64,
@@ -133,6 +141,17 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
         Some(sent_at) => stored_integer(sent_at, "sent_at_ms")?,
         None => stored_integer(wire.recorded_at_ms, "recorded_at_ms")?,
     };
+    let sent_service_tier = wire
+        .service_tier_applied
+        .clone()
+        .or_else(|| wire.requested_service_tier.clone())
+        .unwrap_or_else(|| "standard".into());
+    // With several shares it can't be told which of them the level belongs to.
+    let reported_level = wire.service_tier_served.clone().filter(|_| {
+        wire.usage_by_model
+            .as_ref()
+            .is_some_and(|shares| shares.len() == 1)
+    });
     let call = |index: usize, share: Option<&WireAttemptShare>| {
         let (provider, model) = share.map_or((&wire.provider, &wire.model), |share| {
             (&share.provider, &share.model)
@@ -156,9 +175,10 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
             .collect();
         let served_service_tier = share.and_then(|share| share.served_service_tier.clone());
         let mode = wire.served_speed.clone().or_else(|| {
-            let tier = served_service_tier
+            let tier = reported_level
                 .as_deref()
-                .unwrap_or(&wire.requested_service_tier);
+                .or(served_service_tier.as_deref())
+                .unwrap_or(&sent_service_tier);
             stated_mode_condition(Some(tier)).map(str::to_owned)
         });
         Ok(AttemptCall {
@@ -222,7 +242,7 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
             content_received: wire.content_received,
             response_bytes: stored_integer(wire.response_bytes, "response_bytes")?,
             recorded_at_ms: stored_integer(wire.recorded_at_ms, "recorded_at_ms")?,
-            requested_service_tier: wire.requested_service_tier,
+            requested_service_tier: sent_service_tier.clone(),
             served_speed: wire.served_speed,
             served_account_ref: wire.served_account_ref,
         },

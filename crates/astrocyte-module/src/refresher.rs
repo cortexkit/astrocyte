@@ -178,6 +178,12 @@ pub trait SourceClient: Send + Sync {
         Ok(())
     }
 
+    /// Try records again that an earlier version of this program set aside
+    /// because it could not decode them.
+    fn reread_set_aside(&self, _state: &SharedState, _now_ms: i64) -> Result<(), PullError> {
+        Ok(())
+    }
+
     /// The resolved store path, if known, used when logging whether the store is
     /// present or absent.
     fn resolved_path(&self) -> Option<PathBuf> {
@@ -1383,10 +1389,16 @@ fn run_iteration_all(
             continue;
         }
         match drain_producer(state, producer, broca_source::PAGE_LIMIT) {
-            ProducerDrain::Healthy => match producer.client.backfill_scope_stamps(state) {
-                Ok(()) | Err(PullError::Stopped | PullError::SourceAbsent) => {}
-                Err(error) => tracing::warn!(?error, "BROCA scope stamp backfill failed"),
-            },
+            ProducerDrain::Healthy => {
+                match producer.client.backfill_scope_stamps(state) {
+                    Ok(()) | Err(PullError::Stopped | PullError::SourceAbsent) => {}
+                    Err(error) => tracing::warn!(?error, "BROCA scope stamp backfill failed"),
+                }
+                match producer.client.reread_set_aside(state, current_time_ms()) {
+                    Ok(()) | Err(PullError::Stopped | PullError::SourceAbsent) => {}
+                    Err(error) => tracing::warn!(?error, "reading set-aside records again failed"),
+                }
+            }
             ProducerDrain::Quarantined => {}
             ProducerDrain::Failed => failed.push(producer.source_key.clone()),
         }

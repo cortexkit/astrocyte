@@ -42,6 +42,8 @@ use crate::wire_map::{
     WireSpendSegmentFact, WireSystemOneFact, MODEL_ATTEMPT_KIND, SYSTEM_ONE_KIND,
 };
 
+#[path = "broca_reread.rs"]
+mod reread;
 #[path = "broca_scope_backfill.rs"]
 mod scope_backfill;
 
@@ -74,6 +76,9 @@ enum BrocaRoot {
 pub(crate) struct BrocaSource {
     root: BrocaRoot,
     cache: Mutex<BrocaCache>,
+    /// Set-aside facts this start still has to try again; `None` until the
+    /// first full read.
+    reread: Mutex<Option<reread::Queue>>,
     /// Set on shutdown. A read in progress is interrupted inside SQLite.
     stop: Arc<AtomicBool>,
 }
@@ -117,6 +122,7 @@ impl BrocaSource {
             root,
             stop,
             cache: Mutex::new(BrocaCache::default()),
+            reread: Mutex::new(None),
         }
     }
 
@@ -126,6 +132,7 @@ impl BrocaSource {
             root: BrocaRoot::Path(path.into()),
             stop,
             cache: Mutex::new(BrocaCache::default()),
+            reread: Mutex::new(None),
         }
     }
     fn pull_in_lane(
@@ -221,6 +228,10 @@ impl SourceClient for BrocaSource {
 
     fn backfill_scope_stamps(&self, state: &super::SharedState) -> Result<(), PullError> {
         self.backfill_scope_page(state, PAGE_LIMIT).map(|_| ())
+    }
+
+    fn reread_set_aside(&self, state: &super::SharedState, now_ms: i64) -> Result<(), PullError> {
+        self.reread_page(state, now_ms).map(|_| ())
     }
 
     fn resolved_path(&self) -> Option<PathBuf> {
@@ -524,6 +535,18 @@ fn refuse_fact_id_mismatch(
     Ok(())
 }
 
+/// How a set-aside fact is named. [`reread`] finds the fact again by it.
+pub(crate) fn locator(path: &Path, lineage: &str, export_seq: i64) -> String {
+    format!("{path:?}:{lineage}:export_seq:{export_seq}")
+}
+
+impl StoreRow {
+    fn decode(self) -> Result<BrocaFact, String> {
+        let fact_id = self.fact_id?;
+        decode_store_row(self.export_seq, &fact_id, &self.segment_json?)
+    }
+}
+
 fn page_from_snapshot(snapshot: Snapshot, path: &Path) -> Result<ExportPage, PullError> {
     let mut broca_facts = Vec::new();
     let mut set_aside = Vec::new();
@@ -532,20 +555,11 @@ fn page_from_snapshot(snapshot: Snapshot, path: &Path) -> Result<ExportPage, Pul
         .last()
         .map_or(snapshot.high_water, |row| row.export_seq);
     for row in snapshot.rows {
-        let locator = || {
-            format!(
-                "{path:?}:{}:export_seq:{}",
-                snapshot.lineage, row.export_seq
-            )
-        };
-        let fact = row.fact_id.and_then(|id| {
-            row.segment_json
-                .and_then(|json| decode_store_row(row.export_seq, &id, &json))
-        });
-        match fact {
-            Ok(fact) => broca_facts.push((row.export_seq, fact)),
+        let export_seq = row.export_seq;
+        match row.decode() {
+            Ok(fact) => broca_facts.push((export_seq, fact)),
             Err(reason) => set_aside.push(crate::refresher::SetAsideRecord {
-                locator: locator(),
+                locator: locator(path, &snapshot.lineage, export_seq),
                 reason,
             }),
         }
