@@ -1799,6 +1799,7 @@ mod tests {
                 assert_eq!(rows, 2);
                 assert_eq!(runtime_cursor(&state).1, 30);
                 crate::refresher::harness_drain::assert_set_aside(&state, "opencode", 1);
+                assert_eq!(state.set_aside_watch().counted("opencode"), (1, 2));
             }
         }
     }

@@ -4577,6 +4577,7 @@ pub(crate) mod tests {
         assert_eq!(runtime(&state).1, 30);
         assert_eq!(source.drain(&state, 120, &STOP).unwrap().recorded, 0);
         super::super::harness_drain::assert_set_aside(&state, SOURCE_KEY, 3);
+        assert_eq!(state.set_aside_watch().counted(SOURCE_KEY), (3, 2));
         assert_eq!(count(&state, "quarantine_evidence"), 0);
     }
 

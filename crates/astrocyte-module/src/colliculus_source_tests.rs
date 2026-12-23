@@ -873,6 +873,7 @@ fn media_invalid_middle_record_is_set_aside_without_stalling_the_page() {
         }
         assert_eq!(peer.calls("usage.ack").len(), 1);
         assert_eq!(peer.calls("usage.ack")[0]["params"]["through_seq"], 3);
+        assert_eq!(state.set_aside_watch().counted(SOURCE_KEY), (1, 2));
         assert_eq!(state.producer_degraded_reason(SOURCE_KEY), None);
     }
 }

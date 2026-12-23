@@ -71,6 +71,18 @@ impl SetAsideWatch {
         counts.recorded = counts.recorded.saturating_add(count(newly_recorded));
     }
 
+    /// Everything counted for a source that is still remembered: missing, recorded.
+    #[cfg(test)]
+    pub(crate) fn counted(&self, source_key: &str) -> (u64, u64) {
+        self.sources().get(source_key).map_or((0, 0), |buckets| {
+            buckets
+                .values()
+                .fold((0, 0), |(missing, recorded), counts| {
+                    (missing + counts.missing, recorded + counts.recorded)
+                })
+        })
+    }
+
     /// Drop what is known of a source that is no longer read.
     pub(crate) fn forget(&self, source_key: &str) {
         self.sources().remove(source_key);

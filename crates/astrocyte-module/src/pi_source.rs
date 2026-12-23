@@ -1931,6 +1931,7 @@ mod tests {
                     fs::metadata(&path).unwrap().len()
                 );
                 crate::refresher::harness_drain::assert_set_aside(&state, "pi", 1);
+                assert_eq!(state.set_aside_watch().counted("pi"), (1, 2));
             }
         }
     }
