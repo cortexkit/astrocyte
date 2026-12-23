@@ -8,9 +8,26 @@ struct TimelineFusiform {
     timeouts: std::sync::Mutex<Vec<Duration>>,
     /// Models whose history read fails, standing in for the catalog timing out.
     failing: Vec<String>,
+    /// How many more requests are answered before the catalog is gone, as after
+    /// it stopped or the connection to it closed. `None` keeps answering.
+    answers_left: std::sync::Mutex<Option<usize>>,
 }
 
 impl TimelineFusiform {
+    fn answer(&self) -> Result<(), CatalogCallError> {
+        match &mut *self.answers_left.lock().unwrap() {
+            Some(0) => Err(CatalogCallError {
+                code: "unavailable".into(),
+                message: "fusiform exchange: daemon connection unavailable".into(),
+            }),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
     fn outside_write_transaction(&self) {
         let conn = rusqlite::Connection::open(&self.store).unwrap();
         conn.busy_timeout(Duration::ZERO).unwrap();
@@ -25,6 +42,7 @@ impl CatalogConnection for TimelineFusiform {
         _: fusiform_protocol::StatusRequest,
     ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
         self.outside_write_transaction();
+        self.answer()?;
         Ok(serde_json::from_value(
             json!({"source":"synthetic","catalog_version":self.version.load(Ordering::SeqCst),
             "model_count":3,"era_count":3,"recent_polls":[],"history_begins_at_ms":1}),
@@ -37,6 +55,7 @@ impl CatalogConnection for TimelineFusiform {
         request: CatalogGetRequest,
     ) -> Result<CatalogGetResponse, CatalogCallError> {
         self.outside_write_transaction();
+        self.answer()?;
         assert!(
             request.at_ms.is_none(),
             "identity reads are current, not dated rate snapshots"
@@ -66,6 +85,7 @@ impl CatalogConnection for TimelineFusiform {
         timeout: Duration,
     ) -> Result<fusiform_protocol::HistoryResponse, CatalogCallError> {
         self.outside_write_transaction();
+        self.answer()?;
         assert!(timeout <= RATE_FETCH_MODEL_BUDGET && !timeout.is_zero());
         self.timeouts.lock().unwrap().push(timeout);
         std::thread::sleep(self.delay);
@@ -109,6 +129,7 @@ fn rate_era_refresher_rereads_alias_and_twin_timelines_on_catalog_advance() {
         delay: Duration::ZERO,
         timeouts: Default::default(),
         failing: Vec::new(),
+        answers_left: Default::default(),
     });
     state
         .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
@@ -199,6 +220,7 @@ fn each_model_read_gets_its_own_deadline_and_reads_continue_between_ticks() {
         delay: Duration::from_millis(400),
         timeouts: Default::default(),
         failing: Vec::new(),
+        answers_left: Default::default(),
     });
     state
         .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
@@ -258,6 +280,7 @@ fn a_model_fusiform_cannot_serve_waits_before_it_is_tried_again() {
         delay: Duration::ZERO,
         timeouts: Default::default(),
         failing: vec!["slow".into()],
+        answers_left: Default::default(),
     });
     state
         .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
@@ -293,6 +316,81 @@ fn a_model_fusiform_cannot_serve_waits_before_it_is_tried_again() {
     peer.version.store(2, Ordering::SeqCst);
     stage.tick(&state, false, NOW + 90_000);
     assert_eq!(tries("slow"), 3, "a catalog change retries a waiting model");
+}
+
+/// The catalog can go away in the middle of a pass, as when the service stops
+/// this module or restarts the catalog. No model is at fault then.
+#[test]
+fn a_catalog_that_goes_away_ends_the_pass_without_blaming_the_models() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state);
+    state
+        .ordered_write(|tx| {
+            for i in 0..20 {
+                let id = format!("model-{i:02}");
+                tx.execute(
+                    "INSERT INTO usage_event(event_id,producer,producer_ref,recorded_at_ms,provider,model,charge_basis) VALUES(?1,'opencode',?1,0,'openai',?1,'unknown')",
+                    [&id],
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+    let peer = Arc::new(TimelineFusiform {
+        store: directory.path().join("ledger.db"),
+        version: std::sync::atomic::AtomicI64::new(1),
+        requests: Default::default(),
+        // One pass reads about four models, so the second pass finds unread ones.
+        delay: Duration::from_millis(400),
+        timeouts: Default::default(),
+        failing: Vec::new(),
+        answers_left: Default::default(),
+    });
+    state
+        .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
+        .unwrap();
+    let mut stage = MultiplierStage::new(None);
+    stage.rates_pending = rate_era_tick(&state, &mut stage.rate_backoff).unwrap();
+    assert!(stage.rates_behind());
+
+    let wakes = state.event_wakes();
+    let catalog = crate::event_wakes::Source::Catalog;
+    wakes.attached(&[catalog], true);
+    wakes.begin(catalog, true, NOW).unwrap().finish(true);
+    assert!(
+        wakes.begin(catalog, true, NOW + 30_000).is_none(),
+        "a full tick doesn't read again while events arrive and nothing failed"
+    );
+
+    // The first model's identity is still answered, its history no longer is.
+    let read = peer.requests.lock().unwrap().len();
+    *peer.answers_left.lock().unwrap() = Some(1);
+    stage.fill_rates(&state);
+    assert_eq!(*peer.answers_left.lock().unwrap(), Some(0));
+    assert_eq!(peer.requests.lock().unwrap().len(), read);
+    assert!(stage.rate_backoff.waits.is_empty(), "no model has to wait");
+    let blamed: i64 = state
+        .with_read_op(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM rate_model WHERE last_attempt>0 AND catalog_version IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| ("sqlite".into(), error.to_string()))
+        })
+        .unwrap();
+    assert_eq!(blamed, 0);
+
+    // When the catalog is back, the next full tick takes the reading up again.
+    assert!(!stage.rates_behind(), "no between-tick passes until then");
+    let ticket = wakes.begin(catalog, true, NOW + 60_000);
+    assert!(ticket.is_some(), "the next full tick reads after a failure");
+    ticket.unwrap().finish(true);
+    *peer.answers_left.lock().unwrap() = None;
+    stage.rates_pending = rate_era_tick(&state, &mut stage.rate_backoff).unwrap();
+    assert!(peer.requests.lock().unwrap().len() > read);
 }
 
 /// Serves one base model with a `fast` rate and no row for any other name.

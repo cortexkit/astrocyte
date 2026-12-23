@@ -178,6 +178,17 @@ impl Control {
         })
     }
 
+    /// Record a failure outside a read that [`Self::begin`] started, so the next
+    /// full tick reads this source again.
+    pub(crate) fn read_failed(&self, source: Source) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(source)
+            .or_default()
+            .failed = true;
+    }
+
     pub(crate) fn begin_periodic(&self, source: Source, due: bool, now: i64) -> Option<Ticket<'_>> {
         self.begin_when(source, now, |_| due)
     }

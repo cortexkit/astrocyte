@@ -229,7 +229,9 @@ impl MultiplierStage {
     }
 
     /// One between-tick pass over the unread timelines. A failure leaves the
-    /// rest to the next full tick, which reads the catalog version again.
+    /// rest to the next full tick, which reads the catalog version again. The
+    /// failure has to be noted for that: while catalog events arrive, a full
+    /// tick reads only after a failed read, a notice or the ten-minute backstop.
     pub(crate) fn fill_rates(&mut self, state: &SharedState) {
         let Some(version) = self.rates_pending else {
             return;
@@ -239,6 +241,9 @@ impl MultiplierStage {
             Ok(false) => None,
             Err(error) => {
                 tracing::warn!(target: "valuation", %error, "rate timeline refresh deferred");
+                state
+                    .event_wakes()
+                    .read_failed(crate::event_wakes::Source::Catalog);
                 None
             }
         };
@@ -807,6 +812,14 @@ fn rate_era_fill(
         let fetched = match rate_era::fetch(&call, &provider, &model) {
             Ok(fetched) => fetched,
             Err(error) => {
+                // A catalog that doesn't answer at all fails every model the same
+                // way. End the pass then, instead of logging a warning and
+                // starting a wait for each of up to 256 models.
+                if let Err(unreachable) =
+                    catalog.with_budget(RATE_FETCH_MODEL_BUDGET).rates_version()
+                {
+                    return Err(format!("{unreachable:?}"));
+                }
                 if backoff.failed((provider.clone(), model.clone()), std::time::Instant::now()) {
                     tracing::warn!(target: "valuation", %provider, %model, error = %error.message(), "served timeline fetch deferred; retrying with backoff");
                 }
