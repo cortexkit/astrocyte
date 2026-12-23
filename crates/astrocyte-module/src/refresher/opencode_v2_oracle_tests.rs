@@ -197,8 +197,9 @@ mod oracle {
         prompt_payers: bool,
         /// The start of the last completed sweep and the mark it stored.
         last_sweep: Option<(i64, i64)>,
-        /// The drain since which that sweep's start has been covered.
-        covered_since: Option<i64>,
+        /// The drain since which that sweep's start has been covered, and the
+        /// last rowid read by then.
+        covered_since: Option<(i64, i64)>,
         step: usize,
         next_id: i64,
         drains: i64,
@@ -1415,6 +1416,10 @@ mod oracle {
                     return;
                 }
                 self.now += 1_000;
+                // The fast lane runs every other second in between.
+                if self.lane == Lane::User && self.now % 2_000 == 0 {
+                    self.fast();
+                }
                 self.maintenance();
                 self.stats.continued_drains += 1;
             }
@@ -1441,10 +1446,17 @@ mod oracle {
             if before.owed && waited >= FULL_INTERVAL {
                 self.fail("(f) an owed sweep did not start within the hour");
             }
-            if let Some((started, _)) = self.last_sweep {
-                if started.div_euclid(DAY) != self.now.div_euclid(DAY) {
+            if let (Some((started, _)), Some(read_from)) = (self.last_sweep, after.read_from) {
+                // A sweep that finds the rows renumbered starts over, and what
+                // it proves dates from then.
+                if read_from != started && !(started..=read_from).contains(&self.disturbed_at) {
                     self.fail(&format!(
-                        "(f) no sweep has started today; the last one started at {started}"
+                        "(f) the sweep that started at {started} claims to have read from {read_from}"
+                    ));
+                }
+                if read_from.div_euclid(DAY) != self.now.div_euclid(DAY) {
+                    self.fail(&format!(
+                        "(f) no sweep has started today; the last one read from {read_from}"
                     ));
                 }
             }
@@ -1561,8 +1573,8 @@ mod oracle {
 
         /// (e): once a completed sweep covers the day-end and every call
         /// before it is recorded, later opens don't keep the gate blocked.
-        /// The bound allows the tail to read the rows above the sweep's mark,
-        /// a page per drain, provided no untracked change has happened since.
+        /// The bound allows the tail to read the rows above the sweep's mark, or
+        /// above its own place if that is lower, a page per drain, provided no untracked change has happened since.
         fn check_publish(&mut self, ledger: &HashSet<String>) {
             let Some((started, mark)) = self.last_sweep else {
                 return;
@@ -1588,7 +1600,8 @@ mod oracle {
                 // A running sweep may withhold the cutoff until it completes.
                 return;
             }
-            let since = *self.covered_since.get_or_insert(self.drains);
+            let read = probe.and_then(|probe| probe.tail).map_or(mark, |(_, end)| end.min(mark));
+            let (since, read) = *self.covered_since.get_or_insert((self.drains, read));
             self.stats.covered_checks += 1;
             if self.gate_passes(end) {
                 self.stats.max_publish_delay = self.stats.max_publish_delay.max(self.drains - since);
@@ -1606,7 +1619,7 @@ mod oracle {
             }
             let max: i64 = self.store_count("SELECT COALESCE(MAX(rowid),0) FROM session_message", []);
             let page = i64::try_from(PAGE).unwrap();
-            let allowed = 3 + (max - mark).max(0) / page + 1;
+            let allowed = 3 + (max - read).max(0) / page + 1;
             if self.drains - since > allowed {
                 self.fail(&format!(
                     "(e) sweep {started} covered day-end {end} and every earlier call is \

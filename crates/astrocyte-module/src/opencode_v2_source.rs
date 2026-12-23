@@ -248,6 +248,8 @@ pub(crate) struct OpenCodeV2Source {
 pub(crate) struct SweepProbe {
     pub in_sweep: bool,
     pub last_full: Option<i64>,
+    /// From when the last completed pass read its rows.
+    pub read_from: Option<i64>,
     /// Whether the next pass may not wait longer than an hour.
     pub owed: bool,
     pub verified: Option<i64>,
@@ -342,6 +344,7 @@ impl OpenCodeV2Source {
         SweepProbe {
             in_sweep: cache.backlog,
             last_full: cache.schedule.completed_at(),
+            read_from: cache.schedule.last_started_at(),
             owed: cache.pass_owed(),
             verified: cache.verified_rowid(),
             vm_steps: cache.last_vm_steps,
