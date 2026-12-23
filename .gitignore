@@ -1,5 +1,6 @@
 .DS_Store
 target/
+__pycache__/
 # Written by scripts/gate.sh's Windows lane.
 /gate-job-start
 /gate-windows-crash.dmp
