@@ -371,6 +371,7 @@ impl BatchReader for CodexFiles<'_> {
                     batch.set_aside.push(crate::refresher::SetAsideRecord {
                         locator: format!("{path:?}:archive"),
                         reason,
+                        spending_missing: true,
                     });
                 } else {
                     outcome
@@ -406,12 +407,16 @@ impl BatchReader for CodexFiles<'_> {
         );
         batch
             .set_aside
-            .extend(parse.set_aside.into_iter().map(|(line, reason)| {
-                crate::refresher::SetAsideRecord {
-                    locator: format!("{path:?}:line:{line}"),
-                    reason,
-                }
-            }));
+            .extend(
+                parse
+                    .set_aside
+                    .into_iter()
+                    .map(|entry| crate::refresher::SetAsideRecord {
+                        locator: format!("{path:?}:line:{}", entry.line),
+                        reason: entry.reason,
+                        spending_missing: entry.spending_missing,
+                    }),
+            );
         if let Some(verified) = mode.verified_after(check, parse.resumed, verified, now) {
             next.prefix_verified_ms.insert(path.to_path_buf(), verified);
         }
@@ -442,9 +447,11 @@ impl BatchReader for CodexFiles<'_> {
                 .map_or_else(|| map_call(call), Err)
             {
                 Ok(request) => batch.requests.push(request),
-                Err(reason) => batch
-                    .set_aside
-                    .push(crate::refresher::SetAsideRecord { locator, reason }),
+                Err(reason) => batch.set_aside.push(crate::refresher::SetAsideRecord {
+                    locator,
+                    reason,
+                    spending_missing: true,
+                }),
             }
         }
         Ok(FilePart::of(parse.more))
@@ -715,8 +722,14 @@ fn record_requests(
         Err(_) if stopped => return Err(SourceDrainError::Stopped),
         Err(reason) => return Err(SourceDrainError::Failed(reason)),
     };
-    crate::refresher::harness_drain::warn_set_aside(CODEX_SOURCE_KEY, &newly_seen);
     let tally = RecordTally::from_dispositions(dispositions);
+    crate::refresher::harness_drain::note_committed(
+        state,
+        CODEX_SOURCE_KEY,
+        recorded_at_ms,
+        &newly_seen,
+        tally.recorded,
+    );
     outcome.rows_recorded += tally.recorded;
     outcome.exact_redeliveries += tally.exact_redeliveries;
     outcome.quarantined_redeliveries += tally.quarantined_redeliveries;
@@ -977,6 +990,33 @@ mod tests {
             ),
             100
         );
+    }
+
+    /// Codex compresses many old sessions at once, and some never made a call.
+    /// Lines that can't be read count in an archive as in a live file.
+    #[test]
+    fn archived_sessions_without_usage_do_not_count_as_unread() {
+        let temp = TempDir::new().unwrap();
+        for index in 0..12 {
+            write_archive(
+                temp.path(),
+                &format!("idle-{index}.jsonl.zst"),
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\"}}\n",
+            );
+        }
+        let state = test_state();
+        let source = CodexSource::at(temp.path());
+        drain(&source, &state, 100);
+        crate::refresher::harness_drain::assert_set_aside(&state, "codex", 12);
+        assert_eq!(state.set_aside_watch().degraded_reason(100), None);
+
+        write_archive(temp.path(), "broken.jsonl.zst", &"not json\n".repeat(12));
+        drain(&source, &state, 200);
+        assert!(state
+            .set_aside_watch()
+            .degraded_reason(200)
+            .unwrap()
+            .starts_with("Codex: 12 of 12 new records"));
     }
 
     fn request_usage(id: &str, counters: [u64; 5]) -> String {

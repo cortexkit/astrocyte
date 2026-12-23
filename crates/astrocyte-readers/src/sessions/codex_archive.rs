@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
-use super::{parse_line, CodexParseState, CodexResumableParse};
+use super::{parse_line, CodexParseState, CodexResumableParse, CodexSetAside};
 
 const MAX_DECODED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -82,12 +82,12 @@ fn read_archive(
                     );
                 }
                 if result.counts.skipped_lines > skipped {
-                    result.set_aside.push((
+                    result.set_aside.push(CodexSetAside::unread(
                         state.lines,
                         if oversized {
-                            "Codex archive record exceeds 16 MiB".into()
+                            "Codex archive record exceeds 16 MiB"
                         } else {
-                            "Codex record could not be decoded".into()
+                            "Codex record could not be decoded"
                         },
                     ));
                 }
@@ -108,20 +108,21 @@ fn read_archive(
         return Err(invalid("unterminated archive record"));
     }
     if let Some(pending) = state.pending {
-        result.set_aside.push((
+        result.set_aside.push(CodexSetAside::unread(
             pending.call.source_line,
-            "Codex archive ends with unconfirmed request usage; final quantities are unknown"
-                .into(),
+            "Codex archive ends with unconfirmed request usage; final quantities are unknown",
         ));
     } else if state.activity
         && result.counts.usage_records == 0
         && result.counts.supplementary_requests == 0
     {
-        result.set_aside.push((
-            0,
-            "Codex archive has activity but no supported usage; token quantities are unknown"
-                .into(),
-        ));
+        result.set_aside.push(CodexSetAside {
+            line: 0,
+            reason:
+                "Codex archive has activity but no supported usage; token quantities are unknown"
+                    .into(),
+            spending_missing: false,
+        });
     }
     Ok(result)
 }
@@ -171,7 +172,7 @@ mod tests {
         std::fs::write(&path, frame(data.as_bytes())).unwrap();
         let parsed = read_archive(&path, 10000, 512).unwrap();
         assert_eq!(parsed.set_aside.len(), 1);
-        assert_eq!(parsed.set_aside[0].0, 1);
+        assert_eq!(parsed.set_aside[0].line, 1);
         assert_eq!(parsed.calls.len(), 1);
         assert_eq!(parsed.calls[0].producer_ref, "thread:ordinal:2");
         assert_eq!(parsed.calls[0].usage.cache_read, None);
@@ -192,8 +193,8 @@ mod tests {
         assert!(parsed.calls.is_empty());
         assert_eq!(parsed.counts.supplementary_requests, 0);
         assert_eq!(parsed.set_aside.len(), 1);
-        assert_eq!(parsed.set_aside[0].0, 2);
-        assert!(parsed.set_aside[0].1.contains("unconfirmed"));
+        assert_eq!(parsed.set_aside[0].line, 2);
+        assert!(parsed.set_aside[0].reason.contains("unconfirmed"));
     }
 
     #[test]
@@ -209,9 +210,9 @@ mod tests {
         assert!(parsed.io_error.is_none());
         assert!(parsed.calls.is_empty());
         assert_eq!(parsed.set_aside.len(), 1);
-        assert_eq!(parsed.set_aside[0].0, 0);
+        assert_eq!(parsed.set_aside[0].line, 0);
         assert_eq!(
-            parsed.set_aside[0].1,
+            parsed.set_aside[0].reason,
             "Codex archive has activity but no supported usage; token quantities are unknown"
         );
     }

@@ -123,7 +123,7 @@ impl BrocaSource {
                 });
                 known?;
                 if facts.is_empty() {
-                    return Ok(((0, Vec::new()), false));
+                    return Ok(((source_drain::RecordedFacts::default(), Vec::new()), false));
                 }
                 let mut set_aside = Vec::new();
                 let recorded = source_drain::record_broca_facts(
@@ -140,10 +140,17 @@ impl BrocaSource {
                     &set_aside,
                     now_ms,
                 )?;
-                Ok(((recorded.events, newly_seen), true))
+                Ok(((recorded, newly_seen), true))
             })
             .map_err(PullError::Store)?;
-        harness_drain::warn_set_aside(BROCA_SOURCE_KEY, &newly_seen);
+        harness_drain::note_committed(
+            state,
+            BROCA_SOURCE_KEY,
+            now_ms,
+            &newly_seen,
+            recorded.new_calls,
+        );
+        let recorded = recorded.events;
         if recorded != 0 {
             tracing::info!(
                 calls = recorded,

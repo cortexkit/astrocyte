@@ -561,6 +561,7 @@ fn page_from_snapshot(snapshot: Snapshot, path: &Path) -> Result<ExportPage, Pul
             Err(reason) => set_aside.push(crate::refresher::SetAsideRecord {
                 locator: locator(path, &snapshot.lineage, export_seq),
                 reason,
+                spending_missing: true,
             }),
         }
     }

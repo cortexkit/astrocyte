@@ -70,6 +70,7 @@ struct Inner {
     catalog_trust: Arc<crate::catalog_trust::Gate>,
     vault_charge_bases: RwLock<BTreeMap<String, VaultAnswer>>,
     producer_degraded: RwLock<BTreeMap<String, String>>,
+    set_aside_watch: crate::set_aside_watch::SetAsideWatch,
     projection: RwLock<ProjectionSnapshot>,
     projection_degraded: RwLock<Option<String>>,
     spend_last_attempt_ms: Mutex<Option<i64>>,
@@ -391,6 +392,7 @@ impl SharedState {
             catalog_trust: Arc::default(),
             vault_charge_bases: RwLock::default(),
             producer_degraded: RwLock::new(BTreeMap::new()),
+            set_aside_watch: crate::set_aside_watch::SetAsideWatch::default(),
             projection_degraded: RwLock::new(None),
             spend_last_attempt_ms: Mutex::new(None),
             multiplier_plan_refusal: Mutex::new(None),
@@ -1010,6 +1012,10 @@ impl SharedState {
             .remove(source_key);
     }
 
+    pub(crate) fn set_aside_watch(&self) -> &crate::set_aside_watch::SetAsideWatch {
+        &self.0.set_aside_watch
+    }
+
     /// Returns true when this source's store is first seen or changes presence.
     pub(crate) fn source_discovery_changed(&self, source_key: &str, present: bool) -> bool {
         let mut outcomes = self
@@ -1410,6 +1416,12 @@ impl PublicProjection {
             )
         } else {
             degraded_reason
+        };
+        // Last, because it is whole sentences and the others are fragments.
+        let unread = self.0.set_aside_watch().degraded_reason(now_ms);
+        let degraded_reason = match (degraded_reason, unread) {
+            (Some(other), Some(unread)) => Some(format!("{other}; {unread}")),
+            (other, unread) => other.or(unread),
         };
         Health {
             status: if degraded_reason.is_some() {

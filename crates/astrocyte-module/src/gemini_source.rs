@@ -357,7 +357,11 @@ impl BatchReader for GeminiFiles<'_> {
             match map_call(call) {
                 Ok(request) => batch.requests.push(request),
                 Err(reason) => {
-                    batch.evidence.push(SetAsideRecord { locator, reason });
+                    batch.evidence.push(SetAsideRecord {
+                        locator,
+                        reason,
+                        spending_missing: true,
+                    });
                     outcome.calls_set_aside += 1;
                 }
             }

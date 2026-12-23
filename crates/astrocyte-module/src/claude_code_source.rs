@@ -550,6 +550,7 @@ impl ProjectFiles<'_, '_> {
             batch.set_aside.push(crate::refresher::SetAsideRecord {
                 locator: format!("{path:?}:bytes:{}..{}", range.start, range.end),
                 reason: "Claude Code final record could not be decoded".into(),
+                spending_missing: true,
             });
         }
         next.windows.insert(
@@ -568,6 +569,7 @@ impl ProjectFiles<'_, '_> {
                 crate::refresher::SetAsideRecord {
                     locator: format!("{path:?}:line:{line}"),
                     reason,
+                    spending_missing: true,
                 }
             }));
         if let Some(verified) = mode.verified_after(check, parse.resumed, verified, now) {
@@ -603,9 +605,11 @@ impl ProjectFiles<'_, '_> {
                         .insert(request.producer_ref.clone(), completed);
                     batch.requests.push(request);
                 }
-                Err(reason) => batch
-                    .set_aside
-                    .push(crate::refresher::SetAsideRecord { locator, reason }),
+                Err(reason) => batch.set_aside.push(crate::refresher::SetAsideRecord {
+                    locator,
+                    reason,
+                    spending_missing: true,
+                }),
             }
         }
         Ok(FileRead::Replaced(FilePart::of(parse.more)))
@@ -944,9 +948,15 @@ fn record_requests_with_coverage(
         Err(_) if stopped => return Err(SourceDrainError::Stopped),
         Err(reason) => return Err(SourceDrainError::Failed(reason)),
     };
-    crate::refresher::harness_drain::warn_set_aside(source_key, &newly_seen);
     outcome.thalamus_skips += thalamus_skips;
     let tally = crate::refresher::harness_drain::RecordTally::from_dispositions(dispositions);
+    crate::refresher::harness_drain::note_committed(
+        state,
+        source_key,
+        recorded_at_ms,
+        &newly_seen,
+        tally.recorded,
+    );
     outcome.rows_recorded += tally.recorded;
     outcome.exact_redeliveries += tally.exact_redeliveries;
     if let (Some((queue, _)), Some(resolved)) = (payer_wait, resolution) {
@@ -1024,6 +1034,27 @@ mod tests {
             event_refs(&state),
             BTreeSet::from(["cold".into(), "hot".into(), "new".into()])
         );
+    }
+
+    #[test]
+    fn unread_claude_code_records_degrade_health_although_the_drain_succeeds() {
+        let temp = TempDir::new().unwrap();
+        let mut text = record("good", 5, Some("end_turn"), CWD);
+        for index in 0..10 {
+            // One more than the ledger can store.
+            text += &record(&format!("bad{index}"), 1_u64 << 63, Some("end_turn"), CWD);
+        }
+        write_file(temp.path(), "project/session.jsonl", &text);
+        let state = test_state();
+        let source = ClaudeCodeSource::at(temp.path());
+        run_iteration_with_claude_code(&state, &[], &source, &NEVER_STOP);
+        assert_eq!(event_refs(&state), BTreeSet::from(["good".into()]));
+        crate::refresher::harness_drain::assert_set_aside(&state, "claude-code", 10);
+        assert_eq!(state.producer_degraded_reason("claude-code"), None);
+        let reason = |at| state.public_projection().health(at).degraded_reason;
+        assert!(reason(crate::state::now_ms())
+            .unwrap()
+            .contains("Claude Code: 10 of 11 new records in the last hour could not be read"));
     }
 
     #[test]

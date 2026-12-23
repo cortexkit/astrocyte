@@ -21,6 +21,7 @@ fn set_aside_all(state: &SharedState, path: &Path, facts: i64) {
                 .map(|seq| crate::refresher::SetAsideRecord {
                     locator: locator(path, lineage, seq),
                     reason: format!("decode attempt of fact {seq}: missing field"),
+                    spending_missing: true,
                 })
                 .collect::<Vec<_>>();
             crate::refresher::harness_drain::record_set_aside_in_tx(tx, "broca", &records, 1)?;

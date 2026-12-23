@@ -390,6 +390,7 @@ impl PiThalamusSource {
                         folder_set_aside.push(super::SetAsideRecord {
                             locator: format!("{path:?}:byte:{offset}"),
                             reason,
+                            spending_missing: true,
                         });
                     }
                     for record in parsed.messages {

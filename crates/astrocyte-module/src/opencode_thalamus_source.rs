@@ -669,6 +669,7 @@ fn warn_once(warned: &mut HashSet<String>, reason: String) {
 /// No roots file means no sessions: no runtime row, and no folder cursors.
 /// The watermark stays as it was.
 fn forget_source(state: &SharedState) -> Result<(), String> {
+    state.set_aside_watch().forget(SOURCE_KEY);
     state.ordered_write(|tx| {
         let changed = tx
             .execute(

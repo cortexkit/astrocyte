@@ -39,6 +39,7 @@ mod runner_steps;
 pub mod runs_feed;
 #[cfg(test)]
 mod runs_vectors;
+mod set_aside_watch;
 mod speed;
 pub mod spend_limits_feed;
 pub mod state;

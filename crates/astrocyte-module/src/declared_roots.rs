@@ -159,6 +159,7 @@ pub(crate) fn accept_cutoff(
                 show(*held),
                 show(declared)
             ),
+            spending_missing: true,
         }),
         order => {
             if order.is_gt() {

@@ -216,8 +216,8 @@ The [module surface](docs/module-surface.md) lists the peer calls.
 
 ## Health
 
-Health reads the in-memory projection, not the store. Degraded configuration,
-a failed projection refresh or source drain, or no successful drain for a source
-within four poll intervals degrades health. Colliculus goes stale after 20
-minutes while the bus reader is attached. Quota freshness, multiplier retries
-and catalog trust are reported without changing health status.
+Health reads memory, not the store. Degraded configuration, a failed projection
+refresh or source drain, mostly unreadable new records, or no successful drain
+for a source within four poll intervals degrades health. Colliculus goes stale
+after 20 minutes while the bus reader is attached. Quota freshness, multiplier
+retries and catalog trust are reported but never degrade it.

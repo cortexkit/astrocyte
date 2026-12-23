@@ -160,6 +160,11 @@ pub struct ExportPage {
 pub struct SetAsideRecord {
     pub locator: String,
     pub reason: String,
+    /// Whether the ledger lacks spending, or who paid for it, because of this
+    /// record. False for a record that was read and whose call is recorded
+    /// anyway, and for one that says nothing about a call. Only records with
+    /// missing spending count towards the health warning.
+    pub(crate) spending_missing: bool,
 }
 
 pub trait SourceClient: Send + Sync {
@@ -2739,6 +2744,7 @@ mod discovery_logging_tests {
             let evidence = [super::SetAsideRecord {
                 locator: "fixture.jsonl:line:2".into(),
                 reason: "missing identity".into(),
+                spending_missing: true,
             }];
             let rollback: Result<(), String> = state.ordered_write(|tx| {
                 super::harness_drain::record_set_aside_in_tx(tx, "pi", &evidence, 50)?;

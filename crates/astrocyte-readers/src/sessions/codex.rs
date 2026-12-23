@@ -1032,11 +1032,33 @@ impl CodexResumePoint {
     }
 }
 
+/// A line kept as evidence because it could not become a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexSetAside {
+    /// The line in the file, or 0 for the file as a whole.
+    pub line: u64,
+    pub reason: String,
+    /// Whether spending may be missing because of it. False for an archive of
+    /// a session that never reported usage: compressing old session files
+    /// brings many of those at once.
+    pub spending_missing: bool,
+}
+
+impl CodexSetAside {
+    pub(super) fn unread(line: u64, reason: &str) -> Self {
+        Self {
+            line,
+            reason: reason.to_owned(),
+            spending_missing: true,
+        }
+    }
+}
+
 /// Result of one [`parse_codex_file_resumable`] call.
 #[derive(Debug, Default)]
 pub struct CodexResumableParse {
     pub io_error: Option<String>,
-    pub set_aside: Vec<(u64, String)>,
+    pub set_aside: Vec<CodexSetAside>,
     /// Calls read by this call, in file order.
     pub calls: Vec<CodexCall>,
     /// True when the previous point's prefix verified and parsing started at
@@ -1140,13 +1162,19 @@ pub fn parse_codex_file_with_stop(
             let skipped = counts.skipped_lines;
             let Some(payload) = payload else {
                 counts.skipped_lines += 1;
-                set_aside.push((state.lines, "Codex JSONL record exceeds 16 MiB".into()));
+                set_aside.push(CodexSetAside::unread(
+                    state.lines,
+                    "Codex JSONL record exceeds 16 MiB",
+                ));
                 collected.set(calls.len() + set_aside.len());
                 return;
             };
             parse_line(payload, &mut buffer, state, &mut counts, &mut calls);
             if counts.skipped_lines > skipped {
-                set_aside.push((state.lines, "Codex record could not be decoded".into()));
+                set_aside.push(CodexSetAside::unread(
+                    state.lines,
+                    "Codex record could not be decoded",
+                ));
             }
             collected.set(calls.len() + set_aside.len());
         },

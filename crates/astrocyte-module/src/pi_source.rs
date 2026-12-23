@@ -796,6 +796,7 @@ impl BatchReader for PiFiles<'_> {
                 crate::refresher::SetAsideRecord {
                     locator: format!("{path:?}:byte:{offset}"),
                     reason,
+                    spending_missing: true,
                 }
             }));
         outcome.hashed_bytes += parse.hashed_bytes;
@@ -864,9 +865,11 @@ impl BatchReader for PiFiles<'_> {
                     observed.insert(key);
                     batch.observations.push(Observation { request, rank });
                 }
-                Err(reason) => batch
-                    .set_aside
-                    .push(crate::refresher::SetAsideRecord { locator, reason }),
+                Err(reason) => batch.set_aside.push(crate::refresher::SetAsideRecord {
+                    locator,
+                    reason,
+                    spending_missing: true,
+                }),
             }
         }
         if let Some(rank) = rank {
@@ -1562,6 +1565,7 @@ fn record_calls_of_pass(
                             "Pi token measurements disagree with recorded call {}",
                             request.producer_ref
                         ),
+                        spending_missing: false,
                     });
                 }
                 continue;
@@ -1611,8 +1615,14 @@ fn record_calls_of_pass(
         Err(_) if stopped => return Err(SourceDrainError::Stopped),
         Err(reason) => return Err(SourceDrainError::Failed(reason)),
     };
-    crate::refresher::harness_drain::warn_set_aside(source_key, &newly_seen);
     let tally = RecordTally::from_dispositions(dispositions);
+    crate::refresher::harness_drain::note_committed(
+        state,
+        source_key,
+        recorded_at_ms,
+        &newly_seen,
+        tally.recorded,
+    );
     outcome.rows_recorded += tally.recorded;
     outcome.exact_redeliveries += tally.exact_redeliveries + payer.already_recorded + copied;
     outcome.quarantined_redeliveries += tally.quarantined_redeliveries;

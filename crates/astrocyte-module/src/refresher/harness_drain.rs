@@ -21,6 +21,21 @@ pub(crate) fn record_set_aside_in_tx(
     Ok(newly_seen)
 }
 
+/// Report a committed write: warn once per record set aside, and let health
+/// compare those records with the calls recorded for the first time.
+pub(crate) fn note_committed(
+    state: &SharedState,
+    source: &str,
+    now_ms: i64,
+    newly_seen: &[super::SetAsideRecord],
+    newly_recorded: usize,
+) {
+    state
+        .set_aside_watch()
+        .note(source, now_ms, newly_seen, newly_recorded);
+    warn_set_aside(source, newly_seen);
+}
+
 pub(crate) fn warn_set_aside(source: &str, newly_seen: &[super::SetAsideRecord]) {
     for record in newly_seen {
         tracing::warn!(source, locator = %record.locator, reason = %record.reason, "producer record set aside");
@@ -594,7 +609,10 @@ pub(crate) fn ensure_runtime_row_in_tx(
     )
 }
 
+/// Remove the row of a source that is absent or excluded. What it set aside in
+/// the last hour no longer speaks for it either.
 pub(crate) fn remove_runtime_row(state: &SharedState, key: &str) -> Result<(), String> {
+    state.set_aside_watch().forget(key);
     state.ordered_write(|tx| {
         let changed = tx
             .execute("DELETE FROM source_runtime WHERE source_key=?1", [key])
@@ -873,13 +891,14 @@ pub(crate) fn record_requests_and_progress(
         Err(_) if stopped => return Err(SourceDrainError::Stopped),
         Err(reason) => return Err(SourceDrainError::Failed(reason)),
     };
-    warn_set_aside(key, &newly_seen);
     let copies_skipped = requests.len() - dispositions.len();
-    log_skipped(key, copies_skipped);
-    Ok(RecordTally {
+    let tally = RecordTally {
         copies_skipped,
         ..RecordTally::from_dispositions(dispositions)
-    })
+    };
+    note_committed(state, key, recorded_at_ms, &newly_seen, tally.recorded);
+    log_skipped(key, copies_skipped);
+    Ok(tally)
 }
 
 /// Mark a harness source degraded with `reason` and its pending work
@@ -1118,9 +1137,11 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
                 Ok(request) => batch.requests.push(request),
                 Err(reason) => {
                     let locator = format!("{path:?}:{reference}");
-                    batch
-                        .evidence
-                        .push(super::SetAsideRecord { locator, reason });
+                    batch.evidence.push(super::SetAsideRecord {
+                        locator,
+                        reason,
+                        spending_missing: true,
+                    });
                     outcome.calls_set_aside += 1;
                 }
             }

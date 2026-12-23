@@ -13,6 +13,35 @@ degrades only that source's health. A source whose store is absent is not
 ingested and has no `source_runtime` row. A source named in
 `harness_ingest.exclude` is not read at all (see [configuration](configuration.md)).
 
+A record that can't be read is set aside as evidence and the drain goes on, so
+such a drain counts as a success. When a program changes the form of its
+records, health says so instead: a source is degraded while, within the last
+hour, at least 10 records were set aside for the first time and they outnumber
+the calls recorded for the first time. The comparison keeps the first read of a
+long history with some old broken entries from raising an alarm. A person sees,
+for example: "Model Runner: 1,277 of 1,680 new records in the last hour could
+not be read, so their spending is missing. Updating CortexKit usually fixes
+this." The state ends when an hour has passed or when recorded calls outnumber
+the unread records again, also when no drain runs.
+
+- The counts are kept in memory only, per minute (`set_aside_watch.rs`). After a
+  restart, records that were set aside before are not new.
+- Set-aside records whose spending is not missing don't count: a BROCA segment or
+  share that is already billed or contradicts recorded evidence, a copied Pi call
+  that disagrees with the recorded one, a THALAMUS payer row's unreadable run
+  link, and a Codex archive of a session that never reported usage.
+- Most rows of `thalamus-payer` only say who paid for a call that a transcript
+  reader records. Its unread rows are therefore compared with the payer rows read
+  for the first time, not with calls.
+- A record's place is part of its locator. If a program moves many files with
+  known unreadable records at once, they count as new again.
+- An excluded or absent source is forgotten.
+
+Tests: `a_renamed_member_degrades_health_until_the_hour_has_passed`,
+`a_long_history_with_some_broken_entries_stays_healthy`,
+`an_excluded_or_absent_source_does_not_stay_degraded`,
+`unread_payer_rows_degrade_health_only_when_they_outnumber_the_rows_read`.
+
 Readers open SQLite stores read-only inside one read snapshot, and read JSONL and JSON
 files with plain reads. JSONL readers resume from a byte offset that always
 ends on a newline; an unterminated tail is left for the next read. Before

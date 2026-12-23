@@ -167,3 +167,38 @@ fn thalamus_payer_late_main_counts_existing_transcript_calls_for_each_harness() 
             .unwrap();
     }
 }
+
+/// Payer rows of recorded calls make no call of their own, so a source that is
+/// read well records none. Unread rows are compared with the rows read.
+#[test]
+fn unread_payer_rows_degrade_health_only_when_they_outnumber_the_rows_read() {
+    for (readable, degraded) in [(3, true), (12, false)] {
+        let (_home, source, store, state) = super::tests::fixture();
+        for index in 0..12 {
+            insert_main(&store, "pi", &format!("bad-{index}"), &format!("b-{index}"));
+        }
+        store
+            .execute("UPDATE payer_record SET usage_json='{\"renamed\":1}'", [])
+            .unwrap();
+        for index in 0..readable {
+            insert_main(
+                &store,
+                "pi",
+                &format!("good-{index}"),
+                &format!("g-{index}"),
+            );
+        }
+        source
+            .drain_for_health(&state, 2000, &AtomicBool::new(false))
+            .unwrap();
+        harness_drain::assert_set_aside(&state, SOURCE_KEY, 12);
+        assert_eq!(
+            state.set_aside_watch().degraded_reason(2000).as_deref(),
+            degraded.then_some(
+                "Third-Party Harnesses: 12 of 15 new records in the last hour could not be read, \
+                 so who paid for some calls is unknown and some spending may be missing. Updating \
+                 CortexKit usually fixes this."
+            )
+        );
+    }
+}

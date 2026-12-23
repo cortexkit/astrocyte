@@ -1101,6 +1101,7 @@ fn commit(
             .map(|row| SetAsideRecord {
                 locator: format!("session_message:{}", row.id),
                 reason: row.reason.clone(),
+                spending_missing: true,
             })
             .collect::<Vec<_>>();
         let mut calls = Vec::new();
@@ -1134,6 +1135,7 @@ fn commit(
                 Err(reason) => evidence.push(SetAsideRecord {
                     locator: format!("session_message:{}", message.id),
                     reason,
+                    spending_missing: true,
                 }),
             }
         }
@@ -1206,7 +1208,13 @@ fn commit(
         Ok((outcome, newly_seen, resolution)) => {
             *waiting = resolution.next;
             thalamus_payer_join::warn_overflow(home.source_key(), resolution.overflow_started);
-            harness_drain::warn_set_aside(home.source_key(), &newly_seen);
+            harness_drain::note_committed(
+                state,
+                home.source_key(),
+                now,
+                &newly_seen,
+                outcome.recorded,
+            );
             log_skipped(home.source_key(), outcome.skipped_copies);
             Ok(outcome)
         }

@@ -1,13 +1,13 @@
 # Codebase Structure
 
-A Cargo workspace of three crates. `ARCHITECTURE.md` explains how the parts work
-together; this file says where they live.
+A Cargo workspace of three crates. `ARCHITECTURE.md` explains how they work
+together; this file says where code lives.
 
 ## Repository
 
 ```text
 crates/
-  astrocyte-core/     ledger domain logic and the SQLite schema (no subc dependency)
+  astrocyte-core/     ledger domain logic and the SQLite schema
   astrocyte-module/   the ck-astrocyte binary, peer clients and source mappings
   astrocyte-readers/  harness session-store parsers
 docs/                 public contracts, data model and operator guides
@@ -16,7 +16,7 @@ scripts/              local and CI gates, train push tooling
 ```
 
 Internal records live in the ignored `.cortexkit/` folder, which tracks only
-`WORKER.md`, the build and test guide for workers.
+`WORKER.md`, the worker guide.
 
 ## `crates/astrocyte-core/src`
 
@@ -61,7 +61,8 @@ A library shared by three binaries: `main.rs` (`ck-astrocyte`) and two tools,
   serving and route-level refusals.
 - `doctor.rs`: read-only store checks.
 - `ops.rs`: `PUBLIC_OPERATION_NAMES` and `dispatch`.
-- `state.rs`: `SharedState`, the writer fence, the projection and health.
+- `state.rs`: `SharedState`, the writer fence, projection and health.
+  `set_aside_watch.rs` counts unread records for health.
 - `config.rs`: closed configuration decoding and `INGEST_SOURCES`.
 - `refresher.rs`: the loop: full ticks and the fast lane. `refresher/` holds each
   stage, and `harness_drain`, the drain plumbing every file source shares.

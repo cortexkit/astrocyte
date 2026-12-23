@@ -1112,6 +1112,7 @@ impl OpenCodeSource {
             .map(|record| crate::refresher::SetAsideRecord {
                 locator: format!("{root:?}:message:{}", record.id),
                 reason: record.reason,
+                spending_missing: true,
             })
             .collect();
         let requests = map_messages(
@@ -1210,6 +1211,7 @@ impl OpenCodeSource {
             .map(|record| crate::refresher::SetAsideRecord {
                 locator: format!("{root:?}:message:{}", record.id),
                 reason: record.reason,
+                spending_missing: true,
             })
             .collect();
         let requests = map_messages(root, page.messages, &mut set_aside, options);
@@ -1410,7 +1412,11 @@ fn map_messages(
                 completed_at_ms,
                 native_session: None,
             }),
-            Err(reason) => set_aside.push(crate::refresher::SetAsideRecord { locator, reason }),
+            Err(reason) => set_aside.push(crate::refresher::SetAsideRecord {
+                locator,
+                reason,
+                spending_missing: true,
+            }),
         }
     }
     requests
@@ -1616,7 +1622,18 @@ fn commit_page_in_lane(
         Ok((page, newly_seen, resolution)) => {
             *waiting = resolution.next;
             thalamus_payer_join::warn_overflow(home.source_key(), resolution.overflow_started);
-            crate::refresher::harness_drain::warn_set_aside(home.source_key(), &newly_seen);
+            let newly_recorded = page
+                .dispositions
+                .iter()
+                .filter(|disposition| **disposition == RecordDisposition::Recorded)
+                .count();
+            crate::refresher::harness_drain::note_committed(
+                state,
+                home.source_key(),
+                recorded_at_ms,
+                &newly_seen,
+                newly_recorded,
+            );
             log_skipped(home.source_key(), page.copies_skipped);
             Ok(page)
         }

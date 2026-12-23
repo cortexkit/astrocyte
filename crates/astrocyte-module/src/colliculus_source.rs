@@ -478,6 +478,7 @@ impl ColliculusSource {
                 let mut local = 0_i64;
                 let mut evidence = Vec::new();
                 let mut quarantined = false;
+                let mut newly_recorded = 0;
                 for entry in page.entries {
                     if stop.load(Ordering::Relaxed) {
                         stopped = true;
@@ -490,6 +491,7 @@ impl ColliculusSource {
                             evidence.push(SetAsideRecord {
                                 locator,
                                 reason: format!("undecodable media entry: {error}"),
+                                spending_missing: true,
                             });
                             continue;
                         }
@@ -498,6 +500,7 @@ impl ColliculusSource {
                         evidence.push(SetAsideRecord {
                             locator,
                             reason: format!("invalid media entry: {error}"),
+                            spending_missing: true,
                         });
                         continue;
                     }
@@ -522,6 +525,8 @@ impl ColliculusSource {
                                         now,
                                     )
                                     .map_err(|error| format!("link media budget event: {error}"))?;
+                                newly_recorded +=
+                                    usize::from(outcome.disposition == RecordDisposition::Recorded);
                                 quarantined |=
                                     outcome.disposition == RecordDisposition::QuarantinedRedelivery;
                             }
@@ -533,12 +538,14 @@ impl ColliculusSource {
                             Err(reason) => evidence.push(SetAsideRecord {
                                 locator,
                                 reason: format!("record {}: {reason}", record.record_id),
+                                spending_missing: true,
                             }),
                         }
                     } else if let Some(raw) = &entry.raw {
                         evidence.push(SetAsideRecord {
                             locator,
                             reason: raw_entry_reason(raw)?,
+                            spending_missing: true,
                         });
                     }
                 }
@@ -562,13 +569,13 @@ impl ColliculusSource {
                     params![SOURCE_KEY, has_entries],
                 )
                 .map_err(|error| error.to_string())?;
-                Ok(((new, quarantined), true))
+                Ok(((new, newly_recorded, quarantined), true))
             });
-            let (new, anomalous) = match committed {
+            let (new, newly_recorded, anomalous) = match committed {
                 Err(_) if stopped => return Err(FeedError::Stopped),
                 other => other?,
             };
-            harness_drain::warn_set_aside(SOURCE_KEY, &new);
+            harness_drain::note_committed(state, SOURCE_KEY, now, &new, newly_recorded);
             unhealthy |= anomalous;
             cursor = next;
             if let Some(id) = page_feed_id.as_ref() {

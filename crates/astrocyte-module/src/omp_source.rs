@@ -511,6 +511,32 @@ mod tests {
     }
 
     #[test]
+    fn unread_omp_records_degrade_health_although_the_drain_succeeds() {
+        let temp = TempDir::new().unwrap();
+        let path = write_file(temp.path(), FILE, &session());
+        for index in 0..10 {
+            // One more than the ledger can store.
+            let usage = r#"{"input":9223372036854775808,"output":3}"#;
+            append(&path, &assistant(&format!("bad{index}"), usage));
+        }
+        let state = test_state();
+        // The second start reads the same records again. They are not new, and
+        // by then the drain itself has nothing to report any more.
+        for _ in 0..2 {
+            let source = OmpSource::at(temp.path());
+            run_iteration_with_harness(&state, &[], &source, &NEVER_STOP);
+            run_iteration_with_harness(&state, &[], &source, &NEVER_STOP);
+        }
+        assert_eq!(recorded(&state)[0], 2);
+        crate::refresher::harness_drain::assert_set_aside(&state, "omp", 10);
+        assert_eq!(state.producer_degraded_reason("omp"), None);
+        let reason = |at| state.public_projection().health(at).degraded_reason;
+        assert!(reason(crate::state::now_ms())
+            .unwrap()
+            .contains("Oh My Pi: 10 of 12 new records in the last hour could not be read"));
+    }
+
+    #[test]
     fn each_assistant_message_is_one_event_in_disjoint_roles() {
         let temp = TempDir::new().unwrap();
         write_file(temp.path(), FILE, &session());
