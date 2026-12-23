@@ -69,9 +69,14 @@ start_sha=$(git rev-parse HEAD)
 [ "$start_sha" = "$(git rev-parse refs/remotes/origin/master)" ] || refuse "master is not equal to freshly fetched origin/master"
 tags=$(git tag --list 'v*')
 printf '%s\n' "$tags" | "$python" "$helper" check-version "$version" || refuse "version/tag check failed"
+first=$(sed -n 's/^  FIRST_VERSION: //p' .github/workflows/release.yml)
+[ -n "$first" ] || refuse "release.yml names no FIRST_VERSION"
 notes=".cortexkit/release-notes/$tag.md"
-[ -s "$notes" ] || refuse "missing or empty $notes"
-"$python" "$helper" check-crates "$version" || refuse "crate version bump is not valid"
+[ "$version" = "$first" ] || [ -s "$notes" ] || refuse "missing or empty $notes"
+# No tag has this version (checked above). If the crates have it, it was never
+# released, and the landed commit is tagged as it is.
+at_version=$("$python" "$helper" crates-at "$version") || refuse "cannot read the crate versions"
+[ "$at_version" = yes ] || "$python" "$helper" check-crates "$version" || refuse "crate version bump is not valid"
 [ "$(git config user.email)" = '94532+ualtinok@users.noreply.github.com' ] || refuse "git user.email is not the release identity"
 gh auth status || refuse "GitHub CLI is not authenticated"
 
@@ -82,28 +87,31 @@ if [ "$dry_run" = 1 ]; then
     exit 0
 fi
 
-mkdir -p target/scratch
-scratch=$(mktemp -d "$PWD/target/scratch/release.XXXXXX")
-manifests=(crates/astrocyte-core/Cargo.toml crates/astrocyte-module/Cargo.toml crates/astrocyte-readers/Cargo.toml)
-cp Cargo.lock "$scratch/Cargo.lock.before"
-"$python" "$helper" bump "$version" || refuse "crate version bump failed"
-cargo update --workspace --offline || refuse "offline workspace lock refresh failed"
-"$python" "$helper" check-lock "$scratch/Cargo.lock.before" Cargo.lock "$version" || refuse "lock refresh was not workspace-only"
-[ "$(git rev-parse HEAD)" = "$start_sha" ] || refuse "HEAD changed during the version bump"
+release_sha="$start_sha"
+if [ "$at_version" = no ]; then
+    mkdir -p target/scratch
+    scratch=$(mktemp -d "$PWD/target/scratch/release.XXXXXX")
+    manifests=(crates/astrocyte-core/Cargo.toml crates/astrocyte-module/Cargo.toml crates/astrocyte-readers/Cargo.toml)
+    cp Cargo.lock "$scratch/Cargo.lock.before"
+    "$python" "$helper" bump "$version" || refuse "crate version bump failed"
+    cargo update --workspace --offline || refuse "offline workspace lock refresh failed"
+    "$python" "$helper" check-lock "$scratch/Cargo.lock.before" Cargo.lock "$version" || refuse "lock refresh was not workspace-only"
+    [ "$(git rev-parse HEAD)" = "$start_sha" ] || refuse "HEAD changed during the version bump"
 
-# Commit only the intended bump. Foreign edits must not hitch a ride on a release.
-foreign=$(git status --porcelain --untracked-files=all -- . ':!Cargo.lock' "${manifests[@]/#/:!}")
-[ -z "$foreign" ] || refuse "foreign changes appeared during release preparation: $foreign"
-git diff --check || refuse "version bump has whitespace errors"
-git add -- "${manifests[@]}" Cargo.lock || refuse "cannot stage version bump"
-if ! git commit --only -F - -- "${manifests[@]}" Cargo.lock <<MSG
+    # Commit only the intended bump. Foreign edits must not hitch a ride on a release.
+    foreign=$(git status --porcelain --untracked-files=all -- . ':!Cargo.lock' "${manifests[@]/#/:!}")
+    [ -z "$foreign" ] || refuse "foreign changes appeared during release preparation: $foreign"
+    git diff --check || refuse "version bump has whitespace errors"
+    git add -- "${manifests[@]}" Cargo.lock || refuse "cannot stage version bump"
+    if ! git commit --only -F - -- "${manifests[@]}" Cargo.lock <<MSG
 release: $tag
 MSG
-then
-    refuse "cannot commit version bump"
+    then
+        refuse "cannot commit version bump"
+    fi
+    release_sha=$(git rev-parse HEAD)
+    WATCH_CI_WORKFLOW=ci.yml scripts/train-push.sh "release-$version" || refuse "release train failed; bump commit $release_sha remains local or on its train branch"
 fi
-release_sha=$(git rev-parse HEAD)
-WATCH_CI_WORKFLOW=ci.yml scripts/train-push.sh "release-$version" || refuse "release train failed; bump commit $release_sha remains local or on its train branch"
 git fetch origin '+refs/heads/master:refs/remotes/origin/master' || refuse "cannot verify landed master"
 [ "$(git rev-parse origin/master)" = "$release_sha" ] || refuse "origin/master is not the release commit $release_sha"
 landed="$release_sha"

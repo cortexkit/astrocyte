@@ -22,6 +22,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # The first public version has nothing to compare with, so it alone needs no
+  # list of changes. This stays as it is for later versions.
+  FIRST_VERSION: 0.1.0
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -89,17 +94,10 @@ jobs:
           fi
           printf 'version=%s\n' "$crate" >> "$GITHUB_OUTPUT"
 
-      - name: Check release manifest and curated notes
+      - name: Check release manifest
         if: github.event_name == 'push'
         working-directory: astrocyte
-        run: |
-          set -euo pipefail
-          python3 scripts/release/release.py floor release-manifest.json
-          notes=".cortexkit/release-notes/${GITHUB_REF_NAME}.md"
-          if [ ! -s "$notes" ]; then
-            echo "::error::missing or empty $notes; write the release notes before tagging"
-            exit 1
-          fi
+        run: python3 scripts/release/release.py floor release-manifest.json
 
       - name: Report core floor for rehearsal
         if: github.event_name == 'workflow_dispatch'
@@ -108,6 +106,24 @@ jobs:
           if ! python3 scripts/release/release.py floor release-manifest.json; then
             echo "::warning::Release manifest failed the core floor check; continuing the rehearsal."
           fi
+
+      # Written before the builds, so that a missing list of changes or docs
+      # page stops a tag at once.
+      - name: Write the release's title and text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
+        with:
+          module-id: astrocyte
+          version: ${{ steps.version.outputs.version }}
+          page: astrocyte/docs/module/astrocyte.md
+          manifest: astrocyte/release-manifest.json
+          first-version: ${{ env.FIRST_VERSION }}
+          changes: astrocyte/.cortexkit/release-notes/v${{ steps.version.outputs.version }}.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-text
+          path: release-text/
+          if-no-files-found: error
 
   build:
     name: Build ${{ matrix.asset }}
@@ -339,8 +355,14 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: ck-astrocyte-*
           path: assets
           merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-text
+          path: release-text
 
       - name: Check complete inventory and digests
         run: |
@@ -356,5 +378,5 @@ jobs:
           tag="$GITHUB_REF_NAME"
           python3 astrocyte/scripts/release/release.py check-new-draft "$GITHUB_REPOSITORY" "$tag"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "$tag" --notes-file "astrocyte/.cortexkit/release-notes/${tag}.md" assets/*
+            --title "$(cat release-text/title.txt)" --notes-file release-text/text.md assets/*
           python3 astrocyte/scripts/release/release.py verify-draft "$GITHUB_REPOSITORY" "$tag" assets

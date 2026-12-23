@@ -46,6 +46,16 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("no release tag or GitHub draft was created", result.stderr)
         self.assertFalse((self.directory / "target").exists())
 
+    def test_first_release_tags_the_version_that_the_crates_already_have(self):
+        with patch.object(release.Path, "read_text", lambda path: '[package]\nversion = "0.1.0"\n'):
+            self.assertTrue(release.crates_at("0.1.0"))
+            self.assertFalse(release.crates_at("0.1.1"))
+            with self.assertRaisesRegex(ValueError, "must exceed 0.1.0"):
+                release.crate_updates("0.1.0")
+        # The driver takes the first version from the workflow.
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertRegex(workflow, r"(?m)^  FIRST_VERSION: 0\.1\.0$")
+
     def test_manifest_floor_checks_type_and_format(self):
         manifest = self.directory / "release-manifest.json"
         for invalid in ("null", "21", '"v0.21.3"', '"01.21.3"', '"0.21.3-alpha"'):

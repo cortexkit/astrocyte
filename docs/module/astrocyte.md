@@ -11,7 +11,7 @@ Spending Tracker records what every AI call on your computers used and what it c
 - **Shows what a subscription is worth.** It compares the quota a plan used with the list price of the same calls. AI Model Routing uses that figure to decide between a subscription and a paid key.
 - **Keeps your limits.** Before paid work starts, the module that wants to spend asks the Spending Tracker. At a limit it refuses, or asks you with a card, as you choose.
 - **Adds up all your computers.** Paired computers share their totals, so a limit for all of them and the Analytics page count everything together.
-- **Shows whether prompt caches work.** For each step of a chat it records how much of the prompt came from the provider's cache, and why a cache was lost when the runner can tell.
+- **Shows whether prompt caches work.** For each step of a chat it records how much of the prompt came from the provider's cache, and, for chats that CortexKit runs, why a cache was lost.
 
 It works with these modules, and it goes on recording when one of them is missing:
 
@@ -47,7 +47,7 @@ Copies of a call in forked, resumed or moved sessions count once.
 
 **What it reads.** The session files of the AI apps above, on this computer. It takes model names, token counts, times, session ids and folder names from them. It doesn't store your messages or the replies.
 
-**What it stores.** Everything lies in its data folder, `cortexkit/astrocyte` in your data home, and other accounts on the computer can't read it. The ledger, `store.db`, is append-only: a correction adds an entry and never changes an old one. Token counts for the live view are kept for one day, and the evidence for lost caches for 30 days. Backup and Restore backs up the ledger.
+**What it stores.** Everything lies in its data folder, `cortexkit/astrocyte` in your data home, and other accounts on the computer can't read it. The ledger, `store.db`, is append-only: a correction adds an entry and never changes an old one. What the desktop app's Cache panel shows live is kept for one day, and the evidence for lost caches for 30 days. Backup and Restore backs up the ledger.
 
 **What it sends.** It sends nothing to the providers or to any website. Your paired computers get your totals per limit and, when you open Analytics for all computers, summed figures. They travel through the Message Bus and Connected Devices.
 

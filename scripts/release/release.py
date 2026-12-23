@@ -79,6 +79,15 @@ def crate_updates(version):
     return replacements
 
 
+def crates_at(version):
+    """Whether every crate already has this version, as before the first release."""
+    found = {
+        tomllib.loads(Path(f"crates/{name}/Cargo.toml").read_text())["package"]["version"]
+        for name in CRATES
+    }
+    return found == {version}
+
+
 def bump(version):
     for path, updated in crate_updates(version):
         path.write_text(updated)
@@ -210,6 +219,8 @@ def main():
         bump(*args)
     elif command == "check-crates":
         crate_updates(*args)
+    elif command == "crates-at":
+        print("yes" if crates_at(*args) else "no")
     elif command == "check-lock":
         check_lock(*args)
     elif command == "publication":
