@@ -591,16 +591,22 @@ mod tests {
         assert!(interrupted.in_progress());
         assert_eq!(queued_event_ids(&state), vec!["ev-10-missed"]);
         assert_eq!(queue_check_completion(&state), Some(old_completion));
-        drop(interrupted);
 
-        // A miss behind the discarded cursor proves that a restart walks from the start.
-        seed_queue_check_miss(&state, "ev-00-missed");
+        // The interrupted pass is past this event, so only a walk from the start
+        // finds that it is missing from the queue again.
+        state
+            .ordered_write(|tx| {
+                tx.execute("DELETE FROM pricing_pending", [])
+                    .map_err(|error| error.to_string())?;
+                Ok(((), true))
+            })
+            .unwrap();
         let mut restarted = QueueReconciler::new(QUEUE_RECONCILE_CHUNK, Duration::MAX);
         restarted.tick(&state, &NEVER_STOP);
 
         assert_eq!(
             queued_event_ids(&state),
-            vec!["ev-00-missed", "ev-10-missed", "ev-20-missed"]
+            vec!["ev-10-missed", "ev-20-missed"]
         );
         assert!(!restarted.in_progress());
         assert!(queue_check_completion(&state).unwrap() >= started_ms);
