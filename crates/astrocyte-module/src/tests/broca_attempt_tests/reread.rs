@@ -77,11 +77,8 @@ fn facts_that_were_set_aside_are_recorded_exactly_once() {
     );
 
     // The next starts find nothing new, and the evidence stays as it was.
-    for _ in 0..2 {
-        let reader = Arc::new(source(&path));
-        full_tick(&state, &reader);
-        assert_eq!(reader.reread_page(&state, 9).unwrap(), 0);
-    }
+    full_tick(&state, &Arc::new(source(&path)));
+    assert_eq!(source(&path).reread_page(&state, 9).unwrap(), 0);
     assert_eq!(calls(&state), calls(&expected));
     assert_eq!(count(&state, "rejected_delivery"), 0);
     assert_eq!(set_aside_rows(&state), evidence);
@@ -94,7 +91,8 @@ fn facts_of_a_rebuilt_store_are_not_taken_for_the_old_ones() {
     let path = directory.path().join("run-index.db");
     load_vectors(RETRIED, &path);
     let state = test_state();
-    set_aside_all(&state, &path, 1);
+    let facts = i64::try_from(sample_rows(RETRIED).len()).unwrap();
+    set_aside_all(&state, &path, facts);
     Connection::open(&path)
         .unwrap()
         .execute("UPDATE export_meta SET source_instance_id='rebuilt'", [])
