@@ -168,6 +168,8 @@ mod oracle {
         assistants_above_floor: i64,
         /// Whether time may have ended its pages, so that each reads one window.
         costly: bool,
+        /// A compaction renumbered the rows while it ran.
+        compacted: bool,
     }
 
     struct World {
@@ -197,6 +199,7 @@ mod oracle {
         prompt_payers: bool,
         /// The start of the last completed sweep and the mark it stored.
         last_sweep: Option<(i64, i64)>,
+        last_sweep_compacted: bool,
         /// The drain since which that sweep's start has been covered, and the
         /// last rowid read by then.
         covered_since: Option<(i64, i64)>,
@@ -328,6 +331,7 @@ mod oracle {
                 costs: None,
                 prompt_payers: false,
                 last_sweep: None,
+                last_sweep_compacted: false,
                 covered_since: None,
                 step: 0,
                 next_id: 0,
@@ -1367,6 +1371,7 @@ mod oracle {
             // with, so its drains are bounded as for an unmarked sweep.
             if let Some(sweep) = &mut self.sweep {
                 sweep.mark = None;
+                sweep.compacted = true;
             }
         }
 
@@ -1449,7 +1454,7 @@ mod oracle {
             if let (Some((started, _)), Some(read_from)) = (self.last_sweep, after.read_from) {
                 // A sweep that finds the rows renumbered starts over, and what
                 // it proves dates from then.
-                if read_from != started && !(started..=read_from).contains(&self.disturbed_at) {
+                if read_from != started && !self.last_sweep_compacted {
                     self.fail(&format!(
                         "(f) the sweep that started at {started} claims to have read from {read_from}"
                     ));
@@ -1558,6 +1563,7 @@ mod oracle {
                     lower,
                     assistants_above_floor,
                     costly: test_clock::step() > Duration::ZERO,
+                    compacted: false,
                 });
             }
             if !after.in_sweep {
@@ -1631,6 +1637,7 @@ mod oracle {
         }
 
         fn sweep_completed(&mut self, sweep: &Sweep) {
+            self.last_sweep_compacted = sweep.compacted;
             self.last_sweep = Some((sweep.started_at, self.stored_mark().unwrap_or(0)));
             self.covered_since = None;
             self.stats.completed_sweeps += 1;
