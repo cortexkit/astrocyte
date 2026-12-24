@@ -163,6 +163,22 @@ fn an_unusable_seat_of_a_shared_account_leaves_the_others_alone() {
     );
 }
 
+/// The cached windows of the whole account were a mix of its people. They go
+/// when it is split, also when no person's reading replaces them.
+#[test]
+fn a_split_without_a_usable_reading_drops_the_accounts_cached_windows() {
+    let conn = capacity_conn();
+    apply(
+        &conn,
+        &map(&[seat(None, 1, 10.0)], true, &AccountPeople::new()),
+    );
+    assert_eq!(count(&conn, "capacity_window"), 1);
+    let reply = [failed(Some("bob"), "auth"), failed(Some("ann"), "timeout")];
+    apply(&conn, &map(&reply, true, &AccountPeople::new()));
+    assert_eq!(count(&conn, "capacity_window"), 0);
+    assert_eq!(count(&conn, "window_sample"), 1);
+}
+
 /// A reply that doesn't list all of a provider's accounts can lack one of the
 /// people. The remaining one's readings are not the whole account's.
 #[test]
