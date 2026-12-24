@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, Row};
 use crate::capacity::{pool_identity, WindowModelScope};
 
 use super::super::{clamp_nanos, millis_to_nanos};
-use super::capture::{read_scope, sample_table};
+use super::capture::read_scope;
 use super::history::VaultPlanTimeline;
 use super::{PoolLogin, Stream};
 
@@ -80,7 +80,7 @@ pub(super) fn inherit_metadata(
                 None
             };
         for reading in &mut stream.readings {
-            let plan = history.plan_at(login.ledger, &login.id, reading.fetched_at_ms());
+            let plan = history.login_plan_at(login, reading.fetched_at_ms());
             if reading.fetched_at_instant_ns < cut_ns && reading.model_scope.is_none() {
                 let scope = match own_scope {
                     Some((_, Agreement::Agreed(Some(scope)))) => Agreement::Agreed(scope),
@@ -214,7 +214,7 @@ impl<'a> Evidence<'a> {
         condition: &str,
         read: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<Earliest<T>> {
-        for (start, end) in self.history.plan_periods(login.ledger, &login.id, plan) {
+        for (start, end) in self.history.plan_periods(login, plan) {
             let start = from.max(clamp_nanos(millis_to_nanos(start)));
             let end = end.map_or(i64::MAX, |end| clamp_nanos(millis_to_nanos(end) - 1));
             if start <= end {
@@ -234,16 +234,25 @@ impl<'a> Evidence<'a> {
         condition: &str,
         read: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<Earliest<T>> {
-        let (table, field) = sample_table(login.ledger);
+        let series = login.series();
+        let (table, field) = series.kind.table_and_identity();
         let mut stmt = self.tx.prepare_cached(&format!(
             "SELECT fetched_at_instant,model_scope,api_provider FROM {table}
-             WHERE provider=?1 AND {field}=?2 AND pool_key=?3
+             WHERE provider=?1 AND {field}=?2 AND pool_key=?3 AND {}=?6
                AND fetched_at_instant BETWEEN ?4 AND ?5 {condition}
-             ORDER BY fetched_at_instant LIMIT 1"
+             ORDER BY fetched_at_instant LIMIT 1",
+            series.kind.person()
         ))?;
         let mut earliest: Earliest<T> = None;
         for key in keys {
-            let mut rows = stmt.query(params![self.quota_provider, login.id, key, from, to])?;
+            let mut rows = stmt.query(params![
+                self.quota_provider,
+                series.identity,
+                key,
+                from,
+                to,
+                series.person
+            ])?;
             if let Some(row) = rows.next()? {
                 let at = row.get(0)?;
                 match &mut earliest {

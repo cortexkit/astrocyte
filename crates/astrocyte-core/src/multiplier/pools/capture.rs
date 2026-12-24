@@ -3,21 +3,15 @@ use std::collections::BTreeMap;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::capacity::{pool_identity, WindowModelScope};
+use crate::quota_series::SeriesKind;
 use crate::subscription::PlanLedger;
 
 use super::super::{clamp_nanos, clean, millis_to_nanos, MultiplierError};
 use super::history::VaultPlanTimeline;
 use super::inheritance::inherit_metadata;
-use super::{PoolLogin, PoolReading, PoolReadingCapture, Stream};
+use super::{stretches, PoolLogin, PoolReading, PoolReadingCapture, Seat, Stream};
 
-pub(super) fn sample_table(ledger: PlanLedger) -> (&'static str, &'static str) {
-    match ledger {
-        PlanLedger::Account => ("window_sample", "account_ref"),
-        PlanLedger::Credential => ("credential_window_sample", "credential_ref"),
-    }
-}
-
-/// Capture both login namespaces and their effective vault plans from the
+/// Capture every login namespace and their effective vault plans from the
 /// caller's read transaction. Usage for the same observation must be read in
 /// that transaction too, before contacting the catalog.
 pub fn capture_pool_readings(
@@ -38,24 +32,26 @@ pub fn capture_pool_readings(
         |row| row.get(0),
     )?;
     let cut_ns = clamp_nanos(i128::from(applied_at_unix) * 1_000_000_000);
+    let aliases = crate::vault_plan::VaultAliases::load(tx)?;
     let mut streams = Vec::new();
     let mut keys = Vec::new();
-    for ledger in [PlanLedger::Account, PlanLedger::Credential] {
-        let namespace_keys = stream_keys(tx, quota_provider, ledger)?;
+    for kind in SeriesKind::ALL {
+        let namespace_keys = match kind {
+            SeriesKind::Account => stream_keys(tx, quota_provider, PlanLedger::Account)?,
+            SeriesKind::Credential => stream_keys(tx, quota_provider, PlanLedger::Credential)?,
+            SeriesKind::Person => person_stream_keys(tx, quota_provider, &aliases)?,
+        };
         capture_namespace(
             tx,
             quota_provider,
             (interval_start_ms, interval_end_ms),
-            ledger,
+            kind,
             &namespace_keys,
             &mut streams,
         )?;
-        keys.extend(
-            namespace_keys
-                .into_iter()
-                .map(|(id, key)| (PoolLogin { ledger, id }, key)),
-        );
+        keys.extend(namespace_keys);
     }
+    let stretches = stretches(&streams);
     let mut bounds = (interval_start_ms, interval_end_ms);
     for stream in &streams {
         if let Some(first) = stream.readings.first() {
@@ -79,24 +75,21 @@ pub fn capture_pool_readings(
             .1
             .max(i64::MAX.div_euclid(super::super::NANOS_PER_MS));
     }
-    let history = VaultPlanTimeline::capture(tx, bounds)?;
+    let split = stretches.keys().cloned().collect();
+    let history = VaultPlanTimeline::capture_people(tx, bounds, &split)?;
     if needs_metadata {
         inherit_metadata(tx, quota_provider, cut_ns, &history, &keys, &mut streams)?;
     }
-    let aliases = crate::vault_plan::VaultAliases::load(tx)?;
     let logins = streams
         .iter()
         .filter_map(|stream| {
-            let account = &stream.login;
-            if account.ledger != PlanLedger::Account {
-                return None;
-            }
-            let credential = aliases.unique_login(&account.id)?;
+            let credential = aliases.unique_login(stream.account()?)?;
             Some((
-                account.clone(),
+                stream.login.clone(),
                 PoolLogin {
                     ledger: PlanLedger::Credential,
                     id: credential.into(),
+                    seat: None,
                 },
             ))
         })
@@ -109,6 +102,7 @@ pub fn capture_pool_readings(
         history,
         logins,
         aliases,
+        stretches,
     })
 }
 
@@ -169,15 +163,18 @@ fn capture_namespace(
     tx: &Connection,
     provider: &str,
     (start_ms, end_ms): (i64, i64),
-    ledger: PlanLedger,
-    keys: &[(String, String)],
+    kind: SeriesKind,
+    keys: &[(PoolLogin, String)],
     streams: &mut Vec<Stream>,
 ) -> rusqlite::Result<()> {
-    let (table, field) = sample_table(ledger);
+    let (table, field) = kind.table_and_identity();
     let start_ns = clamp_nanos(millis_to_nanos(start_ms));
     let end_ns = clamp_nanos(millis_to_nanos(end_ms));
     let tail_ns = clamp_nanos(millis_to_nanos(end_ms.saturating_add(clean::MAX_GAP_MS)));
-    let predicate = format!("provider=?1 AND {field}=?2 AND pool_key=?3");
+    let predicate = format!(
+        "provider=?1 AND {field}=?2 AND pool_key=?3 AND {}=?6",
+        kind.person()
+    );
     let base = format!(
         "SELECT fetched_at_instant, COALESCE(raw_used_percent, used_percent), resets_at,
                 window_minutes, model_scope, source, api_provider FROM {table} WHERE {predicate}"
@@ -198,20 +195,28 @@ fn capture_namespace(
     ))?;
     let mut next_minutes = tx.prepare_cached(&format!(
         "SELECT window_minutes FROM {table} WHERE {predicate} AND fetched_at_instant>?4
-         AND window_minutes>0 ORDER BY fetched_at_instant LIMIT 1"
+         AND window_minutes>?5 ORDER BY fetched_at_instant LIMIT 1"
     ))?;
-    for (id, key) in keys {
+    for (login, key) in keys {
         let Some(pool_id) = pool_identity(key) else {
             continue;
         };
-        let mut readings = read_samples(&mut bounded, provider, id, key, (start_ns, tail_ns))?;
+        let mut readings = read_samples(&mut bounded, provider, login, key, (start_ns, tail_ns))?;
         if let Some(last) = readings.last() {
             let later = if states_minutes(last) {
                 None
             } else {
+                let series = login.series();
                 next_minutes
                     .query_row(
-                        params![provider, id, key, last.fetched_at_instant_ns],
+                        params![
+                            provider,
+                            series.identity,
+                            key,
+                            last.fetched_at_instant_ns,
+                            0,
+                            series.person
+                        ],
                         |row| row.get(0),
                     )
                     .optional()?
@@ -233,7 +238,8 @@ fn capture_namespace(
             .first()
             .map_or(start_ns, |r| start_ns.min(r.fetched_at_instant_ns));
         if lower_ns < older_end {
-            let mut older = read_samples(&mut lookback, provider, id, key, (lower_ns, older_end))?;
+            let mut older =
+                read_samples(&mut lookback, provider, login, key, (lower_ns, older_end))?;
             fill_minutes(&mut older, readings.first().and_then(|r| r.window_minutes));
             older.append(&mut readings);
             readings = older;
@@ -249,10 +255,7 @@ fn capture_namespace(
             continue;
         }
         streams.push(Stream {
-            login: PoolLogin {
-                ledger,
-                id: id.clone(),
-            },
+            login: login.clone(),
             pool_id: pool_id.into(),
             window_pool_key: key.clone(),
             readings,
@@ -285,11 +288,13 @@ fn fill_minutes(readings: &mut [PoolReading], mut later: Option<i64>) {
 fn read_samples(
     stmt: &mut rusqlite::Statement<'_>,
     provider: &str,
-    id: &str,
+    login: &PoolLogin,
     key: &str,
     (from, to): (i64, i64),
 ) -> rusqlite::Result<Vec<PoolReading>> {
-    let rows = stmt.query_map(params![provider, id, key, from, to], |row| {
+    let series = login.series();
+    let of_series = params![provider, series.identity, key, from, to, series.person];
+    let rows = stmt.query_map(of_series, |row| {
         Ok((
             PoolReading {
                 fetched_at_instant_ns: row.get(0)?,
@@ -332,8 +337,13 @@ fn stream_keys(
     tx: &Connection,
     provider: &str,
     ledger: PlanLedger,
-) -> rusqlite::Result<Vec<(String, String)>> {
-    let (table, field) = sample_table(ledger);
+) -> rusqlite::Result<Vec<(PoolLogin, String)>> {
+    let login = |id| PoolLogin {
+        ledger,
+        id,
+        seat: None,
+    };
+    let (table, field) = login(String::new()).series().kind.table_and_identity();
     let sql = format!(
         "WITH RECURSIVE identities(id) AS (
              SELECT (SELECT {field} FROM {table} WHERE provider=?1 ORDER BY {field} LIMIT 1)
@@ -350,6 +360,42 @@ fn stream_keys(
          ) SELECT id,key FROM pools WHERE id<>'' AND key IS NOT NULL"
     );
     let mut stmt = tx.prepare_cached(&sql)?;
-    let keys = stmt.query_map([provider], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let keys = stmt.query_map([provider], |row| Ok((login(row.get(0)?), row.get(1)?)))?;
     keys.collect()
+}
+
+fn person_stream_keys(
+    tx: &Connection,
+    provider: &str,
+    aliases: &crate::vault_plan::VaultAliases,
+) -> rusqlite::Result<Vec<(PoolLogin, String)>> {
+    // The largest possible instant makes each seek skip a whole stream.
+    let mut next = tx.prepare_cached(
+        "SELECT account_ref,person_id,pool_key FROM person_window_sample
+         WHERE provider=?1 AND (account_ref,person_id,pool_key,fetched_at_instant) > (?2,?3,?4,?5)
+         ORDER BY account_ref,person_id,pool_key,fetched_at_instant LIMIT 1",
+    )?;
+    let mut keys = Vec::new();
+    let mut last = (String::new(), String::new(), String::new());
+    while let Some(found) = next
+        .query_row(params![provider, last.0, last.1, last.2, i64::MAX], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?
+    {
+        last = found;
+        let (account, person, key) = last.clone();
+        // A person without a listed sign-in has no plan either, so nothing is
+        // measured, but the readings still show that the account was split.
+        let id = aliases.first_sign_in(&account, &person).unwrap_or_default();
+        keys.push((
+            PoolLogin {
+                ledger: PlanLedger::Credential,
+                id: id.into(),
+                seat: Some(Seat { account, person }),
+            },
+            key,
+        ));
+    }
+    Ok(keys)
 }

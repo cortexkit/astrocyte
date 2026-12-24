@@ -4,7 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fusiform_protocol::QuotaPoolWire;
 
-use crate::{capacity::WindowModelScope, subscription::PlanLedger};
+use crate::{
+    capacity::WindowModelScope,
+    quota_series::{SeriesKind, SeriesLogin},
+    subscription::PlanLedger,
+};
 
 use super::{clean, fleet::MultiplierHoursRequest, PoolScope, HOUR_MS};
 
@@ -24,11 +28,39 @@ pub use capture::capture_pool_readings;
 pub(in crate::multiplier) use history::VaultPlanTimeline;
 pub use rows::{compute_fleet_pool_observations, compute_pool_observations};
 
+/// One person of an account that several people share.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Seat {
+    pub account: String,
+    pub person: String,
+}
+
 /// Account and credential counters use separate identity namespaces.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PoolLogin {
     pub ledger: PlanLedger,
     pub id: String,
+    /// The person whose counter this is, when the account's readings are
+    /// stored by person. All of a person's sign-ins are this one login, and
+    /// `id` is the smallest of them. The person tells two logins apart, because
+    /// a sign-in can pass from one person to another.
+    pub seat: Option<Seat>,
+}
+
+impl PoolLogin {
+    /// The stored series of this login's readings.
+    fn series(&self) -> SeriesLogin {
+        let (kind, identity, person) = match (&self.seat, self.ledger) {
+            (Some(seat), _) => (SeriesKind::Person, &seat.account, seat.person.clone()),
+            (None, PlanLedger::Account) => (SeriesKind::Account, &self.id, String::new()),
+            (None, PlanLedger::Credential) => (SeriesKind::Credential, &self.id, String::new()),
+        };
+        SeriesLogin {
+            kind,
+            identity: identity.clone(),
+            person,
+        }
+    }
 }
 
 pub(super) fn call_logins<'a>(
@@ -86,6 +118,46 @@ struct Stream {
     reading_conflicts: BTreeSet<i64>,
 }
 
+impl Stream {
+    /// The account, for readings of an account as a whole.
+    fn account(&self) -> Option<&str> {
+        (self.login.ledger == PlanLedger::Account && self.login.seat.is_none())
+            .then_some(self.login.id.as_str())
+    }
+}
+
+/// When an account's readings changed between the whole account and its people:
+/// the first instant of each stretch, and whether it is by person.
+type Stretches = Vec<(i64, bool)>;
+
+fn stretches(streams: &[Stream]) -> BTreeMap<String, Stretches> {
+    let split: BTreeSet<_> = streams
+        .iter()
+        .filter_map(|stream| Some(&stream.login.seat.as_ref()?.account))
+        .collect();
+    split
+        .into_iter()
+        .map(|account| {
+            let mut readings: Vec<_> = streams
+                .iter()
+                .filter_map(|stream| match &stream.login.seat {
+                    Some(seat) => (seat.account == *account).then_some((stream, true)),
+                    None => (stream.account() == Some(account)).then_some((stream, false)),
+                })
+                .flat_map(|(stream, by_person)| {
+                    stream
+                        .readings
+                        .iter()
+                        .map(move |reading| (reading.fetched_at_instant_ns, by_person))
+                })
+                .collect();
+            readings.sort_unstable();
+            readings.dedup_by_key(|(_, by_person)| *by_person);
+            (account.clone(), readings)
+        })
+        .collect()
+}
+
 /// Owned inputs from the provider day's read transaction. No catalog facts
 /// are needed until after the transaction has closed.
 #[derive(Debug)]
@@ -97,6 +169,8 @@ pub struct PoolReadingCapture {
     history: history::VaultPlanTimeline,
     logins: BTreeMap<PoolLogin, PoolLogin>,
     aliases: crate::vault_plan::VaultAliases,
+    /// Only of accounts with readings by person.
+    stretches: BTreeMap<String, Stretches>,
 }
 
 impl PoolReadingCapture {
@@ -126,7 +200,40 @@ impl PoolReadingCapture {
         self.logins.get(raw).unwrap_or(raw)
     }
 
+    /// Whether the account's counters are its people's at this instant. The
+    /// time before the first reading belongs to the first stretch.
+    fn by_person_at(&self, account: &str, at_ms: i64) -> bool {
+        let at_ns = super::clamp_nanos(super::millis_to_nanos(at_ms));
+        self.stretches.get(account).is_some_and(|stretches| {
+            let next = stretches.partition_point(|(from, _)| *from <= at_ns);
+            stretches
+                .get(next.saturating_sub(1))
+                .is_some_and(|(_, by_person)| *by_person)
+        })
+    }
+
+    /// Whether the account was read in the other form between two readings of
+    /// this stream. They are then in different stretches, whose counters are
+    /// never compared.
+    fn interrupted(&self, stream: &Stream, from: &PoolReading, to: &PoolReading) -> bool {
+        let (account, by_person) = match (&stream.login.seat, stream.account()) {
+            (Some(seat), _) => (seat.account.as_str(), true),
+            (None, Some(account)) => (account, false),
+            (None, None) => return false,
+        };
+        self.stretches.get(account).is_some_and(|stretches| {
+            let next = stretches.partition_point(|(at, _)| *at <= from.fetched_at_instant_ns);
+            stretches[next..]
+                .iter()
+                .take_while(|(at, _)| *at < to.fetched_at_instant_ns)
+                .any(|(_, other)| *other != by_person)
+        })
+    }
+
     fn display_login<'a>(&'a self, plan: &str, login: &'a PoolLogin) -> (PlanLedger, &'a str) {
+        if let Some(seat) = &login.seat {
+            return (PlanLedger::Account, &seat.account);
+        }
         if login.ledger == PlanLedger::Credential {
             if let Some(account) = plan
                 .split_once('/')
@@ -139,6 +246,10 @@ impl PoolReadingCapture {
     }
 }
 
+/// Why an account is left out: its readings are of the account as a whole while
+/// the vault states several people for it, so the counter is a mix of theirs.
+pub(super) const MERGED_WORKSPACE: &str = "merged_workspace";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolDiagnostic {
     ScopeUnstated,
@@ -147,6 +258,7 @@ pub enum PoolDiagnostic {
     PoolListMissing,
     WindowTie,
     ReadingConflict,
+    MergedWorkspace,
 }
 
 impl PoolDiagnostic {
@@ -158,6 +270,7 @@ impl PoolDiagnostic {
             Self::PoolListMissing => "pool_list_missing",
             Self::WindowTie => "window_tie",
             Self::ReadingConflict => "pool_reading_conflict",
+            Self::MergedWorkspace => MERGED_WORKSPACE,
         }
     }
 }
@@ -203,6 +316,8 @@ pub struct PlannedPool<'a> {
     pub window_minutes: i64,
     pub diagnostic: Option<PoolDiagnostic>,
     pub reading_runs: Vec<PoolReadingRun<'a>>,
+    /// Accounts left out as [`PoolDiagnostic::MergedWorkspace`].
+    pub merged: BTreeSet<&'a str>,
 }
 
 impl<'a> PlannedPool<'a> {
@@ -229,6 +344,7 @@ struct PoolShape<'a> {
     api_providers: BTreeSet<Option<&'a str>>,
     newest_duration: Option<(i64, i64)>,
     newest_key: Option<(i64, &'a str)>,
+    merged: BTreeSet<&'a str>,
 }
 
 impl<'a> PoolShape<'a> {
@@ -303,6 +419,7 @@ impl<'a> PoolShape<'a> {
             window_minutes,
             diagnostic,
             reading_runs: self.runs,
+            merged: self.merged,
         })
     }
 }
@@ -360,24 +477,31 @@ pub fn plan_pools<'a>(
             )
         })
         .collect();
-    let mut shapes = BTreeMap::<(&str, &str), PoolShape<'a>>::new();
+    let mut shapes = PoolShapes::new();
+    // Shapes of accounts whose readings mix several people. They never change
+    // another account's row, and have one only if no other account does.
+    let mut merged_shapes = PoolShapes::new();
     for stream in &capture.streams {
         let login = capture.stream_login(&stream.login);
+        let account = stream.account();
         let plan_at = |reading: &PoolReading| {
-            capture.plan_at(login.ledger, &login.id, reading.fetched_at_ms())
+            capture
+                .history
+                .series_plan_at(login, account, reading.fetched_at_ms())
         };
         for readings in stream.readings.chunk_by(|a, b| {
             plan_at(a).is_some_and(|plan| {
                 plan_at(b) == Some(plan)
                     && capture.history.unchanged(
-                        login.ledger,
-                        &login.id,
+                        login,
+                        account,
                         (a.fetched_at_ms(), b.fetched_at_ms()),
                         plan,
                     )
+                    && !capture.interrupted(stream, a, b)
             })
         }) {
-            let Some(plan) = plan_at(&readings[0]) else {
+            let Some((plan, merged)) = plan_at(&readings[0]) else {
                 continue;
             };
             let from = readings.partition_point(|r| r.fetched_at_ms() < capture.interval_start_ms);
@@ -390,7 +514,15 @@ pub fn plan_pools<'a>(
             if pair_end.saturating_sub(pair_start) < 2 {
                 continue;
             }
+            let shapes = if merged {
+                &mut merged_shapes
+            } else {
+                &mut shapes
+            };
             let shape = shapes.entry((plan, &stream.pool_id)).or_default();
+            if merged {
+                shape.merged.extend(account);
+            }
             shape.reading_conflict |= stream
                 .reading_conflicts
                 .range(
@@ -411,10 +543,37 @@ pub fn plan_pools<'a>(
             });
         }
     }
+    let mut pools = select_longest(capture, shapes, &lists);
+    let measured = pools.len();
+    for mut left_out in select_longest(capture, merged_shapes, &lists) {
+        let mut others = false;
+        for pool in &mut pools[..measured] {
+            if pool.plan == left_out.plan {
+                pool.merged.append(&mut left_out.merged.clone());
+                others = true;
+            }
+        }
+        if !others {
+            left_out.reading_runs.clear();
+            left_out.diagnostic = Some(PoolDiagnostic::MergedWorkspace);
+            pools.push(left_out);
+        }
+    }
+    pools.sort_unstable_by_key(|pool| (pool.plan, pool.pool_id));
+    pools
+}
+
+type PoolShapes<'a> = BTreeMap<(&'a str, &'a str), PoolShape<'a>>;
+
+fn select_longest<'a>(
+    capture: &'a PoolReadingCapture,
+    shapes: PoolShapes<'a>,
+    lists: &BTreeMap<(&str, &str), &'a [String]>,
+) -> Vec<PlannedPool<'a>> {
     let mut pools = Vec::new();
     let mut longest = BTreeMap::<(&str, CoverageKey<'a>), Vec<PlannedPool<'a>>>::new();
     for ((plan, id), shape) in shapes {
-        let Some(pool) = shape.classify(capture, plan, id, &lists) else {
+        let Some(pool) = shape.classify(capture, plan, id, lists) else {
             continue;
         };
         let key = match pool.coverage() {
@@ -445,7 +604,6 @@ pub fn plan_pools<'a>(
         }
         pools.extend(best);
     }
-    pools.sort_unstable_by_key(|pool| (pool.plan, pool.pool_id));
     pools
 }
 

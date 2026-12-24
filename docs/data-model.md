@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 106.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 107.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -69,6 +69,7 @@ of one.
 | `pricing_selection_state` | The row tracks subscription-plan generations, the last generation whose history has been repriced, and the last completed pricing queue check. | one row |
 | `account_subscription` | Each row declares a hand-entered plan for an exact provider account. | insert; close once |
 | `credential_subscription` | Each row declares an effective-dated Vault plan for a credential. An opening account label, when present, is separate from the key. | insert; close once |
+| `vault_credential_absent` | One row per recorded sign-in that the Vault's last applied listing lacks, with the time of the first listing without it (migration 107). A copy of what the Vault says, not evidence. The migration starts with every recorded sign-in at time zero, because the store never recorded removals. | written with an applied listing; a row is deleted when a listing has the sign-in again, and a failed listing changes nothing |
 | `vault_plan_history` | Each row preserves a changed Vault plan observation and, when stated, the account and person IDs that link two aliases for the credential. | insert only; unknown plans are preserved too |
 | `vault_plan_seed` | The singleton marks completion of the committed config's one-time plan-history import. | insert once |
 | `statement` | Each row records a vendor statement identity. | insert only |
@@ -96,8 +97,9 @@ of one.
 | `multiplier_observation` | Each row records a daily subscription multiplier observation or an operator recompute that supersedes an earlier observation. | insert only |
 | `multiplier_provider_day` | Records that a quota provider's complete set of multiplier observations for a UTC day was written, even if the set was empty. | insert only |
 | `credential_window_sample` | Source-instant quota history for readings without an account, identified by provider, vault credential and pool. | insert; delete only under the quota retention rule |
-| `quota_reset_period` | Rebuildable quota history index: for each provider, account or credential, and pool, stores each reset as a UTC epoch millisecond and the earliest reading that reported it. | insert or lower earliest instant |
-| `quota_retention_cursor` | Each row records the exclusive end of the latest UTC hour thinned for one quota stream. | upsert with a completed stream-hour |
+| `person_window_sample` | Source-instant quota history of one person in an account that several people share, identified by provider, account, person and pool (migration 107). An account's readings are here only while its quota source reports several people for it; see [shared accounts](#shared-accounts). | insert; delete only under the quota retention rule |
+| `quota_reset_period` | Rebuildable quota history index: for each provider, account or credential, person and pool, stores each reset as a UTC epoch millisecond and the earliest reading that reported it. | insert or lower earliest instant |
+| `quota_retention_cursor` | Each row records the exclusive end of the latest UTC hour thinned for one quota stream. Here and in `quota_reset_period`, `person_id` is empty for a whole account or a credential. | upsert with a completed stream-hour |
 | `attribution_fact` | Each row preserves one publisher's verbatim fact and indexed subject, parent, workload, task and project evidence. | insert only; corrections append with `supersedes` |
 | `job_fact` | Each row preserves a Prefrontal job fact, including its reported lifecycle and attribution in the original body. | insert only; corrections append with `supersedes` |
 | `job_fact_replay` | The singleton marks the start of the one-time opt-in replay for job facts. | insert once with the first replay page |
@@ -681,7 +683,10 @@ when recorded and `auth_selection` otherwise.
 An event without an account can match a credential plan but cannot inherit a
 hand plan through an alias; an event with neither identifier is never covered.
 Without a matching account or alias hand plan, Vault matching still prefers the
-paying credential to a single unambiguous credential plan for the account.
+paying credential to a single unambiguous credential plan for the account. When
+several plans in force on the account belong to different people of it, the one
+that started first covers a call that names only the account, then the one with
+the smallest credential ID.
 Transcripts alone leave the basis `unknown`, because they do not say how the
 call was paid for. A matching payer fact can identify the paying login before
 the first write. For a Thalamus call with a non-standard applied tier, the payer
@@ -1453,3 +1458,44 @@ the queue empties. It also marks built valuation hours dirty if they contain
 dated Colliculus usage with stored selectors and a positive token quantity.
 Rebuilding those hours refreshes valuations and attribution without changing
 ordinary spend summaries or recorded charges.
+
+## Shared accounts
+
+A ChatGPT account ID names a workspace. Several people can be signed in to it,
+each with an allowance and a paid seat of their own.
+
+**Quota.** An account is split when one `usage.get` reply names two or more
+people for it. Its readings then go to `person_window_sample`, and
+`capacity_window` holds no row for it. In every other case they go to
+`window_sample`, also when the reply names one person, so a series by account
+always means the account as a whole. Readings of the two forms are never joined,
+added or compared. A reply that doesn't list all of a provider's accounts can't
+end a split; only a complete one or an entry without a person can. Within a
+split account, an entry without a person and two entries for the same person are
+discarded with a warning, and the other people's readings are kept.
+
+**Who shares an account.** The Vault states two or more different people when
+the sign-ins that it lists name them. A sign-in counts from its first listing
+until the first listing without it (`vault_credential_absent`), so a workspace
+that passes from one person to another doesn't count as shared. A history row
+without a person takes the person of the same credential's next row that names
+one, unless the account changed in between.
+
+**Plans and fees.** In a shared account each person has a plan, a tier and a fee
+interval. All sign-ins of one person are one seat with one fee. The first
+person's running plan continues, and another person's opens at the first call
+paid with one of that person's sign-ins: a call that names only the account
+doesn't date it. A record without a person opens no plan. Fees also stay per
+person while running plans of the account belong to different people, even if
+only one of them is still signed in. A removed sign-in doesn't end its plan,
+because it doesn't prove that the seat was cancelled. A hand plan on the account
+ends the running plans of all its seats.
+
+Tests: `vault_source/shared_workspace_tests.rs`, `capacity_map/tests/people.rs`
+and `multiplier/pools/people_tests.rs`.
+
+## Schema 107: quota and plans by person
+
+Migration 107 adds `person_window_sample` and `vault_credential_absent`. It
+copies `quota_reset_period` and `quota_retention_cursor` into tables whose keys
+have a `person_id`, and leaves the sample tables and the calls untouched.

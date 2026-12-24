@@ -247,6 +247,8 @@ pub(super) fn measure_usage<'a>(
 pub(super) struct CounterFee<'a> {
     pub counter: &'a AccountDelta,
     pub identity_field: &'static str,
+    /// Named beside the account when the counter is one person's.
+    pub person: Option<&'a str>,
     pub price: Option<&'a PlanPriceUsed>,
     pub segments: u64,
 }
@@ -286,12 +288,19 @@ pub(super) fn measure_quota<'a>(
     for CounterFee {
         counter,
         identity_field,
+        person,
         price,
         segments: counter_segments,
     } in counters
     {
         excluded_pairs.decrease_boundary += counter.decrease_boundaries;
         excluded_pairs.fetched_at_backwards += counter.fetched_at_backwards;
+        let named = |mut entry: Value| {
+            if let Some(person) = person {
+                entry["person_id"] = json!(person);
+            }
+            entry
+        };
         match price.and_then(|price| price.monthly_nanos) {
             Some(monthly) => {
                 let monthly = NanoRatio::new(i128::from(monthly), 1)?;
@@ -303,7 +312,7 @@ pub(super) fn measure_quota<'a>(
                 subscription_shares.push((counter.account_ref.clone(), account_subscription));
                 delta_percent += counter.delta_percent;
                 segments += counter_segments;
-                accounts_included.push(json!({
+                accounts_included.push(named(json!({
                     (identity_field): counter.account_ref,
                     "delta_percent": counter.delta_percent,
                     "subscription_nanos": 0,
@@ -313,15 +322,15 @@ pub(super) fn measure_quota<'a>(
                     "stale_reset_readings": counter.stale_reset_readings,
                     "reset_boundaries": counter.reset_boundaries,
                     "coverage_ms": counter.coverage_ms,
-                }));
+                })));
             }
-            None => accounts_excluded.push(json!({
+            None => accounts_excluded.push(named(json!({
                 (identity_field): counter.account_ref,
                 "reason": price.and_then(|price| price.unpriceable_reason.as_deref())
                     .unwrap_or("plan_price_unresolved"),
                 "delta_percent": counter.delta_percent,
                 "readings": counter.readings,
-            })),
+            }))),
         }
     }
     let subscription_nanos = subscription.round()?;

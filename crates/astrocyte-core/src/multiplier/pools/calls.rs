@@ -127,6 +127,7 @@ pub(super) fn map_remote_slices<'a>(
                 readings,
                 &logins,
                 slice.start_ms,
+                (slice.account.as_deref(), slice.payer.as_deref()),
                 call_logins_with_fallback(
                     &readings.aliases,
                     slice.account.as_deref(),
@@ -204,8 +205,9 @@ fn capture_calls_in_snapshot(
                 event.account_ref.as_deref(),
                 paying_credential.as_deref(),
             );
+            let payer = (event.account_ref.as_deref(), paying_credential.as_deref());
             if let Some((login, plan)) =
-                find_call_login(&readings, &logins, event.occurred_at_ms, candidates)
+                find_call_login(&readings, &logins, event.occurred_at_ms, payer, candidates)
             {
                 calls.push(PoolCall {
                     id: event.id,
@@ -229,16 +231,30 @@ fn stream_logins(readings: &PoolReadingCapture) -> BTreeSet<&PoolLogin> {
         .collect()
 }
 
+/// The login whose counter a call used, and its plan then. While an account's
+/// readings are by person, a call counts only for the person who paid it: a
+/// call that names just the account can be anybody's.
 fn find_call_login<'a, 'b>(
     readings: &'a PoolReadingCapture,
     logins: &BTreeSet<&'a PoolLogin>,
     at_ms: i64,
+    (account, payer): (Option<&str>, Option<&str>),
     mut candidates: impl Iterator<Item = (crate::subscription::PlanLedger, &'b str)>,
 ) -> Option<(&'a PoolLogin, &'a str)> {
+    let seat = payer.and_then(|payer| readings.history.seat_at(payer, at_ms));
+    let shared = seat.map(|seat| seat.account.as_str()).or(account);
+    if shared.is_some_and(|account| readings.by_person_at(account, at_ms)) {
+        let seat = seat?;
+        let login = *logins
+            .iter()
+            .find(|login| login.seat.as_ref() == Some(seat))?;
+        return Some((login, readings.history.login_plan_at(login, at_ms)?));
+    }
     candidates.find_map(|(ledger, id)| {
         let login = *logins.get(&PoolLogin {
             ledger,
             id: id.into(),
+            seat: None,
         })?;
         Some((login, readings.plan_at(ledger, id, at_ms)?))
     })

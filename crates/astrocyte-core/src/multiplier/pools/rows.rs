@@ -10,7 +10,7 @@ use super::super::{
     PlanPriceUsed, ResolvedRates, RoleTokens, ERROR_DEFLATING,
 };
 use super::calls::map_remote_slices;
-use super::{PlannedPool, PoolDayCapture, PoolDiagnostic, PoolModelIdentities};
+use super::{PlannedPool, PoolDayCapture, PoolDiagnostic, PoolModelIdentities, MERGED_WORKSPACE};
 
 const POOL_ERROR_INFLATING: &str = "Estimate, not a marginal tariff. Bounded boundary pairs are time-interpolated; unseen pre-reset burn and unrecorded traffic remain unknown.";
 
@@ -134,6 +134,13 @@ pub fn compute_fleet_pool_observations(
                 "a measured pool must have known coverage".into(),
             ));
         }
+        // Added after the measurement: an account that is left out for this
+        // reason doesn't make the others' figures incomplete.
+        row.accounts_excluded.extend(
+            pool.merged
+                .iter()
+                .map(|account| json!({"account_ref": account, "reason": MERGED_WORKSPACE})),
+        );
         rows.push(row);
     }
     Ok(rows)

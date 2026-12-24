@@ -31,6 +31,16 @@ Quota readings retain their original streams, keyed by quota provider, account
 or credential, pool and source instant. Account aliases reported by the Vault
 for the same credential contribute to one login. The calculator does not form
 a reading pair across an alias switch; the delta between the streams is lost.
+In an account that several people share, readings by person are a stream per
+person, and all of a person's sign-ins are one login. Its name is the smallest
+credential ID that the Vault ever listed for the account and person, and a
+person without a listed sign-in isn't measured. A call counts for a person only
+if one of that person's sign-ins paid for it; a call that names just the account
+counts for nobody's plan. When the quota source changes between readings by
+person and readings of the whole account, the stretches on both sides are never
+paired. A stream of the whole account is left out as `merged_workspace` while the
+Vault states several people for it, because its counter shows whichever person's
+reading was newer. See [shared accounts](data-model.md#shared-accounts).
 Readings with neither identity remain latest-only and cannot produce a
 multiplier. Earlier latest-only readings cannot be reconstructed as history.
 

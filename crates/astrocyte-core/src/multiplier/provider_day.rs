@@ -76,6 +76,23 @@ const PROVIDERS_SQL: &str = "WITH RECURSIVE
          UNION ALL
          SELECT provider, login, (SELECT pool_key FROM credential_window_sample WHERE provider=p.provider AND credential_ref=p.login AND pool_key>p.pool ORDER BY pool_key LIMIT 1)
          FROM credential_pools p WHERE p.pool IS NOT NULL
+     ), person_providers(provider) AS (
+         SELECT (SELECT provider FROM person_window_sample ORDER BY provider LIMIT 1)
+         UNION ALL
+         SELECT (SELECT provider FROM person_window_sample WHERE provider>p.provider ORDER BY provider LIMIT 1)
+         FROM person_providers p WHERE p.provider IS NOT NULL
+     ), person_accounts(provider, login) AS (
+         SELECT provider, (SELECT account_ref FROM person_window_sample WHERE provider=p.provider ORDER BY account_ref LIMIT 1)
+         FROM person_providers p WHERE p.provider IS NOT NULL
+         UNION ALL
+         SELECT provider, (SELECT account_ref FROM person_window_sample WHERE provider=a.provider AND account_ref>a.login ORDER BY account_ref LIMIT 1)
+         FROM person_accounts a WHERE a.login IS NOT NULL
+     ), person_pools(provider, login, pool) AS (
+         SELECT provider, login, (SELECT pool_key FROM person_window_sample WHERE provider=a.provider AND account_ref=a.login ORDER BY pool_key LIMIT 1)
+         FROM person_accounts a WHERE a.login IS NOT NULL
+         UNION ALL
+         SELECT provider, login, (SELECT pool_key FROM person_window_sample WHERE provider=p.provider AND account_ref=p.login AND pool_key>p.pool ORDER BY pool_key LIMIT 1)
+         FROM person_pools p WHERE p.pool IS NOT NULL
      ), marked_providers(provider) AS (
          SELECT (SELECT quota_provider FROM multiplier_provider_day ORDER BY quota_provider LIMIT 1)
          UNION ALL
@@ -89,6 +106,11 @@ const PROVIDERS_SQL: &str = "WITH RECURSIVE
      UNION
      SELECT p.provider FROM credential_pools p WHERE p.pool IS NOT NULL AND EXISTS (
          SELECT 1 FROM credential_window_sample s WHERE s.provider=p.provider AND s.credential_ref=p.login
+           AND s.pool_key=p.pool AND s.fetched_at_instant BETWEEN ?1 AND ?2
+     )
+     UNION
+     SELECT p.provider FROM person_pools p WHERE p.pool IS NOT NULL AND EXISTS (
+         SELECT 1 FROM person_window_sample s WHERE s.provider=p.provider AND s.account_ref=p.login
            AND s.pool_key=p.pool AND s.fetched_at_instant BETWEEN ?1 AND ?2
      )
      UNION
@@ -117,6 +139,7 @@ pub fn known(conn: &Connection, provider: &str) -> Result<bool, MultiplierError>
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM window_sample WHERE provider=?1)
              OR EXISTS (SELECT 1 FROM credential_window_sample WHERE provider=?1)
+             OR EXISTS (SELECT 1 FROM person_window_sample WHERE provider=?1)
              OR EXISTS (SELECT 1 FROM multiplier_observation WHERE quota_provider=?1)
              OR EXISTS (SELECT 1 FROM multiplier_provider_day WHERE quota_provider=?1)",
         [provider],
@@ -129,7 +152,8 @@ impl ProviderDay<'_> {
         let (start, end) = interval_ns(self.interval_start_ms, self.interval_end_ms);
         Ok(conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM window_sample WHERE provider=?1 AND fetched_at_instant BETWEEN ?2 AND ?3)
-                 OR EXISTS (SELECT 1 FROM credential_window_sample WHERE provider=?1 AND fetched_at_instant BETWEEN ?2 AND ?3)",
+                 OR EXISTS (SELECT 1 FROM credential_window_sample WHERE provider=?1 AND fetched_at_instant BETWEEN ?2 AND ?3)
+                 OR EXISTS (SELECT 1 FROM person_window_sample WHERE provider=?1 AND fetched_at_instant BETWEEN ?2 AND ?3)",
             params![self.provider, start, end],
             |row| row.get(0),
         )?)

@@ -430,24 +430,27 @@ pub(super) fn measure_pool(
     let fee_usage = fee_usage.finish(&lookup)?;
     let mut counter_fees: Vec<_> = counters
         .iter()
-        .map(|(&login, counter)| (counter, &prices[login]))
+        .map(|(&login, counter)| (counter, &prices[login], login))
         .collect();
-    counter_fees.sort_by(|(_, a), (_, b)| {
+    counter_fees.sort_by(|(_, a, _), (_, b, _)| {
         (&a.credential_ref, &a.account_ref).cmp(&(&b.credential_ref, &b.account_ref))
     });
     let quota = measure_quota(
         row.window_minutes,
         token_interval,
-        counter_fees.into_iter().map(|(counter, price)| CounterFee {
-            counter: &counter.delta,
-            identity_field: if price.credential_ref.is_some() {
-                "credential_ref"
-            } else {
-                "account_ref"
-            },
-            price: Some(price),
-            segments: counter.segments,
-        }),
+        counter_fees
+            .into_iter()
+            .map(|(counter, price, login)| CounterFee {
+                counter: &counter.delta,
+                identity_field: if price.credential_ref.is_some() {
+                    "credential_ref"
+                } else {
+                    "account_ref"
+                },
+                person: login.seat.as_ref().map(|seat| seat.person.as_str()),
+                price: Some(price),
+                segments: counter.segments,
+            }),
     )?;
     row.multiplier = usage.ratio(quota.subscription_nanos);
     row.fee_api_nanos = Some(fee_usage.api_nanos);

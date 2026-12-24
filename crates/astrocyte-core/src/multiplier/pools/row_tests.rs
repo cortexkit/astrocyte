@@ -10,6 +10,8 @@ use super::*;
 
 #[path = "fleet_tests.rs"]
 mod fleet_tests;
+#[path = "people_tests.rs"]
+mod people_tests;
 
 const SNAPSHOT: i64 = END + 3 * DAY;
 const STEP: i64 = HOUR_MS / 6;

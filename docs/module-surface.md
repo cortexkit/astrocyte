@@ -896,7 +896,8 @@ dropping a successful computer.
   usage and login counts, and empty usage and login diagnostics are
   placeholders, not measured zero usage. `pool_reading_conflict` means readings
   for the same instant disagree between aliases of the same pool. It does not
-  suppress other pools. `window_tie` also has null ratios and
+  suppress other pools. `merged_workspace` marks a row of a plan whose only
+  readings mix several people, see below. `window_tie` also has null ratios and
   is ineligible, but its other measurements are computed normally. A recompute
   uses `pool_retired` to supersede a pool that dropped out of that day. Retirement
   heads are not served in `latest`, `series`, `last_eligible`, pace or the bus.
@@ -928,6 +929,16 @@ dropping a successful computer.
   active-day count, held-out-day six-hour RMSE/R² and resampling parameters;
   older rows without calibration inputs return null there. Adequacy uses clean
   hours/points, active days and interval width, not a clean-, gap- or unknown-share floor.
+
+  While quota arrives per person for an account that several people share, such
+  as a ChatGPT workspace, each person is a login of their own. Their entries in
+  `accounts_included` and `accounts_excluded` have the same `account_ref` and
+  the member `person_id`; no other entry has it. When the Credential Vault
+  states several people for an account whose quota arrives for the account as a
+  whole, the counter mixes theirs and is left out: `accounts_excluded` then has
+  `{"account_ref": …, "reason": "merged_workspace"}`, without the figures that
+  other excluded entries carry, in every row of the plan. It changes neither the
+  figures nor the eligibility of the plan's other logins.
 
   Daily measurement uses the other computers' usage where this computer has
   readings and a measurable pool. Quota movement still comes from this
@@ -1930,11 +1941,19 @@ member, a wrong type or another grain refuses `malformed`.
 }
 ```
 
-- One window per quota provider, account or credential, and pool that has
-  readings in the selected range. An account reading has `account` set and
+- One window per quota provider, account or credential, person and pool that
+  has readings in the selected range. An account reading has `account` set and
   `credential: null`; an account-less reading has `account: null` and its
   recorded `credential`. Windows sort by quota provider, accounts before
-  credentials, then identity and pool; buckets and resets are in time order.
+  credentials, then identity, person and pool; buckets and resets are in time
+  order.
+- `person` is present only on a window of one person's allowance in an account
+  that several people share. Such an account has one window per person and pool,
+  all with the same `account`. A window of the account as a whole has no
+  `person`. An account can have both in one range, when its quota source changed
+  between the two forms. The two are never joined: readings before and after the
+  other form are separate stretches, and the change between them is no reset. A
+  client that ignores the member sees several windows with one account.
 - `window_minutes` is the window length on the last selected reading, or
   `null` if it wasn't recorded. It can differ from earlier readings in the
   range.
@@ -1962,7 +1981,7 @@ sample across all selected providers, regardless of the interval and even if
 that provider has no window in range. Entries carry no per-computer totals or
 revision. `earliest_sample_ms` is the minimum non-null value from included
 computers. Readings are never added: for each series (quota provider, account,
-credential and pool), the entire window, buckets and resets come from the
+person, credential and pool), the entire window, buckets and resets come from the
 computer with the latest accepted reading in the widened interval. A tie goes
 to the lowest box ID. Each fleet window adds `computer`, the source's box ID;
 its ordering is unchanged. For `"this"` the response above is unchanged.
@@ -2010,12 +2029,20 @@ See the [share-read-v1 schema and request vectors](../crates/astrocyte-module/te
 
 | Part | Request fields besides `v` and `part` | Local reply |
 |---|---|---|
-| `report` | Public `spend.report` fields except `computers`, plus `now_ms` and optional `allowance`. | Report figures before plan fees, with exact list-value numerators, the fee span, plan records with applicable hand-account aliases, whole-day and row weights, non-current pool-days and fetch status. Includes `data_through_ms` and `first_recorded_ms` when known. Older peers may omit `first_recorded_ms`. |
-| `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows with their last accepted sample times, `earliest_sample_ms` and `data_through_ms` when known. |
+| `report` | Public `spend.report` fields except `computers`, plus `now_ms` and optional `allowance`. | Report figures before plan fees, with exact list-value numerators, the fee span, plan records with applicable hand-account aliases and, for a vault plan, the optional `person` that the vault states for its sign-in, whole-day and row weights, non-current pool-days and fetch status. Includes `data_through_ms` and `first_recorded_ms` when known. Older peers may omit `first_recorded_ms`. |
+| `quota` | Public `spend.quota.history` fields except `computers`. | Quota windows, with the optional `person` of [4.5](#45-quota-history-spendquotahistory), and their last accepted sample times, `earliest_sample_ms` and `data_through_ms` when known. |
 | `runs_list` | V2 list fields except `v`, `computers` and `after`, plus `now_ms`, optional `position`, `first_revision` and `figures_only`. | Page after the optional fleet order tuple `{sort_start_ms, kind, id, computer}`, with revision, retirements and exact totals. `figures_only: true` requests figures but no rows; omission means false. `first_revision` is the baseline from the first reply. |
 | `runs_detail` | V2 detail fields except `v` and `computers`, plus `now_ms`. | Local detail; a key owned by another computer is `not_found`. |
 | `multiplier_hours` | `provider`, `interval_start_ms`, `interval_end_ms`, `snapshot_at_ms`, optional `cuts_ms`. | Local slices by account, payer, provider, model and UTC hour or cut, with a unique alias login when known, exact usage and fee figures, diagnostics, slice state (`dirty`, `pending`, `clean`) and the calls' caught-up time. |
 | `allowance_usage` | `keys` (1–64 distinct `{credential, unit}` entries), `time_zone`, `from_ms`, `to_ms` (1–14 whole local months, end exclusive). | An object keyed by credential, with per-local-date `["YYYY-MM-DD", usage]` pairs. Usage is an exact decimal string in the requested unit (`usd` is nanos). Keys with no usage have an empty array. |
+
+When the plan records of all computers together name two or more people for one
+account, each person's plan has its own fee. The same person's plans on several
+computers are still one plan, and two people's different prices are not a plan
+change. A record without a `person`, from an older version, takes the person of
+an overlapping record with the same credential ID, and otherwise counts as a
+copy of the plan that started first. When the records name at most one person,
+the member changes nothing. It never appears in a reply to an app.
 
 For fleet allowance reports, the asker uses its allowance history to ask each
 computer for the whole months needed to price the selected rows. A computer
@@ -2545,8 +2572,12 @@ provider, optional account, epoch and sequence against the notice. In-sequence
 readings update only that account (or unlabeled provider-current readings); they
 have no complete-provider retirement authority. First notices, new epochs, gaps,
 missing bodies or failed validation record a snapshot obligation before ack.
-When notices name two people in one account, their readings are not recorded,
-because stored readings have no person; a full read drops them, too.
+While the last full read named two or more people for an account, a notice's
+reading is stored by its person. An in-sequence notice with a person stores
+nothing and owes a snapshot when no full read has succeeded since the start, or
+when that read didn't split the account although another person of it has been
+seen. So does a notice without a person for an account that was split. A
+complete inventory forgets the event cursors of people it no longer names.
 Duplicates do not write again. Progress acks protect pending writes; final acks
 follow commit or recorded recovery. A restart begins with a snapshot owed.
 Queued events published at or before the start of a committed `usage.get`

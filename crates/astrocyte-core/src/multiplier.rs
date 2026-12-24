@@ -2190,6 +2190,7 @@ mod tests {
             MINUTES_PER_MONTH,
             Some(span),
             rows.iter().map(|(counter, price)| measurement::CounterFee {
+                person: None,
                 counter,
                 identity_field: "account_ref",
                 price: Some(price),
@@ -3413,6 +3414,7 @@ mod tests {
             window_minutes: 10080,
             diagnostic: None,
             reading_runs: Vec::new(),
+            merged: Default::default(),
         };
         let mut row = pools::empty_row(&pool, "1970-01-02", (0, DAY), DAY, DAY);
         row.plan = None;
