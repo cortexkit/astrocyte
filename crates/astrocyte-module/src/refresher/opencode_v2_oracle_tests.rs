@@ -29,6 +29,12 @@
 // long intervals in which the same edits, deletions and restarts go on. A
 // second generator draws the costs, so the other seeds keep their histories.
 //
+// In two seeds in seven, some of the calls are OpenCode's own compactions. Most
+// start as `running`, and they end as `completed` or `failed`, with or without
+// tokens. One without tokens must never be recorded, and neither must any while
+// it runs. In the declared lane none may be recorded at all, nor hold anything
+// up, because the payer records carry them. They too have their own generator.
+//
 // After every step the checker asserts:
 // (a) every finished call is recorded within a bounded number of maintenance
 //     drains, and never twice;
@@ -71,6 +77,8 @@ mod oracle {
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
 
+    /// The `type` of OpenCode's own calls for a summary of the chat.
+    const COMPACTION: &str = "compaction";
     const WINDOW: i64 = 32;
     const VM_BUDGET: u64 = 8_000;
     const PAGE: usize = 64;
@@ -152,6 +160,7 @@ mod oracle {
         created_at: i64,
         /// OpenCode has stored no tokens for it yet.
         without_tokens: bool,
+        compaction: bool,
     }
 
     impl OpenCall {
@@ -165,7 +174,7 @@ mod oracle {
         start_drain: i64,
         mark: Option<i64>,
         lower: i64,
-        assistants_above_floor: i64,
+        calls_above_floor: i64,
         /// Whether time may have ended its pages, so that each reads one window.
         costly: bool,
         /// A compaction renumbered the rows while it ran.
@@ -196,6 +205,11 @@ mod oracle {
         streaming: bool,
         /// Draws what each sweep costs, in seeds whose sweeps cost anything.
         costs: Option<Rng>,
+        /// Draws which calls are compactions and how they end, in seeds with any.
+        compactions: Option<Rng>,
+        /// The compactions that must not be recorded: they still run, ended
+        /// without tokens or are in a declared store.
+        unrecorded: HashSet<String>,
         /// Whether each finished call's payer record arrives at once. (g) can
         /// say nothing about a declared store while a call waits for one.
         prompt_payers: bool,
@@ -264,6 +278,9 @@ mod oracle {
         pub slept: usize,
         /// Successful checks of (g).
         pub tail_checks: usize,
+        /// Compactions that ran for a while, and those that ended with tokens.
+        pub ran_compactions: usize,
+        pub billed_compactions: usize,
     }
 
     fn payload(created: i64, completed: Option<i64>) -> String {
@@ -272,6 +289,21 @@ mod oracle {
             "time":{"created":created}});
         if let Some(completed) = completed {
             value["time"]["completed"] = json!(completed);
+        }
+        value.to_string()
+    }
+
+    /// The data of a compaction that ended with `status`, or still runs.
+    fn compaction_payload(created: i64, status: &str, tokens: bool) -> String {
+        let mut value = json!({"status":status, "reason":"auto", "summary":"",
+            "time":{"created":created}});
+        match status {
+            "completed" => value["model"] = json!({"providerID":"openai", "id":"m"}),
+            "failed" => value["error"] = json!({"type":"compaction.failed", "message":"example"}),
+            _ => {}
+        }
+        if tokens {
+            value["tokens"] = json!({"input":10, "output":1});
         }
         value.to_string()
     }
@@ -333,6 +365,8 @@ mod oracle {
                 late_rows: false,
                 streaming: false,
                 costs: None,
+                compactions: None,
+                unrecorded: HashSet::new(),
                 prompt_payers: false,
                 last_sweep: None,
                 last_sweep_disturbed: false,
@@ -355,6 +389,10 @@ mod oracle {
             if matches!(seed % 5, 0 | 3) {
                 world.costs = Some(Rng(!seed));
                 world.prompt_payers = lane == Lane::Declared && seed.is_multiple_of(2);
+            }
+            // No seed named below has compactions, so each keeps its history.
+            if matches!(seed % 7, 3 | 4) {
+                world.compactions = Some(Rng(seed ^ 0xc0_4bac));
             }
             world.stats.late_row_seeds = usize::from(world.late_rows);
             world
@@ -526,7 +564,18 @@ mod oracle {
             if let Some((id, _)) = refs.iter().find(|(_, count)| *count > 1) {
                 self.fail(&format!("(a) {id} is recorded twice"));
             }
-            refs.into_iter().map(|(id, _)| id).collect()
+            refs.into_iter()
+                .map(|(reference, _)| {
+                    let id = reference.strip_prefix("compaction:").unwrap_or(&reference);
+                    if self.unrecorded.contains(id) {
+                        self.fail(&format!("the compaction {id} must not be recorded"));
+                    }
+                    if (id != reference) != id.starts_with("c-") {
+                        self.fail(&format!("{id} is recorded as {reference}"));
+                    }
+                    id.to_owned()
+                })
+                .collect()
         }
 
         /// The multiplier gate's own query: is the source drained through `end`?
@@ -647,8 +696,44 @@ mod oracle {
             });
         }
 
+        /// The calls in flight that the reader waits for.
         fn open_calls(&self) -> impl Iterator<Item = &OpenCall> {
-            self.open.iter().chain(&self.stream_open)
+            self.open
+                .iter()
+                .chain(&self.stream_open)
+                .filter(|call| !call.compaction || self.lane == Lane::User)
+        }
+
+        /// Whether the next call is a compaction.
+        fn draws_compaction(&mut self) -> bool {
+            self.compactions.as_mut().is_some_and(|rng| rng.chance(40))
+        }
+
+        /// How a compaction ends: the data to store, and whether the reader has
+        /// to record it.
+        fn ended_compaction(&mut self, created_at: i64) -> (String, bool) {
+            let rng = self.compactions.as_mut().expect("this seed has compactions");
+            let status = if rng.chance(60) { "completed" } else { "failed" };
+            let tokens = rng.chance(70);
+            let recorded = tokens && self.lane == Lane::User;
+            self.stats.billed_compactions += usize::from(tokens);
+            (compaction_payload(created_at, status, tokens), recorded)
+        }
+
+        /// Append a call that has already finished.
+        fn insert_finished(&mut self, created_at: i64) {
+            if self.draws_compaction() {
+                let (data, recorded) = self.ended_compaction(created_at);
+                let id = self.insert(COMPACTION, self.now, &data);
+                if recorded {
+                    self.finish(id, created_at, false);
+                } else {
+                    self.unrecorded.insert(id);
+                }
+            } else {
+                let id = self.insert("assistant", self.now, &payload(created_at, Some(self.now)));
+                self.finish(id, created_at, false);
+            }
         }
 
         fn finish(&mut self, id: String, created_at: i64, exempt: bool) {
@@ -669,6 +754,10 @@ mod oracle {
         }
 
         fn complete(&mut self, call: OpenCall) {
+            if call.compaction {
+                self.end_compaction(call);
+                return;
+            }
             let changed = self
                 .writer
                 .execute(
@@ -684,6 +773,27 @@ mod oracle {
             self.finish(call.id.clone(), call.created_at, false);
             self.calls.get_mut(&call.id).unwrap().slept = slept;
             self.stats.slept += usize::from(slept);
+        }
+
+        fn end_compaction(&mut self, call: OpenCall) {
+            let (data, recorded) = self.ended_compaction(call.created_at);
+            let changed = self
+                .writer
+                .execute(
+                    "UPDATE session_message SET time_updated=?1,data=?2 WHERE id=?3",
+                    params![self.now, data, call.id],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            self.trace(|| format!("end {} in place: {data}", call.id));
+            self.stats.ran_compactions += 1;
+            if recorded {
+                self.unrecorded.remove(&call.id);
+                let slept = call.sleeps(self.now);
+                self.finish(call.id.clone(), call.created_at, false);
+                self.calls.get_mut(&call.id).unwrap().slept = slept;
+                self.stats.slept += usize::from(slept);
+            }
         }
 
         fn record_payer(&self, step: &str) {
@@ -732,6 +842,16 @@ mod oracle {
                     }
                     self.writer.execute_batch("COMMIT").unwrap();
                 }
+                30..=49 if self.draws_compaction() => {
+                    let id = self.insert(COMPACTION, now, &compaction_payload(now, "running", false));
+                    self.unrecorded.insert(id.clone());
+                    self.open.push(OpenCall {
+                        id,
+                        created_at: now,
+                        without_tokens: true,
+                        compaction: true,
+                    });
+                }
                 30..=49 => {
                     // In costly seeds, calls store their tokens only when they
                     // finish, and many take longer than the quiet hour.
@@ -746,12 +866,10 @@ mod oracle {
                         id,
                         created_at: now,
                         without_tokens,
+                        compaction: false,
                     });
                 }
-                50..=61 => {
-                    let id = self.insert("assistant", now, &payload(now, Some(now)));
-                    self.finish(id, now, false);
-                }
+                50..=61 => self.insert_finished(now),
                 62..=83 => {
                     if !self.open.is_empty() {
                         let index = usize::try_from(self.rng.below(self.open.len() as u64)).unwrap();
@@ -980,6 +1098,7 @@ mod oracle {
                         id: id.clone(),
                         created_at: self.now,
                         without_tokens: false,
+                        compaction: false,
                     });
                     open = Some((id, rowid));
                 } else {
@@ -1246,6 +1365,7 @@ mod oracle {
                 id: id.clone(),
                 created_at,
                 without_tokens: false,
+                compaction: false,
             });
             assert_eq!(self.tail_only().open, 1);
 
@@ -1521,8 +1641,9 @@ mod oracle {
             let before = self.probe();
             let (lower, floor) = self.cursor();
             let stored_mark = self.stored_mark();
-            let assistants_above_floor = self.store_count(
-                "SELECT COUNT(*) FROM session_message WHERE type='assistant' AND rowid>=?1",
+            let calls_above_floor = self.store_count(
+                "SELECT COUNT(*) FROM session_message
+                 WHERE type IN ('assistant','compaction') AND rowid>=?1",
                 [floor.unwrap_or(0)],
             );
             match &self.reader {
@@ -1570,7 +1691,7 @@ mod oracle {
                         stored_mark
                     },
                     lower,
-                    assistants_above_floor,
+                    calls_above_floor,
                     costly: test_clock::step() > Duration::ZERO,
                     compacted: false,
                     front: self.front(),
@@ -1683,7 +1804,7 @@ mod oracle {
             let bound = history
                 + 3 * ceil(max - mark, WINDOW)
                 + 2 * ceil(changed, page)
-                + ceil(sweep.assistants_above_floor, page);
+                + ceil(sweep.calls_above_floor, page);
             self.stats.marked_sweeps += 1;
             self.stats.max_marked_sweep_drains = self.stats.max_marked_sweep_drains.max(drains);
             self.stats.max_history_part = self
@@ -1693,8 +1814,8 @@ mod oracle {
             if drains > bound {
                 self.fail(&format!(
                     "(c) a sweep from mark {mark} took {drains} drains, over its bound {bound} \
-                     (max rowid {max}, {changed} changed rows, {} assistant rows above the floor)",
-                    sweep.assistants_above_floor
+                     (max rowid {max}, {changed} changed rows, {} calls above the floor)",
+                    sweep.calls_above_floor
                 ));
             }
         }
@@ -1730,9 +1851,7 @@ mod oracle {
                 if self.late_rows {
                     // The scheduler reads the fast lane and drains maintenance
                     // on different ticks; a call can finish in between.
-                    let now = self.now;
-                    let id = self.insert("assistant", now, &payload(now - 1_000, Some(now)));
-                    self.finish(id, now - 1_000, false);
+                    self.insert_finished(self.now - 1_000);
                 }
                 if self.streaming || crossing {
                     if let Some(previous) = self.stream_open.take() {
@@ -1752,6 +1871,7 @@ mod oracle {
                             id,
                             created_at,
                             without_tokens: false,
+                            compaction: false,
                         });
                     }
                 }
@@ -1846,12 +1966,16 @@ mod oracle {
             total.continued_drains += stats.continued_drains;
             total.slept += stats.slept;
             total.tail_checks += stats.tail_checks;
+            total.ran_compactions += stats.ran_compactions;
+            total.billed_compactions += stats.billed_compactions;
         }
         eprintln!("OpenCode 2 oracle, {lane:?} lane: {count} seeds passed, {total:?}");
         // Without long intervals this test would prove nothing about them.
         assert!(count < 5 || total.drains_in_long_intervals > 0, "{total:?}");
         assert!(count < 5 || total.continued_drains > 0, "{total:?}");
         assert!(count < 5 || total.slept > 0, "{total:?}");
+        assert!(count < 7 || total.ran_compactions > 0, "{total:?}");
+        assert!(count < 7 || total.billed_compactions > 0, "{total:?}");
     }
 }
 

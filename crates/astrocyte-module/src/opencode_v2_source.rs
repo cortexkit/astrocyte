@@ -5367,4 +5367,5 @@ pub(crate) mod tests {
 
     include!("opencode_v2_source_tests.rs");
     include!("refresher/opencode_v2_oracle_tests.rs");
+    include!("opencode_v2_compaction_tests.rs");
 }

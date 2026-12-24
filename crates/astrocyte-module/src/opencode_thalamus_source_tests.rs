@@ -1323,3 +1323,63 @@ fn declared_stores_report_unread_history_only_while_they_can_read_on() {
     f.tick(T0 + 1);
     assert!(f.source.has_unread_history());
 }
+
+/// THALAMUS reports the compactions of a store it declares in its payer
+/// records, and they are recorded from there. Their rows are neither recorded
+/// nor waited for here, whichever way they are read.
+#[test]
+fn a_declared_store_leaves_its_compactions_to_the_payer_records() {
+    let compaction = |status: &str| {
+        let mut data = json!({"status": status, "reason": "auto", "summary": "",
+            "time": {"created": CREATED}});
+        if status != "running" {
+            data["tokens"] = json!({"input":3,"output":5,"reasoning":2,"cache":{"read":7,"write":11}});
+        }
+        if status == "completed" {
+            data["model"] = json!({"providerID":"anthropic","id":"claude-sonnet-4"});
+        }
+        data
+    };
+    for shared in [false, true] {
+        let mut f = Fixture::new();
+        let database = if shared {
+            f.shared_path().join("opencode.db")
+        } else {
+            f.database(ONE)
+        };
+        let write = |id: &str, status: &str, updated| {
+            insert(&database, Layout::V2, id, "compaction", updated, &compaction(status));
+        };
+        insert(&database, Layout::V2, "reply", "assistant", CREATED, &payload(Layout::V2, true));
+        write("running", "running", T0);
+        write("completed", "completed", T0);
+        write("failed", "failed", T0);
+        f.declare(vec![if shared {
+            f.shared_entry(vec![Fixture::shared_session("session", false)])
+        } else {
+            f.entry(ONE, false)
+        }]);
+        f.tick(T0);
+        f.tick(T0 + 1);
+        assert_eq!(f.refs(), ["reply"], "shared: {shared}");
+        assert_eq!(f.source.single_v2_probe().unwrap().open, 0);
+        assert_eq!(f.runtime(), Some((Some(T0 + 1), false)), "nothing is in flight");
+
+        // One ends and one arrives between two passes, then a new reader starts.
+        rewrite(
+            &database,
+            Layout::V2,
+            "running",
+            "compaction",
+            T0 + 2,
+            &compaction("completed"),
+        );
+        write("later", "completed", T0 + 2);
+        f.tick(T0 + 3);
+        f.restart();
+        f.tick(T0 + 4);
+        f.tick(T0 + 5);
+        assert_eq!(f.refs(), ["reply"], "shared: {shared}");
+        assert_eq!(f.degraded(), None);
+    }
+}

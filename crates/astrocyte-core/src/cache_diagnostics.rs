@@ -2839,16 +2839,16 @@ mod tests {
         );
     }
 
-    const PAYER_CHAT: &str = "chat";
+    const CHAT: &str = "chat";
 
-    /// An Antigravity chat of 24 main requests with every kind of verdict.
-    fn payer_chat_steps() -> Vec<Step> {
+    /// A chat of 24 steps with every kind of verdict.
+    fn chat_steps(harness: &'static str) -> Vec<Step> {
         varied_steps(24)
             .into_iter()
             .zip(0_u64..)
             .map(|(counts, index)| {
                 let at = 1_000 + i64::try_from(index).unwrap() * 100;
-                step(ANTIGRAVITY, PAYER_CHAT, index, Some(at), counts)
+                step(harness, CHAT, index, Some(at), counts)
             })
             .collect()
     }
@@ -2856,7 +2856,7 @@ mod tests {
     /// What `usage.cache.steps`, `usage.cache.sessions`, the feed's session
     /// visit and an announced step serve for the chat, without the cursors,
     /// which count the store's other calls too.
-    fn payer_chat_reads(conn: &Connection) -> Vec<serde_json::Value> {
+    fn chat_reads(harness: &str, conn: &Connection) -> Vec<serde_json::Value> {
         let uncursored = |steps: Vec<CacheStep>| {
             let mut steps = serde_json::to_value(steps).unwrap();
             for step in steps.as_array_mut().unwrap() {
@@ -2866,7 +2866,7 @@ mod tests {
         };
         let mut reads = Vec::new();
         for limit in [1, 3, 10, 200] {
-            let reply = steps_from_store(conn, &query(ANTIGRAVITY, PAYER_CHAT, limit, None));
+            let reply = steps_from_store(conn, &query(harness, CHAT, limit, None));
             let reply = reply.unwrap();
             assert_eq!(reply.undated_steps, 0);
             reads.push(serde_json::json!([reply.earlier_steps]));
@@ -2874,7 +2874,7 @@ mod tests {
         }
         for since in [0, 1_950, 3_250] {
             let mut steps = Vec::new();
-            visit_session_steps_since(conn, ANTIGRAVITY, PAYER_CHAT, since, |step| {
+            visit_session_steps_since(conn, harness, CHAT, since, |step| {
                 steps.push(step);
                 Ok(())
             })
@@ -2884,7 +2884,7 @@ mod tests {
                 conn,
                 CacheSessionsRequest {
                     since_ms: Some(since),
-                    harness: Some(ANTIGRAVITY.into()),
+                    harness: Some(harness.into()),
                     limit: None,
                 },
                 since,
@@ -2908,7 +2908,7 @@ mod tests {
             context_limit: None,
             request_body_len: None,
         };
-        let live = unrecorded_step(conn, ANTIGRAVITY, PAYER_CHAT, announced, &[]).unwrap();
+        let live = unrecorded_step(conn, harness, CHAT, announced, &[]).unwrap();
         reads.push(uncursored(vec![live]));
         reads
     }
@@ -2921,9 +2921,9 @@ mod tests {
     #[test]
     fn antigravity_steps_do_not_depend_on_the_producers_other_calls() {
         let mut alone = conn();
-        record(&mut alone, &payer_chat_steps());
-        let expected = payer_chat_reads(&alone);
-        let verdicts = steps_from_store(&alone, &query(ANTIGRAVITY, PAYER_CHAT, 200, None))
+        record(&mut alone, &chat_steps(ANTIGRAVITY));
+        let expected = chat_reads(ANTIGRAVITY, &alone);
+        let verdicts = steps_from_store(&alone, &query(ANTIGRAVITY, CHAT, 200, None))
             .unwrap()
             .steps
             .iter()
@@ -2933,7 +2933,7 @@ mod tests {
 
         let mut mixed = conn();
         let mut steps = Vec::new();
-        for (index, step) in (0_u64..).zip(payer_chat_steps()) {
+        for (index, step) in (0_u64..).zip(chat_steps(ANTIGRAVITY)) {
             let at = step.at.unwrap();
             // Around every step: before it, at its very time, and after it.
             for (harness, kind, at) in [
@@ -2943,13 +2943,13 @@ mod tests {
                 ("claude-code", "title", at + 50),
             ] {
                 let small = counts(Some(40), Some(if index % 2 == 0 { 0 } else { 300 }), None);
-                steps.push(payer_call(harness, kind, PAYER_CHAT, index, at, small));
+                steps.push(payer_call(harness, kind, CHAT, index, at, small));
             }
             steps.push(step);
             // The other harness's own chat under the same session id.
             steps.push(self::step(
                 "pi",
-                PAYER_CHAT,
+                CHAT,
                 index,
                 Some(at),
                 counts(Some(1), Some(70_000), None),
@@ -2964,7 +2964,7 @@ mod tests {
             ));
         }
         record(&mut mixed, &steps);
-        assert_eq!(payer_chat_reads(&mixed), expected);
+        assert_eq!(chat_reads(ANTIGRAVITY, &mixed), expected);
 
         // The unfiltered reads name each session once, under its harness.
         let sessions = active_sessions(&mixed, 0, None, 10).unwrap();
@@ -2972,7 +2972,7 @@ mod tests {
             .iter()
             .map(|(harness, session, _)| (harness.as_str(), session.as_str()))
             .collect::<Vec<_>>();
-        assert_eq!(named, [(ANTIGRAVITY, PAYER_CHAT), ("pi", PAYER_CHAT)]);
+        assert_eq!(named, [(ANTIGRAVITY, CHAT), ("pi", CHAT)]);
         let recorded = steps_recorded_after(&mixed, 0).unwrap();
         assert_eq!(recorded.len(), 48);
         let keys = (1..=last_event_key(&mixed).unwrap()).collect::<Vec<_>>();
@@ -2984,6 +2984,91 @@ mod tests {
         assert_eq!(changed_sessions(&mixed, 0, i64::MAX, &[]).unwrap().len(), 2);
     }
 
+    /// The call OpenCode asked for a summary of `session` with.
+    fn compaction(session: &'static str, index: u64, at: i64, counts: StepCounts) -> Step {
+        Step {
+            step_ref: crate::opencode_compaction::reference(&format!("{session}:c{index}")),
+            ..step(OPENCODE, session, index, Some(at), counts)
+        }
+    }
+
+    /// OpenCode's compactions are recorded in the chat's session, but every read
+    /// of the chat is what it is without them, whatever cache they read.
+    #[test]
+    fn opencode_steps_do_not_depend_on_the_chats_compactions() {
+        let mut alone = conn();
+        record(&mut alone, &chat_steps(OPENCODE));
+        let expected = chat_reads(OPENCODE, &alone);
+
+        let mut mixed = conn();
+        let mut steps = Vec::new();
+        for (index, step) in (0_u64..).zip(chat_steps(OPENCODE)) {
+            let at = step.at.unwrap();
+            for (place, at) in (0..).zip([at - 50, at, at + 50]) {
+                let read =
+                    [None, Some(0), Some(300)][usize::try_from((index + place) % 3).unwrap()];
+                let small = counts(Some(40), read, None);
+                steps.push(compaction(CHAT, index * 3 + place, at, small));
+            }
+            steps.push(step);
+            // Nothing else ever happened in this chat.
+            steps.push(compaction(
+                "summary-only",
+                index,
+                at,
+                counts(Some(9), Some(9), None),
+            ));
+        }
+        record(&mut mixed, &steps);
+        assert_eq!(chat_reads(OPENCODE, &mixed), expected);
+
+        let sessions = active_sessions(&mixed, 0, None, 10).unwrap();
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].1, CHAT);
+        let recorded = steps_recorded_after(&mixed, 0).unwrap();
+        assert_eq!(recorded.len(), 24);
+        let keys = (1..=last_event_key(&mixed).unwrap()).collect::<Vec<_>>();
+        assert_eq!(steps_by_key(&mixed, &keys).unwrap(), recorded);
+        for (after, keys) in [(0, &[][..]), (i64::MAX, &keys[..])] {
+            let changed = changed_sessions(&mixed, after, i64::MAX, keys).unwrap();
+            assert_eq!(changed.len(), 1);
+            assert_eq!(changed[0].session, CHAT);
+        }
+        for harness in [OPENCODE, ANTIGRAVITY] {
+            assert!(!session_reads_cache(&mixed, harness, "summary-only").unwrap());
+        }
+    }
+
+    /// A chat's reads seek its own entries, and pass over a compaction by its
+    /// key.
+    #[test]
+    fn opencode_reads_seek_the_chats_own_entries() {
+        let mut conn = conn();
+        record(&mut conn, &chat_steps(OPENCODE));
+        for (label, sql) in session_statements(&OPENCODE_SQL) {
+            let plan = plan(&conn, sql);
+            for table in ["e", "v", "r", "c", "s"] {
+                assert!(!plan.contains(&format!("SCAN {table}")), "{label}: {plan}");
+            }
+            for line in plan.lines() {
+                if line.starts_with("SEARCH e ") || line.starts_with("SEARCH v ") {
+                    assert!(
+                        line.contains("usage_event_session_time") || line.contains("PRIMARY KEY"),
+                        "{label}: {plan}"
+                    );
+                }
+            }
+        }
+        for sql in [OPENCODE_SQL.baseline, OPENCODE_SQL.prompted_baseline] {
+            let plan = plan(&conn, sql);
+            assert!(
+                plan.contains("SEARCH r USING PRIMARY KEY (session_id=? AND occurred_at_ms<?)"),
+                "{plan}"
+            );
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+    }
+
     /// Antigravity's calls are few among the many its producer records for
     /// other harnesses. No read may go through that producer's history, and a
     /// chat's reads cost the same however long that history is.
@@ -2991,7 +3076,7 @@ mod tests {
     fn antigravity_reads_never_walk_the_producers_history() {
         let store = |others: u64| {
             let mut conn = conn();
-            record(&mut conn, &payer_chat_steps());
+            record(&mut conn, &chat_steps(ANTIGRAVITY));
             let calls = (0..others)
                 .map(|index| {
                     let at = 1_000 + i64::try_from(index).unwrap();
@@ -3027,7 +3112,7 @@ mod tests {
                 let mut statement = conn.prepare(sql).unwrap();
                 let count = statement.parameter_count();
                 let values = [
-                    rusqlite::types::Value::Text(PAYER_CHAT.into()),
+                    rusqlite::types::Value::Text(CHAT.into()),
                     rusqlite::types::Value::Text(ANTIGRAVITY.into()),
                     // The dated step is read by its cursor: the chat's first.
                     rusqlite::types::Value::Integer(if label == "dated step" { 1 } else { 2_000 }),
@@ -3258,9 +3343,11 @@ mod tests {
         ];
         for sql in [
             PRODUCER_SQL,
+            OPENCODE_SQL,
             PAYER_SQL,
             ATTEMPT_SQL,
             PRODUCER_WALK_SQL,
+            OPENCODE_WALK_SQL,
             PAYER_WALK_SQL,
             ATTEMPT_WALK_SQL,
         ] {
@@ -3562,6 +3649,9 @@ mod tests {
                     }
                     (ANTIGRAVITY, Some(at)) if index % 4 == 1 => {
                         payer_call("pi", "keep_warm", session, index, at, counts)
+                    }
+                    (OPENCODE, Some(at)) if index.is_multiple_of(8) => {
+                        compaction(session, index, at, counts)
                     }
                     // A payer record always has a time.
                     (ANTIGRAVITY, None) => {

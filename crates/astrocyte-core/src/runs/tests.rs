@@ -166,6 +166,79 @@ fn overflowing_run() -> Connection {
     conn
 }
 
+/// OpenCode's own summary of a chat is spending of the session, so its tokens
+/// and cost count and it is listed. It is no step of the chat and no reply.
+#[test]
+fn a_compaction_adds_cost_to_its_session_but_no_step() {
+    let mut conn = conn();
+    let compaction = crate::opencode_compaction::reference("msg_summary");
+    for (at, reference, input, model) in [
+        (1, "msg_reply", 10, "model"),
+        (2, compaction.as_str(), 500, "model"),
+        // The only call of its hour, and it names no model.
+        (HOUR_MS + 1, "compaction:msg_failed", 700, ""),
+    ] {
+        let request = serde_json::from_value(json!({
+            "producer":"opencode","producer_ref":reference,
+            "session":"chat","occurred_at_ms":at,
+            "provider":(!model.is_empty()).then_some("provider"),
+            "model":(!model.is_empty()).then_some(model),
+            "charge_basis":"metered_api","measurements":[
+                {"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":input,"quantity_exponent":0}
+            ]
+        }))
+        .unwrap();
+        ingest::record_event(&mut conn, &request, 1).unwrap();
+    }
+    for built in [false, true] {
+        if built {
+            fill(&mut conn);
+        }
+        let result = list(
+            &conn,
+            &ListRequest {
+                from_ms: 0,
+                to_ms: 2 * HOUR_MS,
+                harness: None,
+                limit: None,
+                after: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.totals.steps, 1);
+        assert_eq!(result.totals.tokens.input, Some(1_210));
+        let row = &result.rows[0];
+        assert_eq!((row.steps, row.last_at_ms), (1, HOUR_MS + 1));
+        assert_eq!(row.cost.pending_measurements, 3);
+        let models = row
+            .models
+            .iter()
+            .map(|model| (model.model.as_deref(), model.steps, model.tokens.input))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            models,
+            [(None, 0, Some(700)), (Some("model"), 1, Some(510))]
+        );
+
+        let request = DetailRequest {
+            key: row.key.clone(),
+            limit: None,
+            after: None,
+        };
+        let detail = detail(&conn, &request).unwrap();
+        assert_eq!(detail.totals.tokens.input, Some(1_210));
+        let refs = detail.items.iter().map(|item| item.step_ref.as_deref());
+        assert_eq!(
+            refs.collect::<Vec<_>>(),
+            [
+                Some("msg_reply"),
+                Some("compaction:msg_summary"),
+                Some("compaction:msg_failed")
+            ]
+        );
+    }
+}
+
 #[test]
 fn runs_observed_only_readings_are_unpriced_not_pending_or_free() {
     let mut c = conn();

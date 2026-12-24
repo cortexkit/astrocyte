@@ -199,6 +199,37 @@ fn every_source_of_single_requests_is_charged_at_the_tier() {
     }
 }
 
+/// OpenCode's own summary of a chat is priced like a reply of the same model:
+/// at the rate of the mode in its name, and in the tier of its prompt.
+#[test]
+fn an_opencode_compaction_is_priced_like_a_reply() {
+    let compaction = crate::opencode_compaction::reference("msg_summary");
+    let mut conn = conn();
+    let mut rows = |model, facts: fn() -> BTreeMap<String, Value>, input| {
+        ["msg_reply", compaction.as_str()].map(|reference| {
+            let measurements = vec![measurement("input", Some(input))];
+            let reference = format!("{reference}-{}", input);
+            let call = tier_call("opencode", &reference, model, None, measurements);
+            let event_id = price_tier_call(&mut conn, &call, reply_for(ASTRA, facts()));
+            window_rows(&conn, &event_id)
+        })
+    };
+    let [reply, summary] = rows(ASTRA, astra, ASTRA_THRESHOLD + 1);
+    assert_eq!(reply[0].4.as_deref(), Some("rate.input.above_context.272000"));
+    assert_eq!(summary, reply);
+
+    fn with_fast() -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("rate.input".into(), rate(3_000_000_000)),
+            ("rate.input.mode.fast".into(), rate(7_000_000_000)),
+        ])
+    }
+    let fast = format!("{}-fast", ASTRA.1);
+    let [reply, summary] = rows((ASTRA.0, &fast), with_fast, 1_000);
+    assert_eq!(reply, [priced_row("input", 7_000_000, "rate.input.mode.fast")]);
+    assert_eq!(summary, reply);
+}
+
 #[test]
 fn an_unknown_prompt_on_a_tiered_model_stays_refused() {
     let mut call = astra_call("opencode", ASTRA_THRESHOLD);
