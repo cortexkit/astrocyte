@@ -32,6 +32,7 @@ impl<'de> Deserialize<'de> for ShareWindow {
         struct Wire {
             quota_provider: String,
             account: Option<String>,
+            person: Option<String>,
             credential: Option<String>,
             pool: String,
             window_minutes: Option<i64>,
@@ -45,6 +46,7 @@ impl<'de> Deserialize<'de> for ShareWindow {
             window: Window {
                 quota_provider: wire.quota_provider,
                 account: wire.account,
+                person: wire.person,
                 credential: wire.credential,
                 pool: wire.pool,
                 window_minutes: wire.window_minutes,
@@ -60,6 +62,10 @@ impl<'de> Deserialize<'de> for ShareWindow {
 pub struct Window {
     pub quota_provider: String,
     pub account: Option<String>,
+    /// Set only for one person's series in an account that several people
+    /// share. A computer with an older version never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     pub credential: Option<String>,
     pub pool: String,
     pub window_minutes: Option<i64>,
@@ -86,6 +92,7 @@ impl From<quota_history::Window> for Window {
         Self {
             quota_provider: window.quota_provider,
             account: window.account,
+            person: window.person,
             credential: window.credential,
             pool: window.pool,
             window_minutes: window.window_minutes,
@@ -111,7 +118,14 @@ impl From<quota_history::Window> for Window {
     }
 }
 
-type SeriesKey<'a> = (&'a str, bool, Option<&'a str>, Option<&'a str>, &'a str);
+type SeriesKey<'a> = (
+    &'a str,
+    bool,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+    &'a str,
+);
 
 impl Window {
     fn key(&self) -> SeriesKey<'_> {
@@ -121,6 +135,7 @@ impl Window {
             &self.quota_provider,
             self.account.is_none(),
             self.account.as_deref(),
+            self.person.as_deref(),
             self.credential.as_deref(),
             &self.pool,
         )
@@ -202,6 +217,7 @@ mod tests {
             window: Window {
                 quota_provider: "quota-provider".into(),
                 account: account.map(str::to_owned),
+                person: None,
                 credential: Some(credential.into()),
                 pool: "weekly".into(),
                 window_minutes: Some(10_080),
@@ -346,6 +362,61 @@ mod tests {
         assert_eq!(
             wire["windows"][1]["buckets"][0]["used_percent_max"],
             json!(20.0)
+        );
+    }
+
+    #[test]
+    fn each_persons_series_comes_from_the_computer_with_its_newest_reading() {
+        let person = |person: Option<&str>, accepted, percent| {
+            let mut share = window(Some("workspace"), "sign-in", accepted, percent);
+            share.window.person = person.map(str::to_owned);
+            share.window.credential = None;
+            share
+        };
+        // A part travels as JSON, so the member has to survive the wire.
+        let wire = |part: QuotaPart| -> QuotaPart {
+            serde_json::from_slice(&serde_json::to_vec(&part).unwrap()).unwrap()
+        };
+        let fleet = merge([
+            (
+                "a",
+                wire(part(
+                    Some(0),
+                    90,
+                    vec![
+                        person(None, 95, 1.0),
+                        person(Some("ann"), 90, 10.0),
+                        person(Some("bob"), 40, 20.0),
+                    ],
+                )),
+            ),
+            (
+                "b",
+                wire(part(
+                    Some(0),
+                    80,
+                    vec![person(Some("ann"), 50, 30.0), person(Some("bob"), 80, 40.0)],
+                )),
+            ),
+        ]);
+        let rows: Vec<_> = fleet
+            .windows
+            .iter()
+            .map(|entry| {
+                (
+                    entry.window.person.as_deref(),
+                    entry.computer.as_str(),
+                    entry.window.buckets[0].used_percent_max,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (None, "a", 1.0),
+                (Some("ann"), "a", 10.0),
+                (Some("bob"), "b", 40.0)
+            ]
         );
     }
 }

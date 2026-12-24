@@ -399,6 +399,8 @@ pub fn map_usage_array(
 
     Ok(CapacitySnapshot {
         windows,
+        person_windows: Vec::new(),
+        people: Default::default(),
         observations,
         provider_readings,
         windowless_entries,

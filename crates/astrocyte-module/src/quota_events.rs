@@ -798,6 +798,8 @@ fn a_slow_quota_batch_does_not_make_an_attached_reader_fall_back_to_polling() {
     let exp = 600;
     let snapshot = CapacitySnapshot {
         windows: Vec::new(),
+        person_windows: Vec::new(),
+        people: Default::default(),
         observations: Vec::new(),
         provider_readings: Vec::new(),
         windowless_entries: Vec::new(),

@@ -146,3 +146,198 @@ INSERT INTO catalog_trust_state(id) VALUES(1);
 -- the person's allowance setting.
 ALTER TABLE vault_charge_basis_cache ADD COLUMN retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1));
 "#;
+
+pub(in crate::store) const V107: &str = r#"
+-- Several people can be signed in to one ChatGPT workspace, each with an
+-- allowance of their own. While quota arrives per person, readings are stored
+-- here instead of in window_sample, whose rows always mean the account as a
+-- whole. The two histories are never joined: the merged row showed whichever
+-- person's reading was newer.
+CREATE TABLE person_window_sample (
+    provider           TEXT NOT NULL CHECK(length(provider)>0),
+    account_ref        TEXT NOT NULL CHECK(length(account_ref)>0),
+    person_id          TEXT NOT NULL CHECK(length(person_id)>0),
+    api_provider       TEXT,
+    pool_key           TEXT NOT NULL,
+    fetched_at_instant INTEGER NOT NULL,
+    used_percent       REAL NOT NULL CHECK(used_percent BETWEEN 0 AND 100),
+    raw_used_percent   REAL,
+    resets_at          TEXT,
+    window_minutes     INTEGER,
+    source             TEXT,
+    model_scope        TEXT CHECK (model_scope IN ('all','subset')),
+    PRIMARY KEY(provider,account_ref,person_id,pool_key,fetched_at_instant)
+);
+-- Finds where the account's readings changed between whole and per person.
+CREATE INDEX person_window_sample_by_time
+    ON person_window_sample(provider,account_ref,pool_key,fetched_at_instant);
+CREATE TRIGGER person_window_sample_no_update BEFORE UPDATE ON person_window_sample
+BEGIN SELECT RAISE(ABORT, 'person_window_sample is append-only'); END;
+
+-- The person joins the key of the two retention tables, so two people of one
+-- account keep separate periods and cursors. SQLite can't change a primary
+-- key in place: drop everything that names the tables, then copy them.
+DROP TRIGGER window_sample_reset_period;
+DROP TRIGGER credential_window_sample_reset_period;
+DROP TRIGGER window_sample_guard_delete;
+DROP TRIGGER credential_window_sample_guard_delete;
+DROP TRIGGER quota_reset_period_no_delete;
+DROP TRIGGER quota_reset_period_guard_update;
+DROP TRIGGER quota_reset_period_insert_once;
+DROP INDEX quota_reset_period_first_fetched;
+DROP VIEW quota_reset_samples;
+
+ALTER TABLE quota_reset_period RENAME TO quota_reset_period_v106;
+CREATE TABLE quota_reset_period (
+    credential INTEGER NOT NULL CHECK(credential IN (0,1)),
+    provider TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    pool_key TEXT NOT NULL,
+    reset_ms INTEGER NOT NULL,
+    first_fetched INTEGER NOT NULL,
+    -- Empty for a whole account or a credential.
+    person_id TEXT NOT NULL DEFAULT '' CHECK(credential=0 OR person_id=''),
+    PRIMARY KEY(credential,provider,identity,person_id,pool_key,reset_ms)
+) STRICT, WITHOUT ROWID;
+INSERT INTO quota_reset_period(credential,provider,identity,pool_key,reset_ms,first_fetched)
+    SELECT credential,provider,identity,pool_key,reset_ms,first_fetched FROM quota_reset_period_v106
+    ORDER BY credential,provider,identity,pool_key,reset_ms;
+DROP TABLE quota_reset_period_v106;
+CREATE INDEX quota_reset_period_first_fetched
+    ON quota_reset_period(credential,provider,identity,person_id,pool_key,first_fetched);
+
+ALTER TABLE quota_retention_cursor RENAME TO quota_retention_cursor_v106;
+CREATE TABLE quota_retention_cursor (
+    credential INTEGER NOT NULL CHECK(credential IN (0,1)),
+    provider TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    pool_key TEXT NOT NULL,
+    thinned_before INTEGER NOT NULL,
+    person_id TEXT NOT NULL DEFAULT '' CHECK(credential=0 OR person_id=''),
+    PRIMARY KEY(credential,provider,identity,person_id,pool_key)
+) STRICT, WITHOUT ROWID;
+INSERT INTO quota_retention_cursor(credential,provider,identity,pool_key,thinned_before)
+    SELECT credential,provider,identity,pool_key,thinned_before FROM quota_retention_cursor_v106;
+DROP TABLE quota_retention_cursor_v106;
+
+-- Use the same normalization for the reader and the insert triggers.
+-- SQLite's date functions do not accept the entire RFC 3339 offset range.
+-- The empty person is cast because SQLite only passes a condition on to the
+-- three tables, and so uses their keys, when the column has one type in all.
+CREATE VIEW quota_reset_samples AS
+WITH raw(credential,provider,identity,person_id,pool_key,fetched_at_instant,reset) AS (
+    SELECT 0,provider,account_ref,CAST('' AS TEXT),pool_key,fetched_at_instant,resets_at FROM window_sample
+    UNION ALL
+    SELECT 1,provider,credential_ref,CAST('' AS TEXT),pool_key,fetched_at_instant,resets_at FROM credential_window_sample
+    UNION ALL
+    SELECT 0,provider,account_ref,person_id,pool_key,fetched_at_instant,resets_at FROM person_window_sample
+), parts AS (
+    SELECT *, CASE WHEN upper(substr(reset,-1))='Z' THEN 'Z' ELSE substr(reset,-6) END AS zone,
+        substr(reset,20,length(reset)-19-CASE WHEN upper(substr(reset,-1))='Z' THEN 1 ELSE 6 END) AS fraction,
+        substr(reset,18,2) AS second
+    FROM raw
+)
+SELECT credential,provider,identity,person_id,pool_key,fetched_at_instant,
+    CASE WHEN length(reset)>=20 AND substr(reset,1,19) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt ][0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+          AND date(substr(reset,1,10),'+0 days')=substr(reset,1,10)
+          AND substr(reset,12,2)<='23' AND substr(reset,15,2)<='59' AND second<='60'
+          AND (zone='Z' OR (length(reset)>=25 AND zone GLOB '[+-][0-9][0-9]:[0-9][0-9]' AND substr(zone,2,2)<='23' AND substr(zone,5,2)<='59'))
+          AND (fraction='' OR (substr(fraction,1,1)='.' AND length(fraction)>1 AND substr(fraction,2) NOT GLOB '*[^0-9]*'))
+         THEN unixepoch(substr(reset,1,10)||'T'||substr(reset,12,6)||min(second,'59')||'Z')*1000
+            + CASE WHEN second='60' THEN 1000 ELSE 0 END
+            + CAST(substr(substr(fraction,2)||'000',1,3) AS INTEGER)
+            - CASE WHEN zone='Z' THEN 0 ELSE
+                (CASE WHEN substr(zone,1,1)='-' THEN -1 ELSE 1 END)
+                * (CAST(substr(zone,2,2) AS INTEGER)*60 + CAST(substr(zone,5,2) AS INTEGER))*60000 END
+    END AS reset_ms
+FROM parts;
+
+CREATE TRIGGER quota_reset_period_no_delete BEFORE DELETE ON quota_reset_period
+BEGIN SELECT RAISE(ABORT,'quota_reset_period_no_delete'); END;
+CREATE TRIGGER quota_reset_period_guard_update BEFORE UPDATE ON quota_reset_period
+WHEN NEW.credential IS NOT OLD.credential OR NEW.provider IS NOT OLD.provider
+    OR NEW.identity IS NOT OLD.identity OR NEW.person_id IS NOT OLD.person_id
+    OR NEW.pool_key IS NOT OLD.pool_key
+    OR NEW.reset_ms IS NOT OLD.reset_ms OR NEW.first_fetched>OLD.first_fetched
+BEGIN SELECT RAISE(ABORT,'quota_reset_period_guard_update'); END;
+-- Insert through a view: update or insert explicitly, so a direct duplicate
+-- insert (including INSERT OR REPLACE) cannot evade the guard.
+CREATE TRIGGER quota_reset_period_insert_once BEFORE INSERT ON quota_reset_period
+WHEN EXISTS (SELECT 1 FROM quota_reset_period WHERE credential=NEW.credential
+    AND provider=NEW.provider AND identity=NEW.identity AND person_id=NEW.person_id
+    AND pool_key=NEW.pool_key AND reset_ms=NEW.reset_ms)
+BEGIN SELECT RAISE(ABORT,'quota_reset_period_insert_once'); END;
+
+CREATE TRIGGER window_sample_reset_period AFTER INSERT ON window_sample BEGIN
+    UPDATE quota_reset_period SET first_fetched=NEW.fetched_at_instant
+    WHERE credential=0 AND provider=NEW.provider AND identity=NEW.account_ref AND person_id='' AND pool_key=NEW.pool_key
+      AND reset_ms=(SELECT reset_ms FROM quota_reset_samples WHERE credential=0 AND provider=NEW.provider
+        AND identity=NEW.account_ref AND person_id='' AND pool_key=NEW.pool_key AND fetched_at_instant=NEW.fetched_at_instant)
+      AND first_fetched>NEW.fetched_at_instant;
+    INSERT INTO quota_reset_period(credential,provider,identity,person_id,pool_key,reset_ms,first_fetched)
+    SELECT s.credential,s.provider,s.identity,s.person_id,s.pool_key,s.reset_ms,s.fetched_at_instant
+    FROM quota_reset_samples s WHERE s.credential=0 AND s.provider=NEW.provider AND s.identity=NEW.account_ref AND s.person_id=''
+      AND s.pool_key=NEW.pool_key AND s.fetched_at_instant=NEW.fetched_at_instant AND s.reset_ms IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM quota_reset_period p WHERE p.credential=s.credential AND p.provider=s.provider
+        AND p.identity=s.identity AND p.person_id=s.person_id AND p.pool_key=s.pool_key AND p.reset_ms=s.reset_ms);
+END;
+CREATE TRIGGER credential_window_sample_reset_period AFTER INSERT ON credential_window_sample BEGIN
+    UPDATE quota_reset_period SET first_fetched=NEW.fetched_at_instant
+    WHERE credential=1 AND provider=NEW.provider AND identity=NEW.credential_ref AND person_id='' AND pool_key=NEW.pool_key
+      AND reset_ms=(SELECT reset_ms FROM quota_reset_samples WHERE credential=1 AND provider=NEW.provider
+        AND identity=NEW.credential_ref AND person_id='' AND pool_key=NEW.pool_key AND fetched_at_instant=NEW.fetched_at_instant)
+      AND first_fetched>NEW.fetched_at_instant;
+    INSERT INTO quota_reset_period(credential,provider,identity,person_id,pool_key,reset_ms,first_fetched)
+    SELECT s.credential,s.provider,s.identity,s.person_id,s.pool_key,s.reset_ms,s.fetched_at_instant
+    FROM quota_reset_samples s WHERE s.credential=1 AND s.provider=NEW.provider AND s.identity=NEW.credential_ref AND s.person_id=''
+      AND s.pool_key=NEW.pool_key AND s.fetched_at_instant=NEW.fetched_at_instant AND s.reset_ms IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM quota_reset_period p WHERE p.credential=s.credential AND p.provider=s.provider
+        AND p.identity=s.identity AND p.person_id=s.person_id AND p.pool_key=s.pool_key AND p.reset_ms=s.reset_ms);
+END;
+CREATE TRIGGER person_window_sample_reset_period AFTER INSERT ON person_window_sample BEGIN
+    UPDATE quota_reset_period SET first_fetched=NEW.fetched_at_instant
+    WHERE credential=0 AND provider=NEW.provider AND identity=NEW.account_ref AND person_id=NEW.person_id AND pool_key=NEW.pool_key
+      AND reset_ms=(SELECT reset_ms FROM quota_reset_samples WHERE credential=0 AND provider=NEW.provider
+        AND identity=NEW.account_ref AND person_id=NEW.person_id AND pool_key=NEW.pool_key AND fetched_at_instant=NEW.fetched_at_instant)
+      AND first_fetched>NEW.fetched_at_instant;
+    INSERT INTO quota_reset_period(credential,provider,identity,person_id,pool_key,reset_ms,first_fetched)
+    SELECT s.credential,s.provider,s.identity,s.person_id,s.pool_key,s.reset_ms,s.fetched_at_instant
+    FROM quota_reset_samples s WHERE s.credential=0 AND s.provider=NEW.provider AND s.identity=NEW.account_ref AND s.person_id=NEW.person_id
+      AND s.pool_key=NEW.pool_key AND s.fetched_at_instant=NEW.fetched_at_instant AND s.reset_ms IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM quota_reset_period p WHERE p.credential=s.credential AND p.provider=s.provider
+        AND p.identity=s.identity AND p.person_id=s.person_id AND p.pool_key=s.pool_key AND p.reset_ms=s.reset_ms);
+END;
+
+CREATE TRIGGER window_sample_guard_delete BEFORE DELETE ON window_sample
+WHEN OLD.fetched_at_instant >= (CAST(round(unixepoch('subsec')*1000) AS INTEGER)-2592000000)*1000000
+ OR EXISTS (SELECT 1 FROM quota_reset_period
+            WHERE credential=0 AND provider=OLD.provider AND identity=OLD.account_ref AND person_id=''
+              AND pool_key=OLD.pool_key AND first_fetched=OLD.fetched_at_instant)
+BEGIN SELECT RAISE(ABORT,'window_sample retention protects recent and period-first readings'); END;
+CREATE TRIGGER credential_window_sample_guard_delete BEFORE DELETE ON credential_window_sample
+WHEN OLD.fetched_at_instant >= (CAST(round(unixepoch('subsec')*1000) AS INTEGER)-2592000000)*1000000
+ OR EXISTS (SELECT 1 FROM quota_reset_period
+            WHERE credential=1 AND provider=OLD.provider AND identity=OLD.credential_ref AND person_id=''
+              AND pool_key=OLD.pool_key AND first_fetched=OLD.fetched_at_instant)
+BEGIN SELECT RAISE(ABORT,'credential_window_sample retention protects recent and period-first readings'); END;
+CREATE TRIGGER person_window_sample_guard_delete BEFORE DELETE ON person_window_sample
+WHEN OLD.fetched_at_instant >= (CAST(round(unixepoch('subsec')*1000) AS INTEGER)-2592000000)*1000000
+ OR EXISTS (SELECT 1 FROM quota_reset_period
+            WHERE credential=0 AND provider=OLD.provider AND identity=OLD.account_ref AND person_id=OLD.person_id
+              AND pool_key=OLD.pool_key AND first_fetched=OLD.fetched_at_instant)
+BEGIN SELECT RAISE(ABORT,'person_window_sample retention protects recent and period-first readings'); END;
+
+-- Sign-ins that the Credential Vault's last applied listing didn't have, and
+-- the time of the first listing without them. vault_plan_history keeps the
+-- newest row of a sign-in that was removed, so without this table a workspace
+-- that passed from one person to another would count as having two people.
+-- A copy of what the vault says, not evidence: a row goes when a listing has
+-- the sign-in again. Every sign-in starts as absent, because the store never
+-- recorded which ones were removed; the first listing sorts that out.
+CREATE TABLE vault_credential_absent (
+    credential_id TEXT PRIMARY KEY CHECK(credential_id<>''),
+    since_ms INTEGER NOT NULL CHECK(since_ms>=0)
+) STRICT, WITHOUT ROWID;
+INSERT INTO vault_credential_absent(credential_id,since_ms)
+    SELECT DISTINCT credential_id,0 FROM vault_plan_history WHERE credential_id<>'';
+"#;

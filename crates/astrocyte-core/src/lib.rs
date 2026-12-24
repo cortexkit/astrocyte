@@ -31,6 +31,7 @@ pub mod opencode_provider;
 pub mod pricing;
 pub mod quota_history;
 pub mod quota_retention;
+mod quota_series;
 pub mod rate_era;
 pub mod reconcile;
 pub mod report;

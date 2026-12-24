@@ -2313,6 +2313,8 @@ mod loop_tests {
                     stale_class: None,
                     breakdown: None,
                 }],
+                person_windows: Vec::new(),
+                people: Default::default(),
                 observations: Vec::new(),
                 provider_readings: Vec::new(),
                 windowless_entries: Vec::new(),

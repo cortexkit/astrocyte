@@ -201,7 +201,7 @@ fn quota_retention_tick_cost_does_not_grow_with_thinned_history() {
     fn measure(hours: i64) -> (u64, u64) {
         let conn = store();
         let mut walk = QuotaRetention::default();
-        for kind in [SampleKind::Account, SampleKind::Credential] {
+        for kind in [SeriesKind::Account, SeriesKind::Credential] {
             let (table, identity) = kind.table_and_identity();
             conn.execute(
                 &format!("WITH RECURSIVE past(hour) AS (
@@ -213,7 +213,8 @@ fn quota_retention_tick_cost_does_not_grow_with_thinned_history() {
                 params![hours, HOUR_NS],
             ).unwrap();
             conn.execute(
-                "INSERT INTO quota_retention_cursor VALUES (?1,'claude','shared-ref','primary',0)",
+                "INSERT INTO quota_retention_cursor(credential,provider,identity,pool_key,thinned_before)
+                 VALUES (?1,'claude','shared-ref','primary',0)",
                 [kind.credential()],
             )
             .unwrap();
@@ -259,4 +260,79 @@ fn quota_retention_tick_cost_does_not_grow_with_thinned_history() {
         "crossing costs: {small:?}, {large:?}"
     );
     assert!(large.1 <= small.1 + 32, "idle costs: {small:?}, {large:?}");
+}
+
+fn insert_person(conn: &Connection, person: &str, instant: i64, resets_at: Option<&str>) {
+    conn.execute(
+        "INSERT INTO person_window_sample(provider,account_ref,person_id,pool_key,fetched_at_instant,used_percent,resets_at,window_minutes)
+         VALUES ('claude','shared-ref',?1,'primary',?2,42,?3,300)",
+        params![person, instant, resets_at],
+    )
+    .unwrap();
+}
+
+/// The account and two of its people hold readings at the same instants, with
+/// their period starts at different ones. Each series is thinned by its own.
+#[test]
+fn quota_retention_thins_each_person_and_keeps_their_own_period_starts() {
+    let conn = store();
+    insert(&conn, "window_sample", 1, Some(PERIOD_ONE));
+    insert(&conn, "window_sample", 2, Some(PERIOD_ONE));
+    insert(&conn, "window_sample", 9, Some(PERIOD_ONE));
+    for (person, first) in [("ann", 2), ("bob", 3)] {
+        for instant in first..=9 {
+            insert_person(&conn, person, instant, Some(PERIOD_ONE));
+        }
+        insert_person(&conn, person, HOUR_NS, Some(PERIOD_ONE));
+    }
+    let people = |conn: &Connection| -> Vec<(String, i64)> {
+        conn.prepare(
+            "SELECT person_id,fetched_at_instant FROM person_window_sample
+             ORDER BY person_id,fetched_at_instant",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_>>()
+        .unwrap()
+    };
+    // The table refuses to lose a period's first reading or a recent one.
+    let recent = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    insert_person(&conn, "carol", recent, None);
+    for guarded in [
+        "person_id='ann' AND fetched_at_instant=2",
+        "person_id='carol'",
+    ] {
+        let delete = format!("DELETE FROM person_window_sample WHERE {guarded}");
+        assert!(conn.execute(&delete, []).is_err(), "{guarded}");
+    }
+
+    let now_ns = RETENTION_NS + HOUR_NS + NS_PER_MS;
+    tick(&conn, &mut QuotaRetention::default(), now_ns);
+    assert_eq!(readings(&conn, "window_sample"), vec![1, 9]);
+    let kept: Vec<_> = people(&conn)
+        .into_iter()
+        .filter(|(person, _)| person != "carol")
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("ann".to_string(), 2),
+            ("ann".to_string(), 9),
+            ("ann".to_string(), HOUR_NS),
+            ("bob".to_string(), 3),
+            ("bob".to_string(), 9),
+            ("bob".to_string(), HOUR_NS),
+        ]
+    );
+    let cursors: Vec<String> = conn
+        .prepare(
+            "SELECT person_id FROM quota_retention_cursor WHERE credential=0 ORDER BY person_id",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_>>()
+        .unwrap();
+    assert_eq!(cursors, ["", "ann", "bob"]);
 }

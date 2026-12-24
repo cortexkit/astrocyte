@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::fleet_quota::{QuotaPart, ShareWindow};
 use crate::multiplier::clean::{reset_tolerance_ms, RESET_TOLERANCE_MS};
+use crate::quota_series::{SeriesKind, SeriesLogin};
 use serde::{Deserialize, Serialize};
 
 const HOUR_MS: i64 = 3_600_000;
@@ -36,6 +37,10 @@ pub struct QuotaHistory {
 pub struct Window {
     pub quota_provider: String,
     pub account: Option<String>,
+    /// The person whose allowance this is, only while the quota source reports
+    /// several people for the account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     pub credential: Option<String>,
     pub pool: String,
     /// The duration recorded on the last sample in the selected range.
@@ -169,27 +174,17 @@ fn read_history(
     let end = clamp_instant(to - 1);
     let mut report = HistoryRead::default();
     let mut newest = None;
-    for credential in [false, true] {
-        let (table, field) = sample_table(credential);
-        let mut next_pool = conn.prepare_cached(&next_series_sql(credential, NextSeries::Pool))?;
-        let mut next_identity =
-            conn.prepare_cached(&next_series_sql(credential, NextSeries::Identity))?;
-        let mut next_provider =
-            conn.prepare_cached(&next_series_sql(credential, NextSeries::Provider))?;
-        let mut first = conn.prepare_cached(&first_sample_sql(credential))?;
-        let mut current = conn.query_row(
-            &format!("SELECT provider,{field},pool_key FROM {table} ORDER BY provider,{field},pool_key LIMIT 1"),
-            [],
-            series_key,
-        ).optional()?;
-        while let Some((provider, identity, pool)) = current {
+    for kind in SeriesKind::ALL {
+        let mut current = first_series(conn, kind)?;
+        while let Some(series) = current {
             if request
                 .quota_providers
                 .as_ref()
-                .is_none_or(|allowed| allowed.contains(&provider))
+                .is_none_or(|allowed| allowed.contains(&series.provider))
             {
-                let earliest: i64 =
-                    first.query_row(params![provider, identity, pool], |row| row.get(0))?;
+                let earliest: i64 = conn
+                    .prepare_cached(&first_sample_sql(kind))?
+                    .query_row(series.key(), |row| row.get(0))?;
                 let earliest_ms = earliest.div_euclid(NANOS_PER_MS);
                 report.earliest_sample_ms = Some(
                     report
@@ -197,38 +192,15 @@ fn read_history(
                         .map_or(earliest_ms, |old| old.min(earliest_ms)),
                 );
                 if with_data_through {
-                    newest = newest.max(newest_accepted(
-                        conn,
-                        credential,
-                        (&provider, &identity, &pool),
-                        newest,
-                    )?);
+                    newest = newest.max(newest_accepted(conn, &series, newest)?);
                 }
                 if intersects {
-                    if let Some(window) = read_window(
-                        conn,
-                        credential,
-                        &provider,
-                        &identity,
-                        &pool,
-                        (start, end),
-                        grain_ms,
-                    )? {
+                    if let Some(window) = read_window(conn, &series, (start, end), grain_ms)? {
                         report.windows.push(window);
                     }
                 }
             }
-            current = next_pool
-                .query_row(params![provider, identity, pool], series_key)
-                .optional()?;
-            if current.is_none() {
-                current = next_identity
-                    .query_row(params![provider, identity], series_key)
-                    .optional()?;
-            }
-            if current.is_none() {
-                current = next_provider.query_row([provider], series_key).optional()?;
-            }
+            current = next_series(conn, &series)?;
         }
     }
     report.data_through_ms = newest.map(|ns| ns.div_euclid(NANOS_PER_MS));
@@ -237,6 +209,7 @@ fn read_history(
             &a.quota_provider,
             a.account.is_none(),
             &a.account,
+            &a.person,
             &a.credential,
             &a.pool,
         )
@@ -244,6 +217,7 @@ fn read_history(
                 &b.quota_provider,
                 b.account.is_none(),
                 &b.account,
+                &b.person,
                 &b.credential,
                 &b.pool,
             ))
@@ -256,92 +230,236 @@ fn clamp_instant(value: i128) -> i64 {
         .expect("clamped instant fits i64")
 }
 
-fn sample_table(credential: bool) -> (&'static str, &'static str) {
-    if credential {
-        ("credential_window_sample", "credential_ref")
-    } else {
-        ("window_sample", "account_ref")
+/// One recorded counter: a login's readings of one pool.
+struct Series {
+    provider: String,
+    login: SeriesLogin,
+    pool: String,
+}
+
+impl Series {
+    fn kind(&self) -> SeriesKind {
+        self.login.kind
+    }
+
+    /// The first four parameters of every statement over one series.
+    fn key(&self) -> [&dyn rusqlite::ToSql; 4] {
+        [
+            &self.provider,
+            &self.login.identity,
+            &self.pool,
+            &self.login.person,
+        ]
+    }
+
+    /// The nearest reading of the same account and pool in the other form: per
+    /// person for a whole account, of the whole account for a person. Between
+    /// two readings of this series it means that the series was interrupted.
+    /// What lies on both sides are separate stretches: the whole account's
+    /// counter was a mix of people, or one person's.
+    fn other_form(
+        &self,
+        conn: &Connection,
+        after: Option<i64>,
+        before: Option<i64>,
+    ) -> rusqlite::Result<Option<i64>> {
+        let table = match self.kind() {
+            SeriesKind::Account => "person_window_sample",
+            SeriesKind::Person => "window_sample",
+            SeriesKind::Credential => return Ok(None),
+        };
+        let (bound, order, at) = match (after, before) {
+            (Some(at), _) => (">", "ASC", at),
+            (None, Some(at)) => ("<", "DESC", at),
+            (None, None) => ("<=", "DESC", i64::MAX),
+        };
+        conn.prepare_cached(&format!(
+            "SELECT fetched_at_instant FROM {table}
+             WHERE provider=?1 AND account_ref=?2 AND pool_key=?3 AND fetched_at_instant{bound}?4
+             ORDER BY fetched_at_instant {order} LIMIT 1"
+        ))?
+        .query_row(
+            params![self.provider, self.login.identity, self.pool, at],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
+    /// Where the stretch that is current at the end of the search begins, if
+    /// this series has readings of an earlier stretch. Without one, the
+    /// recorded reset periods describe the only stretch and can be used as is.
+    fn stretch_start(
+        &self,
+        conn: &Connection,
+        before: Option<i64>,
+    ) -> rusqlite::Result<Option<i64>> {
+        let Some(interrupted) = self.other_form(conn, None, before)? else {
+            return Ok(None);
+        };
+        let first: i64 = conn
+            .prepare_cached(&first_sample_sql(self.kind()))?
+            .query_row(self.key(), |row| row.get(0))?;
+        Ok((first < interrupted).then_some(interrupted))
     }
 }
 
-fn series_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, String)> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+fn series_row(kind: SeriesKind) -> impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Series> {
+    move |row| {
+        Ok(Series {
+            provider: row.get(0)?,
+            login: SeriesLogin {
+                kind,
+                identity: row.get(1)?,
+                person: row.get(2)?,
+            },
+            pool: row.get(3)?,
+        })
+    }
 }
 
 enum NextSeries {
     Pool,
+    Person,
     Identity,
     Provider,
+}
+
+fn first_series(conn: &Connection, kind: SeriesKind) -> rusqlite::Result<Option<Series>> {
+    let (table, field) = kind.table_and_identity();
+    let (person, key) = (kind.person(), kind.key_columns());
+    conn.query_row(
+        &format!("SELECT provider,{field},{person},pool_key FROM {table} ORDER BY {key} LIMIT 1"),
+        [],
+        series_row(kind),
+    )
+    .optional()
+}
+
+fn next_series(conn: &Connection, series: &Series) -> rusqlite::Result<Option<Series>> {
+    let kind = series.kind();
+    let (provider, login) = (&series.provider, &series.login);
+    let seek = |next: NextSeries, params: &[&dyn rusqlite::ToSql]| {
+        conn.prepare_cached(&next_series_sql(kind, next))?
+            .query_row(params, series_row(kind))
+            .optional()
+    };
+    if let Some(next) = seek(NextSeries::Pool, &series.key())? {
+        return Ok(Some(next));
+    }
+    if kind == SeriesKind::Person {
+        let next = seek(
+            NextSeries::Person,
+            &[provider, &login.identity, &login.person],
+        )?;
+        if next.is_some() {
+            return Ok(next);
+        }
+    }
+    if let Some(next) = seek(NextSeries::Identity, &[provider, &login.identity])? {
+        return Ok(Some(next));
+    }
+    seek(NextSeries::Provider, &[provider])
 }
 
 // DISTINCT and a tuple comparison can step through every reading of an equal
 // key prefix. Seek each key component separately so the index skips the whole
 // previous series, including its oldest and newest readings.
-fn next_series_sql(credential: bool, next: NextSeries) -> String {
-    let (table, field) = sample_table(credential);
+fn next_series_sql(kind: SeriesKind, next: NextSeries) -> String {
+    let (table, field) = kind.table_and_identity();
+    let (person, key) = (kind.person(), kind.key_columns());
     let predicate = match next {
-        NextSeries::Pool => format!("provider=?1 AND {field}=?2 AND pool_key>?3"),
+        NextSeries::Pool => {
+            format!("provider=?1 AND {field}=?2 AND pool_key>?3 AND {person}=?4")
+        }
+        NextSeries::Person => format!("provider=?1 AND {field}=?2 AND {person}>?3"),
         NextSeries::Identity => format!("provider=?1 AND {field}>?2"),
         NextSeries::Provider => "provider>?1".into(),
     };
     format!(
-        "SELECT provider,{field},pool_key FROM {table}
+        "SELECT provider,{field},{person},pool_key FROM {table}
              WHERE {predicate}
-             ORDER BY provider,{field},pool_key LIMIT 1"
+             ORDER BY {key} LIMIT 1"
     )
 }
 
-fn first_sample_sql(credential: bool) -> String {
-    let (table, field) = sample_table(credential);
+/// Selects one series: every statement binds `Series::key` first.
+fn series_predicate(kind: SeriesKind) -> String {
+    let (_, field) = kind.table_and_identity();
+    format!(
+        "provider=?1 AND {field}=?2 AND pool_key=?3 AND {}=?4",
+        kind.person()
+    )
+}
+
+fn first_sample_sql(kind: SeriesKind) -> String {
+    let (table, _) = kind.table_and_identity();
     format!(
         "SELECT fetched_at_instant FROM {table}
-             WHERE provider=?1 AND {field}=?2 AND pool_key=?3
-             ORDER BY fetched_at_instant LIMIT 1"
+             WHERE {}
+             ORDER BY fetched_at_instant LIMIT 1",
+        series_predicate(kind)
     )
 }
 
-fn predecessor_sql(credential: bool) -> String {
-    let (table, field) = sample_table(credential);
+fn predecessor_sql(kind: SeriesKind) -> String {
+    let (table, _) = kind.table_and_identity();
     format!(
         "SELECT COALESCE(raw_used_percent,used_percent) FROM {table}
-             WHERE provider=?1 AND {field}=?2 AND pool_key=?3 AND fetched_at_instant<?4
-             ORDER BY fetched_at_instant DESC LIMIT 1"
+             WHERE {} AND fetched_at_instant<?5
+             ORDER BY fetched_at_instant DESC LIMIT 1",
+        series_predicate(kind)
     )
 }
 
-fn samples_sql(credential: bool) -> String {
-    let (table, field) = sample_table(credential);
-    let reset = reset_lookup_sql(credential);
+fn samples_sql(kind: SeriesKind) -> String {
+    let (table, _) = kind.table_and_identity();
     format!(
-        "SELECT fetched_at_instant,COALESCE(raw_used_percent,used_percent),window_minutes,{reset}
-         FROM {table} s WHERE provider=?1 AND {field}=?2 AND pool_key=?3
-         AND fetched_at_instant BETWEEN ?4 AND ?5 ORDER BY fetched_at_instant"
+        "SELECT fetched_at_instant,COALESCE(raw_used_percent,used_percent),window_minutes,{}
+         FROM {table} s WHERE {}
+         AND fetched_at_instant BETWEEN ?5 AND ?6 ORDER BY fetched_at_instant",
+        reset_lookup_sql(kind),
+        series_predicate(kind)
     )
 }
 
-fn reset_lookup_sql(credential: bool) -> String {
-    let (_, field) = sample_table(credential);
+fn reset_lookup_sql(kind: SeriesKind) -> String {
+    let (_, field) = kind.table_and_identity();
     format!(
         "(SELECT r.reset_ms FROM quota_reset_samples r WHERE r.credential={}
-        AND r.provider=s.provider AND r.identity=s.{field} AND r.pool_key=s.pool_key
+        AND r.provider=s.provider AND r.identity=s.{field} AND r.person_id={} AND r.pool_key=s.pool_key
         AND r.fetched_at_instant=s.fetched_at_instant)",
-        i64::from(credential)
+        i64::from(kind.credential()),
+        if kind == SeriesKind::Person {
+            "s.person_id"
+        } else {
+            "''"
+        }
     )
 }
 
+/// The newest allowance period seen at `at`, among those first seen at `since`
+/// or later.
 fn reset_period_at(
     conn: &Connection,
-    credential: bool,
-    (provider, identity, pool): (&str, &str, &str),
-    at: i64,
+    series: &Series,
+    (since, at): (i64, i64),
 ) -> rusqlite::Result<Option<(i64, i64)>> {
     conn.prepare_cached(
         "SELECT reset_ms,first_fetched FROM quota_reset_period
-         WHERE credential=?1 AND provider=?2 AND identity=?3 AND pool_key=?4 AND first_fetched<=?5
+         WHERE provider=?1 AND identity=?2 AND pool_key=?3 AND person_id=?4 AND credential=?5
+           AND first_fetched BETWEEN ?6 AND ?7
          ORDER BY reset_ms DESC LIMIT 1",
     )?
     .query_row(
-        params![i64::from(credential), provider, identity, pool, at],
+        params![
+            series.provider,
+            series.login.identity,
+            series.pool,
+            series.login.person,
+            series.kind().credential(),
+            since,
+            at
+        ],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
@@ -355,21 +473,24 @@ fn accepted(horizon: Option<i64>, reset: Option<i64>, minutes: Option<i64>) -> b
 
 fn newest_accepted(
     conn: &Connection,
-    credential: bool,
-    key @ (provider, identity, pool): (&str, &str, &str),
+    series: &Series,
     newest: Option<i64>,
 ) -> rusqlite::Result<Option<i64>> {
-    let (table, field) = sample_table(credential);
-    let reset = reset_lookup_sql(credential);
+    let kind = series.kind();
+    let (table, _) = kind.table_and_identity();
+    let reset = reset_lookup_sql(kind);
+    let since = series.stretch_start(conn, None)?.unwrap_or(i64::MIN);
     let mut statement = conn.prepare_cached(&format!(
         "SELECT fetched_at_instant,window_minutes,{reset} FROM {table} s
-         WHERE provider=?1 AND {field}=?2 AND pool_key=?3 AND fetched_at_instant>=?4
-         ORDER BY fetched_at_instant DESC"
+         WHERE {} AND fetched_at_instant>=?5
+         ORDER BY fetched_at_instant DESC",
+        series_predicate(kind)
     ))?;
     let mut rows = statement.query(params![
-        provider,
-        identity,
-        pool,
+        series.provider,
+        series.login.identity,
+        series.pool,
+        series.login.person,
         newest.unwrap_or(i64::MIN)
     ])?;
     // Scan backward until a reading belongs to the current allowance period.
@@ -383,7 +504,7 @@ fn newest_accepted(
             return Ok(Some(at));
         }
         if period.is_none_or(|(_, first)| at < first) {
-            period = reset_period_at(conn, credential, key, at)?;
+            period = reset_period_at(conn, series, (since, at))?;
         }
         if accepted(period.map(|(reset, _)| reset), reset, row.get(1)?) {
             return Ok(Some(at));
@@ -394,28 +515,31 @@ fn newest_accepted(
 
 fn previous_accepted(
     conn: &Connection,
-    credential: bool,
-    key: (&str, &str, &str),
+    series: &Series,
     start: i64,
     period: Option<(i64, i64)>,
 ) -> rusqlite::Result<Option<f64>> {
-    let (provider, identity, pool) = key;
+    let kind = series.kind();
+    let [provider, identity, pool, person] = series.key();
     let Some((horizon, first)) = period else {
         return conn
-            .prepare_cached(&predecessor_sql(credential))?
-            .query_row(params![provider, identity, pool, start], |row| row.get(0))
+            .prepare_cached(&predecessor_sql(kind))?
+            .query_row(params![provider, identity, pool, person, start], |row| {
+                row.get(0)
+            })
             .optional();
     };
     // Seek on the raw time index first. Ordering the UNION view itself would
     // sort every sample of the period before returning the first predecessor.
-    let (table, field) = sample_table(credential);
-    let reset = reset_lookup_sql(credential);
+    let (table, _) = kind.table_and_identity();
+    let reset = reset_lookup_sql(kind);
     let mut statement = conn.prepare_cached(&format!(
         "SELECT COALESCE(raw_used_percent,used_percent),window_minutes,{reset} FROM {table} s
-         WHERE provider=?1 AND {field}=?2 AND pool_key=?3
-           AND fetched_at_instant<?4 AND fetched_at_instant>=?5 ORDER BY fetched_at_instant DESC"
+         WHERE {}
+           AND fetched_at_instant<?5 AND fetched_at_instant>=?6 ORDER BY fetched_at_instant DESC",
+        series_predicate(kind)
     ))?;
-    let mut rows = statement.query(params![provider, identity, pool, start, first])?;
+    let mut rows = statement.query(params![provider, identity, pool, person, start, first])?;
     while let Some(row) = rows.next()? {
         let minutes: Option<i64> = row.get(1)?;
         let reset: Option<i64> = row.get(2)?;
@@ -428,29 +552,40 @@ fn previous_accepted(
 
 fn read_window(
     conn: &Connection,
-    credential: bool,
-    provider: &str,
-    identity: &str,
-    pool: &str,
+    series: &Series,
     (start, end): (i64, i64),
     grain_ms: i64,
 ) -> rusqlite::Result<Option<(Window, i64)>> {
-    let period = if let Some(before) = start.checked_sub(1) {
-        reset_period_at(conn, credential, (provider, identity, pool), before)?
-    } else {
-        None
-    };
-    let mut previous =
-        previous_accepted(conn, credential, (provider, identity, pool), start, period)?;
     // The latest reset time seen so far: the current allowance period's end.
-    let mut horizon = period.map(|(reset, _)| reset);
-    let mut statement = conn.prepare_cached(&samples_sql(credential))?;
-    let mut rows = statement.query(params![provider, identity, pool, start, end])?;
+    let mut horizon = None;
+    let mut previous = None;
+    // A series with an earlier stretch reads its current one from the
+    // beginning: a recorded period doesn't say in which stretch it was seen.
+    let from = match series.stretch_start(conn, Some(start))? {
+        Some(stretch) => stretch,
+        None => {
+            if let Some(before) = start.checked_sub(1) {
+                let period = reset_period_at(conn, series, (i64::MIN, before))?;
+                previous = previous_accepted(conn, series, start, period)?;
+                horizon = period.map(|(reset, _)| reset);
+            }
+            start
+        }
+    };
+    let mut interrupted_at = series.other_form(conn, Some(from), None)?;
+    let mut statement = conn.prepare_cached(&samples_sql(series.kind()))?;
+    let [provider, identity, pool, person] = series.key();
+    let mut rows = statement.query(params![provider, identity, pool, person, from, end])?;
+    let of = |kinds: &[SeriesKind], value: &String| {
+        kinds.contains(&series.kind()).then(|| value.clone())
+    };
+    let login = &series.login;
     let mut window = Window {
-        quota_provider: provider.into(),
-        account: (!credential).then(|| identity.into()),
-        credential: credential.then(|| identity.into()),
-        pool: pool.into(),
+        quota_provider: series.provider.clone(),
+        account: of(&[SeriesKind::Account, SeriesKind::Person], &login.identity),
+        person: of(&[SeriesKind::Person], &login.person),
+        credential: of(&[SeriesKind::Credential], &login.identity),
+        pool: series.pool.clone(),
         window_minutes: None,
         buckets: Vec::new(),
         resets: Vec::new(),
@@ -464,11 +599,21 @@ fn read_window(
         let minutes: Option<i64> = row.get(2)?;
         let reset = row.get(3)?;
         let tolerance = minutes.map_or(RESET_TOLERANCE_MS, reset_tolerance_ms);
+        if interrupted_at.is_some_and(|other| other < at_ns) {
+            horizon = None;
+            previous = None;
+            interrupted_at = series.other_form(conn, Some(at_ns), None)?;
+        }
         // A reading whose reset time is older than the current period's is a
         // provider's cached answer from the previous allowance. The subscription
         // multiplier skips it, and so does this history, so it can't draw a
         // spike back to the old period's usage.
         if !accepted(horizon, reset, minutes) {
+            continue;
+        }
+        if at_ns < start {
+            horizon = horizon.max(reset);
+            previous = Some(used);
             continue;
         }
         last_accepted_ms = Some(at_ms);
@@ -504,9 +649,7 @@ fn read_window(
                 }
             }
         }
-        if let Some(reset) = reset {
-            horizon = Some(horizon.map_or(reset, |latest| latest.max(reset)));
-        }
+        horizon = horizon.max(reset);
         previous = Some(used);
     }
     Ok(last_accepted_ms.map(|last| (window, last)))
@@ -529,6 +672,14 @@ mod tests {
             conn.execute_batch(migration.statements).unwrap();
         }
         conn
+    }
+
+    fn kind(credential: bool) -> SeriesKind {
+        if credential {
+            SeriesKind::Credential
+        } else {
+            SeriesKind::Account
+        }
     }
 
     fn sample(
@@ -668,7 +819,7 @@ mod tests {
             conn.execute_batch(migration.statements).unwrap();
         }
         for credential in [false, true] {
-            let (table, field) = sample_table(credential);
+            let (table, field) = kind(credential).table_and_identity();
             conn.execute_batch(&format!("WITH RECURSIVE n(i) AS (SELECT 200 UNION ALL SELECT i+1 FROM n WHERE i<10199)
                 INSERT INTO {table}(provider,{field},pool_key,fetched_at_instant,used_percent,resets_at,window_minutes)
                 SELECT 'claude','account','primary', i*{NANOS_PER_MS},80,'1970-01-02T23:59:00.0009+23:59',300 FROM n")).unwrap();
@@ -685,6 +836,13 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(count, 2);
+        // The reader needs the current schema, which keeps these periods.
+        for migration in crate::store::MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version > 63)
+        {
+            conn.execute_batch(migration.statements).unwrap();
+        }
         for credential in [false, true] {
             sample(
                 &conn,
@@ -725,8 +883,15 @@ mod tests {
             assert_eq!(
                 previous_accepted(
                     &conn,
-                    credential,
-                    ("claude", "account", "primary"),
+                    &Series {
+                        provider: "claude".into(),
+                        login: SeriesLogin {
+                            kind: kind(credential),
+                            identity: "account".into(),
+                            person: String::new(),
+                        },
+                        pool: "primary".into(),
+                    },
                     150 * NANOS_PER_MS,
                     Some(lookup())
                 )
@@ -1058,15 +1223,15 @@ mod tests {
     fn quota_history_primary_key_seeks_cover_range_predecessor_earliest_and_series() {
         let conn = conn();
         for credential in [false, true] {
-            let (table, field) = sample_table(credential);
+            let (table, field) = kind(credential).table_and_identity();
             let index = format!("sqlite_autoindex_{table}_1");
             for (sql, expected) in [
-                (samples_sql(credential), format!("SEARCH s USING INDEX {index} (provider=? AND {field}=? AND pool_key=? AND fetched_at_instant>? AND fetched_at_instant<?)")),
-                (predecessor_sql(credential), format!("SEARCH {table} USING INDEX {index} (provider=? AND {field}=? AND pool_key=? AND fetched_at_instant<?)")),
-                (first_sample_sql(credential), format!("SEARCH {table} USING COVERING INDEX {index} (provider=? AND {field}=? AND pool_key=?)")),
-                (next_series_sql(credential, NextSeries::Pool), format!("SEARCH {table} USING COVERING INDEX {index} (provider=? AND {field}=? AND pool_key>?)")),
-                (next_series_sql(credential, NextSeries::Identity), format!("SEARCH {table} USING COVERING INDEX {index} (provider=? AND {field}>?)")),
-                (next_series_sql(credential, NextSeries::Provider), format!("SEARCH {table} USING COVERING INDEX {index} (provider>?)")),
+                (samples_sql(kind(credential)), format!("SEARCH s USING INDEX {index} (provider=? AND {field}=? AND pool_key=? AND fetched_at_instant>? AND fetched_at_instant<?)")),
+                (predecessor_sql(kind(credential)), format!("SEARCH {table} USING INDEX {index} (provider=? AND {field}=? AND pool_key=? AND fetched_at_instant<?)")),
+                (first_sample_sql(kind(credential)), format!("SEARCH {table} USING COVERING INDEX {index} (provider=? AND {field}=? AND pool_key=?)")),
+                (next_series_sql(kind(credential), NextSeries::Pool), format!("SEARCH {table} USING COVERING INDEX {index} (provider=? AND {field}=? AND pool_key>?)")),
+                (next_series_sql(kind(credential), NextSeries::Identity), format!("SEARCH {table} USING COVERING INDEX {index} (provider=? AND {field}>?)")),
+                (next_series_sql(kind(credential), NextSeries::Provider), format!("SEARCH {table} USING COVERING INDEX {index} (provider>?)")),
             ] {
                 let plan = query_plan(&conn, &sql);
                 assert!(plan.contains(&expected), "{expected} missing from:\n{plan}");
@@ -1249,6 +1414,7 @@ mod tests {
             report.windows.push(Window {
                 quota_provider: provider,
                 account: (!credential).then(|| identity.clone()),
+                person: None,
                 credential: credential.then_some(identity),
                 pool,
                 window_minutes: accepted.last().and_then(|sample| sample.minutes),
@@ -1270,7 +1436,7 @@ mod tests {
     fn quota_history_indexed_reader_equals_full_scan_for_every_member_and_filter() {
         let conn = conn();
         for credential in [false, true] {
-            let (table, field) = sample_table(credential);
+            let (table, field) = kind(credential).table_and_identity();
             for provider in ["claude", "codex"] {
                 for identity in ["account-a", "account-b"] {
                     for (pool, minutes) in [
@@ -1319,5 +1485,149 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn person_sample(
+        conn: &Connection,
+        person: &str,
+        at_ms: i64,
+        used: f64,
+        resets_at: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO person_window_sample(provider,account_ref,person_id,pool_key,fetched_at_instant,used_percent,window_minutes,resets_at)
+             VALUES('claude','workspace',?1,'primary',?2,?3,300,?4)",
+            params![person, at_ms * NANOS_PER_MS, used, resets_at],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn each_person_of_an_account_has_a_series_of_their_own() {
+        let conn = conn();
+        for (person, used) in [("ann", 10.0), ("bob", 60.0)] {
+            person_sample(&conn, person, 0, used, PERIOD_TWO);
+            person_sample(&conn, person, HOUR_MS / 2, used + 5.0, PERIOD_TWO);
+        }
+        sample(&conn, false, "zebra", 0, 1.0, None, PERIOD_TWO);
+        let request = request(0, HOUR_MS, "hour");
+        let report = serde_json::to_value(quota_history(&conn, &request).unwrap()).unwrap();
+        let rows: Vec<_> = report["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|window| {
+                json!([
+                    window["account"],
+                    window.get("person"),
+                    window["buckets"][0]["used_percent_max"],
+                    window["buckets"][0]["samples"],
+                    window["resets"]
+                ])
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                json!(["workspace", "ann", 15.0, 2, []]),
+                json!(["workspace", "bob", 65.0, 2, []]),
+                json!(["zebra", null, 1.0, 1, []]),
+            ]
+        );
+        // Only a window of a person carries the member.
+        assert!(report["windows"][2].get("person").is_none());
+        let part = quota_part(&conn, &request).unwrap();
+        assert_eq!(part.windows[1].window.person.as_deref(), Some("bob"));
+        assert_eq!(part.data_through_ms, Some(HOUR_MS / 2));
+    }
+
+    /// The workspace is read as a whole, then per person, then as a whole
+    /// again. The whole account's counter jumps from one person's value and
+    /// period to another's in between, which is no reset of either.
+    #[test]
+    fn stretches_around_a_split_are_not_joined_and_invent_no_reset() {
+        let conn = conn();
+        sample(&conn, false, "workspace", 0, 80.0, None, PERIOD_THREE);
+        sample(
+            &conn,
+            false,
+            "workspace",
+            HOUR_MS / 4,
+            82.0,
+            None,
+            PERIOD_THREE,
+        );
+        person_sample(&conn, "ann", HOUR_MS, 83.0, PERIOD_THREE);
+        person_sample(&conn, "bob", HOUR_MS, 10.0, PERIOD_TWO);
+        person_sample(&conn, "bob", 2 * HOUR_MS, 12.0, PERIOD_TWO);
+        // Bob's period ends before the one the whole account showed last, so
+        // its readings look like an old cached answer to a joined series.
+        sample(
+            &conn,
+            false,
+            "workspace",
+            3 * HOUR_MS,
+            20.0,
+            None,
+            PERIOD_TWO,
+        );
+        sample(
+            &conn,
+            false,
+            "workspace",
+            4 * HOUR_MS,
+            22.0,
+            None,
+            PERIOD_TWO,
+        );
+        person_sample(&conn, "bob", 5 * HOUR_MS, 1.0, PERIOD_THREE);
+
+        let read = |from, to| {
+            quota_history(&conn, &request(from, to, "hour"))
+                .unwrap()
+                .windows
+        };
+        let buckets = |window: &Window| -> Vec<_> {
+            window
+                .buckets
+                .iter()
+                .map(|bucket| (bucket.start_ms / HOUR_MS, bucket.used_percent_max))
+                .collect()
+        };
+        let all = read(0, 6 * HOUR_MS);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].person, None);
+        assert_eq!(buckets(&all[0]), [(0, 82.0), (3, 20.0), (4, 22.0)]);
+        assert_eq!(buckets(&all[1]), [(1, 83.0)]);
+        assert_eq!(buckets(&all[2]), [(1, 10.0), (2, 12.0), (5, 1.0)]);
+        for window in &all {
+            assert_eq!(window.resets, [], "{:?}", window.person);
+        }
+        // The same when the range starts inside the later stretch.
+        let later = read(4 * HOUR_MS, 5 * HOUR_MS);
+        assert_eq!(later.len(), 1);
+        assert_eq!(buckets(&later[0]), [(4, 22.0)]);
+        assert_eq!(later[0].resets, []);
+        assert_eq!(buckets(&read(5 * HOUR_MS, 6 * HOUR_MS)[0]), [(5, 1.0)]);
+        let part = quota_part(&conn, &request(0, 5 * HOUR_MS, "hour")).unwrap();
+        assert_eq!(part.data_through_ms, Some(5 * HOUR_MS));
+    }
+
+    #[test]
+    fn a_real_reset_of_one_person_is_still_reported() {
+        let conn = conn();
+        sample(&conn, false, "workspace", -2, 95.0, None, PERIOD_THREE);
+        person_sample(&conn, "ann", -1, 90.0, PERIOD_ONE);
+        person_sample(&conn, "ann", HOUR_MS / 2, 3.0, PERIOD_TWO);
+        let report = quota_history(&conn, &request(0, HOUR_MS, "hour")).unwrap();
+        assert_eq!(report.windows.len(), 1);
+        assert_eq!(
+            report.windows[0].resets,
+            [Reset {
+                at_ms: HOUR_MS / 2,
+                from_percent: 90.0,
+                to_percent: 3.0
+            }]
+        );
     }
 }

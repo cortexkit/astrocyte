@@ -1,4 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, Result, Transaction};
+
+use crate::quota_series::{SeriesKind, SeriesLogin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -9,7 +11,7 @@ const TICK_BUDGET: Duration = Duration::from_millis(50);
 const MAX_BATCHES: usize = 64;
 const MAX_ROWS: i64 = 256;
 
-/// Walks the account streams and then the credential streams, at most once per tick.
+/// Walks the streams of each kind in turn, at most once per tick.
 #[derive(Default)]
 pub struct QuotaRetention {
     position: Position,
@@ -18,8 +20,8 @@ pub struct QuotaRetention {
 #[derive(Default)]
 enum Position {
     #[default]
-    FirstAccount,
-    FirstCredential,
+    Start,
+    First(SeriesKind),
     After(Stream),
     InStream {
         stream: Stream,
@@ -81,40 +83,39 @@ impl QuotaRetention {
             .checked_mul(HOUR_NS)
         else {
             return Ok(Batch {
-                next: Position::FirstAccount,
+                next: Position::Start,
                 complete: true,
             });
         };
 
         let (kind, after) = match &self.position {
             Position::InStream { stream, from } => return thin(tx, stream.clone(), *from, cutoff),
-            Position::FirstAccount => (SampleKind::Account, None),
-            Position::FirstCredential => (SampleKind::Credential, None),
-            Position::After(stream) => (stream.kind, Some(stream)),
+            Position::Start => (SeriesKind::Account, None),
+            Position::First(kind) => (*kind, None),
+            Position::After(stream) => (stream.login.kind, Some(stream)),
         };
         let Some(stream) = next_stream(tx, kind, after)? else {
-            return Ok(match kind {
-                SampleKind::Account => Batch {
-                    next: Position::FirstCredential,
-                    complete: false,
-                },
-                SampleKind::Credential => Batch {
-                    next: Position::FirstAccount,
-                    complete: true,
-                },
+            let next_kind = SeriesKind::ALL
+                .into_iter()
+                .skip_while(|other| *other != kind)
+                .nth(1);
+            return Ok(Batch {
+                next: next_kind.map_or(Position::Start, Position::First),
+                complete: next_kind.is_none(),
             });
         };
         let from = tx
             .prepare_cached(
                 "SELECT thinned_before FROM quota_retention_cursor
-             WHERE credential=?1 AND provider=?2 AND identity=?3 AND pool_key=?4",
+             WHERE credential=?1 AND provider=?2 AND identity=?3 AND pool_key=?4 AND person_id=?5",
             )?
             .query_row(
                 params![
                     kind.credential(),
                     stream.provider,
-                    stream.identity,
-                    stream.pool
+                    stream.login.identity,
+                    stream.pool,
+                    stream.login.person
                 ],
                 |row| row.get(0),
             )
@@ -127,64 +128,75 @@ impl QuotaRetention {
     }
 }
 
-#[derive(Clone, Copy)]
-enum SampleKind {
-    Account,
-    Credential,
-}
-
-impl SampleKind {
-    fn credential(self) -> bool {
-        matches!(self, Self::Credential)
-    }
-
-    fn table_and_identity(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Account => ("window_sample", "account_ref"),
-            Self::Credential => ("credential_window_sample", "credential_ref"),
-        }
-    }
-}
-
 #[derive(Clone)]
 struct Stream {
-    kind: SampleKind,
     provider: String,
-    identity: String,
+    login: SeriesLogin,
     pool: String,
 }
 
 fn next_stream(
     conn: &Connection,
-    kind: SampleKind,
+    kind: SeriesKind,
     after: Option<&Stream>,
 ) -> Result<Option<Stream>> {
     let (table, identity) = kind.table_and_identity();
     let read = |row: &rusqlite::Row<'_>| {
         Ok(Stream {
-            kind,
             provider: row.get(0)?,
-            identity: row.get(1)?,
-            pool: row.get(2)?,
+            login: SeriesLogin {
+                kind,
+                identity: row.get(1)?,
+                person: row.get(2)?,
+            },
+            pool: row.get(3)?,
         })
     };
-    let select = format!("SELECT provider,{identity},pool_key FROM {table}");
-    let order = format!("ORDER BY provider,{identity},pool_key,fetched_at_instant LIMIT 1");
+    let (person, key) = (kind.person(), kind.key_columns());
+    let select = format!("SELECT provider,{identity},{person},pool_key FROM {table}");
+    let order = format!("ORDER BY {key},fetched_at_instant LIMIT 1");
     match after {
         // Include the largest possible instant in the seek key so the index
         // skips all readings of the previous stream, not just its first key.
-        Some(stream) => conn.prepare_cached(&format!(
-            "{select} WHERE (provider,{identity},pool_key,fetched_at_instant) > (?1,?2,?3,?4) {order}"
-        ))?.query_row(params![stream.provider, stream.identity, stream.pool, i64::MAX], read).optional(),
-        None => conn.prepare_cached(&format!("{select} {order}"))?.query_row([], read).optional(),
+        Some(stream) => {
+            let after = if kind == SeriesKind::Person {
+                "?1,?2,?5,?3"
+            } else {
+                "?1,?2,?3"
+            };
+            conn.prepare_cached(&format!(
+                "{select} WHERE ({key},fetched_at_instant) > ({after},?4) AND ?5 IS NOT NULL {order}"
+            ))?
+            .query_row(
+                params![
+                    stream.provider,
+                    stream.login.identity,
+                    stream.pool,
+                    i64::MAX,
+                    stream.login.person
+                ],
+                read,
+            )
+            .optional()
+        }
+        None => conn
+            .prepare_cached(&format!("{select} {order}"))?
+            .query_row([], read)
+            .optional(),
     }
 }
 
 fn thin(tx: &Transaction<'_>, stream: Stream, from: i64, cutoff: i64) -> Result<Batch> {
-    let (table, identity) = stream.kind.table_and_identity();
+    let SeriesLogin {
+        kind,
+        identity,
+        person,
+    } = &stream.login;
+    let (table, column) = kind.table_and_identity();
     let range = format!(
-        "FROM {table} WHERE provider=?1 AND {identity}=?2 AND pool_key=?3
-                         AND fetched_at_instant>=?4 AND fetched_at_instant<?5"
+        "FROM {table} WHERE provider=?1 AND {column}=?2 AND {}=?6 AND pool_key=?3
+                         AND fetched_at_instant>=?4 AND fetched_at_instant<?5",
+        kind.person()
     );
     let at = |row: &rusqlite::Row<'_>| row.get::<_, i64>(0);
     let Some(first) = tx
@@ -192,7 +204,7 @@ fn thin(tx: &Transaction<'_>, stream: Stream, from: i64, cutoff: i64) -> Result<
             "SELECT fetched_at_instant {range} ORDER BY fetched_at_instant LIMIT 1"
         ))?
         .query_row(
-            params![stream.provider, stream.identity, stream.pool, from, cutoff],
+            params![stream.provider, identity, stream.pool, from, cutoff, person],
             at,
         )
         .optional()?
@@ -210,10 +222,11 @@ fn thin(tx: &Transaction<'_>, stream: Stream, from: i64, cutoff: i64) -> Result<
         .query_row(
             params![
                 stream.provider,
-                stream.identity,
+                identity,
                 stream.pool,
                 first,
-                hour_end
+                hour_end,
+                person
             ],
             at,
         )?;
@@ -224,15 +237,16 @@ fn thin(tx: &Transaction<'_>, stream: Stream, from: i64, cutoff: i64) -> Result<
         // range with many protected rows must also release the writer promptly.
         let cap = tx
             .prepare_cached(&format!(
-                "SELECT fetched_at_instant {range} ORDER BY fetched_at_instant LIMIT 1 OFFSET ?6"
+                "SELECT fetched_at_instant {range} ORDER BY fetched_at_instant LIMIT 1 OFFSET ?7"
             ))?
             .query_row(
                 params![
                     stream.provider,
-                    stream.identity,
+                    identity,
                     stream.pool,
                     first,
                     last,
+                    person,
                     MAX_ROWS - 1
                 ],
                 at,
@@ -242,26 +256,27 @@ fn thin(tx: &Transaction<'_>, stream: Stream, from: i64, cutoff: i64) -> Result<
         tx.prepare_cached(&format!(
             "DELETE {range}
              AND NOT EXISTS (SELECT 1 FROM quota_reset_period
-                             WHERE credential=?6 AND provider=?1 AND identity=?2 AND pool_key=?3
+                             WHERE credential=?7 AND provider=?1 AND identity=?2 AND quota_reset_period.person_id=?6 AND pool_key=?3
                                AND first_fetched={table}.fetched_at_instant)"
         ))?
         .execute(params![
             stream.provider,
-            stream.identity,
+            identity,
             stream.pool,
             first,
             delete_before,
-            stream.kind.credential()
+            person,
+            kind.credential()
         ])?;
         cap.map_or(hour_end, |at| at + 1)
     };
     if from_next == hour_end {
         tx.prepare_cached(
-            "INSERT INTO quota_retention_cursor(credential,provider,identity,pool_key,thinned_before)
-             VALUES (?1,?2,?3,?4,?5)
-             ON CONFLICT(credential,provider,identity,pool_key) DO UPDATE
+            "INSERT INTO quota_retention_cursor(credential,provider,identity,person_id,pool_key,thinned_before)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(credential,provider,identity,person_id,pool_key) DO UPDATE
              SET thinned_before=excluded.thinned_before",
-        )?.execute(params![stream.kind.credential(), stream.provider, stream.identity, stream.pool, hour_end])?;
+        )?.execute(params![kind.credential(), stream.provider, identity, person, stream.pool, hour_end])?;
     }
     Ok(Batch {
         next: Position::InStream {

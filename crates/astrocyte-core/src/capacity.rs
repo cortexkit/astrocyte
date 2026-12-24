@@ -12,6 +12,8 @@
 //! before they reach core, so core carries no `Option` soup and no wire
 //! spelling — the same boundary discipline `wire_map` gives the broca seam.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 
@@ -138,19 +140,45 @@ pub struct WindowlessEntry {
     pub account_ref: Option<String>,
 }
 
+/// The people that a response names for each `(provider, account)`.
+pub type AccountPeople = BTreeMap<(String, String), BTreeSet<String>>;
+
+/// One person's window in an account that the response splits by person.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersonWindow {
+    pub person_id: String,
+    pub window: CapacityWindow,
+}
+
 /// One well-formed response. The `complete_providers` set applies only to this
 /// snapshot transaction and is not persisted for use by later responses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapacitySnapshot {
+    /// Windows of whole accounts. An account with several people has none.
     pub windows: Vec<CapacityWindow>,
+    /// Windows of the people in split accounts.
+    pub person_windows: Vec<PersonWindow>,
+    /// Every person the response names. An account with two or more is split:
+    /// its readings are stored by person.
+    pub people: AccountPeople,
     pub observations: Vec<CapacityObservation>,
     pub provider_readings: Vec<CapacityProviderReading>,
     /// Serving entries without windows. They never survive window retirement,
     /// because they carry no observation, so an account that stops reporting
     /// windows loses its old ones when its provider is complete.
     pub windowless_entries: Vec<WindowlessEntry>,
-    pub complete_providers: Option<std::collections::BTreeSet<String>>,
+    pub complete_providers: Option<BTreeSet<String>>,
     pub degraded_entries: u64,
+}
+
+impl CapacitySnapshot {
+    /// Accounts whose readings this response stores by person.
+    pub fn split_accounts(&self) -> impl Iterator<Item = &(String, String)> {
+        self.people
+            .iter()
+            .filter(|(_, people)| people.len() > 1)
+            .map(|(account, _)| account)
+    }
 }
 
 /// Durable capacity runtime chronology and the cadence governing freshness.
@@ -199,6 +227,10 @@ pub fn apply_account_in_tx(
         })
         || snapshot.windows.iter().any(|reading| {
             reading.provider != provider || Some(reading.account_ref.as_str()) != account
+        })
+        || snapshot.person_windows.iter().any(|reading| {
+            reading.window.provider != provider
+                || Some(reading.window.account_ref.as_str()) != account
         })
         || snapshot
             .provider_readings
@@ -266,6 +298,15 @@ fn apply_readings_in_tx(
         }
     }
 
+    // The cache holds one row per account and pool, which can't state several
+    // people's counters. An account that is split has no rows in it.
+    for (provider, account) in snapshot.split_accounts() {
+        tx.execute(
+            "DELETE FROM capacity_window WHERE provider=?1 AND account_ref=?2",
+            params![provider, account],
+        )?;
+    }
+
     {
         let mut insert = tx.prepare(
             "INSERT INTO capacity_window
@@ -303,7 +344,7 @@ fn apply_readings_in_tx(
 
     // The refresher keeps every reading for 30 days. After that it keeps the
     // last reading of each whole UTC hour and each period's first reading, in
-    // both the account and credential histories.
+    // the account, credential and person histories.
     {
         let mut sample = tx.prepare(
             "INSERT INTO window_sample
@@ -350,6 +391,35 @@ fn apply_readings_in_tx(
         }
     }
 
+    let mut has_usable = !snapshot.windows.is_empty();
+    for PersonWindow { person_id, window } in &snapshot.person_windows {
+        let Some(instant) = fetched_at_instant(window.fetched_at.as_deref()) else {
+            continue;
+        };
+        tx.prepare_cached(
+            "INSERT INTO person_window_sample
+             (provider,account_ref,person_id,api_provider,pool_key,fetched_at_instant,
+              used_percent,raw_used_percent,resets_at,window_minutes,source,model_scope)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             ON CONFLICT(provider,account_ref,person_id,pool_key,fetched_at_instant) DO NOTHING",
+        )?
+        .execute(params![
+            window.provider,
+            window.account_ref,
+            person_id,
+            window.api_provider,
+            window.pool_key,
+            instant,
+            window.used_percent,
+            window.raw_used_percent,
+            window.resets_at,
+            window.window_minutes,
+            window.source,
+            window.model_scope.map(WindowModelScope::as_str),
+        ])?;
+        has_usable = true;
+    }
+
     if let Some(complete_providers) = snapshot
         .complete_providers
         .as_ref()
@@ -384,7 +454,6 @@ fn apply_readings_in_tx(
         }
     }
 
-    let mut has_usable = !snapshot.windows.is_empty();
     {
         let mut insert = tx.prepare(
             "INSERT INTO capacity_provider_reading
@@ -653,7 +722,6 @@ mod tests {
     }
     use super::*;
     use crate::store::{initialize_connection, MIGRATIONS};
-    use std::collections::BTreeSet;
 
     /// Applies a snapshot the way the refresher does: through
     /// `apply_snapshot_in_tx` inside one transaction that commits on success.
@@ -788,6 +856,8 @@ mod tests {
         }
         CapacitySnapshot {
             windows,
+            person_windows: Vec::new(),
+            people: Default::default(),
             observations,
             provider_readings: Vec::new(),
             windowless_entries: Vec::new(),
@@ -917,6 +987,8 @@ mod tests {
             &mut conn,
             &CapacitySnapshot {
                 windows: Vec::new(),
+                person_windows: Vec::new(),
+                people: Default::default(),
                 observations: vec![CapacityObservation {
                     provider: "codex".into(),
                     api_provider: None,
@@ -982,6 +1054,8 @@ mod tests {
             &mut conn,
             &CapacitySnapshot {
                 windows: Vec::new(),
+                person_windows: Vec::new(),
+                people: Default::default(),
                 observations: vec![degraded],
                 provider_readings: Vec::new(),
                 windowless_entries: Vec::new(),
@@ -1034,6 +1108,8 @@ mod tests {
             &mut conn,
             &CapacitySnapshot {
                 windows: Vec::new(),
+                person_windows: Vec::new(),
+                people: Default::default(),
                 observations: Vec::new(),
                 provider_readings: vec![reading],
                 windowless_entries: Vec::new(),
@@ -1047,6 +1123,8 @@ mod tests {
             &mut conn,
             &CapacitySnapshot {
                 windows: Vec::new(),
+                person_windows: Vec::new(),
+                people: Default::default(),
                 observations: Vec::new(),
                 provider_readings: Vec::new(),
                 windowless_entries: Vec::new(),
@@ -1095,6 +1173,8 @@ mod tests {
             &mut conn,
             &CapacitySnapshot {
                 windows: Vec::new(),
+                person_windows: Vec::new(),
+                people: Default::default(),
                 observations: vec![CapacityObservation {
                     provider: "codex".into(),
                     api_provider: None,
@@ -1394,6 +1474,8 @@ mod tests {
             &mut conn,
             &CapacitySnapshot {
                 windows: Vec::new(),
+                person_windows: Vec::new(),
+                people: Default::default(),
                 observations: Vec::new(),
                 provider_readings: vec![reading],
                 windowless_entries: Vec::new(),
