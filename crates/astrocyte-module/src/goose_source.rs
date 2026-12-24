@@ -322,8 +322,9 @@ impl GooseSource {
             }
             if read.has_ledger && (session.created_with_ledger || session.usage.is_empty()) {
                 // Goose writes a row for everything it spends since it has the
-                // ledger. The rest of a newer chat came in with an import, and
-                // the exported chat counts it.
+                // ledger. If a newer chat has more than its rows explain, it was
+                // imported: the rest was spent in the chat it is a copy of, and
+                // is counted there.
                 continue;
             }
             if session.has_requests {
