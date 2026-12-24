@@ -296,6 +296,8 @@ fn assert_priced_hold(
     credential: Option<&str>,
     caller_agent: Option<&str>,
 ) {
+    // The sign-in that the record names paid, whether or not the check named it.
+    let sign_in = record["credential_ref"].as_str();
     drain_usage(state, record, 1);
     assert_link(state, placement, record, credential);
     assert_stamp(state, record);
@@ -305,7 +307,7 @@ fn assert_priced_hold(
     assert_eq!(before["overall"]["day"]["priced_nanos"], 0);
     price_usage(state);
     let priced_status = status(state, USAGE_AT);
-    assert_priced_scopes(&priced_status, priced, credential, caller_agent);
+    assert_priced_scopes(&priced_status, priced, sign_in, caller_agent);
 
     drain_usage(state, record, 2);
     assert_link(state, placement, record, credential);
@@ -314,7 +316,7 @@ fn assert_priced_hold(
     assert_eq!(count(state, "priced_charge"), 1);
     assert_eq!(count(state, "pricing_pending"), 0);
     state.reconcile_budget_in_utc_for_test(USAGE_AT);
-    assert_priced_scopes(&status(state, USAGE_AT), priced, credential, caller_agent);
+    assert_priced_scopes(&status(state, USAGE_AT), priced, sign_in, caller_agent);
 }
 
 #[test]
@@ -398,7 +400,8 @@ fn colliculus_spend_limit_unmatched_usage_is_stamped_without_a_link() {
     assert_eq!(count(&state, "budget_event_link"), 0);
     assert_stamp(&state, &record);
     price_usage(&state);
-    assert_priced_scopes(&status(&state, USAGE_AT), 1_000_000, None, None);
+    let sign_in = record["credential_ref"].as_str();
+    assert_priced_scopes(&status(&state, USAGE_AT), 1_000_000, sign_in, None);
 }
 
 #[test]
@@ -414,7 +417,7 @@ fn colliculus_spend_limit_usage_without_budget_id_keeps_caller_and_pricing() {
     assert_priced_scopes(
         &status(&state, USAGE_AT),
         225_000_000,
-        None,
+        Some("invented-credential"),
         Some("invented-agent"),
     );
 }

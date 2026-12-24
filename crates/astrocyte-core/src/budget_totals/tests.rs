@@ -81,7 +81,7 @@ fn budget_reconciliation_counts_heads_by_budget_date_and_resolves_each_owner_fie
         json!({"producer":"push","producer_ref":"partial",
         "run_ref":"run","charge_basis":"metered_api","owner":{"agent_id":"stamped-agent"},
         "occurred_at_ms":NOW,
-        "auth_selection":"not-a-sign-in","account_ref":"not-an-id"}),
+        "account_ref":"not-a-sign-in"}),
         NOW,
     );
     price(&tx, &partial, 5 * DOLLAR, "USD");
@@ -152,6 +152,8 @@ fn budget_reconciliation_counts_heads_by_budget_date_and_resolves_each_owner_fie
             (Scope::Project("stamped-project".into()), amounts(0, 11)),
             (Scope::Project("link-project".into()), amounts(13, 13)),
             (Scope::SignIn("payer".into()), amounts(0, 11)),
+            // Reported without a spending check, it still counts for its key.
+            (Scope::SignIn("auth-route".into()), amounts(7, 7)),
             (Scope::SignIn("link-sign-in".into()), amounts(13, 13)),
         ])
     );
@@ -286,7 +288,7 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
     let mut all_calls = conn
         .prepare(
             "SELECT e.event_key,e.charge_basis,e.occurred_at_ms,e.recorded_at_ms,
-         l.agent_id,s.agent_id,l.project_id,s.project_id,e.resolved_credential,l.credential_id,l.request_id
+         l.agent_id,s.agent_id,l.project_id,s.project_id,e.resolved_credential,l.credential_id,l.request_id,e.auth_selection
         FROM usage_event e NOT INDEXED LEFT JOIN budget_event_link l ON e.event_key=l.event_id
         LEFT JOIN budget_event_stamp s ON e.event_key=s.event_id",
         )
@@ -332,7 +334,7 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
             Some(Scope::Overall),
             Some(Scope::Alfonso(agent)),
             Some(Scope::Project(project)),
-            text(8).or(text(9)).map(Scope::SignIn),
+            text(8).or(text(9)).or(text(11)).map(Scope::SignIn),
         ];
         for scope in scopes.into_iter().flatten() {
             let total = expected.entry(scope).or_default();

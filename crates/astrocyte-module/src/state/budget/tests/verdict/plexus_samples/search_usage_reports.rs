@@ -352,11 +352,9 @@ fn expected(
         ),
         charges,
         counted_overall_nanos: counted,
-        // Limit totals take a call's sign-in from its resolved credential or
-        // from a budget hold the call was linked to, never from
-        // `auth_selection` alone. These frames carry no budget request id and
-        // name only `auth_selection`, so no sign-in limit counts them.
-        counted_sign_in_nanos: 0,
+        // These frames carry no budget request id and name no resolved
+        // credential. The key they were sent with counts them.
+        counted_sign_in_nanos: counted,
     }
 }
 

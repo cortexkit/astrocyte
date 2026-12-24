@@ -2545,6 +2545,9 @@ reads their stores and files directly; see [harness readers](harness-readers.md)
   batches are usually reflected within about a second and in-place corrections
   within 30 seconds; failed reconciliation keeps the last published totals.
 - A crash loses budget acknowledgements made after the last successful flush.
+- A sign-in's limit counts each call by the credential that paid. When the
+  producer didn't record it, the credential that the call's spending check named
+  counts, and without a check the one the call was sent with.
 - A committed match link still counts under its stored owner and sign-in if a
   crash lost the hold itself. A later placement under that ID adopts the link
   and its priced spend reduces the new reservation.

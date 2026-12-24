@@ -12,6 +12,11 @@ use crate::budget_periods::BudgetPeriods;
 
 // Keep the date branches separate so each uses its partial index. Drive the
 // head lookups from those calls, not the charge history.
+//
+// The sign-in is the credential that paid, as the producer recorded it, else
+// the one that its spending check named, else the one the call was sent with.
+// The last covers a call that was reported without a check: it cost money on
+// that sign-in all the same.
 const HEADS_SQL: &str = "WITH metered(event_key,budget_date) AS (
     SELECT event_key,occurred_at_ms FROM usage_event INDEXED BY usage_event_budget_occurred
     WHERE charge_basis='metered_api' AND occurred_at_ms>=?1 AND occurred_at_ms<?2
@@ -21,7 +26,7 @@ const HEADS_SQL: &str = "WITH metered(event_key,budget_date) AS (
 )
 SELECT m.budget_date,c.charge_nanos,
        COALESCE(l.agent_id,s.agent_id,b.agent_id,v.agent_id),COALESCE(l.project_id,s.project_id),
-       COALESCE(e.resolved_credential,l.credential_id),
+       COALESCE(e.resolved_credential,l.credential_id,NULLIF(e.auth_selection,'')),
        e.runner,e.session,e.run_ref,e.flow_ref,b.agent_id,b.agent_run_id,b.flow_id,b.call_kind,
        e.resolved_credential,e.auth_selection
 FROM metered m
