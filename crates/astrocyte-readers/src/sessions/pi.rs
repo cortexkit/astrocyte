@@ -929,7 +929,8 @@ fn parse_pi_line(
             Some(MapOnly(operation)) => {
                 // Pi's guide has extensions write a `usage` entry for a run that
                 // has a transcript of its own, which is read by itself. So of
-                // those entries only Pi's own keep-warm requests count here.
+                // these entries only kind `cache_warm` counts: Pi's own requests
+                // that keep a provider's cache from expiring.
                 if entry.entry_type != "usage" || operation.kind.as_deref() == Some("cache_warm") {
                     if let Some(record) =
                         pi_operation(operation, state, context.dedup_namespace.unwrap_or("pi"))

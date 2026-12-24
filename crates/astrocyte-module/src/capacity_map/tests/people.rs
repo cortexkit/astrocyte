@@ -164,7 +164,8 @@ fn an_unusable_seat_of_a_shared_account_leaves_the_others_alone() {
 }
 
 /// The cached windows of the whole account were a mix of its people. They go
-/// when it is split, also when no person's reading replaces them.
+/// when the account is split into people, also when no person's reading replaces
+/// them.
 #[test]
 fn a_split_without_a_usable_reading_drops_the_accounts_cached_windows() {
     let conn = capacity_conn();
