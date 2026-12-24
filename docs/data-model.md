@@ -48,7 +48,7 @@ of one.
 | `broca_segment_recheck` | Queues already-checked segments whose attempt shares have changed. | derived queue |
 | `broca_segment_current_mismatch` | Lists the segments still differing at their most recent comparison. The original differences remain in `broca_segment_mismatch`. | derived |
 | `step_detail` | Each row records the finish reason or context window a harness reader saw for one event, for cache diagnostics. | insert only, once per event |
-| `event_requested_mode` | The non-standard mode a transcript-backed call requested. Migration 101 leaves historical calls unchanged. | insert only with a new call |
+| `event_requested_mode` | The non-standard mode of a transcript-backed call: the served one for Claude Code, otherwise the requested one. Migration 101 leaves historical calls unchanged. | insert only with a new call |
 | `step_detail_late` | Each row queues detail for a previously recorded event using an increasing ID that is not reused when the queue empties. | insert; delete completed entries in the transaction that appends to the feed and advances `step_feed_state.late_detail_high_water` |
 | `step_message` | Each row records the host's own message id for a newly recorded event, for joining live feed rows within their harness and session. Old events are not backfilled. | insert only, once per event |
 | `cache_step_sequence` | Each row maps a ledger event to a durable cache cursor. | insert |
@@ -684,7 +684,9 @@ and list value, except that requested-only `flex` and `spot` use standard rates.
 This avoids counting on a discount the provider may not have applied. Other
 non-standard modes use `rate.<role>.mode.<mode>` and remain unpriced if the
 matching rate is missing. The charge explanation still names the recorded mode
-as `requested`, not `served`. Standard calls use the base rate. A pricing act
+as `requested`, not `served`. Codex and Claude Code session files state the
+[speed of their calls](harness-readers.md#the-speed-of-codex-and-claude-code-calls),
+and the same rules price it; for Claude Code it is `served`. Standard calls use the base rate. A pricing act
 with no `occurred_at_ms` records `undated_event`. The automatic pass skips
 calls whose basis is unknown.
 A call whose model name is `<base>-<mode>` and has no catalog row is priced from

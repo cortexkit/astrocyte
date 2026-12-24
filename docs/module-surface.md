@@ -835,9 +835,11 @@ dropping a successful computer.
   `payer_coverage_counts_exceptions_once_and_reports_live_waits`,
   `thalamus_payer_coverage_is_live_on_base_and_hourly_paths`.
 - `spend.charge.explain`: `event`, `measurements`, `adjustments`,
-  `transition`. For Model Runner and Thalamus calls with a recorded non-standard
-  mode, `mode_source` is `served` when a served speed or tier was reported and
-  `requested` otherwise. The additive `mode` member names that recorded level.
+  `transition`. For Model Runner, Thalamus, Codex and Claude Code calls with a
+  recorded non-standard mode, `mode_source` is `served` when a served speed or
+  tier was reported and `requested` otherwise. A Codex call's mode is always
+  `requested` and a Claude Code call's always `served`, because that is what
+  their session files state. The additive `mode` member names that recorded level.
   For example, an unreported `flex` request shows `mode_source: "requested"`
   and `mode: "flex"` even though its charges use standard rates. If there is no
   non-standard mode, both members are omitted. A call priced from the base of
@@ -1013,10 +1015,10 @@ not placed on the timeline). Each step has these fields:
   including for steps read only from local harness files outside a runner.
   Cache history covers no Model Runner steps; their turns come from runner rows
   in the live feed.
-- `service_tier_applied`, the service level requested for the step, resolved from
-  the ledger on each read. The same rules as in section 4.2 apply.
-  `service_tier_served` is never present here, because third-party harnesses do
-  not report it.
+- `service_tier_applied`, the service level requested for the step, and
+  `service_tier_served`, the level its reply was served at, resolved from the
+  ledger on each read. The same rules as in section 4.2 apply. Only Claude Code
+  steps can have `service_tier_served`; no other harness reports it.
 - `input`, `cache_read`, `cache_write`, `output` and `reasoning`, each omitted
   when the reader did not store it. `cache_write` sums every cache lifetime
   Claude Code reports.
@@ -1290,8 +1292,11 @@ step with no durable record stays a live-only row with `source: "runner"`.
   `step_ref`, so an earlier try or a refused attempt never supplies them. If the
   provider handed one request to several models, the served level is the one stated
   for the row's provider and model, and is left out if those shares disagree. The
-  attempt's `served_speed` is not a served level. A file row's applied level is the mode recorded
-  with its call from the Thalamus payer record; file rows have no served level.
+  attempt's `served_speed` is not a served level. A file row's level is
+  the mode recorded with its call. For Codex it comes from the session file and
+  for a Thalamus host from the payer record, and it is the applied level. Claude
+  Code states the speed of the reply, so its rows have the served level and no
+  applied one. A Claude Code reply served at `standard` leaves the member out.
   Synthetic examples are in
   `crates/astrocyte-module/test-vectors/usage-steps-service-tier-v1/`.
 - On a stopped step, `estimated` lists the counters the runner estimated; it is

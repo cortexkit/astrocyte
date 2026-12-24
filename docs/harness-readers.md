@@ -978,6 +978,51 @@ still recognised. Tests:
 `an_opencode_2_call_stored_under_a_paid_account_name_is_read_again_and_forked`,
 `only_an_opencode_call_stored_under_a_paid_account_name_accepts_the_vendor`.
 
+### The speed of Codex and Claude Code calls
+
+A person can run Codex and Claude Code in Fast mode, which costs more. Both apps
+write the speed into their session files, and the call is recorded with it. A
+fast call is priced at the model's fast rates. If the model has none, the call
+stays without a price (`no_rate`); it never gets the standard price instead.
+
+- **Codex** says what was asked for. A `thread_settings_applied` record holds
+  the thread's settings, among them `service_tier`. `priority` and the older name
+  `fast` are the catalog's mode `fast`, and `flex` is `flex`. `default` and a
+  record without the member both mean standard. Any other name is kept as it is.
+  Codex writes the record near the start of a file and again when the person
+  changes a setting. It holds for every following turn until the next such
+  record; a `turn_context` doesn't end it. A turn that already has a response
+  keeps the speed it started with, as Codex itself does. Codex never records
+  which speed it got. So a Flex call is priced at standard rates, like every
+  discount that was only asked for. A settings record that can't be read is set
+  aside, and the earlier setting stays.
+- **Claude Code** says what was served: `usage.speed` of the reply, `standard`
+  or `fast`. Null or no member means that no speed was stated. The records of one
+  call can differ in it. If one of them states `fast`, the call is fast. A
+  `standard` call is recorded like a call that states no speed.
+- A Codex fork or sub-agent starts its file with a copy of its parent's history,
+  settings included. The copied settings belong to the copied calls. The fork's
+  own calls use only its own settings record, and count as standard without one.
+- The thread's setting is part of the state a reader resumes from. A file read
+  in parts, read again from the start or read from an archive gives every call
+  the same speed.
+- The speed is stored only together with a new call. Calls that were recorded
+  before the readers knew it keep their price: reading them again is an exact
+  redelivery and writes nothing.
+- In a Claude Code session that thalamus-harness hosts, the payer record and the
+  transcript describe one call. The speed the transcript states decides, also when
+  it is `standard`. If it states none, a speed in the payer record counts.
+
+Tests: `a_threads_tier_holds_for_its_turns_until_the_next_setting`,
+`an_archive_gives_the_same_modes_as_the_plain_file`,
+`a_fork_takes_neither_its_parents_mode_nor_changes_it`,
+`a_speed_stated_by_any_record_of_a_call_is_the_calls_speed`,
+`codex_calls_are_charged_at_the_speed_their_thread_was_set_to`,
+`codex_calls_recorded_without_a_mode_keep_their_price`,
+`claude_code_calls_are_charged_at_the_speed_they_were_served`,
+`claude_code_calls_recorded_without_a_mode_keep_their_price`,
+`a_hosted_calls_served_speed_decides_over_its_payers_tier`.
+
 ## Colliculus media usage
 
 The `colliculus` source is enabled by default and can be excluded through
