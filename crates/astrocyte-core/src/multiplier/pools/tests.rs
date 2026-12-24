@@ -201,6 +201,72 @@ fn nested_pools_use_raw_fable_id_and_cover_only_their_own_models() {
 }
 
 #[test]
+fn a_reading_without_a_duration_takes_the_next_later_stated_one() {
+    const MONTH: Option<i64> = Some(43_200);
+    let conn = fixture();
+    let monthly = "extra:7:monthly";
+    pair(&conn, "secondary", WEEK, ALL);
+    // The first four were stored before the intake knew the period's length.
+    for (at, minutes) in [
+        (START - 3 * DAY, None),
+        (START - 2 * DAY, None),
+        (START, None),
+        (START + DAY / 2, None),
+        (END + DAY, SHORT),
+        (END + 2 * DAY, MONTH),
+    ] {
+        sample(
+            &conn,
+            ACCOUNT,
+            (PROVIDER, monthly),
+            (at, 20),
+            (minutes, ALL),
+        );
+    }
+    let planned = |end| {
+        let readings = capture(&conn, START, end);
+        let pools = plan_pools(&readings, &[]);
+        assert_eq!(pools.len(), 1);
+        (
+            pools[0].pool_id.to_owned(),
+            pools[0].window_minutes,
+            pools[0].diagnostic,
+        )
+    };
+    // The nearest later duration is taken, not the newest or the longest.
+    assert_eq!(planned(END), ("secondary".into(), 10_080, None));
+    conn.execute(
+        "INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,used_percent,
+             window_minutes,model_scope,api_provider) VALUES (?1,?2,?3,?4,20,43200,'all',?5)",
+        params![
+            PROVIDER,
+            ACCOUNT.1,
+            monthly,
+            (START + DAY / 2 + 1) * NANOS_PER_MS,
+            CATALOG_PROVIDER
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        planned(START + DAY / 2 + 1),
+        ("monthly".into(), 43_200, None)
+    );
+    // The readings before the interval, which anchor its counters, too.
+    let captured = capture(&conn, START, START + DAY / 2 + 1);
+    let stream = captured
+        .streams
+        .iter()
+        .find(|stream| stream.pool_id == "monthly")
+        .unwrap();
+    assert_eq!(stream.readings[0].fetched_at_ms(), START - 3 * DAY);
+    assert!(stream
+        .readings
+        .iter()
+        .take_while(|reading| reading.fetched_at_ms() <= START + DAY / 2 + 1)
+        .all(|reading| reading.window_minutes == MONTH));
+}
+
+#[test]
 fn never_stated_or_conflicting_catalog_provider_does_not_choose_a_subset_list() {
     let lists = [
         list(PROVIDER, "Fable", &["claude/not-a-fallback"]),

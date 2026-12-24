@@ -18,7 +18,7 @@
 use astrocyte_core::capacity::{
     validate_preserved_reading, CapacitySnapshot, CapacityWindow, WindowModelScope,
 };
-use cortexkit_provider_usage::{model_scope, ProviderUsage, RateWindow};
+use cortexkit_provider_usage::{model_scope, window_kind, ProviderUsage, RateWindow};
 
 /// Validates and maps one response. Malformed response structure returns an error,
 /// while invalid account windows can be discarded without losing other readings.
@@ -43,6 +43,23 @@ pub fn map_usage_array(
                 Ok(value as i64)
             })
             .transpose()
+    }
+
+    /// A window's length in minutes. A provider that only names the period, such
+    /// as Kimi's monthly limit, leaves the minutes out, so the named period gives
+    /// them. A month counts as 30 days, the length that monthly limits with stated
+    /// minutes and the monthly plan prices are measured in.
+    fn window_minutes(window: &RateWindow) -> Option<i64> {
+        window
+            .window_minutes
+            .or_else(|| match window.window_kind.as_deref()? {
+                window_kind::HOURLY => Some(60),
+                window_kind::FIVE_HOUR => Some(300),
+                window_kind::DAILY => Some(1_440),
+                window_kind::WEEKLY => Some(10_080),
+                window_kind::MONTHLY => Some(43_200),
+                _ => None,
+            })
     }
 
     fn valid_window(window: &RateWindow) -> bool {
@@ -188,7 +205,7 @@ pub fn map_usage_array(
                     used_percent: window.used_percent,
                     raw_used_percent: window.raw_used_percent,
                     resets_at: window.resets_at.clone(),
-                    window_minutes: window.window_minutes,
+                    window_minutes: window_minutes(window),
                     model_scope,
                     used_count,
                     total_count,
@@ -211,7 +228,7 @@ pub fn map_usage_array(
                     used_percent: window.used_percent,
                     raw_used_percent: window.raw_used_percent,
                     resets_at: window.resets_at.clone(),
-                    window_minutes: window.window_minutes,
+                    window_minutes: window_minutes(window),
                     model_scope,
                     used_count,
                     total_count,
@@ -408,9 +425,7 @@ mod tests {
             // Absent on purpose. We neither read nor persist regeneration, so a
             // fixture that set it would imply this mapper inspects it.
             regeneration: None,
-            // Absent on purpose for the same reason: the mapper does not read the
-            // upstream's period name, and windows are keyed by provider, account
-            // and pool.
+            // Absent because this window states its minutes, which come first.
             window_kind: None,
             // Absent on the basic test helper; breakdown-specific tests provide it.
             breakdown: None,
@@ -1341,6 +1356,65 @@ mod tests {
         assert!(
             secondary_breakdown.is_some(),
             "secondary window must carry breakdown"
+        );
+    }
+
+    #[test]
+    fn a_named_period_gives_the_length_only_when_the_minutes_are_missing() {
+        let mut conn = capacity_conn();
+        let entry = |identity: (&str, &str), window: serde_json::Value| -> ProviderUsage {
+            let mut entry = serde_json::json!({
+                "provider": "provider-a", "source": "api", "fetchedAt": "2026-12-24T11:00:00Z",
+                "usage": {"extraRateWindows": [{"id": "limit", "window": window}]}
+            });
+            entry[identity.0] = identity.1.into();
+            serde_json::from_value(entry).unwrap()
+        };
+        let mut length = |identity, window| {
+            persist_entries(&mut conn, &[entry(identity, window)]);
+            let (table, field) = match identity.0 {
+                "account" => ("window_sample", "account_ref"),
+                _ => ("credential_window_sample", "credential_ref"),
+            };
+            conn.query_row(
+                &format!("SELECT window_minutes FROM {table} WHERE {field}=?1"),
+                [identity.1],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+        };
+        for (kind, minutes) in [
+            ("hourly", Some(60)),
+            ("five_hour", Some(300)),
+            ("daily", Some(1_440)),
+            ("weekly", Some(10_080)),
+            ("monthly", Some(43_200)),
+            ("a-later-kind", None),
+        ] {
+            for field in ["account", "credentialRef"] {
+                assert_eq!(
+                    length(
+                        (field, kind),
+                        serde_json::json!({"usedPercent": 8.5, "windowKind": kind})
+                    ),
+                    minutes,
+                    "{field} {kind}"
+                );
+            }
+        }
+        assert_eq!(
+            length(
+                ("account", "stated"),
+                serde_json::json!({"usedPercent": 8.5, "windowKind": "monthly", "windowMinutes": 40_320})
+            ),
+            Some(40_320)
+        );
+        assert_eq!(
+            length(
+                ("account", "neither"),
+                serde_json::json!({"usedPercent": 8.5})
+            ),
+            None
         );
     }
 

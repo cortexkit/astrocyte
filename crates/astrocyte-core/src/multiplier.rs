@@ -1774,11 +1774,16 @@ fn attach_last_eligible(conn: &Connection, latest: &mut [Value]) -> Result<(), M
     if latest.is_empty() {
         return Ok(());
     }
+    let current: BTreeSet<_> = latest
+        .iter()
+        .filter_map(report_pool_key)
+        .map(|(provider, plan, pool)| (provider.to_owned(), plan.to_owned(), pool.to_owned()))
+        .collect();
     // Preserve SQLite REALs exactly and match pool identity, not the stored
     // key spelling. Eligible legacy heads may seed the same pool's fallback.
     let mut statement = conn.prepare(&format!(
         "SELECT o.window_pool_key, o.observation_day, o.interval_end_ms,
-                o.multiplier, o.fee_multiplier
+                o.multiplier, o.fee_multiplier, o.pool_scope
          FROM multiplier_observation o
          WHERE o.quota_provider=?1 AND o.plan=?2 AND o.routing_eligible=1
            AND {UNREPLACED} AND {UNRETIRED}
@@ -1788,21 +1793,49 @@ fn attach_last_eligible(conn: &Connection, latest: &mut [Value]) -> Result<(), M
         let (provider, plan, pool) = report_pool_key(row).ok_or_else(|| {
             MultiplierError::Encode("scoped head has no plan or pool identity".into())
         })?;
+        let covers_plan = row["pool_scope"] == "all";
+        let mut eligible = None;
         let mut candidates = statement.query(params![provider, plan])?;
         while let Some(candidate) = candidates.next()? {
             let key: String = candidate.get(0)?;
-            if crate::capacity::pool_identity(&key) == Some(pool) {
-                let eligible = json!({
-                    "day": candidate.get::<_, String>(1)?,
-                    "interval_end_ms": candidate.get::<_, i64>(2)?,
-                    "multiplier": candidate.get::<_, Option<f64>>(3)?,
-                    "fee_multiplier": candidate.get::<_, Option<f64>>(4)?,
-                });
-                row.as_object_mut()
-                    .expect("observation row is an object")
-                    .insert("last_eligible".into(), eligible);
+            let Some(candidate_pool) = crate::capacity::pool_identity(&key) else {
+                continue;
+            };
+            let own = candidate_pool == pool;
+            // A provider can replace a plan's limit, for example a weekly one
+            // by a monthly one. The new limit needs days of readings before it
+            // has a value; until then the plan keeps the last good value of a
+            // limit that is gone. Both limits must cover every model, or the
+            // value would describe other usage.
+            let replaced = covers_plan
+                && eligible.is_none()
+                && candidate.get::<_, Option<String>>(5)?.as_deref() == Some("all")
+                && !current.contains(&(
+                    provider.to_owned(),
+                    plan.to_owned(),
+                    candidate_pool.to_owned(),
+                ));
+            if !own && !replaced {
+                continue;
+            }
+            let mut value = json!({
+                "day": candidate.get::<_, String>(1)?,
+                "interval_end_ms": candidate.get::<_, i64>(2)?,
+                "multiplier": candidate.get::<_, Option<f64>>(3)?,
+                "fee_multiplier": candidate.get::<_, Option<f64>>(4)?,
+            });
+            if !own {
+                value["pool_id"] = json!(candidate_pool);
+            }
+            eligible = Some(value);
+            if own {
                 break;
             }
+        }
+        if let Some(eligible) = eligible {
+            row.as_object_mut()
+                .expect("observation row is an object")
+                .insert("last_eligible".into(), eligible);
         }
     }
     Ok(())

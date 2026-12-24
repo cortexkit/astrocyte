@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::capacity::{pool_identity, WindowModelScope};
 use crate::subscription::PlanLedger;
@@ -196,11 +196,28 @@ fn capture_namespace(
     let mut lookback = tx.prepare_cached(&format!(
         "{base} AND fetched_at_instant>=?4 AND fetched_at_instant<?5 ORDER BY fetched_at_instant"
     ))?;
+    let mut next_minutes = tx.prepare_cached(&format!(
+        "SELECT window_minutes FROM {table} WHERE {predicate} AND fetched_at_instant>?4
+         AND window_minutes>0 ORDER BY fetched_at_instant LIMIT 1"
+    ))?;
     for (id, key) in keys {
         let Some(pool_id) = pool_identity(key) else {
             continue;
         };
         let mut readings = read_samples(&mut bounded, provider, id, key, (start_ns, tail_ns))?;
+        if let Some(last) = readings.last() {
+            let later = if states_minutes(last) {
+                None
+            } else {
+                next_minutes
+                    .query_row(
+                        params![provider, id, key, last.fetched_at_instant_ns],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+            };
+            fill_minutes(&mut readings, later);
+        }
         // A changed window has no single duration yet. Keep the largest
         // possible lookback and classify its interval endpoints in the planner.
         let through_closer = readings.partition_point(|r| r.fetched_at_instant_ns < end_ns);
@@ -217,6 +234,7 @@ fn capture_namespace(
             .map_or(start_ns, |r| start_ns.min(r.fetched_at_instant_ns));
         if lower_ns < older_end {
             let mut older = read_samples(&mut lookback, provider, id, key, (lower_ns, older_end))?;
+            fill_minutes(&mut older, readings.first().and_then(|r| r.window_minutes));
             older.append(&mut readings);
             readings = older;
         } else if lower_ns > older_end
@@ -244,6 +262,24 @@ fn capture_namespace(
     }
 
     Ok(())
+}
+
+fn states_minutes(reading: &PoolReading) -> bool {
+    reading.window_minutes.is_some_and(|minutes| minutes > 0)
+}
+
+/// Give each reading without a duration the next later stated one of the same
+/// counter; `later` is what follows the last reading. Readings of a provider
+/// that only named the period were stored without minutes before the intake
+/// read that name, but the pool key already identified the same limit.
+fn fill_minutes(readings: &mut [PoolReading], mut later: Option<i64>) {
+    for reading in readings.iter_mut().rev() {
+        if states_minutes(reading) {
+            later = reading.window_minutes;
+        } else if later.is_some() {
+            reading.window_minutes = later;
+        }
+    }
 }
 
 fn read_samples(

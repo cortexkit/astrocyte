@@ -863,6 +863,10 @@ dropping a successful computer.
   unsuperseded head for the same provider, plan and pool as `{day,
   interval_end_ms, multiplier, fee_multiplier}`. This value can come from
   before migration 68, but those rows never appear in `latest` themselves.
+  When a provider replaces a plan's limit, the new pool has no eligible head for
+  some days. If its `pool_scope` is `all`, `last_eligible` then holds the newest
+  eligible `all` head of a pool of the same plan that is no longer in `latest`,
+  and an additional `pool_id` names that pool.
   `series` shows unsuperseded, unretired rows with `interval_end_ms` in
   `[from_ms, to_ms)`. Historical rows appear there only for keys without pool
   observations since migration 68. Refusal: `invalid_range` (`from_ms`

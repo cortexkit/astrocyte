@@ -169,6 +169,10 @@ and pool. Only peers that state a value count, and they must agree. For a
 missing catalog provider, use the same login's first later stated provider for
 the same plan and pool. If there is none, look for unanimous providers among
 the peers' first stated readings that are both later and post-migration.
+A reading without a window length takes the next later stated length of the
+same login and pool key; a pool that never states one isn't measured. The intake
+fills the length from the period that insula names (`windowKind`) when it sends
+no minutes, with a month as 30 days.
 Stated values are never overwritten. Donor readings can be outside the
 interval; they supply metadata only, not counter readings or additional logins
 to measure. The [data model](data-model.md#quota-readings-and-multiplier-observations)

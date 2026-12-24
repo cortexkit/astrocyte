@@ -24,6 +24,10 @@ const V2_DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/test-vectors/spend-multiplier-report-v2"
 );
+const REPLACED_LIMIT_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/test-vectors/spend-multiplier-replaced-limit-v1"
+);
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 const END: i64 = 9 * DAY;
@@ -166,8 +170,17 @@ fn seed_inputs(conn: &Connection, plan: &Plan) {
 }
 
 fn seed(state: &SharedState, plan: &Plan, ends: &[i64], legacy: bool) {
+    state
+        .with_conn(|conn| {
+            seed_inputs(conn, plan);
+            Ok(())
+        })
+        .unwrap();
+    record_days(state, plan, ends, legacy);
+}
+
+fn record_days(state: &SharedState, plan: &Plan, ends: &[i64], legacy: bool) {
     state.with_conn(|conn| {
-        seed_inputs(conn, plan);
         let catalog = CatalogClient::connect(Arc::new(VectorCatalog)).unwrap();
         let models = plan.models.iter().map(|model| (plan.catalog.into(), (*model).into())).collect();
         let (identities, rates) = pools::resolve_pool_models(&catalog, &models, END).unwrap();
@@ -235,11 +248,15 @@ fn json_bytes(value: &Value) -> Vec<u8> {
 }
 
 fn pin_or_export(name: &str, bytes: &[u8], export_to: Option<&Path>) {
+    pin_or_export_in(DIR, name, bytes, export_to);
+}
+
+fn pin_or_export_in(pinned: &str, name: &str, bytes: &[u8], export_to: Option<&Path>) {
     if let Some(dir) = export_to {
         std::fs::write(dir.join(name), bytes).unwrap();
     } else {
         assert_eq!(
-            std::fs::read(format!("{DIR}/{name}")).unwrap(),
+            std::fs::read(format!("{pinned}/{name}")).unwrap(),
             bytes,
             "{name}: pinned bytes differ from the real report or publication"
         );
@@ -535,4 +552,130 @@ async fn multiplier_report_vectors_pin_real_dispatch_and_checksums() {
     )
     .unwrap();
     pin_or_export("SHA256SUMS", hashes.as_bytes(), export_to.as_deref());
+}
+
+async fn published_keys(bus: &bus_publications::tests::TestBus) -> Vec<String> {
+    use futures_util::TryStreamExt;
+    let keys = bus.multiplier.keys().await.unwrap();
+    keys.try_collect().await.unwrap()
+}
+
+/// A provider replaces a plan's weekly limit by a monthly one. The plan must
+/// never be without a value or have two limits, in the report or on the bus.
+#[tokio::test]
+async fn multiplier_replaced_limit_vectors_pin_the_report_and_the_bucket_change() {
+    let export_to = std::env::var_os("ASTROCYTE_EXPORT_REPLACED_LIMIT_VECTORS").map(PathBuf::from);
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::state::leased_test_state(&directory);
+    let plan = Plan {
+        quota_provider: "kimi",
+        catalog: "kimi-code-plan-global",
+        tier: "allegro",
+        reading_catalog: Some("kimi-code-plan-global"),
+        pools: &[PRIMARY],
+        models: &["synthetic-model"],
+    };
+    seed(&state, &plan, &[END - DAY], false);
+    let before = served(&state, 0, 1);
+    let weekly = before["result"]["latest"].as_array().unwrap();
+    assert_eq!(weekly.len(), 1);
+    assert_eq!(weekly[0]["pool_id"], "primary");
+    assert_eq!(weekly[0]["routing_eligible"], true);
+    let bus = bus_publications::tests::TestBus::start(&state).await;
+    let mut old_keys = Vec::new();
+    if let Some(bus) = &bus {
+        let attempts = bus.attempts();
+        bus_publications::publish_multiplier(&state);
+        bus.after(attempts).await;
+        old_keys = published_keys(bus).await;
+        assert_eq!(old_keys.len(), 1);
+    }
+
+    state
+        .with_conn(|conn| {
+            for hour in 0..12 {
+                conn.execute(
+                    "INSERT INTO window_sample(provider,account_ref,pool_key,fetched_at_instant,
+                         used_percent,window_minutes,resets_at,source,model_scope,api_provider)
+                     VALUES('kimi','synthetic-kimi-account','extra:12:kimi-monthly',?1,?2,43200,
+                         '1970-02-08T00:00:00Z','oauth','all','kimi-code-plan-global')",
+                    params![
+                        (END - (12 - hour) * HOUR) * 1_000_000,
+                        f64::from(i32::try_from(hour).unwrap()) / 8.0
+                    ],
+                )
+                .unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    record_days(&state, &plan, &[END], false);
+    let after = served(&state, 0, 1);
+    let latest = after["result"]["latest"].as_array().unwrap();
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0]["pool_id"], "kimi-monthly");
+    assert_eq!(latest[0]["pool_scope"], "all");
+    assert_eq!(latest[0]["window_minutes"], 43_200);
+    assert_eq!(latest[0]["routing_eligible"], false);
+    assert_eq!(
+        latest[0]["last_eligible"],
+        json!({
+            "day": weekly[0]["observation_day"],
+            "interval_end_ms": weekly[0]["interval_end_ms"],
+            "multiplier": weekly[0]["multiplier"],
+            "fee_multiplier": weekly[0]["fee_multiplier"],
+            "pool_id": "primary",
+        })
+    );
+
+    let mut vectors = BTreeMap::from([
+        ("report-before.json", json_bytes(&before)),
+        ("report-after.json", json_bytes(&after)),
+    ]);
+    if let Some(bus) = bus {
+        let attempts = bus.attempts();
+        bus_publications::publish_multiplier(&state);
+        bus.after(attempts).await;
+        let new_keys = published_keys(&bus).await;
+        assert_eq!(new_keys.len(), 1);
+        assert_ne!(new_keys, old_keys);
+        let value = bus
+            .multiplier
+            .get(&new_keys[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        assert_eq!(value, serde_json::to_vec(&latest[0]).unwrap());
+        bus.finish().await;
+        vectors.insert("kv-put.json", value);
+        vectors.insert(
+            "bus-keys.json",
+            json_bytes(&json!({"deleted": old_keys[0], "put": new_keys[0]})),
+        );
+    } else {
+        assert!(
+            export_to.is_none(),
+            "export requires nats-server for the bus vectors"
+        );
+    }
+    let complete = vectors.len() == 4;
+    let mut hashes = String::new();
+    vectors.insert(
+        "README.md",
+        std::fs::read(format!("{REPLACED_LIMIT_DIR}/README.md")).unwrap(),
+    );
+    for (name, bytes) in vectors {
+        use std::fmt::Write;
+        writeln!(hashes, "{:x}  {name}", Sha256::digest(&bytes)).unwrap();
+        pin_or_export_in(REPLACED_LIMIT_DIR, name, &bytes, export_to.as_deref());
+    }
+    if complete {
+        pin_or_export_in(
+            REPLACED_LIMIT_DIR,
+            "SHA256SUMS",
+            hashes.as_bytes(),
+            export_to.as_deref(),
+        );
+    }
 }

@@ -1019,6 +1019,84 @@ fn v2_latest_last_eligible_uses_newest_eligible_plan_head() {
 }
 
 #[test]
+fn v2_a_limit_that_replaces_another_keeps_its_last_eligible_value() {
+    let mut conn = conn();
+    let mut weekly = eligible_plan_observation(&conn);
+    weekly.window_pool_key = "primary".into();
+    weekly.pool_scope = Some(PoolScope::All);
+    weekly.multiplier = Some(11.5);
+    weekly.fee_multiplier = Some(0.75);
+    // A limit on some models says nothing about the whole plan.
+    let mut subset = weekly.clone();
+    subset.window_pool_key = "extra:5:Fable".into();
+    subset.pool_scope = Some(PoolScope::Subset);
+    subset.multiplier = Some(90.0);
+    let mut monthly = observation_days_later(&weekly, 1);
+    monthly.window_pool_key = "extra:7:monthly".into();
+    monthly.window_minutes = 43_200;
+    monthly.routing_eligible = false;
+    monthly.eligibility_reasons = vec!["insufficient_points".into()];
+    monthly.multiplier = Some(40.0);
+    let tx = conn.transaction().unwrap();
+    assert!(test_provider_day(&weekly)
+        .record(&tx, DAY, &[weekly.clone(), subset])
+        .unwrap());
+    record_one(&tx, &monthly);
+
+    let report = latest_report(&tx);
+    assert_eq!(report["latest"].as_array().unwrap().len(), 1);
+    assert_eq!(report["latest"][0]["pool_id"], "monthly");
+    assert_eq!(
+        report["latest"][0]["last_eligible"],
+        json!({
+            "day": weekly.observation_day, "interval_end_ms": DAY,
+            "multiplier": 11.5, "fee_multiplier": 0.75, "pool_id": "primary",
+        })
+    );
+
+    // A limit that still exists keeps its own value to itself.
+    let mut both = observation_days_later(&monthly, 1);
+    let mut weekly_again = observation_days_later(&weekly, 2);
+    weekly_again.routing_eligible = false;
+    weekly_again.eligibility_reasons = vec!["insufficient_points".into()];
+    assert!(test_provider_day(&both)
+        .record(&tx, 3 * DAY, &[both.clone(), weekly_again])
+        .unwrap());
+    let latest = latest_report(&tx)["latest"].as_array().unwrap().clone();
+    assert_eq!(latest.len(), 2);
+    for row in &latest {
+        match row["pool_id"].as_str().unwrap() {
+            "monthly" => assert!(row.get("last_eligible").is_none()),
+            _ => assert_eq!(row["last_eligible"]["multiplier"], 11.5),
+        }
+    }
+
+    // Once the new limit has a value of its own, only that one counts.
+    both = observation_days_later(&both, 1);
+    both.routing_eligible = true;
+    both.eligibility_reasons = vec![];
+    record_one(&tx, &both);
+    let latest = latest_report(&tx)["latest"].clone();
+    assert_eq!(latest[0]["last_eligible"]["multiplier"], 40.0);
+    assert!(latest[0]["last_eligible"].get("pool_id").is_none());
+
+    // That also holds when the other limit came back and left a newer value.
+    let mut unmeasured = observation_days_later(&both, 1);
+    unmeasured.routing_eligible = false;
+    unmeasured.eligibility_reasons = vec!["insufficient_points".into()];
+    let weekly_later = observation_days_later(&weekly, 4);
+    assert_eq!(weekly_later.observation_day, unmeasured.observation_day);
+    assert!(test_provider_day(&unmeasured)
+        .record(&tx, 5 * DAY, &[unmeasured.clone(), weekly_later])
+        .unwrap());
+    record_one(&tx, &observation_days_later(&unmeasured, 1));
+    let latest = latest_report(&tx)["latest"].clone();
+    assert_eq!(latest.as_array().unwrap().len(), 1);
+    assert_eq!(latest[0]["last_eligible"]["multiplier"], 40.0);
+    assert!(latest[0]["last_eligible"].get("pool_id").is_none());
+}
+
+#[test]
 fn v2_latest_last_eligible_describes_eligible_latest_row() {
     let mut conn = conn();
     let mut eligible = eligible_plan_observation(&conn);
