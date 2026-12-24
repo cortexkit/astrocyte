@@ -259,11 +259,11 @@ async fn bus_publications_multiplier_outage_keeps_daily_and_recompute_commits() 
     bus.server.stop();
     let before = bus.attempts();
     MultiplierStage::new(Some(fusiform.clone())).tick(&state, false, NOW);
-    bus.after(before).await;
+    bus.after_attempt(before).await;
     assert_eq!(current_day_observations(&state).len(), 1);
     let before = bus.attempts();
     recompute(&state, &fusiform, DAY, None, NOW + 1).unwrap();
-    bus.after(before).await;
+    bus.after_attempt(before).await;
     assert_eq!(current_day_observations(&state).len(), 2);
     assert!(state.crash_cause().is_none());
     bus.finish().await;

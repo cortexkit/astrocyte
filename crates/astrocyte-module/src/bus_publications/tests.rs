@@ -88,14 +88,27 @@ impl TestBus {
         self.control.attempts.load(Ordering::Acquire)
     }
 
+    /// Wait until the present state is published. On a busy computer one step
+    /// can take longer than the publisher allows it. That attempt fails, and the
+    /// publisher repeats it after 5 s, so a failed attempt doesn't end the wait.
     pub(crate) async fn after(&self, before: u64) {
+        self.reached(before, &self.control.published_generation)
+            .await;
+    }
+
+    /// Wait until the publisher has tried to publish the present state, for
+    /// tests in which that fails.
+    pub(crate) async fn after_attempt(&self, before: u64) {
+        self.reached(before, &self.control.processed_generation)
+            .await;
+    }
+
+    async fn reached(&self, before: u64, reached: &std::sync::atomic::AtomicU64) {
         let generation = self.control.desired.lock().unwrap().generation;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(crate::test_support::HANG_GUARD, async {
             loop {
                 let attempted = self.control.attempted.notified();
-                if self.attempts() > before
-                    && self.control.processed_generation.load(Ordering::Acquire) >= generation
-                {
+                if self.attempts() > before && reached.load(Ordering::Acquire) >= generation {
                     return;
                 }
                 attempted.await;
@@ -136,7 +149,7 @@ async fn bus_publications_failed_put_retries_without_another_change() {
     state
         .bus_publications()
         .multiplier(std::slice::from_ref(&latest));
-    bus.after(before).await;
+    bus.after_attempt(before).await;
     assert!(
         !bus.control.fail_next_put.load(Ordering::Relaxed),
         "test must reach the injected failed put"
@@ -455,7 +468,7 @@ async fn bus_publications_outage_never_rolls_back_steps_or_watermarks_or_health(
     let before = bus.attempts();
     record_steps_for_test(&state, "pi", &[TestStep::now("kept", "k:1")], false).unwrap();
     store_watermarks(&state, 456, false).unwrap();
-    bus.after(before).await;
+    bus.after_attempt(before).await;
     assert_eq!(state.step_feed().through(), Some(1));
     let principal = subc_protocol::Principal::Reserved {
         module_id: "thalamus-harness".into(),

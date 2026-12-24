@@ -548,7 +548,7 @@ mod bus_publications_ack_tests {
             }],
         };
         write_ack_and_publish(&state, "claude-code-thalamus", &path, &ack).unwrap();
-        bus.after(before).await;
+        bus.after_attempt(before).await;
         let file: Ack = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert!(file == ack);
         assert!(state.crash_cause().is_none());

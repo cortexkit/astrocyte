@@ -38,6 +38,9 @@ pub(crate) struct Control {
     attempted: Arc<Notify>,
     #[cfg(test)]
     processed_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The generation of the last attempt that published everything.
+    #[cfg(test)]
+    published_generation: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     fail_next_put: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -237,6 +240,10 @@ impl Control {
             {
                 self.processed_generation
                     .store(desired.generation, std::sync::atomic::Ordering::Release);
+                if !failed {
+                    self.published_generation
+                        .store(desired.generation, std::sync::atomic::Ordering::Release);
+                }
                 self.attempts
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 self.attempted.notify_one();
