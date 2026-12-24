@@ -766,6 +766,36 @@ fn ledger_regression_broca_attempt_values_fast_mode_and_own_prompt_tier() {
     assert_eq!(value("missing-fast").unvalued.measurements, 1);
 }
 
+/// A request of a Goose chat takes its own prompt tier. The total of a chat is
+/// the sum of many prompts, so it keeps the base rate.
+#[test]
+fn a_goose_request_takes_its_prompt_tier_and_a_chat_total_does_not() {
+    let mut conn = conn();
+    let segment = |units: i64| json!([{"from_ms":0,"until_ms":null,"state":"value","value":{"state":"priced","units":units,"exponent":9,"currency":"USD","unit_provenance":{"kind":"stated"}}}]);
+    let history = serde_json::from_value(json!({"source":"test","provider_id":"provider","model_id":"tier","fact_prefix":"rate.","eras":[],"served_by_key":{"rate.input":segment(1_000_000_000),"rate.input.above_context.100":segment(5_000_000_000)}})).unwrap();
+    publish(
+        &conn,
+        &fetched(history, "provider", "tier", None).unwrap(),
+        1,
+    )
+    .unwrap();
+    for (time, reference) in [(1, "chat:1785542400:7"), (2, "chat")] {
+        let request = serde_json::from_value(json!({"producer":"goose","producer_lineage":"chat","producer_ref":reference,"session":"chat","provider":"provider","model":"tier","occurred_at_ms":time,"charge_basis":"unknown","measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":101,"quantity_exponent":0}]})).unwrap();
+        ingest::record_event(&mut conn, &request, 1).unwrap();
+    }
+    for (time, nanos, untested) in [(1, 505_000, 0), (2, 101_000, 101)] {
+        let mut cells = Cells::new();
+        assert!(
+            reduce(&conn, &format!("occurred_at_ms={time}"), &mut cells)
+                .unwrap()
+                .1
+        );
+        let value = cells.values().next().unwrap();
+        assert_eq!(round_nano_num(value.numerator).unwrap(), nanos);
+        assert_eq!(value.recorded.base_rate_tier_untested_tokens, untested);
+    }
+}
+
 #[test]
 fn ledger_regression_failed_rate_reload_keeps_clean_and_dirty_list_value_equal() {
     let mut conn = conn();

@@ -805,35 +805,19 @@ pub(crate) fn record_events_in_tx(
     Ok(dispositions)
 }
 
-/// Record every request in one transaction and mark the source current.
+/// Record every request in one transaction and mark the source current, for
+/// tests that don't need set-aside evidence or progress.
 ///
 /// `stop_requested` is asked before every event; when it answers true the
 /// transaction is rolled back, so no event from this drain is left
 /// behind.
+#[cfg(test)]
 pub(crate) fn record_requests(
     state: &SharedState,
     key: &str,
     requests: &[EventRecordRequest],
     recorded_at_ms: i64,
     stop_requested: &dyn Fn() -> bool,
-) -> Result<RecordTally, SourceDrainError> {
-    record_requests_in_lane(
-        state,
-        key,
-        requests,
-        recorded_at_ms,
-        stop_requested,
-        DrainMode::Full,
-    )
-}
-
-pub(crate) fn record_requests_in_lane(
-    state: &SharedState,
-    key: &str,
-    requests: &[EventRecordRequest],
-    recorded_at_ms: i64,
-    stop_requested: &dyn Fn() -> bool,
-    mode: DrainMode,
 ) -> Result<RecordTally, SourceDrainError> {
     record_requests_and_progress(
         state,
@@ -843,7 +827,7 @@ pub(crate) fn record_requests_in_lane(
         None,
         recorded_at_ms,
         stop_requested,
-        mode,
+        DrainMode::Full,
         Coverage::Complete,
     )
 }

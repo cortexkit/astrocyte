@@ -448,9 +448,10 @@ impl RecordedChat {
             .map(|usage| Ok::<_, String>(quantities(&total_measurements(usage)?)))
             .transpose()?;
         // Earlier versions recorded the whole chat, so their total differs from
-        // the rest by the chat's requests up to then. Goose adds no request to
-        // a chat that had been quiet for a day, so none is half covered. A
-        // total whose rest can't be read may be such a one too.
+        // the rest by the chat's requests up to then. They waited until the
+        // chat had been quiet for a day, so the time of the recording clearly
+        // separates the requests in the total from later ones. If the rest
+        // can't be read, the total may be such a one, so it counts as one.
         let covered_until_ms = Self::read_total(state, session_id)?
             .filter(|total| rest.as_ref() != Some(&total.quantities))
             .map(|total| total.recorded_at_ms);
@@ -700,6 +701,10 @@ fn event_of(session_id: String) -> EventRecordRequest {
     }
 }
 
+#[cfg(test)]
+#[path = "goose_requests_tests.rs"]
+mod requests_tests;
+
 // The SQLite reconciliation fixtures keep all token counts within i64.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 #[cfg(test)]
@@ -716,15 +721,8 @@ mod tests {
     const UPDATED_MS: i64 = 1_783_781_670_000;
     const QUIET: i64 = UPDATED_MS + GOOSE_QUIET_WINDOW_MS;
 
-    const SCHEMA: &str = "CREATE TABLE sessions (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', working_dir TEXT NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        total_tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER,
-        cache_read_tokens INTEGER, cache_write_tokens INTEGER,
-        accumulated_total_tokens INTEGER, accumulated_input_tokens INTEGER,
-        accumulated_output_tokens INTEGER, accumulated_cache_read_tokens INTEGER,
-        accumulated_cache_write_tokens INTEGER, accumulated_cost REAL,
-        provider_name TEXT, model_config_json TEXT)";
+    const SCHEMA: &str =
+        include_str!("../../astrocyte-readers/tests/fixtures/goose/schema-v14.sql");
 
     fn store(dir: &Path) -> PathBuf {
         let path = dir.join("goose/sessions/sessions.db");

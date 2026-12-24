@@ -39,7 +39,7 @@ Everything works the same on macOS, Linux and Windows.
 | --- | --- |
 | Claude Code, Codex, Pi, Oh My Pi, Gemini CLI, Kimi CLI | every model call in its session files |
 | OpenCode 1 and 2 | every finished message in its database |
-| Goose | the totals of each session; it keeps no single calls |
+| Goose | every model request in its database; for chats from before Goose 1.45, the total of each chat |
 
 Copies of a call in forked, resumed or moved sessions count once.
 

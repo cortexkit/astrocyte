@@ -292,6 +292,37 @@ fn shared_valuer_bundles_keep_base_value_and_untested_counter() {
     }
 }
 
+/// The multiplier reads its events with its own query. It must tell a single
+/// request of a Goose chat from the chat's total as pricing does.
+#[test]
+fn multiplier_events_tell_a_goose_request_from_a_chat_total() {
+    let mut conn = crate::test_support::conn();
+    for (time, producer, reference) in [
+        (1, "goose", "chat:1785542400:7"),
+        (2, "goose", "chat"),
+        (3, "kimi", "chat:1785542400:7"),
+    ] {
+        let request = serde_json::from_value(serde_json::json!({
+            "producer":producer,"producer_lineage":"chat","producer_ref":reference,
+            "session":"chat","occurred_at_ms":time,"charge_basis":"unknown","measurements":[]
+        }))
+        .unwrap();
+        crate::ingest::record_event(&mut conn, &request, 1).unwrap();
+    }
+    let mut single = Vec::new();
+    for_events(
+        &conn,
+        "1",
+        &[SqlValue::Integer(0), SqlValue::Integer(10)],
+        |event, _| {
+            single.push(event.tokens.one_request);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(single, [true, false, false]);
+}
+
 #[test]
 fn reciprocal_money_ratios_cancel_before_the_product_can_overflow() {
     let ratio = NanoRatio::new(i128::MAX, 2).unwrap();

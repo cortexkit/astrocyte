@@ -1189,3 +1189,50 @@ fn runs_detail_finds_unclean_hours_without_reading_every_hour() {
         clean
     );
 }
+
+/// A Goose chat's costs belong to its single requests, unless some of its usage
+/// is only known as a total.
+#[test]
+fn a_goose_chat_is_priced_per_step_unless_it_has_a_total() {
+    let mut c = conn();
+    for (time, chat, reference) in [
+        (1, "new", "new:1785542400:7"),
+        (2, "new", "new:1785542401:8"),
+        (3, "old", "old"),
+        (4, "both", "both"),
+        (5, "both", "both:1785542400:9"),
+    ] {
+        let request = serde_json::from_value(json!({
+            "producer":"goose","producer_lineage":chat,"producer_ref":reference,"session":chat,
+            "occurred_at_ms":time,"charge_basis":"unknown","measurements":[]
+        }))
+        .unwrap();
+        ingest::record_event(&mut c, &request, 1).unwrap();
+    }
+    let rows = list(
+        &c,
+        &serde_json::from_value(json!({"from_ms":0,"to_ms":10})).unwrap(),
+    )
+    .unwrap()
+    .rows;
+    let units: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let request: DetailRequest = serde_json::from_value(json!({"key":row.key})).unwrap();
+            let detail = detail(&c, &request).unwrap();
+            assert_eq!(detail.pricing_unit, row.pricing_unit);
+            let RunKey::Session { session, .. } = &row.key else {
+                panic!("{:?}", row.key);
+            };
+            (session.as_str(), row.pricing_unit.as_str())
+        })
+        .collect();
+    assert_eq!(
+        units,
+        [
+            ("both", "session_total"),
+            ("old", "session_total"),
+            ("new", "step")
+        ]
+    );
+}

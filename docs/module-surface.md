@@ -1412,7 +1412,7 @@ events remain valid.
   message's `id`; Pi uses the assistant entry's `id`; Claude Code uses
   `message.id`; Gemini CLI uses the message's `id`; Kimi CLI uses
   `StatusUpdate.payload.message_id`. Codex has turn and response ids, Oh My Pi
-  has entry and response ids, and Goose has session totals, so none supplies a
+  has entry and response ids, and Goose is not on the feed, so none supplies a
   message id here. Pi operation entries are not messages and omit it too.
   A runner row carries the step event's `message_id` when the runner sends
   one: the id the runner serves for the assistant message the step's reply
@@ -1701,17 +1701,19 @@ sort oldest first, with undated (`occurred_at_ms: null`) items first and stable
 ledger order for ties. Harness items are
 `{step_ref, occurred_at_ms, provider, model, measurements}`: `step_ref` is the
 verbatim producer reference also used by the feed for step-based harnesses.
-Goose's reference identifies its accumulated session event, not a feed call.
+Goose's reference identifies one request, or the total of a chat, not a feed call.
 BROCA attempt items carry a `step_ref` identifying the attempt share in the
 ledger, not its live feed step id. Other BROCA items carry `segment_ref`, the
 fact id.
 
 Pricing units are `step` for ordinary harnesses and BROCA runs with any attempt
-calls, `run_segment` for other BROCA runs and flows, and `session_total` for
-Goose. A BROCA `step` run can still have `segment_ref` items for unmarked
-segments such as warm calls. Goose's detail has one item for its accumulated
-session event. Segment/session-total costs belong to the run/session as a
-whole; clients must not divide them over feed calls.
+calls, `run_segment` for other BROCA runs and flows, and `session_total` for a
+Goose chat while some of its usage is recorded only as a total. A Goose chat with
+nothing but single requests is `step`. A BROCA `step` run can still have
+`segment_ref` items for unmarked segments such as warm calls. The detail of a
+`session_total` chat has one item for that total and one for each later request.
+Segment/session-total costs belong to the run/session as a whole; clients must
+not divide them over feed calls.
 
 **Tokens** have optional `input`, `output`, `reasoning`, `cache_read`, and
 `cache_write` integer members. Missing is not zero: a role is absent when no

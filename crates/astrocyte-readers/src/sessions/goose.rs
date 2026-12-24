@@ -615,26 +615,14 @@ fn read_row(
 mod tests {
     use super::*;
 
-    /// The `sessions` table as Goose (schema version 14) creates it.
-    const SESSIONS_SCHEMA: &str = "CREATE TABLE sessions (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
-        user_set_name BOOLEAN DEFAULT FALSE, session_type TEXT NOT NULL DEFAULT 'user',
-        working_dir TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, extension_data TEXT DEFAULT '{}',
-        total_tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER,
-        cache_read_tokens INTEGER, cache_write_tokens INTEGER,
-        accumulated_total_tokens INTEGER, accumulated_input_tokens INTEGER,
-        accumulated_output_tokens INTEGER, accumulated_cache_read_tokens INTEGER,
-        accumulated_cache_write_tokens INTEGER, accumulated_cost REAL, schedule_id TEXT,
-        recipe_json TEXT, user_recipe_values_json TEXT, provider_name TEXT,
-        model_config_json TEXT, goose_mode TEXT NOT NULL DEFAULT 'auto',
-        archived_at TIMESTAMP, project_id TEXT)";
+    const SCHEMA_V14: &str = include_str!("../../tests/fixtures/goose/schema-v14.sql");
+    const SCHEMA_V18: &str = include_str!("../../tests/fixtures/goose/schema-v18.sql");
 
     fn store(rows: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.db");
         let connection = Connection::open(&path).unwrap();
-        connection.execute_batch(SESSIONS_SCHEMA).unwrap();
+        connection.execute_batch(SCHEMA_V14).unwrap();
         for values in rows {
             connection
                 .execute_batch(&format!(
@@ -736,5 +724,134 @@ mod tests {
         assert_eq!(read.sessions[0].created_at_ms, None);
         assert_eq!(read.sessions[0].updated_at_ms, None);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    fn ledger_store(rows: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(SCHEMA_V18).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO sessions (id,working_dir,provider_name,accumulated_input_tokens)
+                 VALUES ('chat','/w/','openai',0)",
+            )
+            .unwrap();
+        for values in rows {
+            connection
+                .execute_batch(&format!(
+                    "INSERT INTO usage_ledger (session_id,created_timestamp,model,input_tokens,
+                     output_tokens,cache_read_tokens,cache_write_tokens,cost_source)
+                     VALUES ({values})"
+                ))
+                .unwrap();
+        }
+        (dir, path)
+    }
+
+    fn requests_after(path: &Path, request_id: i64, request_limit: usize) -> GooseRead {
+        read_goose(
+            path,
+            &GooseReadFrom {
+                request_id,
+                request_limit,
+                ..GooseReadFrom::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_ledger_row_is_one_request_and_a_carried_forward_row_is_none() {
+        let (_dir, path) = ledger_store(&[
+            "'chat',1785542400,NULL,9000,900,800,0,'carried_forward'",
+            "'chat',1785542400,'gpt-6',1000,50,700,100,'provider_reported'",
+        ]);
+        let read = requests_after(&path, 0, 10);
+        assert_eq!(
+            read.requests,
+            [GooseRequest {
+                id: 2,
+                session_id: "chat".into(),
+                created_at_s: 1_785_542_400,
+                created_at_ms: 1_785_542_400_000,
+                project_root: Some("/w".into()),
+                provider: Some("openai".into()),
+                model: Some("gpt-6".into()),
+                usage: GooseUsage {
+                    input: DerivedRole::Measured(200),
+                    cache_read: Some(700),
+                    cache_write: Some(100),
+                    output: Some(50),
+                },
+            }]
+        );
+    }
+
+    /// NULL is what Goose writes for a counter the provider doesn't report.
+    #[test]
+    fn absent_cache_counters_stay_absent_and_impossible_ones_conflict() {
+        let (_dir, path) = ledger_store(&[
+            "'chat',1785542400,'m',1000,50,NULL,NULL,NULL",
+            "'chat',1785542401,'m',1000,50,300,NULL,NULL",
+            "'chat',1785542402,'m',1000,50,900,101,NULL",
+            "'chat',1785542403,'m',NULL,50,NULL,NULL,NULL",
+        ]);
+        let usages: Vec<_> = requests_after(&path, 0, 10)
+            .requests
+            .iter()
+            .map(|request| (request.usage.input, request.usage.cache_read))
+            .collect();
+        assert_eq!(
+            usages,
+            [
+                (DerivedRole::Measured(1000), None),
+                (DerivedRole::Measured(700), Some(300)),
+                (DerivedRole::Conflicted, Some(900)),
+                (DerivedRole::Absent, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_page_starts_after_the_last_id_and_ends_at_the_limit() {
+        let row = "'chat',1785542400,'m',1,1,NULL,NULL,NULL";
+        let (_dir, path) = ledger_store(&[row; 5]);
+        let first = requests_after(&path, 0, 2);
+        assert_eq!(
+            (first.last_request_id, first.more_requests),
+            (Some(2), true)
+        );
+        let last = requests_after(&path, 2, 4);
+        let ids: Vec<_> = last.requests.iter().map(|request| request.id).collect();
+        assert_eq!((ids, last.more_requests), (vec![3, 4, 5], false));
+        assert_eq!(requests_after(&path, 5, 2).last_request_id, None);
+    }
+
+    #[test]
+    fn an_unreadable_ledger_row_does_not_stop_the_next_one() {
+        let (_dir, path) = ledger_store(&[
+            "'chat',1785542400,'m','many',1,NULL,NULL,NULL",
+            "'chat',1785542400,'m',1,-1,NULL,NULL,NULL",
+            "'chat',1785542400,'m',1,1,0.5,NULL,NULL",
+            "'chat','noon','m',1,1,NULL,NULL,NULL",
+            "'chat',1785542400,'m',1,1,NULL,NULL,NULL",
+        ]);
+        let read = requests_after(&path, 0, 10);
+        assert_eq!(read.requests.len(), 1);
+        assert_eq!(read.requests[0].id, 5);
+        let reasons: Vec<_> = read
+            .unreadable_requests
+            .iter()
+            .map(|row| (row.id, row.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                (1, "input_tokens is not a non-negative integer"),
+                (2, "output_tokens is not a non-negative integer"),
+                (3, "cache_read_tokens is not a non-negative integer"),
+                (4, "created_timestamp is not a time in seconds"),
+            ]
+        );
     }
 }

@@ -25,8 +25,8 @@ pub(crate) fn is_one_request(producer: &str, one_request: bool) -> bool {
 /// are not, given `LEFT JOIN broca_attempt_detail b`: a BROCA attempt, or one
 /// request of a Goose chat. The request's reference starts with its session,
 /// and the reference of a chat's total is the session alone.
-pub(crate) const EVENT_ONE_REQUEST_SQL: &str = "(b.event_key IS NOT NULL
-    OR IFNULL(e.producer='goose' AND instr(e.producer_ref,e.session||':')=1,0))";
+pub(crate) const EVENT_ONE_REQUEST_SQL: &str = "CASE WHEN e.producer='goose'
+    THEN IFNULL(instr(e.producer_ref,e.session||':')=1,0) ELSE b.event_key IS NOT NULL END";
 
 /// Producers whose usage event is exactly one model call, so a tiered rate
 /// (`.above_context.<size>`) can be decided from the event's own prompt.

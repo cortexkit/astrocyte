@@ -159,6 +159,30 @@ fn a_summed_event_is_charged_only_when_no_request_can_be_above_the_threshold() {
     }
 }
 
+/// Goose has both kinds of events: single requests, and totals of chats from
+/// before it kept requests. A request's `producer_ref` goes on after the session
+/// id, and a total's is the session id alone.
+#[test]
+fn a_goose_request_is_charged_at_the_tier_and_a_chat_total_is_refused() {
+    let mut conn = conn();
+    let mut price = |producer_ref: &str| {
+        let mut call = astra_call("goose", ASTRA_THRESHOLD + 1);
+        call.producer_lineage = Some("20260801_1".into());
+        call.session = Some("20260801_1".into());
+        call.producer_ref = producer_ref.into();
+        let event_id = price_tier_call(&mut conn, &call, reply_for(ASTRA, astra()));
+        window_rows(&conn, &event_id)
+    };
+    assert_eq!(
+        price("20260801_1:1785542400:7")[2],
+        priced_row("input", 32_016_000, "rate.input.above_context.272000")
+    );
+    assert_eq!(
+        price("20260801_1"),
+        all_refused_as_tiered(&["cache_read", "cache_write", "input", "output", "reasoning"])
+    );
+}
+
 /// A request that thalamus-harness records without a transcript, such as a
 /// compaction, is one request, like a transcript's call.
 #[test]

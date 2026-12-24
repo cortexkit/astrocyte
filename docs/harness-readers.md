@@ -473,7 +473,7 @@ The `thalamus-payer` source records row-less calls as producer `thalamus-harness
 | `pi` | Pi | `PI_CODING_AGENT_SESSION_DIR`, else `<PI_CODING_AGENT_DIR or ~/.pi/agent>/sessions/**/*.jsonl` |
 | `pi-thalamus` | Pi sessions declared by thalamus-harness | Every `*.jsonl` under each declared private Pi session folder |
 | `gemini` | Gemini CLI | `<GEMINI_CLI_HOME or ~>/.gemini/tmp/`, `session-*.json(l)` and files under `chats/` |
-| `goose` | Goose | `GOOSE_PATH_ROOT/data/`, else the platform data directory, `sessions/sessions.db`, table `sessions` |
+| `goose` | Goose | `GOOSE_PATH_ROOT/data/`, else the platform data directory, `sessions/sessions.db`, tables `usage_ledger` and `sessions` |
 | `omp` | Oh My Pi | `~/.omp/agent/sessions/**/*.jsonl` |
 | `kimi` | Kimi CLI | `<KIMI_SHARE_DIR or ~/.kimi>/sessions/<group>/<session>/wire.jsonl` |
 | `broca` | broca | `<data home>/cortexkit/broca/run-index.db`, table `export_facts` |
@@ -542,7 +542,8 @@ Each source resolves its store path by these rules, implemented in
 | `pi` | One assistant message with usage | `<namespace>:response:<responseId>`, else a composite of entry id, timestamp, provider, model and counts | none |
 | `pi` | One compaction or branch summary with usage, or `usage` entry of kind `cache_warm` | `pi:operation:<entry id>` | none |
 | `gemini` | One message with `tokens` | message id | `sessionId` |
-| `goose` | One session's accumulated usage, not one call | `sessions.id` | `sessions.id` |
+| `goose` | One model request: a `usage_ledger` row, except those with `cost_source='carried_forward'` | `<session_id>:<created_timestamp>:<id>` | `session_id` |
+| `goose` | One chat's accumulated usage without its `usage_ledger` rows, not one call | `sessions.id` | `sessions.id` |
 | `omp` | One assistant message with usage | entry `id` | session header `id` |
 | `kimi` | One `StatusUpdate` record | `payload.message_id` | session directory name |
 | `broca` | One unmarked session or `system_one` spend fact | `fact_id` | none |
@@ -728,13 +729,45 @@ Rules that affect what is recorded:
   assistant timestamps and fallback identities are unchanged; request-start
   timestamps are not adopted.
   Pi calls in declared payer sessions take the session's `owner_principal` as work class; already recorded calls are not changed on reread.
-- A Goose session is recorded once its `updated_at` is 24 hours old
-  (`GOOSE_QUIET_WINDOW_MS`). A session that grows after that is re-emitted
-  and quarantined as a redelivery with a different payload; it is never
-  summed into a second event. Tests:
+- Goose writes one `usage_ledger` row per model request since version 1.45
+  (schema version 15), and each row is one event, recorded at the next full tick.
+  Rows are read by `id`, 2,000 per drain. The position lives in the process, so a
+  restart reads all rows again. A row is recorded only when its `id` is higher, or
+  its time later, than that of the chat's last recorded request. So nothing is
+  delivered twice, and a database that a person deleted, whose ids start at 1
+  again, is still read. A row with an unreadable counter is set aside. A chat
+  deleted in Goose keeps its recorded events. Tests:
+  `a_restart_delivers_nothing_again_even_with_another_provider`,
+  `a_replaced_database_with_ids_from_one_is_read`,
+  `an_unreadable_request_is_set_aside_and_the_next_one_recorded`.
+- What a Goose chat used before the ledger is one event: its `accumulated_*`
+  counters minus the sum of its requests. It is recorded with the chat's first
+  request, because only the requests grow from then on. A chat without a request,
+  and every chat in a database without `usage_ledger`, is recorded once its
+  `updated_at` is 24 hours old (`GOOSE_QUIET_WINDOW_MS`). If such a chat grows
+  after that without writing requests, it is re-emitted and quarantined as a
+  redelivery with a different payload; it is never summed into a second event.
+  A chat created after its database got the ledger has no such event: usage that
+  its requests don't explain came in with an import, and the exported chat counts
+  it. Tests: `a_continued_old_chat_counts_its_old_part_once`,
+  `an_imported_chat_is_left_out_but_its_new_requests_count`,
   `a_session_is_one_event_once_its_quiet_window_has_passed`,
   `a_session_that_grows_after_being_recorded_is_quarantined_not_re_summed`.
-  Each tick selects sessions at or beyond the last committed update time,
+- Earlier versions recorded a Goose chat with its requests as one total. When a
+  recorded total differs from the chat's usage without its requests, the requests
+  up to the time it was recorded are covered by it and left out. Test:
+  `requests_inside_an_earlier_whole_total_are_left_out`.
+- Goose chats whose `provider_name` is `claude-code`, `claude-acp`, `codex`,
+  `codex-acp`, `gemini-cli` or `pi-acp` are not recorded. Goose runs them through
+  those programs, which write their own session files, and their readers count
+  them; excluding one of those readers excludes such chats too. `copilot-acp`,
+  `amp-acp` and `cursor-agent` are recorded here, because nothing else reads them.
+  Goose keeps only a chat's present provider, so requests from before a change of
+  provider are judged by the present one if none of the chat's later requests is
+  recorded yet: they can then count twice or be left out. Tests:
+  `chats_another_reader_counts_are_left_out`,
+  `requests_passed_over_before_a_provider_change_stay_out_after_a_restart`.
+- Each tick selects Goose sessions at or beyond the last committed update time,
   including timestamp ties, and reconsiders live or unreadable sessions. The
   cursor is process-local and advances only after the ledger write succeeds.
   A daily full read, or a detected store replacement, catches backdated updates.
@@ -940,7 +973,8 @@ names the harness field it came from, and `kind` is `billed`. Test:
 | `opencode` | `input` | `cacheRead` | `cacheWrite` | `output` (excludes reasoning) | `reasoning` |
 | `pi` | `input` | `cacheRead` | `cacheWrite` | `output - reasoning`; a record with reasoning above output is set aside | `reasoning` |
 | `gemini` | `input - cached`; underivable beside non-zero tool tokens or when the parts do not sum to `total` | `cached` | not reported | `output`; underivable when the parts do not sum | `thoughts` |
-| `goose` | `accumulated_input_tokens`; underivable beside a non-zero cache counter | `accumulated_cache_read_tokens` | `accumulated_cache_write_tokens` | `accumulated_output_tokens` | not reported |
+| `goose`, a request | `input_tokens - cache_read_tokens - cache_write_tokens`; an absent cache counter takes nothing out | `cache_read_tokens` | `cache_write_tokens` | `output_tokens` | not reported |
+| `goose`, a chat's total | `accumulated_input_tokens`; underivable beside a non-zero cache counter | `accumulated_cache_read_tokens` | `accumulated_cache_write_tokens` | `accumulated_output_tokens` | not reported |
 | `omp` | `input`; underivable beside a non-zero `cacheWrite` the total does not place | `cacheRead` | `cacheWrite` | `output - reasoningTokens`, or gross `output` when `reasoningTokens` is absent | `reasoningTokens` |
 | `kimi` | `input_other`; underivable beside a non-zero `input_cache_creation` | `input_cache_read` | `input_cache_creation` | `output`, including reasoning | not reported |
 
