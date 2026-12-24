@@ -21,6 +21,8 @@ use std::convert::Infallible;
 pub struct FleetPlanRecord {
     pub record: PlanRecord,
     pub aliases: Vec<String>,
+    /// The person the vault states for the sign-in that owns a vault plan.
+    pub person: Option<String>,
 }
 
 impl PlanBook {
@@ -29,6 +31,7 @@ impl PlanBook {
     pub fn fleet_records(&self) -> impl Iterator<Item = FleetPlanRecord> + '_ {
         self.records.iter().map(|record| FleetPlanRecord {
             aliases: self.hand_aliases(record).to_vec(),
+            person: self.owner_person(record).map(str::to_owned),
             record: record.clone(),
         })
     }
@@ -56,16 +59,20 @@ impl FleetFees {
         (start, end): (i64, i64),
         now_ms: i64,
     ) -> Result<Self, ReportError> {
-        let reported: Vec<_> = parts
+        let mut reported: Vec<_> = parts
             .iter()
             .flat_map(|part| {
                 part.records.iter().map(|plan| Reported {
                     computer: part.computer,
                     plan,
                     member: plan.record.member(),
+                    seat: None,
                 })
             })
             .collect();
+        if parts.len() > 1 {
+            assign_seats(&mut reported);
+        }
         let hands = Hands::new(&reported);
 
         if let [part] = parts {
@@ -213,6 +220,56 @@ struct Reported<'a> {
     computer: &'a str,
     plan: &'a FleetPlanRecord,
     member: PlanMember,
+    /// Whose plan this is, in an account for which the computers together
+    /// report plans of several people. Each of them pays a fee.
+    seat: Option<&'a str>,
+}
+
+/// Decides which person each vault plan belongs to. Only the records of all
+/// computers together show whether an account has several people, so one that
+/// states a person changes nothing on its own.
+fn assign_seats(reported: &mut [Reported<'_>]) {
+    let mut accounts = BTreeMap::<(String, Option<String>), Vec<usize>>::new();
+    for (i, entry) in reported.iter().enumerate() {
+        if entry.plan.record.is_vault() {
+            accounts
+                .entry((entry.member.plan.clone(), entry.member.plan_account.clone()))
+                .or_default()
+                .push(i);
+        }
+    }
+    for mut account in accounts.into_values() {
+        account.sort_by_key(|&i| reported[i].order());
+        let named: Vec<_> = account
+            .iter()
+            .filter_map(|&i| Some((reported[i].plan, reported[i].plan.person.as_deref()?)))
+            .collect();
+        let people: BTreeSet<_> = named.iter().map(|(_, person)| *person).collect();
+        if people.len() < 2 {
+            continue;
+        }
+        for i in account {
+            let plan = reported[i].plan;
+            // An older version states no person. The same sign-in's record of
+            // another computer can. Failing that, the record is a copy of the
+            // plan that started first, as for a call that names only the
+            // account.
+            reported[i].seat = plan
+                .person
+                .as_deref()
+                .or_else(|| {
+                    named
+                        .iter()
+                        .find(|(other, _)| {
+                            other.record.id.identity == plan.record.id.identity
+                                && overlap(&other.record, &plan.record, (i64::MIN, i64::MAX))
+                                    .is_some()
+                        })
+                        .map(|(_, person)| *person)
+                })
+                .or(Some(named[0].1));
+        }
+    }
 }
 
 type Terms<'a> = (i64, u32, &'a str, &'a str, bool);
@@ -312,7 +369,7 @@ impl<'a> Hands<'a> {
         // `shadowed` decides whether this vault plan's fee is dropped because a
         // hand plan covers it. Which hand plan then takes the vault plan's calls
         // is decided here by `match_plan`, the rule one computer already uses.
-        let result = match_plan::<_, Infallible, &str, _, _>(
+        let result = match_plan::<_, Infallible, &str, _, _, &str>(
             vault.opening_account.as_deref(),
             Some(&vault.id.identity),
             |ledger, account, filter| {
@@ -326,6 +383,7 @@ impl<'a> Hands<'a> {
             },
             |_, _| Ok(&plan.aliases),
             |_| Ok(std::iter::empty()),
+            |_, _| Ok(None),
         );
         match result {
             Ok(PlanMatch::Found(_, hand)) => Some(hand.index),
@@ -389,7 +447,8 @@ impl<'a> Resolution<'a> {
             shadowed: BTreeSet::new(),
         };
         let mut redirects = Vec::new();
-        let mut groups = BTreeMap::<(SignIn<'_>, Terms<'_>), Vec<usize>>::new();
+        type Copies<'a> = (SignIn<'a>, Option<&'a str>, Terms<'a>);
+        let mut groups = BTreeMap::<Copies<'_>, Vec<usize>>::new();
         for (i, entry) in reported.iter().enumerate() {
             if hands.shadowed(entry.plan) {
                 result.shadowed.insert(i);
@@ -397,7 +456,7 @@ impl<'a> Resolution<'a> {
                 continue;
             }
             groups
-                .entry((entry.sign_in(), terms(&entry.plan.record)))
+                .entry((entry.sign_in(), entry.seat, terms(&entry.plan.record)))
                 .or_default()
                 .push(i);
         }
@@ -467,11 +526,12 @@ impl<'a> Resolution<'a> {
 
     fn vault_takeovers(&mut self) {
         let reported = self.reported;
-        let mut groups = BTreeMap::<SignIn<'_>, Vec<usize>>::new();
+        let mut groups = BTreeMap::<(SignIn<'_>, Option<&str>), Vec<usize>>::new();
         for (i, plan) in self.plans.iter().enumerate() {
             if plan.record.is_vault() {
+                let origin = &reported[plan.origin];
                 groups
-                    .entry(reported[plan.origin].sign_in())
+                    .entry((origin.sign_in(), origin.seat))
                     .or_default()
                     .push(i);
             }
@@ -692,6 +752,7 @@ mod tests {
                 vault.then(|| "account".into()),
             ),
             aliases: Vec::new(),
+            person: None,
         }
     }
 
@@ -1028,5 +1089,80 @@ mod tests {
             fee(&fleet, "a", &row_weights),
             fee(&local, "a", &row_weights)
         );
+    }
+
+    /// A vault plan of one person's sign-in. The account is shared, so the
+    /// sign-in and the person tell the plans apart.
+    fn seat(sign_in: &str, person: Option<&str>, from: i64, minor: i64) -> FleetPlanRecord {
+        let mut plan = record(true, from, None, minor, "USD");
+        plan.record.id.identity = sign_in.into();
+        plan.person = person.map(str::to_owned);
+        plan
+    }
+
+    /// The whole fee of one day over these computers, spread or not.
+    fn day_fee(parts: &[(&str, Vec<FleetPlanRecord>)]) -> i64 {
+        let none = DayWeights::default();
+        let parts: Vec<_> = parts
+            .iter()
+            .map(|(computer, records)| part(computer, records, &none))
+            .collect();
+        let fleet = FleetFees::new(&parts, (DAY_MS, 2 * DAY_MS), 2 * DAY_MS).unwrap();
+        assert_eq!(totals(&fleet).deduced_conflict_plans, 0);
+        totals(&fleet).deduced_unspread_nanos.unwrap()
+    }
+
+    #[test]
+    fn fleet_fees_two_people_in_one_account_pay_twice_at_one_price() {
+        let (ann, bob) = (Some("ann"), Some("bob"));
+        let both = || vec![seat("a", ann, 0, 31), seat("b", bob, 1, 31)];
+        assert_eq!(day_fee(&[("one", both())]), 2);
+        assert_eq!(day_fee(&[("one", both()), ("two", both())]), 2);
+        // Each computer knows one of them, under sign-ins of its own.
+        assert_eq!(
+            day_fee(&[
+                ("one", vec![seat("a", ann, 0, 31)]),
+                ("two", vec![seat("a", bob, 1, 31)]),
+            ]),
+            2
+        );
+        // An older version states no person. Its record is the same sign-in's
+        // plan, or else a copy of the one that started first.
+        for sign_in in ["b", "unknown"] {
+            assert_eq!(
+                day_fee(&[("one", both()), ("old", vec![seat(sign_in, None, 0, 31)])]),
+                2,
+                "{sign_in}"
+            );
+        }
+    }
+
+    #[test]
+    fn fleet_fees_different_prices_of_two_people_are_no_plan_change() {
+        let both = || {
+            vec![
+                seat("a", Some("ann"), 0, 31),
+                seat("b", Some("bob"), DAY_MS / 2, 310),
+            ]
+        };
+        assert_eq!(day_fee(&[("one", both()), ("two", both())]), 11);
+        // The old computer knows only the second person's plan, by its sign-in.
+        let old = seat("b", None, DAY_MS / 2, 310);
+        assert_eq!(day_fee(&[("one", both()), ("old", vec![old])]), 11);
+    }
+
+    #[test]
+    fn fleet_fees_one_named_person_pays_once() {
+        let named = seat("a", Some("ann"), 0, 31);
+        for other in [None, Some("ann")] {
+            assert_eq!(
+                day_fee(&[
+                    ("one", vec![named.clone()]),
+                    ("two", vec![seat("other", other, 1, 31)]),
+                ]),
+                1,
+                "{other:?}"
+            );
+        }
     }
 }

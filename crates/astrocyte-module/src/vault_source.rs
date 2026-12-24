@@ -519,6 +519,9 @@ fn read<T>(
 #[derive(Default)]
 struct SnapshotChanges {
     history: bool,
+    /// A sign-in left the vault or came back, which can change how many people
+    /// an account has.
+    presence: bool,
     seed_confirmed: bool,
 }
 
@@ -712,9 +715,11 @@ impl Stage {
                 changes.history |= vault_plan::differs_from_latest(conn, plan)
                     .map_err(|error| error.to_string())?;
             }
+            changes.presence = vault_plan::presence_differs(conn, &listing.ids)
+                .map_err(|error| error.to_string())?;
             Ok(changes)
         })?;
-        if changes.history || answers_changed {
+        if changes.history || changes.presence || answers_changed {
             let append = changes.history;
             changes.history = state.ordered_tail_write(|tx| {
                 let mut changed = false;
@@ -732,6 +737,10 @@ impl Stage {
                         listing.listed_at_ms,
                     )?;
                 }
+                // After the history, so that a sign-in of this listing isn't
+                // taken for one that it lacks.
+                vault_plan::note_listing_in_tx(tx, &listing.ids, listing.listed_at_ms)
+                    .map_err(|error| error.to_string())?;
                 // Only plan history changes what the projection shows.
                 Ok((changed, changed))
             })?;
@@ -752,6 +761,7 @@ impl Stage {
             UNPRICED_RETRY_MS
         };
         let reconcile = changes.history
+            || changes.presence
             || changes.seed_confirmed
             || self
                 .last_reconcile_ms

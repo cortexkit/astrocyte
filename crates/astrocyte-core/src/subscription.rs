@@ -248,21 +248,34 @@ pub fn set_subscription_in_tx(
     operator: Option<&str>,
 ) -> Result<AccountSubscription, SubscriptionError> {
     if operator != Some(crate::vault_plan::VAULT_OPERATOR) {
-        if let Some(credential) =
-            open_vault_credential(tx, &request.provider, &request.account_ref)?
-        {
+        let mut open = open_vault_credentials(tx, &request.provider, &request.account_ref)?;
+        let seats = matching::different_people(open.iter().map(|(_, person)| person.as_deref()));
+        // Two owners that aren't known to be different people are a conflict
+        // that this plan can't resolve.
+        if open.len() > 1 && !seats {
+            open.clear();
+        }
+        let several = open.len() > 1;
+        for (credential, _) in open {
             validate_request(request, operator)?;
             let close = CloseSubscriptionRequest {
                 provider: request.provider.clone(),
                 account_ref: credential,
                 effective_to: request.effective_from,
             };
-            close_plan_in_tx(tx, PlanLedger::Credential, &close).map_err(|error| match error {
-                SubscriptionError::Refused(SubscriptionRefusal::CloseBeforeEffectiveFrom) => {
-                    SubscriptionError::Refused(SubscriptionRefusal::OverlappingEffectiveRange)
+            match close_plan_in_tx(tx, PlanLedger::Credential, &close) {
+                Ok(_) => {}
+                Err(SubscriptionError::Refused(SubscriptionRefusal::CloseBeforeEffectiveFrom)) => {
+                    // One seat of several can start later than this plan. Its
+                    // fee is dropped because this plan was in force then.
+                    if !several {
+                        return Err(SubscriptionError::Refused(
+                            SubscriptionRefusal::OverlappingEffectiveRange,
+                        ));
+                    }
                 }
-                error => error,
-            })?;
+                Err(error) => return Err(error),
+            }
         }
     }
     set_plan_in_tx(tx, PlanLedger::Account, request, operator)
@@ -473,27 +486,41 @@ pub fn close_subscription_in_tx(
     }
 }
 
-pub(crate) fn open_vault_credential(
+/// The sign-in that owns the account's running vault plan, unless several do.
+fn open_vault_credential(
     conn: &Connection,
     provider: &str,
     account: &str,
 ) -> rusqlite::Result<Option<String>> {
-    let mut statement = conn.prepare_cached(
-        "SELECT p.credential_ref FROM credential_subscription p
+    let open = open_vault_credentials(conn, provider, account)?;
+    Ok(<[_; 1]>::try_from(open)
+        .ok()
+        .map(|[(credential, _)]| credential))
+}
+
+/// Every sign-in with a running vault plan on the account, with the person last
+/// stated for it there.
+pub(crate) fn open_vault_credentials(
+    conn: &Connection,
+    provider: &str,
+    account: &str,
+) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+    conn.prepare_cached(
+        "SELECT p.credential_ref,(SELECT h.person_id FROM vault_plan_history h
+             WHERE h.credential_id=p.credential_ref AND h.account_id=?2 AND h.source<>'config'
+               AND h.person_id<>'' ORDER BY h.history_id DESC LIMIT 1)
+         FROM credential_subscription p
          WHERE p.provider=?1 AND p.operator='vault' AND p.effective_to_ms IS NULL
          AND COALESCE((SELECT h.account_id FROM vault_plan_history h
              WHERE h.credential_id=p.credential_ref AND (h.provider=p.provider OR h.provider IS NULL)
                AND h.source<>'config' AND h.account_id IS NOT NULL AND h.account_id<>''
-             ORDER BY h.history_id DESC LIMIT 1),p.account_alias_at_open)=?2 LIMIT 2",
-    )?;
-    let mut rows =
-        statement.query_map(params![provider, account], |row| row.get::<_, String>(0))?;
-    let first = rows.next().transpose()?;
-    Ok(if rows.next().transpose()?.is_some() {
-        None
-    } else {
-        first
-    })
+             ORDER BY h.history_id DESC LIMIT 1),p.account_alias_at_open)=?2
+         ORDER BY p.credential_ref",
+    )?
+    .query_map(params![provider, account], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?
+    .collect()
 }
 
 /// [`close_subscription_in_tx`] for either ledger. For the credential

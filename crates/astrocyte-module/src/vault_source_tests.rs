@@ -13,6 +13,8 @@ mod charge_basis_tests;
 mod chatgpt_workspace_replay;
 #[path = "vault_source/claude_org_replay.rs"]
 mod claude_org_replay;
+#[path = "vault_source/shared_workspace_tests.rs"]
+mod shared_workspace_tests;
 
 fn stage() -> Stage {
     let (ticks, _) = mpsc::unbounded_channel();

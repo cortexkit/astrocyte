@@ -53,6 +53,10 @@ pub(crate) struct VaultAliases {
     current: BTreeMap<String, BTreeMap<String, (i64, String)>>,
     hand_accounts: BTreeMap<(String, String), Vec<String>>,
     hand_candidates: BTreeMap<String, BTreeSet<String>>,
+    /// The person last stated for each sign-in of an account.
+    owners: BTreeMap<String, BTreeMap<String, String>>,
+    /// The smallest sign-in ever stated for each account and person.
+    first_sign_ins: BTreeMap<(String, String), String>,
 }
 
 impl VaultAliases {
@@ -101,7 +105,44 @@ impl VaultAliases {
                     .insert(to.clone());
             }
         }
+        let mut statement = conn.prepare_cached(
+            "SELECT account_id,credential_id,person_id FROM vault_plan_history
+             WHERE person_id<>'' AND account_id<>'' AND source<>'config' ORDER BY history_id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let (account, credential, person): (String, String, String) =
+                (row.get(0)?, row.get(1)?, row.get(2)?);
+            let first = aliases
+                .first_sign_ins
+                .entry((account.clone(), person.clone()))
+                .or_insert_with(|| credential.clone());
+            if credential < *first {
+                first.clone_from(&credential);
+            }
+            aliases
+                .owners
+                .entry(account)
+                .or_default()
+                .insert(credential, person);
+        }
         Ok(aliases)
+    }
+
+    /// The name of a person's login: a sign-in that stays the same when the
+    /// person signs in again.
+    pub(crate) fn first_sign_in(&self, account: &str, person: &str) -> Option<&str> {
+        self.first_sign_ins
+            .get(&(account.into(), person.into()))
+            .map(String::as_str)
+    }
+
+    /// The person of a sign-in in this account.
+    pub(crate) fn person(&self, account: &str, credential: &str) -> Option<&str> {
+        self.owners
+            .get(account)?
+            .get(credential)
+            .map(String::as_str)
     }
 
     pub(crate) fn hand_accounts(&self, credential: &str, account: &str) -> &[String] {

@@ -102,6 +102,10 @@ struct Record {
     opening_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aliases: Option<Vec<String>>,
+    /// The person whose plan this is, when the vault states one. The computer
+    /// that combines the records decides what it means.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person: Option<String>,
 }
 
 impl From<FleetPlanRecord> for Record {
@@ -127,6 +131,7 @@ impl From<FleetPlanRecord> for Record {
             },
             opening_account: record.opening_account,
             aliases: vault.then_some(entry.aliases),
+            person: entry.person,
         }
     }
 }
@@ -158,6 +163,7 @@ impl Record {
         Ok(FleetPlanRecord {
             record,
             aliases: self.aliases.clone().unwrap_or_default(),
+            person: self.person.clone().filter(|person| !person.is_empty()),
         })
     }
 }
@@ -1320,6 +1326,7 @@ mod tests {
                 Some("login".into()),
             ),
             aliases: vec!["alias".into()],
+            person: None,
         })
     }
 
@@ -1421,6 +1428,7 @@ mod tests {
             part.records.push(Record::from(FleetPlanRecord {
                 record,
                 aliases: vec![],
+                person: None,
             }));
         }
         let parts = BTreeMap::from([("a".into(), round_trip(&a)), ("b".into(), round_trip(&b))]);

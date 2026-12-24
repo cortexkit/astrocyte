@@ -101,21 +101,33 @@ pub(crate) fn latest_hand_plan<'a, P: MatchPlan, E>(
     Ok(best.map(|(_, plan)| plan))
 }
 
+/// Whether every one of these owners is a different, stated person.
+pub(super) fn different_people<'a>(owners: impl Iterator<Item = Option<&'a str>>) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    owners
+        .into_iter()
+        .all(|person| person.is_some_and(|person| seen.insert(person)))
+}
+
 /// Resolve call coverage in ledger order. Borrow a hand plan only through the
 /// call's actual payer, not through another credential that happens to know
-/// the same account. Vault's fallback still requires an unambiguous owner.
-pub(crate) fn match_plan<P, E, K, H, V>(
+/// the same account. Vault's fallback still requires an unambiguous owner,
+/// except in an account that several people share: there each has a plan, and
+/// the one that started first covers a call that names only the account.
+pub(crate) fn match_plan<P, E, K, H, V, N>(
     account: Option<&str>,
     payer: Option<&str>,
     mut active: impl FnMut(PlanLedger, &str, PlanFilter) -> Result<Option<P>, E>,
     hand_aliases: impl FnOnce(&str, &str) -> Result<H, E>,
     vault_owners: impl FnOnce(&str) -> Result<V, E>,
+    owner_person: impl Fn(&str, &str) -> Result<Option<N>, E>,
 ) -> Result<PlanMatch<P>, E>
 where
     P: MatchPlan,
     K: AsRef<str>,
     H: AsRef<[String]>,
     V: IntoIterator<Item = K>,
+    N: AsRef<str>,
 {
     let known_account = account.filter(|account| !account.is_empty());
     let payer = payer.filter(|payer| !payer.is_empty());
@@ -144,17 +156,28 @@ where
             return Ok(PlanMatch::Found(PlanLedger::Credential, plan));
         }
     }
-    let mut found = None;
-    if let Some(account) = known_account {
-        for owner in vault_owners(account)? {
-            if let Some(plan) = active(PlanLedger::Credential, owner.as_ref(), PlanFilter::Vault)? {
-                if found.replace(plan).is_some() {
-                    return Ok(PlanMatch::AmbiguousVault);
-                }
-            }
+    let Some(account) = known_account else {
+        return Ok(PlanMatch::Missing);
+    };
+    let mut found = Vec::new();
+    for owner in vault_owners(account)? {
+        if let Some(plan) = active(PlanLedger::Credential, owner.as_ref(), PlanFilter::Vault)? {
+            found.push((owner, plan));
         }
     }
-    Ok(found.map_or(PlanMatch::Missing, |plan| {
+    if found.len() > 1 {
+        let people = found
+            .iter()
+            .map(|(owner, _)| owner_person(account, owner.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !different_people(people.iter().map(|person| person.as_ref().map(N::as_ref))) {
+            return Ok(PlanMatch::AmbiguousVault);
+        }
+    }
+    let first = found
+        .into_iter()
+        .min_by(|(a_id, a), (b_id, b)| (a.start(), a_id.as_ref()).cmp(&(b.start(), b_id.as_ref())));
+    Ok(first.map_or(PlanMatch::Missing, |(_, plan)| {
         PlanMatch::Found(PlanLedger::Credential, plan)
     }))
 }
@@ -223,6 +246,12 @@ impl<'a> SqlPlanLookup<'a> {
                     params![provider, account],
                 )
             },
+            |account, credential| {
+                self.query(OWNER_PERSON, |stmt| {
+                    stmt.query_row([credential, account], |row| row.get::<_, String>(0))
+                        .optional()
+                })
+            },
         )?;
         Ok(match found {
             PlanMatch::Found(ledger, plan) => Some((ledger, plan)),
@@ -230,6 +259,11 @@ impl<'a> SqlPlanLookup<'a> {
         })
     }
 }
+
+/// The person last stated for a sign-in in this account.
+const OWNER_PERSON: &str = "SELECT person_id FROM vault_plan_history
+     WHERE credential_id=?1 AND account_id=?2 AND source<>'config' AND person_id<>''
+     ORDER BY history_id DESC LIMIT 1";
 
 /// Accounts the payer's history names as the same sign-in as `?2`, under the
 /// shape rule `person_alias_sql!` explains (a Claude person and its account,

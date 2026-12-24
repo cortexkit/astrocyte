@@ -117,7 +117,7 @@ impl LoginPlans {
                 providers.entry(id).or_default().insert(provider);
             }
         }
-        let (winners, differences) = vault_plan::account_winners(&history);
+        let (winners, differences) = vault_plan::account_winners(&history, &BTreeSet::new());
         let ambiguous: BTreeSet<_> = differences
             .iter()
             .filter(|row| row.ambiguous)

@@ -148,6 +148,7 @@ impl PlanBook {
             },
             |payer, account| Ok(self.aliases.hand_accounts(payer, account)),
             |account| Ok(self.aliases.credentials(provider, account)),
+            |account, credential| Ok(self.aliases.person(account, credential)),
         ) {
             Ok(PlanMatch::Found(_, record)) => record.member(),
             Err(()) | Ok(PlanMatch::AmbiguousVault) => PlanMember::non_pool("pool_conflict"),
@@ -175,6 +176,19 @@ impl PlanBook {
         record.opening_account.as_deref().map_or(&[], |account| {
             self.aliases.hand_accounts(&record.id.identity, account)
         })
+    }
+
+    /// The person of the sign-in that owns a vault plan.
+    pub(super) fn owner_person(&self, record: &PlanRecord) -> Option<&str> {
+        let sign_in = record
+            .is_vault()
+            .then_some(&record.id)
+            .filter(|id| id.ledger == PlanLedger::Credential)?;
+        record
+            .opening_account
+            .as_deref()
+            .or_else(|| self.aliases.current(&sign_in.provider, &sign_in.identity))
+            .and_then(|account| self.aliases.person(account, &sign_in.identity))
     }
 
     pub(super) fn active(

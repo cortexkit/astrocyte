@@ -1822,6 +1822,7 @@ impl<'a> SubscriptionMatches<'a> {
             },
             |payer, account| Ok(self.aliases.hand_accounts(payer, account)),
             |account| Ok(self.aliases.credentials(provider, account)),
+            |account, credential| Ok(self.aliases.person(account, credential)),
         )
         .unwrap() else {
             return None;

@@ -12,7 +12,10 @@ use crate::subscription::{
 pub const VAULT_OPERATOR: &str = "vault";
 
 mod aliases;
+mod people;
 pub(crate) use aliases::{person_alias_sql, VaultAliases};
+pub use people::{note_listing_in_tx, presence_differs};
+pub(crate) use people::{shared_accounts, Presence};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Diagnostics {
@@ -43,19 +46,35 @@ pub struct RecordDifference {
 
 /// Records sharing an account are ordered by their effective observation, not
 /// by list order. Equal-time disagreements have no winner.
-pub fn account_winners(plans: &[VaultPlan]) -> (Vec<VaultPlan>, Vec<RecordDifference>) {
-    let mut groups: BTreeMap<(Option<String>, String), Vec<&VaultPlan>> = BTreeMap::new();
+///
+/// Each person of an account in `shared` has a winner of their own, because
+/// each pays for a seat. A record there that names no person can't be
+/// anybody's, so it wins nothing and opens no plan.
+pub fn account_winners(
+    plans: &[VaultPlan],
+    shared: &BTreeSet<String>,
+) -> (Vec<VaultPlan>, Vec<RecordDifference>) {
+    type Group = (Option<String>, String, Option<String>);
+    let mut groups: BTreeMap<Group, Vec<&VaultPlan>> = BTreeMap::new();
     for plan in plans {
         if let Some(account) = &plan.account_id {
+            let person = if shared.contains(account) {
+                let Some(person) = plan.person() else {
+                    continue;
+                };
+                Some(person.to_owned())
+            } else {
+                None
+            };
             groups
-                .entry((plan.provider.clone(), account.clone()))
+                .entry((plan.provider.clone(), account.clone(), person))
                 .or_default()
                 .push(plan);
         }
     }
     let mut winners = Vec::new();
     let mut differences = Vec::new();
-    for ((provider, account_id), mut records) in groups {
+    for ((provider, account_id, _), mut records) in groups {
         if records.iter().any(|record| record.source != "config") {
             records.retain(|record| record.source != "config");
         }
@@ -171,7 +190,8 @@ pub fn prepare_reconciliation(
             }
         }
     }
-    let (winners, differences) = account_winners(plans);
+    let shared = accounts_with_several_plans(conn, plans).map_err(|error| error.to_string())?;
+    let (winners, differences) = account_winners(plans, &shared);
     diagnostics.vault_record_differences = differences;
     for plan in plans.iter().filter(|plan| plan.source != "config") {
         close_obsolete_credential_keys(conn, plan, now, &mut changes)?;
@@ -190,9 +210,21 @@ pub fn prepare_reconciliation(
         // A more recently observed record can win the tier for a shared
         // account. While the open plan's owner still lists that account, keep
         // one fee interval rather than opening another on the winning record.
+        // In a shared account only this person's sign-ins can own their plan.
+        let person = plan
+            .account_id
+            .as_ref()
+            .filter(|account| shared.contains(*account))
+            .and(plan.person());
         let owner = if let Some(account) = &plan.account_id {
-            subscription::open_vault_credential(conn, provider, account)
-                .map_err(|error| error.to_string())?
+            let mut open = subscription::open_vault_credentials(conn, provider, account)
+                .map_err(|error| error.to_string())?;
+            if person.is_some() {
+                open.retain(|(_, owner)| owner.as_deref() == person);
+            }
+            <[_; 1]>::try_from(open)
+                .ok()
+                .map(|[(owner, _)]| owner)
                 .filter(|owner| {
                     plans.iter().any(|other| {
                         other.credential_id == *owner
@@ -203,11 +235,20 @@ pub fn prepare_reconciliation(
         } else {
             None
         };
+        let seat: Option<Vec<&str>> = person.map(|person| {
+            plans
+                .iter()
+                .filter(|other| other.account_id == plan.account_id)
+                .filter(|other| other.person() == Some(person))
+                .map(|other| other.credential_id.as_str())
+                .collect()
+        });
         reconcile_key(
             conn,
             provider,
             owner.as_deref().unwrap_or(&plan.credential_id),
             plan,
+            seat.as_deref(),
             seed,
             prices,
             now,
@@ -219,6 +260,36 @@ pub fn prepare_reconciliation(
         diagnostics,
         changes,
     })
+}
+
+/// The accounts whose fees go by person: the vault states several people for
+/// them now, or several of their running plans belong to different people.
+/// Without the second case, a person's further sign-in would open one more fee
+/// once the other person has left, because two running plans have no one owner.
+fn accounts_with_several_plans(
+    conn: &Connection,
+    plans: &[VaultPlan],
+) -> rusqlite::Result<BTreeSet<String>> {
+    let presence = Presence::load(conn)?;
+    let mut shared = shared_accounts(plans, |credential| presence.stated_now(credential));
+    let named: BTreeSet<_> = plans
+        .iter()
+        .filter(|plan| plan.person().is_some())
+        .filter_map(|plan| Some((plan.provider.as_ref()?, plan.account_id.as_ref()?)))
+        .collect();
+    for (provider, account) in named {
+        if shared.contains(account) {
+            continue;
+        }
+        let owners: BTreeSet<_> = subscription::open_vault_credentials(conn, provider, account)?
+            .into_iter()
+            .filter_map(|(_, person)| person)
+            .collect();
+        if owners.len() > 1 {
+            shared.insert(account.clone());
+        }
+    }
+    Ok(shared)
 }
 
 fn close_obsolete_credential_keys(
@@ -284,13 +355,15 @@ fn close_obsolete_credential_keys(
 
 /// Reconcile one ledger key against its winning vault record. `confirmed_seed`
 /// marks a config seed the vault currently confirms; it may only open the
-/// key's first plan.
+/// key's first plan. `seat` holds the sign-ins of the person whose plan this is
+/// in a shared account.
 #[allow(clippy::too_many_arguments)]
 fn reconcile_key(
     conn: &Connection,
     provider: &str,
     key: &str,
     plan: &VaultPlan,
+    seat: Option<&[&str]>,
     confirmed_seed: bool,
     prices: &PlanPricesResponse,
     now: i64,
@@ -303,12 +376,16 @@ fn reconcile_key(
             .map_err(|error| error.message())?
     {
         if plan.plan_key.as_ref() != Some(&hand.plan_name) {
-            diagnostics.hand_vault_differences.push(HandDifference {
+            let difference = HandDifference {
                 provider: provider.into(),
                 account_id: hand.account_ref,
                 ledger_plan: hand.plan_name,
                 vault_plan: plan.plan_key.clone(),
-            });
+            };
+            // One hand plan covers every seat of a shared account.
+            if !diagnostics.hand_vault_differences.contains(&difference) {
+                diagnostics.hand_vault_differences.push(difference);
+            }
         }
         return Ok(());
     }
@@ -386,21 +463,11 @@ fn reconcile_key(
     let Some(price) = price else {
         return Ok(());
     };
-    let first_call: Option<i64> = conn
-        .query_row(
-            "SELECT min(first_call) FROM (
-                 SELECT min(occurred_at_ms) AS first_call FROM usage_event WHERE provider=?1
-                   AND (COALESCE(resolved_credential,auth_selection)=?2 OR account_ref=?3)
-                 UNION ALL
-                 SELECT min(e.occurred_at_ms) FROM vault_plan_history h CROSS JOIN usage_event e
-                   ON e.provider=?1 AND e.account_ref=h.account_id
-                 WHERE (h.provider=?1 OR h.provider IS NULL) AND h.credential_id=?2 AND h.source<>'config'
-                   AND h.account_id IS NOT NULL
-             )",
-            params![provider, key, plan.account_id],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
+    let first_call = match seat {
+        Some(sign_ins) => first_paid_call(conn, provider, sign_ins),
+        None => first_account_call(conn, provider, key, plan),
+    }
+    .map_err(|error| error.to_string())?;
     let Some(first_call) = first_call else {
         return Ok(());
     };
@@ -415,6 +482,49 @@ fn reconcile_key(
         plan.account_id.clone(),
     ));
     Ok(())
+}
+
+/// The first call that names the plan's sign-in or its account.
+fn first_account_call(
+    conn: &Connection,
+    provider: &str,
+    key: &str,
+    plan: &VaultPlan,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT min(first_call) FROM (
+             SELECT min(occurred_at_ms) AS first_call FROM usage_event WHERE provider=?1
+               AND (COALESCE(resolved_credential,auth_selection)=?2 OR account_ref=?3)
+             UNION ALL
+             SELECT min(e.occurred_at_ms) FROM vault_plan_history h CROSS JOIN usage_event e
+               ON e.provider=?1 AND e.account_ref=h.account_id
+             WHERE (h.provider=?1 OR h.provider IS NULL) AND h.credential_id=?2 AND h.source<>'config'
+               AND h.account_id IS NOT NULL
+         )",
+        params![provider, key, plan.account_id],
+        |row| row.get(0),
+    )
+}
+
+/// The first call paid with one of these sign-ins. In a shared account the
+/// account alone doesn't count: its calls can be another person's, and a new
+/// seat would be billed from the first person's start.
+fn first_paid_call(
+    conn: &Connection,
+    provider: &str,
+    sign_ins: &[&str],
+) -> rusqlite::Result<Option<i64>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT min(occurred_at_ms) FROM usage_event
+         WHERE provider=?1 AND COALESCE(resolved_credential,auth_selection)=?2",
+    )?;
+    let mut first = None;
+    for sign_in in sign_ins {
+        let call: Option<i64> =
+            statement.query_row(params![provider, sign_in], |row| row.get(0))?;
+        first = first.into_iter().chain(call).min();
+    }
+    Ok(first)
 }
 
 /// Read from the hourly summaries, in one pass for all credentials. They name
@@ -650,6 +760,13 @@ pub struct VaultPlan {
 }
 
 impl VaultPlan {
+    /// The person the vault states for the sign-in, if any.
+    pub(crate) fn person(&self) -> Option<&str> {
+        self.person_id
+            .as_deref()
+            .filter(|person| !person.is_empty())
+    }
+
     /// True when both rows describe the same plan: provider, account, tier
     /// and plan key. Who stated the tier (`source`) and the start and
     /// observation times are compared separately by `differs_from_latest`.
@@ -753,7 +870,9 @@ const LATEST_PLAN_SQL: &str =
 /// credential-leading index, and each credential's row is one backwards seek
 /// on `vault_plan_credential_latest`, stopping at the first eligible row rather
 /// than sorting the credential's history. Future-start rows are skipped until
-/// an eligible row is found. The result keeps the order by effective time and history ID.
+/// an eligible row is found. A row recorded before the vault stated people
+/// takes the person of the sign-in's next row that names one, unless the
+/// account changed in between. The result keeps the order by effective time and history ID.
 pub fn at(conn: &Connection, end_ms: i64) -> rusqlite::Result<Vec<VaultPlan>> {
     conn.prepare_cached(&at_sql())?
         .query_map([end_ms], |row| {
@@ -776,7 +895,13 @@ fn at_sql() -> String {
     format!(
         "{CREDENTIALS_CTE}
          SELECT h.credential_id,h.provider,h.account_id,h.plan_tier,h.plan_key,h.source,
-                 h.effective_from_ms,h.observed_at_ms,h.person_id
+                 h.effective_from_ms,h.observed_at_ms,
+                 COALESCE(NULLIF(h.person_id,''),(
+                     SELECT CASE WHEN later.account_id=h.account_id THEN later.person_id END
+                       FROM vault_plan_history later
+                      WHERE later.credential_id=h.credential_id AND later.history_id>h.history_id
+                        AND (later.person_id<>'' OR later.account_id IS NOT h.account_id)
+                      ORDER BY later.history_id LIMIT 1))
            FROM credential CROSS JOIN vault_plan_history h
           WHERE h.history_id=(SELECT l.history_id FROM vault_plan_history l INDEXED BY vault_plan_credential_latest
                                WHERE l.credential_id=credential.id AND l.effective_from_ms<?1
@@ -1226,6 +1351,46 @@ mod tests {
                 .get::<_, i64>(0))
                 .unwrap(),
             2
+        );
+    }
+
+    /// A sign-in's rows from before the vault stated people belong to the
+    /// person it names later, but not across a change of the account.
+    #[test]
+    fn a_row_without_a_person_takes_the_next_one_of_the_same_account() {
+        let mut conn = crate::test_support::conn();
+        let tx = conn.transaction().unwrap();
+        let mut plan = VaultPlan {
+            credential_id: "sign-in".into(),
+            provider: Some("openai".into()),
+            account_id: Some("old".into()),
+            person_id: None,
+            plan_tier: Some("team".into()),
+            plan_key: Some("openai/team".into()),
+            source: "detected".into(),
+            effective_from_ms: 1,
+            observed_at_ms: 1,
+        };
+        for (at, account, person) in [
+            (1, "old", None),
+            (2, "workspace", None),
+            (3, "workspace", None),
+            (4, "workspace", Some("ann")),
+            (5, "workspace", Some("bob")),
+        ] {
+            plan.account_id = Some(account.into());
+            plan.person_id = person.map(str::to_owned);
+            plan.effective_from_ms = at;
+            assert!(append_in_tx(&tx, &plan).unwrap());
+        }
+        tx.commit().unwrap();
+        let people: Vec<_> = (1..=5)
+            .map(|at_ms| at(&conn, at_ms + 1).unwrap()[0].person_id.clone())
+            .collect();
+        assert_eq!(
+            people,
+            [None, Some("ann"), Some("ann"), Some("ann"), Some("bob")]
+                .map(|person| person.map(str::to_owned))
         );
     }
 }
