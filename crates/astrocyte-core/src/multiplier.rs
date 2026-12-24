@@ -20,7 +20,7 @@ use crate::catalog_client::{
 };
 use crate::money::{round_nano_num, round_nano_ratio, MoneyError};
 use crate::pricing::{PromptSize, EVENT_PRICING_MODE_SQL};
-use crate::valuation::{event_quantities, EventTokens, MeasuredRole};
+use crate::valuation::{event_quantities, EventTokens, MeasuredRole, EVENT_ONE_REQUEST_SQL};
 
 mod calibration;
 pub(crate) mod clean;
@@ -1146,7 +1146,7 @@ pub(crate) fn for_events_sql(predicate: &str) -> String {
     format!(
         "SELECT e.event_key, e.producer, COALESCE(e.provider,''), e.model, m.role, m.unit, m.source,
                 m.quantity_units,m.quantity_exponent,e.occurred_at_ms,e.work_class,e.account_ref,
-                b.event_key IS NOT NULL,{EVENT_PRICING_MODE_SQL},COALESCE(e.resolved_credential,e.auth_selection)
+                {EVENT_ONE_REQUEST_SQL},{EVENT_PRICING_MODE_SQL},COALESCE(e.resolved_credential,e.auth_selection)
          FROM usage_event e
          LEFT JOIN broca_attempt_detail b ON b.event_key=e.event_key
          LEFT JOIN event_requested_mode r ON r.event_key=e.event_key
@@ -1180,7 +1180,7 @@ fn for_events(
                     occurred_at_ms: row.get(9)?,
                     model: row.get(3)?,
                     mode: row.get(13)?,
-                    broca_attempt: row.get(12)?,
+                    one_request: row.get(12)?,
                     roles: Vec::new(),
                 },
                 occurred_at_ms: row.get(9)?,
@@ -2859,7 +2859,7 @@ mod tests {
                 occurred_at_ms: None,
                 model: Some("m".into()),
                 mode: mode.map(str::to_owned),
-                broca_attempt: false,
+                one_request: false,
                 roles: vec![(
                     "cache_write".into(),
                     "token_cache_1h".into(),
@@ -3145,7 +3145,7 @@ mod tests {
             occurred_at_ms: None,
             model: Some("m".into()),
             mode: mode.map(str::to_string),
-            broca_attempt: false,
+            one_request: false,
             roles: vec![
                 (
                     "input".into(),
@@ -3192,7 +3192,7 @@ mod tests {
             occurred_at_ms: None,
             model: Some("m".into()),
             mode: None,
-            broca_attempt: false,
+            one_request: false,
             roles: vec![
                 (
                     "input".into(),

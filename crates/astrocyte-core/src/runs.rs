@@ -53,14 +53,32 @@ impl RunKey {
             Err(Error::Refusal("invalid_request"))
         }
     }
-    fn pricing_unit(&self, has_attempts: bool) -> &'static str {
-        match self {
-            Self::Session { harness, .. } if harness == "goose" => "session_total",
+    fn pricing_unit(&self, conn: &Connection) -> rusqlite::Result<&'static str> {
+        Ok(match self {
+            Self::Session { harness, session }
+                if harness == "goose" && has_goose_total(conn, session)? =>
+            {
+                "session_total"
+            }
             Self::Session { .. } => "step",
-            Self::Run { .. } if has_attempts => "step",
+            Self::Run { run_id, .. } if has_broca_attempts(conn, run_id)? => "step",
             _ => "run_segment",
-        }
+        })
     }
+}
+
+/// Whether some event of a Goose chat is a total. The reference of a request is
+/// `<session>:...`, and a chat without any such event holds only totals. Both
+/// lookups use the unique index, so a long chat isn't read for this.
+fn has_goose_total(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM usage_event
+             WHERE producer='goose' AND producer_lineage=?1 AND producer_ref=?1)
+         OR NOT EXISTS (SELECT 1 FROM usage_event
+             WHERE producer='goose' AND producer_lineage=?1
+               AND producer_ref>?1||':' AND producer_ref<?1||';')",
+    )?
+    .query_row([session], |row| row.get(0))
 }
 
 fn has_broca_attempts(conn: &Connection, run_id: &str) -> rusqlite::Result<bool> {
@@ -875,7 +893,8 @@ fn page_rows(conn: &Connection, cells: Cells) -> Result<Vec<RunRow>, Error> {
         let (row, tokens) = rows.entry(key.clone()).or_insert_with(|| {
             (
                 RunRow {
-                    pricing_unit: key.pricing_unit(false).into(),
+                    // Filled in below, once per row.
+                    pricing_unit: String::new(),
                     key,
                     first_at_ms: cell.first,
                     last_at_ms: cell.last,
@@ -925,11 +944,8 @@ fn page_rows(conn: &Connection, cells: Cells) -> Result<Vec<RunRow>, Error> {
         if let RunKey::Run { run_id, .. } = &row.key {
             // The label can be on a segment outside the requested time range.
             row.session = conn.query_row("SELECT session FROM usage_event INDEXED BY usage_event_run_time WHERE run_ref=?1 AND producer='broca' AND session IS NOT NULL LIMIT 1", [run_id], |r| r.get(0)).optional()?;
-            row.pricing_unit = row
-                .key
-                .pricing_unit(has_broca_attempts(conn, run_id)?)
-                .into();
         }
+        row.pricing_unit = row.key.pricing_unit(conn)?.into();
     }
     Ok(rows)
 }
@@ -1190,13 +1206,9 @@ pub fn detail(conn: &Connection, request: &DetailRequest) -> Result<DetailReply,
         None
     };
     probe.phase("detail_page");
-    let has_attempts = match &request.key {
-        RunKey::Run { run_id, .. } => has_broca_attempts(conn, run_id)?,
-        _ => false,
-    };
     Ok(DetailReply {
         key: request.key.clone(),
-        pricing_unit: request.key.pricing_unit(has_attempts).into(),
+        pricing_unit: request.key.pricing_unit(conn)?.into(),
         items: items.into_values().collect(),
         totals: Totals {
             tokens: totals.tokens.finish(),

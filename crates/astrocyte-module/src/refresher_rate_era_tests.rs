@@ -487,7 +487,7 @@ fn a_mode_name_an_earlier_release_left_unpriced_gets_its_price_at_the_next_rates
         occurred_at_ms: None,
         model: Some("m-fast".into()),
         mode: None,
-        broca_attempt: false,
+        one_request: false,
         roles: vec![(
             "input".into(),
             "token".into(),

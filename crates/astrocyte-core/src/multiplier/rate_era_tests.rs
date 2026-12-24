@@ -135,7 +135,7 @@ fn reasoning_billed_as_history_controls_list_value_and_multiplier_at_call_time()
         occurred_at_ms: None,
         model: Some(model.into()),
         mode: None,
-        broca_attempt: false,
+        one_request: false,
         roles: vec![(
             "reasoning".into(),
             "token".into(),
@@ -230,7 +230,7 @@ fn reasoning_billed_as_valuation(
         occurred_at_ms: None,
         model: Some("gpt-6.1-sol".into()),
         mode: mode.map(str::to_owned),
-        broca_attempt: false,
+        one_request: false,
         roles: vec![
             (
                 "input".into(),
@@ -387,7 +387,7 @@ fn reasoning_billed_as_kimi_uses_the_dated_quota_donor_but_opencode_does_not() {
             occurred_at_ms: None,
             model: Some(model.into()),
             mode: None,
-            broca_attempt: false,
+            one_request: false,
             roles: vec![(
                 "reasoning".into(),
                 "token".into(),

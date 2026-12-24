@@ -5,11 +5,12 @@
 // See ../../LICENSE-tokscale for the full upstream license text.
 //
 // ASTROCYTE DIVERGENCE (whole file): upstream turns each Goose session row
-// into one `UnifiedMessage` for reporting. This copy keeps that unit (one
-// row per session, from the `accumulated_*` columns), the `model_name`
-// lookup in `model_config_json` and the `created_at` parse, and adds: a
-// read-only snapshot opened with `mode=ro` and `query_only`, counters read
-// strictly from their SQLite type (absent stays absent, a non-integer or
+// into one `UnifiedMessage` for reporting. This copy reads the rows of
+// `usage_ledger`, one per model request, and from the session row only what
+// those don't hold. It keeps upstream's `accumulated_*` columns, the
+// `model_name` lookup in `model_config_json` and the `created_at` parse, and
+// adds: a read-only snapshot opened with `mode=ro` and `query_only`, counters
+// read strictly from their SQLite type (absent stays absent, a non-integer or
 // negative value is counted, never zeroed), the cache-read and cache-write
 // columns upstream does not read, the session's working directory and last
 // update time. Dropped: the fallback from an absent accumulated counter to
@@ -21,31 +22,39 @@
 
 //! Goose session reader.
 //!
-//! Reads `sessions` rows of Goose's SQLite store
+//! Reads Goose's SQLite store
 //! (`$XDG_DATA_HOME/goose/sessions/sessions.db`, else
 //! `~/.local/share/goose/sessions/sessions.db`), which Goose owns: the store
 //! is opened read-only and never written, indexed or migrated.
 //!
-//! A [`GooseSession`] is ONE SESSION'S ACCUMULATED USAGE, NOT ONE CALL.
-//! Goose keeps no per-call usage: `messages.tokens` is NULL in all 26
-//! measured message rows, and only the `sessions` row carries running
-//! totals (`accumulated_*_tokens`) beside the last call's counters. Those
-//! totals grow while a session is live or resumed, so the caller must decide
-//! when a session is settled enough to record.
+//! Since schema version 15 (Goose 1.45) Goose adds one row to `usage_ledger`
+//! for each model request, in the transaction that adds the same counters to
+//! `accumulated_*_tokens` of the chat's `sessions` row. A [`GooseRequest`] is
+//! one such row. Rows are never changed, and only deleted with their chat.
 //!
-//! Token convention, measured 2026-09-24 on the development machine (1
-//! session, too few to establish one): `accumulated_total_tokens ==
-//! accumulated_input_tokens + accumulated_output_tokens` (122,726 is
-//! 119,008 plus 3,718). `accumulated_cache_read_tokens` (43,520) is not added on top,
-//! but whether it is inside the input count or outside the total altogether
-//! is NOT established, so beside a non-zero cache read or cache write the
-//! `input` role is underivable. No reasoning count exists; `output` is
-//! stored as reported.
+//! A [`GooseSession`] is a chat's accumulated usage WITHOUT ITS REQUESTS: what
+//! Goose spent before it kept a row per request. In a store without
+//! `usage_ledger` that is the whole chat. Such a total grows while the chat is
+//! live or resumed, so the caller must decide when it is settled enough to
+//! record.
+//!
+//! When Goose continues a chat from before the ledger, it first adds a row
+//! with `cost_source='carried_forward'` that holds the chat's total so far.
+//! That row is no request. Its amount is part of the [`GooseSession`].
+//!
+//! Token convention: in a request, `input_tokens` is the whole input and the
+//! cache counters are parts of it, for every provider. The accumulated
+//! counters are sums of the same values, but when their mapping was written
+//! only one measured session existed (2026-09-24), which did not show where
+//! the cache belongs. So beside a non-zero cache read or cache write the
+//! `input` role of a chat's total is underivable. It stays that way because
+//! totals recorded under that mapping are delivered again and must not differ.
+//! No reasoning count exists; `output` is stored as reported.
 
 use super::normalize_workspace_key;
 use super::roles::DerivedRole;
 use rusqlite::types::Value;
-use rusqlite::Row;
+use rusqlite::{Connection, Row, Statement};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -76,21 +85,80 @@ fn parse_timestamp_ms(text: Option<&str>) -> Option<i64> {
         .map(|timestamp| timestamp.and_utc().timestamp_millis())
 }
 
-/// Accumulated usage of one session in disjoint roles.
+/// Token usage in disjoint roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GooseSessionUsage {
-    /// `accumulated_input_tokens`; underivable beside a non-zero cache read
-    /// or cache write, whose place relative to it is unmeasured.
+pub struct GooseUsage {
     pub input: DerivedRole,
-    /// `accumulated_cache_read_tokens` verbatim.
     pub cache_read: Option<u64>,
-    /// `accumulated_cache_write_tokens` verbatim.
     pub cache_write: Option<u64>,
-    /// `accumulated_output_tokens` verbatim.
     pub output: Option<u64>,
 }
 
-/// One Goose session's accumulated usage. Not one call.
+impl GooseUsage {
+    /// Goose counts the cache parts inside `input_tokens`. A provider that
+    /// doesn't report one leaves it NULL, and then nothing is taken out for it.
+    fn of_request(counters: Counters) -> Self {
+        let cached = counters.cache_read.unwrap_or(0) + counters.cache_write.unwrap_or(0);
+        Self {
+            input: DerivedRole::difference(counters.input, Some(cached)),
+            cache_read: counters.cache_read,
+            cache_write: counters.cache_write,
+            output: counters.output,
+        }
+    }
+
+    /// The input of a total is underivable beside a non-zero cache counter
+    /// (see the token convention above).
+    fn of_total(counters: Counters) -> Self {
+        let cached = [counters.cache_read, counters.cache_write]
+            .into_iter()
+            .flatten()
+            .any(|count| count > 0);
+        Self {
+            input: DerivedRole::verbatim(counters.input).unless(cached),
+            cache_read: counters.cache_read,
+            cache_write: counters.cache_write,
+            output: counters.output,
+        }
+    }
+
+    /// Every counter is zero or absent.
+    pub fn is_empty(&self) -> bool {
+        matches!(self.input, DerivedRole::Absent | DerivedRole::Measured(0))
+            && [self.cache_read, self.cache_write, self.output]
+                .into_iter()
+                .flatten()
+                .all(|count| count == 0)
+    }
+}
+
+/// One model request: a row of `usage_ledger`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GooseRequest {
+    /// `usage_ledger.id`. Goose never reuses one within a database file.
+    pub id: i64,
+    pub session_id: String,
+    /// `created_timestamp`, in seconds: when the request's usage was known.
+    pub created_at_s: i64,
+    pub created_at_ms: i64,
+    /// The chat's `working_dir`, normalized.
+    pub project_root: Option<String>,
+    /// The chat's `provider_name`: the present one, because the row holds none.
+    pub provider: Option<String>,
+    /// The row's `model`.
+    pub model: Option<String>,
+    pub usage: GooseUsage,
+}
+
+/// A row of `usage_ledger` that can't be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GooseUnreadableRequest {
+    pub id: i64,
+    pub provider: Option<String>,
+    pub reason: String,
+}
+
+/// One chat's accumulated usage without its requests. Not one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GooseSession {
     /// `sessions.id` (for example `20260711_1`).
@@ -106,7 +174,11 @@ pub struct GooseSession {
     /// `updated_at`: when Goose last changed the session. The caller's quiet
     /// window is measured from it.
     pub updated_at_ms: Option<i64>,
-    pub usage: GooseSessionUsage,
+    /// The chat has at least one request in `usage_ledger`.
+    pub has_requests: bool,
+    /// The chat was created when the database already had `usage_ledger`.
+    pub created_with_ledger: bool,
+    pub usage: GooseUsage,
 }
 
 /// Counts for one read.
@@ -114,15 +186,29 @@ pub struct GooseSession {
 pub struct GooseReadCounts {
     /// Session payloads decoded, including rows with unreadable counters.
     pub rows_read: u64,
-    /// Rows with a counter that is not a non-negative integer (a real, a
-    /// text, a negative). Not read further and not ingested.
+    /// Session rows with a counter that is not a non-negative integer (a real,
+    /// a text, a negative). Not read further and not ingested.
     pub unreadable_rows: u64,
 }
 
-/// Result of one [`read_goose_sessions`] call.
+/// Where a read starts. The default reads every session and no requests.
+#[derive(Debug, Clone, Default)]
+pub struct GooseReadFrom {
+    /// Read sessions changed at or after this `GooseRead::through`.
+    pub updated: Option<f64>,
+    /// Sessions to read again even if they did not change.
+    pub recheck: HashSet<String>,
+    /// Read the ledger rows whose id is higher than this one.
+    pub request_id: i64,
+    /// Ledger rows to read at most.
+    pub request_limit: usize,
+}
+
+/// Result of one [`read_goose`] call.
 #[derive(Debug, Default)]
 pub struct GooseRead {
-    /// Every session with usage, ordered by id.
+    /// The selected sessions that have accumulated counters, and those of
+    /// every request in `requests`, ordered by id.
     pub sessions: Vec<GooseSession>,
     pub counts: GooseReadCounts,
     /// SQLite's normalized update-time ordinal, inclusive on the next read.
@@ -130,8 +216,25 @@ pub struct GooseRead {
     /// Unreadable rows must be reconsidered even if their update time is old.
     pub recheck: HashSet<String>,
     /// IDs seen by the main query, including sessions without usable usage.
-    /// Only a read without an `after` cursor inventories the whole store.
+    /// Only a read without an `updated` cursor inventories the whole store.
     pub seen: HashSet<String>,
+    /// The database has `usage_ledger`.
+    pub has_ledger: bool,
+    /// Ordered by id.
+    pub requests: Vec<GooseRequest>,
+    pub unreadable_requests: Vec<GooseUnreadableRequest>,
+    /// The highest ledger id this read saw, for the next `request_id`.
+    pub last_request_id: Option<i64>,
+    /// The read stopped at `request_limit`, so more rows may follow.
+    pub more_requests: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Counters {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
 }
 
 /// A counter column: `Ok(None)` for NULL, `Err` for anything that is not a
@@ -156,23 +259,27 @@ const SESSIONS_QUERY: &str = "SELECT id, working_dir, created_at, updated_at, pr
         accumulated_cache_read_tokens, accumulated_cache_write_tokens,
         julianday(updated_at) AS update_ordinal FROM sessions";
 
+/// The rows that `cost_source` marks as carried forward are no requests.
+const NO_REQUEST: &str = "'carried_forward'";
+
+/// When the database got `usage_ledger`: that is part of schema version 15,
+/// and a new database starts with its current version only.
+const LEDGER_SINCE_QUERY: &str = "SELECT MIN(applied_at) FROM schema_version WHERE version>=15";
+
 /// Reads every session row of the Goose store at `db_path` in one read-only
-/// snapshot. `Err` when the store cannot be opened or queried (a missing
-/// file included: the caller checks presence first).
+/// snapshot, and no requests. `Err` when the store cannot be opened or queried
+/// (a missing file included: the caller checks presence first).
 pub fn read_goose_sessions(db_path: &Path) -> Result<GooseRead, String> {
-    read_goose_sessions_since(db_path, None, &HashSet::new())
+    read_goose(db_path, &GooseReadFrom::default())
 }
 
-/// Read changed sessions, including every tie at the previous update time,
-/// plus sessions still unsettled or unreadable on the last committed read.
+/// Read one page of requests, and changed sessions: every tie at the previous
+/// update time, those still unsettled or unreadable on the last committed
+/// read, and those the page's requests belong to.
 /// No page limit splits timestamp ties. Goose owns the schema: without a
 /// producer update-time index SQLite still scans timestamp metadata, but old
 /// payloads and model JSON are not decoded on each tick.
-pub fn read_goose_sessions_since(
-    db_path: &Path,
-    after: Option<f64>,
-    recheck: &HashSet<String>,
-) -> Result<GooseRead, String> {
+pub fn read_goose(db_path: &Path, from: &GooseReadFrom) -> Result<GooseRead, String> {
     // ASTROCYTE DIVERGENCE: upstream's `sqlite_for_each_row` opens the store
     // with its default flags. Goose owns this store, so it is opened with
     // `mode=ro` and `query_only`, the same way the OpenCode reader opens
@@ -180,13 +287,22 @@ pub fn read_goose_sessions_since(
     // snapshot.
     let connection =
         super::sqlite_read::open_read_snapshot(readonly_uri(db_path)?, db_path, "Goose")?;
+    let mut ledger = LedgerSums::open(&connection)?;
+    let mut read = GooseRead {
+        has_ledger: ledger.is_some(),
+        ..GooseRead::default()
+    };
+    if ledger.is_some() && from.request_limit > 0 {
+        read_requests(&connection, from, &mut read)
+            .map_err(|error| format!("read Goose usage ledger: {error}"))?;
+    }
+
     let mut statement = connection
         .prepare(&format!("{SESSIONS_QUERY} WHERE ?1 IS NULL OR julianday(updated_at)>=?1 OR julianday(updated_at) IS NULL OR typeof(id)!='text' OR id='' ORDER BY id"))
         .map_err(|error| format!("prepare Goose sessions query: {error}"))?;
     let mut rows = statement
-        .query([after])
+        .query([from.updated])
         .map_err(|error| format!("query Goose sessions: {error}"))?;
-    let mut read = GooseRead::default();
     let mut seen = HashSet::new();
     loop {
         let row = match rows.next() {
@@ -194,12 +310,20 @@ pub fn read_goose_sessions_since(
             Ok(None) => break,
             Err(error) => return Err(format!("read Goose session row: {error}")),
         };
-        read_selected_row(row, &mut read, &mut seen)?;
+        read_selected_row(row, ledger.as_mut(), &mut read, &mut seen)?;
     }
     let mut statement = connection
         .prepare(&format!("{SESSIONS_QUERY} WHERE id=?1"))
         .map_err(|error| format!("prepare Goose unsettled query: {error}"))?;
-    for id in recheck.difference(&seen) {
+    let again: HashSet<String> = read
+        .requests
+        .iter()
+        .map(|request| &request.session_id)
+        .chain(&from.recheck)
+        .filter(|id| !seen.contains(*id))
+        .cloned()
+        .collect();
+    for id in &again {
         let mut rows = statement
             .query([id])
             .map_err(|error| format!("query Goose unsettled session: {error}"))?;
@@ -207,7 +331,7 @@ pub fn read_goose_sessions_since(
             .next()
             .map_err(|error| format!("read Goose unsettled session: {error}"))?
         {
-            read_selected_row(row, &mut read, &mut HashSet::new())?;
+            read_selected_row(row, ledger.as_mut(), &mut read, &mut HashSet::new())?;
         }
     }
     read.sessions
@@ -216,8 +340,181 @@ pub fn read_goose_sessions_since(
     Ok(read)
 }
 
+fn text(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<String>> {
+    Ok(match row.get::<_, Value>(column)? {
+        Value::Text(text) => Some(text),
+        _ => None,
+    })
+}
+
+fn non_blank(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty())
+}
+
+fn read_requests(
+    connection: &Connection,
+    from: &GooseReadFrom,
+    read: &mut GooseRead,
+) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT l.id AS id, l.session_id AS session_id, l.created_timestamp AS created_timestamp,
+                l.model AS model, l.input_tokens AS input_tokens, l.output_tokens AS output_tokens,
+                l.cache_read_tokens AS cache_read_tokens,
+                l.cache_write_tokens AS cache_write_tokens,
+                l.cost_source IS {NO_REQUEST} AS carried_forward,
+                s.provider_name AS provider_name, s.working_dir AS working_dir
+         FROM usage_ledger l LEFT JOIN sessions s ON s.id=l.session_id
+         WHERE l.id>?1 ORDER BY l.id LIMIT ?2"
+    ))?;
+    let limit = i64::try_from(from.request_limit).unwrap_or(i64::MAX);
+    let mut rows = statement.query([from.request_id, limit])?;
+    let mut rows_read = 0;
+    while let Some(row) = rows.next()? {
+        rows_read += 1;
+        let id = row.get("id")?;
+        read.last_request_id = Some(id);
+        if row.get("carried_forward")? {
+            continue;
+        }
+        let provider = non_blank(text(row, "provider_name")?);
+        match read_request(row, id, provider.clone())? {
+            Ok(request) => read.requests.push(request),
+            Err(reason) => read.unreadable_requests.push(GooseUnreadableRequest {
+                id,
+                provider,
+                reason,
+            }),
+        }
+    }
+    read.more_requests = rows_read == from.request_limit;
+    Ok(())
+}
+
+fn read_request(
+    row: &Row<'_>,
+    id: i64,
+    provider: Option<String>,
+) -> rusqlite::Result<Result<GooseRequest, String>> {
+    let mut values = [None; 4];
+    for (slot, column) in values.iter_mut().zip([
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+    ]) {
+        match counter(row, column)? {
+            Ok(value) => *slot = value,
+            Err(()) => return Ok(Err(format!("{column} is not a non-negative integer"))),
+        }
+    }
+    let [input, output, cache_read, cache_write] = values;
+    let Some(session_id) = text(row, "session_id")?.filter(|id| !id.is_empty()) else {
+        return Ok(Err("session_id is not a text".to_string()));
+    };
+    let created = match row.get::<_, Value>("created_timestamp")? {
+        Value::Integer(seconds) if seconds >= 0 => seconds
+            .checked_mul(1000)
+            .map(|milliseconds| (seconds, milliseconds)),
+        _ => None,
+    };
+    let Some((created_at_s, created_at_ms)) = created else {
+        return Ok(Err("created_timestamp is not a time in seconds".to_string()));
+    };
+    Ok(Ok(GooseRequest {
+        id,
+        session_id,
+        created_at_s,
+        created_at_ms,
+        project_root: text(row, "working_dir")?
+            .as_deref()
+            .and_then(normalize_workspace_key),
+        provider,
+        model: non_blank(text(row, "model")?),
+        usage: GooseUsage::of_request(Counters {
+            input,
+            output,
+            cache_read,
+            cache_write,
+        }),
+    }))
+}
+
+/// What `usage_ledger` says about one chat.
+struct LedgerSums<'conn> {
+    since_ms: Option<i64>,
+    requests: Statement<'conn>,
+}
+
+impl<'conn> LedgerSums<'conn> {
+    /// `None` for a store from before schema version 15.
+    fn open(connection: &'conn Connection) -> Result<Option<Self>, String> {
+        let open = || -> rusqlite::Result<Option<Self>> {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_ledger')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+            let since: Option<String> =
+                connection.query_row(LEDGER_SINCE_QUERY, [], |row| row.get(0))?;
+            Ok(Some(Self {
+                since_ms: parse_timestamp_ms(since.as_deref()),
+                requests: connection.prepare(&format!(
+                    "SELECT COUNT(*) AS requests, SUM(input_tokens) AS input_tokens,
+                            SUM(output_tokens) AS output_tokens,
+                            SUM(cache_read_tokens) AS cache_read_tokens,
+                            SUM(cache_write_tokens) AS cache_write_tokens
+                     FROM usage_ledger WHERE session_id=?1 AND cost_source IS NOT {NO_REQUEST}"
+                ))?,
+            }))
+        };
+        open().map_err(|error| format!("read Goose usage ledger: {error}"))
+    }
+
+    /// Whether the chat has requests, and `total` without them. Goose adds
+    /// each row's counters to the total, NULL as zero. `Err` when a sum is not
+    /// an integer.
+    fn without_requests(
+        &mut self,
+        session_id: &str,
+        total: Counters,
+    ) -> rusqlite::Result<(bool, Result<Counters, ()>)> {
+        self.requests.query_row([session_id], |row| {
+            let has_requests = row.get::<_, i64>("requests")? > 0;
+            let rest = |total: Option<u64>, column: &str| -> rusqlite::Result<Result<_, ()>> {
+                let requests = match row.get::<_, Value>(column)? {
+                    Value::Null => 0,
+                    Value::Integer(sum) => sum,
+                    _ => return Ok(Err(())),
+                };
+                let rest = |total: u64| {
+                    let rest = i128::from(total) - i128::from(requests);
+                    u64::try_from(rest.max(0)).map_err(|_| ())
+                };
+                Ok(total.map(rest).transpose())
+            };
+            let input = rest(total.input, "input_tokens")?;
+            let output = rest(total.output, "output_tokens")?;
+            let cache_read = rest(total.cache_read, "cache_read_tokens")?;
+            let cache_write = rest(total.cache_write, "cache_write_tokens")?;
+            let rest = || {
+                Ok(Counters {
+                    input: input?,
+                    output: output?,
+                    cache_read: cache_read?,
+                    cache_write: cache_write?,
+                })
+            };
+            Ok((has_requests, rest()))
+        })
+    }
+}
+
 fn read_selected_row(
     row: &Row<'_>,
+    ledger: Option<&mut LedgerSums<'_>>,
     read: &mut GooseRead,
     seen: &mut HashSet<String>,
 ) -> Result<(), String> {
@@ -235,7 +532,7 @@ fn read_selected_row(
         _ => None,
     };
     let bad_before = read.counts.unreadable_rows;
-    read_row(row, read).map_err(|error| format!("read Goose session row: {error}"))?;
+    read_row(row, ledger, read).map_err(|error| format!("read Goose session row: {error}"))?;
     if let Some(id) = id {
         if bad_before != read.counts.unreadable_rows {
             read.recheck.insert(id.clone());
@@ -245,8 +542,20 @@ fn read_selected_row(
     Ok(())
 }
 
-fn read_row(row: &Row<'_>, read: &mut GooseRead) -> rusqlite::Result<()> {
+fn read_row(
+    row: &Row<'_>,
+    ledger: Option<&mut LedgerSums<'_>>,
+    read: &mut GooseRead,
+) -> rusqlite::Result<()> {
     read.counts.rows_read += 1;
+    let created_at_ms = parse_timestamp_ms(text(row, "created_at")?.as_deref());
+    let created_with_ledger = ledger
+        .as_ref()
+        .and_then(|ledger| ledger.since_ms)
+        .is_some_and(|since| created_at_ms.is_some_and(|created| created >= since));
+    // A chat from after the ledger has its usage in there, so a total that
+    // can't be read hides nothing.
+    let unreadable = u64::from(!created_with_ledger);
     let counters = [
         "accumulated_input_tokens",
         "accumulated_output_tokens",
@@ -259,7 +568,7 @@ fn read_row(row: &Row<'_>, read: &mut GooseRead) -> rusqlite::Result<()> {
         match value? {
             Ok(value) => *slot = value,
             Err(()) => {
-                read.counts.unreadable_rows += 1;
+                read.counts.unreadable_rows += unreadable;
                 return Ok(());
             }
         }
@@ -268,34 +577,36 @@ fn read_row(row: &Row<'_>, read: &mut GooseRead) -> rusqlite::Result<()> {
     if values.iter().all(Option::is_none) {
         return Ok(());
     }
-    let text = |column: &str| -> rusqlite::Result<Option<String>> {
-        Ok(match row.get::<_, Value>(column)? {
-            Value::Text(text) => Some(text),
-            _ => None,
-        })
-    };
-    let Some(session_id) = text("id")?.filter(|id| !id.is_empty()) else {
+    let Some(session_id) = text(row, "id")?.filter(|id| !id.is_empty()) else {
         read.counts.unreadable_rows += 1;
         return Ok(());
     };
-    let cache_unmeasured =
-        cache_read.is_some_and(|read| read > 0) || cache_write.is_some_and(|write| write > 0);
-    let usage = GooseSessionUsage {
-        input: DerivedRole::verbatim(input).unless(cache_unmeasured),
+    let total = Counters {
+        input,
+        output,
         cache_read,
         cache_write,
-        output,
+    };
+    let (has_requests, rest) = match ledger {
+        Some(ledger) => ledger.without_requests(&session_id, total)?,
+        None => (false, Ok(total)),
+    };
+    let Ok(rest) = rest else {
+        read.counts.unreadable_rows += unreadable;
+        return Ok(());
     };
     read.sessions.push(GooseSession {
         session_id,
-        project_root: text("working_dir")?
+        project_root: text(row, "working_dir")?
             .as_deref()
             .and_then(normalize_workspace_key),
-        provider: text("provider_name")?.filter(|provider| !provider.trim().is_empty()),
-        model: parse_model_config(text("model_config_json")?.as_deref()),
-        created_at_ms: parse_timestamp_ms(text("created_at")?.as_deref()),
-        updated_at_ms: parse_timestamp_ms(text("updated_at")?.as_deref()),
-        usage,
+        provider: non_blank(text(row, "provider_name")?),
+        model: parse_model_config(text(row, "model_config_json")?.as_deref()),
+        created_at_ms,
+        updated_at_ms: parse_timestamp_ms(text(row, "updated_at")?.as_deref()),
+        has_requests,
+        created_with_ledger,
+        usage: GooseUsage::of_total(rest),
     });
     Ok(())
 }
@@ -303,7 +614,6 @@ fn read_row(row: &Row<'_>, read: &mut GooseRead) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::Connection;
 
     /// The `sessions` table as Goose (schema version 14) creates it.
     const SESSIONS_SCHEMA: &str = "CREATE TABLE sessions (
@@ -356,7 +666,7 @@ mod tests {
         assert_eq!(session.updated_at_ms, Some(1_783_781_670_000));
         assert_eq!(
             session.usage,
-            GooseSessionUsage {
+            GooseUsage {
                 input: DerivedRole::Measured(119008),
                 cache_read: Some(0),
                 cache_write: None,

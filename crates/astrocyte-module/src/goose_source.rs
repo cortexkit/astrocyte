@@ -4,17 +4,33 @@
 //! `astrocyte_readers::sessions::goose`. Goose owns that store; nothing here
 //! writes, indexes or migrates it.
 //!
-//! A Goose event is ONE SESSION'S ACCUMULATED USAGE, NOT ONE CALL: Goose
-//! keeps no per-call usage. A session is recorded once its own `updated_at`
-//! is at least [`GOOSE_QUIET_WINDOW_MS`] old on the drain's clock, so a live
-//! session's growing totals are not recorded mid-flight. A session recorded
-//! after its quiet window that later grows (Goose resumed it) is re-emitted
-//! with the new totals; the ledger then quarantines that redelivery. The
-//! quarantine is the correct and visible outcome: it is a real change in
-//! what Goose claims about the session, and it must never be overwritten or
-//! re-summed into a second event.
+//! One event is one model request: a row of `usage_ledger`, which Goose keeps
+//! since version 1.45. Its reference is `<session>:<seconds>:<row id>`. The time
+//! is in there because row ids start at 1 again when a person deletes the
+//! database, on the same day even with the same session id.
+//!
+//! What the ledger doesn't hold is ONE EVENT WITH A CHAT'S ACCUMULATED USAGE,
+//! NOT ONE CALL. Its reference is the session id. Goose keeps nothing finer for
+//! chats from before the ledger. While such a chat has no request in the ledger,
+//! it can still grow, so it is recorded once its own `updated_at` is at least
+//! [`GOOSE_QUIET_WINDOW_MS`] old on the drain's clock. If it grows after that,
+//! it is delivered again with the new totals and the ledger quarantines that
+//! delivery. The quarantine is the correct and visible outcome: it is a real
+//! change in what Goose claims about the session, and it must never be
+//! overwritten or re-summed into a second event.
+//!
+//! The ledger is append-only, so nothing may count twice:
+//!
+//! - A chat's total is recorded without the chat's requests.
+//! - Earlier versions recorded whole chats, requests included. The requests
+//!   such a total covers are left out ([`RecordedChat::holds`]).
+//! - A row's provider is the chat's present one and can change, so a recorded
+//!   request is never delivered again: the ledger would refuse it.
+//! - Chats that Goose runs through another app are left out
+//!   ([`COUNTED_ELSEWHERE`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(test, feature = "test-support"))]
 use std::ffi::OsString;
 #[cfg(any(test, feature = "test-support"))]
@@ -24,16 +40,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use astrocyte_core::fact::ChargeBasis;
-use astrocyte_core::ingest::EventRecordRequest;
+use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput};
 use astrocyte_readers::sessions::goose::{
-    read_goose_sessions_since, GooseReadCounts, GooseSession,
+    read_goose, GooseReadCounts, GooseReadFrom, GooseRequest, GooseSession, GooseUsage,
 };
+use rusqlite::OptionalExtension;
 
 use crate::refresher::harness_drain::{
-    derived_measurement, ensure_runtime_row, health_reason, record_requests,
-    record_source_discovery, remove_runtime_row, verbatim_measurement, HarnessSource,
+    derived_measurement, ensure_runtime_row, health_reason, record_requests_and_progress,
+    record_source_discovery, remove_runtime_row, verbatim_measurement, Coverage, DrainMode,
+    HarnessSource,
 };
-use crate::refresher::SourceDrainError;
+use crate::refresher::{SetAsideRecord, SourceDrainError};
 use crate::state::SharedState;
 
 pub(crate) const GOOSE_SOURCE_KEY: &str = "goose";
@@ -43,6 +61,28 @@ pub(crate) const GOOSE_SOURCE_KEY: &str = "goose";
 /// one resumed within a day of its last change is still being used.
 pub(crate) const GOOSE_QUIET_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 const FULL_PASS_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Ledger rows read and committed at once.
+const REQUEST_PAGE: usize = 2_000;
+
+/// Values of `provider_name` for programs that Goose starts with their own
+/// history on. They write their own session files, which the Claude Code,
+/// Codex, Gemini CLI and Pi readers count. Nothing else reads the history of
+/// `copilot-acp`, `amp-acp` and `cursor-agent`, so those are counted here.
+const COUNTED_ELSEWHERE: [&str; 6] = [
+    "claude-code",
+    "claude-acp",
+    "codex",
+    "codex-acp",
+    "gemini-cli",
+    "pi-acp",
+];
+
+/// A chat can change its provider, but Goose keeps only the present one. So a
+/// chat is judged as a whole, by the provider it has when it is read.
+fn counted_elsewhere(provider: Option<&str>) -> bool {
+    provider.is_some_and(|provider| COUNTED_ELSEWHERE.contains(&provider))
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct GooseDrainOutcome {
@@ -57,14 +97,15 @@ pub(crate) struct GooseDrainOutcome {
     /// judged. Not recorded; none measured.
     pub sessions_without_update_time: usize,
     pub sessions_emitted: usize,
+    pub requests_emitted: usize,
     pub rows_recorded: usize,
     pub exact_redeliveries: usize,
     pub quarantined_redeliveries: usize,
 }
 
 impl GooseDrainOutcome {
-    /// Usage seen and not recorded for a reason other than waiting out the
-    /// quiet window.
+    /// Usage in session totals seen and not recorded for a reason other than
+    /// waiting out the quiet window. Unreadable requests are set aside instead.
     pub fn usage_not_ingested(&self) -> u64 {
         self.counts.unreadable_rows + self.sessions_without_update_time as u64
     }
@@ -86,6 +127,11 @@ struct GooseCache {
     through: Option<f64>,
     recheck: HashSet<String>,
     last_full_ms: Option<i64>,
+    /// The highest ledger row id read and committed. After a start it is 0, and
+    /// [`RecordedChat`] keeps recorded requests from being delivered again.
+    request_id: i64,
+    /// The last page was full, so more ledger rows may be waiting.
+    more_requests: bool,
     signature: Option<(Option<(u64, u64)>, u64)>,
 }
 
@@ -93,6 +139,7 @@ struct GooseCache {
 pub(crate) struct GooseSource {
     store: GooseStore,
     quiet_window_ms: i64,
+    request_page: usize,
     cache: Mutex<GooseCache>,
 }
 
@@ -115,6 +162,7 @@ impl GooseSource {
                 Err(error) => GooseStore::Unresolved(error.to_string()),
             },
             quiet_window_ms: GOOSE_QUIET_WINDOW_MS,
+            request_page: REQUEST_PAGE,
             cache: Mutex::new(GooseCache::default()),
         }
     }
@@ -143,6 +191,7 @@ impl GooseSource {
                 Err(reason) => GooseStore::Unresolved(reason),
             },
             quiet_window_ms: GOOSE_QUIET_WINDOW_MS,
+            request_page: REQUEST_PAGE,
             cache: Mutex::new(GooseCache::default()),
         }
     }
@@ -153,11 +202,13 @@ impl GooseSource {
         Self {
             store: GooseStore::Path(db_path.into()),
             quiet_window_ms: GOOSE_QUIET_WINDOW_MS,
+            request_page: REQUEST_PAGE,
             cache: Mutex::new(GooseCache::default()),
         }
     }
 
-    /// Read the store and commit every session past its quiet window.
+    /// Read the store and commit the next page of requests and every session
+    /// total that is due.
     ///
     /// The store is queried on every drain, never skipped on an unchanged
     /// length or mtime: file metadata is not a reliable change signal. Update
@@ -194,6 +245,8 @@ impl GooseSource {
                 cache.last_full_ms = None;
                 cache.recheck.clear();
                 cache.sent.clear();
+                cache.request_id = 0;
+                cache.more_requests = false;
                 return Ok(GooseDrainOutcome {
                     root_absent: true,
                     ..GooseDrainOutcome::default()
@@ -235,41 +288,87 @@ impl GooseSource {
                 recorded_at_ms < last
                     || recorded_at_ms.saturating_sub(last) >= FULL_PASS_INTERVAL_MS
             });
-        let read = read_goose_sessions_since(
+        let from_request = if replaced { 0 } else { cache.request_id };
+        let read = read_goose(
             db_path,
-            if full { None } else { cache.through },
-            &cache.recheck,
+            &GooseReadFrom {
+                updated: if full { None } else { cache.through },
+                recheck: cache.recheck.clone(),
+                request_id: from_request,
+                request_limit: self.request_page,
+            },
         )?;
-        let mut recheck = read.recheck;
-        let through = read.through;
         outcome.store_read = true;
         outcome.counts = read.counts;
-        let mut requests = Vec::new();
+
+        let evidence: Vec<_> = read
+            .unreadable_requests
+            .iter()
+            .filter(|row| !counted_elsewhere(row.provider.as_deref()))
+            .map(|row| SetAsideRecord {
+                locator: format!("{db_path:?}:usage_ledger:{}", row.id),
+                reason: row.reason.clone(),
+                spending_missing: true,
+            })
+            .collect();
+        let mut requests = new_requests(state, read.requests, &read.sessions)?;
+        outcome.requests_emitted = requests.len();
+
+        let mut recheck = read.recheck;
         let mut sent_now = Vec::new();
         for session in read.sessions {
-            match session.updated_at_ms {
-                None => {
-                    recheck.insert(session.session_id);
-                    outcome.sessions_without_update_time += 1;
+            if counted_elsewhere(session.provider.as_deref()) {
+                continue;
+            }
+            if read.has_ledger && (session.created_with_ledger || session.usage.is_empty()) {
+                // Goose writes a row for everything it spends since it has the
+                // ledger. The rest of a newer chat came in with an import, and
+                // the exported chat counts it.
+                continue;
+            }
+            if session.has_requests {
+                // From now on only the rows grow, so the rest is final. Its
+                // provider and model are the chat's present ones: delivering a
+                // recorded total again could only be refused.
+                if RecordedChat::read_total(state, &session.session_id)?.is_some() {
+                    continue;
                 }
-                Some(updated) if recorded_at_ms.saturating_sub(updated) < self.quiet_window_ms => {
-                    outcome.sessions_live += 1;
-                    recheck.insert(session.session_id);
-                }
-                Some(_) => {
-                    let request = map_session(session)?;
-                    if cache.sent.get(&request.producer_ref) != Some(&request) {
-                        sent_now.push((request.producer_ref.clone(), request.clone()));
-                        requests.push(request);
+            } else {
+                match session.updated_at_ms {
+                    None => {
+                        recheck.insert(session.session_id);
+                        outcome.sessions_without_update_time += 1;
+                        continue;
                     }
+                    Some(updated)
+                        if recorded_at_ms.saturating_sub(updated) < self.quiet_window_ms =>
+                    {
+                        outcome.sessions_live += 1;
+                        recheck.insert(session.session_id);
+                        continue;
+                    }
+                    Some(_) => {}
                 }
             }
+            let request = map_session(session)?;
+            if cache.sent.get(&request.producer_ref) != Some(&request) {
+                sent_now.push((request.producer_ref.clone(), request.clone()));
+                requests.push(request);
+            }
         }
-        outcome.sessions_emitted = requests.len();
+        outcome.sessions_emitted = sent_now.len();
 
-        let tally = record_requests(state, GOOSE_SOURCE_KEY, &requests, recorded_at_ms, &|| {
-            stop.load(Ordering::Relaxed)
-        })?;
+        let tally = record_requests_and_progress(
+            state,
+            GOOSE_SOURCE_KEY,
+            &requests,
+            &evidence,
+            None,
+            recorded_at_ms,
+            &|| stop.load(Ordering::Relaxed),
+            DrainMode::Full,
+            Coverage::of(read.more_requests, false),
+        )?;
         outcome.rows_recorded = tally.recorded;
         outcome.exact_redeliveries = tally.exact_redeliveries;
         outcome.quarantined_redeliveries = tally.quarantined_redeliveries;
@@ -280,15 +379,17 @@ impl GooseSource {
         }
         cache.recheck = recheck;
         cache.through = if full {
-            through
+            read.through
         } else {
-            through
+            read.through
                 .or(cache.through)
                 .map(|next| cache.through.map_or(next, |old| old.max(next)))
         };
         if full {
             cache.last_full_ms = Some(recorded_at_ms);
         }
+        cache.request_id = read.last_request_id.unwrap_or(from_request);
+        cache.more_requests = read.more_requests;
         cache.signature = Some(signature);
         Ok(outcome)
     }
@@ -297,6 +398,13 @@ impl GooseSource {
 impl HarnessSource for GooseSource {
     fn source_key(&self) -> &'static str {
         GOOSE_SOURCE_KEY
+    }
+
+    fn has_unread_history(&self) -> bool {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .more_requests
     }
 
     fn drain_for_health(
@@ -314,15 +422,209 @@ impl HarnessSource for GooseSource {
     }
 }
 
-fn map_session(session: GooseSession) -> Result<EventRecordRequest, String> {
-    let usage = session.usage;
-    // These quantities are ONE SESSION'S ACCUMULATED USAGE, not one call's.
-    // The input quantity is the sum of every call's input, not a request's
-    // context size, so nothing may select an `.above_context` price tier
-    // from it. That is safe today only because the event carries
-    // `charge_basis = unknown` and so never prices; anyone who later
-    // declares a charge basis for Goose must price it without tier
-    // selection.
+/// What our ledger holds of one chat.
+struct RecordedChat {
+    /// The id and time of the recorded request with the highest id.
+    last_request: Option<(i64, i64)>,
+    /// Requests up to this time are part of the recorded total.
+    covered_until_ms: Option<i64>,
+}
+
+/// The recorded total of a chat.
+struct RecordedTotal {
+    recorded_at_ms: i64,
+    quantities: BTreeMap<String, i64>,
+}
+
+impl RecordedChat {
+    /// `rest` is the chat's total without its requests, or `None` when it
+    /// can't be read.
+    fn read(
+        state: &SharedState,
+        session_id: &str,
+        rest: Option<GooseUsage>,
+    ) -> Result<Self, String> {
+        let rest = rest
+            .map(|usage| Ok::<_, String>(quantities(&total_measurements(usage)?)))
+            .transpose()?;
+        // Earlier versions recorded the whole chat, so their total differs from
+        // the rest by the chat's requests up to then. Goose adds no request to
+        // a chat that had been quiet for a day, so none is half covered. A
+        // total whose rest can't be read may be such a one too.
+        let covered_until_ms = Self::read_total(state, session_id)?
+            .filter(|total| rest.as_ref() != Some(&total.quantities))
+            .map(|total| total.recorded_at_ms);
+        Ok(Self {
+            last_request: Self::read_last_request(state, session_id)?,
+            covered_until_ms,
+        })
+    }
+
+    fn read_total(state: &SharedState, session_id: &str) -> Result<Option<RecordedTotal>, String> {
+        state.with_conn(|conn| {
+            let read = || -> rusqlite::Result<Option<RecordedTotal>> {
+                let event: Option<(i64, i64)> = conn
+                    .prepare_cached(
+                        "SELECT event_key,recorded_at_ms FROM usage_event
+                         WHERE producer=?1 AND producer_lineage=?2 AND producer_ref=?2",
+                    )?
+                    .query_row([GOOSE_SOURCE_KEY, session_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()?;
+                let Some((event_key, recorded_at_ms)) = event else {
+                    return Ok(None);
+                };
+                let quantities = conn
+                    .prepare_cached(
+                        "SELECT role,quantity_units FROM measurement
+                         WHERE event_key=?1 AND quantity_units<>0",
+                    )?
+                    .query_map([event_key], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                Ok(Some(RecordedTotal {
+                    recorded_at_ms,
+                    quantities,
+                }))
+            };
+            read().map_err(|error| format!("read recorded Goose total: {error}"))
+        })
+    }
+
+    fn read_last_request(
+        state: &SharedState,
+        session_id: &str,
+    ) -> Result<Option<(i64, i64)>, String> {
+        state.with_conn(|conn| {
+            let read = || -> rusqlite::Result<Option<(i64, i64)>> {
+                // `;` follows `:`, so this is every reference that starts with
+                // `<session>:`, without the one of the chat's total.
+                let mut statement = conn.prepare_cached(
+                    "SELECT producer_ref FROM usage_event
+                     WHERE producer=?1 AND producer_lineage=?2
+                       AND producer_ref>?2||':' AND producer_ref<?2||';'",
+                )?;
+                let mut rows = statement.query([GOOSE_SOURCE_KEY, session_id])?;
+                let mut last = None;
+                while let Some(row) = rows.next()? {
+                    let reference: String = row.get(0)?;
+                    last = last.max(parse_request_ref(&reference));
+                }
+                Ok(last)
+            };
+            read().map_err(|error| format!("read recorded Goose requests: {error}"))
+        })
+    }
+
+    /// Whether `request` is recorded already, or was passed over for a reason
+    /// that still holds. Rows are committed in the order of their ids, so a
+    /// row below the last recorded one was read before: it is recorded, set
+    /// aside, or was left out while the chat ran through another app. A later
+    /// time means a new database whose ids started at 1 again.
+    fn holds(&self, request: &GooseRequest) -> bool {
+        self.last_request
+            .is_some_and(|(id, at_s)| request.id <= id && request.created_at_s <= at_s)
+            || self
+                .covered_until_ms
+                .is_some_and(|until| request.created_at_ms <= until)
+    }
+}
+
+fn request_ref(request: &GooseRequest) -> String {
+    format!(
+        "{}:{}:{}",
+        request.session_id, request.created_at_s, request.id
+    )
+}
+
+/// The row id and the time in seconds of a [`request_ref`].
+fn parse_request_ref(reference: &str) -> Option<(i64, i64)> {
+    let mut parts = reference.rsplitn(3, ':');
+    let id = parts.next()?.parse().ok()?;
+    let at_s = parts.next()?.parse().ok()?;
+    Some((id, at_s))
+}
+
+/// The quantities that are not zero: Goose turns an absent counter of a total
+/// into zero when it continues the chat, and that changes nothing.
+fn quantities(measurements: &[MeasurementInput]) -> BTreeMap<String, i64> {
+    measurements
+        .iter()
+        .filter_map(|measured| Some((measured.role.clone(), measured.quantity_units?)))
+        .filter(|(_, quantity)| *quantity != 0)
+        .collect()
+}
+
+/// The requests of one page that have to be recorded.
+fn new_requests(
+    state: &SharedState,
+    page: Vec<GooseRequest>,
+    sessions: &[GooseSession],
+) -> Result<Vec<EventRecordRequest>, String> {
+    let rests: HashMap<&str, GooseUsage> = sessions
+        .iter()
+        .map(|session| (session.session_id.as_str(), session.usage))
+        .collect();
+    let mut chats: HashMap<String, RecordedChat> = HashMap::new();
+    let mut requests = Vec::new();
+    for request in page {
+        if counted_elsewhere(request.provider.as_deref()) {
+            continue;
+        }
+        let chat = match chats.entry(request.session_id.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let rest = rests.get(entry.key().as_str()).copied();
+                let chat = RecordedChat::read(state, entry.key(), rest)?;
+                entry.insert(chat)
+            }
+        };
+        if !chat.holds(&request) {
+            requests.push(map_request(request)?);
+        }
+    }
+    Ok(requests)
+}
+
+fn map_request(request: GooseRequest) -> Result<EventRecordRequest, String> {
+    let usage = request.usage;
+    let mut measurements = Vec::with_capacity(4);
+    measurements.extend(derived_measurement(
+        "input",
+        "usage_ledger.input_tokens",
+        usage.input,
+    )?);
+    measurements.extend(verbatim_measurement(
+        "cache_read",
+        "usage_ledger.cache_read_tokens",
+        usage.cache_read,
+    )?);
+    measurements.extend(verbatim_measurement(
+        "cache_write",
+        "usage_ledger.cache_write_tokens",
+        usage.cache_write,
+    )?);
+    measurements.extend(verbatim_measurement(
+        "output",
+        "usage_ledger.output_tokens",
+        usage.output,
+    )?);
+    Ok(EventRecordRequest {
+        producer_ref: request_ref(&request),
+        project_root: request.project_root,
+        occurred_at_ms: Some(request.created_at_ms),
+        provider: request.provider,
+        model: request.model,
+        measurements,
+        ..event_of(request.session_id)
+    })
+}
+
+/// These quantities are ONE SESSION'S ACCUMULATED USAGE, not one call's. The
+/// input quantity is the sum of every call's input, not a request's context
+/// size, so nothing may select an `.above_context` price tier from it. Pricing
+/// tells a total from a request by its reference (`EVENT_ONE_REQUEST_SQL`).
+fn total_measurements(usage: GooseUsage) -> Result<Vec<MeasurementInput>, String> {
     let mut measurements = Vec::with_capacity(4);
     measurements.extend(derived_measurement(
         "input",
@@ -344,28 +646,44 @@ fn map_session(session: GooseSession) -> Result<EventRecordRequest, String> {
         "sessions.accumulated_output_tokens",
         usage.output,
     )?);
+    Ok(measurements)
+}
 
+fn map_session(session: GooseSession) -> Result<EventRecordRequest, String> {
     Ok(EventRecordRequest {
-        producer: GOOSE_SOURCE_KEY.to_string(),
-        producer_lineage: Some(session.session_id.clone()),
-        // One event per session: the session id is the whole identity.
+        // One total per session: the session id is the whole identity.
         producer_ref: session.session_id.clone(),
+        project_root: session.project_root,
+        // The session's start, as upstream dates it.
+        occurred_at_ms: session.created_at_ms,
+        provider: session.provider,
+        model: session.model,
+        measurements: total_measurements(session.usage)?,
+        ..event_of(session.session_id)
+    })
+}
+
+/// What every Goose event of a session has in common.
+fn event_of(session_id: String) -> EventRecordRequest {
+    EventRecordRequest {
+        producer: GOOSE_SOURCE_KEY.to_string(),
+        producer_lineage: Some(session_id.clone()),
+        producer_ref: String::new(),
         prior_event_ref: None,
         harness: None,
-        project_root: session.project_root,
-        session: Some(session.session_id),
+        project_root: None,
+        session: Some(session_id),
         run_ref: None,
         flow_ref: None,
         runner: None,
         work_class: None,
-        // The session's start, as upstream dates it.
-        occurred_at_ms: session.created_at_ms,
+        occurred_at_ms: None,
         emitted_at_ms: None,
         terminal_status: None,
         attempt_ordinal: None,
         vendor_request_id: None,
-        provider: session.provider,
-        model: session.model,
+        provider: None,
+        model: None,
         account_ref: None,
         auth_selection: None,
         resolved_credential: None,
@@ -375,11 +693,11 @@ fn map_session(session: GooseSession) -> Result<EventRecordRequest, String> {
         charge_basis_overrides: None,
         // No column states how Goose authenticated; `provider_name` (for
         // example `chatgpt_codex`) names a provider integration, not who
-        // paid. See the tier note above before changing this.
+        // paid.
         charge_basis: ChargeBasis::Unknown,
-        measurements,
+        measurements: Vec::new(),
         step_detail: Default::default(),
-    })
+    }
 }
 
 // The SQLite reconciliation fixtures keep all token counts within i64.
@@ -391,7 +709,6 @@ mod tests {
     use crate::state::test_state;
     use astrocyte_readers::sessions::goose::read_goose_sessions;
     use rusqlite::Connection;
-    use std::collections::BTreeMap;
     use tempfile::TempDir;
 
     static NEVER_STOP: AtomicBool = AtomicBool::new(false);

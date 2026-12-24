@@ -19,7 +19,8 @@ use crate::step_tier::MODEL_RUNNER;
 /// The harnesses whose live steps the ledger's rows are: the feed, the steps
 /// in memory and the session list are built from their recorded events. Each
 /// one but [`ANTIGRAVITY`] is also the producer of its events, which are one
-/// model step each. Goose records session spend totals, not steps.
+/// model step each. Goose isn't one of them: the event of a chat from before
+/// its usage ledger is the total of many steps.
 pub const CACHE_HARNESSES: [&str; 8] = [
     ANTIGRAVITY,
     "claude-code",
@@ -1032,7 +1033,7 @@ pub fn unrecorded_step(
     let at = row.occurred_at_ms;
     // Only these harnesses have one ledger event per model step. Another
     // producer's events sum several steps (BROCA records a run segment, Goose
-    // a session total), so they are no baseline for a single step: such a
+    // may record a chat's total), so they are no baseline for a single step: such a
     // session is judged from its announced steps alone.
     let ledger_has_steps = CACHE_HARNESSES.contains(&producer);
     let recorded_latest: Option<i64> = if ledger_has_steps {

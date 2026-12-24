@@ -1,7 +1,7 @@
 //! Independent list-value partitions. Recorded spend uses the summary reducer unchanged.
 use super::{row_diff::Table, *};
 use crate::pricing::EVENT_PRICING_MODE_SQL;
-use crate::valuation::{list_value_event, EventTokens, ListValue, Unvalued};
+use crate::valuation::{list_value_event, EventTokens, ListValue, Unvalued, EVENT_ONE_REQUEST_SQL};
 
 // Never serve cached values under a superseded pricing rule, even before the
 // refresher has started the rebuild. The rule that prices unreported flex and
@@ -197,7 +197,7 @@ fn reduce_both(
     let mut payers = BTreeMap::new();
     let mut stmt = conn.prepare(&format!(
         "SELECT e.event_key,COALESCE(e.resolved_credential,e.auth_selection),
-                b.event_key IS NOT NULL,{EVENT_PRICING_MODE_SQL},e.media_facts
+                {EVENT_ONE_REQUEST_SQL},{EVENT_PRICING_MODE_SQL},e.media_facts
          FROM usage_event e LEFT JOIN broca_attempt_detail b ON b.event_key=e.event_key
          LEFT JOIN event_requested_mode r ON r.event_key=e.event_key
          WHERE e.event_key IN (SELECT event_key FROM usage_event WHERE {filter})"
@@ -240,7 +240,7 @@ fn reduce_both(
             (attribution::Attribution::default(), false)
         };
         let measured = measurements.remove(&event.key).unwrap_or_default();
-        let (payer, broca_attempt, mode, media) = payers.remove(&event.key).unwrap_or_default();
+        let (payer, one_request, mode, media) = payers.remove(&event.key).unwrap_or_default();
         // The generic token valuer knows prompt tiers, modes and cache lifetimes,
         // but not the exact selectors recorded by a media producer.
         let uses_measurement_rate = |unit: &str| {
@@ -260,7 +260,7 @@ fn reduce_both(
             occurred_at_ms: event.occurred_at_ms,
             model: key.0[Grouping::Model as usize].clone(),
             mode,
-            broca_attempt,
+            one_request,
             roles: measured
                 .iter()
                 .filter(|((_, unit, _, _, _), _, _)| !uses_measurement_rate(unit))

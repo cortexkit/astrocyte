@@ -5,7 +5,7 @@ fn shared_event(measurements: &[(&str, &str, i64)]) -> EventTokens {
         occurred_at_ms: None,
         model: Some("m".into()),
         mode: None,
-        broca_attempt: false,
+        one_request: false,
         roles: measurements
             .iter()
             .map(|(role, unit, quantity)| {

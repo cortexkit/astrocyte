@@ -25,7 +25,7 @@ fn cache_write_call(quantity: i64, unit: &str) -> EventTokens {
         occurred_at_ms: None,
         model: Some(XAI_MODEL.into()),
         mode: None,
-        broca_attempt: false,
+        one_request: false,
         roles: vec![(
             "cache_write".into(),
             unit.into(),

@@ -55,8 +55,8 @@ const MIN_ANSWERS: u64 = 3;
 const OPENCODE: &str = "opencode";
 
 /// Sources whose records never become feed rows: the Model Runner's store and
-/// the media feed hold no harness steps, and Goose holds session totals. How
-/// far they are read says nothing about missing steps.
+/// the media feed hold no harness steps, and Goose's requests don't go to the
+/// feed. How far they are read says nothing about missing steps.
 const SOURCES_WITHOUT_STEPS: [&str; 3] = ["broca", "colliculus", "goose"];
 
 const LAST_HOUR_SQL: &str = "SELECT f.harness,f.step_ref,f.source,f.row_json,e.facts_json

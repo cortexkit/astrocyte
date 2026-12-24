@@ -26,7 +26,7 @@ use crate::fact::ChargeBasis;
 use crate::ingest::INCLUSIVE_OUTPUT_SOURCE;
 use crate::money::{round_nano_num, MoneyError, NUMERATOR_SCALE};
 use crate::multiplier::{rates_from_snapshot, ModelResolution};
-use crate::valuation::{is_one_request, RateSelection};
+use crate::valuation::{is_one_request, RateSelection, EVENT_ONE_REQUEST_SQL};
 
 mod time_window;
 
@@ -491,7 +491,7 @@ fn read_plan_in_tx(
             "SELECT e.provider,e.model,e.account_ref,e.occurred_at_ms,e.charge_basis,e.currency,
                     e.pricing_generation,e.producer,e.event_key,e.media_facts,
                     COALESCE(e.resolved_credential,e.auth_selection),{EVENT_PRICING_MODE_SQL},
-                    b.event_key IS NOT NULL
+                    {EVENT_ONE_REQUEST_SQL}
              FROM usage_event e LEFT JOIN broca_attempt_detail b USING(event_key)
              LEFT JOIN event_requested_mode r USING(event_key)
              WHERE e.event_id=?1"

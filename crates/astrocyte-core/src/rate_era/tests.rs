@@ -64,7 +64,7 @@ fn numerator(
         occurred_at_ms: None,
         model: Some(model.into()),
         mode: None,
-        broca_attempt: false,
+        one_request: false,
         roles: vec![(
             role.into(),
             unit.into(),
@@ -205,7 +205,7 @@ fn rate_era_speed_twin_history_values_fast_calls_from_the_twins_start() {
             occurred_at_ms: None,
             model: Some("kimi-k3.1-pro".into()),
             mode: mode.map(str::to_owned),
-            broca_attempt: false,
+            one_request: false,
             roles: vec![(
                 "input".into(),
                 "token".into(),

@@ -14,17 +14,28 @@ use crate::pricing::{effective_output, prompt_size, EffectiveOutput, PromptSize}
 
 /// Whether an event is exactly one model call. The ledger and the list value
 /// both place only such an event in a context tier.
-pub(crate) fn is_one_request(producer: &str, broca_attempt: bool) -> bool {
-    broca_attempt || PER_REQUEST_PRODUCERS.contains(&producer)
+///
+/// `one_request` answers for the producers that have both kinds of events, as
+/// [`EVENT_ONE_REQUEST_SQL`] does.
+pub(crate) fn is_one_request(producer: &str, one_request: bool) -> bool {
+    one_request || PER_REQUEST_PRODUCERS.contains(&producer)
 }
+
+/// Whether `usage_event e` is one request although other events of its producer
+/// are not, given `LEFT JOIN broca_attempt_detail b`: a BROCA attempt, or one
+/// request of a Goose chat. The request's reference starts with its session,
+/// and the reference of a chat's total is the session alone.
+pub(crate) const EVENT_ONE_REQUEST_SQL: &str = "(b.event_key IS NOT NULL
+    OR IFNULL(e.producer='goose' AND instr(e.producer_ref,e.session||':')=1,0))";
 
 /// Producers whose usage event is exactly one model call, so a tiered rate
 /// (`.above_context.<size>`) can be decided from the event's own prompt.
 /// `docs/harness-readers.md` says for each source what one event is. The others
-/// may bundle many calls into one event: Goose reports a whole session, and a
-/// BROCA run without attempt facts reaches prompts of 10.7M tokens, ten times
-/// any context limit. Their list value uses the base rate, and their tokens are
-/// counted as flagged.
+/// may bundle many calls into one event: a Goose event can be the total of a
+/// whole chat, and a BROCA run without attempt facts reaches prompts of 10.7M
+/// tokens, ten times any context limit. [`EVENT_ONE_REQUEST_SQL`] finds the
+/// single requests among them. The list value of the rest uses the base rate,
+/// and their tokens are counted as flagged.
 pub(crate) const PER_REQUEST_PRODUCERS: [&str; 7] = [
     "claude-code",
     "codex",
@@ -48,7 +59,8 @@ pub struct EventTokens {
     /// The effective catalog mode, including `standard` for requested-only
     /// discounts. `None` means no mode was recorded.
     pub mode: Option<String>,
-    pub broca_attempt: bool,
+    /// See [`EVENT_ONE_REQUEST_SQL`].
+    pub one_request: bool,
     pub roles: Vec<MeasuredRole>,
 }
 
@@ -482,7 +494,7 @@ pub fn value_event(
     // one call. Each role uses its own largest exceeded threshold.
     // The prompt is read from the event's measurements as stored, including
     // lifetime-split cache writes, using the ledger's prompt-size function.
-    let per_request = is_one_request(&event.producer, event.broca_attempt);
+    let per_request = is_one_request(&event.producer, event.one_request);
     let prompt =
         prompt_size(event.roles.iter().map(|(role, unit, _, units, exponent)| {
             (role.as_str(), unit.as_str(), *units, *exponent)
