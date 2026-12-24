@@ -35,8 +35,8 @@ use subc_client_rs::{
         ConfigDeclareRequest, ConfigReviewReply, ConfigReviewRequest, ConfigState, ConfigView,
     },
     BindDecision, ConnectionEnd, HandlerOutcome, HealthReport, HealthStatus, ModuleHandler,
-    ModuleStopHandle, OperatorConfirmError, RequestClass, RequestCtx, RequestPools,
-    RouteBindRequest, RouteCloseReason, RouteHandle, ServeOptions, SubcModuleError,
+    ModuleStopHandle, RequestClass, RequestCtx, RequestPools, RouteBindRequest, RouteCloseReason,
+    RouteHandle, ServeOptions, SubcModuleError,
 };
 use subc_protocol::{
     manifest::{
@@ -932,12 +932,12 @@ impl ModuleHandler for AstrocyteHandler {
                 )
                 .await
             {
+                // The client's own sentence for each reason says what the person
+                // can do. It never repeats the daemon's message, which may
+                // contain private detail.
                 return refusal(
                     "operator_confirmation_refused",
-                    format!(
-                        "Ledger write confirmation refused: {}",
-                        confirmation_reason(error)
-                    ),
+                    format!("The ledger wasn't changed: {error}"),
                 );
             }
         }
@@ -1226,24 +1226,6 @@ fn decimal(units: i64, exponent: u64) -> String {
     let (whole, fraction) = digits.split_at(digits.len() - places);
     let sign = if units < 0 { "-" } else { "" };
     format!("{sign}{whole}.{:0<2}", fraction.trim_end_matches('0'))
-}
-
-/// The client reduces daemon failures to typed reasons. Do not echo daemon
-/// messages, which may contain private detail, or retry a failed confirmation.
-fn confirmation_reason(error: OperatorConfirmError) -> &'static str {
-    match error {
-        OperatorConfirmError::Declined => "operator_declined",
-        OperatorConfirmError::Backoff { .. } => "operator_declined (backoff)",
-        OperatorConfirmError::PresenceUnavailable => "operator_presence_unavailable",
-        OperatorConfirmError::PresenceUnsupportedPlatform => {
-            "operator_presence_unavailable (unsupported_platform)"
-        }
-        OperatorConfirmError::SummaryInvalid => "operator_summary_invalid",
-        OperatorConfirmError::OperationInvalid => "operator_operation_invalid",
-        OperatorConfirmError::NotPermitted => "operator confirmation not permitted for this route",
-        OperatorConfirmError::Unsupported => "daemon does not support operator confirmation",
-        _ => "operator_presence_unavailable",
-    }
 }
 
 fn health_report(public_projection: &PublicProjection) -> HealthReport {

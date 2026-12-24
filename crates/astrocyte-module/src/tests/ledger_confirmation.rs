@@ -228,22 +228,51 @@ async fn ledger_confirmation_approved_dispatches_each_write_without_holding_writ
 async fn ledger_confirmation_refusal_or_failure_leaves_store_unchanged() {
     let mut rig = ConfirmationRig::start(true, true).await;
     let before = store_snapshot(&rig.state);
-    for (index, (code, detail)) in [
-        ("operator_declined", Value::Null),
+    for (index, (code, detail, sentence)) in [
+        ("operator_declined", Value::Null, "declined the write"),
         (
             "operator_declined",
             json!({"reason": "backoff", "retry_after_ms": 5_000}),
+            "a recent decline",
         ),
-        ("operator_presence_unavailable", Value::Null),
+        (
+            "operator_presence_unavailable",
+            Value::Null,
+            "didn't complete.",
+        ),
+        (
+            "operator_presence_unavailable",
+            json!({"reason": "timeout"}),
+            "didn't complete in time",
+        ),
         (
             "operator_presence_unavailable",
             json!({"reason": "unsupported_platform"}),
+            "can't show the Verify it's you prompt",
         ),
-        ("operator_summary_invalid", Value::Null),
-        ("operator_request_not_permitted", Value::Null),
-        ("unsupported_control_frame", Value::Null),
-        ("unknown_failure", Value::Null),
-        ("malformed_reply", Value::Null),
+        (
+            "operator_presence_unavailable",
+            json!({"reason": "account_without_password"}),
+            "password",
+        ),
+        (
+            "operator_presence_unavailable",
+            json!({"reason": "app_only"}),
+            "only from the Alfonso app",
+        ),
+        (
+            "operator_summary_invalid",
+            Value::Null,
+            "summary is invalid",
+        ),
+        (
+            "operator_request_not_permitted",
+            Value::Null,
+            "not permitted for this route",
+        ),
+        ("unsupported_control_frame", Value::Null, "does not support"),
+        ("unknown_failure", Value::Null, "didn't complete."),
+        ("malformed_reply", Value::Null, "lost the connection"),
     ]
     .into_iter()
     .enumerate()
@@ -286,16 +315,8 @@ async fn ledger_confirmation_refusal_or_failure_leaves_store_unchanged() {
         assert_eq!(refusal_code_of(&reply), "operator_confirmation_refused");
         let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
         assert!(!error.message.contains("SECRET_DAEMON_DETAIL"));
-        let reason = match code {
-            "operator_declined" if detail.is_null() => "operator_declined",
-            "operator_declined" => "backoff",
-            "operator_presence_unavailable" if !detail.is_null() => "unsupported_platform",
-            "operator_summary_invalid" => "operator_summary_invalid",
-            "operator_request_not_permitted" => "not permitted",
-            "unsupported_control_frame" => "does not support",
-            _ => "operator_presence_unavailable",
-        };
-        assert!(error.message.contains(reason), "{error:?}");
+        assert!(error.message.starts_with("The ledger wasn't changed: "));
+        assert!(error.message.contains(sentence), "{error:?}");
         assert_eq!(store_snapshot(&rig.state), before, "{code}");
     }
     rig.finish().await;

@@ -187,7 +187,8 @@ write changes ("add a plan that you pay for: …"), and waits outside the lock t
 store transaction. Callers must allow at least 300 seconds for the person's
 response. A confirmation is never cached or retried: any refusal or failure
 returns `operator_confirmation_refused` without dispatching or changing the
-store. The message includes the daemon's reason, not request secrets. Any
+store. The message says why in one sentence, for example that the account has no
+password to confirm with. It never repeats the daemon's own message. Any
 confirmation error refuses the write, on every platform, for example on a Linux
 computer whose daemon has no way to ask the person; there is no platform bypass.
 
