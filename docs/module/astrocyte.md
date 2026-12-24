@@ -60,6 +60,7 @@ Copies of a call in forked, resumed or moved sessions count once.
 - A limit counts prices as published. Discounts, credits and taxes on your invoice are not known to it, except a monthly free amount you set yourself.
 - Apps that don't run under CortexKit don't ask before they spend. Their calls count once their session files show them.
 - Two computers can each let a request through in the seconds before their totals reach each other.
+- While the Spending Tracker isn't running, for example in the seconds of an update, paid requests go out without a check. They are recorded afterwards and count toward the limit then. Only media that a Fonso makes is refused in that time.
 - A paid call without a published price adds nothing to the total. The Budgets page says how many there are.
 
 ## Settings
@@ -107,7 +108,7 @@ A limit of 0 stops all paid usage in its scope. When several limits apply, each 
 
 ### `/spend_limits/time_zone`
 
-**Spend limit time zone.** The time zone whose midnight starts a new day and month, such as `Europe/Madrid`. Default: the time zone of the computer. Set it if your computers are in different zones.
+**Spend limit time zone.** The time zone whose midnight starts a new day and month, such as `Europe/Madrid`. Default: the time zone of the computer. Computers count toward a limit together only while their days start at the same moment, so set it if yours are in different zones.
 
 ## Commands
 
