@@ -658,13 +658,15 @@ impl Reader {
                 else {
                     return;
                 };
+                // Each task is boxed: together on this thread's stack they
+                // overflow it in a debug build.
                 runtime.block_on(async {
                     tokio::select! {
                         () = stopped(&thread_stop) => {},
-                        () = reader_loop(&state, insula.as_ref()) => {},
-                        () = crate::refresher::attribution_source::follow_job_facts(&state, &thread_stop) => {},
-                        () = crate::run_status::follow(&state) => {},
-                        _ = state.sync_fleet_totals() => unreachable!("fleet totals task never returns"),
+                        () = Box::pin(reader_loop(&state, insula.as_ref())) => {},
+                        () = Box::pin(crate::refresher::attribution_source::follow_job_facts(&state, &thread_stop)) => {},
+                        () = Box::pin(crate::run_status::follow(&state)) => {},
+                        _ = Box::pin(state.sync_fleet_totals()) => unreachable!("fleet totals task never returns"),
                     }
                 });
             });
