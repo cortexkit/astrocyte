@@ -22,10 +22,10 @@ use subc_transport::{read_frame, write_frame};
 #[cfg(test)]
 use tokio::io::AsyncWriteExt;
 
-use astrocyte_core::capacity::CapacitySnapshot;
+use astrocyte_core::capacity::{AccountPeople, CapacitySnapshot};
 use cortexkit_provider_usage::ProviderUsage;
 
-use crate::capacity_map::map_usage_array;
+use crate::capacity_map::map_known_usage;
 use crate::peer_exchange::{read_peer, PeerAccess, ReadError};
 use crate::refresher::{CapacitySource, PullError};
 
@@ -47,6 +47,9 @@ pub struct QtaClient {
     request_timeout: Duration,
     runtime: tokio::runtime::Runtime,
     live: tokio::sync::Mutex<Option<SubcConsumer>>,
+    /// The people of the last decoded reply, for a later one that doesn't list
+    /// all of a provider's accounts.
+    people: std::sync::Mutex<AccountPeople>,
 }
 
 impl QtaClient {
@@ -65,6 +68,7 @@ impl QtaClient {
             request_timeout,
             runtime,
             live: tokio::sync::Mutex::new(None),
+            people: std::sync::Mutex::default(),
         })
     }
 
@@ -91,8 +95,11 @@ impl QtaClient {
         })?;
         // Decode failures can quote an unexpected peer value. Keep that value
         // out of the durable capacity failure detail.
-        decode_usage_response(&body)
-            .map_err(|_| PullError::Unavailable("usage.get response invalid".into()))
+        let mut people = self.people.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = decode_known_usage(&body, &people)
+            .map_err(|_| PullError::Unavailable("usage.get response invalid".into()))?;
+        people.clone_from(&snapshot.people);
+        Ok(snapshot)
     }
 
     pub(crate) async fn event_body(&self, event_key: &str) -> Result<Vec<u8>, PullError> {
@@ -136,12 +143,19 @@ impl QtaClient {
     }
 }
 
-/// Remove the members the shared type decodes but this module ignores, so an
-/// unexpected value in one of them can't cost every account its reading.
-fn remove_ignored_members(entries: &mut Value) {
+/// Remove a person of an unexpected form, and the member that this module
+/// ignores, so that such a value can't cost every account its reading. An
+/// entry without a usable person is read as one that names none.
+fn remove_undecodable_members(entries: &mut Value) {
     for entry in entries.as_array_mut().into_iter().flatten() {
         if let Some(entry) = entry.as_object_mut() {
-            entry.remove("personId");
+            if !entry
+                .get("personId")
+                .and_then(Value::as_str)
+                .is_some_and(|person| !person.is_empty())
+            {
+                entry.remove("personId");
+            }
         }
         if let Some(usage) = entry.get_mut("usage").and_then(Value::as_object_mut) {
             usage.remove("unmeteredPools");
@@ -149,7 +163,12 @@ fn remove_ignored_members(entries: &mut Value) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn decode_usage_response(body: &[u8]) -> Result<CapacitySnapshot, String> {
+    decode_known_usage(body, &AccountPeople::new())
+}
+
+fn decode_known_usage(body: &[u8], known: &AccountPeople) -> Result<CapacitySnapshot, String> {
     let envelope: Value =
         serde_json::from_slice(body).map_err(|error| format!("undecodable response: {error}"))?;
     let object = envelope
@@ -159,7 +178,7 @@ pub(crate) fn decode_usage_response(body: &[u8]) -> Result<CapacitySnapshot, Str
         .get("result")
         .cloned()
         .ok_or_else(|| "response missing result".to_string())?;
-    remove_ignored_members(&mut result);
+    remove_undecodable_members(&mut result);
     let entries: Vec<ProviderUsage> = serde_json::from_value(result)
         .map_err(|error| format!("unexpected usage shape: {error}"))?;
     let complete_providers = match object.get("completeProviders") {
@@ -169,7 +188,7 @@ pub(crate) fn decode_usage_response(body: &[u8]) -> Result<CapacitySnapshot, Str
                 .map_err(|error| format!("malformed completeProviders: {error}"))?,
         ),
     };
-    map_usage_array(&entries, complete_providers)
+    map_known_usage(&entries, complete_providers, known)
         .map_err(|error| format!("invalid usage response: {error}"))
 }
 

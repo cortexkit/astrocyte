@@ -16,17 +16,72 @@
 //!     to spend attributed to an account. No sentinel account is minted.
 
 use astrocyte_core::capacity::{
-    validate_preserved_reading, CapacitySnapshot, CapacityWindow, WindowModelScope,
+    validate_preserved_reading, AccountPeople, CapacityObservation, CapacitySnapshot,
+    CapacityWindow, PersonWindow, WindowModelScope,
 };
 use cortexkit_provider_usage::{model_scope, window_kind, ProviderUsage, RateWindow};
 
-/// Validates and maps one response. Malformed response structure returns an error,
-/// while invalid account windows can be discarded without losing other readings.
-pub fn map_usage_array(
+/// Maps a response for a caller that knows nothing of earlier ones.
+#[cfg(test)]
+pub(crate) fn map_usage_array(
     entries: &[ProviderUsage],
     complete_providers: Option<std::collections::BTreeSet<String>>,
 ) -> Result<CapacitySnapshot, String> {
-    use astrocyte_core::capacity::{CapacityObservation, CapacityProviderReading, WindowlessEntry};
+    map_known_usage(entries, complete_providers, &AccountPeople::new())
+}
+
+/// The people of each account, which decide whether it is split: an account
+/// with two or more has its readings stored by person. In every other case
+/// they are stored by account, so a series by account always means the account
+/// as a whole.
+///
+/// `known` are the people of earlier replies. They count only for a provider
+/// whose accounts this response doesn't list completely, where a missing
+/// person proves nothing. An entry without a person shows that the account
+/// arrives merged again, whoever was known before.
+fn people_of(
+    entries: &[ProviderUsage],
+    complete_providers: Option<&std::collections::BTreeSet<String>>,
+    known: &AccountPeople,
+) -> AccountPeople {
+    let mut people = AccountPeople::new();
+    let mut unnamed = std::collections::BTreeSet::new();
+    for entry in entries {
+        let Some(account) = &entry.account else {
+            continue;
+        };
+        let key = (entry.provider.clone(), account.clone());
+        match entry.person_id.as_ref().filter(|id| !id.is_empty()) {
+            Some(person) => {
+                people.entry(key).or_default().insert(person.clone());
+            }
+            None => {
+                unnamed.insert(key);
+            }
+        }
+    }
+    for (key, before) in known {
+        let complete = complete_providers.is_some_and(|complete| complete.contains(&key.0));
+        let merged = unnamed.contains(key) && !people.contains_key(key);
+        if before.len() > 1 && !complete && !merged {
+            people
+                .entry(key.clone())
+                .or_default()
+                .extend(before.iter().cloned());
+        }
+    }
+    people
+}
+
+/// Validates and maps one response. Malformed response structure returns an error,
+/// while invalid account windows can be discarded without losing other readings.
+/// `known` are the people that the last reply named for each account.
+pub fn map_known_usage(
+    entries: &[ProviderUsage],
+    complete_providers: Option<std::collections::BTreeSet<String>>,
+    known: &AccountPeople,
+) -> Result<CapacitySnapshot, String> {
+    use astrocyte_core::capacity::{CapacityProviderReading, WindowlessEntry};
     use std::collections::{BTreeMap, BTreeSet};
 
     // The checks below prove each accepted value fits SQLite's signed integer.
@@ -68,12 +123,21 @@ pub fn map_usage_array(
             && window.raw_used_percent.is_none_or(f64::is_finite)
     }
 
-    let mut windows = Vec::new();
-    let mut observations = Vec::new();
+    let people = people_of(entries, complete_providers.as_ref(), known);
+    let is_split = |provider: &str, account: &str| {
+        people
+            .get(&(provider.to_string(), account.to_string()))
+            .is_some_and(|people| people.len() > 1)
+    };
+    // Windows and observations with the person they belong to, which is empty
+    // for an account that isn't split.
+    let mut windows = Vec::<(String, CapacityWindow)>::new();
+    let mut observations = Vec::<(String, CapacityObservation)>::new();
     let mut provider_readings = Vec::new();
     let mut windowless_entries = Vec::new();
-    let mut account_pool_counts = BTreeMap::<(String, String, String), usize>::new();
-    let mut invalid_account_pools = BTreeMap::<(String, String, String), &str>::new();
+    // Keyed by provider, account, person and pool.
+    let mut account_pool_counts = BTreeMap::<(String, String, String, String), usize>::new();
+    let mut invalid_account_pools = BTreeMap::<(String, String, String, String), &str>::new();
     // This is the number of degraded labeled accounts, not failed credentials. Degraded entries
     // without an account identity are intentionally excluded because the health signal can name
     // only accounts; treating this as a credential count would understate identity-less handles.
@@ -83,6 +147,15 @@ pub fn map_usage_array(
         if entry.provider.is_empty() {
             return Err("capacity entry has empty provider".into());
         }
+        let split = entry
+            .account
+            .as_deref()
+            .is_some_and(|account| is_split(&entry.provider, account));
+        let person = entry
+            .person_id
+            .as_deref()
+            .filter(|_| split)
+            .unwrap_or_default();
         if let Some(error_class) = &entry.error_class {
             if error_class.is_empty() {
                 return Err("capacity entry has empty errorClass".into());
@@ -94,16 +167,19 @@ pub fn map_usage_array(
                 degraded_entries = degraded_entries
                     .checked_add(1)
                     .ok_or_else(|| "degraded entry count overflow".to_string())?;
-                observations.push(CapacityObservation {
-                    provider: entry.provider.clone(),
-                    api_provider: entry.api_provider.clone(),
-                    account_ref: account_ref.clone(),
-                    observation_state: "degraded".into(),
-                    error_class: Some(error_class.clone()),
-                    error_detail: entry.error.clone(),
-                    source: entry.source.clone(),
-                    fetched_at: entry.fetched_at.clone(),
-                });
+                observations.push((
+                    person.into(),
+                    CapacityObservation {
+                        provider: entry.provider.clone(),
+                        api_provider: entry.api_provider.clone(),
+                        account_ref: account_ref.clone(),
+                        observation_state: "degraded".into(),
+                        error_class: Some(error_class.clone()),
+                        error_detail: entry.error.clone(),
+                        source: entry.source.clone(),
+                        fetched_at: entry.fetched_at.clone(),
+                    },
+                ));
             }
             continue;
         }
@@ -134,6 +210,18 @@ pub fn map_usage_array(
         if credential_ref.is_some_and(str::is_empty) {
             return Err("capacity entry has empty credential identity".into());
         }
+        if split && person.is_empty() {
+            // Nothing says which of the account's people this reading is of.
+            degraded_entries = degraded_entries
+                .checked_add(1)
+                .ok_or_else(|| "degraded entry count overflow".to_string())?;
+            tracing::warn!(
+                provider = %entry.provider,
+                account_ref = entry.account.as_deref(),
+                "discarding capacity reading without a person in an account of several people"
+            );
+            continue;
+        }
         let entry_window_start = windows.len();
         // Whether the entry reported any window at all, valid or not. An entry
         // whose windows all fail validation is unusable, not windowless.
@@ -157,6 +245,7 @@ pub fn map_usage_array(
                     .entry((
                         entry.provider.clone(),
                         account_ref.to_string(),
+                        person.to_string(),
                         pool_key.clone(),
                     ))
                     .or_default() += 1;
@@ -171,7 +260,12 @@ pub fn map_usage_array(
                 Err(reason) => {
                     if let Some(account_ref) = account_ref {
                         invalid_account_pools.insert(
-                            (entry.provider.clone(), account_ref.to_string(), pool_key),
+                            (
+                                entry.provider.clone(),
+                                account_ref.to_string(),
+                                person.to_string(),
+                                pool_key,
+                            ),
                             reason,
                         );
                     } else {
@@ -191,7 +285,7 @@ pub fn map_usage_array(
                 _ => None,
             };
             if let Some(account_ref) = account_ref {
-                windows.push(CapacityWindow {
+                let window = CapacityWindow {
                     provider: entry.provider.clone(),
                     api_provider: entry.api_provider.clone(),
                     account_ref: account_ref.to_string(),
@@ -214,7 +308,8 @@ pub fn map_usage_array(
                     stale_since: stale_since.clone(),
                     stale_class: stale_class.clone(),
                     breakdown,
-                });
+                };
+                windows.push((person.to_string(), window));
             } else {
                 provider_readings.push(CapacityProviderReading {
                     provider: entry.provider.clone(),
@@ -290,16 +385,19 @@ pub fn map_usage_array(
             // that established nothing. It fails toward over-claiming, so a
             // suspicious `usable` is the symptom to chase rather than a missing one.
             if windows.len() > entry_window_start {
-                observations.push(CapacityObservation {
-                    provider: entry.provider.clone(),
-                    api_provider: entry.api_provider.clone(),
-                    account_ref: account_ref.to_string(),
-                    observation_state: "usable".into(),
-                    error_class: None,
-                    error_detail: None,
-                    source: entry.source.clone(),
-                    fetched_at: entry.fetched_at.clone(),
-                });
+                observations.push((
+                    person.into(),
+                    CapacityObservation {
+                        provider: entry.provider.clone(),
+                        api_provider: entry.api_provider.clone(),
+                        account_ref: account_ref.to_string(),
+                        observation_state: "usable".into(),
+                        error_class: None,
+                        error_detail: None,
+                        source: entry.source.clone(),
+                        fetched_at: entry.fetched_at.clone(),
+                    },
+                ));
             }
         }
         if !reports_window {
@@ -310,16 +408,17 @@ pub fn map_usage_array(
         }
     }
 
-    let mut duplicate_accounts = BTreeMap::<(String, String), BTreeMap<String, usize>>::new();
-    for ((provider, account_ref, pool_key), count) in account_pool_counts {
+    let mut duplicate_accounts =
+        BTreeMap::<(String, String, String), BTreeMap<String, usize>>::new();
+    for ((provider, account_ref, person, pool_key), count) in account_pool_counts {
         if count > 1 {
             duplicate_accounts
-                .entry((provider, account_ref))
+                .entry((provider, account_ref, person))
                 .or_default()
                 .insert(pool_key, count);
         }
     }
-    for ((provider, account_ref), duplicate_pools) in &duplicate_accounts {
+    for ((provider, account_ref, person), duplicate_pools) in &duplicate_accounts {
         let detail = duplicate_pools
             .iter()
             .map(|(pool_key, count)| format!("{pool_key} appeared {count} times"))
@@ -329,40 +428,50 @@ pub fn map_usage_array(
             tracing::warn!(
                 provider = %provider,
                 account_ref = %account_ref,
+                person = (!person.is_empty()).then_some(person.as_str()),
                 pool_key = %pool_key,
                 count = *count,
                 "discarding capacity reading with duplicate pool key; previously stored windows are retained"
             );
         }
-        windows.retain(|window| window.provider != *provider || window.account_ref != *account_ref);
-        observations.retain(|observation| {
-            observation.provider != *provider || observation.account_ref != *account_ref
+        windows.retain(|(of, window)| {
+            window.provider != *provider || window.account_ref != *account_ref || of != person
+        });
+        observations.retain(|(of, observation)| {
+            observation.provider != *provider
+                || observation.account_ref != *account_ref
+                || of != person
         });
         degraded_entries = degraded_entries
             .checked_add(1)
             .ok_or_else(|| "degraded entry count overflow".to_string())?;
-        observations.push(CapacityObservation {
-            provider: provider.clone(),
-            api_provider: None,
-            account_ref: account_ref.clone(),
-            observation_state: "degraded".into(),
-            error_class: Some("invalid_capacity_snapshot".into()),
-            error_detail: Some(detail),
-            source: None,
-            fetched_at: None,
-        });
+        observations.push((
+            person.clone(),
+            CapacityObservation {
+                provider: provider.clone(),
+                api_provider: None,
+                account_ref: account_ref.clone(),
+                observation_state: "degraded".into(),
+                error_class: Some("invalid_capacity_snapshot".into()),
+                error_detail: Some(detail),
+                source: None,
+                fetched_at: None,
+            },
+        ));
     }
 
     let mut invalid_accounts = BTreeSet::new();
-    for ((provider, account_ref, pool_key), reason) in invalid_account_pools {
-        let has_usable_reading = observations.iter().any(|observation| {
+    for ((provider, account_ref, person, pool_key), reason) in invalid_account_pools {
+        let has_usable_reading = observations.iter().any(|(of, observation)| {
             observation.provider == provider
                 && observation.account_ref == account_ref
+                && *of == person
                 && observation.observation_state == "usable"
         });
         tracing::warn!(
             provider = %provider,
             account_ref = %account_ref,
+            person = (!person.is_empty()).then_some(person.as_str()),
             pool_key = %pool_key,
             reason,
             previous_windows = if has_usable_reading {
@@ -373,40 +482,80 @@ pub fn map_usage_array(
             "dropping invalid capacity window"
         );
         if !has_usable_reading {
-            invalid_accounts.insert((provider, account_ref));
+            invalid_accounts.insert((provider, account_ref, person));
         }
     }
-    for (provider, account_ref) in invalid_accounts {
-        if observations.iter().any(|observation| {
-            observation.provider == provider && observation.account_ref == account_ref
+    for (provider, account_ref, person) in invalid_accounts {
+        if observations.iter().any(|(of, observation)| {
+            observation.provider == provider
+                && observation.account_ref == account_ref
+                && *of == person
         }) {
             continue;
         }
         degraded_entries = degraded_entries
             .checked_add(1)
             .ok_or_else(|| "degraded entry count overflow".to_string())?;
-        observations.push(CapacityObservation {
-            provider,
-            api_provider: None,
-            account_ref,
-            observation_state: "degraded".into(),
-            error_class: Some("invalid_capacity_window".into()),
-            error_detail: Some("all reported capacity windows failed validation".into()),
-            source: None,
-            fetched_at: None,
-        });
+        observations.push((
+            person,
+            CapacityObservation {
+                provider,
+                api_provider: None,
+                account_ref,
+                observation_state: "degraded".into(),
+                error_class: Some("invalid_capacity_window".into()),
+                error_detail: Some("all reported capacity windows failed validation".into()),
+                source: None,
+                fetched_at: None,
+            },
+        ));
     }
 
+    let (person_windows, windows): (Vec<_>, Vec<_>) = windows
+        .into_iter()
+        .partition(|(person, _)| !person.is_empty());
     Ok(CapacitySnapshot {
-        windows,
-        person_windows: Vec::new(),
-        people: Default::default(),
-        observations,
+        windows: windows.into_iter().map(|(_, window)| window).collect(),
+        person_windows: person_windows
+            .into_iter()
+            .map(|(person_id, window)| PersonWindow { person_id, window })
+            .collect(),
+        observations: account_observations(observations, is_split),
+        people,
         provider_readings,
         windowless_entries,
         complete_providers,
         degraded_entries,
     })
+}
+
+/// One observation per account. A split account is usable if any of its people
+/// is, and otherwise degraded with the first error.
+fn account_observations(
+    observations: Vec<(String, CapacityObservation)>,
+    is_split: impl Fn(&str, &str) -> bool,
+) -> Vec<CapacityObservation> {
+    let mut accounts = Vec::<CapacityObservation>::with_capacity(observations.len());
+    for (_, observation) in observations {
+        let first = accounts
+            .iter_mut()
+            .find(|first| {
+                first.provider == observation.provider
+                    && first.account_ref == observation.account_ref
+            })
+            .filter(|first| is_split(&first.provider, &first.account_ref));
+        match first {
+            Some(first)
+                if first.observation_state != "usable"
+                    && observation.observation_state == "usable" =>
+            {
+                *first = observation;
+            }
+            Some(_) => {}
+            None => accounts.push(observation),
+        }
+    }
+    accounts
 }
 
 #[cfg(test)]
@@ -415,6 +564,8 @@ mod tests {
     use cortexkit_provider_usage::{ExtraWindow, Usage};
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
+
+    mod people;
 
     fn window(used: f64) -> RateWindow {
         RateWindow {

@@ -125,9 +125,17 @@ fn quota_readings_of_two_people_in_one_account_are_never_mixed() {
         }
         tick(&state, Some(&capacity));
         assert_eq!(capacity.0.load(Ordering::SeqCst), 2);
-        let before = rows(&state);
+        let readings = |state: &SharedState| -> Vec<_> {
+            let rows = rows(state).into_iter();
+            rows.map(|(account, used, _)| (account, used)).collect()
+        };
+        let before = (readings(&state), sample_count(&state));
 
-        for (person, seq) in [("alice", 2), ("bob", 2), ("alice", 3), ("bob", 3)] {
+        // The full reads show the account as a whole, so nothing says yet that
+        // its readings may be stored by person. Each event asks again.
+        for (reads, (person, seq)) in
+            (3..).zip([("alice", 2), ("bob", 2), ("alice", 3), ("bob", 3)])
+        {
             let mut next = notice(seq, "run1");
             next.person = Some(person.into());
             let bytes = body(&mut next);
@@ -141,13 +149,175 @@ fn quota_readings_of_two_people_in_one_account_are_never_mixed() {
                 .expect("a second person's reading was queued for writing")
                 .unwrap();
             tick(&state, Some(&capacity));
+            assert_eq!(capacity.0.load(Ordering::SeqCst), reads);
         }
-        assert_eq!(rows(&state), before);
+        assert_eq!((readings(&state), sample_count(&state)), before);
     });
     assert!(fetched.is_empty(), "{fetched:?}");
-    // Their sequences are followed all the same: no gap, so no extra full read.
-    assert_eq!(capacity.0.load(Ordering::SeqCst), 2);
     assert!(state.capacity_poll_ticket(now_ms()).is_none());
+}
+
+/// Full reads in which the account "a" has the given people.
+struct People(Vec<&'static str>, AtomicUsize);
+impl CapacitySource for People {
+    fn poll(&self) -> Result<CapacitySnapshot, PullError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        let entries: Vec<Value> = self
+            .0
+            .iter()
+            .map(|person| {
+                let mut entry = entry("a", 20.0);
+                entry["personId"] = json!(person);
+                entry
+            })
+            .collect();
+        let entries: Vec<ProviderUsage> = serde_json::from_value(json!(entries)).unwrap();
+        Ok(crate::capacity_map::map_usage_array(&entries, Some(["codex".into()].into())).unwrap())
+    }
+}
+
+/// A state whose last full read found `people`, and whose event cursors are at
+/// sequence 1 for `followed`.
+fn seeded_people(people: Vec<&'static str>, followed: &[&str]) -> (SharedState, People) {
+    let (state, _) = seeded();
+    let people = People(people, AtomicUsize::new(0));
+    let control = state.quota_bus();
+    control.pulled(chrono::Utc::now().timestamp() + 900, now_ms());
+    control.owe_snapshot();
+    tick(&state, Some(&people));
+    assert_eq!(people.1.load(Ordering::SeqCst), 1);
+    for person in followed {
+        control.1 .0.lock().unwrap().insert(
+            (("codex".into(), Some("a".into())), Some((*person).into())),
+            ("run1".into(), 1),
+        );
+    }
+    (state, people)
+}
+
+fn person_samples(state: &SharedState) -> Vec<(String, f64)> {
+    state
+        .with_conn(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT person_id,used_percent FROM person_window_sample
+                     ORDER BY person_id,fetched_at_instant",
+                )
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap())
+        })
+        .unwrap()
+}
+
+/// Admits the person's event 2 and drains it. Returns whether its body was read.
+fn admit(state: &SharedState, person: Option<&str>) -> bool {
+    let control = state.quota_bus();
+    let mut next = notice(2, "run1");
+    next.person = person.map(str::to_owned);
+    let bytes = body(&mut next);
+    let mut fetched = false;
+    runtime().block_on(async {
+        let mut admitted = Box::pin(control.1.admit(control, next, async {
+            fetched = true;
+            Ok(bytes)
+        }));
+        if futures_util::poll!(admitted.as_mut()).is_pending() {
+            drain(state, &AtomicBool::new(false));
+            admitted.await.unwrap();
+        }
+    });
+    fetched
+}
+
+#[test]
+fn an_event_of_a_shared_account_is_stored_by_its_person() {
+    let (state, people) = seeded_people(vec!["alice", "bob"], &["alice", "bob"]);
+    let samples = sample_count(&state);
+    assert!(admit(&state, Some("alice")));
+    assert_eq!(
+        person_samples(&state),
+        [
+            ("alice".to_string(), 20.0),
+            ("alice".to_string(), 42.0),
+            ("bob".to_string(), 20.0)
+        ]
+    );
+    assert_eq!(sample_count(&state), samples);
+    assert!(rows(&state).iter().all(|(account, ..)| account != "a"));
+    assert!(state.capacity_poll_ticket(now_ms()).is_none());
+    assert_eq!(people.1.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_event_whose_person_can_not_be_placed_owes_a_full_read() {
+    // Bob wasn't in the last full read, and neither can Alice's reading stand
+    // for the account once he has been seen.
+    for person in ["bob", "alice"] {
+        let (state, _) = seeded_people(vec!["alice"], &["alice", "bob"]);
+        let before = (sample_count(&state), rows(&state));
+        assert!(!admit(&state, Some(person)), "{person}");
+        assert!(state.capacity_poll_ticket(now_ms()).is_some(), "{person}");
+        assert_eq!((sample_count(&state), rows(&state)), before);
+        assert_eq!(person_samples(&state), []);
+    }
+    // An event of the whole account, while the last full read had two people.
+    let (state, _) = seeded_people(vec!["alice", "bob"], &[]);
+    state.quota_bus().1 .0.lock().unwrap().insert(
+        (("codex".into(), Some("a".into())), None),
+        ("run1".into(), 1),
+    );
+    assert!(!admit(&state, None));
+    assert!(state.capacity_poll_ticket(now_ms()).is_some());
+
+    // Before the first full read nothing says how many people there are.
+    let state = crate::state::test_state();
+    let control = state.quota_bus();
+    control.1 .0.lock().unwrap().insert(
+        (("codex".into(), Some("a".into())), Some("alice".into())),
+        ("run1".into(), 1),
+    );
+    assert!(!admit(&state, Some("alice")));
+    assert_eq!(control.0.lock().unwrap().owed, 2);
+}
+
+#[test]
+fn a_person_who_left_does_not_hold_back_the_remaining_ones_events() {
+    let (state, _) = seeded_people(vec!["alice", "bob"], &["alice", "bob"]);
+    let alone = People(vec!["alice"], AtomicUsize::new(0));
+    state.quota_bus().owe_snapshot();
+    tick(&state, Some(&alone));
+    let samples = sample_count(&state);
+    assert!(admit(&state, Some("alice")));
+    assert_eq!(sample_count(&state), samples + 1);
+    assert_eq!(rows(&state)[0].1.to_bits(), 42_f64.to_bits());
+    assert!(state.capacity_poll_ticket(now_ms()).is_none());
+}
+
+/// The reading was mapped for an account with one person, and a full read
+/// finds a second one before the reading is written.
+#[test]
+fn a_queued_reading_is_dropped_when_a_full_read_splits_its_account() {
+    let (state, _) = seeded_people(vec!["alice"], &["alice"]);
+    let control = state.quota_bus();
+    let mut next = notice(2, "run1");
+    next.person = Some("alice".into());
+    let bytes = body(&mut next);
+    runtime().block_on(async {
+        let mut admitted = Box::pin(control.1.admit(control, next, async { Ok(bytes) }));
+        assert!(futures_util::poll!(admitted.as_mut()).is_pending());
+        let samples = sample_count(&state);
+        let ticket = control.poll_ticket(now_ms(), None).unwrap();
+        let both = People(vec!["alice", "bob"], AtomicUsize::new(0));
+        control.finish_poll(ticket, Some(&both.poll().unwrap()));
+        drain(&state, &AtomicBool::new(false));
+        admitted.await.unwrap();
+        assert_eq!(sample_count(&state), samples);
+        assert_eq!(person_samples(&state), []);
+    });
+    assert!(state.capacity_poll_ticket(now_ms()).is_some());
 }
 
 #[test]

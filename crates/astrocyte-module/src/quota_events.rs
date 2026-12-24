@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use astrocyte_core::capacity::{apply_account_in_tx, CapacitySnapshot};
+use astrocyte_core::capacity::{apply_account_in_tx, AccountPeople, CapacitySnapshot};
 use async_nats::jetstream::{self, consumer::PullConsumer};
 use cortexkit_bus_naming::AccountNames;
 use cortexkit_bus_nats::NatsConnection;
@@ -47,6 +47,30 @@ struct Inner {
     snapshot_boundary_ms: i64,
     snapshot_in_flight: bool,
     pending: VecDeque<Pending>,
+    /// The people of each account in the last committed full read, or `None`
+    /// before the first one.
+    people: Option<AccountPeople>,
+}
+
+impl Inner {
+    fn is_split(&self, (provider, account): &Account) -> bool {
+        self.people
+            .as_ref()
+            .zip(account.as_ref())
+            .and_then(|(people, account)| people.get(&(provider.clone(), account.clone())))
+            .is_some_and(|people| people.len() > 1)
+    }
+}
+
+/// What an in-sequence event may do with its reading.
+enum Standing {
+    /// Store it for the account as a whole.
+    Whole,
+    /// Store it for its person, who is one of these.
+    Person(AccountPeople),
+    /// Store nothing: only a full read can tell whose readings the account's
+    /// series would hold.
+    FullRead,
 }
 
 /// Process-local cursors restart with a snapshot owed, even if a notice was acked before a crash.
@@ -70,6 +94,7 @@ impl Default for Control {
                 snapshot_boundary_ms: i64::MIN,
                 snapshot_in_flight: false,
                 pending: VecDeque::new(),
+                people: None,
             }),
             Cursors::default(),
         )
@@ -198,7 +223,46 @@ impl Control {
             inner.fulfilled = ticket.owed;
             inner.last_snapshot_ms = Some(ticket.started_ms);
             inner.snapshot_boundary_ms = ticket.started_ms;
+            inner.people = Some(snapshot.people.clone());
             self.1.retire(snapshot);
+        }
+    }
+
+    /// `others_seen` says whether events of another person of the account have
+    /// arrived since the last full read that listed its people.
+    fn standing(&self, notice: &Notice, others_seen: bool) -> Standing {
+        let Some(account) = &notice.account else {
+            return Standing::Whole;
+        };
+        let inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let split = inner.is_split(&notice.account());
+        let Some(person) = &notice.person else {
+            // A reading of the whole account, though the last full read had
+            // people: the account may be merged again.
+            return if split {
+                Standing::FullRead
+            } else {
+                Standing::Whole
+            };
+        };
+        let Some(known) = &inner.people else {
+            return Standing::FullRead;
+        };
+        let key = (notice.provider.clone(), account.clone());
+        let people = known.get(&key);
+        if split {
+            Standing::Person(
+                people
+                    .map(|people| (key, people.clone()))
+                    .into_iter()
+                    .collect(),
+            )
+        } else if others_seen
+            || people.is_some_and(|people| people.iter().any(|other| other != person))
+        {
+            Standing::FullRead
+        } else {
+            Standing::Whole
         }
     }
 
@@ -271,22 +335,32 @@ fn mode(inner: &mut Inner, now: i64) -> bool {
 
 /// The refresher owns writes, so joining the bus reader cannot leave a SQLite worker behind.
 pub(crate) fn drain(state: &SharedState, stop: &AtomicBool) {
-    let (pending, snapshot_boundary_ms) = {
+    let (pending, snapshot_boundary_ms): (Vec<_>, _) = {
         let mut inner = state
             .quota_bus()
             .0
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        (
-            std::mem::take(&mut inner.pending),
-            inner.snapshot_boundary_ms,
-        )
+        let pending = std::mem::take(&mut inner.pending)
+            .into_iter()
+            .map(|reading| {
+                let by_person = reading.snapshot.split_accounts().next().is_some();
+                let current = by_person == inner.is_split(&reading.account);
+                (reading, current)
+            })
+            .collect();
+        (pending, inner.snapshot_boundary_ms)
     };
-    for reading in pending {
+    for (reading, current) in pending {
         let result = if stop.load(Ordering::Relaxed) {
             Err("quota reader stopping".into())
         } else if reading.published_ms <= snapshot_boundary_ms {
             // A snapshot can commit after this reading is queued but before it is drained.
+            Ok(())
+        } else if !current {
+            // The same snapshot can have split or merged the account, and the
+            // reading was mapped for its former state.
+            state.quota_bus().owe_snapshot();
             Ok(())
         } else {
             state.ordered_write(|tx| {
@@ -384,7 +458,11 @@ struct Fetched<'a> {
     published_at: i64,
 }
 
-fn reading(notice: &Notice, bytes: &[u8]) -> Result<(CapacitySnapshot, i64), &'static str> {
+fn reading(
+    notice: &Notice,
+    bytes: &[u8],
+    people: &AccountPeople,
+) -> Result<(CapacitySnapshot, i64), &'static str> {
     #[derive(Deserialize)]
     struct Envelope<'a> {
         #[serde(borrow)]
@@ -422,8 +500,15 @@ fn reading(notice: &Notice, bytes: &[u8]) -> Result<(CapacitySnapshot, i64), &'s
     }
     let entry: ProviderUsage =
         serde_json::from_str(fetched.body.get()).map_err(|_| "quota reading invalid")?;
-    let snapshot = crate::capacity_map::map_usage_array(&[entry], None)
+    let mut snapshot = crate::capacity_map::map_known_usage(&[entry], None, people)
         .map_err(|_| "quota reading mapping failed")?;
+    if snapshot.split_accounts().next().is_some() {
+        // One person's failure doesn't say that the account's others failed,
+        // and the account has one observation for all of them.
+        snapshot
+            .observations
+            .retain(|observation| observation.observation_state == "usable");
+    }
     Ok((snapshot, fetched.published_at))
 }
 
@@ -447,14 +532,24 @@ impl Cursors {
                     Some((entry.provider.as_str(), entry.account_ref.as_deref()?))
                 }))
                 .collect();
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|((provider, account), _), _| {
-                account.as_deref().is_none_or(|account| {
-                    !complete.contains(provider) || retained.contains(&(provider.as_str(), account))
-                })
-            });
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(
+            |((provider, account), person), _| {
+                let Some(account) = account else { return true };
+                if !complete.contains(provider) {
+                    return true;
+                }
+                // A person who left must not make the remaining one's events
+                // look like those of a shared account. Without any named
+                // person the response says nothing about people.
+                let left = person.as_ref().is_some_and(|person| {
+                    snapshot
+                        .people
+                        .get(&(provider.clone(), account.clone()))
+                        .is_some_and(|people| !people.contains(person))
+                });
+                !left && retained.contains(&(provider.as_str(), account.as_str()))
+            },
+        );
     }
 
     async fn admit(
@@ -464,7 +559,7 @@ impl Cursors {
         fetch: impl std::future::Future<Output = Result<Vec<u8>, crate::refresher::PullError>>,
     ) -> Result<(), &'static str> {
         let key = (notice.account(), notice.person.clone());
-        {
+        let others_seen = {
             let mut cursors = self.0.lock().unwrap_or_else(|p| p.into_inner());
             let last = cursors.get(&key);
             if last.is_some_and(|(epoch, seq)| epoch == &notice.epoch && notice.seq <= *seq) {
@@ -479,24 +574,28 @@ impl Cursors {
                 control.owe_snapshot();
                 return Ok(());
             }
-            // Two people in one workspace share the account, but each has an
-            // allowance of their own. Stored readings have no person, so both
-            // would become one series that jumps between two values. A full
-            // read drops both people's readings for the same reason
-            // (`map_usage_array`), so nothing is lost by not fetching this one.
-            let shared = notice.person.is_some()
-                && cursors.keys().any(|(account, person)| {
-                    *account == key.0 && person.is_some() && *person != key.1
-                });
-            if shared {
-                cursors.insert(key, (notice.epoch, notice.seq));
+            cursors
+                .keys()
+                .any(|(account, person)| *account == key.0 && person.is_some() && *person != key.1)
+        };
+        // Taken after the cursors are released: a finishing full read locks the
+        // control first and the cursors second.
+        let people = match control.standing(&notice, others_seen) {
+            Standing::Whole => AccountPeople::new(),
+            Standing::Person(people) => people,
+            Standing::FullRead => {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key, (notice.epoch, notice.seq));
+                control.owe_snapshot();
                 return Ok(());
             }
-        }
+        };
         match fetch
             .await
             .ok()
-            .and_then(|body| reading(&notice, &body).ok())
+            .and_then(|body| reading(&notice, &body, &people).ok())
         {
             Some((snapshot, published_ms)) => {
                 if let Some(completed) = control.submit(&notice, snapshot, published_ms) {
