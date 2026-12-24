@@ -79,11 +79,14 @@ Windows clippy pass needs the `x86_64-pc-windows-gnu` target
 A `v*` tag push stages a draft release. To rehearse without creating a tag or
 writing to GitHub Releases, run `gh workflow run release.yml --repo cortexkit/astrocyte --ref master`.
 The run skips the push CI gate, warns if the manifest has no valid minimum
-supported core version (`requires_core`), and builds all five targets. It signs
-and notarizes the macOS binary when the credentials are available. Download the
+supported core version (`requires_core`), and builds all five targets. Download the
 ZIPs and SHA-256 sidecars from the workflow run's artifacts, including
 `ck-astrocyte-linux-arm64` and `ck-astrocyte-windows-arm64`.
-Each ZIP carries a target-specific `THIRD-PARTY-NOTICES.md` next to the executable.
+On macOS the program is inside `Spending Tracker.app`, because macOS shows that name
+when it asks a person for a permission. The app is signed and notarized when the
+credentials are available.
+Each ZIP carries a target-specific `THIRD-PARTY-NOTICES.md`: next to the executable, or on
+macOS in the app's `Contents/Resources`.
 The workflow regenerates the notices and compares them with the copy in the
 finished ZIP before upload on both release and rehearsal runs.
 

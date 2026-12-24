@@ -94,10 +94,21 @@ class ReleaseChecks(unittest.TestCase):
         archive.with_suffix(".zip.sha256").write_text(f"{checksum}  {archive.name}\n")
         return archive
 
+    def app_files(self):
+        contents = "Spending Tracker.app/Contents"
+        return [
+            f"{contents}/Info.plist",
+            f"{contents}/MacOS/ck-astrocyte",
+            f"{contents}/Resources/THIRD-PARTY-NOTICES.md",
+        ]
+
     def write_inventory(self):
         for target in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64"):
             binary = "ck-astrocyte.exe" if target.startswith("windows") else "ck-astrocyte"
-            self.write_archive(target, binary, "THIRD-PARTY-NOTICES.md")
+            if target.startswith("darwin"):
+                self.write_archive(target, *self.app_files())
+            else:
+                self.write_archive(target, binary, "THIRD-PARTY-NOTICES.md")
         (self.directory / "release-manifest.json").write_text(
             '{"requires_core":"0.21.3","stores":{"store.db":3}}'
         )
@@ -145,6 +156,21 @@ class ReleaseChecks(unittest.TestCase):
             with self.subTest(members=members):
                 self.write_archive("linux-arm64", *members)
                 with self.assertRaisesRegex(ValueError, f"only the nonempty root files.*{notices}"):
+                    release.check_assets(self.directory)
+
+    def test_macos_zip_holds_only_the_app_with_program_and_notices(self):
+        self.write_inventory()
+        info, program, notices = self.app_files()
+        for members in (
+            ("ck-astrocyte", "THIRD-PARTY-NOTICES.md"),
+            (info, program),
+            (info, (program, ""), notices),
+            (info, program, notices, "ck-astrocyte"),
+            (info, program.replace("Spending Tracker", "ck-astrocyte"), notices),
+        ):
+            with self.subTest(members=members):
+                self.write_archive("darwin-arm64", *members)
+                with self.assertRaisesRegex(ValueError, "must contain only Spending Tracker.app"):
                     release.check_assets(self.directory)
 
     def test_uploaded_draft_is_complete_and_matches_local_bytes(self):

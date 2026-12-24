@@ -26,6 +26,8 @@ env:
   # The first public version has nothing to compare with, so it alone needs no
   # list of changes. This stays as it is for later versions.
   FIRST_VERSION: 0.1.0
+  # The Apple team whose certificate signs the macOS app.
+  APPLE_TEAM_ID: 5R5846NBPW
 
 concurrency:
   group: release-${{ github.ref }}
@@ -250,14 +252,14 @@ jobs:
           program-name: ck-astrocyte
           output: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
 
-      # DARWIN SIGNS AND NOTARIZES BEFORE PACKAGING, and the ordering is the
-      # whole point -- see scripts/release/macos-sign-notarize.sh. Signing mutates
-      # the binary and stapling mutates the ZIP, so the checksum step below must
-      # stay AFTER this or the published sidecar describes bytes nobody receives.
+      # macOS puts a program's file name into its permission windows. Only an app
+      # can bring a readable name, so the macOS program is released inside one.
       #
-      # Only a rehearsal may package without signing credentials. CLI download
-      # checks do not set the quarantine attribute that makes unsigned binaries
-      # unusable for browser downloads.
+      # Signing changes the program and Apple's ticket changes the app, so the
+      # checksum step below must stay after these steps, or it describes bytes
+      # that nobody receives.
+      #
+      # Only a rehearsal may package without signing credentials.
       - name: Import Developer ID certificate
         if: runner.os == 'macOS' && (github.event_name == 'push' || env.MACOS_SIGNING_AVAILABLE == 'true')
         env:
@@ -298,33 +300,63 @@ jobs:
           fi
           printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
 
-      - name: Sign, notarize, and package (darwin)
+      - name: Make, sign and notarize the macOS app
+        id: app
         if: runner.os == 'macOS' && (github.event_name == 'push' || env.MACOS_SIGNING_AVAILABLE == 'true')
-        env:
-          APP_STORE_CONNECT_API_KEY_PATH: ${{ runner.temp }}/AuthKey_${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}.p8
-          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
-          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
-        run: bash scripts/release/macos-sign-notarize.sh "target/${{ matrix.target }}/release" "${{ matrix.asset }}.zip"
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        with:
+          module-id: astrocyte
+          program: target/${{ matrix.target }}/release/ck-astrocyte
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
+          output: macos-app
+          api-key-path: ${{ runner.temp }}/AuthKey_${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
 
-      # Keep the executable and its notices at the ZIP root. The signing step
-      # owns packaging for Darwin unless the rehearsal lacks credentials.
+      - name: Make a macOS app without a certificate (rehearsal)
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && env.MACOS_SIGNING_AVAILABLE != 'true'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        with:
+          module-id: astrocyte
+          program: target/${{ matrix.target }}/release/ck-astrocyte
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
+          output: macos-app
+          identity: ad-hoc
+
+      - name: Check the finished macOS app
+        if: runner.os == 'macOS'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        with:
+          mode: check
+          module-id: astrocyte
+          archive: macos-app/${{ matrix.asset }}.zip
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
+          team-id: ${{ steps.app.outputs.notarized == 'true' && env.APPLE_TEAM_ID || 'ad-hoc' }}
+          notarized: ${{ steps.app.outputs.notarized == 'true' }}
+
+      # On Linux and Windows the program and its notices lie at the ZIP's root.
       - name: Package
         shell: bash
-        if: runner.os != 'macOS' || (github.event_name == 'workflow_dispatch' && env.MACOS_SIGNING_AVAILABLE != 'true')
         run: |
           set -euo pipefail
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            mv "macos-app/${{ matrix.asset }}.zip" .
+            exit 0
+          fi
           cd "target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
             python ../../../scripts/release/check_windows_crt.py ck-astrocyte.exe
             7z a -tzip "../../../${{ matrix.asset }}.zip" ck-astrocyte.exe THIRD-PARTY-NOTICES.md
           else
-            if [ "${{ runner.os }}" = "macOS" ]; then
-              echo "::warning::Signing credentials are incomplete; packaging macOS without Developer ID signing or notarization."
-            fi
             zip -j "../../../${{ matrix.asset }}.zip" ck-astrocyte THIRD-PARTY-NOTICES.md
           fi
 
+      # The check of the macOS app has compared its notices already.
       - name: Check third-party notices in the finished ZIP
+        if: runner.os != 'macOS'
         uses: cortexkit/commons/.github/actions/third-party-notices@515876ab5958063bb4d0a41f7d2fa00908c88d6e
         with:
           mode: check

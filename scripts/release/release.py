@@ -14,6 +14,8 @@ import zipfile
 CRATES = ("astrocyte-core", "astrocyte-module", "astrocyte-readers")
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 ARCHIVES = {f"ck-astrocyte-{target}.zip" for target in TARGETS}
+# The folder in the macOS ZIP. macOS shows this name in its permission windows.
+APP = "Spending Tracker.app"
 # The documentation site takes a module's page from its release, under this name.
 PAGE = "module-astrocyte.md"
 CHECKSUMMED = ARCHIVES | {PAGE}
@@ -134,6 +136,17 @@ def check_sidecar(path):
         raise ValueError(f"{path.name}: checksum mismatch")
 
 
+def check_app(name, bundle, binary, notices):
+    """The macOS ZIP holds one app. The job that made it has checked its
+    signature and every file; here only the right thing must have arrived."""
+    sizes = {member.filename: member.file_size for member in bundle.infolist()}
+    needed = (f"{APP}/Contents/MacOS/{binary}", f"{APP}/Contents/Resources/{notices}")
+    if any(not member.startswith(f"{APP}/") for member in sizes) or any(
+        sizes.get(member, 0) == 0 for member in needed
+    ):
+        raise ValueError(f"{name} must contain only {APP} with a nonempty {binary} and {notices}")
+
+
 def check_assets(directory):
     directory = Path(directory)
     check_inventory([path.name for path in directory.iterdir()])
@@ -146,7 +159,9 @@ def check_assets(directory):
         binary = "ck-astrocyte.exe" if "-windows-" in name else "ck-astrocyte"
         notices = "THIRD-PARTY-NOTICES.md"
         with zipfile.ZipFile(archive) as bundle:
-            if sorted(bundle.namelist()) != sorted([binary, notices]) or any(
+            if "-darwin-" in name:
+                check_app(name, bundle, binary, notices)
+            elif sorted(bundle.namelist()) != sorted([binary, notices]) or any(
                 bundle.getinfo(member).file_size == 0 for member in (binary, notices)
             ):
                 raise ValueError(f"{name} must contain only the nonempty root files {binary} and {notices}")
