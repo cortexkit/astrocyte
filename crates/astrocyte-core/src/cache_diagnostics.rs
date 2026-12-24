@@ -13,14 +13,16 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::opencode_compaction::compaction_sql;
 use crate::pricing::{effective_output, EffectiveOutput};
 use crate::step_tier::MODEL_RUNNER;
 
 /// The harnesses whose live steps the ledger's rows are: the feed, the steps
 /// in memory and the session list are built from their recorded events. Each
 /// one but [`ANTIGRAVITY`] is also the producer of its events, which are one
-/// model step each. Goose isn't one of them: the event of a chat from before
-/// its usage ledger is the total of many steps.
+/// model step each, except for OpenCode's compactions (see [`OPENCODE_SQL`]).
+/// Goose isn't one of them: the event of a chat from before its usage ledger is
+/// the total of many steps.
 pub const CACHE_HARNESSES: [&str; 8] = [
     ANTIGRAVITY,
     "claude-code",
@@ -43,6 +45,7 @@ pub const HISTORY_ONLY_HARNESSES: [&str; 1] = [MODEL_RUNNER];
 /// third-party harnesses report as sent and paid for, which are recorded with
 /// that module as the producer (see `payer_step_sql!`).
 const ANTIGRAVITY: &str = "antigravity";
+const OPENCODE: &str = "opencode";
 const PAYER_PRODUCER: &str = "thalamus-harness";
 
 /// The producer whose events are the steps of `harness`.
@@ -108,6 +111,8 @@ macro_rules! any_step_sql {
         concat!(
             "(+e.producer IN ",
             harnesses_sql!(),
+            " AND NOT ",
+            compaction_sql!("e"),
             " OR ",
             payer_step_sql!("e"),
             ")"
@@ -134,13 +139,17 @@ macro_rules! whole_attempt_sql {
 }
 
 /// Whether event `e` is a step of harness `?2`: `producer` for a harness that
-/// is its own producer, `payer` for Antigravity, `attempt` for Model Runner.
+/// is its own producer, `opencode` for the one that also records calls that are
+/// no steps, `payer` for Antigravity, `attempt` for Model Runner.
 ///
 /// Other harnesses can record calls under the same session id, so the attempt
 /// variant tests the producer column before it looks up an attempt.
 macro_rules! step_of_sql {
     (producer) => {
         "e.producer=?2"
+    };
+    (opencode) => {
+        concat!("e.producer=?2 AND NOT ", compaction_sql!("e"))
     };
     (payer) => {
         concat!("?2='antigravity' AND ", payer_step_sql!("e"))
@@ -525,8 +534,9 @@ macro_rules! has_prompt {
 ///
 /// `cache_read_session` is per producer, so an Antigravity session shares its
 /// row with the session's titles and with other harnesses' calls of the same
-/// session id. Those entries are passed over one by one. A Model Runner session
-/// shares its row with the session's older run sums.
+/// session id. Those entries are passed over one by one, and so are the
+/// compactions of an OpenCode session. A Model Runner session shares its row
+/// with the session's older run sums.
 macro_rules! baseline_sql {
     (producer, $($filter:tt)*) => {
         concat!(
@@ -536,6 +546,20 @@ macro_rules! baseline_sql {
             " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
             " WHERE c.producer=?2 AND c.session=?1 AND r.occurred_at_ms<=?3",
             " AND (r.occurred_at_ms,r.cursor)<(?3,?4)",
+            $($filter)*,
+            " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
+        )
+    };
+    (opencode, $($filter:tt)*) => {
+        concat!(
+            "SELECT ",
+            step_columns!(opencode),
+            " WHERE e.event_key=(SELECT r.event_key FROM cache_read_session c",
+            " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
+            " CROSS JOIN usage_event v ON v.event_key=r.event_key",
+            " WHERE c.producer=?2 AND c.session=?1 AND r.occurred_at_ms<=?3",
+            " AND (r.occurred_at_ms,r.cursor)<(?3,?4) AND NOT ",
+            compaction_sql!("v"),
             $($filter)*,
             " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1)"
         )
@@ -582,7 +606,8 @@ macro_rules! baseline_sql {
 /// isn't an attempt, the entries are tried from the newest backwards, where an
 /// attempt that read its cache is near. That search is a scalar subquery
 /// because SQLite ignores the `ORDER BY` of an `EXISTS`, and would start with
-/// the run sums.
+/// the run sums. The first positive read of an OpenCode session can be that of a
+/// compaction, and is treated the same way.
 macro_rules! reads_cache_sql {
     (producer) => {
         "SELECT EXISTS (SELECT 1 FROM cache_read_session
@@ -591,6 +616,36 @@ macro_rules! reads_cache_sql {
     (producer through) => {
         "SELECT EXISTS (SELECT 1 FROM cache_read_session
      WHERE producer=?2 AND session=?1 AND first_positive_cursor<=?3)"
+    };
+    (opencode) => {
+        reads_cache_sql!(opencode where " AND c.first_positive_cursor IS NOT NULL", "")
+    };
+    (opencode through) => {
+        reads_cache_sql!(opencode where " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3")
+    };
+    (opencode where $session:literal, $steps:literal) => {
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM cache_read_session c",
+            " CROSS JOIN cache_step_sequence s ON s.cursor=c.first_positive_cursor",
+            " CROSS JOIN usage_event v ON v.event_key=s.event_key",
+            " WHERE c.producer=?2 AND c.session=?1",
+            $session,
+            " AND NOT ",
+            compaction_sql!("v"),
+            ") OR (SELECT 1 FROM cache_read_session c",
+            " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
+            " CROSS JOIN usage_event v ON v.event_key=r.event_key",
+            " WHERE c.producer=?2 AND c.session=?1",
+            $session,
+            $steps,
+            " AND NOT ",
+            compaction_sql!("v"),
+            " AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=r.event_key",
+            " AND m.role='cache_read' AND m.unit IN ",
+            cache_token_units_sql!(),
+            " AND m.quantity_exponent=0 AND m.quantity_units>0)",
+            " ORDER BY r.occurred_at_ms DESC, r.event_key DESC LIMIT 1) IS NOT NULL"
+        )
     };
     (payer) => {
         reads_cache_sql!(payer where " AND c.first_positive_cursor IS NOT NULL")
@@ -760,6 +815,10 @@ macro_rules! session_sql {
 }
 
 const PRODUCER_SQL: SessionSql = session_sql!(producer, step_row);
+/// OpenCode 2 asks a model itself to shorten a long chat. Such a compaction is
+/// spending of the session but no step of the chat: it reads another prompt, so
+/// it would look like a lost cache, and the next reply would be judged against it.
+const OPENCODE_SQL: SessionSql = session_sql!(opencode, step_row);
 const PAYER_SQL: SessionSql = session_sql!(payer, step_row);
 const ATTEMPT_SQL: SessionSql = session_sql!(attempt, attempt_row);
 
@@ -771,12 +830,14 @@ fn session_sql(harness: &str) -> &'static SessionSql {
     #[cfg(test)]
     if tests::LEDGER_WALK.with(std::cell::Cell::get) {
         return match harness {
+            OPENCODE => &tests::OPENCODE_WALK_SQL,
             ANTIGRAVITY => &tests::PAYER_WALK_SQL,
             MODEL_RUNNER => &tests::ATTEMPT_WALK_SQL,
             _ => &tests::PRODUCER_WALK_SQL,
         };
     }
     match harness {
+        OPENCODE => &OPENCODE_SQL,
         ANTIGRAVITY => &PAYER_SQL,
         MODEL_RUNNER => &ATTEMPT_SQL,
         _ => &PRODUCER_SQL,
@@ -790,6 +851,8 @@ const ACTIVE_SESSIONS_SQL: &str = concat!(
     "SELECT producer,session,MAX(occurred_at_ms) FROM usage_event",
     " WHERE occurred_at_ms>=?1 AND +session IS NOT NULL AND +producer IN ",
     harnesses_sql!(),
+    " AND NOT ",
+    compaction_sql!("usage_event"),
     " AND (?2 IS NULL OR +producer=?2)",
     " GROUP BY producer,session ORDER BY 3 DESC, producer, session LIMIT ?3"
 );
@@ -1954,6 +2017,7 @@ mod tests {
         };
     }
     pub(super) const PRODUCER_WALK_SQL: SessionSql = walk_sql!(producer, PRODUCER_SQL);
+    pub(super) const OPENCODE_WALK_SQL: SessionSql = walk_sql!(opencode, OPENCODE_SQL);
     pub(super) const PAYER_WALK_SQL: SessionSql = walk_sql!(payer, PAYER_SQL);
     pub(super) const ATTEMPT_WALK_SQL: SessionSql = walk_sql!(attempt, ATTEMPT_SQL);
 

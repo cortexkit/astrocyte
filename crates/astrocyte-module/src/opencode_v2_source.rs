@@ -2,6 +2,7 @@
 //! changes to its source row are ignored, not compared or quarantined. Retained
 //! v1 rows remain the v1 reader's responsibility, including migrated copies.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use astrocyte_core::fact::{event_id, ChargeBasis};
 use astrocyte_core::ingest::{EventRecordRequest, RecordDisposition, StepDetail};
+use astrocyte_core::opencode_compaction;
 use astrocyte_readers::read_io;
 use astrocyte_readers::sessions::opencode::{
     OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost, OpenCodeTailRequest,
@@ -527,6 +529,8 @@ impl OpenCodeV2Source {
         let sessions = |session: &str| SessionPolicy {
             settled: options.session_settled(session),
             imported_through_seq: imported_through_seq(session),
+            // The payer records of such a store carry its compactions already.
+            skip_compactions: self.home.joins_payer(),
         };
         let identity = if mode.is_full() {
             signature.identity_key()
@@ -590,9 +594,9 @@ impl OpenCodeV2Source {
             let pending = if mode.is_full() && !cache.sleeping.is_empty() {
                 let mut pending = cache.sleeping.clone();
                 pending.extend(cache.open.iter().map(|(id, row)| (id.clone(), *row)));
-                std::borrow::Cow::Owned(pending)
+                Cow::Owned(pending)
             } else {
-                std::borrow::Cow::Borrowed(&cache.open)
+                Cow::Borrowed(&cache.open)
             };
             let page = cache
                 .reader
@@ -1110,7 +1114,7 @@ fn commit(
                 stopped = true;
                 return Err("OpenCode 2 ingest stopped".into());
             }
-            let id = event_id("opencode", None, &message.id)
+            let id = event_id("opencode", None, &producer_ref(message))
                 .map_err(|e| format!("derive OpenCode identity: {e:?}"))?;
             let already_recorded: bool = tx
                 .query_row(
@@ -1223,7 +1227,18 @@ fn commit(
     }
 }
 
+/// The reference a call is recorded under: the message id, which for a
+/// compaction also says what it is.
+fn producer_ref(message: &OpenCodeMessage) -> Cow<'_, str> {
+    if message.compaction {
+        opencode_compaction::reference(&message.id).into()
+    } else {
+        message.id.as_str().into()
+    }
+}
+
 fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
+    let producer_ref = producer_ref(&message).into_owned();
     let measurements = [
         ("input", "usage.input", message.tokens.input),
         ("output", "usage.output", message.tokens.output),
@@ -1243,7 +1258,7 @@ fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
     Ok(EventRecordRequest {
         producer: "opencode".into(),
         producer_lineage: None,
-        producer_ref: message.id.clone(),
+        producer_ref,
         prior_event_ref: None,
         harness: None,
         project_root: message.project_root,
@@ -1251,16 +1266,22 @@ fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
         run_ref: None,
         flow_ref: None,
         runner: None,
-        work_class: message.agent,
+        // A compaction names no agent. OpenCode 1 runs its own under an agent of
+        // this name, so both appear under one name in the reports.
+        work_class: if message.compaction {
+            Some(opencode_compaction::WORK_CLASS.into())
+        } else {
+            message.agent
+        },
         occurred_at_ms: Some(message.occurred_at_ms),
         emitted_at_ms: None,
         terminal_status: None,
         attempt_ordinal: None,
         vendor_request_id: None,
-        provider: Some(astrocyte_core::opencode_provider::vendor(
-            message.provider_id,
-        )),
-        model: Some(message.model_id),
+        provider: message
+            .provider_id
+            .map(astrocyte_core::opencode_provider::vendor),
+        model: message.model_id,
         account_ref: None,
         auth_selection: None,
         resolved_credential: None,
@@ -1270,11 +1291,16 @@ fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
         charge_basis_overrides: None,
         charge_basis: ChargeBasis::Unknown,
         measurements,
-        step_detail: StepDetail {
-            finish: message.finish,
-            context_limit: None,
-            message_id: Some(message.id),
-            ..Default::default()
+        // A compaction is not a step of the chat, so there is no step to describe.
+        step_detail: if message.compaction {
+            StepDetail::default()
+        } else {
+            StepDetail {
+                finish: message.finish,
+                context_limit: None,
+                message_id: Some(message.id),
+                ..Default::default()
+            }
         },
     })
 }

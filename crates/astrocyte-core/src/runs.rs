@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::opencode_compaction::is_compaction;
 use crate::report::{hourly::row_diff::Table, ReportError};
 use crate::store::{read_sql_integer, sql_integer};
 
@@ -339,6 +340,9 @@ struct Event {
     work_class: Option<String>,
     broca_attempt: bool,
     broca_producer: bool,
+    /// Whether OpenCode asked for a summary of the chat with it. Such a call is
+    /// spending of the session but no step of it.
+    compaction: bool,
     measurements: Vec<Measurement>,
     reported_output: Option<Quantity>,
 }
@@ -486,11 +490,13 @@ fn visit_selected(
             let session: Option<String> = row.get(2)?;
             let producer: String = row.get(1)?;
             let broca_producer = producer == "broca";
+            let reference: String = row.get(5)?;
+            let compaction = is_compaction(&producer, &reference);
             let key = event_key(producer, session.clone(), row.get(3)?, row.get(4)?);
             current = Some(Event {
                 id,
                 key,
-                reference: row.get(5)?,
+                reference,
                 time: row.get(6)?,
                 provider: row.get(7)?,
                 model: row.get(8)?,
@@ -498,6 +504,7 @@ fn visit_selected(
                 work_class: row.get(9)?,
                 broca_attempt: row.get(19)?,
                 broca_producer,
+                compaction,
                 measurements: Vec::new(),
                 reported_output: None,
             });
@@ -631,7 +638,7 @@ pub(crate) fn observe(
                 Cell {
                     first: time,
                     last: time,
-                    steps: 1,
+                    steps: u64::from(!event.compaction),
                     totals: event.totals()?,
                     session: event.session,
                     work_class: event.work_class,

@@ -33,6 +33,23 @@ const SWEEP_ROWID_WINDOW: i64 = 8_192;
 // starting another window once it has used this many SQLite instructions.
 const MAINTENANCE_VM_STEPS: u64 = 3_000_000;
 
+/// The `type` of a row that OpenCode writes for a summary of a long chat, which
+/// it asks a model for itself.
+const COMPACTION: &str = "compaction";
+
+/// The `type`s of the rows that hold a model call, as an SQL list. Every other
+/// row only marks a position.
+macro_rules! call_types {
+    () => {
+        "('assistant','compaction')"
+    };
+}
+
+/// The same for a `type` read from a row.
+fn holds_call(kind: &str) -> bool {
+    kind == "assistant" || kind == COMPACTION
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static SWEEP_LIMITS: std::cell::Cell<Option<(i64, u64)>> = const { std::cell::Cell::new(None) };
@@ -68,6 +85,9 @@ fn maintenance_vm_steps() -> u64 {
 pub struct SessionPolicy {
     pub settled: bool,
     pub imported_through_seq: Option<u64>,
+    /// Another source records the compactions of this session. Their rows then
+    /// hold no call: they're neither recorded nor waited for.
+    pub skip_compactions: bool,
 }
 
 #[derive(Debug, Default)]
@@ -105,7 +125,7 @@ pub struct Page {
     /// The first message was deleted, but same-file anchors kept the cursor.
     pub front_pruned: bool,
     pub cost: OpenCodeScanCost,
-    /// Work spent scanning assistant rows below the timestamp cursor.
+    /// Work spent scanning calls below the timestamp cursor.
     pub below_cursor_cost: OpenCodeScanCost,
     pub open_row_floor: Option<i64>,
     pub open_row_floor_id: Option<String>,
@@ -115,7 +135,7 @@ pub struct Page {
     /// is the highest row at or below the sweep's snapshot. The caller stores
     /// it with the cursor and passes it back to start the next sweep.
     pub verified_mark: Option<SweepMark<String>>,
-    /// Assistant rows this page saw change after the sweep listed them. Their
+    /// Calls this page saw change after the sweep listed them. Their
     /// new state is beyond this sweep, so the caller looks them up again by
     /// message id, like rows still in flight, instead of waiting for the next sweep.
     pub recheck_rows: Vec<SweepMark<String>>,
@@ -214,7 +234,7 @@ impl FullProgress {
 enum FullPosition {
     ListCurrent(Option<i64>),
     Malformed(usize),
-    OldAssistant(Option<i64>),
+    OldCalls(Option<i64>),
     Current(usize),
     ListCatchUp { after: Option<i64>, max: i64 },
     CatchUp(usize),
@@ -232,7 +252,8 @@ struct FullKey {
     // Malformed timestamps are ordered separately before the integer keys.
     updated: Option<i64>,
     rowid: i64,
-    assistant: bool,
+    /// Whether the row's `type` is one that holds a call.
+    call: bool,
 }
 
 pub struct FullPageRequest<'a> {
@@ -285,6 +306,9 @@ pub struct SweepLineage {
 
 #[derive(Deserialize)]
 struct Message {
+    /// Only compactions have one: `running`, then `completed` or `failed`.
+    #[serde(default, deserialize_with = "super::lenient::string")]
+    status: Option<String>,
     model: Option<Model>,
     agent: Option<String>,
     tokens: Option<Tokens>,
@@ -906,21 +930,37 @@ impl FullSweep<'_> {
         // List invalid timestamps alongside current keys instead of walking
         // the rowid tree again. Catch-up only compares integer timestamps.
         let sql = if replaying {
-            "SELECT time_updated,rowid,type='assistant',id FROM session_message
+            concat!(
+                "SELECT time_updated,rowid,type IN ",
+                call_types!(),
+                ",id FROM session_message
              WHERE rowid BETWEEN ?1 AND ?2 AND typeof(time_updated)='integer' AND time_updated>=?3"
+            )
         } else if sleeping_from.is_some() {
             // Below the cursor, only sleeping calls. The payload is read for
-            // assistant rows of the last day alone.
-            "SELECT CASE WHEN typeof(time_updated)='integer' THEN time_updated END,rowid,type='assistant',id
+            // calls of the last day alone. A compaction never gets a completed
+            // time; its status says whether it still runs.
+            concat!(
+                "SELECT CASE WHEN typeof(time_updated)='integer' THEN time_updated END,rowid,type IN ",
+                call_types!(),
+                ",id
              FROM session_message WHERE rowid BETWEEN ?1 AND ?2
              AND (time_updated>=?3 OR typeof(time_updated)!='integer'
-               OR (time_updated>=?4 AND type='assistant' AND CASE WHEN json_valid(data)
+               OR (time_updated>=?4 AND type IN ",
+                call_types!(),
+                " AND CASE WHEN json_valid(data)
                    THEN json_extract(data,'$.tokens') IS NULL
-                    AND json_extract(data,'$.time.completed') IS NULL END))"
+                    AND json_extract(data,'$.time.completed') IS NULL
+                    AND (type='assistant' OR json_extract(data,'$.status')='running') END))"
+            )
         } else {
-            "SELECT CASE WHEN typeof(time_updated)='integer' THEN time_updated END,rowid,type='assistant'
+            concat!(
+                "SELECT CASE WHEN typeof(time_updated)='integer' THEN time_updated END,rowid,type IN ",
+                call_types!(),
+                "
              FROM session_message WHERE rowid BETWEEN ?1 AND ?2
              AND (time_updated>=?3 OR typeof(time_updated)!='integer')"
+            )
         };
         let mut statement = self
             .connection
@@ -942,7 +982,7 @@ impl FullSweep<'_> {
                 Ok(FullKey {
                     updated: row.get(0)?,
                     rowid: row.get(1)?,
-                    assistant: row.get(2)?,
+                    call: row.get(2)?,
                 })
             })()
             .map_err(|e| sqlite_error(self.stop, "read OpenCode 2 sweep key", e))?;
@@ -962,7 +1002,7 @@ impl FullSweep<'_> {
                         progress.snapshot_observed_high_water.max(updated);
                 }
                 if replaying
-                    && !key.assistant
+                    && !key.call
                     && updated < progress.high_water
                     && updated >= progress.started_at_ms.saturating_sub(QUIET_WINDOW)
                 {
@@ -979,7 +1019,7 @@ impl FullSweep<'_> {
                     );
                 }
                 if replaying
-                    && key.assistant
+                    && key.call
                     && updated > progress.high_water
                     && key.rowid <= progress.scan_max
                 {
@@ -993,10 +1033,10 @@ impl FullSweep<'_> {
                 }
             }
             let keep_current =
-                !replaying && (key.assistant || !historical || key.updated != Some(progress.lower));
+                !replaying && (key.call || !historical || key.updated != Some(progress.lower));
             let keep_catch_up = replaying
                 && key.updated <= Some(progress.high_water)
-                && key.assistant
+                && key.call
                 && progress.keys.binary_search(&key).is_err();
             if keep_current || keep_catch_up {
                 keys.push(key);
@@ -1032,17 +1072,17 @@ impl FullSweep<'_> {
             }
             if let FullPosition::Malformed(offset) = progress.position {
                 if offset == progress.malformed_count {
-                    progress.position = FullPosition::OldAssistant(None);
+                    progress.position = FullPosition::OldCalls(None);
                 } else if self.may_start() {
                     let end = self.read_malformed(page, &progress, offset, &mut remaining)?;
                     progress.position = if end == progress.malformed_count {
-                        FullPosition::OldAssistant(None)
+                        FullPosition::OldCalls(None)
                     } else {
                         FullPosition::Malformed(end)
                     };
                 }
             }
-            if let FullPosition::OldAssistant(after) = progress.position {
+            if let FullPosition::OldCalls(after) = progress.position {
                 if remaining > 0 && page.cost.vm_steps < maintenance_vm_steps() && self.may_start()
                 {
                     progress.position = self
@@ -1054,7 +1094,7 @@ impl FullSweep<'_> {
                             &mut read_new_window,
                         )?
                         .map_or(FullPosition::Current(progress.malformed_count), |end| {
-                            FullPosition::OldAssistant(Some(end))
+                            FullPosition::OldCalls(Some(end))
                         });
                 }
             }
@@ -1165,10 +1205,14 @@ impl FullSweep<'_> {
             // Without a saved floor, replay completed rows too: a call may
             // have finished while the reader was down. The ledger skips calls
             // it already recorded, so replay need not distinguish those here.
-            let sql = "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
-                 WHERE rowid BETWEEN ?1 AND ?2 AND type='assistant'
+            let sql = concat!(
+                "SELECT rowid,id,session_id,time_updated,data,seq,type FROM session_message
+                 WHERE rowid BETWEEN ?1 AND ?2 AND type IN ",
+                call_types!(),
+                "
                     AND typeof(time_updated)='integer' AND time_updated<?4
-                 ORDER BY rowid LIMIT ?3";
+                 ORDER BY rowid LIMIT ?3"
+            );
             let mut statement = self
                 .connection
                 .prepare(sql)
@@ -1212,7 +1256,7 @@ impl FullSweep<'_> {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
+                "SELECT rowid,id,session_id,time_updated,data,seq,type FROM session_message
              WHERE rowid=?1 AND typeof(time_updated)!='integer'",
             )
             .map_err(|e| sqlite_error(self.stop, "prepare OpenCode 2 malformed row", e))?;
@@ -1302,7 +1346,7 @@ impl FullSweep<'_> {
         }
     }
 
-    /// Read the listed assistant rows that still have their listed update time.
+    /// Read the listed calls that still have their listed update time.
     /// Returns the earliest listed update time among keys that found no row, and
     /// sets `lost` if what is at such a rowid now can't be the listed message.
     fn read_keys(
@@ -1312,17 +1356,18 @@ impl FullSweep<'_> {
         lost: &mut bool,
     ) -> Result<Option<i64>, OpenCodeReadError> {
         let mut missed = None;
-        if !keys.iter().any(|key| key.assistant) {
+        if !keys.iter().any(|key| key.call) {
             return Ok(missed);
         }
         let mut statement = self
             .connection
-            .prepare(
-                "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
-             WHERE rowid=?1 AND time_updated=?2 AND type='assistant'",
-            )
+            .prepare(concat!(
+                "SELECT rowid,id,session_id,time_updated,data,seq,type FROM session_message
+             WHERE rowid=?1 AND time_updated=?2 AND type IN ",
+                call_types!()
+            ))
             .map_err(|e| sqlite_error(self.stop, "prepare OpenCode 2 current row", e))?;
-        for key in keys.iter().filter(|key| key.assistant) {
+        for key in keys.iter().filter(|key| key.call) {
             let mut rows = statement
                 .query(params![key.rowid, key.updated])
                 .map_err(|e| sqlite_error(self.stop, "query OpenCode 2 current row", e))?;
@@ -1608,11 +1653,10 @@ fn read_tail_snapshot(
                     .get(0)
                     .map_err(|e| sqlite_error(stop, "read OpenCode 2 rowid", e))?;
             }
-            if row
+            let kind = row
                 .get::<_, String>(6)
-                .map_err(|e| sqlite_error(stop, "read OpenCode 2 type", e))?
-                == "assistant"
-            {
+                .map_err(|e| sqlite_error(stop, "read OpenCode 2 type", e))?;
+            if holds_call(&kind) {
                 take(row, page)?;
             }
         }
@@ -1658,9 +1702,15 @@ fn read_tail_snapshot(
         .iter()
         .any(|&rowid| rowid <= page.start_rowid)
     {
-        let mut lookup = crate::read_io::prepare_cached(connection,
-            "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message WHERE rowid=?1 AND type='assistant'",
-        ).map_err(|e| sqlite_error(stop, "prepare OpenCode 2 pending lookup", e))?;
+        let mut lookup = crate::read_io::prepare_cached(
+            connection,
+            concat!(
+                "SELECT rowid,id,session_id,time_updated,data,seq,type FROM session_message
+                 WHERE rowid=?1 AND type IN ",
+                call_types!()
+            ),
+        )
+        .map_err(|e| sqlite_error(stop, "prepare OpenCode 2 pending lookup", e))?;
         let start = page.start_rowid;
         for rowid in request.open_rowids.iter().filter(|&&id| id <= start) {
             let mut rows = lookup
@@ -1706,10 +1756,10 @@ fn read_tail_top_page(
                 .get(0)
                 .map_err(|e| sqlite_error(stop, "read OpenCode 2 rowid", e))?;
             if (oldest <= page.start_rowid || oldest > page.through_rowid)
-                && row
-                    .get::<_, String>(6)
-                    .map_err(|e| sqlite_error(stop, "read OpenCode 2 type", e))?
-                    == "assistant"
+                && holds_call(
+                    &row.get::<_, String>(6)
+                        .map_err(|e| sqlite_error(stop, "read OpenCode 2 type", e))?,
+                )
             {
                 take(row, page)?;
             }
@@ -1812,9 +1862,13 @@ fn read_tail_pending(
     // everything else, including a tracked call at a new rowid.
     let mut lookup = crate::read_io::prepare_cached(
         connection,
-        "SELECT rowid,id,session_id,time_updated,data,seq FROM session_message
-         WHERE id=?1 AND type='assistant' AND (rowid<=?2 OR rowid>?3)
-           AND (rowid<?4 OR rowid>?5)",
+        concat!(
+            "SELECT rowid,id,session_id,time_updated,data,seq,type FROM session_message
+         WHERE id=?1 AND type IN ",
+            call_types!(),
+            " AND (rowid<=?2 OR rowid>?3)
+           AND (rowid<?4 OR rowid>?5)"
+        ),
     )
     .map_err(|e| sqlite_error(stop, "prepare OpenCode 2 pending lookup", e))?;
     for id in anchors.pending.keys() {
@@ -1857,9 +1911,16 @@ fn take_row(
         .get(1)
         .map_err(|e| sqlite_error(stop, "read OpenCode 2 id", e))?;
     let decoded = (|| -> Result<Option<OpenCodeMessage>, String> {
-        let updated_at_ms = row.get(3).map_err(|e| format!("read update time: {e}"))?;
         let session_id: String = row.get(2).map_err(|e| format!("read session: {e}"))?;
         let policy = sessions(&session_id);
+        let compaction = row
+            .get_ref(6)
+            .and_then(|kind| Ok(kind.as_str()? == COMPACTION))
+            .map_err(|e| format!("read type: {e}"))?;
+        if compaction && policy.skip_compactions {
+            return Ok(None);
+        }
+        let updated_at_ms = row.get(3).map_err(|e| format!("read update time: {e}"))?;
         if let Some(through) = policy.imported_through_seq {
             let seq: i64 = row.get(5).map_err(|e| format!("read sequence: {e}"))?;
             if i128::from(seq) <= i128::from(through) {
@@ -1875,16 +1936,22 @@ fn take_row(
             .into_bytes();
         let message: Message =
             simd_json::from_slice(&mut bytes).map_err(|e| format!("decode data: {e}"))?;
-        let completed_at_ms = message
-            .time
-            .as_ref()
-            .and_then(|time| time.completed.as_ref())
-            .and_then(serde_json::Value::as_i64)
-            .filter(|time| *time >= 0);
-        let completed = message
-            .time
-            .as_ref()
-            .is_some_and(|time| time.completed.is_some());
+        let (completed, completed_at_ms) = if compaction {
+            // OpenCode stores no time of completion for a compaction. Its last
+            // write is the one that ends it, and a fork copies that time too.
+            let ended = message.status.as_deref() != Some("running");
+            (ended, ended.then_some(updated_at_ms))
+        } else {
+            let at = message
+                .time
+                .as_ref()
+                .and_then(|time| time.completed.as_ref());
+            (
+                at.is_some(),
+                at.and_then(serde_json::Value::as_i64)
+                    .filter(|time| *time >= 0),
+            )
+        };
         let quiet = now_ms.saturating_sub(updated_at_ms) >= QUIET_WINDOW;
         let created_at_ms =
             || usage_time_ms(message.time.as_ref().and_then(|time| time.created.as_ref()));
@@ -1907,7 +1974,10 @@ fn take_row(
             });
             return Ok(None);
         }
-        let Some(tokens) = message.tokens else {
+        // A quiet reply keeps the tokens it has: its process died. A compaction
+        // gets its tokens only with the write that ends it, and if a running one
+        // ever had some, they would be part of a sum that still grows.
+        let Some(tokens) = message.tokens.filter(|_| completed || !compaction) else {
             if !completed && !policy.settled && now_ms.saturating_sub(updated_at_ms) < SLEEP_WINDOW
             {
                 page.sleeping_rows.push(SweepMark {
@@ -1933,7 +2003,17 @@ fn take_row(
             return Ok(None);
         }
         let occurred_at_ms = created_at_ms()?;
-        let model = message.model.ok_or("usage lacks provider/model")?;
+        if compaction && !matches!(message.status.as_deref(), Some("completed" | "failed")) {
+            // The tokens of a state this reader doesn't know may not be final.
+            return Err("compaction usage has an unknown status".into());
+        }
+        // A failed compaction doesn't name its model. A reply always does, and
+        // the model of a reply next to the compaction can be another one.
+        let (provider_id, model_id) = match message.model {
+            Some(model) => (Some(model.provider), Some(model.id)),
+            None if compaction => (None, None),
+            None => return Err("usage lacks provider/model".into()),
+        };
         Ok(Some(OpenCodeMessage {
             id: id.clone(),
             session_id,
@@ -1943,8 +2023,9 @@ fn take_row(
             // V2 assistant data has no root. session_v2.directory/path may
             // move and may name a nested location, not the original worktree.
             project_root: None,
-            provider_id: model.provider,
-            model_id: model.id,
+            compaction,
+            provider_id,
+            model_id,
             agent: message.agent,
             // Only settlement has a producer finish. An aged interrupted call
             // carries no invented finish, even if an intermediate row had one.

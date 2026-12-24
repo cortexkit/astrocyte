@@ -20,7 +20,8 @@ pub use super::opencode_schema::{
     OpenCodeSessionTimes, OpenCodeTailPage, OpenCodeTailReader, OpenCodeTailRequest,
 };
 
-/// A usage-bearing assistant message read from OpenCode's `message` table.
+/// A usage-bearing message read from OpenCode's `message` or `session_message`
+/// table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenCodeMessage {
     pub id: String,
@@ -31,8 +32,12 @@ pub struct OpenCodeMessage {
     /// Missing or unusable completion values remain unknown.
     pub completed_at_ms: Option<i64>,
     pub project_root: Option<String>,
-    pub provider_id: String,
-    pub model_id: String,
+    /// The call is one that OpenCode 2 made itself to shorten a long chat, not a
+    /// reply. OpenCode 1 stores such a call as an ordinary reply.
+    pub compaction: bool,
+    /// Provider and model are absent only for a compaction that names none.
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
     pub agent: Option<String>,
     /// `data.finish` verbatim, when it is a string. Kept for cache
     /// diagnostics only; it is not part of the ledger event.

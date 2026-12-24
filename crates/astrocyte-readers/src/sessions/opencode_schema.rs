@@ -1023,8 +1023,9 @@ fn map_stored(
         project_root: stored.path.and_then(|path| path.root),
         // ASTROCYTE DIVERGENCE: preserve provider/model ids verbatim so the
         // ledger retains OpenCode's identities instead of substituted display aliases.
-        provider_id: stored.provider_id?,
-        model_id: stored.model_id?,
+        compaction: false,
+        provider_id: Some(stored.provider_id?),
+        model_id: Some(stored.model_id?),
         // ASTROCYTE DIVERGENCE: retain the exact producer label, including
         // U+200B prefixes. Normalizing visually identical labels at ingest
         // destroys evidence that OpenCode declared distinct work classes.

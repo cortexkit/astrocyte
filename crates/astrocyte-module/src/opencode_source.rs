@@ -76,7 +76,7 @@ pub(crate) enum DurableIdentity {
 }
 
 impl CursorHome {
-    fn joins_payer(&self) -> bool {
+    pub(crate) fn joins_payer(&self) -> bool {
         matches!(
             self,
             Self::Declared {
@@ -1711,10 +1711,10 @@ fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
         terminal_status: None,
         attempt_ordinal: None,
         vendor_request_id: None,
-        provider: Some(astrocyte_core::opencode_provider::vendor(
-            message.provider_id,
-        )),
-        model: Some(message.model_id),
+        provider: message
+            .provider_id
+            .map(astrocyte_core::opencode_provider::vendor),
+        model: message.model_id,
         account_ref: None,
         auth_selection: None,
         resolved_credential: None,
