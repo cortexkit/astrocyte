@@ -171,7 +171,9 @@ jobs:
       # The notices action reads license inputs from the workspace root.
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Named, so that a new Rust can't stop a release: 1.101 lists a library
+      # that the license step below refuses until it knows better.
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
 
