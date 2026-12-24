@@ -28,6 +28,13 @@ const CACHE_STEP_SQL: &str = concat!(
       WHERE s.cursor=?1"
 );
 
+// A Model Runner attempt keeps both levels on its own row.
+const MODEL_RUNNER_STEP_SQL: &str = "SELECT NULLIF(e.run_ref,''),
+        a.requested_service_tier,a.served_service_tier
+    FROM cache_step_sequence s CROSS JOIN usage_event e ON e.event_key=s.event_key
+    CROSS JOIN broca_attempt_detail a ON a.event_key=e.event_key
+    WHERE s.cursor=?1";
+
 // A file row's step_ref is producer_ref. File readers either omit lineage
 // or use their session as lineage. Each branch seeks the whole natural key;
 // session and time keep a reused reference from resolving to another call.
@@ -71,6 +78,22 @@ pub(crate) fn for_cursor(conn: &Connection, cursor: i64) -> rusqlite::Result<Rec
     Ok(conn
         .prepare_cached(CACHE_STEP_SQL)?
         .query_row([cursor], Recorded::read)
+        .optional()?
+        .unwrap_or_default())
+}
+
+/// [`for_cursor`] for a step of Model Runner's recorded history.
+pub(crate) fn for_model_runner(conn: &Connection, cursor: i64) -> rusqlite::Result<Recorded> {
+    let level = |level: Option<String>, read: fn(String) -> Option<String>| level.and_then(read);
+    Ok(conn
+        .prepare_cached(MODEL_RUNNER_STEP_SQL)?
+        .query_row([cursor], |row| {
+            Ok(Recorded {
+                run_id: row.get(0)?,
+                service_tier_applied: level(row.get(1)?, applied_level),
+                service_tier_served: level(row.get(2)?, served_level),
+            })
+        })
         .optional()?
         .unwrap_or_default())
 }
@@ -132,5 +155,17 @@ mod tests {
                 || *line == "SEARCH usage_event USING INDEX usage_event_natural_key_lineage_absent (producer=? AND producer_ref=?)"
         });
         assert_eq!(natural_key_seeks.count(), 2, "{feed}");
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {MODEL_RUNNER_STEP_SQL}"))
+            .unwrap()
+            .query_map([1], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            plan,
+            ["s", "e", "a"]
+                .map(|table| format!("SEARCH {table} USING INTEGER PRIMARY KEY (rowid=?)"))
+        );
     }
 }

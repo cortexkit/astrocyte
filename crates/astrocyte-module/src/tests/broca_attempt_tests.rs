@@ -906,13 +906,21 @@ fn broca_attempt_vectors_bill_attempts_without_double_billing() {
 
         assert_eq!(count(&state, "usage_event"), calls, "{name}");
         assert!(set_aside_rows(&state).is_empty(), "{name}");
-        let cache_refusal = crate::ops::dispatch(
+        // Each whole attempt is a step of the chat's history. The two calls of
+        // a handed-on attempt and the sum of an older run are none.
+        let history = crate::ops::dispatch(
             &state,
             crate::ops::OP_CACHE_STEPS,
             json!({"harness":"broca","session":"session"}),
         )
-        .unwrap_err();
-        assert_eq!(cache_refusal.0, "unknown_harness", "{name}");
+        .unwrap();
+        let steps = history["steps"].as_array().unwrap().len();
+        let whole_attempts = if [HANDOFF, LEGACY].contains(&name) {
+            0
+        } else {
+            calls
+        };
+        assert_eq!(i64::try_from(steps).unwrap(), whole_attempts, "{name}");
         assert_eq!(count(&state, "step_feed"), 0, "{name}");
         let actual = state
             .with_conn(|conn| {

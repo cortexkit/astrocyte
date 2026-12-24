@@ -155,11 +155,11 @@ See [subscription multiplier](docs/subscription-multiplier.md).
 
 ## Cache diagnostics and the step feed
 
-Cache diagnostics report session summaries and step verdicts, with
-dropped prompts. `usage.cache.sessions` reads the store;
-`usage.cache.steps` answers from memory (`recent_steps.rs`) when it covers
-the window. The live step feed keeps a day of steps in `step_feed`, merging recorded
-steps with runner announcements; a recorded row wins. Subscribers get
+Cache diagnostics report session summaries, step verdicts and dropped prompts.
+`usage.cache.sessions` reads the store; `usage.cache.steps` answers from memory
+(`recent_steps.rs`) when it covers the window, and pages through any chat, also
+Model Runner's. The live step feed keeps a day of steps in `step_feed`, merging
+them with runner events; a recorded row wins. Subscribers get
 the latest feed cursor and fetch rows. `speed.rs` sums an hour in memory.
 Only local apps and the person's phones and desktops via Callosum may read them.
 

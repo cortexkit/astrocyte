@@ -347,6 +347,7 @@ fn rewrite_cache_steps_serve_kept_evidence_on_memory_and_store_pages() {
             session: SESSION.into(),
             limit: 200,
             after_cursor: None,
+            before_cursor: None,
         };
         assert_eq!(state.recent_steps_answer(&query).is_some(), from_memory);
         let params = json!({"harness":"pi", "session":SESSION});
@@ -507,6 +508,7 @@ fn rewrite_cause_survives_evidence_and_feed_pruning() {
                     session: SESSION.into(),
                     limit: 200,
                     after_cursor: None,
+                    before_cursor: None,
                 },
             )
             .unwrap();

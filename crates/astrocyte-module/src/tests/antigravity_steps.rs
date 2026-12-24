@@ -165,7 +165,7 @@ impl Chat {
             .state
             .with_read_op(|conn| {
                 cache::steps_from_store(conn, &query)
-                    .map_err(|error| ("internal".into(), error.to_string()))
+                    .map_err(|error| ("internal".into(), format!("{error:?}")))
             })
             .unwrap();
         assert_eq!(served, serde_json::to_value(stored).unwrap());

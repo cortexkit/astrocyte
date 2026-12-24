@@ -18,6 +18,9 @@ use crate::state::SharedState;
 #[path = "cache_steps_vectors/store.rs"]
 mod store;
 
+#[path = "cache_steps_vectors/history.rs"]
+mod history;
+
 use store::{CODEX, DAY_MS, OMP};
 
 const OP: &str = crate::ops::OP_CACHE_STEPS;
@@ -378,28 +381,27 @@ fn published_replies_are_the_served_bytes() {
         let expected = std::fs::read(format!("{DIR}/{file}")).unwrap_or_else(|error| {
             panic!("read test-vectors/usage-cache-steps-v1/{file}: {error}")
         });
+        if LISTS_WHAT_WAS_SERVED_THEN.contains(&file) {
+            let code = |body: &[u8]| {
+                serde_json::from_slice::<serde_json::Value>(body).unwrap()["error"]["code"].clone()
+            };
+            assert_eq!(code(&body), code(&expected), "{file}");
+            continue;
+        }
         assert_eq!(
-            as_published(file, body),
-            expected,
+            body, expected,
             "{file} no longer matches the bytes the handler serves"
         );
     }
 }
 
-/// `body` in the words of the published frame. The set is tagged, so it keeps
-/// the refusal message of the time, which lists the harnesses served then. A
-/// client reads the refusal's code; the message is for people, and it names
-/// Antigravity too since its steps are served.
-fn as_published(file: &str, body: Vec<u8>) -> Vec<u8> {
-    if file != "rejected/reply-unknown-harness.json" {
-        return body;
-    }
-    let body = String::from_utf8(body).unwrap();
-    let since = "is not one of antigravity, claude-code,";
-    assert!(body.contains(since), "{body}");
-    body.replace(since, "is not one of claude-code,")
-        .into_bytes()
-}
+/// Refusals whose message lists the harnesses or the request members of the
+/// time. The set is tagged and keeps those messages, while the operation has
+/// more of both now. A client reads the code; the message is for people.
+const LISTS_WHAT_WAS_SERVED_THEN: [&str; 2] = [
+    "rejected/reply-unknown-harness.json",
+    "rejected/reply-unknown-member.json",
+];
 
 /// `SHA256SUMS` lists exactly the published files, each with its own hash.
 /// Renaming a file, editing one or leaving one out fails here.

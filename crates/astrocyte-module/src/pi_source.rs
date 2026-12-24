@@ -2034,7 +2034,7 @@ mod tests {
             .with_read_op(|conn| {
                 astrocyte_core::cache_diagnostics::steps_from_store(conn, query)
                     .map(|reply| serde_json::json!(reply))
-                    .map_err(|error| ("internal".into(), error.to_string()))
+                    .map_err(|error| ("internal".into(), format!("{error:?}")))
             })
             .unwrap()
     }
@@ -2048,6 +2048,7 @@ mod tests {
             session: "cache-session".into(),
             limit,
             after_cursor,
+            before_cursor: None,
         }
     }
 

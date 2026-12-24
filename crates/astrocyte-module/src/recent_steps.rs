@@ -279,7 +279,8 @@ impl RecentSteps {
     /// The reply for `query` from memory, or `None` when memory cannot give
     /// exactly the reply the store would.
     pub(crate) fn answer(&self, query: &StepsQuery) -> Option<StepsReply> {
-        if !self.ready {
+        // Memory holds only a session's newest steps.
+        if !self.ready || query.before_cursor.is_some() {
             return None;
         }
         let window = self
@@ -506,6 +507,7 @@ mod tests {
             session: session.into(),
             limit,
             after_cursor: None,
+            before_cursor: None,
         }
     }
 
@@ -513,7 +515,7 @@ mod tests {
         state
             .with_read_op(|conn| {
                 cache::steps_from_store(conn, query)
-                    .map_err(|error| ("internal".into(), error.to_string()))
+                    .map_err(|error| ("internal".into(), format!("{error:?}")))
             })
             .unwrap()
     }
@@ -596,6 +598,37 @@ mod tests {
         record(&state, &[request("long", 5_000, NOW - 1_999_000, 1, None)]);
         let memory = state.recent_steps_answer(&query("long", 1_000)).unwrap();
         assert_eq!(memory, from_store(&state, &query("long", 1_000)));
+    }
+
+    /// Memory holds a session's newest steps only, so it leaves every request
+    /// for the steps before one to the store, even when it holds them all.
+    #[test]
+    fn steps_before_a_cursor_are_never_answered_from_memory() {
+        let state = ready_state();
+        let requests = (0..5)
+            .map(|index| {
+                let at = NOW - 10 + i64::try_from(index).unwrap();
+                request("s", index, at, 5, None)
+            })
+            .collect::<Vec<_>>();
+        record(&state, &requests);
+        let whole = state.recent_steps_answer(&query("s", 5)).unwrap();
+        let before = StepsQuery {
+            before_cursor: Some(whole.steps[3].cursor),
+            ..query("s", 2)
+        };
+        assert!(state.recent_steps_answer(&before).is_none());
+        let served = crate::ops::dispatch(
+            &state,
+            crate::ops::OP_CACHE_STEPS,
+            serde_json::json!({
+                "harness": "pi", "session": "s", "limit": 2,
+                "before_cursor": whole.steps[3].cursor,
+            }),
+        )
+        .unwrap();
+        assert_eq!(served["steps"], serde_json::json!(whole.steps[1..3]));
+        assert_eq!(served["earlier_steps"], true);
     }
 
     /// At most 200 sessions are kept, the most recently active, and none

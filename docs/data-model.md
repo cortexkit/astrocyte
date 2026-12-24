@@ -358,8 +358,9 @@ removes abandoned BROCA diagnostic storage and rebuilds the cursor table with
 only event keys. It preserves every cursor and the sequence high water, even
 when that high water exceeds every surviving cursor. The migration refuses
 stores containing BROCA diagnostic cursor rows rather than discarding them.
-BROCA steps will arrive from its step log. The cursor mapping is separate from
-spend and survives process restarts.
+A step of a chat on Model Runner is a BROCA call with a row in
+`broca_attempt_detail`, and has the cursor of its event. The cursor mapping is
+separate from spend and survives process restarts.
 
 `cache_read_session` and `cache_read_step` (migration 44) are a derived
 projection of cache-read facts that `usage_event`, `measurement` and
@@ -380,14 +381,20 @@ an old time is covered. An event's producer, session and time never change and
 measurements are insert-only, so no other write can change the projection.
 Antigravity's steps share their producer, `thalamus-harness`, with calls that are
 no steps, so their reads look up each entry's event and payer record and pass
-over the others.
+over the others. A chat on Model Runner shares its rows with the older sums of
+whole runs, which can number thousands and all come before its first attempt. Its
+reads look up each entry's attempt and go from the newest entry back, so a page
+costs the same whatever the chat's length, and only the page that reaches the first
+attempt passes over the sums. The exception is a chat whose attempts report no cache
+reads, or only zeros, after sums that did: there each page passes over those entries.
 The migration backfills both tables from the ledger; on a synthetic store of
 2.05 million calls with a cache read each, that took about 31 seconds. A future
 migration that rebuilds `measurement` must recreate the trigger. No index is
 added to `usage_event`, `measurement` or `priced_charge`. Tests:
 `projection_reads_serve_exactly_what_the_ledger_walks_served`,
 `the_projection_migration_backfills_what_the_trigger_maintains`,
-`a_session_without_cache_reads_costs_the_same_whatever_its_history`.
+`a_session_without_cache_reads_costs_the_same_whatever_its_history`,
+`a_model_runner_page_costs_the_same_whatever_the_chats_length`.
 
 `step_feed` (schema 29) is the live step feed. After each commit, astrocyte
 recomputes the served rows of each session that gained or changed steps and

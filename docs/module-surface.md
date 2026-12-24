@@ -133,7 +133,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.multiplier.report` | read | `from_ms`, `to_ms` |
 | `spend.multiplier.pace` | read | `quota_provider`, `from_ms`, `to_ms`, `plan?`, `pool?` |
 | `usage.cache.sessions` | read | `since_ms?`, `harness?`, `limit?` |
-| `usage.cache.steps` | read | `harness`, `session`, `limit?`, `after_cursor?` |
+| `usage.cache.steps` | read | `harness`, `session`, `limit?`, `after_cursor?` or `before_cursor?` |
 | `usage.runs.list` | read | `v?`, `from_ms`, `to_ms`, `limit?`, `after?`; `harness?` in v1, `where?`, `include_unmanaged?`, `computers?` in v2 |
 | `usage.runs.rows` | read | `v: 2`, `keys`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?` |
 | `usage.runs.detail` | read | `v?`, `key`, `limit?`, `after?`; optional `from_ms` and `to_ms` together, and `computers?`, in v2 |
@@ -974,7 +974,7 @@ priced is reported with its unpriced population, not as a smaller number.
 These two operations serve harness steps per session, with cache verdicts.
 The harnesses are `antigravity` and the producers whose events are one
 model step each: `claude-code`, `codex`, `gemini`, `kimi`, `omp`, `opencode` and
-`pi`. BROCA steps will arrive from its step log, not its exported spend facts.
+`pi`. `usage.cache.steps` also serves `broca`, the chats on Model Runner.
 
 Antigravity keeps no transcript. Its steps are the `main` requests recorded from
 the [payer records](thalamus-payer-records-contract.md) of third-party harnesses,
@@ -986,13 +986,23 @@ Antigravity reports none. Calls recorded before Antigravity was served are
 served too. Synthetic replies of all four step reads for one Antigravity chat are in
 `crates/astrocyte-module/test-vectors/usage-cache-steps-antigravity-v1/`.
 
+A step of a chat on Model Runner is one recorded provider attempt. An attempt
+split into one call per model has no single call to serve and is left out. Calls
+recorded before attempts were (November 2026) are sums of whole runs. They are no
+steps, count in no verdict and are not counted in `undated_steps`. Only the history
+serves these attempts: the live feed gets Model Runner's rows from its step events,
+which hold more, and `usage.cache.sessions` does not list its chats. Tests:
+`only_whole_attempts_of_model_runner_are_steps`,
+`recorded_model_runner_steps_agree_with_their_live_rows`,
+`recorded_model_runner_attempts_leave_the_feed_and_the_memory_alone`.
+
 A request that fails to decode is refused `malformed`, as everywhere
 else. A request that decodes is refused with one of these codes:
 
 | Code | Condition |
 |---|---|
-| `invalid_request` | `limit` is 0, `session` is empty, or `since_ms` is negative. |
-| `unknown_harness` | `harness` is not one of the harnesses above. |
+| `invalid_request` | `limit` is 0, `session` is empty, or `since_ms` is negative. For `usage.cache.steps` also: `before_cursor` is not the cursor of a step with a time in this harness's session, or it is used together with `after_cursor`. |
+| `unknown_harness` | The operation does not serve `harness`. `usage.cache.sessions` refuses `broca`. |
 | `range_too_large` | `limit` is above its maximum, or `since_ms` is more than 7 days before now. |
 
 `usage.cache.steps` returns up to `limit` steps of one session (default 200,
@@ -1000,7 +1010,19 @@ maximum 1,000): the newest ones, oldest first. With `after_cursor`, only the
 steps of that window whose cursor is greater are returned. The reply has
 `harness`, `session`, `steps`, `earlier_steps` (whether the session has older
 steps than the window) and `undated_steps` (steps without a time, which are
-not placed on the timeline). Each step has these fields:
+not placed on the timeline).
+
+With `before_cursor`, the window is the newest `limit` steps that come before the
+step with that cursor, in the order of the timeline: by time, and by recording order
+for steps with the same time. To read a chat back to its start, an app passes the
+`cursor` of the first step it has, for as long as `earlier_steps` is true. A step has the
+same values on every page, because its verdict comes from the whole session. A step
+recorded late can take a place in a page that was already read; the live feed announces it.
+Test: `pages_joined_together_equal_one_read_of_the_whole_chat`. A chat on Model Runner in
+three pages, one of Oh My Pi in two, and the refusals are in
+`crates/astrocyte-module/test-vectors/usage-cache-steps-history-v1/`.
+
+Each step has these fields:
 
 - `cursor`, the durable cache-step cursor. It increases across harness
   events, survives restarts and is never reused.
@@ -1008,17 +1030,18 @@ not placed on the timeline). Each step has these fields:
 - `step_ref`, the harness's own id for the step, and `occurred_at_ms`. For
   Antigravity, `step_ref` is the payer record's `attempt_id`, and
   `occurred_at_ms` is when the record was written, at the end of the request.
-  BROCA's step-log reader will use the event's `attempt_id`, a random id per
-  provider attempt, as described in section 4.2.
+  For `broca`, `step_ref` is the `attempt_id`, a random id per provider attempt
+  that is also the `step_ref` of the live row (section 4.2), and `occurred_at_ms`
+  is when the attempt was sent.
 - `run_id`, the step's recorded turn, not its job or billing group. It is
   resolved from the ledger on each read and omitted when no turn link exists,
   including for steps read only from local harness files outside a runner.
-  Cache history covers no Model Runner steps; their turns come from runner rows
-  in the live feed.
+  For a Model Runner step it is the recorded run.
 - `service_tier_applied`, the service level requested for the step, and
   `service_tier_served`, the level its reply was served at, resolved from the
   ledger on each read. The same rules as in section 4.2 apply. Only Claude Code
-  steps can have `service_tier_served`; no other harness reports it.
+  and Model Runner steps can have `service_tier_served`; no other harness reports
+  it.
 - `input`, `cache_read`, `cache_write`, `output` and `reasoning`, each omitted
   when the reader did not store it. `cache_write` sums every cache lifetime
   Claude Code reports.
@@ -1029,11 +1052,17 @@ not placed on the timeline). Each step has these fields:
   row adds them: `output` is the stored output plus the stored reasoning when
   both are present, the stored output when reasoning is absent, and omitted
   when no output was stored. A count is never made up from reasoning alone.
+  Some recorded Model Runner outputs still include their reasoning. It is counted once,
+  by the rule that prices those calls, and such an output is omitted when it is smaller
+  than its reasoning.
   Test: `served_output_includes_reasoning_on_both_reads`.
 - `provider`, `model`, `finish` and `context_limit`. `finish` comes from
   OpenCode's `finish`, Pi's `stopReason`, or the stored stop reason of Claude
   Code and Oh My Pi. For Antigravity it is the request's outcome: `completed`,
-  `cut` or `failed`. `context_limit` comes from Codex.
+  `cut` or `failed`. For Model Runner, whose attempts are recorded without a finish
+  reason, it is how the attempt ended: `completed`, `cancelled`, `cut` when some
+  content had arrived, or `failed`. `context_limit` comes from Codex. It is omitted for
+  Model Runner; the live row has it.
 - `request_body_len` is optional and is not populated by the current readers. On a prompt drop,
   `request_size` is present when both adjacent steps report body lengths:
   `smaller` when the current body is shorter, otherwise `not_smaller`.
@@ -1083,14 +1112,14 @@ Context dashboard's:
 The serving side keeps the newest 1,000 steps of up to 200 sessions active in
 the last 24 hours in memory. It loads them at startup and adds each commit's
 new steps after the commit. A request it can answer exactly is answered from
-memory, and any other request is answered from the store. Both build the reply
+memory, and any other request is answered from the store, including every request
+with `before_cursor` and every request for `broca`. Both build the reply
 the same way. Tests: `drained_pi_steps_are_served_alike_from_memory_and_store`,
 `store_steps_are_the_same_whatever_the_window`,
 `prefix_cache_verdicts_cover_every_band_and_edge`.
 
-The memory window is distinct from storage retention. BROCA diagnostics are
-kept for 30 days after the step finished, with at most 500 expired rows deleted
-per maintenance transaction. Harness ledger steps are kept indefinitely.
+The memory window is distinct from storage retention. Recorded steps are kept
+indefinitely, Model Runner's attempts included.
 
 Sample replies, published for a client to pin its decoder against, live in
 `crates/astrocyte-module/test-vectors/usage-cache-steps-v1/`, with the request

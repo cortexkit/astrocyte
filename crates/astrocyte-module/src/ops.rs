@@ -458,6 +458,7 @@ fn operation_params_schema(name: &str) -> Value {
                 "session": string,
                 "limit": optional_u32,
                 "after_cursor": optional_i64,
+                "before_cursor": optional_i64,
             }),
         ),
         OP_STEPS_SUBSCRIBE => closed_object(
@@ -1424,13 +1425,14 @@ fn op_cache_sessions(state: &SharedState, params: Value) -> OpResult {
     read_value(state, |conn| {
         astrocyte_core::cache_diagnostics::cache_sessions(conn, request, now_ms())
             .map(|reply| json!(reply))
-            .map_err(map_cache_error)
+            .map_err(|error| map_cache_error("cache sessions", error))
     })
 }
 
-/// One session's newest steps with their derived cache verdicts. Answered
-/// from the recent-steps memory when it holds the whole window, otherwise
-/// from the store on the reader connection; both build the reply the same way.
+/// One session's newest steps, or the newest before one of them, with their
+/// derived cache verdicts. Answered from the recent-steps memory when it holds
+/// the whole window, otherwise from the store on the reader connection; both
+/// build the reply the same way.
 fn op_cache_steps(state: &SharedState, params: Value) -> OpResult {
     let request: astrocyte_core::cache_diagnostics::CacheStepsRequest =
         serde_json::from_value(params)
@@ -1451,7 +1453,7 @@ fn op_cache_steps(state: &SharedState, params: Value) -> OpResult {
                 reply
             }
             None => astrocyte_core::cache_diagnostics::steps_from_store(conn, &query)
-                .map_err(|error| ("internal".into(), format!("cache steps: {error}")))?,
+                .map_err(|error| map_cache_error("cache steps", error))?,
         };
         Ok(json!(reply))
     })
@@ -1484,13 +1486,16 @@ fn op_runs_subscribe(params: Value) -> OpResult {
     ))
 }
 
-fn map_cache_error(error: astrocyte_core::cache_diagnostics::CacheError) -> (String, String) {
+fn map_cache_error(
+    read: &str,
+    error: astrocyte_core::cache_diagnostics::CacheError,
+) -> (String, String) {
     match error {
         astrocyte_core::cache_diagnostics::CacheError::Refused(refusal) => {
             (refusal.code().into(), refusal.message())
         }
         astrocyte_core::cache_diagnostics::CacheError::Store(error) => {
-            ("internal".into(), format!("cache sessions: {error}"))
+            ("internal".into(), format!("{read}: {error}"))
         }
     }
 }
@@ -2535,6 +2540,7 @@ mod tests {
                     json!({"harness": "opencode", "session": "s"}),
                     json!({"harness": "pi", "session": "s", "limit": 3, "after_cursor": 7}),
                     json!({"harness": "pi", "session": "s", "limit": null, "after_cursor": null}),
+                    json!({"harness": "broca", "session": "s", "before_cursor": 7}),
                 ],
                 json!({"harness": "pi", "session": 1}),
             ),
