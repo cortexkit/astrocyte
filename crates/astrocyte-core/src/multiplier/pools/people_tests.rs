@@ -1,14 +1,14 @@
 //! Accounts that several people share, with readings by person or merged.
 use super::*;
 
-const WORKSPACE: &str = "workspace";
-const PERIOD: &str = "1970-02-01T00:00:00Z";
+pub(super) const WORKSPACE: &str = "workspace";
+pub(super) const PERIOD: &str = "1970-02-01T00:00:00Z";
 /// What one `event` of a priced model is worth.
 const CALL_NANOS: i64 = MATERIAL * 2_000;
 
 /// One history row: the vault first listed this sign-in at `listed`, on a plan
 /// that has been running since the epoch.
-fn sign_in(conn: &Connection, credential: &str, person: Option<&str>, listed: i64) {
+pub(super) fn sign_in(conn: &Connection, credential: &str, person: Option<&str>, listed: i64) {
     let tx = conn.unchecked_transaction().unwrap();
     let appended = vault_plan::append_in_tx(
         &tx,
@@ -38,7 +38,7 @@ fn absent(conn: &Connection, credential: &str, since: i64) {
 }
 
 /// Readings at the ten-minute steps `steps`, rising by `slope` from `used`.
-fn readings(
+pub(super) fn readings(
     conn: &Connection,
     person: Option<&str>,
     steps: std::ops::RangeInclusive<i64>,
@@ -75,7 +75,7 @@ fn readings(
 }
 
 /// A call in the workspace, paid with this sign-in if one is named.
-fn paid(conn: &Connection, id: &str, sign_in: Option<&str>, at: i64) {
+pub(super) fn paid(conn: &Connection, id: &str, sign_in: Option<&str>, at: i64) {
     call(
         conn,
         id,
@@ -118,6 +118,15 @@ fn each_person_is_measured_by_all_of_their_own_sign_ins() {
     readings(&conn, Some("bob"), 0..=12, (50, 2), PERIOD);
     // Nobody signed in as Carol, so nothing says which plan she is on.
     readings(&conn, Some("carol"), 0..=12, (5, 1), PERIOD);
+    // No other reading of this provider exists for the daily stage to find.
+    use crate::multiplier::provider_day;
+    let day = crate::multiplier::utc_day(END).unwrap();
+    assert_eq!(
+        provider_day::providers(&conn, &day, START, END).unwrap(),
+        [PROVIDER]
+    );
+    assert!(provider_day::known(&conn, PROVIDER).unwrap());
+
     paid(&conn, "one", Some("ann-1"), START + 1);
     paid(&conn, "two", Some("ann-2"), START + 2);
     paid(&conn, "three", Some("bob"), START + 3);
@@ -260,6 +269,36 @@ fn the_stretches_around_a_split_are_measured_apart() {
         ]
     );
     assert_eq!(rows[0].api_nanos, 4 * CALL_NANOS);
+}
+
+/// The vault states both people all along, but for a while the readings came for
+/// the account as a whole. An unchanged value on both sides of that stretch
+/// would certify the time between as quiet in a series that has no break.
+#[test]
+fn a_merged_stretch_interrupts_a_persons_counter() {
+    let conn = fixture();
+    sign_in(&conn, "ann", Some("ann"), 0);
+    sign_in(&conn, "bob", Some("bob"), 0);
+    for (person, used) in [("ann", 10), ("bob", 50)] {
+        readings(&conn, Some(person), 0..=6, (used, 1), PERIOD);
+        readings(&conn, Some(person), 19..=30, (used + 6, 1), PERIOD);
+    }
+    readings(&conn, None, 7..=18, (30, 1), PERIOD);
+
+    let day = capture_day(&conn);
+    let pools = plan_pools(&day.readings, &[]);
+    assert_eq!(pools.len(), 1);
+    assert_eq!(pools[0].reading_runs.len(), 4);
+    // Each person has the first and the last whole hour, and nothing between.
+    let rows = day_rows(&conn);
+    assert_eq!(
+        included(&rows[0]),
+        [
+            json!([WORKSPACE, "ann", 12.0, 0]),
+            json!([WORKSPACE, "bob", 12.0, 0])
+        ]
+    );
+    assert_eq!(rows[0].accounts_excluded[0]["reason"], "merged_workspace");
 }
 
 #[test]

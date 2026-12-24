@@ -151,6 +151,45 @@ fn fleet_multiplier_merges_exact_figures_against_one_quota_movement() {
     assert_eq!(json!(merged[0].multiplier), json!(2.0 / 840_000_000.0));
 }
 
+/// The other computer's calls count for the person whose sign-in paid them,
+/// also when its own vault never stated a person.
+#[test]
+fn fleet_multiplier_counts_remote_calls_for_the_person_who_paid() {
+    use super::people_tests::{paid, readings, sign_in, PERIOD, WORKSPACE};
+
+    let local = fixture();
+    let remote = fixture();
+    for (credential, person) in [("ann-1", "ann"), ("ann-2", "ann"), ("bob", "bob")] {
+        sign_in(&local, credential, Some(person), 0);
+    }
+    sign_in(&remote, "ann-2", None, 0);
+    for conn in [&local, &remote] {
+        publish(conn, "other", &[(0, None, 2_000_000_000)]);
+    }
+    readings(&local, Some("ann"), 0..=12, (10, 1), PERIOD);
+    readings(&local, Some("bob"), 0..=12, (50, 2), PERIOD);
+    paid(&local, "local", Some("bob"), START + 1);
+    paid(&remote, "away", Some("ann-2"), START + 2);
+    paid(&remote, "away-unsigned", None, START + 3);
+
+    let day = capture_day(&local);
+    let away = reply(&remote, &day, END);
+    assert!(away
+        .slices
+        .iter()
+        .all(|slice| slice.account.as_deref() == Some(WORKSPACE)));
+    let rates = current_rates(&local, &["other"]);
+    let rows = compute(
+        &day,
+        &rates,
+        &prices(Vec::new()),
+        &PoolModelIdentities::default(),
+        &[away],
+    );
+    assert_eq!(rows[0].tokens.input, 2 * MATERIAL);
+    assert_eq!(rows[0].accounts_included.len(), 2);
+}
+
 #[test]
 fn fleet_multiplier_dirty_vetoes_but_pending_computers_contribute_nothing() {
     let local = fixture();
