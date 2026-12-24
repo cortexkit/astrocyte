@@ -539,6 +539,7 @@ Each source resolves its store path by these rules, implemented in
 | `codex` | One otherwise unconfirmed `token_usage_record` | `<thread id>:request:response:<response id>`, else `<thread id>:request:ordinal:<n>` | `session_meta.session_id` |
 | `opencode`, `opencode-thalamus` | One assistant `message` row whose tokens are final (`time.completed` or `finish` set) | `message.id` | none |
 | `opencode`, `opencode-thalamus` | One v2-only assistant `session_message` row with tokens, completed or quiet for one hour | `session_message.id` | none |
+| `opencode` | One `compaction` row of `session_message` with tokens that has ended: the summary OpenCode 2 asked a model for | `compaction:<session_message.id>` | none |
 | `pi` | One assistant message with usage | `<namespace>:response:<responseId>`, else a composite of entry id, timestamp, provider, model and counts | none |
 | `pi` | One compaction or branch summary with usage, or `usage` entry of kind `cache_warm` | `pi:operation:<entry id>` | none |
 | `gemini` | One message with `tokens` | message id | `sessionId` |
@@ -566,6 +567,38 @@ Rules that affect what is recorded:
   and `finish` alone do not settle a recent row. Output excludes reasoning, which
   is retained as a separate measurement. Agent, provider and model keep their
   producer spelling, except for the names of paid accounts below, and completed `finish` is stored in `step_detail`.
+- When a chat gets long, OpenCode 2 asks a model for a summary. That call is a row
+  of type `compaction`, whose `status` is `running` and then `completed` or
+  `failed`. A running one is a call in flight, but unlike a reply it is never
+  recorded before it ends, because its tokens arrive with the write that ends
+  it. An ended one without tokens records nothing and isn't looked at again. The
+  event belongs to the chat's session and has the work class `compaction`, like
+  the summaries of OpenCode 1. OpenCode 1 stores a summary as an assistant
+  message, so there it is an ordinary call. A failed compaction names no model;
+  provider and model then stay absent and the call is unpriced. If OpenCode had
+  to ask twice for one summary, the row holds the sum, and that sum decides the
+  context tier the call is priced in.
+  A compaction is not a step of the chat. Its prompt differs from the replies', so
+  among the steps it would look as if the chat had lost its cache. The step feed
+  and the cache reads therefore leave it out (`cache_diagnostics.rs`). Runs
+  includes its tokens and cost and lists it among the session's items, but
+  doesn't count it as a step (`runs.rs`).
+  The rows of a declared store are skipped, because the payer records already
+  carry its compactions (see the
+  [payer-records contract](thalamus-payer-records-contract.md)).
+  Two kinds of OpenCode's own calls have no row and stay uncounted: titles, and a
+  summary written ahead in the background that OpenCode then discards. Their
+  tokens reach only the chat's running totals.
+  A store that was read before compactions were recorded keeps its cursor, so
+  older ones are found only as far as a full pass still looks at them. Tests:
+  `finished_compactions_are_recorded_once_under_their_own_model`,
+  `a_running_compaction_is_recorded_when_it_ends`,
+  `an_ended_compaction_without_tokens_is_not_looked_at_again`,
+  `a_forked_compaction_is_counted_once`,
+  `a_compaction_is_no_step_of_the_chat`,
+  `a_declared_store_leaves_its_compactions_to_the_payer_records`,
+  `an_opencode_compaction_is_priced_like_a_reply`,
+  `a_compaction_adds_cost_to_its_session_but_no_step`.
 - A v2 row whose ID remains in v1 `message` is owned by the v1 reader and skipped
   through a primary-key lookup. A v2 call already in the ledger under producer
   `opencode`, absent lineage and the same reference is also skipped, through its
@@ -578,7 +611,7 @@ Rules that affect what is recorded:
 - OpenCode 2 uses a cheap rowid tail and bounded point lookups for pending rows.
   Only the periodic full pass advances its own durable update-time cursor. Full
   passes run on startup, while backlogged, after detected replacement, and when
-  the schedule described above says that one is due; they also revisit assistant rows below the cursor from the open-row floor
+  the schedule described above says that one is due; they also revisit calls below the cursor from the open-row floor
   because aging alone does not update an incomplete row, and a completion can
   still leave its update time below the cursor. Rowid windows also bound the
   scan for malformed timestamps and the catch-up scan that finds rows that
@@ -642,7 +675,7 @@ Rules that affect what is recorded:
   for the first time the reader looks for the same call already recorded from
   another session. A copy matches the stored call's created time, provider
   (including the name an earlier paid-account call is stored under), model, every token count, and finish reason where both are known. It must also
-  have a completed time, and one of the two sessions must have been created
+  have a completed time (for a compaction, the time of its last write), and one of the two sessions must have been created
   after the call's created time: a fork's session is younger than the calls copied
   into it, while a real call never starts before its own session. OpenCode 1 and
   OpenCode 2 share one producer, so a copy is recognised across both layouts.

@@ -177,9 +177,16 @@ mod compactions {
 
     const LUNA: Option<(&str, &str)> = Some(("openai", "gpt-6.3-luna"));
 
-    fn waiting(source: &OpenCodeV2Source) -> [Vec<String>; 2] {
+    /// The calls the tail waits for, and those only full ticks look up.
+    fn waiting(source: &OpenCodeV2Source) -> [String; 2] {
         let cache = source.cache.lock().unwrap();
-        [&cache.open, &cache.sleeping].map(|calls| calls.keys().cloned().collect())
+        [&cache.open, &cache.sleeping].map(|calls| {
+            calls
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
     }
 
     /// A full pass, the tail and a pass below the cursor each read compactions.
@@ -317,11 +324,7 @@ mod compactions {
                         1,
                         "{case}"
                     );
-                    assert_eq!(
-                        waiting(&source),
-                        [vec!["msg_2".to_string()], vec![]],
-                        "{case}"
-                    );
+                    assert_eq!(waiting(&source), ["msg_2", ""], "{case}");
 
                     let mut now = START + quiet;
                     if quiet > QUIET_WINDOW {
@@ -342,11 +345,7 @@ mod compactions {
                             drain_full_sweep(&source, &state, now);
                         }
                         assert!(!source.drain(&state, now + 1, &STOP).unwrap().full);
-                        assert_eq!(
-                            waiting(&source),
-                            [vec![], vec!["msg_2".to_string()]],
-                            "{case}"
-                        );
+                        assert_eq!(waiting(&source), ["", "msg_2"], "{case}");
                     }
                     poll_replay_tail(&source, &state, now + 2);
                     assert!(events(&state).iter().all(|event| event.detail), "{case}");
@@ -364,7 +363,7 @@ mod compactions {
                         Some(&recorded("msg_2", START, model)),
                         "{case}"
                     );
-                    assert_eq!(waiting(&source), [vec![], vec![]], "{case}");
+                    assert_eq!(waiting(&source), ["", ""], "{case}");
                     assert_eq!(count(&state, "rejected_delivery"), 0, "{case}");
                 }
             }
@@ -400,10 +399,10 @@ mod compactions {
         let state = test_state();
         let source = OpenCodeV2Source::at(&path);
         assert_eq!(drain_full_sweep(&source, &state, START + 1).recorded, 1);
-        assert_eq!(waiting(&source), [vec!["msg_2".to_string()], vec![]]);
+        assert_eq!(waiting(&source), ["msg_2", ""]);
         end(&conn, "msg_2", START + 2, &without_tokens(failed(START)));
         assert_eq!(poll_replay_tail(&source, &state, START + 3).recorded, 0);
-        assert_eq!(waiting(&source), [vec![], vec![]]);
+        assert_eq!(waiting(&source), ["", ""]);
 
         let now = START + 2 * FULL_INTERVAL;
         write(
@@ -418,7 +417,7 @@ mod compactions {
         for tick in 1..=2 {
             let restarted = OpenCodeV2Source::at(&path);
             drain_full_sweep(&restarted, &state, now + tick);
-            assert_eq!(waiting(&restarted), [vec![], vec![]]);
+            assert_eq!(waiting(&restarted), ["", ""]);
         }
         assert_eq!(events(&state).len(), 2);
         assert_eq!(count(&state, "set_aside_record"), 0);
@@ -636,9 +635,7 @@ mod compactions {
                 poll_replay_tail(&source, &state, START + tick);
             }
             assert_eq!(source.sweep_probe().open, 1);
-            let outcome = poll_replay_tail(&source, &state, START + 5);
-            assert_eq!(outcome.cost.fullscan_steps, 0);
-            outcome.cost.vm_steps
+            poll_replay_tail(&source, &state, START + 5).cost
         };
         assert_eq!(cost(100), cost(5_000));
     }

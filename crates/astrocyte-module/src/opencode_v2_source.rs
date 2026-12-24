@@ -1266,8 +1266,8 @@ fn map_message(message: OpenCodeMessage) -> Result<EventRecordRequest, String> {
         run_ref: None,
         flow_ref: None,
         runner: None,
-        // A compaction names no agent. OpenCode 1 runs its own under an agent of
-        // this name, so both appear under one name in the reports.
+        // A compaction names no agent. OpenCode 1 runs its own under an agent
+        // named `compaction`, so both appear under one name in the reports.
         work_class: if message.compaction {
             Some(opencode_compaction::WORK_CLASS.into())
         } else {

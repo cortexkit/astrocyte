@@ -986,7 +986,9 @@ priced is reported with its unpriced population, not as a smaller number.
 These two operations serve harness steps per session, with cache verdicts.
 The harnesses are `antigravity` and the producers whose events are one
 model step each: `claude-code`, `codex`, `gemini`, `kimi`, `omp`, `opencode` and
-`pi`. `usage.cache.steps` also serves `broca`, the chats on Model Runner.
+`pi`. `usage.cache.steps` also serves `broca`, the chats on Model Runner. The
+summaries OpenCode 2 asks a model for are recorded under `opencode` too, but they
+are no steps: neither operation serves them, nor do they count in a verdict.
 
 Antigravity keeps no transcript. Its steps are the `main` requests recorded from
 the [payer records](thalamus-payer-records-contract.md) of third-party harnesses,
@@ -1701,6 +1703,9 @@ sort oldest first, with undated (`occurred_at_ms: null`) items first and stable
 ledger order for ties. Harness items are
 `{step_ref, occurred_at_ms, provider, model, measurements}`: `step_ref` is the
 verbatim producer reference also used by the feed for step-based harnesses.
+A summary that OpenCode 2 asked a model for is an item too. Its `step_ref` starts
+with `compaction:`, it is in no feed, and `steps` doesn't count it, so a row's
+`steps` can be 0.
 Goose's reference identifies one request, or the total of a chat, not a feed call.
 BROCA attempt items carry a `step_ref` identifying the attempt share in the
 ledger, not its live feed step id. Other BROCA items carry `segment_ref`, the

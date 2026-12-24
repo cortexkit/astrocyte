@@ -2993,7 +2993,8 @@ mod tests {
     }
 
     /// OpenCode's compactions are recorded in the chat's session, but every read
-    /// of the chat is what it is without them, whatever cache they read.
+    /// of the chat's steps returns the same as if there were none, whatever they
+    /// read from the cache.
     #[test]
     fn opencode_steps_do_not_depend_on_the_chats_compactions() {
         let mut alone = conn();
@@ -3047,10 +3048,13 @@ mod tests {
         record(&mut conn, &chat_steps(OPENCODE));
         for (label, sql) in session_statements(&OPENCODE_SQL) {
             let plan = plan(&conn, sql);
-            for table in ["e", "v", "r", "c", "s"] {
-                assert!(!plan.contains(&format!("SCAN {table}")), "{label}: {plan}");
-            }
             for line in plan.lines() {
+                let scanned = line.strip_prefix("SCAN ").unwrap_or_default();
+                let table = scanned.split(' ').next().unwrap_or_default();
+                assert!(
+                    !["e", "v", "r", "c", "s"].contains(&table),
+                    "{label}: {plan}"
+                );
                 if line.starts_with("SEARCH e ") || line.starts_with("SEARCH v ") {
                     assert!(
                         line.contains("usage_event_session_time") || line.contains("PRIMARY KEY"),
