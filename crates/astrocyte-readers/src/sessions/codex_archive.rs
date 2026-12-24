@@ -128,10 +128,10 @@ fn read_archive(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn frame(bytes: &[u8]) -> Vec<u8> {
+    pub(in crate::sessions::codex) fn frame(bytes: &[u8]) -> Vec<u8> {
         let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0];
         let chunks: Vec<_> = bytes.chunks(1024).collect();
         for (index, chunk) in chunks.iter().enumerate() {

@@ -1,14 +1,15 @@
-//! Resolve a served step's turn and requested service level from its durable
-//! ledger call.
+//! Resolve a served step's turn and service level from its durable ledger call.
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+use crate::broca::ModeSource;
 use crate::cache_diagnostics::step_producer;
-use crate::step_tier::applied_level;
+use crate::step_tier::{applied_level, served_level};
 
 // For a call with several payer attempts, the claims must agree on the turn
 // and on any run IDs they report. Read just the claims for the call at hand.
-// The requested mode was fixed with the call, from the payer attempt chosen then.
+// The mode was fixed with the call, from its session file or the payer attempt
+// chosen then.
 macro_rules! recorded_sql {
     () => {
         "SELECT COALESCE(NULLIF(e.run_ref,''), (
@@ -17,7 +18,7 @@ macro_rules! recorded_sql {
             CROSS JOIN thalamus_payer_run_link l ON l.attempt_id=i.attempt_id
             WHERE i.event_id=e.event_id
             HAVING min(l.turn_id)=max(l.turn_id))),
-            (SELECT mode FROM event_requested_mode WHERE event_key=e.event_key)"
+            (SELECT mode FROM event_requested_mode WHERE event_key=e.event_key),e.producer"
     };
 }
 
@@ -48,13 +49,20 @@ const FEED_STEP_SQL: &str = concat!(
 pub(crate) struct Recorded {
     pub run_id: Option<String>,
     pub service_tier_applied: Option<String>,
+    pub service_tier_served: Option<String>,
 }
 
 impl Recorded {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let mode = row.get::<_, Option<String>>(1)?;
+        let (applied, served) = match ModeSource::of_harness_call(&row.get::<_, String>(2)?) {
+            ModeSource::Requested => (mode.and_then(applied_level), None),
+            ModeSource::Served => (None, mode.and_then(served_level)),
+        };
         Ok(Self {
             run_id: row.get(0)?,
-            service_tier_applied: row.get::<_, Option<String>>(1)?.and_then(applied_level),
+            service_tier_applied: applied,
+            service_tier_served: served,
         })
     }
 }

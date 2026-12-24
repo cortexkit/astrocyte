@@ -781,6 +781,7 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
         measurements,
         step_detail: astrocyte_core::ingest::StepDetail {
             message_id: call.message_id.filter(|id| !id.is_empty()),
+            served_mode: call.speed,
             ..Default::default()
         },
     })

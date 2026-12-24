@@ -1151,6 +1151,10 @@ pub struct CacheStep {
     /// The level requested for the step, when it isn't standard.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier_applied: Option<String>,
+    /// The level the reply was served at, when the harness records it and it
+    /// isn't standard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier_served: Option<String>,
     pub occurred_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<u64>,
@@ -1187,6 +1191,7 @@ impl CacheStep {
     pub(crate) fn set_recorded(&mut self, recorded: crate::step_turn::Recorded) {
         self.run_id = recorded.run_id;
         self.service_tier_applied = recorded.service_tier_applied;
+        self.service_tier_served = recorded.service_tier_served;
     }
 }
 
@@ -1252,6 +1257,7 @@ fn served_step(row: StepRow, model: CacheModel, reads_cache: bool, lead: &mut Le
         step_ref: row.step_ref,
         run_id: None,
         service_tier_applied: None,
+        service_tier_served: None,
         occurred_at_ms: row.occurred_at_ms,
         input: row.input,
         cache_read: row.cache_read,
@@ -1492,7 +1498,7 @@ fn hydrate_step_estimates(conn: &Connection, steps: &mut [CacheStep]) -> rusqlit
     Ok(())
 }
 
-/// Attach facts, estimate marks, turn links and requested levels to the final page, whether its
+/// Attach facts, estimate marks, turn links and service levels to the final page, whether its
 /// counters came from the recent window in memory or the stored session.
 pub fn hydrate_steps(
     conn: &Connection,

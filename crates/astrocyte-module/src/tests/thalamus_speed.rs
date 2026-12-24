@@ -22,6 +22,9 @@ use super::ThalamusPayerSource;
 use crate::ops::{dispatch, OP_BASIS_CORRECT, OP_CHARGE_EXPLAIN, OP_REPORT};
 use crate::state::{test_state, SharedState};
 
+#[path = "session_modes.rs"]
+mod session_modes;
+
 const AT: i64 = 1_797_381_850_000;
 const MODEL: &str = "gpt-6.2-sol";
 const FAST: &str = "opencode2-fast.json";
@@ -143,6 +146,7 @@ fn reread(state: &SharedState, home: &Path, name: &str, at: i64) {
 }
 
 struct Rates {
+    model: (&'static str, &'static str),
     fast: bool,
 }
 
@@ -186,10 +190,12 @@ impl CatalogConnection for Rates {
         &self,
         request: CatalogGetRequest,
     ) -> Result<CatalogGetResponse, CatalogCallError> {
-        // The Pi journal calls its provider `kit-codex`. The catalog knows
-        // only the payer's `openai` provider and model.
-        Ok(serde_json::from_value(json!({"source":"fake","resolved_at_ms":request.at_ms,
-            "catalog_version":1,"models":{"openai/gpt-6.2-sol":self.facts()},"withheld":[],"uncertain":[]})).unwrap())
+        let model = format!("{}/{}", self.model.0, self.model.1);
+        Ok(
+            serde_json::from_value(json!({"source":"fake","resolved_at_ms":request.at_ms,
+            "catalog_version":1,"models":{model:self.facts()},"withheld":[],"uncertain":[]}))
+            .unwrap(),
+        )
     }
 
     fn catalog_history(
@@ -273,7 +279,13 @@ fn assert_replay(
     if let Some(tier) = tier_override {
         replace_fast_tier(&payer, tier);
     }
-    let catalog = CatalogClient::connect(Arc::new(Rates { fast: fast_rate })).unwrap();
+    // The Pi journal calls its provider `kit-codex`. The catalog knows only the
+    // payer's `openai` provider and model.
+    let catalog = CatalogClient::connect(Arc::new(Rates {
+        model: ("openai", MODEL),
+        fast: fast_rate,
+    }))
+    .unwrap();
     state.install_catalog(Some(catalog.clone())).unwrap();
     native_transcript(&home, name);
     drain(&state, &payer, AT);

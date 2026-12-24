@@ -42,7 +42,7 @@ const STANDARD: &str = "standard";
 
 /// The level the provider stated, in the contract's word for it when there is
 /// one. Providers name the standard level `default` too.
-fn served_level(stated: String) -> Option<String> {
+pub(crate) fn served_level(stated: String) -> Option<String> {
     match stated.as_str() {
         "" => None,
         "default" => Some(STANDARD.into()),

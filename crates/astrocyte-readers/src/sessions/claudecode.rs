@@ -129,6 +129,10 @@ struct ClaudeUsage {
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_creation: Option<ClaudeCacheCreation>,
+    /// `standard` or `fast`. Decoded leniently: a new shape of this member must
+    /// not make a call's token counts unreadable.
+    #[serde(default, deserialize_with = "super::lenient::string")]
+    speed: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,6 +283,9 @@ pub struct ClaudeCodeCall {
     /// got one and was ingested after its file went quiet.
     pub stop_reason: Option<String>,
     pub usage: ClaudeCallUsage,
+    /// The speed Anthropic says it served the call at, `standard` included, or
+    /// `None` if no record of the call states one.
+    pub speed: Option<String>,
     /// How many records were folded into this call.
     pub records: u32,
 }
@@ -539,6 +546,7 @@ impl ClaudeParseState {
                         completed_at_ms: record.stop_reason.as_ref().and(record.timestamp_ms),
                         stop_reason: record.stop_reason,
                         usage: record.usage,
+                        speed: record.speed,
                         records: 1,
                     },
                     first_seen: ordinal,
@@ -646,6 +654,7 @@ fn merge_record(call: &mut ClaudeCodeCall, record: &UsageRecord) -> Result<bool,
         return Err(());
     }
     let mut changed = call.usage.merge_later(&record.usage)?;
+    merge_speed(&mut call.speed, &record.speed);
     if call.stop_reason.is_none() && record.stop_reason.is_some() {
         call.completed_at_ms = record.timestamp_ms;
     }
@@ -662,6 +671,17 @@ fn merge_record(call: &mut ClaudeCodeCall, record: &UsageRecord) -> Result<bool,
     Ok(changed)
 }
 
+/// Keep the speed that some record of the call states. A record without one, or
+/// with `standard`, doesn't take back a faster speed another record states.
+///
+/// Doesn't count as a change of the call: the ledger takes the mode only with a
+/// new call, so sending a recorded call again for it would do nothing.
+fn merge_speed(held: &mut Option<String>, next: &Option<String>) {
+    if next.is_some() && held.as_deref().is_none_or(|held| held == "standard") {
+        held.clone_from(next);
+    }
+}
+
 /// One usage-bearing assistant record.
 struct UsageRecord {
     /// The call key: `requestId`, or `message.id` when there is none.
@@ -674,6 +694,7 @@ struct UsageRecord {
     timestamp_ms: Option<i64>,
     stop_reason: Option<String>,
     usage: ClaudeCallUsage,
+    speed: Option<String>,
     /// The four flat counters (`input_tokens`, `output_tokens`,
     /// `cache_read_input_tokens`, `cache_creation_input_tokens`) are all
     /// present and zero. The `cache_creation` split is not part of this: a
@@ -983,6 +1004,7 @@ fn parse_line(
         timestamp_ms: parse_rfc3339_millis(entry.timestamp.as_deref()),
         stop_reason: message.stop_reason,
         usage: usage_counts,
+        speed: usage.speed.clone().filter(|speed| !speed.is_empty()),
         flat_counters_zero: [
             usage.input_tokens,
             usage.output_tokens,
@@ -1438,6 +1460,45 @@ mod tests {
         );
     }
 
+    fn with_speed(record: &str, speed: &str) -> String {
+        record.replace(r#""usage":{"#, &format!(r#""usage":{{"speed":{speed},"#))
+    }
+
+    #[test]
+    fn a_speed_stated_by_any_record_of_a_call_is_the_calls_speed() {
+        let first = record("r", 1, None);
+        let last = record("r", 2, Some("end_turn"));
+        for (speeds, expected) in [
+            ([None, None], None),
+            ([Some("null"), None], None),
+            ([None, Some(r#""fast""#)], Some("fast")),
+            ([Some(r#""fast""#), None], Some("fast")),
+            ([Some(r#""fast""#), Some("null")], Some("fast")),
+            ([Some(r#""standard""#), Some(r#""fast""#)], Some("fast")),
+            ([Some(r#""fast""#), Some(r#""standard""#)], Some("fast")),
+            ([Some("null"), Some(r#""standard""#)], Some("standard")),
+            // A shape nobody has seen must not cost the call its tokens.
+            ([Some(r#"{"tier":1}"#), None], None),
+        ] {
+            let lines = [(&first, speeds[0]), (&last, speeds[1])]
+                .map(|(line, speed)| speed.map_or(line.clone(), |speed| with_speed(line, speed)));
+            let (_dir, path) = file_with(&lines[0]);
+            let read = |previous| {
+                parse_claude_file_resumable(&path, previous, ClaudePrefixCheck::Full, 0, WINDOW)
+            };
+            let started = read(None);
+            assert!(started.calls.is_empty());
+            append(&path, &lines[1]);
+            // Once from the saved state, once from the start.
+            for previous in [started.resume, None] {
+                let calls = read(previous).calls;
+                assert_eq!(calls.len(), 1, "{speeds:?}");
+                assert_eq!(calls[0].speed.as_deref(), expected, "{speeds:?}");
+                assert_eq!(calls[0].usage.output, Some(2));
+            }
+        }
+    }
+
     /// SplitMix64: the lines must be the same on every machine.
     fn random(state: &mut u64, below: u64) -> u64 {
         *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -1485,13 +1546,18 @@ mod tests {
         } else {
             format!("\"input_tokens\":3,\"output_tokens\":{output},\"cache_read_input_tokens\":{read},\"cache_creation_input_tokens\":7")
         };
+        let speed = match (unusual(10), unusual(40)) {
+            (true, _) => ",\"speed\":\"fast\"",
+            (_, true) => ",\"speed\":\"standard\"",
+            _ => "",
+        };
         let request = if id == 8 {
             String::new()
         } else {
             format!("\"requestId\":\"r{id}\",")
         };
         format!(
-            "{{\"type\":\"assistant\",{timestamp}{request}\"sessionId\":\"{session}\",\"cwd\":\"{cwd}\",\"message\":{{\"id\":\"{message}_{id}\",\"model\":{model},\"stop_reason\":{stop},\"usage\":{{{usage}}}}}}}\n"
+            "{{\"type\":\"assistant\",{timestamp}{request}\"sessionId\":\"{session}\",\"cwd\":\"{cwd}\",\"message\":{{\"id\":\"{message}_{id}\",\"model\":{model},\"stop_reason\":{stop},\"usage\":{{{usage}{speed}}}}}}}\n"
         )
     }
 

@@ -2905,7 +2905,7 @@ pub fn explain_charge(
             |row| row.get(0),
         )
         .optional()?
-        .map(|mode| (mode, ModeSource::Requested))
+        .map(|mode| (mode, ModeSource::of_harness_call(&event.producer)))
     };
     // A mode that only the model's name requested is kept with the charge.
     let mode_with_source = match mode_with_source {

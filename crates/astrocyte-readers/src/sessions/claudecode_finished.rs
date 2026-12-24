@@ -20,8 +20,8 @@ pub(super) struct FinishedCalls {
     /// Sorted by key and without spare room: a hash table would need up to
     /// twice the memory for the same rows.
     rows: Vec<FinishedCall>,
-    /// The few different stop reasons of this file.
-    stop_reasons: Vec<Box<str>>,
+    /// The few different stop reasons and speeds of this file.
+    words: Vec<Box<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,14 +39,16 @@ pub(super) struct FinishedCall {
     records: u32,
     /// One bit for each counter and time that is not absent.
     present: u8,
-    /// Index into `stop_reasons`, or `NO_STOP_REASON`.
+    /// Index into `words`, or `NO_WORD`.
     stop_reason: u8,
+    /// Index into `words`, or `NO_WORD`.
+    speed: u8,
 }
 
 const COUNTERS: usize = 6;
 const OCCURRED: u8 = 1 << 6;
 const COMPLETED: u8 = 1 << 7;
-const NO_STOP_REASON: u8 = u8::MAX;
+const NO_WORD: u8 = u8::MAX;
 
 /// What is known about the call a record names.
 pub(super) enum Recalled {
@@ -119,6 +121,7 @@ impl FinishedCalls {
             completed_at_ms,
             stop_reason,
             usage,
+            speed,
             records,
         } = call;
         let mut present = 0;
@@ -158,23 +161,28 @@ impl FinishedCalls {
             first_seen: numbers.1,
             records: *records,
             present,
-            stop_reason: match stop_reason {
-                Some(reason) => self.stop_reason_index(reason)?,
-                None => NO_STOP_REASON,
-            },
+            stop_reason: self.word_index(stop_reason.as_deref())?,
+            speed: self.word_index(speed.as_deref())?,
         })
     }
 
-    fn stop_reason_index(&mut self, reason: &str) -> Option<u8> {
-        let known = self.stop_reasons.iter().position(|it| **it == *reason);
-        let index = known.unwrap_or(self.stop_reasons.len());
-        let index = u8::try_from(index)
-            .ok()
-            .filter(|index| *index != NO_STOP_REASON)?;
+    fn word_index(&mut self, word: Option<&str>) -> Option<u8> {
+        let Some(word) = word else {
+            return Some(NO_WORD);
+        };
+        let known = self.words.iter().position(|it| **it == *word);
+        let index = known.unwrap_or(self.words.len());
+        let index = u8::try_from(index).ok().filter(|index| *index != NO_WORD)?;
         if known.is_none() {
-            self.stop_reasons.push(reason.into());
+            self.words.push(word.into());
         }
         Some(index)
+    }
+
+    fn word(&self, index: u8) -> Option<String> {
+        self.words
+            .get(usize::from(index))
+            .map(|word| word.to_string())
     }
 
     /// The finished call that `record` is a late line of.
@@ -209,10 +217,7 @@ impl FinishedCalls {
                 completed_at_ms: row
                     .has(COMPLETED)
                     .then(|| row.occurred_at_ms + i64::from(row.completed_after_ms)),
-                stop_reason: self
-                    .stop_reasons
-                    .get(usize::from(row.stop_reason))
-                    .map(|reason| reason.to_string()),
+                stop_reason: self.word(row.stop_reason),
                 usage: ClaudeCallUsage {
                     input: counter(0),
                     output: counter(1),
@@ -221,6 +226,7 @@ impl FinishedCalls {
                     cache_write_1h: counter(4),
                     cache_write_unsplit: counter(5),
                 },
+                speed: self.word(row.speed),
                 records: row.records,
             },
             first_seen: row.first_seen.into(),
@@ -282,6 +288,7 @@ mod tests {
                     cache_write_1h: Some(5),
                     ..ClaudeCallUsage::default()
                 },
+                speed: Some("fast".into()),
                 records: 3,
             },
             first_seen: 2,
@@ -301,6 +308,7 @@ mod tests {
             timestamp_ms: None,
             stop_reason: None,
             usage: ClaudeCallUsage::default(),
+            speed: None,
             flat_counters_zero: false,
         }
     }
@@ -314,6 +322,7 @@ mod tests {
             undated.call.occurred_at_ms = None;
             undated.call.completed_at_ms = None;
             undated.call.stop_reason = None;
+            undated.call.speed = None;
             undated
         };
         let mut finished = FinishedCalls::default();
@@ -364,7 +373,8 @@ mod tests {
         for reason in 0..300 {
             let mut call = aggregate();
             call.call.stop_reason = Some(reason.to_string());
-            assert_eq!(finished.shorten(&call).is_some(), reason < 255);
+            // The call's speed takes one of the 255 places.
+            assert_eq!(finished.shorten(&call).is_some(), reason < 254);
         }
     }
 }

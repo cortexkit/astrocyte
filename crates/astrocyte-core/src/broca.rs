@@ -90,6 +90,20 @@ pub enum ModeSource {
     Requested,
 }
 
+impl ModeSource {
+    /// What the mode stored for a harness call says. `event_requested_mode`
+    /// keeps one mode without its source, so the call's producer decides: only
+    /// Claude Code's transcripts state the speed of the reply. Codex's sessions
+    /// and the Thalamus payer records state what was asked for.
+    pub(crate) fn of_harness_call(producer: &str) -> Self {
+        if producer == "claude-code" {
+            Self::Served
+        } else {
+            Self::Requested
+        }
+    }
+}
+
 pub(crate) fn read_mode_with_source(
     conn: &Connection,
     event_id: &str,

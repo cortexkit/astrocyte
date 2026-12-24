@@ -204,9 +204,13 @@ pub struct StepDetail {
     pub message_id: Option<String>,
     /// Marks supplied alongside a reader's first recording, never backfilled on replay.
     pub estimated_measurements: Vec<(String, String)>,
-    /// The non-standard mode requested by the harness. Unlike diagnostic
-    /// detail, this affects pricing and is recorded only with a new call.
+    /// The mode the call was sent in. Unlike diagnostic detail, this affects
+    /// pricing and is recorded only with a new call, so a call recorded before
+    /// its reader knew the mode keeps its price when it is read again.
     pub requested_mode: Option<String>,
+    /// The mode the reply says the call was served in. It decides over
+    /// `requested_mode`, also when it is `standard`.
+    pub served_mode: Option<String>,
 }
 
 impl StepDetail {
@@ -748,9 +752,13 @@ pub fn record_event_with_facts_in_tx(
         &request.step_detail.estimated_measurements,
     )?;
     record_step_detail(tx, &local_event_id, &request.step_detail)?;
-    if let Some(mode) =
-        crate::catalog_client::stated_mode_condition(request.step_detail.requested_mode.as_deref())
-    {
+    let modes = &request.step_detail;
+    if let Some(mode) = crate::catalog_client::stated_mode_condition(
+        modes
+            .served_mode
+            .as_deref()
+            .or(modes.requested_mode.as_deref()),
+    ) {
         execute_cached(
             tx,
             "INSERT INTO event_requested_mode(event_key,mode)

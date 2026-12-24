@@ -376,6 +376,8 @@ impl WaitQueue {
                         if let Some(mode) = requested_mode {
                             // The payer states the model and namespace the speed
                             // applies to; a host may use a local provider alias.
+                            // A speed the transcript says was served still
+                            // decides over the one the payer asked for.
                             ready.provider = Some(provider);
                             ready.model = Some(model);
                             ready.step_detail.requested_mode = Some(mode);

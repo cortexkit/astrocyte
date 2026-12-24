@@ -1086,6 +1086,7 @@ pub fn read(conn: &Connection, request: FeedReadRequest) -> Result<FeedPage, Fee
                 for (name, value) in [
                     ("run_id", recorded.run_id),
                     ("service_tier_applied", recorded.service_tier_applied),
+                    ("service_tier_served", recorded.service_tier_served),
                 ] {
                     row.remove(name);
                     if let Some(value) = value {

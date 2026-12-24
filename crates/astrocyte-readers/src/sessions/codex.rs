@@ -121,6 +121,14 @@ struct CodexPayload {
     thread_id: Option<String>,
     response_id: Option<String>,
     usage: Option<CodexTokenUsage>,
+    thread_settings: Option<CodexThreadSettings>,
+}
+
+/// The settings snapshot of a `thread_settings_applied` record. No other record
+/// names a service tier.
+#[derive(Debug, Deserialize)]
+struct CodexThreadSettings {
+    service_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -314,6 +322,9 @@ pub struct CodexCall {
     /// `info.model_context_window` of the `token_count` record, for cache
     /// diagnostics only. `None` for a `token_usage_record` call.
     pub context_limit: Option<u64>,
+    /// The non-standard mode the turn was started with, in the Model Catalog's
+    /// words. It is what Codex asked for; a rollout never says what was served.
+    pub requested_mode: Option<String>,
 }
 
 /// Counts for one parse call. Every count covers only the lines this call
@@ -323,8 +334,8 @@ pub struct CodexParseCounts {
     /// Complete (newline-terminated) lines consumed.
     pub lines: u64,
     /// Complete lines that could not be read: not JSON, or a `session_meta`,
-    /// `turn_context`, `task_started` or `token_count` record whose fields do
-    /// not decode (a negative counter, a wrong type). Reading continues past
+    /// `turn_context`, `task_started`, `thread_settings_applied` or
+    /// `token_count` record whose fields do not decode (a negative counter, a wrong type). Reading continues past
     /// them. An unterminated final line is never consumed nor counted.
     pub skipped_lines: u64,
     /// `token_count` records seen.
@@ -428,7 +439,7 @@ fn unreadable_line_is_skipped(trimmed: &str, buffer: &mut Vec<u8>) -> bool {
                 payload: Some(PayloadTypeProbe { payload_type }),
             }) => matches!(
                 payload_type.as_deref(),
-                Some("token_count") | Some("task_started")
+                Some("token_count") | Some("task_started") | Some("thread_settings_applied")
             ),
             _ => true,
         },
@@ -449,6 +460,40 @@ struct ThreadInfo {
     created_ms: Option<u64>,
 }
 
+impl ThreadInfo {
+    /// Whether a turn of this file is copied from the parent thread: `None`
+    /// when a fork's turn id has no time to compare with the thread's own.
+    fn copied_turn(&self, turn: Option<&str>) -> Option<bool> {
+        if !self.is_fork {
+            return Some(false);
+        }
+        // A parent's turn was minted before the fork's own thread, the fork's
+        // turns at or after it.
+        Some(turn.and_then(uuid_v7_millis)? < self.created_ms?)
+    }
+}
+
+/// The mode a thread is set to, from its latest settings record.
+#[derive(Debug, Clone, Default)]
+struct ThreadMode {
+    /// `None` for standard, chosen or not.
+    mode: Option<String>,
+    /// The thread the settings belong to. A fork's copy of its parent's history
+    /// keeps the parent's id. Older records name no thread.
+    owner: Option<String>,
+}
+
+/// Codex's service tier as the Model Catalog names the mode. A name that
+/// neither knows is kept, so that its calls stay without a price instead of
+/// getting the standard one.
+fn catalog_mode(tier: String) -> Option<String> {
+    match tier.as_str() {
+        "" | "default" => None,
+        "priority" => Some("fast".into()),
+        _ => Some(tier),
+    }
+}
+
 /// Parse state for one file, carried across resumed reads.
 #[derive(Debug, Clone, Default)]
 struct CodexParseState {
@@ -457,6 +502,12 @@ struct CodexParseState {
     current_turn: Option<String>,
     current_model: Option<String>,
     current_cwd: Option<String>,
+    /// What the next turn will start with.
+    thread_mode: ThreadMode,
+    /// What the current turn started with.
+    turn_mode: ThreadMode,
+    /// The current turn has a response. See [`CodexParseState::set_thread_mode`].
+    turn_answered: bool,
     /// The running total the next one is compared with: that of the last
     /// response, or of the last reset.
     previous_total: Option<CodexTokenUsage>,
@@ -495,6 +546,38 @@ enum TotalStep {
 }
 
 impl CodexParseState {
+    /// Take the mode of a settings record. Codex builds a turn's settings when
+    /// the turn starts and keeps them until it ends, so a change during a turn
+    /// counts from the next one. Until the turn's first response the record can
+    /// still be the one written for its start.
+    fn set_thread_mode(&mut self, mode: ThreadMode) {
+        if self.current_turn.is_none() || !self.turn_answered {
+            self.turn_mode = mode.clone();
+        }
+        self.thread_mode = mode;
+    }
+
+    fn start_turn(&mut self, turn: Option<String>) {
+        if self.current_turn != turn {
+            self.turn_mode = self.thread_mode.clone();
+            self.turn_answered = false;
+        }
+        self.current_turn = turn;
+    }
+
+    /// The mode a response of `turn` was requested in.
+    fn requested_mode(&self, thread: &ThreadInfo, turn: Option<&str>) -> Option<String> {
+        // Settings copied from the parent describe the parent's calls. A fork
+        // writes its own when it starts, so they never reach its own calls
+        // unless that record is missing, and then its mode is unknown.
+        let parents = thread.is_fork
+            && (self.turn_mode.owner.as_ref()).is_some_and(|owner| *owner != thread.thread_id);
+        if parents && thread.copied_turn(turn) == Some(false) {
+            return None;
+        }
+        self.turn_mode.mode.clone()
+    }
+
     fn total_step(&self, total: &CodexTokenUsage) -> TotalStep {
         let advances = |from: &Option<CodexTokenUsage>| {
             from.as_ref()
@@ -788,9 +871,7 @@ fn parse_line(
                 .turn_id
                 .clone()
                 .or_else(|| state.current_turn.clone());
-            if thread.is_fork
-                && matches!((turn.as_deref().and_then(uuid_v7_millis), thread.created_ms), (Some(turn), Some(thread)) if turn < thread)
-            {
+            if thread.copied_turn(turn.as_deref()) == Some(true) {
                 return;
             }
             let Some(usage) = payload.usage else {
@@ -809,6 +890,7 @@ fn parse_line(
                 counts.records_unidentifiable += 1;
                 return;
             };
+            let requested_mode = state.requested_mode(thread, turn.as_deref());
             let call = CodexCall {
                 supplementary: true,
                 source_line: state.lines,
@@ -828,7 +910,9 @@ fn parse_line(
                 occurred_at_ms: parse_rfc3339_millis(entry.timestamp.as_deref()),
                 usage: CodexCallUsage::from_usage(&usage),
                 context_limit: None,
+                requested_mode,
             };
+            state.turn_answered = true;
             settle_pending(state, counts, calls);
             state.pending = Some(PendingRequest {
                 call,
@@ -866,13 +950,21 @@ fn parse_line(
             // after the turn's `task_started` announced its id, so the id is
             // kept until another turn announces itself.
             if payload.turn_id.is_some() {
-                state.current_turn = payload.turn_id;
+                state.start_turn(payload.turn_id);
             }
             state.current_model = payload.model;
             state.current_cwd = payload.cwd;
         }
         ("event_msg", Some("task_started")) => {
-            state.current_turn = payload.turn_id;
+            state.start_turn(payload.turn_id);
+        }
+        ("event_msg", Some("thread_settings_applied")) => {
+            if let Some(settings) = payload.thread_settings {
+                state.set_thread_mode(ThreadMode {
+                    mode: settings.service_tier.and_then(catalog_mode),
+                    owner: payload.thread_id,
+                });
+            }
         }
         ("event_msg", Some("token_count")) => {
             counts.token_count_records += 1;
@@ -912,6 +1004,7 @@ fn parse_line(
                 state.unreset_total = Some(total.clone());
             }
             state.previous_total = Some(total);
+            state.turn_answered = true;
             counts.usage_records += 1;
             // Counted before the replay check so a fork's copy of a parent
             // response gets the same position in the turn as the original.
@@ -943,20 +1036,11 @@ fn parse_line(
                 counts.records_unidentifiable += 1;
                 return;
             };
-            let replayed_turn = thread.is_fork
-                && match (
-                    state.current_turn.as_deref().and_then(uuid_v7_millis),
-                    thread.created_ms,
-                ) {
-                    // A parent turn replayed into the fork was minted before
-                    // the fork's own thread; the fork's turns at or after it.
-                    (Some(turn_ms), Some(thread_ms)) => turn_ms < thread_ms,
-                    // A copied turn keeps the same turn id and response position,
-                    // hence the same producer_ref, even when its timestamp cannot
-                    // be compared with the fork's. Without a turn id the source
-                    // retains evidence instead of ingesting a child-local identity.
-                    _ => false,
-                };
+            // A copied turn keeps the same turn id and response position, hence
+            // the same producer_ref, even when its timestamp cannot be compared
+            // with the fork's. Without a turn id the source retains evidence
+            // instead of ingesting a child-local identity.
+            let replayed_turn = thread.copied_turn(state.current_turn.as_deref()) == Some(true);
             if replayed_turn {
                 counts.fork_replays_skipped += 1;
                 return;
@@ -999,6 +1083,7 @@ fn parse_line(
                 occurred_at_ms: parse_rfc3339_millis(entry.timestamp.as_deref()),
                 usage,
                 context_limit,
+                requested_mode: state.requested_mode(thread, state.current_turn.as_deref()),
             });
         }
         _ => {}
@@ -1389,6 +1474,191 @@ mod tests {
                 full.calls,
                 "split at byte {split}"
             );
+        }
+    }
+
+    /// The settings record Codex writes; `tier` is the JSON member, if any.
+    fn thread_settings(owner: Option<&str>, tier: Option<&str>) -> String {
+        let owner = owner.map_or(String::new(), |id| format!(r#""thread_id":"{id}","#));
+        let tier = tier.map_or(String::new(), |tier| format!(r#","service_tier":{tier}"#));
+        format!(
+            r#"{{"timestamp":"2026-07-09T21:12:27.672Z","ordinal":1,"type":"event_msg","payload":{{"type":"thread_settings_applied",{owner}"thread_settings":{{"model":"gpt-5.6-sol","model_provider_id":"openai"{tier},"cwd":"/work/a.b-c"}}}}}}"#
+        ) + "\n"
+    }
+
+    fn new_turn(turn: &str) -> String {
+        task_started(1, turn) + &turn_context(2, turn, "gpt-5.6-sol", "/work/a.b-c")
+    }
+
+    /// The thread's `n`-th response of 10 input and 1 output.
+    fn response(n: u64) -> String {
+        token_count(3, [10 * n, 0, 0, n, 0], [10, 0, 0, 1, 0])
+    }
+
+    fn modes(calls: &[CodexCall]) -> Vec<Option<&str>> {
+        calls
+            .iter()
+            .map(|call| call.requested_mode.as_deref())
+            .collect()
+    }
+
+    /// Every way a thread's setting changes, with the mode of each response.
+    fn switched_rollout() -> (String, Vec<Option<&'static str>>) {
+        let own = Some(THREAD);
+        let text = [
+            session_meta(THREAD, THREAD, None),
+            new_turn("before-any-setting") + &response(1),
+            thread_settings(own, Some(r#""priority""#)),
+            new_turn("on") + &response(2) + &response(3),
+            // A turn context alone leaves the thread's setting as it is.
+            turn_context(2, "on", "gpt-5.6-sol", "/other") + &response(4),
+            new_turn("still-on") + &response(5),
+            thread_settings(own, Some(r#""default""#)),
+            new_turn("off-by-default") + &response(6),
+            thread_settings(own, Some(r#""fast""#)),
+            new_turn("on-by-the-old-name") + &response(7),
+            thread_settings(own, None),
+            new_turn("off-by-absence") + &response(8),
+            thread_settings(None, Some(r#""flex""#)),
+            new_turn("flex") + &response(9),
+            // The running turn keeps what it started with.
+            thread_settings(own, Some(r#""priority""#)),
+            response(10),
+            new_turn("on-again") + &response(11),
+            thread_settings(own, Some("null")),
+            new_turn("off-by-null") + &response(12),
+            // The record can also follow the start of the turn it belongs to.
+            task_started(1, "on-after-its-start"),
+            thread_settings(own, Some(r#""priority""#)),
+            response(13) + &response(14),
+            thread_settings(own, Some(r#""turbo""#)),
+            new_turn("a-new-name") + &response(15),
+        ]
+        .concat();
+        let (fast, flex) = (Some("fast"), Some("flex"));
+        let modes = vec![
+            None,
+            fast,
+            fast,
+            fast,
+            fast,
+            None,
+            fast,
+            None,
+            flex,
+            flex,
+            fast,
+            None,
+            fast,
+            fast,
+            Some("turbo"),
+        ];
+        (text, modes)
+    }
+
+    #[test]
+    fn a_threads_tier_holds_for_its_turns_until_the_next_setting() {
+        let (text, expected) = switched_rollout();
+        let (_dir, path) = file_with(&text);
+        let read = parse(&path, None);
+        assert_eq!(modes(&read.calls), expected);
+        assert_eq!(read.counts.skipped_lines, 0);
+        // The thread's state is in the resume point, so no split loses it.
+        assert_every_resume_equals_a_full_read(&text);
+    }
+
+    #[test]
+    fn an_archive_gives_the_same_modes_as_the_plain_file() {
+        let (text, expected) = switched_rollout();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl.zst");
+        std::fs::write(&path, archive::tests::frame(text.as_bytes())).unwrap();
+        let read = parse(&path, None);
+        assert_eq!(read.io_error, None);
+        assert_eq!(modes(&read.calls), expected);
+    }
+
+    #[test]
+    fn a_call_known_only_from_its_request_record_has_the_turns_mode() {
+        let request = |n: u64| {
+            format!(
+                r#"{{"type":"token_usage_record","payload":{{"thread_id":"{THREAD}","turn_id":"turn-{n}","response_id":"resp-{n}","usage":{}}}}}"#,
+                usage_block([10, 0, 0, 1, 0])
+            ) + "\n"
+        };
+        let text = [
+            session_meta(THREAD, THREAD, None),
+            thread_settings(Some(THREAD), Some(r#""priority""#)),
+            new_turn("turn-1") + &request(1),
+            // Too late for the turn that already has a request.
+            thread_settings(Some(THREAD), None) + &request(1).replace("resp-1", "resp-1b"),
+            new_turn("turn-2") + &request(2),
+            new_turn("turn-3"),
+        ]
+        .concat();
+        let (_dir, path) = file_with(&text);
+        let read = parse(&path, None);
+        assert!(read.calls.iter().all(|call| call.supplementary));
+        assert_eq!(modes(&read.calls), [Some("fast"), Some("fast"), None]);
+        assert_every_resume_equals_a_full_read(&text);
+    }
+
+    #[test]
+    fn an_unreadable_setting_is_set_aside_and_changes_nothing() {
+        let text = [
+            session_meta(THREAD, THREAD, None),
+            thread_settings(Some(THREAD), Some(r#""priority""#)),
+            new_turn(TURN) + &response(1),
+            thread_settings(Some(THREAD), Some("7")),
+            new_turn("next") + &response(2),
+        ]
+        .concat();
+        let (_dir, path) = file_with(&text);
+        let read = parse(&path, None);
+        assert_eq!(modes(&read.calls), [Some("fast"), Some("fast")]);
+        assert_eq!(read.set_aside.len(), 1);
+    }
+
+    /// A fork's file starts with a copy of the parent's records, settings
+    /// included, and then has the fork's own.
+    #[test]
+    fn a_fork_takes_neither_its_parents_mode_nor_changes_it() {
+        const CHILD: &str = "019f48b9-cb62-7b40-9bb3-db9ad8062d69";
+        const CHILD_TURN: &str = "019f48b9-cb87-7b90-9834-5937afde433b";
+        let on = Some(r#""priority""#);
+        // An older turn id has no time that tells a copy from the fork's own
+        // turn, so the copy is handed over too, under the parent's identity.
+        for (parent_turn, copies) in [(TURN, 0), ("turn-1", 1)] {
+            let parent = thread_settings(Some(THREAD), on) + &new_turn(parent_turn) + &response(1);
+            let (_dir, path) = file_with(&(session_meta(THREAD, THREAD, None) + &parent));
+            let original = parse(&path, None).calls;
+            assert_eq!(modes(&original), [Some("fast")]);
+            for (own_settings, own_mode) in [
+                (thread_settings(Some(CHILD), None), None),
+                (
+                    thread_settings(Some(CHILD), Some(r#""flex""#)),
+                    Some("flex"),
+                ),
+                // Without a record of its own, the fork's mode is unknown.
+                (String::new(), None),
+            ] {
+                let text = [
+                    session_meta(CHILD, THREAD, Some(THREAD)),
+                    parent.clone(),
+                    own_settings,
+                    new_turn(CHILD_TURN) + &response(2),
+                ]
+                .concat();
+                let (_dir, path) = file_with(&text);
+                let read = parse(&path, None).calls;
+                assert_eq!(read.len(), copies + 1);
+                for copy in &read[..copies] {
+                    assert_eq!(copy.producer_ref, original[0].producer_ref);
+                    assert_eq!(copy.requested_mode, original[0].requested_mode);
+                }
+                assert_eq!(read[copies].requested_mode.as_deref(), own_mode);
+                assert_every_resume_equals_a_full_read(&text);
+            }
         }
     }
 
