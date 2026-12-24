@@ -1481,8 +1481,8 @@ fn media_incomplete_is_immutable_and_prices_only_reported_counts() {
     use serde_json::value::RawValue;
     use std::collections::BTreeMap;
 
-    // Pin the bytes bundled in cortexkit-role-media 0.2.1 to its published
-    // SHA256SUMS; 0.2.2 ships both files unchanged.
+    // Pin the bytes bundled in cortexkit-role-media 0.3.0 to its published
+    // SHA256SUMS. Its usage record is the same as in 0.2.1.
     let vector = |name, digest| {
         let text = cortexkit_role_media::vectors::file(name).unwrap();
         assert_eq!(format!("{:x}", Sha256::digest(text)), digest, "{name}");
@@ -1490,7 +1490,7 @@ fn media_incomplete_is_immutable_and_prices_only_reported_counts() {
     };
     let incomplete = vector(
         "gemini-live.json",
-        "ed3f64e90639965de9878e64021d067a7f122d39db12de54b96efebfe15e4ac4",
+        "b04f1fcebfabbbe7fb0055cd54d217962e2de6af681b0743c774559152791d68",
     )["usage_record"];
     let complete = vector(
         "call-usage.json",
