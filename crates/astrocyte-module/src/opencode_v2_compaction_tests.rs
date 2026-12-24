@@ -247,7 +247,9 @@ mod compactions {
 
         // Neither a restart nor a reader that lost its position counts one again.
         let ledger = snapshot(&state);
-        for forget in [false, true] {
+        // The first one goes on from the saved position and meets only the last
+        // three rows again.
+        for (forget, met) in [(false, 3), (true, 5)] {
             if forget {
                 state
                     .with_conn(|conn| {
@@ -258,7 +260,8 @@ mod compactions {
             }
             let again = drain_full_sweep(&OpenCodeV2Source::at(&path), &state, START + 200);
             assert_eq!(again.recorded, 0);
-            assert!(again.skipped_recorded > 0);
+            // All by the look-up that spares the ledger a delivery.
+            assert_eq!(again.skipped_recorded, met);
         }
         assert_eq!(snapshot(&state), ledger);
 

@@ -667,9 +667,13 @@ fn a_request_written_between_two_pages_is_read() {
     assert!(!source.has_unread_history());
     assert_eq!(count(&state, pending), 0);
     assert_eq!(recorded(&state, "input"), 111);
-    // A quiet store delivers nothing more.
-    let idle = drain(&source, &state, LEDGER + 102);
-    assert_eq!((idle.requests_emitted, idle.sessions_emitted), (0, 0));
+    // A quiet store delivers nothing more, and isn't read from the start again:
+    // the first page would announce the second one.
+    for at in 102..105 {
+        let idle = drain(&source, &state, LEDGER + at);
+        assert_eq!((idle.requests_emitted, idle.sessions_emitted), (0, 0));
+        assert!(!source.has_unread_history());
+    }
 }
 
 /// A page that isn't committed is read again: the later rows of a chat must not
@@ -747,4 +751,6 @@ fn an_unreadable_request_is_set_aside_and_the_next_one_recorded() {
     assert_eq!(refs(&state), [format!("20260801_1:{}:2", LEDGER + 95)]);
     assert_eq!(recorded(&state, "input"), 2000);
     assert_set_aside(&state, "goose", 1);
+    // Health compares it with the recorded request, once.
+    assert_eq!(state.set_aside_watch().counted("goose"), (1, 1));
 }
