@@ -126,7 +126,7 @@ macro_rules! whole_attempt_sql {
         concat!(
             "EXISTS (SELECT 1 FROM broca_attempt_detail b WHERE b.event_key=",
             $key,
-            " AND b.share_index=0 AND NOT EXISTS (SELECT 1 FROM broca_attempt_detail o",
+            " AND NOT EXISTS (SELECT 1 FROM broca_attempt_detail o",
             " WHERE o.fact_id=b.fact_id AND o.share_index>0))"
         )
     };
