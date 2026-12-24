@@ -1502,8 +1502,11 @@ have a `person_id`, and leaves the sample tables and the calls untouched.
 
 ## Schema 108: fewer charge indexes
 
-Migration 108 drops `priced_charge_one_chain_root` and leaves charges that replace
-no other one out of `priced_charge_supersedes_identity`. The trigger
-`priced_charge_insert_once` already refused what the first one refused. The
-migration also corrects the output of Model Runner's run totals for xAI that still
-included their reasoning, where the run's own calls prove it.
+Migration 108 drops `priced_charge_one_chain_root`, the index that allowed one
+first charge per measurement; the trigger `priced_charge_insert_once` already
+refuses a second one. `priced_charge_supersedes_identity`, which allows one
+successor per charge, now lists only charges that replace another one.
+
+Some of Model Runner's run totals for xAI were stored with the reasoning still
+inside their output. The migration takes it out where the total equals the output
+plus the reasoning of the run's own calls, and leaves every other total as it is.

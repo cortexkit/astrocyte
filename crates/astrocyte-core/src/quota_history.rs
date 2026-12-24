@@ -1561,7 +1561,8 @@ mod tests {
         person_sample(&conn, "bob", HOUR_MS, 10.0, PERIOD_TWO);
         person_sample(&conn, "bob", 2 * HOUR_MS, 12.0, PERIOD_TWO);
         // Bob's period ends before the one the whole account showed last, so
-        // its readings look like an old cached answer to a joined series.
+        // its readings would look like an old cached answer if they followed
+        // the account's readings in one series.
         sample(
             &conn,
             false,

@@ -485,8 +485,8 @@ fn cache_history_samples_are_the_served_bytes() {
     let oldest = add(
         "reply-model-runner-3-oldest.json",
         before(&middle, &runner),
-        "The start of the chat: `earlier_steps` is false, and the first step is a `cold_start`. \
-         The second one asked for the fast level, and its reply says `priority`, \
+        "The start of the chat: `earlier_steps` is false, and the first step is a `cold_start`, \
+         the verdict of a chat's first step. The second one asked for the fast level, and its reply says `priority`, \
          the provider's own word for it.",
     );
     assert_eq!(refs(&newest), ["att-5", "att-6"]);
