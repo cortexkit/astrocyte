@@ -529,7 +529,9 @@ impl OpenCodeV2Source {
         let sessions = |session: &str| SessionPolicy {
             settled: options.session_settled(session),
             imported_through_seq: imported_through_seq(session),
-            // The payer records of such a store carry its compactions already.
+            // thalamus-harness keeps a record of every request that such a
+            // store's chats sent and who paid it, compactions included, and
+            // `thalamus-payer` counts them from there.
             skip_compactions: self.home.joins_payer(),
         };
         let identity = if mode.is_full() {
