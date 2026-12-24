@@ -1041,7 +1041,7 @@ Each step has these fields:
   `service_tier_served`, the level its reply was served at, resolved from the
   ledger on each read. The same rules as in section 4.2 apply. Only Claude Code
   and Model Runner steps can have `service_tier_served`; no other harness reports
-  it.
+  it. For Model Runner it can be `standard` where the live row has none.
 - `input`, `cache_read`, `cache_write`, `output` and `reasoning`, each omitted
   when the reader did not store it. `cache_write` sums every cache lifetime
   Claude Code reports.

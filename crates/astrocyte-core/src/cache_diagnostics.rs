@@ -1871,7 +1871,7 @@ fn session_summary(
         lead.advance(&counts);
     }
     #[allow(clippy::cast_precision_loss)] // A ratio of token counts; rounding is harmless.
-    let hit_ratio = (prompt > 0).then(|| read as f64 / prompt as f64);
+    let hit_ratio = (prompt > 0).then_some(read as f64 / prompt as f64);
     let project_root = conn
         .prepare_cached(session_sql(&producer).project_root)?
         .query_row(params![session, producer, since_ms], |row| row.get(0))

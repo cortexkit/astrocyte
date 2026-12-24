@@ -1197,11 +1197,12 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
         terminal_status: None,
         attempt_ordinal: None,
         vendor_request_id: None,
-        provider: operation.as_ref().map_or_else(
-            || Some(message.provider_id),
-            |operation| operation.provider.clone(),
-        ),
-        model: operation.map_or_else(|| Some(message.model_id), |operation| operation.model),
+        provider: operation
+            .as_ref()
+            .map_or(Some(message.provider_id), |operation| {
+                operation.provider.clone()
+            }),
+        model: operation.map_or(Some(message.model_id), |operation| operation.model),
         account_ref: None,
         auth_selection: None,
         resolved_credential: None,

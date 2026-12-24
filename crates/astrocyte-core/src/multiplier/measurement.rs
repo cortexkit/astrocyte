@@ -24,7 +24,7 @@ impl UsageTotals {
             && !self.unpriced_tokens.iter().any(|token| {
                 token.reason == "missing_quantity" || (self.api_nanos == 0 && token.tokens > 0)
             }))
-        .then(|| self.api_nanos as f64 / denominator as f64)
+        .then_some(self.api_nanos as f64 / denominator as f64)
     }
 }
 

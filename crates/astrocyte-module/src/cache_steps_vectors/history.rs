@@ -236,7 +236,11 @@ fn recorded_model_runner_steps_agree_with_their_live_rows() {
                 "session",
                 "source",
             ];
-            if !own.contains(&name.as_str()) {
+            // A live row isn't sent again to say that a reply was standard.
+            let standard = name == "service_tier_served" && step[name] == "standard";
+            if standard {
+                assert!(row.get(name).is_none(), "{}", tried.id);
+            } else if !own.contains(&name.as_str()) {
                 assert_eq!(step.get(name), row.get(name), "{name} of {}", tried.id);
             }
         }
@@ -482,7 +486,8 @@ fn cache_history_samples_are_the_served_bytes() {
         "reply-model-runner-3-oldest.json",
         before(&middle, &runner),
         "The start of the chat: `earlier_steps` is false, and the first step is a `cold_start`. \
-         The second one asked for the fast level.",
+         The second one asked for the fast level, and its reply says `priority`, \
+         the provider's own word for it.",
     );
     assert_eq!(refs(&newest), ["att-5", "att-6"]);
     assert_eq!(refs(&middle), ["att-3", "att-4"]);
@@ -605,7 +610,7 @@ fn readme(table: &str) -> String {
          | File | Request parameters | Shows | SHA-256 |\n| --- | --- | --- | --- |\n{table}\n\
          Regenerate with `ASTROCYTE_REGENERATE_CACHE_HISTORY=1 cargo test --workspace --locked\n\
          --lib cache_history_samples`. Without the switch the test compares every file, this one\n\
-         included. Once the set is tagged its bytes stay as they are, and a change gets a new\n\
-         folder.\n"
+         included. Once a Git tag names the set, its bytes stay as they are, and a change gets a\n\
+         new folder.\n"
     )
 }

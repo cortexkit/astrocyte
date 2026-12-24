@@ -121,7 +121,7 @@ pub(super) fn assess(bins: &[CalibrationBin], grain: &'static str) -> Stability 
         points: sum.points + day.points,
     });
     let center = (total.points > 0.0)
-        .then(|| total.dollars / total.points)
+        .then_some(total.dollars / total.points)
         .and_then(finite);
     let mut result = Stability {
         method: "utc_day_block_bootstrap_v1",

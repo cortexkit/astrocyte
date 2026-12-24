@@ -250,7 +250,7 @@ fn quota_body_person_mismatch_is_refused() {
     next.digest = other.digest;
     let mut fetched = false;
     runtime().block_on(async {
-        let mut admitted = Box::pin(cursors.admit(control, next, async {
+        let mut admitted = std::pin::pin!(cursors.admit(control, next, async {
             fetched = true;
             Ok(bytes)
         }));
@@ -387,7 +387,7 @@ fn quota_gap_epoch_missing_body_or_digest_mismatch_owes_snapshot_before_completi
         }
         let fetched = AtomicUsize::new(0);
         runtime().block_on(async {
-            let mut admitted = Box::pin(cursors.admit(state.quota_bus(), notice, async {
+            let mut admitted = std::pin::pin!(cursors.admit(state.quota_bus(), notice, async {
                 fetched.fetch_add(1, Ordering::SeqCst);
                 if case == "missing" {
                     Err(PullError::Unavailable("event_not_found".into()))
