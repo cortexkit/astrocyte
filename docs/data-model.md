@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 107.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 108.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -737,10 +737,10 @@ recorded. Every row carries the event's `pricing_generation` and
 A later row names the local integer `charge_key` it replaces in `supersedes`.
 A scalar FK and `priced_charge_supersedes_same_measurement` insert trigger require
 an existing predecessor on the same `(event_key, role, unit)`, even when FKs are
-deferred. `supersedes` is unique, so a chain never forks. Event digests remain
+deferred. `supersedes` is unique among the rows that name one, so a chain never forks. Event digests remain
 TEXT served identities and dedup keys; every child stores the local `event_key`.
-Charge digests are not stored. The first charge in the sequence has `supersedes IS NULL`; the partial
-index `priced_charge_one_chain_root` allows one such row per measurement.
+Charge digests are not stored. The first charge in the sequence has `supersedes IS NULL`; the trigger
+`priced_charge_insert_once` allows one such row per measurement.
 
 **The current head is the row no other row supersedes:**
 
@@ -1499,3 +1499,11 @@ and `multiplier/pools/people_tests.rs`.
 Migration 107 adds `person_window_sample` and `vault_credential_absent`. It
 copies `quota_reset_period` and `quota_retention_cursor` into tables whose keys
 have a `person_id`, and leaves the sample tables and the calls untouched.
+
+## Schema 108: fewer charge indexes
+
+Migration 108 drops `priced_charge_one_chain_root` and leaves charges that replace
+no other one out of `priced_charge_supersedes_identity`. The trigger
+`priced_charge_insert_once` already refused what the first one refused. The
+migration also corrects the output of Model Runner's run totals for xAI that still
+included their reasoning, where the run's own calls prove it.

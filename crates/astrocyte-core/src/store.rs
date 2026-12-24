@@ -764,6 +764,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 107,
         statements: migrations::v100_v119::V107,
     },
+    Migration {
+        version: 108,
+        statements: migrations::v100_v119::V108,
+    },
 ];
 
 #[cfg(test)]
@@ -6996,6 +7000,63 @@ mod tests {
             insert_priced_charge(&conn, "fork", "chain", "input", 3, "USD", Some("root"),).is_err()
         );
         assert_eq!(count_for_event(&conn, "priced_charge", "chain"), 2);
+    }
+
+    #[test]
+    fn charge_chains_keep_their_rules_without_an_index_for_first_charges() {
+        let conn = crate::test_support::conn();
+        conn.execute_batch(
+            "INSERT INTO usage_event(event_key,event_id,producer,producer_ref,recorded_at_ms,
+                 charge_basis,pricing_generation)
+             VALUES(1,'event','producer','event',1,'metered_api',0);
+             INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,quantity_exponent)
+             VALUES(1,'input','token','billed','input',1,0);",
+        )
+        .unwrap();
+        let mut generation = 0;
+        let mut charge = |supersedes: Option<i64>| {
+            generation += 1;
+            conn.execute("UPDATE usage_event SET pricing_generation=?1", [generation])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO priced_charge(charge_key,event_key,role,unit,pricing_generation,
+                     outcome,charge_basis,basis_covered,unpriced_reason,origin,recorded_at_ms,
+                     supersedes)
+                 VALUES(?1,1,'input','token',?1,'unpriced','metered_api',0,'no_rate',
+                     'pricing_pass',1,?2)",
+                params![generation, supersedes],
+            )
+        };
+        charge(None).unwrap();
+        for refused in [charge(None), charge(Some(99))] {
+            assert!(refused.is_err());
+        }
+        charge(Some(1)).unwrap();
+        let fork = charge(Some(1)).unwrap_err().to_string();
+        assert!(fork.contains("priced_charge_insert_once"), "{fork}");
+
+        let heads = "SELECT pc.charge_key FROM priced_charge pc
+             WHERE pc.event_key=1 AND NOT EXISTS (
+                 SELECT 1 FROM priced_charge child WHERE child.supersedes=pc.charge_key)";
+        let head: i64 = conn.query_row(heads, [], |row| row.get(0)).unwrap();
+        assert_eq!(head, 4);
+        let index: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name='priced_charge_supersedes_identity'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(index.contains("WHERE supersedes IS NOT NULL"), "{index}");
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {heads}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("; ");
+        assert!(plan.contains("priced_charge_supersedes_identity"), "{plan}");
     }
 
     #[test]

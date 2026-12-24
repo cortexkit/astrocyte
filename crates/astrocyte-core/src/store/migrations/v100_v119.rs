@@ -341,3 +341,41 @@ CREATE TABLE vault_credential_absent (
 INSERT INTO vault_credential_absent(credential_id,since_ms)
     SELECT DISTINCT credential_id,0 FROM vault_plan_history WHERE credential_id<>'';
 "#;
+
+pub(in crate::store) const V108: &str = r#"
+-- Two of the charge table's indexes only repeated a check. The trigger
+-- priced_charge_insert_once refuses a second first charge by reading
+-- priced_charge_generation_identity, and charges are never updated or deleted.
+DROP INDEX priced_charge_one_chain_root;
+-- Almost no charge replaces another one. Leave the rest out of the index.
+DROP INDEX priced_charge_supersedes_identity;
+CREATE UNIQUE INDEX priced_charge_supersedes_identity ON priced_charge(supersedes)
+    WHERE supersedes IS NOT NULL;
+-- Model Runner's run totals for xAI stopped naming their usage policy, so the
+-- reader stored their output with the reasoning still inside. Each correction is
+-- proved by the run's own calls: the total is exactly their output plus their
+-- reasoning. TOTAL() cannot overflow, unlike SUM().
+DROP TRIGGER broca_segment_measurement_no_update;
+UPDATE broca_segment_measurement SET quantity_units=CAST(calls.output AS INTEGER)
+FROM (
+    SELECT listed.segment_key,
+           TOTAL(CASE WHEN m.role='output' THEN m.quantity_units END) AS output,
+           TOTAL(CASE WHEN m.role='reasoning' THEN m.quantity_units END) AS reasoning
+      FROM broca_segment_current_mismatch listed
+      JOIN broca_segment_evidence evidence USING(segment_key)
+      CROSS JOIN broca_attempt_detail attempt ON attempt.segment_fact_id=evidence.fact_id
+      CROSS JOIN usage_event call ON call.event_key=attempt.event_key
+      CROSS JOIN measurement m ON m.event_key=call.event_key
+           AND m.role IN ('output','reasoning') AND m.unit='token'
+     GROUP BY listed.segment_key
+    HAVING MIN(call.provider='xai')=1 AND COUNT(*)=COUNT(m.quantity_units)
+) AS calls
+WHERE broca_segment_measurement.segment_key=calls.segment_key
+  AND role='output' AND unit='token' AND calls.reasoning>0
+  AND quantity_units=calls.output+calls.reasoning;
+CREATE TRIGGER broca_segment_measurement_no_update BEFORE UPDATE ON broca_segment_measurement
+BEGIN SELECT RAISE(ABORT,'broca_segment_measurement_no_update'); END;
+-- The next comparison takes the corrected ones off the list.
+INSERT OR IGNORE INTO broca_segment_recheck(segment_key)
+    SELECT segment_key FROM broca_segment_current_mismatch;
+"#;

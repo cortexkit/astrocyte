@@ -465,4 +465,120 @@ mod tests {
             .unwrap();
         assert_eq!(queued, [2]);
     }
+
+    #[test]
+    fn an_xai_run_total_loses_its_reasoning_only_when_its_calls_prove_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_connection(&conn).unwrap();
+        let upgrade = MIGRATIONS
+            .iter()
+            .position(|migration| {
+                migration
+                    .statements
+                    .contains("DROP INDEX priced_charge_one_chain_root")
+            })
+            .unwrap();
+        let (earlier, later) = MIGRATIONS.split_at(upgrade);
+        for migration in earlier {
+            conn.execute_batch(migration.statements).unwrap();
+        }
+        // One run per row: its provider, its stored output total, and for each
+        // of its calls the output and the reasoning.
+        let unknown = None;
+        let runs = [
+            ("proved", "xai", 130, vec![(Some(60), 20), (Some(40), 10)]),
+            (
+                "other-gap",
+                "xai",
+                131,
+                vec![(Some(60), 20), (Some(40), 10)],
+            ),
+            ("other-provider", "openai", 130, vec![(Some(100), 30)]),
+            (
+                "unknown-call",
+                "xai",
+                90,
+                vec![(Some(60), 30), (unknown, 0)],
+            ),
+            (
+                "too-large",
+                "xai",
+                7,
+                vec![(Some(i64::MAX), 1), (Some(i64::MAX), 1)],
+            ),
+        ];
+        let mut event = 0;
+        for (index, (fact, provider, total, calls)) in (1_i64..).zip(&runs) {
+            conn.execute(
+                "INSERT INTO broca_segment_evidence VALUES(?1,?2,'run',1)",
+                params![index, fact],
+            )
+            .unwrap();
+            let reasoning: i64 = calls.iter().map(|(_, reasoning)| reasoning).sum();
+            conn.execute(
+                "INSERT INTO broca_segment_measurement
+                 VALUES(?1,'output','token',?2),(?1,'reasoning','token',?3)",
+                params![index, total, reasoning],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO broca_segment_current_mismatch VALUES(?1)",
+                [index],
+            )
+            .unwrap();
+            for (output, reasoning) in calls {
+                event += 1;
+                conn.execute(
+                    "INSERT INTO usage_event(event_key,event_id,producer,producer_ref,
+                         recorded_at_ms,charge_basis,provider,model)
+                     VALUES(?1,?1,'broca',?1,1,'metered_api',?2,'model')",
+                    params![event, provider],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO broca_attempt_detail(event_key,fact_id,share_index,attempt_id,
+                         step_id,attempt,outcome,content_received,response_bytes,recorded_at_ms,
+                         requested_service_tier,segment_fact_id)
+                     VALUES(?1,?1,0,?1,1,1,'complete',1,1,1,'standard',?2)",
+                    params![event, fact],
+                )
+                .unwrap();
+                for (role, quantity) in [("output", *output), ("reasoning", Some(*reasoning))] {
+                    conn.execute(
+                        "INSERT INTO measurement(event_key,role,unit,kind,source,quantity_units,
+                             quantity_exponent)
+                         VALUES(?1,?2,'token','billed',?2,?3,CASE WHEN ?3 IS NULL THEN NULL ELSE 0 END)",
+                        params![event, role, quantity],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        conn.execute("UPDATE broca_segment_check_state SET checked_through=5", [])
+            .unwrap();
+        for migration in later {
+            conn.execute_batch(migration.statements).unwrap();
+        }
+        let totals = conn
+            .prepare(
+                "SELECT quantity_units FROM broca_segment_measurement WHERE role='output'
+                 ORDER BY segment_key",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(totals, [100, 131, 130, 90, 7]);
+        assert!(conn
+            .execute("UPDATE broca_segment_measurement SET quantity_units=1", [])
+            .unwrap_err()
+            .to_string()
+            .contains("broca_segment_measurement_no_update"));
+        assert_eq!(segment_usage_mismatches(&conn).unwrap(), 5);
+        let tx = conn.unchecked_transaction().unwrap();
+        check_segments_in_tx(&tx, GRACE_MS + 4).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(segment_usage_mismatches(&conn).unwrap(), 4);
+    }
 }
