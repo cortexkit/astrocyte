@@ -919,12 +919,18 @@ fn parse_pi_line(
     // Only native Pi operations are covered here. Other clients sharing this
     // format continue to account for assistant messages only. Decode operation
     // fields separately so assistant records still need only one JSON pass.
-    if context.client == "pi" && matches!(entry.entry_type.as_str(), "compaction" | "usage") {
+    if context.client == "pi"
+        && matches!(
+            entry.entry_type.as_str(),
+            "compaction" | "branch_summary" | "usage"
+        )
+    {
         match parse_json_line::<MapOnly<PiOperationEntry>>(trimmed, buffer) {
             Some(MapOnly(operation)) => {
-                if entry.entry_type == "compaction"
-                    || operation.kind.as_deref() == Some("cache_warm")
-                {
+                // Pi's guide has extensions write a `usage` entry for a run that
+                // has a transcript of its own, which is read by itself. So of
+                // those entries only Pi's own keep-warm requests count here.
+                if entry.entry_type != "usage" || operation.kind.as_deref() == Some("cache_warm") {
                     if let Some(record) =
                         pi_operation(operation, state, context.dedup_namespace.unwrap_or("pi"))
                     {

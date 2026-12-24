@@ -98,8 +98,8 @@ struct CodexEntry {
     payload: Option<CodexPayload>,
 }
 
-/// The payload fields this reader uses, from `session_meta`, `turn_context`
-/// and `event_msg` payloads alike; every field is optional because each
+/// The payload fields this reader uses, from `session_meta`, `turn_context`,
+/// `world_state` and `event_msg` payloads alike; every field is optional because each
 /// payload kind carries only some of them.
 ///
 /// ASTROCYTE DIVERGENCE: adds `session_id` (the conversation a subagent
@@ -122,6 +122,21 @@ struct CodexPayload {
     response_id: Option<String>,
     usage: Option<CodexTokenUsage>,
     thread_settings: Option<CodexThreadSettings>,
+    /// The snapshot of a `world_state` record. Kept as any value, so that
+    /// another record's `state` of a different shape can't fail its line.
+    state: Option<serde_json::Value>,
+}
+
+impl CodexPayload {
+    /// The model a `world_state` record names: its `model` section is the name
+    /// itself or, in other versions, an object holding it.
+    fn world_state_model(&self) -> Option<String> {
+        let section = self.state.as_ref()?.get("model")?;
+        let name = section
+            .as_str()
+            .or_else(|| section.get("model").and_then(serde_json::Value::as_str))?;
+        (!name.is_empty()).then(|| name.to_string())
+    }
 }
 
 /// The settings snapshot of a `thread_settings_applied` record. No other record
@@ -955,6 +970,11 @@ fn parse_line(
             state.current_model = payload.model;
             state.current_cwd = payload.cwd;
         }
+        // Some rollouts name the model only here. A `turn_context` is the
+        // better source, so its model is never replaced.
+        ("world_state", _) if state.current_model.is_none() => {
+            state.current_model = payload.world_state_model();
+        }
         ("event_msg", Some("task_started")) => {
             state.start_turn(payload.turn_id);
         }
@@ -1418,6 +1438,60 @@ mod tests {
             turn_context(2, TURN, "gpt-5.6-sol", "/work/a.b-c"),
         ]
         .concat()
+    }
+
+    fn world_state(ordinal: u64, model: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-07-09T21:12:28.501Z","ordinal":{ordinal},"type":"world_state","payload":{{"full":true,"state":{{"agents_md":{{}},"model":{model}}}}}}}"#
+        ) + "\n"
+    }
+
+    #[test]
+    fn world_state_names_the_model_until_a_turn_context_does() {
+        for named in [r#""gpt-6.1-sol""#, r#"{"model":"gpt-6.1-sol"}"#] {
+            let text = [
+                session_meta(THREAD, THREAD, None),
+                task_started(1, TURN),
+                world_state(2, named),
+                token_count(3, [100, 0, 0, 10, 0], [100, 0, 0, 10, 0]),
+                turn_context(4, TURN, "gpt-6.1-terra", "/work/a.b-c"),
+                world_state(5, r#""gpt-6.1-sol""#),
+                token_count(6, [300, 0, 0, 30, 0], [200, 0, 0, 20, 0]),
+            ]
+            .concat();
+            let (_dir, path) = file_with(&text);
+            let models: Vec<_> = parse(&path, None)
+                .calls
+                .into_iter()
+                .map(|call| call.model)
+                .collect();
+            assert_eq!(
+                models,
+                [
+                    Some("gpt-6.1-sol".to_string()),
+                    Some("gpt-6.1-terra".to_string())
+                ],
+                "{named}"
+            );
+            assert_every_resume_equals_a_full_read(&text);
+        }
+    }
+
+    #[test]
+    fn a_world_state_without_a_model_name_is_no_skipped_line() {
+        for section in ["null", "7", r#""""#, r#"{"name":"x"}"#] {
+            let text = [
+                session_meta(THREAD, THREAD, None),
+                task_started(1, TURN),
+                world_state(2, section),
+                token_count(3, [100, 0, 0, 10, 0], [100, 0, 0, 10, 0]),
+            ]
+            .concat();
+            let (_dir, path) = file_with(&text);
+            let read = parse(&path, None);
+            assert_eq!(read.counts.skipped_lines, 0, "{section}");
+            assert_eq!(read.calls[0].model, None, "{section}");
+        }
     }
 
     /// Codex answers a request over the context window by replacing its running

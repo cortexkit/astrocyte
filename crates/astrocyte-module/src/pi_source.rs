@@ -1844,12 +1844,15 @@ mod tests {
         let contents = fixture("session", "/repo", Some("assistant"))
             + "{\"type\":\"compaction\",\"id\":\"compact\",\"timestamp\":\"2026-09-01T00:01:00Z\",\"usage\":{\"input\":185327,\"output\":2316,\"reasoning\":730}}\n"
             + "{\"type\":\"usage\",\"kind\":\"cache_warm\",\"id\":\"warm\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input\":2,\"output\":1,\"cacheRead\":512333,\"reasoning\":0}}\n"
-            + "{\"type\":\"compaction\",\"id\":\"not-billed\"}\n";
+            + "{\"type\":\"compaction\",\"id\":\"not-billed\"}\n"
+            + "{\"type\":\"branch_summary\",\"id\":\"branch\",\"fromId\":\"assistant\",\"summary\":\"s\",\"usage\":{\"input\":40,\"output\":7}}\n"
+            + "{\"type\":\"branch_summary\",\"id\":\"written-by-hand\",\"fromId\":\"assistant\",\"summary\":\"s\"}\n"
+            + "{\"type\":\"usage\",\"kind\":\"subagent\",\"id\":\"own-transcript\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input\":9,\"output\":9}}\n";
         write_fixture(temp.path(), "project", &contents);
         let source = PiSource::at(temp.path());
         let state = test_state();
         let outcome = source.drain(&state, 100, &NEVER_STOP).unwrap();
-        assert_eq!(outcome.rows_recorded, 3);
+        assert_eq!(outcome.rows_recorded, 4);
         state.with_conn(|conn| {
             let (model, provider): (Option<String>, Option<String>) = conn.query_row(
                 "SELECT model,provider FROM usage_event WHERE producer_ref='pi:operation:compact'", [], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -1863,12 +1866,16 @@ mod tests {
             let mut stmt = conn.prepare("SELECT role,quantity_units FROM measurement JOIN usage_event USING(event_key) WHERE producer_ref='pi:operation:compact' ORDER BY role").map_err(|e| e.to_string())?;
             let quantities = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))).map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
             assert_eq!(quantities, vec![("input".into(), 185327), ("output".into(), 1586), ("reasoning".into(), 730)]);
+            let branch: (Option<String>, i64) = conn.query_row(
+                "SELECT model,quantity_units FROM usage_event JOIN measurement USING(event_key) WHERE producer_ref='pi:operation:branch' AND role='input'", [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|error| error.to_string())?;
+            assert_eq!(branch, (None, 40));
             Ok(())
         }).unwrap();
         let reread = PiSource::at(temp.path())
             .drain(&state, 200, &NEVER_STOP)
             .unwrap();
-        assert_eq!(reread.exact_redeliveries, 3);
+        assert_eq!(reread.exact_redeliveries, 4);
         assert_eq!(reread.quarantined_redeliveries, 0);
     }
 

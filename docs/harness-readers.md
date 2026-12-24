@@ -540,7 +540,7 @@ Each source resolves its store path by these rules, implemented in
 | `opencode`, `opencode-thalamus` | One assistant `message` row whose tokens are final (`time.completed` or `finish` set) | `message.id` | none |
 | `opencode`, `opencode-thalamus` | One v2-only assistant `session_message` row with tokens, completed or quiet for one hour | `session_message.id` | none |
 | `pi` | One assistant message with usage | `<namespace>:response:<responseId>`, else a composite of entry id, timestamp, provider, model and counts | none |
-| `pi` | One compaction with usage, or `usage` entry of kind `cache_warm` | `pi:operation:<entry id>` | none |
+| `pi` | One compaction or branch summary with usage, or `usage` entry of kind `cache_warm` | `pi:operation:<entry id>` | none |
 | `gemini` | One message with `tokens` | message id | `sessionId` |
 | `goose` | One session's accumulated usage, not one call | `sessions.id` | `sessions.id` |
 | `omp` | One assistant message with usage | entry `id` | session header `id` |
@@ -718,6 +718,10 @@ Rules that affect what is recorded:
   or settles it separately. EOF alone leaves it pending across drains, so appends
   and full replays agree. Late confirmations of settled requests are not counted
   again. These supplementary events never allocate native token-count positions.
+- A Codex file can name its model only in a `world_state` record. That name
+  counts until a `turn_context` names one.
+- Of Pi's `usage` entries only kind `cache_warm` is counted. Extensions write the
+  other kinds, such as `subagent`, for runs that have a transcript of their own.
 - Pi operations use only their own model and provider, including absence. They
   never inherit the preceding assistant's model. Their reasoning remains nested
   in output, and their reported cost does not establish a charge basis. Existing
