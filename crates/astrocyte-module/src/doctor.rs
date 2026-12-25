@@ -1,27 +1,20 @@
 //! Read-only diagnostics for the Spending Tracker's on-disk store.
 
-use std::{
-    ffi::OsString,
-    fs::{self, Metadata},
-    io,
-    path::Path,
-    process::ExitCode,
-};
+use std::{ffi::OsString, io, path::Path, process::ExitCode};
 
 use astrocyte_core::store::MIGRATIONS;
-use astrocyte_readers::sqlite_uri::sqlite_readonly_uri;
 use cortexkit_doctor::{
     module::{self, CheckError, FixOutcome, FixRefusal},
+    store::{NotRead, Store, READ_PRAGMAS},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
-use rusqlite::{ffi, Connection, OpenFlags};
+use rusqlite::{config::DbConfig, ffi, Connection, OpenFlags};
 
 use crate::DEFAULT_MODULE_ID;
 
 const MANIFEST: &str = include_str!("../doctor-manifest.json");
 const NOT_INITIALIZED: &str =
     "The Spending Tracker hasn't started on this computer yet, so there's nothing to check.";
-const IN_USE: &str = "The Spending Tracker's store is in use, so this check skipped it.";
 const UNREADABLE: &str = "The Spending Tracker can't open its store, so it won't start. In Alfonso Desktop, open Backup & Restore, choose a restore point, then select Restore… beside Spending Tracker.";
 const NEWER_THAN_PROGRAM: &str = "The Spending Tracker's store was upgraded by a newer build, so this build won't start on it. Run `ck upgrade` to install the newest release.";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -50,23 +43,19 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
 fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
     // Normal startup may fall back to HOME, but doctor is confined to the runner's
     // data home. With an absolute XDG_DATA_HOME the shared resolver uses it first.
-    let home = std::env::var_os("XDG_DATA_HOME")
+    std::env::var_os("XDG_DATA_HOME")
         .filter(|home| Path::new(home).is_absolute())
         .ok_or(CheckError)?;
     let store = cortexkit_store_types::module_store_path(DEFAULT_MODULE_ID);
-    check_store(Path::new(&home), &store, mode)
+    check_store(&store, mode)
 }
 
-fn check_store(home: &Path, store: &str, mode: Mode) -> Result<Vec<Finding>, CheckError> {
+fn check_store(store: &str, mode: Mode) -> Result<Vec<Finding>, CheckError> {
     let path = Path::new(store);
-    if let Some(finding) = sidecar_finding(path, path)? {
-        return Ok(vec![finding]);
-    }
-    let resolved = match fs::canonicalize(path) {
-        Ok(resolved) if fs::canonicalize(home).is_ok_and(|home| resolved.starts_with(home)) => {
-            resolved
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut findings = match Store::new(path).read(|uri| inspect(uri, path, mode)) {
+        Ok(Some(findings)) => findings?,
+        Ok(None) => {
             return Ok(vec![finding(
                 "state.not_initialized",
                 Severity::Info,
@@ -74,87 +63,63 @@ fn check_store(home: &Path, store: &str, mode: Mode) -> Result<Vec<Finding>, Che
                 [],
             )?]);
         }
-        _ => return Ok(vec![unreadable(path, ffi::SQLITE_CANTOPEN)?]),
-    };
-    // SQLite resolves symlinks; a store reached through an alias can have
-    // sidecars beside its target rather than beside the alias.
-    if resolved != path {
-        if let Some(finding) = sidecar_finding(&resolved, path)? {
-            return Ok(vec![finding]);
+        // What keeps this check from the file keeps the Spending Tracker from it, too.
+        Err(NotRead::CannotAsk(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return Ok(vec![unreadable(path, ffi::SQLITE_CANTOPEN)?]);
         }
-    }
-    let metadata = match fs::metadata(&resolved) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        _ => return Ok(vec![unreadable(path, ffi::SQLITE_CANTOPEN)?]),
+        Err(not_read) => return Ok(vec![not_read.finding()]),
     };
-
-    let mut findings = Vec::new();
-    let uri = format!("{}&immutable=1", sqlite_readonly_uri(store));
-    match Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )
-    .and_then(|conn| schema_version(&conn).map(|version| (conn, version)))
-    {
-        Ok((conn, version)) => {
-            if let Some(finding) = schema_finding(version)? {
-                findings.push(finding);
-            }
-            if mode == Mode::Full {
-                // A failed query also means the integrity check could not pass.
-                let problems = integrity_problems(&conn);
-                if !matches!(problems, Ok(0)) {
-                    findings.push(finding(
-                        "store.corrupt",
-                        Severity::Error,
-                        CORRUPT,
-                        [
-                            ("path", data_path(path)),
-                            ("problem_count", EvidenceValue::Count(problems.unwrap_or(0))),
-                        ],
-                    )?);
-                }
-            }
-        }
-        Err(error) => findings.push(unreadable(path, sqlite_code(&error))?),
-    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(finding) = permissions(path, &metadata)? {
+    if let Some(finding) = permissions(path)? {
         findings.push(finding);
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = metadata;
     Ok(findings)
 }
 
-fn sidecar_finding(store: &Path, evidence_path: &Path) -> Result<Option<Finding>, CheckError> {
-    let sidecars = ["-wal", "-shm"].map(|suffix| {
-        let mut sidecar = store.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        metadata_if_present(fs::symlink_metadata(sidecar))
-    });
-    if sidecars.iter().any(|result| matches!(result, Ok(Some(_)))) {
-        return finding(
-            "store.in_use",
-            Severity::Info,
-            IN_USE,
-            [("path", data_path(evidence_path))],
-        )
-        .map(Some);
+/// Read the store under the URI that the doctor library allows for it. The
+/// connection must be closed on return, because the library asks again then
+/// whether anybody has used the store meanwhile.
+fn inspect(uri: &str, path: &Path, mode: Mode) -> Result<Vec<Finding>, CheckError> {
+    let opened = open(uri).and_then(|conn| schema_version(&conn).map(|version| (conn, version)));
+    let (conn, version) = match opened {
+        Ok(opened) => opened,
+        Err(error) => return Ok(vec![unreadable(path, sqlite_code(&error))?]),
+    };
+    let mut findings = Vec::from_iter(schema_finding(version)?);
+    if mode == Mode::Full {
+        // A failed query also means the integrity check could not pass.
+        let problems = integrity_problems(&conn);
+        if !matches!(problems, Ok(0)) {
+            findings.push(finding(
+                "store.corrupt",
+                Severity::Error,
+                CORRUPT,
+                [
+                    ("path", data_path(path)),
+                    ("problem_count", EvidenceValue::Count(problems.unwrap_or(0))),
+                ],
+            )?);
+        }
     }
-    // If access to either sidecar is denied, opening SQLite is not safe.
-    if sidecars.iter().any(Result::is_err) {
-        return unreadable(evidence_path, ffi::SQLITE_CANTOPEN).map(Some);
-    }
-    Ok(None)
+    Ok(findings)
 }
 
-fn metadata_if_present(result: io::Result<Metadata>) -> io::Result<Option<Metadata>> {
-    match result {
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+fn open(uri: &str) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    // Otherwise closing it would try to move the log into the store.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.execute_batch(READ_PRAGMAS)?;
+    Ok(conn)
 }
 
 fn schema_version(conn: &Connection) -> rusqlite::Result<u32> {
@@ -222,14 +187,14 @@ fn sqlite_code(error: &rusqlite::Error) -> i32 {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn permissions(path: &Path, metadata: &Metadata) -> Result<Option<Finding>, CheckError> {
+fn permissions(path: &Path) -> Result<Option<Finding>, CheckError> {
     use std::os::unix::fs::PermissionsExt;
 
-    let file_mode = metadata.permissions().mode() & 0o777;
+    let mode =
+        |path| std::fs::metadata(path).map_or(0, |metadata| metadata.permissions().mode() & 0o777);
+    let file_mode = mode(path);
     let directory = path.parent().ok_or(CheckError)?;
-    let dir_mode = fs::metadata(directory)
-        .ok()
-        .map_or(0, |metadata| metadata.permissions().mode() & 0o777);
+    let dir_mode = mode(directory);
     let mode_code = |mode| EvidenceValue::Code(format!("{mode:04o}"));
     let mut evidence = Vec::new();
     if file_mode & !0o600 != 0 {

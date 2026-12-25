@@ -11,11 +11,12 @@ The module advertises `doctor/v1` in `capabilities.provides`. `ck doctor`
 runs `ck-astrocyte doctor check --json` directly. The full command,
 `ck-astrocyte doctor check --full --json`, adds a SQLite integrity check.
 Both commands run before logging or any daemon connection
-and find the store under `XDG_DATA_HOME`. They report a store with a write-ahead
-log (WAL) or shared-memory sidecar as in use without opening it. They open an
-idle store in immutable mode, check its recorded Spending Tracker schema, and
-on Linux and macOS check permissions. Neither command changes files or offers
-fixes.
+and find the store under `XDG_DATA_HOME`. They read it only while nobody has it in
+use, which they ask the operating system before and after: otherwise they report
+`store.in_use`, or `store.not_checked` if it can't be read without changing a file.
+A write-ahead log (WAL) that a stopped module left behind is read with the store.
+They check the recorded Spending Tracker schema, and on Linux and macOS the
+permissions. Neither command changes files or offers fixes.
 
 `ck-astrocyte doctor manifest` prints the embedded log-template manifest
 without opening the store.

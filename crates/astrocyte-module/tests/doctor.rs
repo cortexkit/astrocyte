@@ -13,7 +13,7 @@ use astrocyte_core::store::MIGRATIONS;
 use common::{ckdev_binary, entries_under, output_within_guard};
 use cortexkit_doctor::{CheckOutput, EvidenceValue, Finding, FixClass, PathCategory, Severity};
 use cortexkit_doctor_conformance::{Adapter, Outcome};
-use rusqlite::{ffi, Connection};
+use rusqlite::{config::DbConfig, ffi, Connection};
 
 struct Homes {
     _root: tempfile::TempDir,
@@ -137,31 +137,76 @@ fn doctor_missing_store() {
     assert!(entries_under(&homes.config).is_empty());
 }
 
-fn in_use(suffix: &str) {
+/// The connection stands in for a running Spending Tracker. The store would be
+/// too new, but nothing is said about a store that may change at any moment.
+#[test]
+fn doctor_store_in_use_is_not_checked() {
+    let homes = Homes::new();
+    let running = idle_store(&homes.store(), build_version() + 1);
+    for full in [false, true] {
+        expect_one(&homes.check(full), "store.in_use", Severity::Info);
+    }
+    drop(running);
+    expect_one(
+        &homes.check(false),
+        "store.newer_than_program",
+        Severity::Error,
+    );
+}
+
+/// A program that was ended by force leaves its newest changes in the `-wal` file.
+/// They belong to the store, and reading them must not change a file.
+#[test]
+fn doctor_reads_the_log_that_a_stopped_module_left() {
     let homes = Homes::new();
     let path = homes.store();
-    // Neither check may open the store, even though it would be unreadable.
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, "not SQLite").unwrap();
-    fs::write(path.with_file_name(format!("store.db{suffix}")), []).unwrap();
+    drop(idle_store(&path, build_version()));
+    fs::write(path.with_file_name("astrocyte.lease"), "").unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    conn.execute(
+        "UPDATE cortexkit_schema_version SET version=version+1 WHERE namespace='astrocyte'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let log = path.with_file_name("store.db-wal");
+    assert!(fs::metadata(log).unwrap().len() > 0);
+
+    let before = snapshot(&homes.data);
     for full in [false, true] {
         let findings = homes.check(full);
-        assert_path(
-            expect_one(&findings, "store.in_use", Severity::Info),
-            "path",
-            &path,
-        );
+        expect_one(&findings, "store.newer_than_program", Severity::Error);
+        assert!(snapshot(&homes.data) == before, "the check changed a file");
     }
 }
 
+/// People move this folder to a larger disk and leave a link in its place.
+#[cfg(unix)]
 #[test]
-fn doctor_in_use_with_wal_only() {
-    in_use("-wal");
+fn doctor_checks_a_store_whose_folder_was_moved() {
+    let homes = Homes::new();
+    let moved = homes.config.join("astrocyte");
+    drop(idle_store(&moved.join("store.db"), build_version() + 1));
+    let folder = homes.store().parent().unwrap().to_path_buf();
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(moved, folder).unwrap();
+    expect_one(
+        &homes.check(false),
+        "store.newer_than_program",
+        Severity::Error,
+    );
 }
 
 #[test]
-fn doctor_in_use_with_shm_only() {
-    in_use("-shm");
+fn doctor_store_that_is_a_folder_can_not_be_opened() {
+    let homes = Homes::new();
+    let path = homes.store();
+    fs::create_dir_all(&path).unwrap();
+    let findings = homes.check(false);
+    let finding = expect_one(&findings, "store.unreadable", Severity::Error);
+    assert_path(finding, "path", &path);
 }
 
 #[test]
@@ -186,7 +231,7 @@ fn doctor_unreadable_store_without_namespace_row() {
 
 #[cfg(unix)]
 #[test]
-fn doctor_does_not_open_a_store_linked_outside_data_home() {
+fn doctor_does_not_open_a_store_file_linked_to_another_folder() {
     let homes = Homes::new();
     let outside = homes.config.join("outside.db");
     drop(idle_store(&outside, build_version() + 1));
@@ -194,9 +239,7 @@ fn doctor_does_not_open_a_store_linked_outside_data_home() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(outside, &path).unwrap();
 
-    let findings = homes.check(false);
-    let finding = expect_one(&findings, "store.unreadable", Severity::Error);
-    assert_path(finding, "path", &path);
+    expect_one(&homes.check(false), "store.not_checked", Severity::Info);
 }
 
 #[test]

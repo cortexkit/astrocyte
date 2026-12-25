@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cortexkit_windows_program_info::{embed, module_name, Program};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +34,14 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", lock_path.display());
     println!("cargo:rerun-if-changed=build.rs");
+
+    // Windows shows the name and icon inside a program's file, for example in Task
+    // Manager. On other systems this does nothing.
+    embed(&Program {
+        file: "ck-astrocyte",
+        description: module_name("astrocyte"),
+        version: env!("CARGO_PKG_VERSION"),
+    });
 
     println!(
         "cargo:rustc-env=CK_ASTROCYTE_BUILD_GIT_SHA={}",

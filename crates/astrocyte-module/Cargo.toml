@@ -33,6 +33,7 @@ name = "ck-astrocyte"
 path = "src/main.rs"
 
 [build-dependencies]
+cortexkit-windows-program-info = { workspace = true }
 sha2 = { workspace = true }
 
 [dependencies]
@@ -90,6 +91,8 @@ libc = "0.2"
 signal-hook = { version = "0.4", default-features = false }
 
 [dev-dependencies]
+# For the test of the Windows program, and for the one that compiles build.rs.
+cortexkit-windows-program-info = { workspace = true }
 cortexkit-doctor-conformance = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 cortexkit-role-media = { workspace = true, features = ["test-vectors"] }
