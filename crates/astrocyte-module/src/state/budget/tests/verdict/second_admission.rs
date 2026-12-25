@@ -132,8 +132,9 @@ fn budget_second_admission_without_a_hold_leaves_the_first_hold_alone() {
 }
 
 /// What Model Runner recorded of three such runs: its questions to `budget.verdict`
-/// with the replies, and the usage facts. The holds that routing places before are
-/// in no file, so the test places them as routing does.
+/// with the replies, and the usage facts. The holds that routing places are in no
+/// file, so the test places them as routing does, before the question whose number is
+/// given.
 #[test]
 fn budget_second_admission_recorded_runs_keep_one_hold_each() {
     const AT: i64 = 1_800_000_000_000;
@@ -142,7 +143,7 @@ fn budget_second_admission_recorded_runs_keep_one_hold_each() {
     const SECOND: &str = "example-run:00000000000000a1";
     assert_checksums(
         SAMPLES,
-        "1326a7d7139560d82ca4778d44156a2abc9ae37c7f99a1e84019794a27f97aae",
+        "70db0dedbc2766fb632ab01e4d54f13258bbe28283d561eed9292d480ce75395",
     );
     let lines = |name: String| -> Vec<Value> {
         std::fs::read_to_string(sample_dir(SAMPLES).join(name))
@@ -151,30 +152,56 @@ fn budget_second_admission_recorded_runs_keep_one_hold_each() {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     };
-    for (scenario, placed, calls) in [
-        ("asked-again", vec![FIRST, SECOND], 3),
-        ("moved", vec![SECOND], 2),
-        ("conflict", vec![FIRST, SECOND], 1),
+    const OTHER_KEY: &str = "apikey:example-paid-a";
+    const LIMITED_KEY: &str = "apikey:example-paid-b";
+    let place = |state: &SharedState, id: &str, key: &str| {
+        let mut params = request(id, 1);
+        params["credential_id"] = json!(key);
+        hold(&verdict(state, params, AT)).to_owned()
+    };
+    for (scenario, limited, placed, calls) in [
+        (
+            "asked-again",
+            json!({"overall":{"day_usd":100}}),
+            vec![(0, FIRST), (0, SECOND)],
+            3,
+        ),
+        // Its first key has no limit, so routing places the only hold at the move.
+        (
+            "moved",
+            json!({"sign_in":{LIMITED_KEY:{"day_usd":100}}}),
+            vec![(1, SECOND)],
+            3,
+        ),
+        (
+            "conflict",
+            json!({"overall":{"day_usd":100}}),
+            vec![(0, FIRST), (0, SECOND)],
+            1,
+        ),
     ] {
         let state = test_state();
-        limits(&state, json!({"overall":{"day_usd":100}}));
+        limits(&state, limited);
         state.reconcile_budget_at(AT, zone("UTC"));
-        let holds: Vec<String> = placed
-            .iter()
-            .map(|id| hold(&verdict(&state, request(id, 1), AT)).to_owned())
-            .collect();
-        let real = |sample: &Value| {
-            let number = sample.as_str().unwrap().strip_prefix("example-hold-");
-            &holds[number.unwrap().parse::<usize>().unwrap() - 1]
-        };
-        for line in lines(format!("{scenario}.spending.jsonl")) {
+        let mut holds = Vec::new();
+        for (number, line) in lines(format!("{scenario}.spending.jsonl"))
+            .into_iter()
+            .enumerate()
+        {
+            for (_, id) in placed.iter().filter(|(before, _)| *before == number) {
+                holds.push(place(&state, id, LIMITED_KEY));
+            }
+            let real = |sample: &Value| {
+                let number = sample.as_str().unwrap().strip_prefix("example-hold-");
+                &holds[number.unwrap().parse::<usize>().unwrap() - 1]
+            };
             let method = line["request"]["method"].as_str().unwrap();
             let mut params = line["request"]["params"].clone();
             if let Some(id) = params.get_mut("hold_id") {
                 *id = json!(real(id));
             }
             let finds_its_hold = method == OP_VERDICT && params.get("hold_id").is_none();
-            let before = reserved(&state, AT);
+            let before = reserved(&state, SECOND);
             let mut reply = dispatch_with_clock(&state, method, params, || AT).unwrap();
             let mut expected = line["reply"]["result"].clone();
             if let Some(id) = expected.get_mut("hold_id") {
@@ -186,9 +213,20 @@ fn budget_second_admission_recorded_runs_keep_one_hold_each() {
             }
             assert_eq!(reply, expected, "{scenario}: {line}");
             if finds_its_hold {
-                assert_eq!(reserved(&state, AT), before, "{scenario}: {line}");
+                assert_eq!(reserved(&state, SECOND), before, "{scenario}: {line}");
             }
         }
+        // A run that ends right after the move still asks for its hold with the first
+        // key. The admission alone decides which hold it is.
+        let mut last = request(SECOND, 0);
+        last["credential_id"] = json!(OTHER_KEY);
+        let before = reserved(&state, SECOND);
+        assert_eq!(
+            hold(&verdict(&state, last, AT)),
+            holds.last().unwrap(),
+            "{scenario}"
+        );
+        assert_eq!(reserved(&state, SECOND), before, "{scenario}");
         // Afterwards, because the usage often arrives when the hold is already released.
         record(&state, &lines(format!("{scenario}.usage.jsonl")), AT);
         assert_eq!(
@@ -199,8 +237,10 @@ fn budget_second_admission_recorded_runs_keep_one_hold_each() {
     }
 }
 
-fn reserved(state: &SharedState, now: i64) -> Value {
-    let status =
-        dispatch_with_clock(state, crate::ops::OP_LIMITS_STATUS, json!({}), || now).unwrap();
-    status["overall"]["day"]["held_nanos"].clone()
+/// What the hold was granted in all, or `None` without a hold.
+fn reserved(state: &SharedState, id: &str) -> Option<i128> {
+    state.with_budget_ledger(|ledger, _, _| {
+        let hold = ledger.holds.by_request(id)?;
+        Some(hold.reservation(Default::default()).unwrap())
+    })
 }
