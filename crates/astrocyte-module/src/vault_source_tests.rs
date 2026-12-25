@@ -745,7 +745,6 @@ impl Peer {
             access: Access {
                 path,
                 module_id: "astrocyte".into(),
-                nonce: "attested-fixture".into(),
             },
             value,
             requests,
@@ -771,11 +770,7 @@ fn vault_watch_notice_is_applied_on_next_full_tick_without_restart() {
     let peer = Peer::start(false);
     let state = test_state();
     ingest(&state, 10);
-    state.install_quota_bus_access(
-        peer.access.path.clone(),
-        peer.access.module_id.clone(),
-        peer.access.nonce.clone(),
-    );
+    state.install_quota_bus_access(peer.access.path.clone(), peer.access.module_id.clone());
     state.acknowledge_module_hello();
     let mut stage = Stage::new(Arc::new(AtomicBool::new(false)));
     let prices = Prices(vec![("pro_200", 20_000), ("plus", 2_000)]);
@@ -820,11 +815,7 @@ fn vault_watch_notice_is_applied_on_next_full_tick_without_restart() {
 fn regression_vault_failed_watch_reread_retries_on_full_tick() {
     let peer = Peer::start(false);
     let state = test_state();
-    state.install_quota_bus_access(
-        peer.access.path.clone(),
-        peer.access.module_id.clone(),
-        peer.access.nonce.clone(),
-    );
+    state.install_quota_bus_access(peer.access.path.clone(), peer.access.module_id.clone());
     state.acknowledge_module_hello();
     let reader = Reader::start(Arc::new(AtomicBool::new(false)));
     // A tick sends to the reader before it takes the results, so the first
@@ -885,11 +876,7 @@ fn regression_vault_failed_watch_reread_retries_on_full_tick() {
 fn vault_closed_watch_reopens_and_lists_once_before_the_next_full_tick() {
     let peer = Peer::start(false);
     let state = test_state();
-    state.install_quota_bus_access(
-        peer.access.path.clone(),
-        peer.access.module_id.clone(),
-        peer.access.nonce.clone(),
-    );
+    state.install_quota_bus_access(peer.access.path.clone(), peer.access.module_id.clone());
     state.acknowledge_module_hello();
     let reader = Reader::start(Arc::new(AtomicBool::new(false)));
     // The only tick in this test: everything after it happens between ticks.
@@ -956,11 +943,7 @@ fn vault_lists_again_and_applies_it_right_after_a_catalog_trust_refresh() {
     state
         .configure_catalog_trust(directory.path(), Arc::new(NoCatalog))
         .unwrap();
-    state.install_quota_bus_access(
-        peer.access.path.clone(),
-        peer.access.module_id.clone(),
-        peer.access.nonce.clone(),
-    );
+    state.install_quota_bus_access(peer.access.path.clone(), peer.access.module_id.clone());
     state.acknowledge_module_hello();
     let mut stage = Stage::new(Arc::new(AtomicBool::new(false)));
     stage.tick(&state, None, 101);
@@ -993,11 +976,7 @@ fn vault_lists_again_and_applies_it_right_after_a_catalog_trust_refresh() {
 fn vault_unknown_watch_method_polls_only_on_full_ticks() {
     let peer = Peer::start(true);
     let state = test_state();
-    state.install_quota_bus_access(
-        peer.access.path.clone(),
-        peer.access.module_id.clone(),
-        peer.access.nonce.clone(),
-    );
+    state.install_quota_bus_access(peer.access.path.clone(), peer.access.module_id.clone());
     state.acknowledge_module_hello();
     let reader = Reader::start(Arc::new(AtomicBool::new(false)));
     let wait_for_list = |mut snapshots: Vec<Snapshot>, what| {

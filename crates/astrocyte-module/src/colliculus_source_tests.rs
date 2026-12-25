@@ -1817,11 +1817,7 @@ fn media_exclusion_key_is_known_and_default_on() {
 fn media_attestation_requires_launch_identity_without_connection_file_fallback() {
     let state = test_state();
     let peer = Peer::start(fixed_page(vec![vendor_entry(1)]));
-    state.install_quota_bus_access(
-        peer.path.clone(),
-        "astrocyte".into(),
-        "fixture-handoff".into(),
-    );
+    state.install_quota_bus_access(peer.path.clone(), "astrocyte".into());
     let source = ColliculusSource::new();
     tick(&state, &source);
     state.acknowledge_module_hello();
@@ -1875,11 +1871,7 @@ fn media_sdk_uses_attested_launch_identity() {
     subc_os::launch_nonce().unwrap();
     let peer = Peer::start(fixed_page(vec![vendor_entry(1)]));
     let state = test_state();
-    state.install_quota_bus_access(
-        peer.path.clone(),
-        "astrocyte".into(),
-        "fixture-handoff".into(),
-    );
+    state.install_quota_bus_access(peer.path.clone(), "astrocyte".into());
     let source = ColliculusSource::new();
     tick(&state, &source);
     assert!(

@@ -61,8 +61,20 @@ fn seed_event(data_home: &Path, event_at: i64) -> Connection {
     Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
 }
 
+/// Older daemons hand over a launch nonce beside the registration channel.
 #[tokio::test]
 async fn supervised_startup_prices_with_only_the_supervisor_connection_file() {
+    prices_through_other_modules(Some(NONCE)).await;
+}
+
+/// A module without the nonce registers and reports healthy even if it can't reach
+/// any other module, so only a priced call shows that it can.
+#[tokio::test]
+async fn supervised_startup_prices_with_only_a_registration_channel() {
+    prices_through_other_modules(None).await;
+}
+
+async fn prices_through_other_modules(nonce: Option<&str>) {
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path();
     let path = home.join("moved-daemon-location.json");
@@ -103,7 +115,7 @@ async fn supervised_startup_prices_with_only_the_supervisor_connection_file() {
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("SUBC_MODULE_ID", "astrocyte")
-            .env("SUBC_LAUNCH_NONCE", NONCE)
+            .envs(nonce.map(|nonce| ("SUBC_LAUNCH_NONCE", nonce)))
             .env(REGISTRATION_FD_ENV, format!("0:{inode}"))
             .env(DAEMON_PID_ENV, std::process::id().to_string())
             .stdin(Stdio::from(file))

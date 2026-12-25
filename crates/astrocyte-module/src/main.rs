@@ -741,19 +741,14 @@ where
     connect().await
 }
 
-/// Stage the process's cached launch identity for attested module consumers.
-///
-/// `subc_os::launch_nonce` reads the nonce once per process and caches it;
-/// `main` takes it before anything else starts, and the serve helper's HELLO
-/// reads the same cached value. The value is never logged.
+/// Let the module open its own connections to other modules, if the daemon launched it.
 fn install_quota_bus_access(state: &SharedState, config: &ModuleConfig) -> Result<(), ModuleError> {
-    let launch_nonce = subc_os::launch_nonce()
-        .map_err(|error| ModuleError::Message(format!("launch nonce: {error}")))?;
-    if let Some(nonce) = launch_nonce {
+    if astrocyte_module::peer_exchange::launched_by_daemon()
+        .map_err(|error| ModuleError::Message(format!("launch nonce: {error}")))?
+    {
         state.install_quota_bus_access(
             config.connection_file_path.clone(),
             config.module_id.clone(),
-            nonce.value().to_string(),
         );
     }
     Ok(())

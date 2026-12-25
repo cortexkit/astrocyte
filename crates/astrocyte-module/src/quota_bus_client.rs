@@ -15,12 +15,11 @@ const SUPERSEDED: &str = "ckbus_credential_superseded";
 const REVOKED: &str = "ckbus_credential_revoked";
 const MAX_RECONNECTS: usize = 18;
 
-/// The nonce is shared with HELLO, never rediscovered or included in diagnostics.
+/// The daemon to connect to, and the module it launched as this process.
 #[derive(Clone)]
 pub(crate) struct Access {
     pub path: PathBuf,
     pub module_id: String,
-    pub nonce: String,
 }
 
 struct Route {

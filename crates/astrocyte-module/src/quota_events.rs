@@ -107,14 +107,10 @@ pub(crate) struct PollTicket {
 }
 
 impl Control {
-    pub fn install_access(&self, path: PathBuf, module_id: String, nonce: String) {
+    pub fn install_access(&self, path: PathBuf, module_id: String) {
         let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
         inner.hello_acked = false;
-        inner.access = Some(Access {
-            path,
-            module_id,
-            nonce,
-        });
+        inner.access = Some(Access { path, module_id });
     }
 
     pub(crate) fn acknowledge_hello(&self) {

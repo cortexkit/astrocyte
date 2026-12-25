@@ -793,14 +793,9 @@ impl SharedState {
             .clone()
     }
 
-    /// Stage the cached launch identity for attested consumers, gated by HELLO_ACK.
-    pub fn install_quota_bus_access(
-        &self,
-        path: std::path::PathBuf,
-        module_id: String,
-        nonce: String,
-    ) {
-        self.0.quota_bus.install_access(path, module_id, nonce);
+    /// Stage the launched module's identity for attested consumers, gated by HELLO_ACK.
+    pub fn install_quota_bus_access(&self, path: std::path::PathBuf, module_id: String) {
+        self.0.quota_bus.install_access(path, module_id);
     }
 
     /// Release attested consumers only after the daemon accepts this module's HELLO.

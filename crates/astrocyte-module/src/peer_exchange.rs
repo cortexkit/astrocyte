@@ -27,10 +27,9 @@ impl PeerAccess {
                 let access = control
                     .access()
                     .ok_or("attested module identity unavailable")?;
-                let nonce = subc_os::launch_nonce().map_err(|_| "launch identity unavailable")?;
-                // The SDK derives its identity from the same process cache as HELLO.
+                // The SDK presents this process's own identity, whatever the caller asks for.
                 if std::env::var(SUBC_MODULE_ID_ENV).ok().as_deref() != Some(&access.module_id)
-                    || nonce.as_ref().map(|nonce| nonce.value()) != Some(&access.nonce)
+                    || !launched_by_daemon().map_err(|_| "launch identity unavailable")?
                 {
                     return Err("attested module identity unavailable");
                 }
@@ -40,6 +39,13 @@ impl PeerAccess {
             Self::Fixture(path) => connect_consumer(path, budget).await,
         }
     }
+}
+
+/// Whether the daemon started this process, and therefore attests the connections that
+/// the process opens itself. Such a process has a registration channel, a launch nonce
+/// or both: some daemons hand over only the channel.
+pub fn launched_by_daemon() -> Result<bool, subc_os::LaunchNonceError> {
+    Ok(subc_os::launch_nonce()?.is_some() || subc_os::registration_channel::supervised())
 }
 
 async fn connect_consumer(path: &Path, budget: Duration) -> Result<SubcConsumer, &'static str> {

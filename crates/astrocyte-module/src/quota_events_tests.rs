@@ -932,11 +932,7 @@ impl Drop for Peer {
 fn quota_reader_shutdown_cancels_mid_session_and_joins_within_the_drain_guard() {
     let peer = Peer::start(Arc::new(|_| None));
     let state = Arc::new(crate::state::test_state());
-    state.install_quota_bus_access(
-        peer.path.clone(),
-        "astrocyte".into(),
-        "fixture-handoff".into(),
-    );
+    state.install_quota_bus_access(peer.path.clone(), "astrocyte".into());
     state.acknowledge_module_hello();
     let stop = Arc::new(AtomicBool::new(false));
     let reader = Reader::start(
@@ -974,18 +970,13 @@ fn quota_reader_shutdown_cancels_mid_session_and_joins_within_the_drain_guard() 
 #[test]
 fn attested_consumers_wait_for_hello_ack_and_share_the_staged_identity() {
     let state = crate::state::test_state();
-    state.install_quota_bus_access(
-        "unused-daemon.json".into(),
-        "astrocyte".into(),
-        "fixture-handoff".into(),
-    );
+    state.install_quota_bus_access("unused-daemon.json".into(), "astrocyte".into());
     assert!(!state.quota_bus().hello_acked());
     assert!(state.quota_bus().access().is_none());
     state.acknowledge_module_hello();
     assert!(state.quota_bus().hello_acked());
     let access = state.quota_bus().access().unwrap();
     assert_eq!(access.module_id, "astrocyte");
-    assert!(access.nonce == "fixture-handoff");
 }
 
 #[test]
@@ -1002,7 +993,6 @@ fn quota_refused_consumer_identity_keeps_polling_and_does_not_fail_the_module() 
     let access = Access {
         path: peer.path.clone(),
         module_id: "astrocyte".into(),
-        nonce: "fixture-handoff".into(),
     };
     let client = quota_bus_client::Client::new(access);
     let result = runtime().block_on(quota_bus_client::credential(&client, None));
@@ -1294,11 +1284,7 @@ fn quota_real_reader_credentials_attach_and_shutdown_mid_pull() {
     }));
     let (state, _) = seeded();
     let state = Arc::new(state);
-    state.install_quota_bus_access(
-        peer.path.clone(),
-        "astrocyte".into(),
-        "fixture-handoff".into(),
-    );
+    state.install_quota_bus_access(peer.path.clone(), "astrocyte".into());
     state.acknowledge_module_hello();
     let stop = Arc::new(AtomicBool::new(false));
     let reader = Reader::start(
@@ -1372,11 +1358,7 @@ fn assert_runner_delivery(configure_insula: bool) {
         ))
     }));
     let state = Arc::new(crate::state::test_state());
-    state.install_quota_bus_access(
-        peer.path.clone(),
-        "astrocyte".into(),
-        "fixture-handoff".into(),
-    );
+    state.install_quota_bus_access(peer.path.clone(), "astrocyte".into());
     state.acknowledge_module_hello();
     let stop = Arc::new(AtomicBool::new(false));
     let insula =
@@ -1539,7 +1521,7 @@ fn assert_reader_reconnect(refusal: Option<&'static str>) {
             }
         }));
         let state = Arc::new(crate::state::test_state());
-        state.install_quota_bus_access(peer.path.clone(), "astrocyte".into(), "fixture-handoff".into());
+        state.install_quota_bus_access(peer.path.clone(), "astrocyte".into());
         state.acknowledge_module_hello();
         let live = |state: &SharedState| {
             crate::ops::dispatch(state, crate::ops::OP_SPEED_READ, json!({})).unwrap()["live"] == true
