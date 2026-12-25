@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::os::{fd::OwnedFd, unix::fs::MetadataExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -11,7 +10,7 @@ use cortexkit_store::open_sqlite;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
-use subc_os::registration_channel::{DAEMON_PID_ENV, REGISTRATION_FD_ENV};
+use subc_os::registration_channel::DAEMON_PID_ENV;
 use subc_protocol::claim::{
     Claim, ClaimMintReply, ClaimMintRequest, ClaimPresentReply, ClaimPresentRequest, ClaimPurpose,
 };
@@ -19,8 +18,8 @@ use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody
 use subc_transport::auth::authenticate_server;
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, KEY_LEN, SCHEMA_VERSION};
 use subc_transport::{read_frame, write_frame};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 const BUDGET: Duration = Duration::from_secs(20);
@@ -35,6 +34,51 @@ impl Drop for ChildGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Starts the module with one end of its registration channel, as the daemon does, and
+/// returns the daemon's end.
+#[cfg(unix)]
+async fn spawn_registered(command: &mut Command) -> (ChildGuard, tokio::net::UnixStream) {
+    use std::os::{fd::OwnedFd, unix::fs::MetadataExt};
+
+    let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let file = std::fs::File::from(OwnedFd::from(client));
+    let inode = file.metadata().unwrap().ino();
+    command
+        .env(
+            subc_os::registration_channel::REGISTRATION_FD_ENV,
+            format!("0:{inode}"),
+        )
+        .stdin(Stdio::from(file));
+    let child = ChildGuard(command.spawn().unwrap());
+    (child, tokio::net::UnixStream::from_std(server).unwrap())
+}
+
+#[cfg(windows)]
+async fn spawn_registered(
+    command: &mut Command,
+) -> (ChildGuard, tokio::net::windows::named_pipe::NamedPipeServer) {
+    use subc_os::registration_channel::{RegistrationPipe, REGISTRATION_PIPE_ENV};
+
+    let pipe = RegistrationPipe::new().unwrap();
+    command
+        .env(REGISTRATION_PIPE_ENV, pipe.name())
+        .stdin(Stdio::null());
+    // No Windows program starts without these.
+    for name in ["SystemRoot", "SystemDrive", "TEMP", "TMP"] {
+        command.envs(std::env::var_os(name).map(|value| (name, value)));
+    }
+    let child = ChildGuard(command.spawn().unwrap());
+    let pid = child.0.id();
+    let server = tokio::task::spawn_blocking(move || {
+        pipe.accept_tokio_pipe_server(pid, std::time::Instant::now() + BUDGET)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    (child, server)
 }
 
 fn seed_event(data_home: &Path, event_at: i64) -> Connection {
@@ -96,16 +140,10 @@ async fn prices_through_other_modules(nonce: Option<&str>) {
     };
     connection_file::write_atomic(&path, &connection).unwrap();
 
-    let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
-    server.set_nonblocking(true).unwrap();
-    let registration = UnixStream::from_std(server).unwrap();
-    let fd: OwnedFd = client.into();
-    let file = std::fs::File::from(fd);
-    let inode = file.metadata().unwrap().ino();
     // No desired file: both old and new binaries start with intentional-empty
     // config, so the assertion distinguishes actual pricing from config parsing.
     let stderr = home.join("child.stderr");
-    let mut child = ChildGuard(
+    let (mut child, registration) = spawn_registered(
         Command::new(super::ckdev_binary())
             .arg("--subc")
             .arg(&path)
@@ -116,14 +154,11 @@ async fn prices_through_other_modules(nonce: Option<&str>) {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("SUBC_MODULE_ID", "astrocyte")
             .envs(nonce.map(|nonce| ("SUBC_LAUNCH_NONCE", nonce)))
-            .env(REGISTRATION_FD_ENV, format!("0:{inode}"))
             .env(DAEMON_PID_ENV, std::process::id().to_string())
-            .stdin(Stdio::from(file))
             .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap(),
-    );
+            .stderr(std::fs::File::create(&stderr).unwrap()),
+    )
+    .await;
 
     let daemon = serve_daemon(registration, listener, connection, event_at);
     tokio::pin!(daemon);
@@ -166,7 +201,7 @@ async fn prices_through_other_modules(nonce: Option<&str>) {
 }
 
 async fn serve_daemon(
-    mut registration: UnixStream,
+    mut registration: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     listener: TcpListener,
     connection: ConnectionInfo,
     event_at: i64,
@@ -213,7 +248,10 @@ async fn serve_daemon(
     }
 }
 
-async fn serve_claim_mints(mut registration: UnixStream, claims: Claims) {
+async fn serve_claim_mints(
+    mut registration: impl AsyncRead + AsyncWrite + Unpin + Send,
+    claims: Claims,
+) {
     let mut issued = 0_u64;
     while let Some(frame) = read_frame(&mut registration).await.unwrap() {
         if frame.header.ty != FrameType::Request {

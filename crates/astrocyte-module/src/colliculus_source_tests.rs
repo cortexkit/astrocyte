@@ -1813,8 +1813,51 @@ fn media_exclusion_key_is_known_and_default_on() {
     assert_eq!(peer.source().source_key(), SOURCE_KEY);
 }
 
+/// Runs the named test again in a child process with this module's ID and, if given, a
+/// launch nonce. Returns whether this is already the child. The nonce cache is
+/// process-wide, and other tests run beside this one in the same environment.
+fn is_launched_child(test: &str, nonce: Option<&str>) -> bool {
+    const CHILD: &str = "ASTROCYTE_MEDIA_NONCE_TEST";
+    if std::env::var(CHILD).as_deref() == Ok("child") {
+        return true;
+    }
+    subc_os::launch_nonce().unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .arg("--exact")
+        .arg(format!("refresher::colliculus_source::tests::{test}"))
+        .arg("--nocapture")
+        .env(CHILD, "child")
+        .env(SUBC_MODULE_ID_ENV, "astrocyte")
+        .env_remove("SUBC_LAUNCH_NONCE")
+        .env_remove("SUBC_LAUNCH_NONCE_FD")
+        .env_remove("SUBC_REGISTRATION_FD")
+        .env_remove("SUBC_REGISTRATION_PIPE")
+        .envs(nonce.map(|nonce| ("SUBC_LAUNCH_NONCE", nonce)));
+    let output = crate::test_support::output_within(&mut command, "media consumer");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "the child ran no test"
+    );
+    false
+}
+
+/// A program started by hand can inherit the module's ID from its shell. That alone
+/// doesn't make it a module that the daemon launched.
 #[test]
 fn media_attestation_requires_launch_identity_without_connection_file_fallback() {
+    if !is_launched_child(
+        "media_attestation_requires_launch_identity_without_connection_file_fallback",
+        None,
+    ) {
+        return;
+    }
     let state = test_state();
     let peer = Peer::start(fixed_page(vec![vendor_entry(1)]));
     state.install_quota_bus_access(peer.path.clone(), "astrocyte".into());
@@ -1844,28 +1887,10 @@ fn media_attestation_refusal_never_includes_the_launch_nonce() {
 
 #[test]
 fn media_sdk_uses_attested_launch_identity() {
-    // The nonce cache is process-wide. A child gives the real SDK a supervised
-    // launch without changing the environment of concurrently running tests.
-    if std::env::var("ASTROCYTE_MEDIA_NONCE_TEST").as_deref() != Ok("child") {
-        subc_os::launch_nonce().unwrap();
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "refresher::colliculus_source::tests::media_sdk_uses_attested_launch_identity",
-                "--nocapture",
-            ])
-            .env("ASTROCYTE_MEDIA_NONCE_TEST", "child")
-            .env(SUBC_MODULE_ID_ENV, "astrocyte")
-            .env("SUBC_LAUNCH_NONCE", "fixture-handoff")
-            .env_remove("SUBC_LAUNCH_NONCE_FD");
-        let output = crate::test_support::output_within(&mut command, "attested media consumer");
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if !is_launched_child(
+        "media_sdk_uses_attested_launch_identity",
+        Some("fixture-handoff"),
+    ) {
         return;
     }
     subc_os::launch_nonce().unwrap();

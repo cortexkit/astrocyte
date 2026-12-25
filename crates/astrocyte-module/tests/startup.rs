@@ -1,7 +1,6 @@
 //! What the real binary does at startup before it ever reaches the daemon.
 
 mod common;
-#[cfg(unix)]
 #[path = "startup/supervised_peers.rs"]
 mod supervised_peers;
 
