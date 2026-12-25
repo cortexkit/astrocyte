@@ -25,7 +25,8 @@ use super::forked_copies::{log_skipped, OpenCodeCopies};
 use super::full_pass_schedule::{read_clock, FullPassSchedule};
 use super::harness_drain::{self, DrainMode, HarnessSource};
 use super::opencode_source::{
-    resolve_payer_in_tx, CursorHome, DurableIdentity, FileSignature, PageCursor, ReadOptions,
+    resolve_payer_in_tx, tail_mark, CursorHome, DurableIdentity, FileSignature, PageCursor,
+    ReadOptions,
 };
 use super::thalamus_payer_join::{self, WaitQueue, WaitingCall};
 use super::{SetAsideRecord, SourceDrainError};
@@ -1099,7 +1100,7 @@ fn commit(
         return Ok(initial);
     }
     let mut stopped = false;
-    let result = mode.write(state, |tx| {
+    let result = mode.write(state, home.source_key(), |tx| {
         let mut outcome = initial;
         let mut evidence = page
             .into_iter()
@@ -1177,11 +1178,14 @@ fn commit(
         }
         let newly_seen =
             harness_drain::record_set_aside_in_tx(tx, home.source_key(), &evidence, now)?;
+        let mut mark: Option<harness_drain::Mark> = None;
         if let Some(page) = page.filter(|_| record_read) {
             let cursor = cursor.as_ref().filter(|_| resolution.next.is_empty());
-            home.record_read_in_tx(tx, cursor, now)
-                .map_err(|e| e.to_string())?;
-            if cursor.is_some() {
+            if cursor.is_none() {
+                mark = tail_mark(home, now);
+            } else {
+                home.record_read_in_tx(tx, cursor, now)
+                    .map_err(|e| e.to_string())?;
                 home.record_open_row_floor_in_tx(
                     tx,
                     page.open_row_floor,
@@ -1205,10 +1209,24 @@ fn commit(
                 outcome.multiplier_covered_through_ms = Some(cutoff);
             }
             if let Some(key) = home.runtime_key() {
-                record_tail_runtime_in_tx(tx, key, pending, covered).map_err(|e| e.to_string())?;
+                let record = move |tx: &rusqlite::Transaction<'_>| {
+                    record_tail_runtime_in_tx(tx, key, pending, covered)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                };
+                mark = match mark {
+                    Some(read) => Some(Box::new(move |tx| {
+                        read(tx)?;
+                        record(tx)
+                    })),
+                    None => {
+                        record(tx)?;
+                        None
+                    }
+                };
             }
         }
-        Ok(((outcome, newly_seen, resolution), true))
+        Ok(((outcome, newly_seen, resolution), mark))
     });
     match result {
         Ok((outcome, newly_seen, resolution)) => {

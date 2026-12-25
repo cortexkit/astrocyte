@@ -50,6 +50,66 @@ pub(crate) fn listen_to_logs(
     }
 }
 
+/// What a SQLite write-ahead log holds: every frame, and the commit
+/// frames among them, one per committed write transaction and so one per
+/// fsync of the log under `synchronous=FULL`. Read from the file itself
+/// rather than counted by the code under test. Frames are counted while
+/// they carry the header's salt, which is where a log that was restarted
+/// ends.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WalFrames {
+    pub(crate) frames: usize,
+    pub(crate) commits: usize,
+    /// Bytes those frames take in the log, frame headers included.
+    pub(crate) bytes: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn wal_frames(path: &std::path::Path) -> WalFrames {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    if bytes.len() < 32 {
+        return WalFrames::default();
+    }
+    let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let page_size = word(8) as usize;
+    let salt = &bytes[16..24];
+    let mut counted = WalFrames::default();
+    let mut frame = 32;
+    while frame + 24 + page_size <= bytes.len() && &bytes[frame + 8..frame + 16] == salt {
+        counted.frames += 1;
+        counted.bytes += 24 + page_size;
+        // A frame's database size after commit is non-zero only on the
+        // last frame of a transaction.
+        if word(frame + 4) != 0 {
+            counted.commits += 1;
+        }
+        frame += 24 + page_size;
+    }
+    counted
+}
+
+#[cfg(test)]
+pub(crate) fn wal_commit_frames(path: &std::path::Path) -> usize {
+    wal_frames(path).commits
+}
+
+/// A state over a real store, with the path of its write-ahead log. No checkpoint
+/// restarts the log, so its commit frames can be counted.
+#[cfg(test)]
+pub(crate) fn state_with_counted_log(
+    directory: &tempfile::TempDir,
+) -> (crate::state::SharedState, std::path::PathBuf) {
+    let state = leased_test_state(directory);
+    state
+        .with_conn(|conn| {
+            conn.pragma_update(None, "wal_autocheckpoint", 0)
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    (state, directory.path().join("ledger.db-wal"))
+}
+
 /// The lines [`listen_to_problems`] has collected so far.
 #[cfg(test)]
 pub(crate) type ProblemLines = std::sync::Arc<std::sync::Mutex<Vec<String>>>;

@@ -3699,7 +3699,7 @@ mod tests {
     }
 
     /// Record the fixture batch by batch. With `feed`, bring the step feed up
-    /// to date after every batch, as the writer does after each commit, with
+    /// to date after every batch, as the writer does in each transaction, with
     /// the ledger walks when `feed` is `Some(true)`.
     fn record_fixture(conn: &mut Connection, feed: Option<bool>) {
         let mut rng = Lcg(0x5eed);
@@ -4033,8 +4033,7 @@ mod tests {
     }
 
     /// VM steps of the cache reads for one new step of a session like
-    /// [`cache_free_history`]'s: publishing it to the step feed after its
-    /// commit, serving its newest ten steps, and the sessions report.
+    /// [`cache_free_history`]'s: adding it to the step feed, serving its newest ten steps, and the sessions report.
     fn new_step_cost(history: u64) -> [u64; 3] {
         let mut conn = cache_free_history(history);
         let new = step(

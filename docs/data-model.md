@@ -54,7 +54,7 @@ of one.
 | `cache_step_sequence` | Each row maps a ledger event to a durable cache cursor. | insert |
 | `cache_read_session` | Each row names a producer's session with a dated cache-read step and records the cursor of its first positive read. | derived; a measurement trigger inserts it and lowers the cursor |
 | `cache_read_step` | Each row locates one dated step of a session that carries a plain cache-read measurement, zero reads included. | derived; a measurement trigger inserts it |
-| `step_feed` | Each row is one emission of a served cache step for `usage.steps.read`; the newest row for a harness and step wins. | insert; rows older than 24 hours are deleted |
+| `step_feed` | Each row is one emission of a served cache step for `usage.steps.read`; the newest row for a harness and step wins. | insert; rows older than 24 hours are deleted, once a minute |
 | `step_feed_state` | The row records the cache cursor the feed has caught up to and the newest feed cursor retention deleted. | one row |
 | `step_evidence` | Each row retains a step's runner identity, provider and model, first feed cursor, indexed live ordering and cache witnesses, and the optional runner-event facts used to explain prompt-cache rewrites (facts that only the runner's live event carries) under `(harness, step_ref)`. | upsert; bounded 30-day retention |
 | `step_digest` | Each row interns one distinct tool or system digest used by retained evidence. | insert; delete after its last reference expires or changes |
@@ -77,7 +77,7 @@ of one.
 | `match_attempt` | Each row records a statement-line match attempt and the amounts captured for that attempt. | insert only |
 | `statement_import` | Each row records CSV import provenance and its content digest for idempotency. | insert only |
 | `desired_config` | The row records the committed desired-configuration generation. | one row |
-| `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and pending disclosure. OpenCode stores the device and inode (volume serial and file index on Windows) in `file_identity` on full-pass commits. | upsert |
+| `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and pending disclosure. A full tick writes the rows of all sources that had nothing new in one transaction. OpenCode stores the device and inode (volume serial and file index on Windows) in `file_identity` on full-pass commits. | upsert |
 | `media_feed_cursor` | The row records colliculus's committed unsigned feed sequence, last seen feed id, skipped-local count and `pending_ack` flag for an identified feed. | upsert with each page or feed reset; clear the flag after acknowledgment |
 | `thalamus_payer_cursor` | The row records the payer store incarnation, committed sequence and the separate progress of the run-link backfill. | upsert with each mirror page |
 | `thalamus_payer_session` | Each row preserves the declared owner of a THALAMUS session. | insert once per harness and session |
@@ -89,7 +89,7 @@ of one.
 | `set_aside_record` | Each row records an unreadable producer record by source and locator, including its reason and observation times. | upsert |
 | `declared_store_cursor` | Each row records the durable read position of one store that another module declared, per source and on-disk layout. In either cursor table, when only the device or volume component of `file_identity` changes, OpenCode keeps its position only if the cursor's message still exists and any saved message IDs for the oldest row to recheck and last row covered by a sweep still match at their saved rowids. | upsert; deleted when the store is no longer declared |
 | `read_watermark` | Each row records a reader source's read watermark, the time before which everything in its declared stores is recorded. | upsert that only moves forward |
-| `capacity_runtime` | The row records whether the capacity axis is disabled, configured but unavailable, or active. | upsert |
+| `capacity_runtime` | The row records whether the capacity axis is disabled, configured but unavailable, or active. Quota events that bring no new reading move its times at most once in 30 seconds. | upsert |
 | `capacity_window` | Each row records a provider account's latest QTA quota window. | upsert |
 | `capacity_observation` | Each row records the latest capacity observation for an identity. | upsert |
 | `capacity_provider_reading` | Each row records the latest capacity reading for a provider without account attribution. | upsert |
@@ -398,21 +398,26 @@ added to `usage_event`, `measurement` or `priced_charge`. Tests:
 `a_session_without_cache_reads_costs_the_same_whatever_its_history`,
 `a_model_runner_page_costs_the_same_whatever_the_chats_length`.
 
-`step_feed` (schema 29) is the live step feed. After each commit, astrocyte
-recomputes the served rows of each session that gained or changed steps and
-appends the rows whose served fields differ from the newest row stored for
-the same `(harness, step_ref)`, in a transaction of its own. `feed_cursor` is
+`step_feed` (schema 29) is the live step feed. In the transaction that
+records steps, astrocyte recomputes the served rows of each session that gained
+or changed steps and appends the rows whose served fields differ from the newest
+row stored for the same `(harness, step_ref)`. A transaction of its own would
+cost as much as the ledger's, however little is in it. `feed_cursor` is
 an `AUTOINCREMENT` key, so cursors grow in commit order, survive restarts and
 are never reused. `row_json` is the row without its cursor and event-only
 evidence; reads join the retained evidence and newest stored cause.
 `step_feed_no_update` refuses updates; rows committed more than 24 hours ago
-are deleted, at most 1,000 per append. `step_feed_state` holds the cache
-cursor the feed has caught up to, so a crash between a commit and its feed
-append is caught up on the next commit, and `pruned_through`, the newest
-deleted feed cursor, below which a read is refused `cursor_expired`.
+are deleted, at most 1,000 at a time, by the first commit after a minute has
+passed since the last deletion, or by the next one if the batch was full. Reads
+and verdicts skip expired rows that are not deleted yet. `step_feed_state` holds
+the cache cursor the feed has caught up to and `pruned_through`, the newest
+deleted feed cursor. A read from below the newest expired cursor is refused
+`cursor_expired`. The append runs in a savepoint: if it fails, the steps still
+commit, the cache cursor stays where it was, and the next commit catches up.
+A transaction without a new step or a late detail leaves the row as it is.
 Migration 29 starts the feed at the store's current cache cursor, so an
-upgraded store does not replay its history. The first commit after a start
-appends the last day's Antigravity steps that have no row yet.
+upgraded store does not replay its history. The first commit after a start and
+the registration with the daemon appends the last day's Antigravity steps that have no row yet.
 Migration 32 adds the `(harness, session, feed_cursor)` index so filtered live
 reads seek directly to a session's rows rather than scanning the feed.
 
@@ -420,7 +425,7 @@ Migration 51 adds `step_evidence`, `step_digest` and `step_cause` without a
 backfill. Step events are not replayed, so their facts must survive the feed's
 one-day window and a durable row replacing a runner hint. Evidence expires
 30 days from when the step first reached the feed, even if the event evidence
-arrives after a file-only row. Each append considers only the oldest
+arrives after a file-only row. The feed's prune also considers the oldest
 1,000 evidence keys and deletes expired rows in that batch, never scanning
 all retained evidence to discover that nothing expired. Indexed delete/update
 triggers reclaim only the old row's tool/system digest keys when their last

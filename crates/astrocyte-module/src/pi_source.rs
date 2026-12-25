@@ -1492,7 +1492,7 @@ fn record_calls_of_pass(
     payer_wait: &super::thalamus_payer_join::WaitQueue,
 ) -> Result<super::thalamus_payer_join::WaitQueue, SourceDrainError> {
     use crate::refresher::harness_drain::{
-        mark_progress_in_tx, record_events_in_tx, record_set_aside_in_tx, RecordTally,
+        progress_mark, record_events_in_tx, record_set_aside_in_tx, RecordTally,
     };
     let mut stopped = false;
     let mode = if update_runtime {
@@ -1502,7 +1502,7 @@ fn record_calls_of_pass(
     };
     let await_session_snapshot = source_key == super::pi_thalamus_source::SOURCE_KEY
         && super::thalamus_payer_join::snapshot_wait_enabled(state);
-    let committed = mode.write(state, |tx| {
+    let committed = mode.write(state, source_key, |tx| {
         if stop_requested() {
             stopped = true;
             return Err("Pi ingest stopped".into());
@@ -1588,16 +1588,14 @@ fn record_calls_of_pass(
             &conflicts,
             recorded_at_ms,
         )?);
-        if update_runtime {
-            mark_progress_in_tx(tx, source_key, "Pi", recorded_at_ms, coverage)?;
-            if !payer.next.is_empty() {
-                tx.execute(
-                    "UPDATE source_runtime SET pending_unknown=1 WHERE source_key=?1",
-                    [source_key],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-        }
+        let mark = update_runtime.then(|| {
+            // A call that waits for its payer isn't recorded yet.
+            let coverage = match coverage {
+                Coverage::Complete if !payer.next.is_empty() => Coverage::MoreToRead,
+                coverage => coverage,
+            };
+            progress_mark(source_key, "Pi", recorded_at_ms, coverage)
+        });
         Ok((
             (
                 dispositions,
@@ -1607,7 +1605,7 @@ fn record_calls_of_pass(
                 conflicting_copies,
                 fork_copies,
             ),
-            true,
+            mark,
         ))
     });
     let (dispositions, newly_seen, payer, copied, conflicting_copies, fork_copies) = match committed

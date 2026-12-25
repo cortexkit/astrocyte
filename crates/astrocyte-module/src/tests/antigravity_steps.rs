@@ -700,7 +700,7 @@ fn a_late_antigravity_request_revises_the_verdict_after_it() {
 }
 
 /// Calls an older version recorded were never offered to the feed. After the
-/// restart into this one, the first commit appends those of the last day, once.
+/// restart into this one, the first commit after registration appends those of the last day, once.
 /// The history also serves the older ones.
 #[test]
 fn antigravity_calls_recorded_before_they_were_served_reach_the_feed_once() {
@@ -726,15 +726,20 @@ fn antigravity_calls_recorded_before_they_were_served_reach_the_feed_once() {
                 .map_err(|error| error.to_string())
         })
         .unwrap();
-    let restart = |chat: &mut Chat| {
+    let restart = |chat: &mut Chat, kept: usize| {
         // One process holds the ledger at a time, so close it before reopening.
         chat.state = test_state();
         chat.state = leased_test_state(&ledger);
         chat.source = ThalamusPayerSource::from_data_home(chat.home.path().to_path_buf());
         chat.state.rebuild_recent_steps();
+        // Before registration no commit looks for them, so that registering
+        // never waits for a long history.
+        chat.drain();
+        assert_eq!(chat.feed(json!({}))["rows"].as_array().unwrap().len(), kept);
+        chat.state.acknowledge_module_hello();
         chat.drain();
     };
-    restart(&mut chat);
+    restart(&mut chat, 0);
     assert_eq!(
         column(&chat.steps(), "steps", "step_ref"),
         ["ag-old", "ag-1", "ag-2"]
@@ -747,6 +752,6 @@ fn antigravity_calls_recorded_before_they_were_served_reach_the_feed_once() {
         "judged against the older step too"
     );
 
-    restart(&mut chat);
+    restart(&mut chat, 2);
     assert_eq!(chat.feed(json!({})), feed, "nothing is appended again");
 }

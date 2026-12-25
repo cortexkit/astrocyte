@@ -89,20 +89,26 @@ pub(crate) fn save(
 }
 
 /// Expand interned evidence at the read boundary, so replacements keep the facts
-/// without copying them into every immutable feed emission.
+/// without copying them into every immutable feed emission. Evidence that expired
+/// before `now_ms` counts as absent, whether or not a prune has reached it.
 pub(crate) fn hydrate(
     conn: &Connection,
     row: &mut Map<String, Value>,
+    now_ms: i64,
 ) -> rusqlite::Result<Option<String>> {
     let stored = conn
         .prepare_cached(
             "SELECT e.runner,e.facts_json,t.value,s.value FROM step_evidence e
          LEFT JOIN step_digest t ON t.digest_key=e.tools_key
          LEFT JOIN step_digest s ON s.digest_key=e.system_key
-         WHERE e.harness=?1 AND e.step_ref=?2",
+         WHERE e.harness=?1 AND e.step_ref=?2 AND e.recorded_at_ms>=?3",
         )?
         .query_row(
-            params![row["harness"].as_str(), row["step_ref"].as_str()],
+            params![
+                row["harness"].as_str(),
+                row["step_ref"].as_str(),
+                now_ms.saturating_sub(EVIDENCE_WINDOW_MS)
+            ],
             |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
@@ -205,8 +211,9 @@ fn compared(
     conn: &Connection,
     mut row: Map<String, Value>,
     first_cursor: i64,
+    now_ms: i64,
 ) -> rusqlite::Result<ComparedRow> {
-    let runner = hydrate(conn, &mut row)?;
+    let runner = hydrate(conn, &mut row, now_ms)?;
     row.insert("cursor".into(), Value::from("0"));
     let row: StepRow = serde_json::from_value(Value::Object(row)).map_err(json_error)?;
     let order_ms = row.started_at_ms.unwrap_or(row.occurred_at_ms);
@@ -261,10 +268,14 @@ const PREVIOUS_EVIDENCE_SQL: &str = "SELECT e.step_ref,e.session,e.facts_json,e.
       AND e.latest_feed_cursor IS NULL AND e.recorded_at_ms>=?7
       AND (e.order_ms,e.first_feed_cursor)<(?5,?6)
     ORDER BY e.order_ms DESC,e.first_feed_cursor DESC LIMIT 1";
+// A successor whose feed row expired gets no correction: that would serve it for
+// another day. The predecessor needs no such limit, since an expired feed row
+// and the evidence that outlives it lead to the same cause.
 const NEXT_SQL: &str = "SELECT f.row_json,e.first_feed_cursor FROM step_evidence e
     JOIN step_feed f ON f.feed_cursor=e.latest_feed_cursor
     WHERE e.harness=?1 AND e.session=?2 AND e.runner IS ?3 AND e.step_ref<>?4
       AND e.latest_feed_cursor IS NOT NULL AND (e.order_ms,e.first_feed_cursor)>(?5,?6)
+      AND f.committed_at_ms>=?7
     ORDER BY e.order_ms,e.first_feed_cursor LIMIT 1";
 
 fn neighbour(
@@ -274,20 +285,26 @@ fn neighbour(
     session: &str,
     excluded: &str,
     position: &Position,
+    now_ms: i64,
 ) -> rusqlite::Result<Option<ComparedRow>> {
-    let stored = conn
-        .prepare_cached(sql)?
-        .query_row(
-            params![
-                harness,
-                session,
-                position.runner,
-                excluded,
-                sql_integer(position.order.0)?,
-                position.order.1
-            ],
-            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
-        )
+    let mut statement = conn.prepare_cached(sql)?;
+    let order_ms = sql_integer(position.order.0)?;
+    let window_start = now_ms.saturating_sub(crate::step_feed::FEED_WINDOW_MS);
+    let mut values: Vec<&dyn rusqlite::ToSql> = vec![
+        &harness,
+        &session,
+        &position.runner,
+        &excluded,
+        &order_ms,
+        &position.order.1,
+    ];
+    if sql == NEXT_SQL {
+        values.push(&window_start);
+    }
+    let stored = statement
+        .query_row(values.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?))
+        })
         .optional()?;
     stored
         .map(|(json, cursor)| {
@@ -295,6 +312,7 @@ fn neighbour(
                 conn,
                 serde_json::from_str(&json).map_err(json_error)?,
                 cursor,
+                now_ms,
             )
         })
         .transpose()
@@ -416,7 +434,15 @@ fn previous(
     excluded: &str,
     position: &Position,
 ) -> rusqlite::Result<Option<ComparedRow>> {
-    let feed = neighbour(conn, PREVIOUS_SQL, harness, session, excluded, position)?;
+    let feed = neighbour(
+        conn,
+        PREVIOUS_SQL,
+        harness,
+        session,
+        excluded,
+        position,
+        now_ms,
+    )?;
     let evidence = previous_evidence(conn, now_ms, harness, session, excluded, position)?;
     Ok(feed.into_iter().chain(evidence).max_by_key(order))
 }
@@ -487,7 +513,7 @@ pub(crate) fn compute(
         "SELECT COALESCE((SELECT first_feed_cursor FROM step_evidence WHERE harness=?1 AND step_ref=?2),
             (SELECT MIN(feed_cursor) FROM step_feed WHERE harness=?1 AND step_ref=?2),
             (SELECT COALESCE(MAX(feed_cursor),0)+1 FROM step_feed))", params![harness, step_ref], |row| row.get(0))?;
-    let current = compared(conn, body.clone(), first_cursor)?;
+    let current = compared(conn, body.clone(), first_cursor, now_ms)?;
     // Preserve the tie-break through replacements. File-only placeholders also
     // need ordering keys, without inventing any runner-event facts.
     execute_cached(
@@ -511,7 +537,10 @@ pub(crate) fn compute(
     let mut corrections = Vec::new();
     let mut visited = Vec::new();
     for position in positions {
-        let Some(next) = neighbour(conn, NEXT_SQL, harness, session, step_ref, &position)? else {
+        let Some(next) = neighbour(
+            conn, NEXT_SQL, harness, session, step_ref, &position, now_ms,
+        )?
+        else {
             continue;
         };
         let identity = (next.row.harness.clone(), next.row.step_ref.clone());
@@ -562,18 +591,21 @@ pub(crate) fn compute(
 const PRUNE_SQL: &str = "SELECT MAX(evidence_key) FROM (SELECT evidence_key,recorded_at_ms
     FROM step_evidence ORDER BY evidence_key LIMIT ?2) WHERE recorded_at_ms<?1";
 
-pub(crate) fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<()> {
+/// Delete the expired rows among the oldest `PRUNE_BATCH`. Returns whether the
+/// whole batch had expired.
+pub(crate) fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<bool> {
     let cutoff = now_ms.saturating_sub(EVIDENCE_WINDOW_MS);
     let last: Option<i64> = conn
         .prepare_cached(PRUNE_SQL)?
         .query_row(params![cutoff, PRUNE_BATCH], |row| row.get(0))?;
-    if let Some(last) = last {
-        conn.execute(
-            "DELETE FROM step_evidence WHERE evidence_key<=?1 AND recorded_at_ms<?2",
-            params![last, cutoff],
-        )?;
-    }
-    Ok(())
+    let Some(last) = last else {
+        return Ok(false);
+    };
+    let deleted = conn.execute(
+        "DELETE FROM step_evidence WHERE evidence_key<=?1 AND recorded_at_ms<?2",
+        params![last, cutoff],
+    )?;
+    Ok(i64::try_from(deleted) == Ok(PRUNE_BATCH))
 }
 
 #[cfg(test)]
@@ -615,7 +647,7 @@ mod tests {
             (NEXT_SQL, "step_evidence_neighbours"),
         ] {
             for runner in [None, Some("broca")] {
-                let values: Vec<&dyn rusqlite::ToSql> = if sql == PREVIOUS_EVIDENCE_SQL {
+                let values: Vec<&dyn rusqlite::ToSql> = if sql != PREVIOUS_SQL {
                     vec![&"pi", &"session", &runner, &"excluded", &100, &1, &0]
                 } else {
                     vec![&"pi", &"session", &runner, &"excluded", &100, &1]
@@ -789,14 +821,14 @@ mod tests {
                     params![index.to_string(), if index < 3 { 1 } else { EVIDENCE_WINDOW_MS }]).unwrap();
             }
             let counter = crate::store::VmCounter::start(&conn);
-            crate::step_feed::append_changes(&conn, EVIDENCE_WINDOW_MS + 2, &[]).unwrap();
+            crate::step_feed::prune_expired(&conn, EVIDENCE_WINDOW_MS + 2).unwrap();
             let expired_cost = counter.steps();
             let kept: i64 = conn
                 .query_row("SELECT COUNT(*) FROM step_evidence", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(kept, live_rows, "append must prune expired evidence");
+            assert_eq!(kept, live_rows, "a prune must delete expired evidence");
             let counter = crate::store::VmCounter::start(&conn);
-            crate::step_feed::append_changes(&conn, EVIDENCE_WINDOW_MS + 2, &[]).unwrap();
+            crate::step_feed::prune_expired(&conn, EVIDENCE_WINDOW_MS + 2).unwrap();
             costs.push((expired_cost, counter.steps()));
         }
         assert!(
@@ -818,7 +850,10 @@ mod tests {
             conn.execute("INSERT INTO step_evidence(harness,step_ref,runner,recorded_at_ms,facts_json,tools_key,system_key)
                 VALUES ('pi',?1,'runner',0,'{}',1,1)", [index.to_string()]).unwrap();
         }
-        crate::step_feed::append_changes(&conn, EVIDENCE_WINDOW_MS + 1, &[]).unwrap();
+        assert!(
+            crate::step_feed::prune_expired(&conn, EVIDENCE_WINDOW_MS + 1).unwrap(),
+            "a full batch says that more may be waiting"
+        );
         let kept: i64 = conn
             .query_row("SELECT COUNT(*) FROM step_evidence", [], |row| row.get(0))
             .unwrap();
@@ -827,7 +862,7 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM step_digest", [], |row| row.get(0))
             .unwrap();
         assert_eq!(digests, 1, "the last reference keeps the interned digest");
-        crate::step_feed::append_changes(&conn, EVIDENCE_WINDOW_MS + 1, &[]).unwrap();
+        assert!(!crate::step_feed::prune_expired(&conn, EVIDENCE_WINDOW_MS + 1).unwrap());
         let digests: i64 = conn
             .query_row("SELECT COUNT(*) FROM step_digest", [], |row| row.get(0))
             .unwrap();

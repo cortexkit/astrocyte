@@ -7,7 +7,7 @@
 //! that read later replaces the row. The events are display data only and
 //! never reach the ledger. An event that does not decode is counted and
 //! dropped. While the bus is unavailable no new runner rows arrive; runner
-//! rows already appended stay served until a feed append prunes them.
+//! rows already appended stay served until they expire.
 //!
 //! The subscriptions share the quota reader's NATS connection and credential
 //! (see `quota_events::Reader`), because a fresh ckbus credential revokes the

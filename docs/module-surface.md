@@ -1529,13 +1529,13 @@ Synthetic samples are in `crates/astrocyte-module/test-vectors/usage-speed-v1/`.
 #### How astrocyte serves the feed
 
 - The feed is the `step_feed` table (see the [data model](data-model.md)).
-  After each commit that adds steps or changes a step's stored detail,
+  In each transaction that adds steps or changes a step's stored detail,
   astrocyte recomputes the served rows of each affected session, from the
   earliest changed step onward, and appends every row that differs from the
-  newest row stored for its `harness` and `step_ref`. That append is its own
-  transaction, run after the commit that recorded the steps; subscribers are
-  told only once it has committed. A cursor is `c` followed by the row's
-  feed position.
+  newest row stored for its `harness` and `step_ref`. The rows and the steps
+  commit together, and subscribers are told only once they have. If the append
+  fails, the steps are recorded all the same and the next commit appends the
+  missing rows. A cursor is `c` followed by the row's feed position.
 - A payer link recorded after its file row reached the feed can change the
   row's `run_id`. Astrocyte commits the link and a revision for the same
   `(harness, step_ref)` together, then notifies subscribers of the new feed
@@ -1551,11 +1551,12 @@ Synthetic samples are in `crates/astrocyte-module/test-vectors/usage-speed-v1/`.
   not revised for attempts already recorded; they age out of the feed.
 - A step that happened more than 24 hours before it is committed (a first
   read of old history) is not added to the feed; `usage.cache.steps` serves
-  it. Rows become eligible for deletion 24 hours after they were committed;
-  each feed append deletes up to 1,000 of them, so a cursor stays readable
-  until the deletion reaches it. Pruning stops at the oldest live row, even
-  when a backward wall-clock step made later cursors expire first.
-- The first commit after a start also appends the Antigravity steps of the last
+  it. A row expires 24 hours after it was committed. From then on it is not
+  served, and a read from a cursor before it is refused. Expired rows are
+  deleted once a minute, up to 1,000 at a time, by the first commit that is due;
+  after a full batch the next commit goes on. Both stop at the oldest live row,
+  even when a backward wall-clock step made later cursors expire first.
+- The first commit after astrocyte has registered with the daemon also appends the Antigravity steps of the last
   24 hours that have no `file` row, because calls recorded before their steps
   were served are behind the feed's position. Once they have their rows, this
   appends nothing.
@@ -1589,7 +1590,7 @@ Synthetic samples are in `crates/astrocyte-module/test-vectors/usage-speed-v1/`.
   and dropped. So is a step that finished more than 24 hours ago. If the bus is
   unavailable or refuses the subscription, astrocyte logs it once and retries,
   and no new runner rows arrive; runner rows already appended stay served
-  until a feed append prunes them. Quota events are not affected.
+  until they expire. Quota events are not affected.
 - The device label is the route's bind identity `harness`
   (`fed-phone:<fingerprint>` or `fed-app:<fingerprint>`), as Callosum stamps it; the principal must be
   `reserved:callosum` as well.
@@ -1600,6 +1601,9 @@ Synthetic samples are in `crates/astrocyte-module/test-vectors/usage-speed-v1/`.
   drop because the caller asked to stop.
 
 Tests: `a_notice_is_sent_only_after_its_steps_commit`,
+`nobody_is_told_of_steps_whose_commit_fails`,
+`a_failed_feed_append_keeps_the_call_and_the_next_commit_makes_up_for_it`,
+`expired_rows_are_deleted_once_a_minute_but_never_served`,
 `reads_page_through_the_feed_in_commit_order`,
 `a_verdict_changed_by_a_late_earlier_step_is_sent_again`,
 `a_read_from_beyond_the_window_is_refused_cursor_expired`,

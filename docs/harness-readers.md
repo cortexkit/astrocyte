@@ -57,7 +57,10 @@ The Pi, Claude Code, Codex, Oh My Pi, Kimi and Gemini readers save a full pass
 in batches (`read_batches.rs`). They read files in a fixed order. When about
 2,000 calls are collected, one transaction commits them with their set-aside
 records and the source's progress, and only then does the reader keep the resume
-points of exactly those files. A failed write or a stop loses only its own
+points of exactly those files. In a full tick, a batch without any call or
+set-aside record leaves its progress to the tick, which writes the progress of
+all such sources in one transaction once every source is read. Until then only
+the times of their last successful reads are older. A failed write or a stop loses only its own
 batch: earlier batches stay recorded, and the next drain reads the lost batch's
 files again.
 
@@ -156,7 +159,8 @@ are detected on the next tick for active files, or within five minutes for
 quiet files. Rewrites before the window are detected within 24 hours. Add
 full-drain latency to these bounds. Changed payloads with existing event identities
 reach quarantine rather than replacing ledger facts. Even an entirely deferred
-full drain commits and advances `source_runtime.last_success_ms`. A file that
+full drain advances `source_runtime.last_success_ms`, in the transaction that the
+full tick shares among the sources with nothing new. A file that
 cannot be read does not hold back the others in the Pi, Claude Code, Codex, Kimi
 and Oh My Pi readers: the readable files are recorded, health is degraded with that
 file's reason, and the drain preserves the previous success time and sets

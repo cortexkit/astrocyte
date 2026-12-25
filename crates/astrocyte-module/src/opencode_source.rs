@@ -1538,7 +1538,7 @@ fn commit_page_in_lane(
         return Ok(CommittedPage::default());
     }
     let mut stopped = false;
-    let committed = mode.write(state, |tx| {
+    let committed = mode.write(state, home.source_key(), |tx| {
         if stop_requested() {
             stopped = true;
             return Err("OpenCode ingest stopped".into());
@@ -1599,24 +1599,19 @@ fn commit_page_in_lane(
                 .map_err(|error| format!("record OpenCode event: {error:?}"))?;
             dispositions.push(result.disposition);
         }
-        let updated = if !mode.is_full() {
-            Ok(1)
-        } else {
-            home.record_read_in_tx(
-                tx,
-                cursor.filter(|_| resolution.next.is_empty()),
-                recorded_at_ms,
-            )
-        }
-        .map_err(|error| format!("record OpenCode source runtime: {error}"))?;
-        if updated != 1 {
-            return Err("OpenCode source runtime row disappeared before cursor commit".to_string());
-        }
+        let mark = match cursor.filter(|_| resolution.next.is_empty()) {
+            _ if !mode.is_full() => None,
+            Some(cursor) => {
+                record_read_of_source(tx, home, Some(cursor), recorded_at_ms)?;
+                None
+            }
+            None => tail_mark(home, recorded_at_ms),
+        };
         let committed = CommittedPage {
             dispositions,
             copies_skipped: copies.skipped,
         };
-        Ok(((committed, newly_seen, resolution), true))
+        Ok(((committed, newly_seen, resolution), mark))
     });
     match committed {
         Ok((page, newly_seen, resolution)) => {
@@ -1640,6 +1635,33 @@ fn commit_page_in_lane(
         Err(_) if stopped => Err(SourceDrainError::Stopped),
         Err(reason) => Err(SourceDrainError::Failed(reason)),
     }
+}
+
+fn record_read_of_source(
+    tx: &rusqlite::Transaction<'_>,
+    home: &CursorHome,
+    cursor: Option<&PageCursor<'_>>,
+    recorded_at_ms: i64,
+) -> Result<(), String> {
+    let updated = home
+        .record_read_in_tx(tx, cursor, recorded_at_ms)
+        .map_err(|error| format!("record OpenCode source runtime: {error}"))?;
+    if updated != 1 {
+        return Err("OpenCode source runtime row disappeared before cursor commit".to_string());
+    }
+    Ok(())
+}
+
+/// The mark of a full drain that stored no position. A declared store has none:
+/// the source that declares it records the success of its whole pass.
+pub(crate) fn tail_mark(
+    home: &CursorHome,
+    recorded_at_ms: i64,
+) -> Option<crate::refresher::harness_drain::Mark> {
+    let home = CursorHome::Runtime(home.runtime_key()?);
+    Some(Box::new(move |tx| {
+        record_read_of_source(tx, &home, None, recorded_at_ms)
+    }))
 }
 
 /// Only declared THALAMUS stores use payer facts. The user's own store keeps
@@ -2771,8 +2793,8 @@ mod tests {
                 layout: "v1",
             },
         ] {
-            DrainMode::Full
-                .write(&state, |tx| {
+            state
+                .ordered_write(|tx| {
                     let mut cursor = PageCursor {
                         has_more: false,
                         lineage: "front",

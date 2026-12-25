@@ -108,8 +108,8 @@ impl BrocaSource {
             return Ok(0);
         }
 
-        let (recorded, newly_seen) = harness_drain::DrainMode::Full
-            .write(state, |tx| {
+        let (recorded, newly_seen) = state
+            .ordered_tail_write(|tx| {
                 let mut known = Ok(());
                 facts.retain(|(_, fact)| {
                     let recorded = broca::fact_is_recorded(tx, fact.scope().0);

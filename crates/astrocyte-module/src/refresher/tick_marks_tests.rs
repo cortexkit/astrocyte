@@ -1,0 +1,296 @@
+//! What a full tick commits for sources in which it finds nothing new, and what
+//! it leaves in their runtime rows when others fail or have work.
+
+use super::harness_drain::{
+    ensure_runtime_row, record_requests_and_progress, Coverage, DrainMode, HarnessSource,
+};
+use super::tests::NEVER_STOP;
+use super::*;
+use crate::state::test_state;
+use crate::test_support::{state_with_counted_log, wal_commit_frames};
+
+const PI_CALL: &str = concat!(
+    r#"{"type":"session","id":"s","timestamp":"2026-09-01T00:00:00.000Z","cwd":"/work"}"#,
+    "\n",
+    r#"{"type":"message","id":"entry-1","timestamp":"2026-09-01T00:00:01.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4","usage":{"input":11,"output":7,"cacheRead":13,"cacheWrite":17,"totalTokens":48}}}"#,
+    "\n"
+);
+
+/// Real readers over stores that are empty at first.
+struct Sources {
+    directory: tempfile::TempDir,
+    pi: pi_source::PiSource,
+    claude_code: claude_code_source::ClaudeCodeSource,
+    codex: codex_source::CodexSource,
+    harnesses: Vec<Box<dyn HarnessSource>>,
+}
+
+const KEYS: [&str; 7] = [
+    "broca",
+    "claude-code",
+    "codex",
+    "gemini",
+    "kimi",
+    "omp",
+    "pi",
+];
+
+impl Sources {
+    fn empty() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let store = |name: &str| {
+            let path = directory.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        store("codex/sessions");
+        Self {
+            pi: pi_source::PiSource::at(store("pi")),
+            claude_code: claude_code_source::ClaudeCodeSource::at(store("claude")),
+            codex: codex_source::CodexSource::at(store("codex")),
+            harnesses: vec![
+                Box::new(gemini_source::GeminiSource::at(store("gemini"))),
+                Box::new(kimi_source::KimiSource::at(store("kimi"))),
+                Box::new(omp_source::OmpSource::at(store("omp"))),
+            ],
+            directory,
+        }
+    }
+
+    /// One full tick. Returns the keys of the sources that failed.
+    fn tick(&self, state: &SharedState) -> Vec<String> {
+        tick(
+            state,
+            Some(&self.pi),
+            Some(&self.claude_code),
+            Some(&self.codex),
+            &self
+                .harnesses
+                .iter()
+                .map(|source| source.as_ref())
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+fn tick(
+    state: &SharedState,
+    pi: Option<&pi_source::PiSource>,
+    claude_code: Option<&claude_code_source::ClaudeCodeSource>,
+    codex: Option<&codex_source::CodexSource>,
+    harnesses: &[&dyn HarnessSource],
+) -> Vec<String> {
+    run_iteration_all(
+        state,
+        &[Producer {
+            source_key: "broca".into(),
+            client: Arc::new(QuietBroca),
+        }],
+        None,
+        pi,
+        claude_code,
+        codex,
+        harnesses,
+        None,
+        false,
+        &mut PricingWalk::new(PricingBudget::WHOLE_QUEUE),
+        &NEVER_STOP,
+    )
+}
+
+/// A Model Runner that has recorded nothing since the last read.
+struct QuietBroca;
+
+impl SourceClient for QuietBroca {
+    fn pull(&self, _since: Option<SourceCursor>, _limit: u32) -> Result<ExportPage, PullError> {
+        let position = SourceCursor {
+            lineage: "instance:1".into(),
+            ordinal: 7,
+        };
+        Ok(ExportPage {
+            broca_facts: Vec::new(),
+            set_aside: Vec::new(),
+            cursor: position.clone(),
+            high_water: position,
+            events: Vec::new(),
+            pending_known: 0,
+            pending_unknown: false,
+        })
+    }
+}
+
+/// `(last_success_ms, pending_unknown)` of a source.
+fn runtime(state: &SharedState, key: &str) -> (Option<i64>, bool) {
+    state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT last_success_ms,pending_unknown FROM source_runtime WHERE source_key=?1",
+                [key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap()
+}
+
+/// Set every source's last success back, so that a new one is visible.
+fn age_marks(state: &SharedState) {
+    state
+        .ordered_write(|tx| {
+            tx.execute("UPDATE source_runtime SET last_success_ms=1", [])
+                .map_err(|error| error.to_string())?;
+            Ok(((), true))
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_tick_of_idle_sources_commits_once_and_marks_each_of_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, log) = state_with_counted_log(&directory);
+    let sources = Sources::empty();
+    // The first tick creates the runtime rows and settles the other stages.
+    assert_eq!(sources.tick(&state), [""; 0]);
+    age_marks(&state);
+
+    let before = wal_commit_frames(&log);
+    let started = current_time_ms();
+    assert_eq!(sources.tick(&state), [""; 0]);
+    assert_eq!(wal_commit_frames(&log) - before, 1);
+    for key in KEYS {
+        let (last_success, pending) = runtime(&state, key);
+        assert!(last_success.is_some_and(|at| at >= started), "{key}");
+        assert!(!pending, "{key}");
+    }
+    let health = state.public_projection().health(current_time_ms());
+    assert_eq!(health.status, "ok", "{:?}", health.degraded_reason);
+}
+
+#[test]
+fn a_tick_marks_a_busy_and_an_idle_source_but_not_a_failing_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, log) = state_with_counted_log(&directory);
+    let sources = Sources::empty();
+    sources.tick(&state);
+    age_marks(&state);
+    let store = |name: &str| sources.directory.path().join(name);
+    std::fs::create_dir(store("pi/project")).unwrap();
+    std::fs::write(store("pi/project/session.jsonl"), PI_CALL).unwrap();
+    std::fs::remove_dir(store("kimi")).unwrap();
+    std::fs::write(store("kimi"), "not a directory").unwrap();
+
+    let started = current_time_ms();
+    let before = wal_commit_frames(&log);
+    assert_eq!(sources.tick(&state), ["kimi"]);
+    // Pi's call with its mark, Kimi's failure, and the idle sources together.
+    assert_eq!(wal_commit_frames(&log) - before, 3);
+    let calls: i64 = state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM usage_event WHERE producer='pi'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(runtime(&state, "kimi"), (Some(1), true));
+    assert!(state.producer_degraded_reason("kimi").is_some());
+    for key in KEYS.into_iter().filter(|key| *key != "kimi") {
+        let (last_success, pending) = runtime(&state, key);
+        assert!(last_success.is_some_and(|at| at >= started), "{key}");
+        assert!(!pending, "{key}");
+    }
+}
+
+/// How [`TwoBatches`] goes on after a first batch without calls.
+#[derive(Clone, Copy)]
+enum Second {
+    Fails,
+    HasProblem,
+    Stops,
+}
+
+/// A source whose first batch only marks success.
+struct TwoBatches(Second);
+
+impl HarnessSource for TwoBatches {
+    fn source_key(&self) -> &'static str {
+        "omp"
+    }
+
+    fn drain_for_health(
+        &self,
+        state: &SharedState,
+        at: i64,
+        _stop: &AtomicBool,
+    ) -> Result<Option<String>, SourceDrainError> {
+        ensure_runtime_row(state, "omp")?;
+        record_requests_and_progress(
+            state,
+            "omp",
+            &[],
+            &[],
+            None,
+            at,
+            &|| false,
+            DrainMode::Full,
+            Coverage::Complete,
+        )?;
+        match self.0 {
+            Second::Fails => Err(SourceDrainError::Failed("second batch unreadable".into())),
+            Second::HasProblem => Ok(Some("usage not ingested".into())),
+            Second::Stops => Err(SourceDrainError::Stopped),
+        }
+    }
+}
+
+/// The mark of the good part waits for the end of the tick. It must not then
+/// declare the source current over the problem found after it.
+#[test]
+fn a_waiting_mark_does_not_hide_a_problem_found_after_it() {
+    for (second, pending) in [
+        (Second::Fails, true),
+        (Second::HasProblem, true),
+        (Second::Stops, false),
+    ] {
+        let state = test_state();
+        let started = current_time_ms();
+        tick(&state, None, None, None, &[&TwoBatches(second)]);
+        let (last_success, unknown) = runtime(&state, "omp");
+        assert!(last_success.is_some_and(|at| at >= started));
+        assert_eq!(unknown, pending);
+    }
+}
+
+/// If the shared transaction can't write one source's mark, the others still get
+/// theirs, and that source counts as failed.
+#[test]
+fn a_mark_that_can_not_be_written_costs_no_other_source_its_own() {
+    let state = test_state();
+    let sources = Sources::empty();
+    sources.tick(&state);
+    age_marks(&state);
+    state
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER refuse_mark BEFORE UPDATE OF last_success_ms
+                 ON main.source_runtime WHEN NEW.source_key='codex'
+                 BEGIN SELECT RAISE(ABORT, 'mark refused'); END;",
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let started = current_time_ms();
+    assert_eq!(sources.tick(&state), ["codex"]);
+    assert_eq!(runtime(&state, "codex"), (Some(1), true));
+    let reason = state.producer_degraded_reason("codex").unwrap();
+    assert!(reason.contains("mark refused"), "{reason}");
+    for key in KEYS.into_iter().filter(|key| *key != "codex") {
+        assert!(
+            runtime(&state, key).0.is_some_and(|at| at >= started),
+            "{key}"
+        );
+    }
+}

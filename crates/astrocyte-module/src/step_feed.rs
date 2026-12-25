@@ -1,9 +1,10 @@
 //! Serving the live step feed: `usage.steps.subscribe` and `usage.steps.read`.
 //!
 //! The feed itself (its table, change detection and paged read) lives in
-//! `astrocyte_core::step_feed`. This module appends to it after each commit
-//! (`FeedHub::publish`, called from the writer's post-commit point), tells
-//! open subscriptions, serves the read, and decides who may call.
+//! `astrocyte_core::step_feed`. This module appends to it in the transaction
+//! that records the steps (`FeedHub::append`), tells open subscriptions once
+//! that has committed (`FeedHub::publish`), serves the read, and decides who
+//! may call.
 //!
 //! A subscription carries only `{"through": <newest cursor>}` notices. Each
 //! subscriber has a bounded queue of the cursors published since it last
@@ -11,7 +12,7 @@
 //! subscriber whose queue fills, because its sends are held up by the serve
 //! helper's bounded outbound queue, ends with the error `lagged`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +43,10 @@ pub const SUBSCRIBER_QUEUE: usize = 64;
 /// The shortest gap between two notices to one subscriber: at most four a
 /// second, as the contract says.
 const NOTICE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How often expired rows are deleted. A deletion at every step would add pages
+/// to each commit; one minute brings far fewer rows than one prune can delete.
+const PRUNE_INTERVAL_MS: i64 = 60_000;
 
 /// Turn the shared bind-time admission decision into one consistent refusal.
 pub fn require_read_permission(method: &str, allowed: bool) -> Result<(), (String, String)> {
@@ -105,8 +110,40 @@ pub struct FeedHub {
     /// Whether this process has served the recorded steps an older version left
     /// out of the feed.
     unserved_appended: AtomicBool,
+    /// When expired rows are next deleted.
+    next_prune_ms: AtomicI64,
     pub(crate) slots: Arc<Semaphore>,
     runner: Mutex<RunnerCounts>,
+    /// Stands in for the wall clock. See `set_now_for_test`.
+    #[cfg(test)]
+    now: Mutex<Option<i64>>,
+}
+
+/// What a transaction did for the feed beyond adding rows. The hub takes note of
+/// it only once the transaction has committed, because a rollback undoes it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Written {
+    /// The steps an older version left out of the feed were looked for.
+    caught_up: bool,
+    /// Expired rows were deleted, and this is when to do it again.
+    next_prune_ms: Option<i64>,
+}
+
+/// Run `append` in a savepoint of its own. A failure takes back the feed's rows
+/// and nothing else of a transaction around it.
+fn in_savepoint<T>(
+    conn: &Connection,
+    append: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    conn.execute_batch("SAVEPOINT step_feed")?;
+    let outcome = append().and_then(|value| {
+        conn.execute_batch("RELEASE step_feed")?;
+        Ok(value)
+    });
+    if outcome.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO step_feed; RELEASE step_feed");
+    }
+    outcome
 }
 
 impl Default for FeedHub {
@@ -116,8 +153,11 @@ impl Default for FeedHub {
             speed: crate::speed::Speed::default(),
             state: Mutex::new(HubState::default()),
             unserved_appended: AtomicBool::new(false),
+            next_prune_ms: AtomicI64::new(i64::MIN),
             slots: Arc::new(Semaphore::new(MAX_FEED_SUBSCRIPTIONS)),
             runner: Mutex::new(RunnerCounts::default()),
+            #[cfg(test)]
+            now: Mutex::new(None),
         }
     }
 }
@@ -204,28 +244,65 @@ impl FeedHub {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Bring the feed up to date and tell subscribers. Called only after a
-    /// commit, on the writer's connection under the writer fence (see
-    /// `SharedState::publish_step_feed`). The append runs in a savepoint of
-    /// its own, and subscribers are told only once it is released.
-    pub(crate) fn publish(
-        &self,
-        conn: &Connection,
-        now_ms: i64,
-        late: &[i64],
-    ) -> rusqlite::Result<()> {
-        // The first commit after a start also looks for recorded steps that were
-        // not served when they were recorded. It belongs here rather than in
+    /// The feed's clock.
+    pub(crate) fn now_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now_ms) = *self.now.lock().unwrap() {
+            return now_ms;
+        }
+        crate::state::now_ms()
+    }
+
+    /// Append, prune and read the feed at `now_ms` instead of the wall clock.
+    #[cfg(test)]
+    pub(crate) fn set_now_for_test(&self, now_ms: i64) {
+        *self.now.lock().unwrap() = Some(now_ms);
+    }
+
+    /// Bring the feed up to date inside the transaction that recorded the steps,
+    /// after everything else it writes. The rows commit with the steps, or roll
+    /// back with them; subscribers are told by [`Self::publish`] afterwards. If
+    /// this fails, the transaction can still commit: the feed's position has not
+    /// moved, so the next transaction appends what this one could not.
+    pub(crate) fn append(&self, conn: &Connection, registered: bool) -> rusqlite::Result<Written> {
+        // The first commit after registration also looks for recorded steps that
+        // were not served when they were recorded. It belongs here rather than in
         // startup: registration doesn't wait for it, and subscribers are told.
-        let catch_up = !self.unserved_appended.load(Ordering::Relaxed);
-        self.append_and_notify(conn, || {
-            feed::append_changes(conn, now_ms, late)?;
+        let catch_up = registered && !self.unserved_appended.load(Ordering::Relaxed);
+        let now_ms = self.now_ms();
+        in_savepoint(conn, || {
+            feed::append_changes(conn, now_ms, &[])?;
             if catch_up {
                 feed::append_unserved_steps(conn, now_ms)?;
             }
-            Ok(())
-        })?;
-        self.unserved_appended.store(true, Ordering::Relaxed);
+            Ok(Written {
+                caught_up: catch_up,
+                next_prune_ms: self.prune_if_due(conn, now_ms)?,
+            })
+        })
+    }
+
+    /// Delete expired rows if a minute has passed since the last time, and return
+    /// when to do it again: at the next append if the batch was full.
+    fn prune_if_due(&self, conn: &Connection, now_ms: i64) -> rusqlite::Result<Option<i64>> {
+        let due = self.next_prune_ms.load(Ordering::Relaxed);
+        // A time further ahead than the interval was set before the clock went back.
+        if now_ms < due && due.saturating_sub(now_ms) <= PRUNE_INTERVAL_MS {
+            return Ok(None);
+        }
+        let more = feed::prune_expired(conn, now_ms)?;
+        Ok(Some(if more {
+            now_ms
+        } else {
+            now_ms.saturating_add(PRUNE_INTERVAL_MS)
+        }))
+    }
+
+    /// Tell subscribers of the rows committed since they were last told. Called
+    /// only after a commit, on the writer's connection under the writer fence (see
+    /// `SharedState::publish_step_feed`). It only reads.
+    pub(crate) fn publish(&self, conn: &Connection, written: Written) -> rusqlite::Result<()> {
+        self.tell(conn, written)?;
         self.speed.note_readers(conn)
     }
 
@@ -241,30 +318,28 @@ impl FeedHub {
         conn: &Connection,
         now_ms: i64,
     ) -> rusqlite::Result<()> {
-        self.append_and_notify(conn, || feed::rejudge_runner_steps(conn, now_ms))?;
-        Ok(())
+        in_savepoint(conn, || feed::rejudge_runner_steps(conn, now_ms))?;
+        self.tell(conn, Written::default())
     }
 
-    fn append_and_notify<T>(
-        &self,
-        conn: &Connection,
-        append: impl FnOnce() -> rusqlite::Result<T>,
-    ) -> rusqlite::Result<T> {
-        conn.execute_batch("SAVEPOINT step_feed")?;
-        let appended = (|| {
-            // Payer links can commit feed revisions before this savepoint. Look
-            // back to the last published cursor so those rows get notices too.
-            let before = match self.through() {
-                Some(through) => through,
-                None => feed::through(conn)?,
-            };
-            let outcome = append()?;
-            let through = feed::through(conn)?;
-            // Read only the appended cursor range, not the retained feed, to
-            // decide which session subscriptions need a notice and to bring
-            // the output speed up to date.
-            let mut changed = Vec::new();
-            let mut fed = Vec::new();
+    fn tell(&self, conn: &Connection, written: Written) -> rusqlite::Result<()> {
+        if written.caught_up {
+            self.unserved_appended.store(true, Ordering::Relaxed);
+        }
+        if let Some(at) = written.next_prune_ms {
+            self.next_prune_ms.store(at, Ordering::Relaxed);
+        }
+        let through = feed::through(conn)?;
+        // Start at the last cursor told, not at this commit's first row: a commit
+        // whose notice failed, or a payer link that revised rows, gets its notice
+        // too. The first call at startup only learns where the feed stands.
+        let before = self.through().unwrap_or(through);
+        // Read only the new cursor range, not the retained feed, to decide which
+        // session subscriptions need a notice and to bring the output speed up
+        // to date.
+        let mut changed = Vec::new();
+        let mut fed = Vec::new();
+        if through > before {
             let mut statement = conn.prepare_cached(
                 "SELECT harness,session,step_ref,source,row_json FROM step_feed
                  WHERE feed_cursor>?1 ORDER BY feed_cursor",
@@ -283,34 +358,35 @@ impl FeedHub {
                     session: row.get(1)?,
                 });
             }
-            Ok::<_, rusqlite::Error>((outcome, through, changed, fed))
-        })();
-        let (outcome, through, changed, fed) = match appended {
-            Ok(appended) => {
-                conn.execute_batch("RELEASE step_feed")?;
-                appended
-            }
-            Err(error) => {
-                let _ = conn.execute_batch("ROLLBACK TO step_feed; RELEASE step_feed");
-                return Err(error);
-            }
-        };
+        }
         self.speed.fed(&fed);
         self.notify(through, &changed);
-        Ok(outcome)
+        Ok(())
     }
 
     /// Append one runner-announced step to the feed and tell subscribers.
     /// Called on the writer's connection under the writer fence (see
-    /// `SharedState::publish_runner_step`); the append runs in a savepoint
-    /// of its own, and subscribers are told only once it is released.
+    /// `SharedState::publish_runner_step`), outside any transaction, so the
+    /// savepoint's release commits the rows before anybody is told.
     pub(crate) fn publish_runner(
         &self,
         conn: &Connection,
-        now_ms: i64,
         step: &RunnerStep,
     ) -> rusqlite::Result<RunnerAppend> {
-        self.append_and_notify(conn, || feed::append_runner_step(conn, now_ms, step))
+        let now_ms = self.now_ms();
+        let (outcome, next_prune_ms) = in_savepoint(conn, || {
+            let outcome = feed::append_runner_step(conn, now_ms, step)?;
+            Ok((outcome, self.prune_if_due(conn, now_ms)?))
+        })?;
+        let written = Written {
+            next_prune_ms,
+            ..Written::default()
+        };
+        if let Err(error) = self.tell(conn, written) {
+            tracing::warn!(target: "astrocyte", %error,
+                "step feed subscribers not told of a live step; the next commit tells them");
+        }
+        Ok(outcome)
     }
 
     /// Count one received `step.finished.v1` event.
@@ -507,7 +583,7 @@ pub fn read(state: &SharedState, params: Value) -> Result<FeedPage, ReadRefusal>
         detail: None,
     })?;
     let page = state
-        .with_read_op(|conn| Ok(feed::read(conn, request)))
+        .with_read_op(|conn| Ok(feed::read(conn, state.step_feed().now_ms(), request)))
         .map_err(|(code, message)| ReadRefusal {
             code,
             message,
@@ -550,7 +626,7 @@ pub fn read_outcome(state: &SharedState, params: Value) -> HandlerOutcome {
 
 /// Record steps `(session, step_ref, occurred_at_ms, cache_read, output,
 /// reasoning)` for `producer` in one transaction through the writer, as a
-/// reader would, so the post-commit feed path runs. With `fail` the
+/// reader would, so the feed's rows and notices take their real path. With `fail` the
 /// transaction records them and then fails, so it rolls back.
 #[cfg(any(test, feature = "test-support"))]
 pub fn record_steps_for_test(
@@ -686,6 +762,10 @@ pub(crate) fn assert_message_ids_for_test(
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
 }
+
+#[cfg(test)]
+#[path = "step_feed_commit_tests.rs"]
+mod commit_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1110,7 +1190,7 @@ pub(crate) mod tests {
         let a_day_later = now_ms() + feed::FEED_WINDOW_MS + 60_000;
         state
             .with_conn(|conn| {
-                feed::append_changes(conn, a_day_later, &[]).map_err(|error| error.to_string())
+                feed::prune_expired(conn, a_day_later).map_err(|error| error.to_string())
             })
             .unwrap();
         let refused = read(&state, json!({"after": "c0"})).err().unwrap();
@@ -1902,8 +1982,12 @@ contain no captured account, session or provider data.\n"
             tx.commit().unwrap();
             outcome.disposition
         };
+        let bring_up_to_date = |hub: &FeedHub, conn: &Connection| {
+            hub.append(conn, true)
+                .and_then(|written| hub.publish(conn, written))
+        };
         record(&mut conn, &event);
-        hub.publish(&conn, now, &[]).unwrap();
+        bring_up_to_date(&hub, &conn).unwrap();
         let first = feed::through(&conn).unwrap();
         assert!(first > 0);
 
@@ -1918,15 +2002,14 @@ contain no captured account, session or provider data.\n"
              BEGIN SELECT RAISE(ABORT, 'injected feed failure'); END;",
         )
         .unwrap();
-        let read_late = astrocyte_core::cache_diagnostics::pending_late_step_details;
-        assert!(hub.publish(&conn, now, &read_late(&conn).unwrap()).is_err());
+        assert!(bring_up_to_date(&hub, &conn).is_err());
         assert_eq!(feed::through(&conn).unwrap(), first);
         drop(conn);
 
         let conn = Connection::open(path).unwrap();
         store::initialize_connection(&conn).unwrap();
         let hub = FeedHub::default();
-        hub.publish(&conn, now, &read_late(&conn).unwrap()).unwrap();
+        bring_up_to_date(&hub, &conn).unwrap();
         let row: String = conn
             .query_row(
                 "SELECT row_json FROM step_feed WHERE feed_cursor>?1",
@@ -1938,7 +2021,7 @@ contain no captured account, session or provider data.\n"
         assert_eq!(row["finish"], "tool-calls");
         assert_eq!(row["context_limit"], 32_000);
         let published = feed::through(&conn).unwrap();
-        hub.publish(&conn, now, &read_late(&conn).unwrap()).unwrap();
+        bring_up_to_date(&hub, &conn).unwrap();
         assert_eq!(feed::through(&conn).unwrap(), published);
     }
 

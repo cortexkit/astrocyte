@@ -77,7 +77,7 @@ pub(super) fn drain_once_in_lane(
     };
     let source_key = source_key.to_owned();
     let (outcome, newly_seen, newly_recorded) = mode
-        .write(state, |tx| {
+        .write(state, &source_key, |tx| {
             // The row is removed while the producer's store is absent or the
             // producer is excluded, so the first drain after either recreates
             // it in the same transaction as the cursor it records.
@@ -119,28 +119,43 @@ pub(super) fn drain_once_in_lane(
             newly_recorded += recorded.new_calls;
             let newly_seen =
                 harness_drain::record_set_aside_in_tx(tx, &source_key, &set_aside, now_ms)?;
-            let updated = tx
-                .execute(
-                    "UPDATE source_runtime
-                 SET lineage=?2, consumed_ordinal=?3, high_water_ordinal=?4,
-                      last_success_ms=CASE WHEN ?8 THEN ?5 ELSE last_success_ms END,
-                      pending_known=?6, pending_unknown=?7
-                 WHERE source_key=?1",
-                    params![
-                        source_key,
-                        cursor.lineage,
-                        cursor.ordinal,
-                        persisted_high_water_ordinal,
-                        now_ms,
-                        page.pending_known,
-                        i64::from(page.pending_unknown),
-                        mode.is_full(),
-                    ],
-                )
-                .map_err(|error| format!("record source runtime: {error}"))?;
-            if updated != 1 {
-                return Err(format!("{source_key} source runtime row missing at commit"));
-            }
+            let mark: harness_drain::Mark = {
+                let (key, cursor) = (source_key.clone(), cursor.clone());
+                let (known, unknown) = (page.pending_known, page.pending_unknown);
+                Box::new(move |tx| {
+                    let updated = tx
+                        .execute(
+                            "UPDATE source_runtime
+                             SET lineage=?2, consumed_ordinal=?3, high_water_ordinal=?4,
+                                 last_success_ms=CASE WHEN ?8 THEN ?5 ELSE last_success_ms END,
+                                 pending_known=?6, pending_unknown=?7
+                             WHERE source_key=?1",
+                            params![
+                                key,
+                                cursor.lineage,
+                                cursor.ordinal,
+                                persisted_high_water_ordinal,
+                                now_ms,
+                                known,
+                                i64::from(unknown),
+                                mode.is_full(),
+                            ],
+                        )
+                        .map_err(|error| format!("record source runtime: {error}"))?;
+                    if updated != 1 {
+                        return Err(format!("{key} source runtime row missing at commit"));
+                    }
+                    Ok(())
+                })
+            };
+            // The mark also holds the position. If that moved, write both now, even
+            // when the facts read before it recorded nothing.
+            let mark = if current.as_ref() == Some(cursor) {
+                Some(mark)
+            } else {
+                mark(tx)?;
+                None
+            };
             Ok((
                 (
                     DrainOutcome {
@@ -152,7 +167,7 @@ pub(super) fn drain_once_in_lane(
                     newly_seen,
                     newly_recorded,
                 ),
-                true,
+                mark,
             ))
         })
         .map_err(PullError::Store)?;

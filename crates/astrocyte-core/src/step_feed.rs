@@ -2,7 +2,7 @@
 //!
 //! The feed is the `step_feed` table: one row per emission of a served cache
 //! step, keyed by an `AUTOINCREMENT` feed cursor that grows in commit order
-//! and is never reused. After each committed write, [`append_changes`]
+//! and is never reused. In the transaction that records steps, [`append_changes`]
 //! recomputes the served rows of every session that gained or changed steps
 //! and appends the rows that differ from the newest row stored for the same
 //! `harness` and `step_ref`. So a step whose served fields change (a finish
@@ -10,9 +10,9 @@
 //! of its session arrived late) is appended again at a new cursor, and the
 //! newest row for an identity wins.
 //!
-//! Rows become eligible for deletion 24 hours after they were committed, and
-//! each feed append deletes up to 1,000 of them. A read from a cursor at or
-//! before the newest deleted cursor is refused `cursor_expired`, and the
+//! A row expires 24 hours after it was committed. From then on it is no longer
+//! served, and [`prune_expired`] deletes it within about a minute. A read from a
+//! cursor before the newest expired one is refused `cursor_expired`, and the
 //! client reloads per-session history with `usage.cache.steps`.
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -29,8 +29,8 @@ use crate::step_turn::{self, Recorded};
 pub const FEED_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 pub const READ_DEFAULT_LIMIT: u32 = 200;
 pub const READ_MAX_LIMIT: u32 = 1_000;
-/// Expired rows deleted per append, so one append never stalls the writer
-/// on a large backlog of deletions; later appends delete the rest.
+/// Expired rows deleted at once, so that a large backlog of deletions never
+/// stalls the writer; the next prune deletes the rest.
 const PRUNE_BATCH: i64 = 1_000;
 
 /// Where a feed row's step came from.
@@ -257,18 +257,19 @@ fn row_body(
     Ok(Value::Object(row))
 }
 
-/// The `file` or `runner` source of the newest stored row for an identity,
-/// with its body, if any.
+/// The `file` or `runner` source of the newest row for an identity committed
+/// at or after `window_start`, with its body, if any.
 fn newest_row(
     conn: &Connection,
     harness: &str,
     step_ref: &str,
+    window_start: i64,
 ) -> rusqlite::Result<Option<(String, String)>> {
     conn.prepare_cached(
         "SELECT source,row_json FROM step_feed WHERE harness=?1 AND step_ref=?2
-         ORDER BY feed_cursor DESC LIMIT 1",
+           AND committed_at_ms>=?3 ORDER BY feed_cursor DESC LIMIT 1",
     )?
-    .query_row(params![harness, step_ref], |row| {
+    .query_row(params![harness, step_ref, window_start], |row| {
         Ok((row.get(0)?, row.get(1)?))
     })
     .optional()
@@ -332,10 +333,12 @@ fn served_counts(row: &Value) -> cache::StepCounts {
     }
 }
 
+// These queries skip rows past the feed's window themselves: such a row can
+// wait for the next prune, and no verdict may depend on when that runs.
 const RUNNER_PREVIOUS_SQL: &str = "SELECT e.latest_feed_cursor,f.row_json FROM step_evidence e
     JOIN step_feed f ON f.feed_cursor=e.latest_feed_cursor
     WHERE e.harness=?1 AND e.session=?2 AND e.step_ref<>?3 AND e.feed_source='runner'
-      AND e.latest_feed_cursor IS NOT NULL AND e.occurred_at_ms<?4
+      AND e.latest_feed_cursor IS NOT NULL AND e.occurred_at_ms<?4 AND f.committed_at_ms>=?5
     ORDER BY e.occurred_at_ms DESC,e.latest_feed_cursor DESC LIMIT 1";
 macro_rules! runner_cache_sql {
     ($filter:literal) => {
@@ -343,7 +346,8 @@ macro_rules! runner_cache_sql {
             "SELECT e.latest_feed_cursor,f.row_json FROM step_evidence e
     JOIN step_feed f ON f.feed_cursor=e.latest_feed_cursor
     WHERE e.harness=?1 AND e.session=?2 AND e.step_ref<>?3 AND e.feed_source='runner'
-      AND e.latest_feed_cursor IS NOT NULL AND e.reports_cache=1 AND e.occurred_at_ms<?4",
+      AND e.latest_feed_cursor IS NOT NULL AND e.reports_cache=1 AND e.occurred_at_ms<?4
+      AND f.committed_at_ms>=?5",
             $filter,
             "
     ORDER BY e.occurred_at_ms DESC,e.latest_feed_cursor DESC LIMIT 1"
@@ -359,7 +363,7 @@ const RUNNER_PROMPTED_CACHE_SQL: &str =
 const RUNNER_POSITIVE_SQL: &str = "SELECT e.latest_feed_cursor,f.row_json FROM step_evidence e
     JOIN step_feed f ON f.feed_cursor=e.latest_feed_cursor
     WHERE e.harness=?1 AND e.session=?2 AND e.step_ref<>?3 AND e.feed_source='runner'
-      AND e.latest_feed_cursor IS NOT NULL AND e.positive_read=1
+      AND e.latest_feed_cursor IS NOT NULL AND e.positive_read=1 AND f.committed_at_ms>=?4
     ORDER BY e.latest_feed_cursor DESC LIMIT 1";
 const RUNNER_UNKNOWN_SQL: &str = "SELECT f.row_json FROM step_evidence e
     INDEXED BY step_evidence_runner_cache
@@ -393,15 +397,16 @@ fn runner_only_steps(
     session: &str,
     step_ref: &str,
     at: i64,
+    window_start: i64,
 ) -> rusqlite::Result<Vec<cache::UnrecordedStep>> {
     let mut witnesses = std::collections::BTreeMap::new();
     let mut witness = |sql: &str| {
         let mut statement = conn.prepare_cached(sql)?;
         let read = |row: &rusqlite::Row<'_>| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
         let stored = if sql == RUNNER_POSITIVE_SQL {
-            statement.query_row(params![harness, session, step_ref], read)
+            statement.query_row(params![harness, session, step_ref, window_start], read)
         } else {
-            statement.query_row(params![harness, session, step_ref, at], read)
+            statement.query_row(params![harness, session, step_ref, at, window_start], read)
         };
         let Some((cursor, body)) = stored.optional()? else {
             return Ok::<_, rusqlite::Error>(None);
@@ -425,8 +430,7 @@ fn runner_only_steps(
 /// A durable row can still gain evidence, a missing cache-chain report or estimates.
 /// Runner row values are computed as for a recorded step of its session
 /// (see `cache_diagnostics::unrecorded_step`). Must run on the writer's
-/// connection inside a transaction or savepoint of its own; it also deletes
-/// expired rows, as [`append_changes`] does.
+/// connection inside a transaction or savepoint of its own.
 pub fn append_runner_step(
     conn: &Connection,
     now_ms: i64,
@@ -448,7 +452,7 @@ pub fn append_runner_step(
         &step.runner,
         &step.evidence,
     )?;
-    if let Some((_, body)) = newest_row(conn, harness, step_ref)?
+    if let Some((_, body)) = newest_row(conn, harness, step_ref, window_start)?
         .filter(|(source, _)| source == FeedSource::File.wire_name())
     {
         // The durable read can beat the bus event. Its counts remain authoritative,
@@ -476,11 +480,16 @@ pub fn append_runner_step(
         } else {
             return Ok(RunnerAppend::Superseded);
         }
-        prune(conn, window_start)?;
-        evidence::prune(conn, now_ms)?;
         return Ok(RunnerAppend::Appended);
     }
-    let unrecorded = runner_only_steps(conn, harness, session, step_ref, step.step.occurred_at_ms)?;
+    let unrecorded = runner_only_steps(
+        conn,
+        harness,
+        session,
+        step_ref,
+        step.step.occurred_at_ms,
+        window_start,
+    )?;
     let first_positive = step.step.cache_read.is_some_and(|read| read > 0)
         && cache::CacheModel::of(harness) == cache::CacheModel::Explicit
         && !unrecorded
@@ -519,8 +528,6 @@ pub fn append_runner_step(
             appended |= refresh_unknown_runner_steps(conn, now_ms, harness, session, before)? > 0;
         }
     }
-    prune(conn, window_start)?;
-    evidence::prune(conn, now_ms)?;
     Ok(if appended {
         RunnerAppend::Appended
     } else {
@@ -663,7 +670,14 @@ fn refresh_runner_diagnostics(
         context_limit: None,
         request_body_len: count("request_body_len"),
     };
-    let unrecorded = runner_only_steps(conn, harness, session, step_ref, row.occurred_at_ms)?;
+    let unrecorded = runner_only_steps(
+        conn,
+        harness,
+        session,
+        step_ref,
+        row.occurred_at_ms,
+        now_ms.saturating_sub(FEED_WINDOW_MS),
+    )?;
     let served = cache::unrecorded_step(conn, harness, session, row, &unrecorded)?;
     let served = serde_json::to_value(served).map_err(to_sql)?;
     let fields = body
@@ -767,9 +781,12 @@ pub fn revise_payer_run_link(
                          ELSE e.producer END
                      AND step_ref=e.producer_ref
                  ORDER BY feed_cursor DESC LIMIT 1)
-             WHERE i.attempt_id=?1 AND f.source='file'",
+             WHERE i.attempt_id=?1 AND f.source='file' AND f.committed_at_ms>=?2",
         )?
-        .query_map([attempt_id], |row| row.get::<_, String>(0))?
+        .query_map(
+            params![attempt_id, now_ms.saturating_sub(FEED_WINDOW_MS)],
+            |row| row.get::<_, String>(0),
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for body in bodies {
         let mut row: Map<String, Value> = serde_json::from_str(&body)
@@ -811,7 +828,9 @@ pub(crate) fn revise_attempt_levels(
     attempt_id: &str,
     fact_id: &str,
 ) -> rusqlite::Result<()> {
-    let Some((_, body)) = newest_row(conn, step_tier::MODEL_RUNNER, attempt_id)? else {
+    let window_start = now_ms.saturating_sub(FEED_WINDOW_MS);
+    let Some((_, body)) = newest_row(conn, step_tier::MODEL_RUNNER, attempt_id, window_start)?
+    else {
         return Ok(());
     };
     let mut row: Map<String, Value> = serde_json::from_str(&body)
@@ -831,11 +850,12 @@ pub(crate) fn revise_attempt_levels(
     Ok(())
 }
 
-/// Bring the feed up to date with what has been committed. Must run after
-/// the commit that recorded the steps, on the writer's connection, inside
-/// one transaction or savepoint of its own: it reads the cache cursor the
-/// feed has caught up to, appends rows for every changed step, and records
-/// the new cursors. `late_keys` may also request a refresh for particular events.
+/// Bring the feed up to date with the steps the ledger holds. Must run on the
+/// writer's connection, inside a savepoint of the transaction that records the
+/// steps: it reads the cache cursor the feed has caught up to, appends rows for
+/// every changed step, and records the new cursors. With no new step and no late
+/// detail it writes nothing, so a transaction that recorded no step doesn't grow.
+/// `late_keys` may also request a refresh for particular events.
 /// Returns how many rows were appended.
 pub fn append_changes(
     conn: &Connection,
@@ -874,20 +894,20 @@ pub fn append_changes(
             appended += refresh_unknown_runner_steps(conn, now_ms, producer, session, i64::MAX)?;
         }
     }
-    conn.execute(
-        "UPDATE step_feed_state SET cache_high_water=?1,
-                                    late_detail_high_water=COALESCE(?2,late_detail_high_water)
-         WHERE id=1",
-        params![newest, detail_through],
-    )?;
+    if newest != caught_up || detail_through.is_some() {
+        conn.execute(
+            "UPDATE step_feed_state SET cache_high_water=?1,
+                                        late_detail_high_water=COALESCE(?2,late_detail_high_water)
+             WHERE id=1",
+            params![newest, detail_through],
+        )?;
+    }
     if let Some(detail_through) = detail_through {
         conn.execute(
             "DELETE FROM step_detail_late WHERE pending_id<=?1",
             [detail_through],
         )?;
     }
-    prune(conn, window_start)?;
-    evidence::prune(conn, now_ms)?;
     Ok(appended)
 }
 
@@ -967,13 +987,25 @@ const PRUNE_CANDIDATES_SQL: &str =
 const MESSAGE_ID_SQL: &str = "SELECT m.message_id FROM cache_step_sequence s
     LEFT JOIN step_message m ON m.event_key=s.event_key WHERE s.cursor=?1";
 
+/// Delete feed rows past the feed's 24 hours and step evidence past its 30 days,
+/// at most `PRUNE_BATCH` of each. Returns whether more may be waiting. Reads and
+/// verdicts skip expired rows themselves, so when this runs changes no answer.
+/// Must run on the writer's connection inside a transaction or savepoint.
+pub fn prune_expired(conn: &Connection, now_ms: i64) -> rusqlite::Result<bool> {
+    let more_rows = prune(conn, now_ms.saturating_sub(FEED_WINDOW_MS))?;
+    let more_evidence = evidence::prune(conn, now_ms)?;
+    Ok(more_rows || more_evidence)
+}
+
 /// Delete the expired prefix among the oldest `PRUNE_BATCH`, and record its newest
-/// cursor deleted so reads from before it are refused.
+/// cursor deleted so reads from before it are refused. Returns whether the whole
+/// batch had expired.
 ///
 /// A wall-clock rollback can put an expired row after a live one. Wait for
 /// that live row to expire before crossing it: reads skip every cursor up to
 /// the recorded boundary. Limiting the window keeps each prune bounded.
-fn prune(conn: &Connection, window_start: i64) -> rusqlite::Result<()> {
+fn prune(conn: &Connection, window_start: i64) -> rusqlite::Result<bool> {
+    let mut expired = 0_i64;
     let mut newest_expired: Option<i64> = None;
     {
         let mut statement = conn.prepare_cached(PRUNE_CANDIDATES_SQL)?;
@@ -983,10 +1015,11 @@ fn prune(conn: &Connection, window_start: i64) -> rusqlite::Result<()> {
                 break;
             }
             newest_expired = Some(row.get(0)?);
+            expired += 1;
         }
     }
     let Some(newest_expired) = newest_expired else {
-        return Ok(());
+        return Ok(false);
     };
     conn.execute(
         "DELETE FROM step_feed WHERE feed_cursor<=?1 AND committed_at_ms<?2",
@@ -996,13 +1029,29 @@ fn prune(conn: &Connection, window_start: i64) -> rusqlite::Result<()> {
         "UPDATE step_feed_state SET pruned_through=MAX(pruned_through,?1) WHERE id=1",
         [newest_expired],
     )?;
-    Ok(())
+    Ok(expired == PRUNE_BATCH)
+}
+
+/// The newest cursor the feed no longer serves: deleted, or in the expired prefix
+/// that the next prune deletes. Like [`prune`], this stops at the first live row.
+fn expired_through(conn: &Connection, window_start: i64) -> rusqlite::Result<i64> {
+    conn.prepare_cached(
+        "SELECT MAX(pruned_through,COALESCE((SELECT MAX(feed_cursor) FROM step_feed
+             WHERE feed_cursor<COALESCE((SELECT feed_cursor FROM step_feed
+                 WHERE committed_at_ms>=?1 ORDER BY feed_cursor LIMIT 1),9223372036854775807)),0))
+         FROM step_feed_state WHERE id=1",
+    )?
+    .query_row([window_start], |row| row.get(0))
 }
 
 /// One `usage.steps.read` page, read in one snapshot. Superseded rows (an
 /// identity with a newer row) are left out; the newer row is in this page or
-/// a later one.
-pub fn read(conn: &Connection, request: FeedReadRequest) -> Result<FeedPage, FeedError> {
+/// a later one. Rows that expired before `now_ms` are not served.
+pub fn read(
+    conn: &Connection,
+    now_ms: i64,
+    request: FeedReadRequest,
+) -> Result<FeedPage, FeedError> {
     let filter = FeedFilter::from_pair(request.harness, request.session)
         .map_err(|message| refused("invalid_request", message.into()))?;
     let limit = request.limit.unwrap_or(READ_DEFAULT_LIMIT);
@@ -1019,13 +1068,9 @@ pub fn read(conn: &Connection, request: FeedReadRequest) -> Result<FeedPage, Fee
         ));
     }
     let through = through(conn)?;
-    let pruned_through: i64 = conn.query_row(
-        "SELECT pruned_through FROM step_feed_state WHERE id=1",
-        [],
-        |row| row.get(0),
-    )?;
+    let expired_through = expired_through(conn, now_ms.saturating_sub(FEED_WINDOW_MS))?;
     let after = match request.after.as_deref() {
-        None => pruned_through,
+        None => expired_through,
         Some(text) => match decode_cursor(text) {
             Some(cursor) if cursor <= through => cursor,
             _ => {
@@ -1036,7 +1081,7 @@ pub fn read(conn: &Connection, request: FeedReadRequest) -> Result<FeedPage, Fee
             }
         },
     };
-    if after < pruned_through {
+    if after < expired_through {
         return Err(FeedError::Refused(FeedRefusal {
             code: "cursor_expired",
             message: "after is older than the rows the feed still holds; reload history with \
@@ -1094,7 +1139,7 @@ pub fn read(conn: &Connection, request: FeedReadRequest) -> Result<FeedPage, Fee
                     }
                 }
             }
-            evidence::hydrate(conn, &mut row)?;
+            evidence::hydrate(conn, &mut row, now_ms)?;
             row.remove("cause");
             if let Some(cause) = evidence::cause(
                 conn,
@@ -1310,7 +1355,9 @@ mod tests {
         let mut current = runner_step("current", current_at);
         current.step.cache_read = Some(0);
         current.evidence.account_ref = Some(current_account.into());
-        let earlier = runner_only_steps(&conn, "pi", "session", "current", current_at).unwrap();
+        // Judge against `first` as for a recorded step, whose earlier steps the
+        // ledger keeps: only the cause is left without a feed row to compare with.
+        let earlier = runner_only_steps(&conn, "pi", "session", "current", current_at, 0).unwrap();
         let served =
             cache::unrecorded_step(&conn, "pi", "session", current.step, &earlier).unwrap();
         let body = row_body("pi", "session", FeedSource::Runner, &served, None)
@@ -1403,7 +1450,7 @@ mod tests {
         append_body(&conn, first_at, &body, true, None).unwrap();
         let mut current = runner_step("current", current_at);
         current.step.cache_read = Some(0);
-        let earlier = runner_only_steps(&conn, "pi", "session", "current", current_at).unwrap();
+        let earlier = runner_only_steps(&conn, "pi", "session", "current", current_at, 0).unwrap();
         let served =
             cache::unrecorded_step(&conn, "pi", "session", current.step, &earlier).unwrap();
         let body = row_body("pi", "session", FeedSource::File, &served, None)
@@ -1482,7 +1529,7 @@ mod tests {
         append_runner_step(&conn, 1_000, &first).unwrap();
         let mut last = runner_step("last", 200);
         last.step.cache_read = Some(0);
-        let earlier = runner_only_steps(&conn, "pi", "session", "last", 200).unwrap();
+        let earlier = runner_only_steps(&conn, "pi", "session", "last", 200, 0).unwrap();
         let served = cache::unrecorded_step(&conn, "pi", "session", last.step, &earlier).unwrap();
         let body = row_body("pi", "session", FeedSource::File, &served, None)
             .unwrap()
@@ -1644,9 +1691,9 @@ mod tests {
         ] {
             let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let values: Vec<&dyn rusqlite::ToSql> = if sql == RUNNER_POSITIVE_SQL {
-                vec![&"pi", &"session", &"excluded"]
+                vec![&"pi", &"session", &"excluded", &0]
             } else {
-                vec![&"pi", &"session", &"excluded", &100]
+                vec![&"pi", &"session", &"excluded", &100, &0]
             };
             let plan = statement
                 .query_map(values.as_slice(), |row| row.get::<_, String>(3))
@@ -1749,6 +1796,7 @@ mod tests {
                 &step.session,
                 &step.step.step_ref,
                 step.step.occurred_at_ms,
+                0,
             )
             .unwrap();
             assert_eq!(
@@ -1821,7 +1869,7 @@ mod tests {
                 for at in [step.step.occurred_at_ms, step.step.occurred_at_ms + 1, 30] {
                     let full = full_runner_only_steps(&conn, &step.harness, &step.session, "probe");
                     let sought =
-                        runner_only_steps(&conn, &step.harness, &step.session, "probe", at)
+                        runner_only_steps(&conn, &step.harness, &step.session, "probe", at, 0)
                             .unwrap();
                     assert_eq!(
                         witness_signature(&sought, at),
@@ -1883,10 +1931,12 @@ mod tests {
                 append_runner_step(&tx, at, &runner_step(id, at)).unwrap(),
                 RunnerAppend::Appended
             );
+            prune_expired(&tx, at).unwrap();
             tx.commit().unwrap();
         }
         let page = read(
             &conn,
+            FEED_WINDOW_MS + 2,
             FeedReadRequest {
                 after: None,
                 limit: None,
@@ -1907,6 +1957,45 @@ mod tests {
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
         assert!(pruned < first_live);
+    }
+
+    /// An expired row can wait for the next prune. Until then it is neither served
+    /// nor a baseline or witness for a new step.
+    #[test]
+    fn an_expired_row_changes_no_answer_while_it_waits_for_the_prune() {
+        let first_at = FEED_WINDOW_MS;
+        let now = first_at + FEED_WINDOW_MS + 1;
+        let answers = [true, false].map(|pruned| {
+            let conn = conn();
+            let mut first = runner_step("first", first_at);
+            first.step.cache_read = Some(90);
+            append_runner_step(&conn, first_at, &first).unwrap();
+            if pruned {
+                prune_expired(&conn, now).unwrap();
+            }
+            let rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM step_feed", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, i64::from(!pruned));
+            let mut second = runner_step("second", now - 1);
+            second.step.cache_read = Some(0);
+            append_runner_step(&conn, now, &second).unwrap();
+            let request = |after: Option<&str>| FeedReadRequest {
+                after: after.map(str::to_owned),
+                limit: None,
+                harness: None,
+                session: None,
+            };
+            let refused = match read(&conn, now, request(Some("c0"))) {
+                Err(FeedError::Refused(refusal)) => refusal,
+                other => panic!("a cursor before the window was not refused: {other:?}"),
+            };
+            (read(&conn, now, request(None)).unwrap(), refused)
+        });
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(answers[0].0.rows.len(), 1);
+        assert_eq!(answers[0].0.rows[0]["verdict"], "unknown");
+        assert_eq!(answers[0].1.code, "cursor_expired");
     }
 
     #[test]
@@ -2008,6 +2097,7 @@ mod tests {
         }
         let page = read(
             &conn,
+            0,
             serde_json::from_value(serde_json::json!({"harness": "pi", "session": "chosen"}))
                 .unwrap(),
         )

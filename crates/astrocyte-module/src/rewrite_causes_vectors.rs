@@ -468,10 +468,9 @@ fn rewrite_cause_survives_evidence_and_feed_pruning() {
                     row.get(0)
                 })
                 .unwrap();
-            astrocyte_core::step_feed::append_changes(
+            astrocyte_core::step_feed::prune_expired(
                 conn,
                 latest + astrocyte_core::rewrite_evidence::EVIDENCE_WINDOW_MS + 1,
-                &[],
             )
             .unwrap();
             for table in ["step_evidence", "step_digest", "step_feed"] {

@@ -1112,6 +1112,7 @@ pub(super) mod tests {
     use super::*;
     use crate::refresher::tests::*;
     use crate::state::test_state;
+    use crate::test_support::{state_with_counted_log, wal_commit_frames, wal_frames};
     use astrocyte_core::catalog_client::CatalogCallError;
     use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse};
     use std::sync::atomic::{AtomicI64, AtomicUsize};
@@ -2736,47 +2737,6 @@ pub(super) mod tests {
         );
     }
 
-    /// What a SQLite write-ahead log holds: every frame, and the commit
-    /// frames among them, one per committed write transaction and so one per
-    /// fsync of the log under `synchronous=FULL`. Read from the file itself
-    /// rather than counted by the code under test. Frames are counted while
-    /// they carry the header's salt, which is where a log that was restarted
-    /// ends.
-    #[derive(Debug, Clone, Copy, Default)]
-    struct WalFrames {
-        frames: usize,
-        commits: usize,
-        /// Bytes those frames take in the log, frame headers included.
-        bytes: usize,
-    }
-
-    fn wal_frames(path: &std::path::Path) -> WalFrames {
-        let bytes = std::fs::read(path).unwrap_or_default();
-        if bytes.len() < 32 {
-            return WalFrames::default();
-        }
-        let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
-        let page_size = word(8) as usize;
-        let salt = &bytes[16..24];
-        let mut counted = WalFrames::default();
-        let mut frame = 32;
-        while frame + 24 + page_size <= bytes.len() && &bytes[frame + 8..frame + 16] == salt {
-            counted.frames += 1;
-            counted.bytes += 24 + page_size;
-            // A frame's database size after commit is non-zero only on the
-            // last frame of a transaction.
-            if word(frame + 4) != 0 {
-                counted.commits += 1;
-            }
-            frame += 24 + page_size;
-        }
-        counted
-    }
-
-    fn wal_commit_frames(path: &std::path::Path) -> usize {
-        wal_frames(path).commits
-    }
-
     /// Prices whatever is queued in a COPY of the live store
     /// (`PRICING_REHEARSAL_DB`) in commit groups of `PRICING_REHEARSAL_GROUP`
     /// events (default `PRICING_COMMIT_GROUP`; 1 is the old pass's one
@@ -2852,15 +2812,7 @@ pub(super) mod tests {
     #[test]
     fn pricing_commits_one_transaction_per_group() {
         let directory = tempfile::tempdir().unwrap();
-        let state = crate::state::leased_test_state(&directory);
-        let wal = directory.path().join("ledger.db-wal");
-        // No checkpoint may restart the log while it is being counted.
-        state
-            .with_conn(|conn| {
-                conn.pragma_update(None, "wal_autocheckpoint", 0)
-                    .map_err(|error| error.to_string())
-            })
-            .unwrap();
+        let (state, wal) = state_with_counted_log(&directory);
         // The first pass on a store also marks the coverage backfill drained,
         // which is one more commit; take it out of the count.
         run_pricing_pass(&state, 1, &NEVER_STOP).unwrap();

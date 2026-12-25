@@ -82,6 +82,7 @@ struct Inner {
     vault: RwLock<VaultCredentials>,
     producer_degraded: RwLock<BTreeMap<String, String>>,
     set_aside_watch: crate::set_aside_watch::SetAsideWatch,
+    tick_marks: crate::refresher::harness_drain::TickMarks,
     projection: RwLock<ProjectionSnapshot>,
     projection_degraded: RwLock<Option<String>>,
     spend_last_attempt_ms: Mutex<Option<i64>>,
@@ -176,20 +177,63 @@ fn sqlite_read_failure<E>(error: rusqlite::Error) -> StoreFailure<E> {
     StoreFailure::Store(format!("store read: {}", describe_sqlite_error(&error)))
 }
 
+/// What one ordered write committed, and what is still to be done about it.
+struct Committed<T> {
+    value: T,
+    /// Whether the operation reported a change that served state must follow.
+    changed: bool,
+    budget: budget::Writes,
+    feed: FeedWrites,
+}
+
+/// What a transaction did for the live step feed.
+#[derive(Default)]
+struct FeedWrites {
+    /// Event keys whose details arrived late. The feed takes them off their queue
+    /// in this transaction, and the recent-steps memory needs them after it.
+    late: Vec<i64>,
+    written: crate::step_feed::Written,
+}
+
+/// Bring the live step feed up to date in the transaction that recorded the
+/// steps. A failure is logged and leaves the transaction as the operation made
+/// it: the ledger must not lose a call because the feed could not serve it.
+fn append_step_feed(
+    tx: &Transaction<'_>,
+    feed: &crate::step_feed::FeedHub,
+    registered: bool,
+) -> FeedWrites {
+    let mut writes = FeedWrites::default();
+    let appended =
+        astrocyte_core::cache_diagnostics::pending_late_step_details(tx).and_then(|late| {
+            writes.late = late;
+            feed.append(tx, registered)
+        });
+    match appended {
+        Ok(written) => writes.written = written,
+        Err(error) => {
+            tracing::warn!(target: "astrocyte", error = %describe_sqlite_error(&error),
+                "live step feed not advanced; the next commit makes up for it");
+        }
+    }
+    writes
+}
+
 /// Run one ordered write transaction on `conn`: BEGIN, the caller's
-/// operation, COMMIT. Tail reads may roll back an unchanged transaction instead.
-/// Any error rolls the transaction back when it drops.
+/// operation, the live step feed, COMMIT. Tail reads may roll back an unchanged
+/// transaction instead. Any error rolls the transaction back when it drops.
 fn run_ordered_transaction<T, E>(
     conn: &Connection,
     operation: impl FnOnce(&Transaction<'_>) -> Result<(T, bool), E>,
     skip_unchanged: bool,
     registered: bool,
-) -> Result<(T, bool, budget::Writes), StoreFailure<E>> {
+    feed: &crate::step_feed::FeedHub,
+) -> Result<Committed<T>, StoreFailure<E>> {
     #[cfg(test)]
     TRANSACTION_ATTEMPTS.with(|count| count.set(count.get() + 1));
     let tx = conn.unchecked_transaction().map_err(sqlite_write_failure)?;
     let before = tx.total_changes();
-    let output = operation(&tx).map_err(StoreFailure::Operation)?;
+    let (value, changed) = operation(&tx).map_err(StoreFailure::Operation)?;
     if tx.total_changes() != before
         && crate::run_status::take_writer_marker(&tx).map_err(sqlite_write_failure)?
         && registered
@@ -200,13 +244,30 @@ fn run_ordered_transaction<T, E>(
     }
     if skip_unchanged && tx.total_changes() == before {
         tx.rollback().map_err(sqlite_write_failure)?;
-        return Ok((output.0, false, budget::Writes::default()));
+        return Ok(Committed {
+            value,
+            changed: false,
+            budget: budget::Writes::default(),
+            feed: FeedWrites::default(),
+        });
     }
-    let budget_writes = budget::take_writer_marker(&tx);
+    // In this transaction rather than after it: a commit of its own for the feed
+    // cost as much as the ledger's, also when it had nothing to add.
+    let feed = if changed {
+        append_step_feed(&tx, feed, registered)
+    } else {
+        FeedWrites::default()
+    };
+    let budget = budget::take_writer_marker(&tx);
     tx.commit().map_err(sqlite_write_failure)?;
     #[cfg(test)]
     TRANSACTION_COMMITS.with(|count| count.set(count.get() + 1));
-    Ok((output.0, output.1, budget_writes))
+    Ok(Committed {
+        value,
+        changed,
+        budget,
+        feed,
+    })
 }
 
 #[cfg(test)]
@@ -384,6 +445,7 @@ impl SharedState {
         }
         state.reload_budget()?;
         state.refresh_projection()?;
+        state.advance_recent_steps(&FeedWrites::default());
         Ok(state)
     }
 
@@ -404,6 +466,7 @@ impl SharedState {
             vault: RwLock::default(),
             producer_degraded: RwLock::new(BTreeMap::new()),
             set_aside_watch: crate::set_aside_watch::SetAsideWatch::default(),
+            tick_marks: crate::refresher::harness_drain::TickMarks::default(),
             projection_degraded: RwLock::new(None),
             spend_last_attempt_ms: Mutex::new(None),
             multiplier_plan_refusal: Mutex::new(None),
@@ -632,7 +695,8 @@ impl SharedState {
             StoreFailure::Store("store writer fence poisoned".into())
         })?;
         let registered = self.quota_bus().hello_acked();
-        let (value, changed, budget_writes) = match &self.0.store {
+        let feed = self.step_feed();
+        let committed = match &self.0.store {
             StateStore::Leased { store, .. } => {
                 // As in `with_conn`: the store wrapper's own error and the
                 // transaction's error are reported separately, and neither is
@@ -640,12 +704,17 @@ impl SharedState {
                 let mut outcome = None;
                 store
                     .with_conn(|conn| {
-                        let committed =
-                            run_ordered_transaction(conn, operation, skip_unchanged, registered);
+                        let committed = run_ordered_transaction(
+                            conn,
+                            operation,
+                            skip_unchanged,
+                            registered,
+                            feed,
+                        );
                         if committed.is_ok() {
                             self.0.runs_feed.committed(conn);
                         }
-                        if matches!(&committed, Ok((_, true, _))) {
+                        if committed.as_ref().is_ok_and(|committed| committed.changed) {
                             crate::bus_publications::publish_watermark_on_connection(self, conn);
                         }
                         outcome = Some(committed);
@@ -664,19 +733,20 @@ impl SharedState {
                     .lock()
                     .map_err(|_| StoreFailure::Store("store mutex poisoned".into()))?;
                 let committed =
-                    run_ordered_transaction(&guard, operation, skip_unchanged, registered)?;
+                    run_ordered_transaction(&guard, operation, skip_unchanged, registered, feed)?;
                 self.0.runs_feed.committed(&guard);
-                if committed.1 {
+                if committed.changed {
                     crate::bus_publications::publish_watermark_on_connection(self, &guard);
                 }
                 committed
             }
         };
-        self.0.budget.committed(budget_writes);
-        if changed {
+        self.0.budget.committed(committed.budget);
+        if committed.changed {
             self.refresh_projection_or_mark_stale();
+            self.advance_recent_steps(&committed.feed);
         }
-        Ok(value)
+        Ok(committed.value)
     }
 
     /// Notify the serving owner of a broken internal invariant. Keep the
@@ -1025,6 +1095,10 @@ impl SharedState {
         &self.0.set_aside_watch
     }
 
+    pub(crate) fn tick_marks(&self) -> &crate::refresher::harness_drain::TickMarks {
+        &self.0.tick_marks
+    }
+
     /// Returns true when this source's store is first seen or changes presence.
     pub(crate) fn source_discovery_changed(&self, source_key: &str, present: bool) -> bool {
         let mut outcomes = self
@@ -1091,16 +1165,15 @@ impl SharedState {
             .projection_degraded
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        self.advance_recent_steps();
         Ok(())
     }
 
     /// Fold the steps committed since the last call into the recent-steps
-    /// memory. Part of the post-commit projection refresh, so it runs under
-    /// the writer fence on the writer's connection and reads only the events
-    /// recorded since the previous refresh. A failure is logged and leaves
-    /// memory off; `usage.cache.steps` then reads the store.
-    fn advance_recent_steps(&self) {
+    /// memory, then tell the live step feed's subscribers. Follows the projection
+    /// refresh after a commit, under the writer fence on the writer's connection,
+    /// and reads only the events recorded since the previous call. A failure is
+    /// logged and leaves memory off; `usage.cache.steps` then reads the store.
+    fn advance_recent_steps(&self, feed: &FeedWrites) {
         let now_ms = self.recent_steps_now_ms();
         let mut memory = self
             .0
@@ -1108,33 +1181,30 @@ impl SharedState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let advanced = self.with_conn(|conn| {
-            let late = astrocyte_core::cache_diagnostics::pending_late_step_details(conn)
-                .map_err(|error| describe_sqlite_error(&error))?;
             let advanced = memory
-                .advance(conn, &late, now_ms)
+                .advance(conn, &feed.late, now_ms)
                 .map_err(|error| describe_sqlite_error(&error));
             if let Err(error) = advanced {
                 tracing::warn!(target: "astrocyte", %error,
                     "recent cache steps not advanced; usage.cache.steps reads the store");
             }
             // After memory, so a subscriber told of a step finds it there.
-            self.publish_step_feed(conn, &late);
+            self.publish_step_feed(conn, feed.written);
             Ok(())
         });
         if let Err(error) = advanced {
             tracing::warn!(target: "astrocyte", %error,
-                "late step details not read after a commit; cache memory and feed not advanced");
+                "cache memory and step feed subscribers not brought up to date after a commit");
         }
     }
 
-    /// Append the steps committed since the last call to the live step feed,
-    /// then tell `usage.steps.subscribe` subscribers. Must run only after the
-    /// commit that recorded the steps: a notice for a step that then rolled
-    /// back would announce a row that never existed.
-    fn publish_step_feed(&self, conn: &Connection, late: &[i64]) {
-        if let Err(error) = self.0.step_feed.publish(conn, now_ms(), late) {
+    /// Tell `usage.steps.subscribe` subscribers of the feed rows committed since
+    /// the last call. Must run only after the commit that holds them: a notice
+    /// for a step that then rolled back would announce a row that never existed.
+    fn publish_step_feed(&self, conn: &Connection, written: crate::step_feed::Written) {
+        if let Err(error) = self.0.step_feed.publish(conn, written) {
             tracing::warn!(target: "astrocyte", error = %describe_sqlite_error(&error),
-                "live step feed not advanced");
+                "live step feed subscribers not told; the next commit tells them");
         }
     }
 
@@ -1195,7 +1265,7 @@ impl SharedState {
         self.with_conn(|conn| {
             self.0
                 .step_feed
-                .publish_runner(conn, now_ms(), step)
+                .publish_runner(conn, step)
                 .map_err(|error| describe_sqlite_error(&error))
         })
     }
@@ -1536,6 +1606,7 @@ pub fn test_state() -> SharedState {
         0,
     );
     state.refresh_projection().unwrap();
+    state.advance_recent_steps(&FeedWrites::default());
     state
 }
 

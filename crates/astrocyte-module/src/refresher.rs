@@ -88,6 +88,8 @@ mod source_drain;
 #[path = "refresher/summaries.rs"]
 mod summaries;
 #[cfg(test)]
+mod tick_marks_tests;
+#[cfg(test)]
 #[path = "refresher/time_window_requeue_tests.rs"]
 mod time_window_requeue_tests;
 
@@ -1335,6 +1337,7 @@ fn run_iteration_all(
     stop: &AtomicBool,
 ) -> Vec<String> {
     let mut failed = Vec::new();
+    state.tick_marks().begin();
     let mut drain = |source: &dyn harness_drain::HarnessSource| {
         if !drain_harness(state, source, stop) {
             failed.push(source.source_key().to_owned());
@@ -1416,6 +1419,9 @@ fn run_iteration_all(
             ProducerDrain::Failed => failed.push(producer.source_key.clone()),
         }
     }
+    // Before the stages below and after this tick, which read how current each
+    // source is. Also when stopping: these sources were read.
+    failed.extend(harness_drain::write_tick_marks(state));
     if !stop.load(Ordering::Relaxed) {
         if let Some((capacity, ticket)) = capacity.and_then(|capacity| {
             state

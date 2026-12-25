@@ -162,7 +162,7 @@ pub(crate) fn step_details(
 #[path = "read_batches.rs"]
 pub(crate) mod read_batches;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -295,16 +295,33 @@ impl DrainMode {
             Ok(windows.hot_paths(now))
         }
     }
+    /// Write what a drain of `key` read. A full drain also returns the mark of
+    /// its success. The mark commits with the calls, evidence or position the
+    /// operation wrote; without any of them it can wait for the tick (see
+    /// [`TickMarks`]). A transaction that changes nothing is rolled back.
     pub(crate) fn write<T>(
         self,
         state: &SharedState,
-        operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, bool), String>,
+        key: &str,
+        operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, Option<Mark>), String>,
     ) -> Result<T, String> {
-        if self.is_full() {
-            state.ordered_write(operation)
-        } else {
-            state.ordered_tail_write(operation)
-        }
+        state.ordered_tail_write(|tx| {
+            let before = tx.total_changes();
+            let (value, mark) = operation(tx)?;
+            let mark = if tx.total_changes() == before {
+                mark.and_then(|mark| state.tick_marks().keep(key, mark))
+            } else {
+                if self.is_full() {
+                    // An earlier batch's mark would undo what this one says.
+                    state.tick_marks().take(key);
+                }
+                mark
+            };
+            if let Some(mark) = mark {
+                mark(tx)?;
+            }
+            Ok((value, true))
+        })
     }
     pub(crate) fn is_full(self) -> bool {
         self == Self::Full
@@ -355,6 +372,73 @@ impl DrainMode {
         }
         Ok(())
     }
+}
+
+/// Writes into a source's runtime row when it was last read successfully and
+/// whether something is left to read.
+pub(crate) type Mark = Box<dyn Fn(&rusqlite::Transaction<'_>) -> Result<(), String> + Send>;
+
+/// The marks of the sources in which a full tick found nothing new. The tick
+/// writes them in one transaction when it has drained every source, since a
+/// commit costs the same however little is in it. If the process ends before
+/// that, only the times of the last successful reads are older. Outside a tick
+/// nothing is kept, and each drain writes its own mark.
+#[derive(Default)]
+pub(crate) struct TickMarks(std::sync::Mutex<Option<BTreeMap<String, Mark>>>);
+
+impl TickMarks {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<BTreeMap<String, Mark>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn begin(&self) {
+        *self.lock() = Some(BTreeMap::new());
+    }
+
+    /// Keep a mark for the tick, or give it back if no tick is running.
+    fn keep(&self, key: &str, mark: Mark) -> Option<Mark> {
+        match self.lock().as_mut() {
+            Some(marks) => {
+                marks.insert(key.to_owned(), mark);
+                None
+            }
+            None => Some(mark),
+        }
+    }
+
+    fn take(&self, key: &str) -> Option<Mark> {
+        self.lock().as_mut()?.remove(key)
+    }
+}
+
+/// Write the marks kept during the tick, and return the sources whose mark could
+/// not be written. Such a source counts as not read, as when its own transaction
+/// fails.
+pub(super) fn write_tick_marks(state: &SharedState) -> Vec<String> {
+    let marks = state.tick_marks().lock().take().unwrap_or_default();
+    if marks.is_empty() {
+        return Vec::new();
+    }
+    let together = state.ordered_write(|tx| {
+        for mark in marks.values() {
+            mark(tx)?;
+        }
+        Ok(((), true))
+    });
+    if together.is_ok() {
+        return Vec::new();
+    }
+    // One source's failure must not cost the others their marks.
+    let mut failed = Vec::new();
+    for (key, mark) in marks {
+        if let Err(reason) = state.ordered_write(|tx| mark(tx).map(|()| ((), true))) {
+            mark_drain_failed(state, &key, reason);
+            failed.push(key);
+        }
+    }
+    failed
 }
 
 #[cfg(test)]
@@ -590,7 +674,7 @@ pub(crate) fn record_source_discovery(
 }
 
 pub(crate) fn ensure_runtime_row(state: &SharedState, key: &str) -> Result<(), String> {
-    state.ordered_write(|tx| {
+    state.ordered_tail_write(|tx| {
         let changed = ensure_runtime_row_in_tx(tx, key)
             .map_err(|error| format!("initialize {key} source runtime: {error}"))?;
         Ok(((), changed > 0))
@@ -613,7 +697,7 @@ pub(crate) fn ensure_runtime_row_in_tx(
 /// the last hour no longer speaks for it either.
 pub(crate) fn remove_runtime_row(state: &SharedState, key: &str) -> Result<(), String> {
     state.set_aside_watch().forget(key);
-    state.ordered_write(|tx| {
+    state.ordered_tail_write(|tx| {
         let changed = tx
             .execute("DELETE FROM source_runtime WHERE source_key=?1", [key])
             .map_err(|error| format!("remove absent {key} source runtime: {error}"))?;
@@ -805,6 +889,17 @@ pub(crate) fn record_events_in_tx(
     Ok(dispositions)
 }
 
+/// [`mark_progress_in_tx`] as the mark of a full drain.
+pub(crate) fn progress_mark(
+    key: &str,
+    label: &str,
+    recorded_at_ms: i64,
+    coverage: Coverage,
+) -> Mark {
+    let (key, label) = (key.to_owned(), label.to_owned());
+    Box::new(move |tx| mark_progress_in_tx(tx, &key, &label, recorded_at_ms, coverage))
+}
+
 /// Record every request in one transaction and mark the source current, for
 /// tests that don't need set-aside evidence or progress.
 ///
@@ -849,7 +944,7 @@ pub(crate) fn record_requests_and_progress(
         return Ok(RecordTally::default());
     }
     let mut stopped = false;
-    let committed = mode.write(state, |tx| {
+    let committed = mode.write(state, key, |tx| {
         if requests.is_empty() && stop_requested() {
             stopped = true;
             return Err(format!("{key} ingest stopped"));
@@ -864,11 +959,11 @@ pub(crate) fn record_requests_and_progress(
             stop_requested,
             &mut stopped,
         )?;
-        if mode.is_full() {
-            mark_progress_in_tx(tx, key, key, recorded_at_ms, coverage)?;
-        }
         let newly_seen = record_set_aside_in_tx(tx, key, evidence, recorded_at_ms)?;
-        Ok(((dispositions, newly_seen), true))
+        let mark = mode
+            .is_full()
+            .then(|| progress_mark(key, key, recorded_at_ms, coverage));
+        Ok(((dispositions, newly_seen), mark))
     });
     let (dispositions, newly_seen) = match committed {
         Ok(dispositions) => dispositions,
@@ -898,7 +993,13 @@ pub(crate) fn mark_drain_degraded(
     reason: &str,
     warn_reason: Option<&str>,
 ) {
+    // A mark that waits for the tick was made before the problem was seen. Write
+    // it first, so it can't declare the source current afterwards.
+    let waiting = state.tick_marks().take(key);
     let degraded = state.ordered_write(|tx| {
+        if let Some(mark) = &waiting {
+            mark(tx)?;
+        }
         mark_pending_unknown_in_tx(tx, key)?;
         Ok(((), true))
     });

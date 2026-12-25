@@ -689,10 +689,10 @@ fn record_requests(
         return Ok(());
     }
     use crate::refresher::harness_drain::{
-        mark_progress_in_tx, record_events_in_tx, record_set_aside_in_tx, Coverage, RecordTally,
+        progress_mark, record_events_in_tx, record_set_aside_in_tx, Coverage, RecordTally,
     };
     let mut stopped = false;
-    let committed = mode.write(state, |tx| {
+    let committed = mode.write(state, CODEX_SOURCE_KEY, |tx| {
         if requests.is_empty() && stop_requested() {
             stopped = true;
             return Err("Codex ingest stopped".into());
@@ -710,13 +710,13 @@ fn record_requests(
             stop_requested,
             &mut stopped,
         )?;
-        if mode.is_full() {
+        let mark = mode.is_full().then(|| {
             let unreadable =
                 !(outcome.archive_retries.is_empty() && outcome.read_errors.is_empty());
             let coverage = Coverage::of(more_to_read, unreadable);
-            mark_progress_in_tx(tx, CODEX_SOURCE_KEY, "Codex", recorded_at_ms, coverage)?;
-        }
-        Ok(((dispositions, newly_seen), true))
+            progress_mark(CODEX_SOURCE_KEY, "Codex", recorded_at_ms, coverage)
+        });
+        Ok(((dispositions, newly_seen), mark))
     });
     let (dispositions, newly_seen) = match committed {
         Ok(committed) => committed,

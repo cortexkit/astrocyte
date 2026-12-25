@@ -315,7 +315,10 @@ fn write_cursor(
          through_seq=excluded.through_seq,
          feed_id=COALESCE(excluded.feed_id,media_feed_cursor.feed_id),
          skipped_local=media_feed_cursor.skipped_local+excluded.skipped_local,
-         pending_ack=excluded.pending_ack",
+         pending_ack=excluded.pending_ack
+         WHERE through_seq IS NOT excluded.through_seq
+            OR feed_id IS NOT COALESCE(excluded.feed_id,feed_id)
+            OR excluded.skipped_local<>0 OR pending_ack IS NOT excluded.pending_ack",
         params![
             SOURCE_KEY,
             seq.to_string(),
@@ -474,7 +477,7 @@ impl ColliculusSource {
             let should_ack = has_entries && observed_cursor;
             pending_ack = (should_ack && page_feed_id.is_some()) || (pending_ack && next == cursor);
             let mut stopped = false;
-            let committed = state.ordered_write(|tx| {
+            let committed = harness_drain::DrainMode::Full.write(state, SOURCE_KEY, |tx| {
                 let mut local = 0_i64;
                 let mut evidence = Vec::new();
                 let mut quarantined = false;
@@ -563,13 +566,13 @@ impl ColliculusSource {
                 )?;
                 harness_drain::ensure_runtime_row_in_tx(tx, SOURCE_KEY)
                     .map_err(|error| error.to_string())?;
-                harness_drain::mark_current_in_tx(tx, SOURCE_KEY, SOURCE_KEY, now)?;
-                tx.execute(
-                    "UPDATE source_runtime SET pending_unknown=?2 WHERE source_key=?1",
-                    params![SOURCE_KEY, has_entries],
-                )
-                .map_err(|error| error.to_string())?;
-                Ok(((new, newly_recorded, quarantined), true))
+                let mark = harness_drain::progress_mark(
+                    SOURCE_KEY,
+                    SOURCE_KEY,
+                    now,
+                    harness_drain::Coverage::of(has_entries, false),
+                );
+                Ok(((new, newly_recorded, quarantined), Some(mark)))
             });
             let (new, newly_recorded, anomalous) = match committed {
                 Err(_) if stopped => return Err(FeedError::Stopped),
@@ -585,7 +588,7 @@ impl ColliculusSource {
                 more = false;
                 break;
             }
-            // ordered_write returns only after SQLite commits events, evidence,
+            // The write returns only after SQLite commits events, evidence,
             // coverage and the cursor. No acknowledgement can precede that act.
             if should_ack {
                 self.acknowledge(state, &mut route, cursor, page_feed_id.as_deref(), stop)

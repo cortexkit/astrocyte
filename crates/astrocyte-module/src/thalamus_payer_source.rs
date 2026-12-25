@@ -125,7 +125,12 @@ impl ThalamusPayerSource {
                 return Err(SourceDrainError::Stopped);
             }
             let complete = !page.filling_links && page.through >= page.high_water;
-            let (newly_seen, newly_read) = mode.write(state, |tx| {
+            let moved = cursor.as_ref().is_none_or(|cursor| {
+                cursor.incarnation != page.incarnation
+                    || cursor.through != page.through
+                    || cursor.link_through != page.link_through
+            });
+            let (newly_seen, newly_read) = mode.write(state, SOURCE_KEY, |tx| {
                 harness_drain::ensure_runtime_row_in_tx(tx,SOURCE_KEY).map_err(sql)?;
                 for session in &page.sessions {
                     tx.execute("INSERT OR IGNORE INTO thalamus_payer_session(harness,session,owner_principal,declared_at_ms) VALUES (?1,?2,?3,?4)",params![session.harness,session.session,session.owner,session.declared_at]).map_err(sql)?;
@@ -147,12 +152,18 @@ impl ThalamusPayerSource {
                     record_run_link(tx, record)?;
                 }
                 let newly_seen = harness_drain::record_set_aside_in_tx(tx,SOURCE_KEY,&evidence,at)?;
-                tx.execute("INSERT INTO thalamus_payer_cursor(singleton,incarnation,through_seq,link_through_seq) VALUES (1,?1,?2,?3) ON CONFLICT(singleton) DO UPDATE SET incarnation=excluded.incarnation,through_seq=excluded.through_seq,link_through_seq=excluded.link_through_seq",params![page.incarnation,page.through,page.link_through]).map_err(sql)?;
-                tx.execute("UPDATE source_runtime SET lineage=?2,consumed_ordinal=?3,high_water_ordinal=?4,last_success_ms=?5,pending_known=?6,pending_unknown=0 WHERE source_key=?1",params![SOURCE_KEY,page.incarnation,page.through,page.high_water,at,page.high_water.saturating_sub(page.through)]).map_err(sql)?;
-                if complete {
-                    store_watermark_in_tx(tx,at)?;
+                if moved {
+                    tx.execute("INSERT INTO thalamus_payer_cursor(singleton,incarnation,through_seq,link_through_seq) VALUES (1,?1,?2,?3) ON CONFLICT(singleton) DO UPDATE SET incarnation=excluded.incarnation,through_seq=excluded.through_seq,link_through_seq=excluded.link_through_seq",params![page.incarnation,page.through,page.link_through]).map_err(sql)?;
                 }
-                Ok(((newly_seen,newly_read),true))
+                let (incarnation, through, high_water) = (page.incarnation.clone(), page.through, page.high_water);
+                let mark: harness_drain::Mark = Box::new(move |tx| {
+                    tx.execute("UPDATE source_runtime SET lineage=?2,consumed_ordinal=?3,high_water_ordinal=?4,last_success_ms=?5,pending_known=?6,pending_unknown=0 WHERE source_key=?1",params![SOURCE_KEY,incarnation,through,high_water,at,high_water.saturating_sub(through)]).map_err(sql)?;
+                    if complete {
+                        store_watermark_in_tx(tx,at)?;
+                    }
+                    Ok(())
+                });
+                Ok(((newly_seen,newly_read),Some(mark)))
             })?;
             // Most payer rows only say who paid for a call that a transcript
             // reader records. Compare unreadable rows with the rows that were

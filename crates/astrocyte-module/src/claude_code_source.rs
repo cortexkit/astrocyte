@@ -846,7 +846,7 @@ fn record_requests_with_coverage(
         return Ok(());
     }
     let mut stopped = false;
-    let committed = mode.write(state, |tx| {
+    let committed = mode.write(state, source_key, |tx| {
         if requests.is_empty() && stop_requested() {
             stopped = true;
             return Err("Claude Code ingest stopped".into());
@@ -924,15 +924,14 @@ fn record_requests_with_coverage(
             }
             dispositions.push(result.disposition);
         }
-        if mode.is_full() {
-            crate::refresher::harness_drain::mark_progress_in_tx(
-                tx,
+        let mark = mode.is_full().then(|| {
+            crate::refresher::harness_drain::progress_mark(
                 source_key,
                 "Claude Code",
                 recorded_at_ms,
                 coverage,
-            )?;
-        }
+            )
+        });
         Ok((
             (
                 dispositions,
@@ -941,7 +940,7 @@ fn record_requests_with_coverage(
                 quarantined_refs,
                 resolution,
             ),
-            true,
+            mark,
         ))
     });
     let (dispositions, thalamus_skips, newly_seen, quarantined_refs, resolution) = match committed {

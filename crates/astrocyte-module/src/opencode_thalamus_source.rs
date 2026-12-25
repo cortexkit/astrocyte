@@ -460,16 +460,8 @@ impl OpenCodeThalamusSource {
             declarations_known && problems.is_empty() && !multiplier_uncovered && payer_waiting == 0
         });
         let mut stopped = false;
-        state
-            .ordered_write(|tx| {
-                record_pass_in_tx(
-                    tx,
-                    at,
-                    multiplier_pending,
-                    multiplier_covered_through_ms,
-                    stores.as_ref(),
-                )?;
-                store_watermark_in_tx(tx, watermark, at)?;
+        DrainMode::Full
+            .write(state, SOURCE_KEY, |tx| {
                 // A declaration alone cannot publish aliases. Commit them with
                 // the pass bookkeeping only after that store was read successfully.
                 astrocyte_core::attribution::append_alias_batch(tx, &aliases)?;
@@ -477,7 +469,17 @@ impl OpenCodeThalamusSource {
                     stopped = true;
                     return Err("OpenCode session pass stopped".into());
                 }
-                Ok(((), true))
+                let mark: harness_drain::Mark = Box::new(move |tx| {
+                    record_pass_in_tx(
+                        tx,
+                        at,
+                        multiplier_pending,
+                        multiplier_covered_through_ms,
+                        stores.as_ref(),
+                    )?;
+                    store_watermark_in_tx(tx, watermark, at)
+                });
+                Ok(((), Some(mark)))
             })
             .map_err(|reason| {
                 if stopped {
