@@ -137,8 +137,9 @@ fn doctor_missing_store() {
     assert!(entries_under(&homes.config).is_empty());
 }
 
-/// The connection stands in for a running Spending Tracker. The store would be
-/// too new, but nothing is said about a store that may change at any moment.
+/// The connection stands in for a running Spending Tracker. The store's schema is
+/// newer than the program, but what a check reads can be outdated a moment later,
+/// so it only reports that the store is in use.
 #[test]
 fn doctor_store_in_use_is_not_checked() {
     let homes = Homes::new();

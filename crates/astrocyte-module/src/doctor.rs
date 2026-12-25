@@ -63,7 +63,8 @@ fn check_store(store: &str, mode: Mode) -> Result<Vec<Finding>, CheckError> {
                 [],
             )?]);
         }
-        // What keeps this check from the file keeps the Spending Tracker from it, too.
+        // A store that this account may not open, or that isn't a file, stops the
+        // Spending Tracker's start as well.
         Err(NotRead::CannotAsk(error))
             if matches!(
                 error.kind(),
