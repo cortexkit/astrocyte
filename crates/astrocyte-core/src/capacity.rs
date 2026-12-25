@@ -201,6 +201,11 @@ impl CapacityFreshness {
     }
 }
 
+/// How long the stored times of the last attempt and success may lag behind quota
+/// events that bring no new reading. Far less than any freshness horizon, and a
+/// lag only makes a reading look older than it is, never fresher.
+const KNOWN_READING_LAG_MS: i64 = 30_000;
+
 /// Persists one validated response inside a transaction owned by the caller,
 /// deleting missing labeled accounts only for providers declared complete by
 /// that same response.
@@ -214,6 +219,8 @@ pub fn apply_snapshot_in_tx(
 
 /// Apply an event for exactly one quota account, without inventory retirement authority.
 /// An absent account label addresses only provider-current readings, never labeled accounts.
+/// If every reading is known already, this changes nothing at all while the stored times are
+/// at most `KNOWN_READING_LAG_MS` old, so the caller can roll back rather than commit.
 pub fn apply_account_in_tx(
     tx: &Transaction<'_>,
     snapshot: &CapacitySnapshot,
@@ -250,6 +257,7 @@ fn apply_readings_in_tx(
     now_ms: i64,
     retire_accounts: bool,
 ) -> rusqlite::Result<()> {
+    let changes_before = tx.total_changes();
     let degraded_entries = i64::try_from(snapshot.degraded_entries).map_err(|_| {
         rusqlite::Error::InvalidParameterName("degraded entry count exceeds SQLite range".into())
     })?;
@@ -534,6 +542,30 @@ fn apply_readings_in_tx(
     } else {
         Some("capacity response contained no usable windows".to_string())
     };
+    if !retire_accounts && tx.total_changes() == changes_before {
+        let recent = tx
+            .prepare_cached(
+                "SELECT runtime_variant='active'
+                   AND CASE WHEN ?2 THEN last_success_ms ELSE last_attempt_ms END
+                       BETWEEN ?1-?3 AND ?1
+                   AND (?4 OR (degraded_entries=?5 AND detail IS ?6))
+                 FROM capacity_runtime WHERE id=1",
+            )?
+            .query_row(
+                params![
+                    now_ms,
+                    succeeded,
+                    KNOWN_READING_LAG_MS,
+                    attempt_only,
+                    degraded_entries,
+                    detail
+                ],
+                |row| row.get::<_, Option<bool>>(0),
+            )?;
+        if recent == Some(true) {
+            return Ok(());
+        }
+    }
     match (runtime_variant.as_str(), succeeded) {
         ("configured_unavailable" | "active", false) if attempt_only => {
             tx.execute(

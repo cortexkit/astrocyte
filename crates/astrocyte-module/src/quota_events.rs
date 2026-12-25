@@ -363,7 +363,8 @@ pub(crate) fn drain(state: &SharedState, stop: &AtomicBool) {
             state.quota_bus().owe_snapshot();
             Ok(())
         } else {
-            state.ordered_write(|tx| {
+            // Rolls back when the reading was known and the stored times are recent.
+            state.ordered_tail_write(|tx| {
                 apply_account_in_tx(
                     tx,
                     &reading.snapshot,

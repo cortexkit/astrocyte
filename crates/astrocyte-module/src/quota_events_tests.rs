@@ -232,6 +232,106 @@ fn admit(state: &SharedState, person: Option<&str>) -> bool {
     fetched
 }
 
+/// A reading of a credential without an account is stored only as a sample. When
+/// it repeats a known one, nothing but the runtime's times could move.
+#[test]
+fn a_known_reading_moves_the_stored_times_at_most_every_thirty_seconds() {
+    let (state, _) = seeded();
+    let deliver = |fetched_at: &str| {
+        let control = state.quota_bus();
+        let boundary = control.0.lock().unwrap().snapshot_boundary_ms;
+        let reading = astrocyte_core::capacity::CapacityProviderReading {
+            provider: "codex".into(),
+            api_provider: None,
+            credential_ref: Some("credential".into()),
+            pool_key: "slot:primary".into(),
+            slot_kind: "primary".into(),
+            external_id: None,
+            title: None,
+            extra_ordinal: None,
+            used_percent: 20.0,
+            raw_used_percent: None,
+            resets_at: None,
+            window_minutes: None,
+            model_scope: None,
+            used_count: None,
+            total_count: None,
+            source: None,
+            fetched_at: Some(fetched_at.into()),
+        };
+        let snapshot = CapacitySnapshot {
+            windows: Vec::new(),
+            person_windows: Vec::new(),
+            people: AccountPeople::new(),
+            observations: Vec::new(),
+            provider_readings: vec![reading],
+            windowless_entries: Vec::new(),
+            complete_providers: None,
+            degraded_entries: 0,
+        };
+        let mut event = notice(2, "run1");
+        event.account = None;
+        let completed = control.submit(&event, snapshot, boundary + 1).unwrap();
+        let commits = crate::state::transaction_commits_for_test();
+        drain(&state, &AtomicBool::new(false));
+        runtime().block_on(completed).unwrap().unwrap();
+        crate::state::transaction_commits_for_test() - commits
+    };
+    let last_success = || {
+        state
+            .with_conn(|conn| {
+                astrocyte_core::capacity::freshness(conn).map_err(|error| error.to_string())
+            })
+            .unwrap()
+            .last_success_ms
+            .unwrap()
+    };
+    let set_times = |at: i64| {
+        state
+            .ordered_write(|tx| {
+                tx.execute(
+                    "UPDATE capacity_runtime SET last_success_ms=?1,last_attempt_ms=?1",
+                    [at],
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(((), true))
+            })
+            .unwrap();
+        at
+    };
+    let known = "2026-10-18T10:00:00Z";
+    assert_eq!(deliver(known), 1);
+
+    let recent = set_times(now_ms() - 10_000);
+    assert_eq!(deliver(known), 0);
+    assert_eq!(last_success(), recent);
+    assert_eq!(
+        deliver("2026-10-18T10:01:00Z"),
+        1,
+        "a new reading is stored"
+    );
+    assert!(last_success() > recent);
+
+    let older = set_times(now_ms() - 30_001);
+    assert_eq!(deliver(known), 1);
+    assert!(last_success() > older);
+
+    // A clock that went back must not freeze the times.
+    let ahead = set_times(now_ms() + 600_000);
+    assert_eq!(deliver(known), 1);
+    assert!(last_success() < ahead);
+
+    // Neither may a failure recorded since then stay on show.
+    state
+        .ordered_write(|tx| {
+            astrocyte_core::capacity::record_failed_attempt(tx, now_ms(), "unreachable")
+                .map_err(|error| error.to_string())?;
+            Ok(((), true))
+        })
+        .unwrap();
+    assert_eq!(deliver(known), 1);
+}
+
 #[test]
 fn an_event_of_a_shared_account_is_stored_by_its_person() {
     let (state, people) = seeded_people(vec!["alice", "bob"], &["alice", "bob"]);
