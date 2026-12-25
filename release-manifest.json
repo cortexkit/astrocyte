@@ -1,5 +1,5 @@
 {
-  "requires_core": "0.25.36",
+  "requires_core": "0.25.37",
   "stores": {
     "store.db": 108
   }
