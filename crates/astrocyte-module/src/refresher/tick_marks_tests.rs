@@ -185,7 +185,8 @@ fn a_tick_of_idle_sources_commits_once_and_marks_each_of_them() {
     let before = wal_commit_frames(&log);
     let started = current_time_ms();
     assert_eq!(sources.tick(&state), [""; 0]);
-    assert_eq!(wal_commit_frames(&log) - before, 1);
+    // The payer source marks itself at once, and the others share a commit.
+    assert_eq!(wal_commit_frames(&log) - before, 2);
     for key in KEYS {
         let (last_success, pending) = runtime(&state, key);
         assert!(last_success.is_some_and(|at| at >= started), "{key}");
@@ -211,8 +212,9 @@ fn a_tick_marks_a_busy_and_an_idle_source_but_not_a_failing_one() {
     let started = current_time_ms();
     let before = wal_commit_frames(&log);
     assert_eq!(sources.tick(&state), ["kimi"]);
-    // Pi's call with its mark, Kimi's failure, and the idle sources together.
-    assert_eq!(wal_commit_frames(&log) - before, 3);
+    // The payer source, Pi's call with its mark, Kimi's failure, and the idle
+    // sources together.
+    assert_eq!(wal_commit_frames(&log) - before, 4);
     let calls: i64 = state
         .with_conn(|conn| {
             conn.query_row(
@@ -230,6 +232,52 @@ fn a_tick_marks_a_busy_and_an_idle_source_but_not_a_failing_one() {
         let (last_success, pending) = runtime(&state, key);
         assert!(last_success.is_some_and(|at| at >= started), "{key}");
         assert!(!pending, "{key}");
+    }
+}
+
+/// Notes when the payer source was last read, as the transcripts read after it
+/// in the same tick see it.
+struct PayerReadSeen(std::sync::Mutex<Option<i64>>);
+
+impl HarnessSource for PayerReadSeen {
+    fn source_key(&self) -> &'static str {
+        "omp"
+    }
+
+    fn drain_for_health(
+        &self,
+        state: &SharedState,
+        _at: i64,
+        _stop: &AtomicBool,
+    ) -> Result<Option<String>, SourceDrainError> {
+        *self.0.lock().unwrap() = Some(state.with_conn(|conn| {
+            conn.query_row(
+                "SELECT updated_at_ms FROM read_watermark WHERE source_key='thalamus-payer'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })?);
+        Ok(None)
+    }
+}
+
+/// A hosted Pi call in an undeclared session is recorded once the payer store was
+/// read after the call began. If that read showed only at the end of its tick,
+/// such a call would wait for the next one.
+#[test]
+fn transcripts_see_the_payer_read_of_their_own_tick() {
+    let state = test_state();
+    let directory = tempfile::tempdir().unwrap();
+    drop(thalamus_payer::open_store(directory.path()));
+    let payers =
+        thalamus_payer_source::ThalamusPayerSource::from_data_home(directory.path().into());
+    let seen = PayerReadSeen(std::sync::Mutex::new(None));
+    for _ in 0..2 {
+        let started = current_time_ms();
+        tick(&state, None, &[&payers, &seen]);
+        assert!(seen.0.lock().unwrap().is_some_and(|at| at >= started));
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 

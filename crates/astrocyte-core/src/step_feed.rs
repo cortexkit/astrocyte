@@ -1032,16 +1032,19 @@ fn prune(conn: &Connection, window_start: i64) -> rusqlite::Result<bool> {
     Ok(expired == PRUNE_BATCH)
 }
 
+/// Walks the table from its oldest row, which reads only what the next prune
+/// deletes. With the index on `committed_at_ms`, SQLite would sort a whole day.
+const EXPIRED_THROUGH_SQL: &str =
+    "SELECT MAX(pruned_through,COALESCE((SELECT MAX(feed_cursor) FROM step_feed
+             WHERE feed_cursor<COALESCE((SELECT feed_cursor FROM step_feed NOT INDEXED
+                 WHERE committed_at_ms>=?1 ORDER BY feed_cursor LIMIT 1),9223372036854775807)),0))
+         FROM step_feed_state WHERE id=1";
+
 /// The newest cursor the feed no longer serves: deleted, or in the expired prefix
 /// that the next prune deletes. Like [`prune`], this stops at the first live row.
 fn expired_through(conn: &Connection, window_start: i64) -> rusqlite::Result<i64> {
-    conn.prepare_cached(
-        "SELECT MAX(pruned_through,COALESCE((SELECT MAX(feed_cursor) FROM step_feed
-             WHERE feed_cursor<COALESCE((SELECT feed_cursor FROM step_feed
-                 WHERE committed_at_ms>=?1 ORDER BY feed_cursor LIMIT 1),9223372036854775807)),0))
-         FROM step_feed_state WHERE id=1",
-    )?
-    .query_row([window_start], |row| row.get(0))
+    conn.prepare_cached(EXPIRED_THROUGH_SQL)?
+        .query_row([window_start], |row| row.get(0))
 }
 
 /// One `usage.steps.read` page, read in one snapshot. Superseded rows (an
@@ -1915,6 +1918,22 @@ mod tests {
         assert!(
             costs[1] < costs[0] + 100,
             "an append with nothing expired must not read the whole feed: {costs:?}"
+        );
+    }
+
+    #[test]
+    fn finding_the_newest_expired_row_costs_the_same_whatever_the_feed_holds() {
+        let costs = [1_000, 10_000].map(|live_rows| {
+            let conn = conn();
+            feed_rows(&conn, 50, 3);
+            feed_rows(&conn, 200, live_rows);
+            let counter = crate::store::VmCounter::start(&conn);
+            assert_eq!(expired_through(&conn, 100).unwrap(), 3);
+            counter.steps()
+        });
+        assert!(
+            costs[1] < costs[0] + 100,
+            "every read of the feed runs this, so it must not read a whole day: {costs:?}"
         );
     }
 

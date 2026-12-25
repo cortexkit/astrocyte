@@ -155,15 +155,13 @@ impl ThalamusPayerSource {
                 if moved {
                     tx.execute("INSERT INTO thalamus_payer_cursor(singleton,incarnation,through_seq,link_through_seq) VALUES (1,?1,?2,?3) ON CONFLICT(singleton) DO UPDATE SET incarnation=excluded.incarnation,through_seq=excluded.through_seq,link_through_seq=excluded.link_through_seq",params![page.incarnation,page.through,page.link_through]).map_err(sql)?;
                 }
-                let (incarnation, through, high_water) = (page.incarnation.clone(), page.through, page.high_water);
-                let mark: harness_drain::Mark = Box::new(move |tx| {
-                    tx.execute("UPDATE source_runtime SET lineage=?2,consumed_ordinal=?3,high_water_ordinal=?4,last_success_ms=?5,pending_known=?6,pending_unknown=0 WHERE source_key=?1",params![SOURCE_KEY,incarnation,through,high_water,at,high_water.saturating_sub(through)]).map_err(sql)?;
-                    if complete {
-                        store_watermark_in_tx(tx,at)?;
-                    }
-                    Ok(())
-                });
-                Ok(((newly_seen,newly_read),Some(mark)))
+                // Not a mark for the end of the tick: the transcripts read right after
+                // this decide by the time of this read whether a call's payer is known.
+                tx.execute("UPDATE source_runtime SET lineage=?2,consumed_ordinal=?3,high_water_ordinal=?4,last_success_ms=?5,pending_known=?6,pending_unknown=0 WHERE source_key=?1",params![SOURCE_KEY,page.incarnation,page.through,page.high_water,at,page.high_water.saturating_sub(page.through)]).map_err(sql)?;
+                if complete {
+                    store_watermark_in_tx(tx,at)?;
+                }
+                Ok(((newly_seen,newly_read),None))
             })?;
             // Most payer rows only say who paid for a call that a transcript
             // reader records. Compare unreadable rows with the rows that were
