@@ -193,7 +193,8 @@ Scheduled full refreshes page prefrontal, basal and magic-context's
 its opaque cursor. Routes and event wakes use the current `prefrontal` module
 ID; facts and cursors keep the stored publisher key `prefrontal-core`. A terminal
 null `next` retains the request cursor; unchanged
-replays open no write transaction. Refusals and missing publishers leave cursor
+replays open no write transaction. A publisher whose `through` is below a numbered
+stored cursor came back from an older backup and is read again from the start. Refusals and missing publishers leave cursor
 and health unchanged. Invalid facts, naming violations, cross-publisher subject
 claims and changed bodies for known identifiers go to `set_aside_record`, whose
 per-source counts appear in ledger coverage. Workload names contain lowercase

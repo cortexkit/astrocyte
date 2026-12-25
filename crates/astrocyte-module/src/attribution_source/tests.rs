@@ -537,6 +537,62 @@ fn attribution_reader_treats_an_echoed_cursor_on_an_empty_page_as_caught_up() {
     assert_eq!(set_aside_count(&state), 0, "caught up is not malformed");
 }
 
+/// The publisher's store came back from a backup that is older than our position. Its
+/// first fact is known, the others were given numbers that we have already passed.
+#[test]
+fn attribution_reader_reads_a_restored_publisher_from_the_start() {
+    let state = test_state();
+    let facts = || -> i64 {
+        state
+            .with_conn(|conn| {
+                conn.query_row("SELECT count(*) FROM attribution_fact", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap()
+    };
+    let mut before = basal_pages().remove(0);
+    before["result"]["next"] = json!(900);
+    before["result"]["through"] = json!(900);
+    let caught_up = json!({"result":{"facts":[],"next":900,"through":900}});
+    let mut first = Peer::new(vec![before, caught_up.clone()]);
+    assert!(drain(&state, &mut first));
+    let known = facts();
+
+    // The newest fact is the last one we read: nothing was put back.
+    let mut idle = Peer::new(vec![caught_up]);
+    assert!(drain(&state, &mut idle));
+    assert_eq!(idle.calls.len(), 1);
+
+    let mut replies = vec![json!({"result":{"facts":[],"next":900,"through":4}})];
+    replies.extend(basal_pages());
+    let mut restored = Peer::new(replies);
+    assert!(drain(&state, &mut restored));
+    assert_eq!(restored.calls[0]["after"], json!(900));
+    assert_eq!(restored.calls[1].get("after"), None, "from the start");
+    assert_eq!(facts(), known + 2);
+    assert_eq!(set_aside_count(&state), 0);
+
+    // The old position is gone, so the next read goes on after the restored facts.
+    let mut later = Peer::new(vec![json!({"result":{"facts":[],"next":null,"through":4}})]);
+    assert!(drain(&state, &mut later));
+    assert_ne!(later.calls[0].get("after"), Some(&json!(900)));
+}
+
+#[test]
+fn attribution_reader_compares_only_numbered_positions() {
+    for (through, read, behind) in [
+        (json!(4), json!("900"), true),
+        (json!("4"), json!("900"), true),
+        (json!(900), json!("900"), false),
+        (json!(1000), json!("900"), false),
+        (json!("[\"a\",4]"), json!("[\"a\",900]"), false),
+        (json!(4), json!({"sequence":900}), false),
+        (Value::Null, json!(900), false),
+    ] {
+        assert_eq!(is_behind(&through, &read), behind, "{through} {read}");
+    }
+}
+
 #[test]
 fn attribution_reader_sets_aside_a_page_whose_facts_repeat_its_cursor() {
     let state = test_state();

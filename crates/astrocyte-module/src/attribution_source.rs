@@ -178,6 +178,16 @@ fn malformed_page(
     Ok(())
 }
 
+/// Whether the publisher's newest fact has a lower number than the last one read
+/// from it. Some publishers number their facts, as text or as a number; positions
+/// in any other form can't be compared.
+fn is_behind(through: &Value, read: &Value) -> bool {
+    let number = |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok());
+    number(through)
+        .zip(number(read))
+        .is_some_and(|(through, read)| through < read)
+}
+
 async fn drain_pages<T: ReadTransport>(
     state: &SharedState,
     publisher: Publisher,
@@ -220,7 +230,7 @@ async fn drain_pages<T: ReadTransport>(
     if let Some(cursor) = &cursor {
         seen.push(cursor.clone());
     }
-    for _ in 0..PAGES_PER_TURN {
+    for request in 0..PAGES_PER_TURN {
         if stop.load(Ordering::Relaxed) {
             return Ok(false);
         }
@@ -256,6 +266,23 @@ async fn drain_pages<T: ReadTransport>(
             malformed_page(state, publisher, &bytes, "malformed_page", now)?;
             return Ok(false);
         };
+        // An older copy of the publisher's store was put back from a backup. It has
+        // nothing after our position and will number its next facts below it, so they
+        // would never be read. A fact keeps its ID, so reading all of them again
+        // records none twice.
+        if request == 0
+            && cursor
+                .as_ref()
+                .is_some_and(|read| is_behind(&page.through, read))
+        {
+            tracing::info!(
+                publisher = publisher.source(),
+                "owner facts start over after a restore; reading them again"
+            );
+            cursor = None;
+            seen.clear();
+            continue;
+        }
         // A caught-up publisher may answer with no facts and echo the cursor
         // it was sent. That ends the feed; it isn't a loop.
         let echoed = page.facts.is_empty() && page.next.is_some() && page.next == cursor;
