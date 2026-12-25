@@ -77,7 +77,7 @@ of one.
 | `match_attempt` | Each row records a statement-line match attempt and the amounts captured for that attempt. | insert only |
 | `statement_import` | Each row records CSV import provenance and its content digest for idempotency. | insert only |
 | `desired_config` | The row records the committed desired-configuration generation. | one row |
-| `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and pending disclosure. A full tick writes the rows of all sources that had nothing new in one transaction. OpenCode stores the device and inode (volume serial and file index on Windows) in `file_identity` on full-pass commits. | upsert |
+| `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and whether anything is left to read. A full tick writes the rows of the sources that had nothing new in one transaction; `thalamus-payer` writes its own at once, because the transcripts read after it depend on it. OpenCode stores the device and inode (volume serial and file index on Windows) in `file_identity` on full-pass commits. | upsert |
 | `media_feed_cursor` | The row records colliculus's committed unsigned feed sequence, last seen feed id, skipped-local count and `pending_ack` flag for an identified feed. | upsert with each page or feed reset; clear the flag after acknowledgment |
 | `thalamus_payer_cursor` | The row records the payer store incarnation, committed sequence and the separate progress of the run-link backfill. | upsert with each mirror page |
 | `thalamus_payer_session` | Each row preserves the declared owner of a THALAMUS session. | insert once per harness and session |

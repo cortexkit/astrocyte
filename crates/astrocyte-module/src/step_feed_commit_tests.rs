@@ -148,25 +148,30 @@ fn a_write_without_a_served_step_costs_no_commit_for_the_feed() {
 }
 
 /// The feed never costs the ledger a call. The next commit appends what the feed
-/// missed, even if it records no step itself, and subscribers are told then.
+/// missed, even if it records no step itself, and subscribers are told then. A row
+/// written before the failure goes, too: the feed's position doesn't know it.
 #[test]
 fn a_failed_feed_append_keeps_the_call_and_the_next_commit_makes_up_for_it() {
-    let state = test_state();
-    let mut notices = follow(&state, "s");
-    execute(
-        &state,
-        "CREATE TEMP TRIGGER fail_feed BEFORE INSERT ON main.step_feed
-         BEGIN SELECT RAISE(ABORT, 'injected feed failure'); END;",
-    );
-    record(&state, "missed").unwrap();
-    assert_eq!(count(&state, "SELECT COUNT(*) FROM usage_event"), 1);
-    assert_eq!(served(&state, None).unwrap(), [""; 0]);
-    assert!(notices.try_recv().is_err());
+    for failing in ["INSERT ON main.step_feed", "UPDATE ON main.step_feed_state"] {
+        let state = test_state();
+        let mut notices = follow(&state, "s");
+        execute(
+            &state,
+            &format!(
+                "CREATE TEMP TRIGGER fail_feed BEFORE {failing}
+                 BEGIN SELECT RAISE(ABORT, 'injected feed failure'); END;"
+            ),
+        );
+        record(&state, "missed").unwrap();
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM usage_event"), 1);
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM step_feed"), 0);
+        assert!(notices.try_recv().is_err());
 
-    execute(&state, "DROP TRIGGER fail_feed");
-    state.ordered_write(|_| Ok(((), true))).unwrap();
-    assert_eq!(served(&state, None).unwrap(), ["missed"]);
-    assert_eq!(notices.try_recv(), Ok(1));
+        execute(&state, "DROP TRIGGER fail_feed");
+        state.ordered_write(|_| Ok(((), true))).unwrap();
+        assert_eq!(served(&state, None).unwrap(), ["missed"]);
+        assert_eq!(notices.try_recv(), Ok(1));
+    }
 }
 
 /// SQLite can refuse a transaction at its very end. Nobody may have been told of
@@ -255,6 +260,24 @@ fn rows_of_an_untold_commit_are_told_with_the_next_one() {
     assert!(notices.try_recv().is_err());
     record(&state, "two").unwrap();
     assert_eq!(notices.try_recv(), Ok(3));
+}
+
+/// A computer's clock can start far ahead and then be set right. The feed must not
+/// wait for the wrong time to come before it deletes anything.
+#[test]
+fn a_clock_that_was_ahead_does_not_stop_the_pruning() {
+    let state = test_state();
+    let start = now_ms();
+    let write_at = |after: i64| {
+        state.step_feed().set_now_for_test(start + after);
+        state.ordered_write(|_| Ok(((), true))).unwrap();
+    };
+    write_at(10 * feed::FEED_WINDOW_MS);
+    state.step_feed().set_now_for_test(start);
+    record(&state, "one").unwrap();
+    assert_eq!(count(&state, "SELECT COUNT(*) FROM step_feed"), 1);
+    write_at(feed::FEED_WINDOW_MS + 61_000);
+    assert_eq!(count(&state, "SELECT COUNT(*) FROM step_feed"), 0);
 }
 
 /// Expired rows are deleted once a minute, whole batches one after the other. In
