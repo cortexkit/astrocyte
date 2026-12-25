@@ -1,9 +1,11 @@
 # astrocyte
 
-> [!WARNING]
-> **Alpha.** Astrocyte is in early development and is not yet released for general use.
-> Breaking changes will happen between versions, including changes to its settings,
-> stored data and interfaces. Pin an exact version if you depend on it.
+> **Alpha.** Spending Tracker is part of the CortexKit alpha, which is open to
+> everybody. It works, but expect rough edges and changes between versions.
+>
+> **Install:** it comes with CortexKit. On macOS and Linux:
+> `curl -fsSL https://cortexkit.io/install | bash`. On Windows, in PowerShell:
+> `irm https://cortexkit.io/install/win | iex`.
 
 astrocyte meters the AI usage on one machine. It reads the session stores of
 local coding harnesses and broca's run index store directly, accepts usage pushed by peer
@@ -26,10 +28,10 @@ See the [architecture overview](ARCHITECTURE.md) and the [code map](STRUCTURE.md
 
 ## Install
 
-Once astrocyte is published in the CortexKit release index, use the CortexKit CLI:
+CortexKit's own setup installs astrocyte with the rest. To add it later:
 
 ```sh
-ck setup astrocyte                  # installs and registers the module with subc
+ck setup astrocyte                 # installs and registers the module with subc
 ck module status astrocyte --json   # checks the running module
 ck upgrade                         # upgrades managed CortexKit components
 ```
@@ -76,19 +78,27 @@ Windows clippy pass needs the `x86_64-pc-windows-gnu` target
 
 ## Release
 
-A `v*` tag push stages a draft release. To rehearse without creating a tag or
-writing to GitHub Releases, run `gh workflow run release.yml --repo cortexkit/astrocyte --ref master`.
-The run skips the push CI gate, warns if the manifest has no valid minimum
-supported core version (`requires_core`), and builds all five targets. Download the
-ZIPs and SHA-256 sidecars from the workflow run's artifacts, including
-`ck-astrocyte-linux-arm64` and `ck-astrocyte-windows-arm64`.
+People get exactly the files that were tested, so a release has two halves.
+
+1. `gh workflow run release.yml --repo cortexkit/astrocyte --ref master` builds and
+   signs the packages for all five targets and keeps them, checked, as the run's
+   artifact `release-assets`. Install and try those.
+2. `scripts/release.sh X.Y.Z` pushes the tag `vX.Y.Z` on the same commit. The tag's
+   run builds nothing. It takes the files of the first run, checks them against
+   the commit, and publishes them. With two sets of packages from one commit it
+   stops, because nobody could tell which was tested.
+
+To rehearse the second half, start the workflow with `-f rehearse_publishing=true`.
+It does everything that a tag does up to a complete draft release, and deletes
+that draft.
+
 On macOS the program is inside `Spending Tracker.app`, because macOS shows that name
 when it asks a person for a permission. The app is signed and notarized when the
 credentials are available.
 Each ZIP carries a target-specific `THIRD-PARTY-NOTICES.md`: next to the executable, or on
 macOS in the app's `Contents/Resources`.
 The workflow regenerates the notices and compares them with the copy in the
-finished ZIP before upload on both release and rehearsal runs.
+finished ZIP before it keeps the packages.
 
 ## Documentation
 

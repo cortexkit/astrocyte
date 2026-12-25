@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
-# Stage a release draft only from a clean, landed master; never publish it.
+# Release a version from a clean checkout of a landed commit.
+#
+# THE TAG PUBLISHES. It takes the packages that a run of release.yml, started by
+# hand on this commit, has made and people have tested. So a version takes two
+# calls: the first one lands the version bump, and the second one, after the
+# packages were made and tested, sets the tag. The first public version needs no
+# bump, because the crates have carried it from the start.
+#
+# The second call tags the commit that is checked out. If master has moved on
+# since the packages were made, run it in a worktree of their commit.
 set -euo pipefail
 
 finished=0
 scratch=""
 tag=""
 tag_state="not created"
-landed="not landed"
+landed="not confirmed"
 workflow="not started"
-draft_state="not confirmed"
+release_state="not confirmed"
 repo="cortexkit/astrocyte"
 
 refuse() { printf 'release: REFUSED: %s\n' "$*" >&2; exit 2; }
@@ -17,11 +26,11 @@ on_exit() {
     trap - EXIT
     if [ "$finished" != 1 ]; then
         printf 'release: REFUSED: release did not complete (exit %s)\n' "$rc" >&2
-        printf 'release: stopped (exit %s); master: %s; tag %s: %s; workflow: %s; draft: %s\n' \
-            "$rc" "$landed" "$tag" "$tag_state" "$workflow" "$draft_state" >&2
+        printf 'release: stopped (exit %s); landed commit: %s; tag %s: %s; workflow: %s; release: %s\n' \
+            "$rc" "$landed" "$tag" "$tag_state" "$workflow" "$release_state" >&2
         if [ "$tag_state" != "not created" ]; then
-            # A failed workflow can leave a partial draft behind. Query it so
-            # the operator knows what to inspect before retrying.
+            # The workflow removes its draft when it fails. Show what GitHub
+            # has, so that the operator knows it before trying again.
             if ! "$python" "$helper" publication "$repo" "$tag" >&2; then
                 echo 'release: GitHub release/assets could not be verified (possibly absent); inspect before retrying.' >&2
             fi
@@ -61,27 +70,34 @@ floor=$("$python" "$helper" floor release-manifest.json) || refuse "invalid rele
 for tool in git cargo gh; do
     command -v "$tool" >/dev/null || refuse "missing command: $tool"
 done
-[ "$(git symbolic-ref --quiet --short HEAD)" = master ] || refuse "checkout must be on master"
+# No tag has this version (checked below). If the crates have it, it was never
+# released, and the landed commit is tagged as it is.
+at_version=$("$python" "$helper" crates-at "$version") || refuse "cannot read the crate versions"
 status=$(git status --porcelain --untracked-files=all) || refuse "cannot inspect checkout status"
 [ -z "$status" ] || refuse "checkout is dirty; commit the release notes first"
 git fetch --prune origin '+refs/heads/master:refs/remotes/origin/master' --tags || refuse "fetch of origin/master and tags failed"
 start_sha=$(git rev-parse HEAD)
-[ "$start_sha" = "$(git rev-parse refs/remotes/origin/master)" ] || refuse "master is not equal to freshly fetched origin/master"
+if [ "$at_version" = no ]; then
+    [ "$(git symbolic-ref --quiet --short HEAD)" = master ] || refuse "a version bump needs a checkout on master"
+    [ "$start_sha" = "$(git rev-parse refs/remotes/origin/master)" ] || refuse "master is not equal to freshly fetched origin/master"
+fi
 tags=$(git tag --list 'v*')
 printf '%s\n' "$tags" | "$python" "$helper" check-version "$version" || refuse "version/tag check failed"
 first=$(sed -n 's/^  FIRST_VERSION: //p' .github/workflows/release.yml)
 [ -n "$first" ] || refuse "release.yml names no FIRST_VERSION"
 notes=".cortexkit/release-notes/$tag.md"
 [ "$version" = "$first" ] || [ -s "$notes" ] || refuse "missing or empty $notes"
-# No tag has this version (checked above). If the crates have it, it was never
-# released, and the landed commit is tagged as it is.
-at_version=$("$python" "$helper" crates-at "$version") || refuse "cannot read the crate versions"
 [ "$at_version" = yes ] || "$python" "$helper" check-crates "$version" || refuse "crate version bump is not valid"
 [ "$(git config user.email)" = '94532+ualtinok@users.noreply.github.com' ] || refuse "git user.email is not the release identity"
 gh auth status || refuse "GitHub CLI is not authenticated"
 
+if [ "$at_version" = yes ]; then
+    tested=$("$python" "$helper" tested-run "$repo" "$start_sha") || refuse "this commit has no single set of tested packages"
+    echo "release: the tag publishes the packages of run $tested"
+fi
+
 if [ "$dry_run" = 1 ]; then
-    scripts/release-ci-gate.sh "$start_sha" || refuse "landed master has no exact-commit push CI"
+    scripts/release-ci-gate.sh "$start_sha" || refuse "$start_sha is not landed with green push CI"
     echo "release: preflight passed for $tag (declared requires_core $floor); no versions, commits, branches, tags or releases changed"
     finished=1
     exit 0
@@ -111,12 +127,13 @@ MSG
     fi
     release_sha=$(git rev-parse HEAD)
     WATCH_CI_WORKFLOW=ci.yml scripts/train-push.sh "release-$version" || refuse "release train failed; bump commit $release_sha remains local or on its train branch"
+    echo "release: $version is on master as $release_sha. Now start release.yml by hand on it, test its packages, and run this command again to publish them."
+    finished=1
+    exit 0
 fi
-git fetch origin '+refs/heads/master:refs/remotes/origin/master' || refuse "cannot verify landed master"
-[ "$(git rev-parse origin/master)" = "$release_sha" ] || refuse "origin/master is not the release commit $release_sha"
+scripts/release-ci-gate.sh "$release_sha" || refuse "$release_sha is not landed with green push CI"
 landed="$release_sha"
-[ "$(git rev-parse HEAD)" = "$release_sha" ] && [ -z "$(git status --porcelain)" ] || refuse "checkout changed while train was running"
-scripts/release-ci-gate.sh "$release_sha" || refuse "release commit has no exact-commit push CI"
+[ "$(git rev-parse HEAD)" = "$release_sha" ] && [ -z "$(git status --porcelain)" ] || refuse "checkout changed while the checks were running"
 git tag -a "$tag" "$release_sha" -m "astrocyte $version" || refuse "cannot create annotated tag $tag"
 tag_state="local only; not pushed"
 tag_state="push attempted; remote state unconfirmed"
@@ -154,7 +171,7 @@ done
 workflow="run $run $conclusion"
 [ "$conclusion" = completed/success ] || refuse "release workflow did not succeed ($workflow); tag is already pushed"
 
-"$python" "$helper" verify-draft "$repo" "$tag" || refuse "workflow succeeded, but no complete draft was found"
-draft_state="verified"
-echo "release: staged $tag ($release_sha), requires_core $floor; review and publish the draft in GitHub when ready"
+"$python" "$helper" verify-release published "$repo" "$tag" || refuse "workflow succeeded, but no complete release was found"
+release_state="published"
+echo "release: published $tag ($release_sha), requires_core $floor"
 finished=1

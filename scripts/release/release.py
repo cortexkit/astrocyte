@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small, offline validators used by the release driver."""
+"""Checks for the release workflow and the release driver."""
 
 import hashlib
 import json
@@ -16,6 +16,9 @@ TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-a
 ARCHIVES = {f"ck-astrocyte-{target}.zip" for target in TARGETS}
 # The folder in the macOS ZIP. macOS shows this name in its permission windows.
 APP = "Spending Tracker.app"
+# Apple's ticket. It is in the app only after Apple has notarized it.
+TICKET = f"{APP}/Contents/CodeResources"
+WORKFLOW = ".github/workflows/release.yml"
 # The documentation site takes a module's page from its release, under this name.
 PAGE = "module-astrocyte.md"
 CHECKSUMMED = ARCHIVES | {PAGE}
@@ -170,6 +173,51 @@ def check_assets(directory):
     print(f"release: checked all {len(ARCHIVES)} ZIPs, the docs page, sidecars and release-manifest.json")
 
 
+def check_tested_assets(directory, checkout, commit):
+    """Check that the files of an earlier run are this commit's release."""
+    directory, checkout = Path(directory), Path(checkout)
+    check_assets(directory)
+    for name, source in (("release-manifest.json", "release-manifest.json"), (PAGE, "docs/module/astrocyte.md")):
+        if (directory / name).read_bytes() != (checkout / source).read_bytes():
+            raise ValueError(f"{name} differs from {source} at {commit}")
+    for name in sorted(ARCHIVES):
+        with zipfile.ZipFile(directory / name) as bundle:
+            if "-darwin-" in name and TICKET not in bundle.namelist():
+                raise ValueError(f"{name}: the app has no ticket from Apple, so macOS would refuse it")
+            programs = [member for member in bundle.namelist() if member.endswith(("/ck-astrocyte", ".exe")) or member == "ck-astrocyte"]
+            if len(programs) != 1 or commit.encode() not in bundle.read(programs[0]):
+                raise ValueError(f"{name}: the program wasn't built from {commit}")
+    print(f"release: these are the packages of {commit}")
+
+
+def github(path):
+    return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+
+
+def tested_run(repo, commit):
+    """The id of the run that made this commit's packages.
+
+    With two sets of packages nobody could tell which of them was tested, so
+    that stops the release. A run that is started over makes a second set, too.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError(f"expected a full commit, got {commit!r}")
+    artifacts = github(f"repos/{repo}/actions/artifacts?name=release-assets&per_page=100")["artifacts"]
+    made = []
+    for artifact in artifacts:
+        if artifact["expired"] or artifact["workflow_run"]["head_sha"] != commit:
+            continue
+        run = github(f"repos/{repo}/actions/runs/{artifact['workflow_run']['id']}")
+        source = (run["event"], run["conclusion"], run["path"].partition("@")[0], run["head_repository"]["full_name"])
+        if source == ("workflow_dispatch", "success", WORKFLOW, repo):
+            made.append(run["id"])
+    if not made:
+        raise ValueError(f"no finished run made packages from {commit}; start the release workflow by hand and test them first")
+    if len(made) > 1:
+        raise ValueError(f"there are {len(made)} sets of packages from {commit} (runs {sorted(made)}); delete those that weren't tested")
+    return made[0]
+
+
 def releases_for(repo, tag):
     # The by-tag release API is for published releases. With contents write
     # permission, the list endpoint also includes drafts.
@@ -184,21 +232,23 @@ def check_new_draft(repo, tag):
         raise ValueError(f"{tag} already has a GitHub release or draft; inspect it before retrying")
 
 
-def verify_draft(repo, tag, directory=None):
+def verify_release(state, repo, tag, directory=None):
+    if state not in ("draft", "published"):
+        raise ValueError(f"unknown release state {state}")
     releases = releases_for(repo, tag)
-    if len(releases) != 1 or not releases[0]["draft"]:
-        raise ValueError(f"expected exactly one unpublished draft for {tag}")
+    if len(releases) != 1 or releases[0]["draft"] != (state == "draft"):
+        raise ValueError(f"expected exactly one {state} release for {tag}")
     release = releases[0]
     assets = release["assets"]
     check_inventory([asset["name"] for asset in assets])
     for asset in assets:
         name = asset["name"]
         if asset["state"] != "uploaded" or asset["size"] <= 0:
-            raise ValueError(f"{name}: draft asset is incomplete")
+            raise ValueError(f"{name}: uploaded asset is incomplete")
         if directory is not None:
             path = Path(directory) / name
-            # Draft browser URLs are not public. Read the asset back by id
-            # with the same authenticated token that staged the draft.
+            # A draft's download addresses are not public. Read the asset back
+            # by id, with the token that uploaded it.
             with subprocess.Popen(
                 ["gh", "api", "-H", "Accept: application/octet-stream",
                  f"repos/{repo}/releases/assets/{asset['id']}"], stdout=subprocess.PIPE
@@ -206,7 +256,7 @@ def verify_draft(repo, tag, directory=None):
                 uploaded = hashlib.file_digest(download.stdout, "sha256").hexdigest()
                 if download.wait() != 0 or uploaded != digest(path):
                     raise ValueError(f"{name}: uploaded bytes do not match verified local asset")
-    print(f"release: draft has all {len(assets)} assets: {release['html_url']}")
+    print(f"release: the {state} release has all {len(assets)} assets: {release['html_url']}")
 
 
 def publication_status(repo, tag):
@@ -236,8 +286,12 @@ def main():
         check_assets(*args)
     elif command == "check-new-draft":
         check_new_draft(*args)
-    elif command == "verify-draft":
-        verify_draft(*args)
+    elif command == "verify-release":
+        verify_release(*args)
+    elif command == "tested-run":
+        print(tested_run(*args))
+    elif command == "tested-assets":
+        check_tested_assets(*args)
     elif command == "bump":
         bump(*args)
     elif command == "check-crates":

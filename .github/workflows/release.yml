@@ -1,7 +1,12 @@
 name: Release
 
-# Stages the installable assets for `ck setup astrocyte` and `ck upgrade`.
-# The release stays a draft for the operator to review and publish.
+# Builds and publishes the installable assets for `ck setup astrocyte` and
+# `ck upgrade`.
+#
+# PEOPLE GET THE FILES THAT WERE TESTED. A run started by hand builds, signs and
+# checks the packages and keeps them as the artifact `release-assets`. Those are
+# installed and tried. A tag on the same commit builds nothing: it takes the
+# files of that run, checks them against the commit, and publishes them.
 #
 # THE TAG AND THE CRATE VERSION MUST AGREE, and this workflow refuses to build
 # when they do not. `ck upgrade` verifies an installed binary by running its
@@ -14,10 +19,12 @@ on:
   push:
     tags:
       - "v*"
-  # A manual run rehearses the same build, signing and verification without
-  # writing to GitHub Releases, even when the manifest's minimum supported core
-  # version (requires_core) is not set yet.
   workflow_dispatch:
+    inputs:
+      rehearse_publishing:
+        description: Do what a tag does with the packages of an earlier run on this commit, up to a complete draft release, and delete that draft
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,7 +43,7 @@ concurrency:
 jobs:
   gate:
     name: CI gate (ci.yml green on this commit)
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || inputs.rehearse_publishing
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -56,7 +63,8 @@ jobs:
   verify:
     name: Verify crate version and release inputs
     needs: gate
-    # The gate is skipped on dispatch. A tag still needs the gate to pass.
+    # A run that builds skips the gate, because its packages are tried while the
+    # tests still run. Publishing needs the gate to pass.
     if: ${{ !cancelled() && (needs.gate.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.gate.result == 'skipped')) }}
     runs-on: ubuntu-latest
     outputs:
@@ -97,20 +105,20 @@ jobs:
           printf 'version=%s\n' "$crate" >> "$GITHUB_OUTPUT"
 
       - name: Check release manifest
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.rehearse_publishing
         working-directory: astrocyte
         run: python3 scripts/release/release.py floor release-manifest.json
 
-      - name: Report core floor for rehearsal
-        if: github.event_name == 'workflow_dispatch'
+      - name: Report the core floor before a build
+        if: github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing
         working-directory: astrocyte
         run: |
           if ! python3 scripts/release/release.py floor release-manifest.json; then
-            echo "::warning::Release manifest failed the core floor check; continuing the rehearsal."
+            echo "::warning::Release manifest failed the core floor check; building anyway."
           fi
 
-      # Written before the builds, so that a missing list of changes or docs
-      # page stops a tag at once.
+      # Written before the builds, so that a missing list of changes stops them
+      # at once. For a tag it also stops when the docs page isn't online.
       - name: Write the release's title and text
         uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
         with:
@@ -130,8 +138,8 @@ jobs:
   build:
     name: Build ${{ matrix.asset }}
     needs: verify
-    # A skipped push gate on dispatch must not suppress a verified build.
-    if: ${{ !cancelled() && needs.verify.result == 'success' }}
+    # A skipped gate must not suppress a verified build.
+    if: ${{ !cancelled() && needs.verify.result == 'success' && github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing }}
     runs-on: ${{ matrix.runner }}
     strategy:
       # Every target builds to completion. A Windows packaging failure and a
@@ -246,7 +254,7 @@ jobs:
           "$python" scripts/release/release_paths.py check "$bin"
 
       - name: Generate third-party notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@515876ab5958063bb4d0a41f7d2fa00908c88d6e
+        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
         with:
           manifest-paths: crates/astrocyte-module/Cargo.toml
           target: ${{ matrix.target }}${{ matrix.glibc }}
@@ -261,18 +269,15 @@ jobs:
       # checksum step below must stay after these steps, or it describes bytes
       # that nobody receives.
       #
-      # Only a rehearsal may package without signing credentials.
+      # Without signing credentials, as in a fork, the app is made for trying the
+      # build. It has no ticket from Apple, so publishing refuses it.
       - name: Import Developer ID certificate
-        if: runner.os == 'macOS' && (github.event_name == 'push' || env.MACOS_SIGNING_AVAILABLE == 'true')
+        if: runner.os == 'macOS' && env.MACOS_SIGNING_AVAILABLE == 'true'
         env:
           DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 }}
           DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "$DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64" ] || [ -z "$DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD" ]; then
-            echo "::error::Developer ID secrets are absent; an unsigned macOS asset cannot ship."
-            exit 1
-          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/developer-id.keychain-db"
           KEYCHAIN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
           CERTIFICATE_PATH="$RUNNER_TEMP/developer-id.p12"
@@ -289,22 +294,18 @@ jobs:
           rm -f "$CERTIFICATE_PATH"
 
       - name: Write App Store Connect API key
-        if: runner.os == 'macOS' && (github.event_name == 'push' || env.MACOS_SIGNING_AVAILABLE == 'true')
+        if: runner.os == 'macOS' && env.MACOS_SIGNING_AVAILABLE == 'true'
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
           set -euo pipefail
-          if [ -z "$APP_STORE_CONNECT_API_KEY" ] || [ -z "$APP_STORE_CONNECT_API_KEY_ID" ] || [ -z "$APP_STORE_CONNECT_API_ISSUER_ID" ]; then
-            echo "::error::App Store Connect API credentials are absent; notarization cannot run."
-            exit 1
-          fi
           printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
 
       - name: Make, sign and notarize the macOS app
         id: app
-        if: runner.os == 'macOS' && (github.event_name == 'push' || env.MACOS_SIGNING_AVAILABLE == 'true')
+        if: runner.os == 'macOS' && env.MACOS_SIGNING_AVAILABLE == 'true'
         uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
         with:
           module-id: astrocyte
@@ -316,8 +317,8 @@ jobs:
           api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
 
-      - name: Make a macOS app without a certificate (rehearsal)
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && env.MACOS_SIGNING_AVAILABLE != 'true'
+      - name: Make a macOS app without a certificate
+        if: runner.os == 'macOS' && env.MACOS_SIGNING_AVAILABLE != 'true'
         uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
         with:
           module-id: astrocyte
@@ -359,7 +360,7 @@ jobs:
       # The check of the macOS app has compared its notices already.
       - name: Check third-party notices in the finished ZIP
         if: runner.os != 'macOS'
-        uses: cortexkit/commons/.github/actions/third-party-notices@515876ab5958063bb4d0a41f7d2fa00908c88d6e
+        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
         with:
           mode: check
           manifest-paths: crates/astrocyte-module/Cargo.toml
@@ -389,17 +390,14 @@ jobs:
             ${{ matrix.asset }}.zip
             ${{ matrix.asset }}.zip.sha256
 
-  draft:
-    name: Stage and verify release draft
-    # This workflow's only push trigger is a `v*` tag, so a push event is a
-    # tag release; a manual rehearsal is a workflow_dispatch event and never
-    # reaches the draft.
-    if: github.event_name == 'push'
-    needs: [gate, verify, build]
+  assets:
+    name: Keep the release's files together
+    needs: build
+    # GitHub skips a job when a job before its own `needs` was skipped, as the
+    # gate is here, unless the condition says otherwise.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
@@ -411,12 +409,7 @@ jobs:
           path: assets
           merge-multiple: true
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-text
-          path: release-text
-
-      - name: Check complete inventory and digests
+      - name: Add the manifest and the docs page, and check everything
         run: |
           set -euo pipefail
           cp astrocyte/release-manifest.json assets/
@@ -424,13 +417,88 @@ jobs:
           (cd assets && sha256sum module-astrocyte.md > module-astrocyte.md.sha256)
           python3 astrocyte/scripts/release/release.py assets assets
 
-      - name: Create an unpublished draft and verify the uploaded bytes
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: assets/
+          if-no-files-found: error
+
+  publish:
+    name: Publish the tested packages
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.verify.result == 'success' }}
+    needs: [gate, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: astrocyte
+
+      - name: Find the run whose packages were tested
+        id: tested
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          python3 astrocyte/scripts/release/release.py check-new-draft "$GITHUB_REPOSITORY" "$tag"
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+          run=$(python3 astrocyte/scripts/release/release.py tested-run "$GITHUB_REPOSITORY" "$GITHUB_SHA")
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "The packages are those of run $run." >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: assets
+          run-id: ${{ steps.tested.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-text
+          path: release-text
+
+      - name: Check the packages against this commit
+        run: |
+          set -euo pipefail
+          python3 astrocyte/scripts/release/release.py tested-assets assets astrocyte "$GITHUB_SHA"
+          (cd assets && sha256sum -- *) | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload to a draft, read every file back, then publish
+        env:
+          REHEARSAL: ${{ inputs.rehearse_publishing || false }}
+        run: |
+          set -euo pipefail
+          helper=astrocyte/scripts/release/release.py
+          if [ "$REHEARSAL" = true ]; then
+            # A draft makes no tag, and only people who can write to this
+            # repository see it.
+            name="rehearsal-$GITHUB_RUN_ID"
+            tag_flags=(--target "$GITHUB_SHA")
+          else
+            name="$GITHUB_REF_NAME"
+            tag_flags=(--verify-tag)
+          fi
+          python3 "$helper" check-new-draft "$GITHUB_REPOSITORY" "$name"
+          # A run that stops early leaves no half-finished draft behind.
+          trap 'gh release delete "$name" --repo "$GITHUB_REPOSITORY" --yes' EXIT
+          gh release create "$name" --repo "$GITHUB_REPOSITORY" --draft "${tag_flags[@]}" \
             --title "$(cat release-text/title.txt)" --notes-file release-text/text.md assets/*
-          python3 astrocyte/scripts/release/release.py verify-draft "$GITHUB_REPOSITORY" "$tag" assets
+          python3 "$helper" verify-release draft "$GITHUB_REPOSITORY" "$name" assets
+          if [ "$REHEARSAL" = true ]; then
+            gh release delete "$name" --repo "$GITHUB_REPOSITORY" --yes
+            trap - EXIT
+            python3 "$helper" check-new-draft "$GITHUB_REPOSITORY" "$name"
+            echo "The rehearsal ends here. Its draft is deleted." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$name" --jq .sha)
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $name no longer names $GITHUB_SHA"
+            exit 1
+          fi
+          # From here on the release may be public, so nothing deletes it.
+          trap - EXIT
+          gh release edit "$name" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          python3 "$helper" verify-release published "$GITHUB_REPOSITORY" "$name" assets

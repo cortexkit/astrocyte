@@ -124,7 +124,7 @@ regenerate served vectors in `crates/astrocyte-module/test-vectors/`.
   master through CI.
 - `scripts/release.sh`, `scripts/release-ci-gate.sh`, `scripts/release/`:
   release driver, exact-commit CI gate, packaging and verification.
-- `.github/workflows/release.yml`: stages and verifies a draft on a release tag.
+- `.github/workflows/release.yml`: builds the packages; a tag publishes the tested ones.
 
 ## Docs
 

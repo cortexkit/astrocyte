@@ -4,6 +4,7 @@
 import hashlib
 import io
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -56,6 +57,19 @@ class ReleaseChecks(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         self.assertRegex(workflow, r"(?m)^  FIRST_VERSION: 0\.1\.0$")
 
+    def test_a_tag_never_builds_and_a_build_never_publishes(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        jobs = dict(re.findall(r"(?ms)^  ([a-z]+):\n    name: .*?\n(.*?)(?=^  [a-z]+:\n    name: |\Z)", workflow))
+        self.assertEqual(sorted(jobs), ["assets", "build", "gate", "publish", "verify"])
+        condition = {name: re.search(r"(?m)^    if: (.*)$", body)[1] for name, body in jobs.items()}
+        self.assertIn("github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing", condition["build"])
+        self.assertIn("needs.build.result == 'success'", condition["assets"])
+        # A run that builds skips the gate, and publishing needs it.
+        self.assertEqual(condition["gate"], "github.event_name == 'push' || inputs.rehearse_publishing")
+        self.assertIn("needs.gate.result == 'success'", condition["publish"])
+        self.assertEqual(workflow.count("contents: write"), 1)
+        self.assertIn("contents: write", jobs["publish"])
+
     def test_manifest_floor_checks_type_and_format(self):
         manifest = self.directory / "release-manifest.json"
         for invalid in ("null", "21", '"v0.21.3"', '"01.21.3"', '"0.21.3-alpha"'):
@@ -93,6 +107,19 @@ class ReleaseChecks(unittest.TestCase):
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         archive.with_suffix(".zip.sha256").write_text(f"{checksum}  {archive.name}\n")
         return archive
+
+    def write_programs(self, commit, macos_ticket=True):
+        """Packages as the workflow makes them, with the commit in each program."""
+        program = b"program built from " + commit.encode()
+        notices = "THIRD-PARTY-NOTICES.md"
+        self.write_inventory()
+        for target in ("linux-x64", "linux-arm64"):
+            self.write_archive(target, ("ck-astrocyte", program), notices)
+        for target in ("windows-x64", "windows-arm64"):
+            self.write_archive(target, ("ck-astrocyte.exe", program), notices)
+        info, binary, app_notices = self.app_files()
+        ticket = ["Spending Tracker.app/Contents/CodeResources"] if macos_ticket else []
+        self.write_archive("darwin-arm64", info, (binary, program), app_notices, *ticket)
 
     def app_files(self):
         contents = "Spending Tracker.app/Contents"
@@ -173,7 +200,73 @@ class ReleaseChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "must contain only Spending Tracker.app"):
                     release.check_assets(self.directory)
 
-    def test_uploaded_draft_is_complete_and_matches_local_bytes(self):
+    def test_tag_publishes_only_this_commits_packages(self):
+        commit = "a1" * 20
+        checkout = self.directory / "checkout"
+        self.directory = self.directory / "assets"
+        self.directory.mkdir()
+        (checkout / "docs/module").mkdir(parents=True)
+        self.write_programs(commit)
+        shutil.copyfile(self.directory / "release-manifest.json", checkout / "release-manifest.json")
+        shutil.copyfile(self.directory / "module-astrocyte.md", checkout / "docs/module/astrocyte.md")
+        release.check_tested_assets(self.directory, checkout, commit)
+
+        with self.assertRaisesRegex(ValueError, "wasn't built from b2b2"):
+            release.check_tested_assets(self.directory, checkout, "b2" * 20)
+        self.write_archive("windows-x64", "ck-astrocyte.exe", "THIRD-PARTY-NOTICES.md")
+        with self.assertRaisesRegex(ValueError, "windows-x64.zip: the program wasn't built from a1a1"):
+            release.check_tested_assets(self.directory, checkout, commit)
+        self.write_programs(commit, macos_ticket=False)
+        with self.assertRaisesRegex(ValueError, "no ticket from Apple"):
+            release.check_tested_assets(self.directory, checkout, commit)
+        self.write_programs(commit)
+        for name in ("release-manifest.json", "docs/module/astrocyte.md"):
+            with self.subTest(name=name):
+                original = (checkout / name).read_bytes()
+                (checkout / name).write_bytes(original + b" ")
+                with self.assertRaisesRegex(ValueError, f"differs from {name}"):
+                    release.check_tested_assets(self.directory, checkout, commit)
+                (checkout / name).write_bytes(original)
+
+    def test_tag_takes_the_one_set_of_packages_that_was_made_by_hand(self):
+        commit = "a1" * 20
+
+        def tested_run(*artifacts, **changes):
+            def github(path):
+                if "/artifacts?" in path:
+                    return dict(artifacts=[
+                        dict(expired=expired, workflow_run=dict(id=run, head_sha=sha))
+                        for run, sha, expired in artifacts
+                    ])
+                run = int(path.rsplit("/", 1)[1])
+                return dict(id=run, event="workflow_dispatch", conclusion="success",
+                            path=".github/workflows/release.yml@refs/heads/master",
+                            head_repository=dict(full_name="owner/repo")) | changes
+
+            with patch.object(release, "github", side_effect=github):
+                return release.tested_run("owner/repo", commit)
+
+        other = "b2" * 20
+        self.assertEqual(tested_run((7, commit, False), (8, other, False), (6, commit, True)), 7)
+        for artifacts, changes in (
+            ([(8, other, False)], {}),
+            ([(7, commit, True)], {}),
+            ([(7, commit, False)], dict(event="push")),
+            ([(7, commit, False)], dict(conclusion="failure")),
+            ([(7, commit, False)], dict(path=".github/workflows/other.yml")),
+            ([(7, commit, False)], dict(head_repository=dict(full_name="fork/repo"))),
+        ):
+            with self.subTest(artifacts=artifacts, changes=changes):
+                with self.assertRaisesRegex(ValueError, "no finished run made packages"):
+                    tested_run(*artifacts, **changes)
+        # Two runs, or one run that was started over.
+        for second in (9, 7):
+            with self.subTest(second=second), self.assertRaisesRegex(ValueError, "2 sets of packages"):
+                tested_run((7, commit, False), (second, commit, False))
+        with self.assertRaisesRegex(ValueError, "full commit"):
+            release.tested_run("owner/repo", commit[:12])
+
+    def test_uploaded_release_is_complete_and_matches_local_bytes(self):
         self.write_inventory()
         paths = sorted(self.directory.iterdir())
         assets = [dict(id=i, name=p.name, state="uploaded", size=p.stat().st_size) for i, p in enumerate(paths)]
@@ -190,16 +283,21 @@ class ReleaseChecks(unittest.TestCase):
         with patch.object(release, "releases_for", return_value=[draft]), patch.object(
             release.subprocess, "Popen", side_effect=download
         ) as requests:
-            release.verify_draft("owner/repo", "v0.1.0", self.directory)
+            release.verify_release("draft", "owner/repo", "v0.1.0", self.directory)
             self.assertEqual(requests.call_count, 13)
             with self.assertRaisesRegex(ValueError, "already has a GitHub release or draft"):
                 release.check_new_draft("owner/repo", "v0.1.0")
             wrong_asset = "ck-astrocyte-windows-x64.zip.sha256"
             with self.assertRaisesRegex(ValueError, "uploaded bytes do not match"):
-                release.verify_draft("owner/repo", "v0.1.0", self.directory)
+                release.verify_release("draft", "owner/repo", "v0.1.0", self.directory)
             draft["draft"] = False
-            with self.assertRaisesRegex(ValueError, "expected exactly one unpublished draft"):
-                release.verify_draft("owner/repo", "v0.1.0", self.directory)
+            with self.assertRaisesRegex(ValueError, "expected exactly one draft release"):
+                release.verify_release("draft", "owner/repo", "v0.1.0", self.directory)
+            wrong_asset = None
+            release.verify_release("published", "owner/repo", "v0.1.0", self.directory)
+            draft["draft"] = True
+            with self.assertRaisesRegex(ValueError, "expected exactly one published release"):
+                release.verify_release("published", "owner/repo", "v0.1.0", self.directory)
 
 
 class FakeDownload:
