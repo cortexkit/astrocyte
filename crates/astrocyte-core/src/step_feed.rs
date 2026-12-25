@@ -1959,8 +1959,8 @@ mod tests {
         assert!(pruned < first_live);
     }
 
-    /// An expired row can wait for the next prune. Until then it is neither served
-    /// nor a baseline or witness for a new step.
+    /// An expired row can wait for the next prune. Until then it is not served, and
+    /// the verdict of a new step doesn't look at it.
     #[test]
     fn an_expired_row_changes_no_answer_while_it_waits_for_the_prune() {
         let first_at = FEED_WINDOW_MS;

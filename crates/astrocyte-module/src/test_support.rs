@@ -53,9 +53,8 @@ pub(crate) fn listen_to_logs(
 /// What a SQLite write-ahead log holds: every frame, and the commit
 /// frames among them, one per committed write transaction and so one per
 /// fsync of the log under `synchronous=FULL`. Read from the file itself
-/// rather than counted by the code under test. Frames are counted while
-/// they carry the header's salt, which is where a log that was restarted
-/// ends.
+/// rather than counted by the code under test. Only frames with the salt of the
+/// log's header count: the others are left over from before a restart of the log.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct WalFrames {

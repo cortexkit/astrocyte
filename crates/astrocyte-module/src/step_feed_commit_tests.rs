@@ -108,13 +108,29 @@ fn a_recorded_call_and_a_live_step_cost_one_commit_each() {
     assert_eq!(state.step_feed().through(), Some(3));
 }
 
-/// A write that records no step commits once for itself, and one that changes
-/// nothing at all commits nothing.
+/// A write that gives the feed no row commits once for itself, whether it moves
+/// the feed's position or not. One that changes nothing leaves the feed's state
+/// alone too. The log can't show that, because SQLite skips a page whose bytes stay
+/// the same, so the test also compares how many rows the connection has changed.
 #[test]
-fn a_write_without_a_step_costs_no_commit_for_the_feed() {
+fn a_write_without_a_served_step_costs_no_commit_for_the_feed() {
     let directory = tempfile::tempdir().unwrap();
     let (state, log) = state_with_counted_log(&directory);
     record(&state, "warm-up").unwrap();
+    let position = || count(&state, "SELECT cache_high_water FROM step_feed_state");
+
+    let before = (wal_commit_frames(&log), position());
+    let old = TestStep {
+        occurred_at_ms: now_ms() - 2 * feed::FEED_WINDOW_MS,
+        ..TestStep::now("history", "old")
+    };
+    record_steps_for_test(&state, "pi", &[old], false).unwrap();
+    assert_eq!(
+        (wal_commit_frames(&log), position()),
+        (before.0 + 1, before.1 + 1)
+    );
+    assert_eq!(state.step_feed().through(), Some(1));
+
     let before = wal_commit_frames(&log);
     state
         .ordered_write(|tx| {
@@ -123,10 +139,12 @@ fn a_write_without_a_step_costs_no_commit_for_the_feed() {
             Ok(((), true))
         })
         .unwrap();
-    assert_eq!(wal_commit_frames(&log) - before, 1);
-    let before = wal_commit_frames(&log);
+    assert_eq!(wal_commit_frames(&log), before + 1);
+
+    let changes = || state.with_conn(|conn| Ok(conn.total_changes())).unwrap();
+    let before = (wal_commit_frames(&log), changes());
     state.ordered_write(|_| Ok(((), true))).unwrap();
-    assert_eq!(wal_commit_frames(&log) - before, 0);
+    assert_eq!((wal_commit_frames(&log), changes()), before);
 }
 
 /// The feed never costs the ledger a call. The next commit appends what the feed
