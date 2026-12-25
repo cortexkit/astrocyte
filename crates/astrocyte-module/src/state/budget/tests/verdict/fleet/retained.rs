@@ -292,3 +292,46 @@ fn budget_fleet_history_keeps_latest_eight_distinct_earlier_computers() {
     assert_eq!(history.len(), 12);
     assert_eq!(history[11].since_ms, NOW + 11);
 }
+
+#[test]
+fn budget_fleet_repeated_save_failure_warns_once_and_a_later_save_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&dir);
+    configure(&state, OWN, "keep_going", NOW);
+    let run = |sql: &'static str| {
+        state
+            .ordered_write(|tx| {
+                tx.execute_batch(sql).map_err(|error| error.to_string())?;
+                Ok(((), false))
+            })
+            .unwrap();
+    };
+    let (_listener, problems) = crate::test_support::listen_to_problems();
+    let warnings = || {
+        let lines = problems.lock().unwrap();
+        lines
+            .iter()
+            .filter(|line| line.contains("Could not save fleet spend totals"))
+            .count()
+    };
+    const REFUSE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON fleet_spend_record
+        BEGIN SELECT RAISE(ABORT,'refused by the test'); END";
+
+    run(REFUSE);
+    assert!(receive(&state, &peer_record(PEER, NOW, 4), NOW).unwrap());
+    for tick in 1..=3 {
+        assert!(state.save_fleet_totals(NOW + tick).is_err());
+    }
+    assert_eq!(warnings(), 1);
+    assert!(saved(&state).is_empty());
+
+    run("DROP TRIGGER refuse");
+    state.save_fleet_totals(NOW + 4).unwrap();
+    assert_eq!(saved(&state).len(), 1);
+
+    // The same failure after a success is a new one.
+    run(REFUSE);
+    assert!(receive(&state, &peer_record(PEER, NOW + 5, 5), NOW + 5).unwrap());
+    assert!(state.save_fleet_totals(NOW + 5).is_err());
+    assert_eq!(warnings(), 2);
+}
