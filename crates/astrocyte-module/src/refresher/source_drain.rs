@@ -206,7 +206,7 @@ pub(crate) fn record_broca_facts(
                         now_ms,
                         DeliveryPath::Read,
                     )?;
-                    state.link_budget_event(tx, &outcome, event.run_ref.as_deref(), now_ms)?;
+                    state.link_budget_event(tx, &outcome, hold_request(event), now_ms)?;
                     recorded.new_calls +=
                         usize::from(outcome.disposition == RecordDisposition::Recorded);
                     Ok(outcome)
@@ -269,6 +269,15 @@ pub(crate) fn record_broca_facts(
     Ok(recorded)
 }
 
+/// The request ID that placed the spending hold of a Model Runner call. That is the
+/// run ID, unless the run asked again and got a second hold: then the fact names it.
+fn hold_request(event: &EventRecordRequest) -> Option<&str> {
+    event
+        .budget_request_id
+        .as_deref()
+        .or(event.run_ref.as_deref())
+}
+
 fn record_read_call(
     state: &SharedState,
     tx: &Transaction<'_>,
@@ -283,7 +292,7 @@ fn record_read_call(
         .map_err(|error| format!("record producer event: {error:?}"))?;
     if model_runner {
         state
-            .link_budget_event(tx, &outcome, event.run_ref.as_deref(), now_ms)
+            .link_budget_event(tx, &outcome, hold_request(event), now_ms)
             .map_err(|error| format!("link Model Runner event to budget hold: {error}"))?;
     }
     Ok(outcome.disposition)

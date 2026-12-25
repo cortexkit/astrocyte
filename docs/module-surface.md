@@ -2266,7 +2266,9 @@ same ID is checked fresh. It returns `withdrawn: false` for an unknown ID,
 another spender's card, or a card that is no longer open. An approval that
 settled first still stands. See the [served examples](../crates/astrocyte-module/test-vectors/budget-card-wait-v1/README.md).
 
-For Model Runner, the run ID is the placement's `request_id`. Astrocyte matches
+For Model Runner, the run ID is the placement's `request_id`. When a run asked for
+a second admission, its usage facts name the `request_id` of that placement in
+`admission_id`, and only this one matches. Astrocyte matches
 Voice and Media usage and `spend.event.ingest` only by the explicit
 `budget_request_id` of the initial verdict, not an extension ID or a media job,
 call or stream ID. Astrocyte records the ID and any matching hold link in the

@@ -8,6 +8,7 @@ mod mc_spend_samples;
 mod plexus_samples;
 mod routing_samples;
 mod samples;
+mod second_admission;
 mod unpriced;
 use crate::ops::{dispatch_with_clock, OP_BUDGET_RELEASE, OP_VERDICT};
 use serde_json::Value;

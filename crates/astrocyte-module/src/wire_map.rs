@@ -23,6 +23,9 @@ pub struct WireSpendSegmentFact {
     #[serde(default)]
     pub usage_in_attempts: bool,
     pub run_id: String,
+    /// The request ID that placed the call's spending hold. Model Runner writes it
+    /// only when it isn't the run ID.
+    pub admission_id: Option<String>,
     pub agent_id: Option<String>,
     pub agent_run_id: Option<String>,
     pub flow_id: Option<String>,
@@ -301,7 +304,7 @@ pub fn map_fact(wire: WireSpendSegmentFact) -> Result<EventRecordRequest, String
         account_ref: wire.account_ref,
         auth_selection: wire.auth_selection,
         resolved_credential: wire.resolved_credential_id,
-        budget_request_id: None,
+        budget_request_id: wire.admission_id,
         owner: None,
         charge_basis: wire.charge_basis,
         charge_basis_mapping_version: wire.charge_basis_mapping_version,
@@ -382,6 +385,8 @@ pub struct WireSystemOneFact {
     pub run_id: Option<String>,
     #[serde(default)]
     pub flow_id: Option<String>,
+    /// As on a session fact.
+    pub admission_id: Option<String>,
     pub agent_id: Option<String>,
     pub provider: String,
     pub model: String,
@@ -470,7 +475,7 @@ pub fn map_system_one_fact(wire: WireSystemOneFact) -> Result<EventRecordRequest
         account_ref: wire.account_ref,
         auth_selection: wire.auth_selection,
         resolved_credential: None,
-        budget_request_id: None,
+        budget_request_id: wire.admission_id,
         owner: None,
         charge_basis: wire.charge_basis,
         charge_basis_mapping_version: wire.charge_basis_mapping_version,
