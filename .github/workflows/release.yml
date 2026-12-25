@@ -143,7 +143,9 @@ jobs:
         # notices need both, because Zig links its own libraries into it.
         include:
           - asset: ck-astrocyte-darwin-arm64
-            runner: macos-latest
+            # The oldest macOS that CortexKit supports: the finished program is
+            # started here.
+            runner: macos-15
             target: aarch64-apple-darwin
           - asset: ck-astrocyte-linux-x64
             runner: ubuntu-latest
