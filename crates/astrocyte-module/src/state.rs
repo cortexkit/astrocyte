@@ -1589,11 +1589,27 @@ fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_state() -> SharedState {
-    let conn = Connection::open_in_memory().unwrap();
+    use rusqlite::backup::{Backup, StepResult};
+    use std::sync::OnceLock;
+
+    // Running all migrations takes longer than most tests, so they run once per
+    // process and every caller gets its own copy of the result.
+    static MIGRATED: OnceLock<Mutex<Connection>> = OnceLock::new();
+    let migrated = MIGRATED.get_or_init(|| {
+        let conn = Connection::open_in_memory().unwrap();
+        astrocyte_core::store::initialize_connection(&conn).unwrap();
+        for migration in MIGRATIONS {
+            conn.execute_batch(migration.statements).unwrap();
+        }
+        Mutex::new(conn)
+    });
+    let mut conn = Connection::open_in_memory().unwrap();
+    let copied = Backup::new(&migrated.lock().unwrap(), &mut conn)
+        .unwrap()
+        .step(-1)
+        .unwrap();
+    assert_eq!(copied, StepResult::Done);
     astrocyte_core::store::initialize_connection(&conn).unwrap();
-    for migration in MIGRATIONS {
-        conn.execute_batch(migration.statements).unwrap();
-    }
     budget::install_writer_marker(&conn).unwrap();
     crate::run_status::install_writer_marker(&conn).unwrap();
     let state = SharedState::from_parts(
@@ -1614,11 +1630,29 @@ pub fn test_state() -> SharedState {
 pub fn leased_test_state(directory: &tempfile::TempDir) -> SharedState {
     use astrocyte_core::store::storage_descriptor_at_store;
     use cortexkit_store::open_sqlite;
+    let open = |path: &std::path::Path| {
+        let store = open_sqlite(&storage_descriptor_at_store(&path.to_string_lossy())).unwrap();
+        astrocyte_core::store::migrate_store(&store).unwrap();
+        store
+    };
     let path = directory.path().join("ledger.db");
-    let descriptor = storage_descriptor_at_store(&path.to_string_lossy());
-    let store = open_sqlite(&descriptor).unwrap();
-    astrocyte_core::store::migrate_store(&store).unwrap();
-    let state = SharedState::from_store(store).unwrap();
+    // A test that restarts the Tracker opens the same store a second time.
+    if !path.exists() {
+        // As in `test_state`, the migrations run once per process. The last
+        // connection that closes a store leaves all of it in the one file.
+        static MIGRATED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let migrated = MIGRATED.get_or_init(|| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("ledger.db");
+            drop(open(&path));
+            assert!(!directory.path().join("ledger.db-wal").exists());
+            std::fs::read(path).unwrap()
+        });
+        // The store library creates the file, so that its permissions are right.
+        drop(open_sqlite(&storage_descriptor_at_store(&path.to_string_lossy())).unwrap());
+        std::fs::write(&path, migrated).unwrap();
+    }
+    let state = SharedState::from_store(open(&path)).unwrap();
     assert!(matches!(state.0.store, StateStore::Leased { .. }));
     state
 }

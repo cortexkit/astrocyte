@@ -18,7 +18,7 @@ path = "src/lib.rs"
 
 [features]
 # Binary tests need shared fixtures and hooks without shipping them in releases.
-test-support = ["dep:tempfile"]
+test-support = ["dep:tempfile", "rusqlite/backup"]
 
 [[bin]]
 name = "corpus_drive"

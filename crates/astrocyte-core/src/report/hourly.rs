@@ -3608,7 +3608,7 @@ mod tests {
     }
     #[test]
     fn random_fixtures_are_byte_identical_when_clean_dirty_repriced_or_half_filled() {
-        for seed in 1..=6_u64 {
+        let run = |seed: u64| {
             let mut conn = conn();
             let mut random = Random(seed);
             let (month, day) = match seed % 4 {
@@ -3789,7 +3789,13 @@ mod tests {
             compare(&conn);
             catch_up(&mut conn);
             compare(&conn);
-        }
+        };
+        // Every seed has its own store, so they run side by side.
+        std::thread::scope(|scope| {
+            for seed in 1..=6 {
+                scope.spawn(move || run(seed));
+            }
+        });
     }
 
     fn query_plan(conn: &Connection, sql: &str) -> String {

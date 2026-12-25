@@ -1,14 +1,32 @@
+use std::sync::{Mutex, OnceLock};
+
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::Connection;
 
 use crate::ingest::MeasurementInput;
 use crate::store::{initialize_connection, MIGRATIONS};
 
+/// An empty store with every migration applied, in memory.
+///
+/// Running all migrations takes longer than most tests, so they run once per
+/// process and every caller gets its own copy of the result.
 pub(crate) fn conn() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+    static MIGRATED: OnceLock<Mutex<Connection>> = OnceLock::new();
+    let migrated = MIGRATED.get_or_init(|| {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_connection(&conn).unwrap();
+        for migration in MIGRATIONS {
+            conn.execute_batch(migration.statements).unwrap();
+        }
+        Mutex::new(conn)
+    });
+    let mut conn = Connection::open_in_memory().unwrap();
+    let copied = Backup::new(&migrated.lock().unwrap(), &mut conn)
+        .unwrap()
+        .step(-1)
+        .unwrap();
+    assert_eq!(copied, StepResult::Done);
     initialize_connection(&conn).unwrap();
-    for migration in MIGRATIONS {
-        conn.execute_batch(migration.statements).unwrap();
-    }
     conn
 }
 

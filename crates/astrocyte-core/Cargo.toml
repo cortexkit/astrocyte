@@ -31,3 +31,4 @@ num-traits = { workspace = true }
 
 [dev-dependencies]
 cortexkit-role-media = { workspace = true, features = ["test-vectors"] }
+rusqlite = { workspace = true, features = ["backup"] }

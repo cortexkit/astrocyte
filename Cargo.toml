@@ -78,3 +78,8 @@ num-traits = { version = "=0.2.19", default-features = false }
 # The version test hashes the debug executable; optimize SHA-256, not the whole dev build.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Nearly every test runs on SQLite. Its C code without optimization made the
+# test suites take 40% longer.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3

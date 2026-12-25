@@ -1929,8 +1929,22 @@ mod oracle {
             .unwrap_or(default);
         let count = seeds.end - seeds.start;
         let mut total = Stats::default();
-        for seed in seeds {
-            let stats = run_seed(lane, seed);
+        // Every seed has its own store, and its clock and limits belong to its
+        // thread, so several run at once.
+        let left = std::sync::Mutex::new(seeds);
+        let finished = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| loop {
+                    let Some(seed) = left.lock().unwrap().next() else {
+                        break;
+                    };
+                    let stats = run_seed(lane, seed);
+                    finished.lock().unwrap().push(stats);
+                });
+            }
+        });
+        for stats in finished.into_inner().unwrap() {
             total.sweeps += stats.sweeps;
             total.completed_sweeps += stats.completed_sweeps;
             total.marked_sweeps += stats.marked_sweeps;
