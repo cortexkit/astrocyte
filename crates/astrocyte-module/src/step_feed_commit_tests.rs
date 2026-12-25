@@ -205,6 +205,30 @@ fn nobody_is_told_of_steps_whose_commit_fails() {
     assert_eq!(served(&state, None).unwrap(), ["kept"]);
 }
 
+/// The search for steps that an older version left out runs once per process. It
+/// counts as done only when the transaction with its rows has committed.
+#[test]
+fn a_rolled_back_search_for_unserved_steps_is_made_again() {
+    let state = test_state();
+    let hub = FeedHub::default();
+    let searched = |commit: bool| {
+        state
+            .with_conn(|conn| {
+                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                let written = hub.append(&tx, true).map_err(|e| e.to_string())?;
+                if commit {
+                    tx.commit().map_err(|e| e.to_string())?;
+                    hub.publish(conn, written).map_err(|e| e.to_string())?;
+                }
+                Ok(written.caught_up)
+            })
+            .unwrap()
+    };
+    assert!(searched(false));
+    assert!(searched(true));
+    assert!(!searched(true));
+}
+
 /// The memory's lock is held while a step is recorded: the call commits, but no
 /// subscriber may hear of it before the memory can answer with it.
 #[test]

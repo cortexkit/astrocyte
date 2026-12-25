@@ -287,6 +287,8 @@ enum Second {
     Fails,
     HasProblem,
     Stops,
+    /// Writes something, and says that more is left to read.
+    WritesAndGoesOn,
 }
 
 /// A source whose first batch only marks success.
@@ -304,33 +306,46 @@ impl HarnessSource for TwoBatches {
         _stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
         ensure_runtime_row(state, "omp")?;
-        record_requests_and_progress(
-            state,
-            "omp",
-            &[],
-            &[],
-            None,
-            at,
-            &|| false,
-            DrainMode::Full,
-            Coverage::Complete,
-        )?;
+        let batch = |evidence: &[SetAsideRecord], coverage| {
+            record_requests_and_progress(
+                state,
+                "omp",
+                &[],
+                evidence,
+                None,
+                at,
+                &|| false,
+                DrainMode::Full,
+                coverage,
+            )
+        };
+        batch(&[], Coverage::Complete)?;
         match self.0 {
             Second::Fails => Err(SourceDrainError::Failed("second batch unreadable".into())),
             Second::HasProblem => Ok(Some("usage not ingested".into())),
             Second::Stops => Err(SourceDrainError::Stopped),
+            Second::WritesAndGoesOn => {
+                let unreadable = SetAsideRecord {
+                    locator: "session.jsonl:1".into(),
+                    reason: "not JSON".into(),
+                    spending_missing: false,
+                };
+                batch(&[unreadable], Coverage::MoreToRead)?;
+                Ok(None)
+            }
         }
     }
 }
 
-/// The mark of the good part waits for the end of the tick. It must not then
-/// declare the source current over the problem found after it.
+/// The mark of the first batch waits for the end of the tick. It must not then
+/// declare the source current over what came after it.
 #[test]
-fn a_waiting_mark_does_not_hide_a_problem_found_after_it() {
+fn a_waiting_mark_does_not_hide_what_came_after_it() {
     for (second, pending) in [
         (Second::Fails, true),
         (Second::HasProblem, true),
         (Second::Stops, false),
+        (Second::WritesAndGoesOn, true),
     ] {
         let state = test_state();
         let started = current_time_ms();
@@ -339,6 +354,20 @@ fn a_waiting_mark_does_not_hide_a_problem_found_after_it() {
         assert!(last_success.is_some_and(|at| at >= started));
         assert_eq!(unknown, pending);
     }
+}
+
+/// A first read of a long history goes on between ticks. Nothing would write a mark
+/// kept there, and the next tick would throw it away.
+#[test]
+fn a_full_drain_between_ticks_marks_its_source_at_once() {
+    let state = test_state();
+    let source = TwoBatches(Second::Stops);
+    tick(&state, None, &[&source]);
+    age_marks(&state);
+    let started = current_time_ms();
+    let outcome = source.drain_for_health(&state, started, &NEVER_STOP);
+    assert!(matches!(outcome, Err(SourceDrainError::Stopped)));
+    assert!(runtime(&state, "omp").0.is_some_and(|at| at >= started));
 }
 
 /// If the shared transaction can't write one source's mark, the others still get
