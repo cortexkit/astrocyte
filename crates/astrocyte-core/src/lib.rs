@@ -8,6 +8,7 @@ pub mod allowance;
 pub mod attempt_usage;
 pub mod attribution;
 pub mod broca;
+pub mod budget_fleet;
 pub mod budget_holds;
 pub mod budget_hours;
 pub mod budget_periods;

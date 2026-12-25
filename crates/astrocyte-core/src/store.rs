@@ -768,6 +768,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 108,
         statements: migrations::v100_v119::V108,
     },
+    Migration {
+        version: 109,
+        statements: migrations::v100_v119::V109,
+    },
 ];
 
 #[cfg(test)]
@@ -1443,6 +1447,48 @@ mod tests {
         let path = directory.path().join("store.sqlite");
         let store = open_sqlite(&storage_descriptor_at_store(&path.to_string_lossy())).unwrap();
         (directory, store)
+    }
+
+    #[test]
+    fn budget_fleet_migration_109_preserves_a_populated_108_store() {
+        let (_directory, store) = migration_store();
+        let (before, _) = migration_parts(109);
+        assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 108);
+        let evidence = store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO usage_event(event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,charge_basis)
+                 VALUES('example-call','broca','example-source',1,2,'unknown')",
+                [],
+            )?;
+            Ok(table_rows(conn, "usage_event"))
+        }).unwrap();
+
+        let outcome = store.migrate("astrocyte", MIGRATIONS).unwrap();
+        assert_eq!((outcome.applied, outcome.recorded), (1, 109));
+        store
+            .with_conn(|conn| {
+                assert_eq!(table_rows(conn, "usage_event"), evidence);
+                use crate::budget_fleet::{self, LedgerComputer};
+                assert!(budget_fleet::load_records(conn)?.is_empty());
+                assert!(budget_fleet::load_computers(conn)?.is_empty());
+                let tx = conn.unchecked_transaction()?;
+                assert!(budget_fleet::save_record(&tx, "peer", "not JSON", 1).is_err());
+                assert!(budget_fleet::save_record(&tx, "peer", "{}", -1).is_err());
+                budget_fleet::save_record(&tx, "peer", "{\"newer_member\": true}", 1)?;
+                let computer = LedgerComputer {
+                    since_ms: 2,
+                    computer: "this-computer".into(),
+                };
+                budget_fleet::save_computer(&tx, &computer)?;
+                tx.commit()?;
+                assert_eq!(
+                    budget_fleet::load_records(conn)?[0].record,
+                    "{\"newer_member\": true}"
+                );
+                assert_eq!(budget_fleet::load_computers(conn)?, [computer]);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

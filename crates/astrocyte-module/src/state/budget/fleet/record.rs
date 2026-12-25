@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use astrocyte_core::{allowance, budget_totals::Scope};
 use cortexkit_role_budget::MAX_NANOS;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
 use subc_protocol::MachineId;
 
 use super::{LocalSpend, Spend};
@@ -41,6 +42,32 @@ pub(super) struct Record {
     pub(super) media: Vec<MediaSpend>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) allowance_usage: BTreeMap<String, AllowanceUsage>,
+    #[serde(
+        default,
+        deserialize_with = "decode_replacements",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(super) replaces: Vec<Replacement>,
+}
+
+pub(super) const MAX_REPLACEMENTS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct Replacement {
+    pub(super) computer: MachineId,
+    pub(super) until_ms: i64,
+}
+
+fn decode_replacements<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<Vec<Replacement>, D::Error> {
+    let raw = <&RawValue>::deserialize(decoder)?;
+    Ok(serde_json::from_str::<Vec<&RawValue>>(raw.get())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| serde_json::from_str::<Replacement>(entry.get()).ok())
+        .filter(|entry| entry.until_ms >= 0)
+        .collect())
 }
 
 pub(super) const MAX_ALLOWANCE_KEYS: usize = 32;
@@ -260,6 +287,7 @@ impl Record {
             scopes,
             media,
             allowance_usage: BTreeMap::new(),
+            replaces: Vec::new(),
         };
         record
             .validate_metadata()
@@ -278,6 +306,7 @@ impl Record {
             && self.scopes == other.scopes
             && self.media == other.media
             && self.allowance_usage == other.allowance_usage
+            && self.replaces == other.replaces
     }
 
     pub(super) fn encode(&self) -> Result<Vec<u8>, EncodeError> {

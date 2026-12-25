@@ -1117,6 +1117,10 @@ fn run_tick(
             tracing::warn!(%error, "BROCA segment coverage check failed");
         }
     }
+    if !stop.load(Ordering::Relaxed) {
+        // Saving reports a failure once and tries again on the next full tick.
+        let _ = state.save_fleet_totals(current_time_ms());
+    }
     failed
 }
 
@@ -1970,6 +1974,128 @@ mod loop_tests {
     }
 
     struct PricingSource;
+
+    #[test]
+    fn budget_fleet_full_ticks_batch_changes_and_do_not_open_idle_transactions() {
+        use crate::state::{transaction_attempts_for_test, transaction_commits_for_test};
+        use astrocyte_core::budget_fleet::load_records;
+        use serde_json::json;
+
+        const OWN: &str = "00000000000000000000000000000001";
+        const PEER: &str = "00000000000000000000000000000002";
+        const OTHER: &str = "00000000000000000000000000000003";
+        let state = test_state();
+        let _hold = hold_pricing_pass_for_test(&state);
+        let stop = AtomicBool::new(false);
+        let mut reconciler =
+            QueueReconciler::new(QUEUE_RECONCILE_CHUNK, QUEUE_RECONCILE_TICK_BUDGET);
+        let mut pricing = PricingWalk::new(PricingBudget::PER_TICK);
+        let mut multiplier = MultiplierStage::new(None);
+        let mut tick = || {
+            assert!(run_tick(
+                &state,
+                &[],
+                &FileSources::default(),
+                None,
+                &mut None,
+                &mut multiplier,
+                &mut pricing,
+                &mut reconciler,
+                &stop
+            )
+            .is_empty());
+        };
+        let now = current_time_ms();
+        state.identify_budget_computer(Some(OWN.parse().unwrap()));
+        let receive = |id: &str, write_at: i64, spend, unknown| {
+            let record = json!({
+                "v":1, "computer":id, "written_at_ms":write_at, "time_zone":"UTC",
+                "day_start_ms":now, "month_start_ms":now,
+                "limits_fingerprint":"a".repeat(64),
+                "scopes":[{"scope":"overall", "month":{
+                    "priced_nanos":spend,"held_nanos":0,"estimated_nanos":0
+                }}],
+                "newer_member":{"value":unknown},
+            });
+            let bytes = serde_json::to_string_pretty(&record).unwrap();
+            assert!(state
+                .receive_fleet_totals(&id.parse().unwrap(), bytes.as_bytes(), write_at)
+                .unwrap());
+            bytes
+        };
+        let rows = || {
+            state
+                .with_conn(|conn| load_records(conn).map_err(|error| error.to_string()))
+                .unwrap()
+        };
+        tick();
+        let commits = transaction_commits_for_test();
+        let attempts = transaction_attempts_for_test();
+        let first = receive(PEER, now, 2, "unchanged");
+        receive(OTHER, now, 3, "old");
+        assert_eq!(
+            transaction_attempts_for_test(),
+            attempts,
+            "receipt never opens a write"
+        );
+        assert!(rows().is_empty());
+        tick();
+        assert_eq!(transaction_commits_for_test(), commits + 1);
+        assert_eq!(rows().len(), 2);
+        assert_eq!(
+            rows()
+                .iter()
+                .find(|row| row.computer == PEER)
+                .unwrap()
+                .record,
+            first
+        );
+
+        for ms in [30_000, 60_000] {
+            receive(PEER, now + ms, 2, "unchanged");
+            // Other stages can open and roll back transactions on a full tick.
+            // Count attempts around the fleet step alone, and commits for the full tick.
+            let attempts = transaction_attempts_for_test();
+            state.save_fleet_totals(now + ms).unwrap();
+            assert_eq!(transaction_attempts_for_test(), attempts);
+            tick();
+        }
+        assert_eq!(transaction_commits_for_test(), commits + 1);
+
+        let changed = receive(PEER, now + 90_000, 4, "unchanged");
+        let newer_member = receive(OTHER, now + 90_000, 3, "new");
+        tick();
+        assert_eq!(transaction_commits_for_test(), commits + 2);
+        let saved = rows();
+        assert_eq!(
+            saved
+                .iter()
+                .find(|row| row.computer == PEER)
+                .unwrap()
+                .record,
+            changed
+        );
+        assert_eq!(
+            saved
+                .iter()
+                .find(|row| row.computer == OTHER)
+                .unwrap()
+                .record,
+            newer_member
+        );
+
+        let heartbeat = receive(PEER, now + 90_000 + 3_600_001, 4, "unchanged");
+        tick();
+        assert_eq!(transaction_commits_for_test(), commits + 3);
+        assert_eq!(
+            rows()
+                .iter()
+                .find(|row| row.computer == PEER)
+                .unwrap()
+                .record,
+            heartbeat
+        );
+    }
 
     #[test]
     fn quota_retention_runs_on_full_ticks_but_not_in_the_fast_lane() {

@@ -45,7 +45,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 108; an older
+5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 109; an older
 binary refuses a newer store. Immutable-table triggers reject rewrites even
 through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
 [data model](docs/data-model.md#tables) describes the tables.
@@ -107,11 +107,10 @@ and acknowledges only after commit. A gap, new epoch, bad digest or missing body
 asks for a full `usage.get`, which also runs at least every ten minutes, and on
 every tick while events are not flowing. The reader follows runners' live
 `step.finished.v1` events into the step feed, never the ledger.
-On the same thread, a separate attested hub connection publishes local spend
-totals under the machine ID in the hub's spend totals bucket. It publishes at
-most once a second and refreshes unchanged totals within a minute. A KV watch
-feeds other computers' records into memory, with 30-second direct reads as a
-backstop. Spend verdicts never contact the hub.
+The hub publisher uses daemon credentials to put totals under the machine ID
+at most once a second, refreshing them within a minute. A key-value watch and
+30-second direct reads feed peer totals into memory. Saved totals survive hub
+changes and restarts. Verdicts read totals from memory.
 
 ## Pricing
 

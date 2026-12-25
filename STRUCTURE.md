@@ -46,7 +46,8 @@ Internal records live in the ignored `.cortexkit/` folder, which tracks only
 - `step_feed.rs`: the live step feed table, retention and paged read.
 - `capacity.rs`: insula quota windows, readings and freshness.
 - `verdict.rs`: `budget.verdict`.
-- `budget_hours.rs`: metered spend by hour.
+- `budget_hours.rs`: hourly spend. `budget_fleet.rs`: saved peer totals and
+  ledger computer history.
 - `money.rs`: signed nanodollar arithmetic with one rounding site.
 - `canon.rs`: canonical JSON and SHA-256 hashing for identity.
 - `test_support.rs`: shared test fixtures.
@@ -61,11 +62,11 @@ A library shared by three binaries: `main.rs` (`ck-astrocyte`) and two tools,
   serving and route-level refusals.
 - `doctor.rs`: read-only store checks.
 - `ops.rs`: `PUBLIC_OPERATION_NAMES` and `dispatch`.
-- `state.rs`: `SharedState`, the writer fence, projection and health.
-  `set_aside_watch.rs` counts unread records for health.
+- `state.rs`: shared state, write ordering and health. `set_aside_watch.rs` counts
+  unread records. `state/budget/fleet/persist.rs` loads and saves peer totals.
 - `config.rs`: closed configuration decoding and `INGEST_SOURCES`.
-- `refresher.rs`: the loop: full ticks and the fast lane. `refresher/` holds each
-  stage, and `harness_drain`, the drain plumbing every file source shares.
+- `refresher.rs` runs full ticks and quick reads between them. File sources
+  share `refresher/harness_drain.rs`.
 - Harness sources, one per source key: `claude_code_source.rs`, `codex_source.rs`,
   `opencode_source.rs`, `opencode_v2_source.rs`, `pi_source.rs`,
   `gemini_source.rs`, `goose_source.rs`, `omp_source.rs`, `kimi_source.rs`.
@@ -88,8 +89,8 @@ A library shared by three binaries: `main.rs` (`ck-astrocyte`) and two tools,
 - `recent_steps.rs`: recent steps in memory. `speed.rs`: output speed.
 - `step_feed.rs` serves the step feed. `run_events.rs`, `run_status.rs` and
   `runs_feed.rs` handle Runs v2 lifecycle intake, status and watches.
-- `test_support.rs`: test fixtures, also built under the `test-support` feature.
-  The crate's `build.rs` stamps build provenance into the binary.
+- `test_support.rs`: fixtures under `test-support`. `build.rs` stamps the source
+  revision and lockfile digest into the binary.
 
 ## `crates/astrocyte-readers/src`
 

@@ -140,6 +140,7 @@ struct Signal {
 
 pub(super) struct BudgetState {
     published: RwLock<Published>,
+    fleet_disk: Mutex<fleet::StoredFleet>,
     card_gates: cards::Gates,
     status_watch: status::StatusWatch,
     allowance_catalog: RwLock<allowance::CatalogUnits>,
@@ -163,6 +164,7 @@ impl BudgetState {
             published: RwLock::new(Published::new(
                 configured.unwrap_or_else(BudgetTimezone::system),
             )),
+            fleet_disk: Mutex::default(),
             card_gates: cards::Gates::default(),
             status_watch: status::StatusWatch::default(),
             allowance_catalog: RwLock::default(),

@@ -2094,6 +2094,15 @@ computers whose period started at the same moment as the local one. The names
 of the time zones aren't compared, because Madrid and Paris share their
 midnight and some zones have two names. A different limits
 fingerprint does not exclude spend; each computer enforces its own settings.
+The last known totals survive a restart and a hub change. Loading saved totals
+does not count as having synced with the hub.
+When a ledger moves, its record can include `replaces`, a list of up to eight
+earlier IDs with `computer` and `until_ms`. A reader leaves another computer's
+record out of totals, computer lists and missing-allowance checks when its local
+ledger or a record from a different computer names that ID and `until_ms` is
+at least the record's `written_at_ms`. If the old computer publishes a record
+with a later timestamp, it counts again. Records with no earlier IDs omit
+`replaces`, and a reader skips malformed entries without dropping the record.
 The computers can run different versions, so a Tracker ignores members and scope
 kinds that it doesn't know in another computer's totals record or
 `multiplier_hours` reply. A change that an older version must not read past

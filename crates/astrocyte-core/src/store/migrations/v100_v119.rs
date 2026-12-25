@@ -379,3 +379,18 @@ BEGIN SELECT RAISE(ABORT,'broca_segment_measurement_no_update'); END;
 INSERT OR IGNORE INTO broca_segment_recheck(segment_key)
     SELECT segment_key FROM broca_segment_current_mismatch;
 "#;
+
+pub(in crate::store) const V109: &str = r#"
+-- Copies of the last totals other computers published, not ledger evidence.
+CREATE TABLE fleet_spend_record (
+    computer TEXT PRIMARY KEY CHECK(computer<>''),
+    record TEXT NOT NULL CHECK(json_valid(record)),
+    received_at_ms INTEGER NOT NULL CHECK(received_at_ms>=0)
+) STRICT, WITHOUT ROWID;
+
+-- One row per change of computer; the newest row is the current one.
+CREATE TABLE ledger_computer (
+    since_ms INTEGER PRIMARY KEY,
+    computer TEXT NOT NULL CHECK(computer<>'')
+) STRICT;
+"#;

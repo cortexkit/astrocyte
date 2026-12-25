@@ -4,6 +4,7 @@ use std::path::Path;
 use subc_protocol::MachineId;
 
 mod differs;
+mod retained;
 pub(in crate::state::budget::tests) mod vectors;
 
 const OWN: &str = "00000000000000000000000000000001";

@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 108.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 109.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -33,6 +33,8 @@ of one.
 | `budget_increment` | Each row records a granted placement or extension, its estimate in USD nanodollars and its sign-in. `request_terms` keeps the terms a repeat must match; a null `est_cost_nanos` there means the price was unknown, and that increment reserves zero without changing the prior grants. | derived; pruned with the hold |
 | `budget_card` | Each row records a limit challenge, its bound grant terms and the card's delivery and answer state. | derived; updated and pruned |
 | `spend_limit_event` | Each row records the first refusal or pending decision for a scope, period and limit value, with a durable cursor. | derived; prunable |
+| `fleet_spend_record` | The last saved totals record per peer, with its receipt time. This is a copy, not evidence. | upsert on a refresher tick; delete when it no longer counts |
+| `ledger_computer` | The computer IDs this ledger has used, keyed by when each became current. | append on a change of ID |
 | `measurement` | Each row records one immutable event quantity for a role and unit. | insert only |
 | `measurement_estimate` | Each row marks a call measurement as based on an estimated counter, keyed by `event_key`, `role` and `unit`. The mark is recorded with the measurement for BROCA and stopped THALAMUS payer-backed calls and compared on BROCA redelivery; pricing still uses the recorded quantity. | insert only |
 | `broca_segment_evidence` | Each row preserves the fact id, run id and ingest time of a BROCA segment whose usage is billed through attempts instead. It has no ledger call. | insert only, once per fact |
@@ -1516,3 +1518,18 @@ successor per charge, now lists only charges that replace another one.
 Some of Model Runner's run totals for xAI were stored with the reasoning still
 inside their output. The migration takes it out where the total equals the output
 plus the reasoning of the run's own calls, and leaves every other total as it is.
+
+## Schema 109: keep shared spend totals
+
+`fleet_spend_record` keeps one copy of the last saved spend totals per peer
+computer. The `record` column keeps the received JSON text, including fields
+only a newer Tracker understands; `received_at_ms` records when it arrived.
+A refresher tick batches changes and removes old months unless a record still
+matches a one-off media allowance in the current settings.
+
+`ledger_computer` records the local ledger's computer IDs in order, keyed by
+`since_ms`. When the ledger moves, its new computer uses this history to tell
+peers which earlier totals no longer count.
+
+These tables hold copies of peer totals or bookkeeping about the local ledger,
+not evidence of calls or charges. They do not change recorded spend.

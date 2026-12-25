@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use astrocyte_core::allowance::Days;
+use astrocyte_core::budget_fleet::LedgerComputer;
 use astrocyte_core::budget_holds::ReservedSpend;
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use cortexkit_role_budget::{Period, MAX_NANOS};
@@ -10,10 +12,12 @@ use subc_protocol::MachineId;
 use super::{admission::wire_amount, BudgetPeriods, BudgetTimezone, SharedState};
 use crate::config::{ComparedLimits, SpendLimits};
 
+mod persist;
+pub(super) use persist::StoredFleet;
 mod record;
 mod sync;
 pub(super) use record::MediaSpend;
-use record::{EncodeError, Record};
+use record::{EncodeError, Record, Replacement};
 
 const STALE_AFTER_MS: i64 = 5 * 60_000;
 const SYNC_WINDOW_MS: i64 = 60_000;
@@ -31,7 +35,11 @@ fn is_stale(written_at_ms: i64, now: i64) -> bool {
 #[derive(Default)]
 pub(super) struct FleetTotals {
     own: Option<MachineId>,
-    remotes: BTreeMap<MachineId, Received>,
+    remotes: BTreeMap<MachineId, Arc<Received>>,
+    loaded: BTreeMap<MachineId, Arc<Received>>,
+    history: Vec<LedgerComputer>,
+    replaces: Vec<Replacement>,
+    replacement_cutoffs: BTreeMap<MachineId, i64>,
     pub(super) known_computers: BTreeSet<String>,
     published: Option<Publication>,
     read_at_ms: Option<i64>,
@@ -41,6 +49,7 @@ pub(super) struct FleetTotals {
 
 struct Received {
     record: Record,
+    text: String,
     received_at_ms: i64,
 }
 
@@ -125,41 +134,124 @@ impl FleetTotals {
         self.own.as_ref()
     }
 
-    fn identify(&mut self, own: Option<MachineId>) {
+    fn identify(&mut self, own: Option<MachineId>, now: i64, settings: &SpendLimits) -> bool {
         if own.is_none() && !self.reported_missing_id {
             self.reported_missing_id = true;
             tracing::info!(
                 "Daemon did not provide a machine ID; spend limits use local totals only"
             );
         }
-        if self.own != own {
-            *self = Self {
-                own,
-                reported_missing_id: self.reported_missing_id,
-                ..Self::default()
-            };
+        if self.own == own {
+            return false;
         }
+        self.own = own;
+        self.published = None;
+        self.read_at_ms = None;
+        self.oversize = false;
+        self.known_computers.clear();
+        if let Some(own) = &self.own {
+            self.remotes.remove(own);
+            self.remotes
+                .extend(
+                    std::mem::take(&mut self.loaded)
+                        .into_iter()
+                        .filter(|(id, received)| {
+                            id != own && persist::still_counts(&received.record, now, settings)
+                        }),
+                );
+            if self
+                .history
+                .last()
+                .is_none_or(|entry| entry.computer != own.as_str())
+            {
+                let since_ms = self
+                    .history
+                    .last()
+                    .map_or(now, |entry| now.max(entry.since_ms.saturating_add(1)));
+                self.history.push(LedgerComputer {
+                    since_ms,
+                    computer: own.to_string(),
+                });
+            }
+            let mut seen = BTreeSet::from([own.clone()]);
+            self.replaces = self
+                .history
+                .windows(2)
+                .rev()
+                .filter_map(|pair| {
+                    let computer = MachineId::parse(&pair[0].computer).ok()?;
+                    seen.insert(computer.clone()).then_some(Replacement {
+                        computer,
+                        until_ms: pair[1].since_ms,
+                    })
+                })
+                .take(record::MAX_REPLACEMENTS)
+                .collect();
+        }
+        self.refresh_replacements();
+        true
     }
 
-    fn accept(&mut self, record: Record, received_at_ms: i64) -> bool {
-        let Some(own) = &self.own else { return false };
+    // The returned flag says whether allowance reconciliation might change.
+    fn accept(&mut self, received: Received) -> Option<bool> {
+        let own = self.own.as_ref()?;
+        let Received {
+            record,
+            received_at_ms,
+            ..
+        } = &received;
         if own == &record.computer {
-            return false;
+            return None;
         }
-        if self.remotes.get(&record.computer).is_some_and(|prior| {
-            (record.written_at_ms, received_at_ms)
+        let prior = self.remotes.get(&record.computer);
+        if prior.is_some_and(|prior| {
+            (record.written_at_ms, *received_at_ms)
                 < (prior.record.written_at_ms, prior.received_at_ms)
         }) {
-            return false;
+            return None;
         }
-        self.remotes.insert(
-            record.computer.clone(),
-            Received {
-                record,
-                received_at_ms,
-            },
-        );
-        true
+        let replacements_changed = prior.map_or(!record.replaces.is_empty(), |prior| {
+            prior.record.replaces != record.replaces
+        });
+        let usage_may_change = replacements_changed
+            || !record.allowance_usage.is_empty()
+            || prior.is_some_and(|prior| !prior.record.allowance_usage.is_empty());
+        self.remotes
+            .insert(record.computer.clone(), Arc::new(received));
+        if replacements_changed {
+            self.refresh_replacements();
+        }
+        Some(usage_may_change)
+    }
+
+    fn refresh_replacements(&mut self) {
+        let mut cutoffs = BTreeMap::<MachineId, i64>::new();
+        let mut add = |replacement: &Replacement| {
+            let cutoff = cutoffs.entry(replacement.computer.clone()).or_default();
+            *cutoff = (*cutoff).max(replacement.until_ms);
+        };
+        self.replaces.iter().for_each(&mut add);
+        // A replaced record can itself name an earlier home of its ledger.
+        for (computer, received) in &self.remotes {
+            received
+                .record
+                .replaces
+                .iter()
+                .filter(|entry| &entry.computer != computer)
+                .for_each(&mut add);
+        }
+        self.replacement_cutoffs = cutoffs;
+    }
+
+    fn counted_remotes(&self) -> impl Iterator<Item = (&MachineId, &Record)> {
+        self.remotes.iter().filter_map(|(computer, received)| {
+            let record = &received.record;
+            let current = self
+                .replacement_cutoffs
+                .get(computer)
+                .is_none_or(|cutoff| record.written_at_ms > *cutoff);
+            (self.own.is_some() && current).then_some((computer, record))
+        })
     }
 
     pub(super) fn synced_at_ms(&self) -> Option<i64> {
@@ -209,8 +301,7 @@ impl FleetTotals {
                     differs: None,
                 }
             })
-            .chain(self.remotes.values().map(move |received| {
-                let record = &received.record;
+            .chain(self.counted_remotes().map(move |(_, record)| {
                 let same_calendar = same_calendar(&record.time_zone, periods, now);
                 ComputerStatus {
                     computer: record.computer.clone(),
@@ -226,8 +317,7 @@ impl FleetTotals {
     }
 
     pub(super) fn scopes(&self, periods: BudgetPeriods) -> impl Iterator<Item = &Scope> {
-        self.remotes.values().flat_map(move |received| {
-            let record = &received.record;
+        self.counted_remotes().flat_map(move |(_, record)| {
             record.scopes.iter().filter_map(move |(scope, spend)| {
                 ((spend.day.is_some() && record.day_start_ms == periods.day.start_ms)
                     || (spend.month.is_some() && record.month_start_ms == periods.month.start_ms))
@@ -244,20 +334,20 @@ impl FleetTotals {
         period: &'a Period,
         periods: BudgetPeriods,
     ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
-        self.remotes.iter().filter_map(move |(computer, received)| {
-            let record = &received.record;
-            let scope = record.scopes.get(key);
-            let spend = match period {
-                Period::Day if record.day_start_ms == periods.day.start_ms => {
-                    scope.and_then(|scope| scope.day)
-                }
-                Period::Month if record.month_start_ms == periods.month.start_ms => {
-                    scope.and_then(|scope| scope.month)
-                }
-                _ => return None,
-            };
-            Some((computer, spend.unwrap_or_default()))
-        })
+        self.counted_remotes()
+            .filter_map(move |(computer, record)| {
+                let scope = record.scopes.get(key);
+                let spend = match period {
+                    Period::Day if record.day_start_ms == periods.day.start_ms => {
+                        scope.and_then(|scope| scope.day)
+                    }
+                    Period::Month if record.month_start_ms == periods.month.start_ms => {
+                        scope.and_then(|scope| scope.month)
+                    }
+                    _ => return None,
+                };
+                Some((computer, spend.unwrap_or_default()))
+            })
     }
 
     pub(super) fn counted(&self, key: &Scope, period: Period, periods: BudgetPeriods) -> i128 {
@@ -272,18 +362,18 @@ impl FleetTotals {
         rule_digest: &'a str,
         window_start_ms: i64,
     ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
-        self.remotes.iter().filter_map(move |(computer, received)| {
-            let record = &received.record;
-            record
-                .media
-                .iter()
-                .find(|row| {
-                    row.rule_id == rule_id
-                        && row.rule_digest == rule_digest
-                        && row.window_start_ms == window_start_ms
-                })
-                .map(|row| (computer, row.amounts()))
-        })
+        self.counted_remotes()
+            .filter_map(move |(computer, record)| {
+                record
+                    .media
+                    .iter()
+                    .find(|row| {
+                        row.rule_id == rule_id
+                            && row.rule_digest == rule_digest
+                            && row.window_start_ms == window_start_ms
+                    })
+                    .map(|row| (computer, row.amounts()))
+            })
     }
 
     /// Usage for one allowance as every computer last reported it for this month,
@@ -305,8 +395,10 @@ impl FleetTotals {
         if let Some(own) = &self.own {
             missing.remove(own.as_str());
         }
-        for (id_of_peer, peer) in &self.remotes {
-            let record = &peer.record;
+        for computer in self.replacement_cutoffs.keys() {
+            missing.remove(computer.as_str());
+        }
+        for (id_of_peer, record) in self.counted_remotes() {
             let usage = record.usage_in_month(id, unit, periods);
             if usage.is_some() && !is_stale(record.written_at_ms, now) {
                 missing.remove(id_of_peer.as_str());
@@ -467,7 +559,6 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        published.fleet.remotes.clear();
         published.fleet.published = None;
         published.fleet.read_at_ms = None;
     }
@@ -486,13 +577,27 @@ impl SharedState {
 
     /// Use the canonical machine ID from the supervisor, never a caller's route facts.
     pub fn identify_budget_computer(&self, computer: Option<MachineId>) {
-        self.0
-            .budget
-            .published
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fleet
-            .identify(computer);
+        self.identify_budget_computer_at(computer, crate::state::now_ms());
+    }
+
+    pub(super) fn identify_budget_computer_at(&self, computer: Option<MachineId>, now: i64) {
+        let changed = {
+            let desired = self
+                .0
+                .desired
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.0
+                .budget
+                .published
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .fleet
+                .identify(computer, now, &desired.config.spend_limits)
+        };
+        if changed {
+            self.0.budget.wake();
+        }
     }
 
     /// This month's allowance usage as last synced by each computer outside
@@ -509,13 +614,12 @@ impl SharedState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fleet
-            .remotes
-            .iter()
+            .counted_remotes()
             .filter(|(computer, _)| !answered.contains(computer.as_str()))
-            .map(|(_, peer)| {
+            .map(|(_, record)| {
                 keys.iter()
                     .filter_map(|&(id, unit)| {
-                        let days = peer.record.usage_in_month(id, unit, periods)?;
+                        let days = record.usage_in_month(id, unit, periods)?;
                         Some((id.to_owned(), days))
                     })
                     .collect()
@@ -571,7 +675,7 @@ impl SharedState {
         name: Option<String>,
         publish_allowances: bool,
     ) -> Result<Option<Record>, String> {
-        let (settings, totals, reservations, zone, computer, media, usage) = {
+        let (settings, totals, reservations, zone, computer, replaces, media, usage) = {
             let desired = self
                 .0
                 .desired
@@ -607,6 +711,7 @@ impl SharedState {
                 reservations,
                 published.zone,
                 computer,
+                published.fleet.replaces.clone(),
                 media,
                 if publish_allowances {
                     published
@@ -637,6 +742,7 @@ impl SharedState {
         Record::build(computer, name, now, zone, &settings, &local, media)
             .map(|mut record| {
                 record.allowance_usage = usage;
+                record.replaces = replaces;
                 record
             })
             .map(Some)
@@ -674,11 +780,11 @@ impl SharedState {
         bytes: &[u8],
         now: i64,
     ) -> Result<bool, String> {
+        let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
         let record = Record::decode(bytes)?;
         if key != &record.computer {
             return Err("fleet totals computer does not match the bucket key".into());
         }
-        let carries_usage = !record.allowance_usage.is_empty();
         let accepted = self
             .0
             .budget
@@ -686,14 +792,18 @@ impl SharedState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fleet
-            .accept(record, now);
-        if accepted {
-            if carries_usage {
+            .accept(Received {
+                record,
+                text: text.into(),
+                received_at_ms: now,
+            });
+        if let Some(usage_may_change) = accepted {
+            if usage_may_change {
                 self.0.budget.wake();
             }
             self.sample_budget_watch(now);
         }
-        Ok(accepted)
+        Ok(accepted.is_some())
     }
 
     /// Acknowledge a successful write of this computer's record to the bucket.

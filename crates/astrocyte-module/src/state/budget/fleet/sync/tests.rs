@@ -276,6 +276,34 @@ async fn budget_fleet_real_nats_counts_both_computers_and_observes_publish_spaci
 }
 
 #[test]
+fn budget_fleet_empty_replacement_hub_keeps_offline_computer() {
+    let local = state(FIRST);
+    let peer = state(SECOND);
+    assert!(verdict(&peer, "peer-spend", 10, NOW)["hold_id"].is_string());
+    let mut reader = Reader::new(FIRST.parse().unwrap());
+    reader.delivery(
+        &local,
+        BucketItem::Put {
+            key: SECOND.into(),
+            revision: 1,
+            value: peer.fleet_totals_record(NOW, None).unwrap().unwrap().into(),
+        },
+        NOW,
+    );
+    local.note_fleet_totals_published(NOW, NOW, None);
+    assert_eq!(status(&local, NOW)["synced_at_ms"], NOW);
+
+    local.reset_fleet_hub();
+    let after = NOW + 1;
+    // The replacement bucket was read successfully but delivered no records.
+    local.note_fleet_totals_read(after);
+    assert!(status(&local, after)["synced_at_ms"].is_null());
+    let reply = verdict(&local, "crossing-empty-hub", 1, after);
+    assert_eq!(reply["decision"], "refuse");
+    assert_eq!(reply["limit"]["spent_nanos"], 10 * DOLLAR);
+}
+
+#[test]
 fn budget_fleet_no_hub_serves_local_spend_and_only_stop_degrades_health() {
     let state = state(FIRST);
     // Isolate the fleet health rule from the unreconciled ingestion sources.

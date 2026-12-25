@@ -264,11 +264,15 @@ impl Window {
                 start: periods.month.start_ms,
                 end: Some(periods.month.resets_at_ms),
             },
-            MediaAllowance::Once { since_ms, .. } => Self {
-                period: MediaPeriod::Once,
-                start: *since_ms,
-                end: None,
-            },
+            MediaAllowance::Once { since_ms, .. } => Self::once(*since_ms),
+        }
+    }
+
+    fn once(since_ms: i64) -> Self {
+        Self {
+            period: MediaPeriod::Once,
+            start: since_ms,
+            end: None,
         }
     }
 
@@ -284,6 +288,15 @@ impl Window {
             .expect("media rule identity serializes to JSON");
         format!("{:x}", Sha256::digest(bytes))
     }
+}
+
+pub(super) fn matches_once(rule: &MediaRule, row: &MediaSpend) -> bool {
+    let MediaRuleMode::Limit(MediaAllowance::Once { since_ms, .. }) = &rule.mode else {
+        return false;
+    };
+    row.rule_id == rule.id
+        && row.window_start_ms == *since_ms
+        && row.rule_digest == Window::once(*since_ms).rule_digest(rule)
 }
 
 pub(super) fn ask_rule(rule: Option<&MediaRule>) -> WireRule {

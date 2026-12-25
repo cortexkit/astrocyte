@@ -150,3 +150,104 @@ fn media_fleet_counts_exact_rule_and_window_matches_in_status_check_and_cards() 
     assert_eq!(media["spent_nanos"], 0);
     assert!(media["by_computer"].get(PEER).is_none());
 }
+
+const JANUARY_FIRST: i64 = 1_767_225_600_000;
+const FEBRUARY_TENTH: i64 = JANUARY_FIRST + 40 * 24 * 60 * 60_000;
+
+fn media_record_at_month_boundary(mode: &Value) -> Value {
+    let peer = test_state();
+    configure_retention(&peer, mode);
+    peer.identify_budget_computer_at(Some(PEER.parse().unwrap()), JANUARY_FIRST);
+    peer.reconcile_budget_at(JANUARY_FIRST, zone("UTC"));
+    let hold = verdict(
+        &peer,
+        request("peer-media", "alfonso", 4 * DOLLAR),
+        JANUARY_FIRST,
+    );
+    assert_eq!(hold["decision"], "allow");
+    let record: Value = serde_json::from_slice(
+        &peer
+            .fleet_totals_record(JANUARY_FIRST, None)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    for window in [
+        &record["day_start_ms"],
+        &record["month_start_ms"],
+        &record["media"][0]["window_start_ms"],
+    ] {
+        assert_eq!(*window, JANUARY_FIRST);
+    }
+    assert_eq!(record["media"][0]["held_nanos"], 4 * DOLLAR);
+    record
+}
+
+fn configure_retention(state: &SharedState, mode: &Value) {
+    settings(
+        state,
+        json!({"time_zone":"UTC", "media":[
+            rule("video", json!({"overall":true}), "video", mode.clone())
+        ]}),
+    );
+}
+
+#[test]
+fn media_fleet_restart_keeps_one_off_from_an_ended_month_at_a_calendar_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = crate::state::leased_test_state(&dir);
+    let mode = once(4, JANUARY_FIRST);
+    configure_retention(&own, &mode);
+    own.identify_budget_computer_at(Some(OWN.parse().unwrap()), JANUARY_FIRST);
+    receive(&own, &media_record_at_month_boundary(&mode), JANUARY_FIRST);
+    own.save_fleet_totals(JANUARY_FIRST).unwrap();
+    own.save_fleet_totals(FEBRUARY_TENTH).unwrap();
+    drop(own);
+
+    let own = crate::state::leased_test_state(&dir);
+    own.identify_budget_computer_at(Some(OWN.parse().unwrap()), FEBRUARY_TENTH);
+    own.reconcile_budget_at(FEBRUARY_TENTH, zone("UTC"));
+    let totals = status(&own, FEBRUARY_TENTH);
+    assert_eq!(
+        totals["media"][0]["by_computer"][PEER]["held_nanos"],
+        4 * DOLLAR
+    );
+    assert_eq!(totals["media"][0]["spent_nanos"], 4 * DOLLAR);
+    let refusal = dispatch_with_clock(
+        &own,
+        OP_VERDICT,
+        request("over-retained-media-limit", "alfonso", DOLLAR),
+        || FEBRUARY_TENTH,
+    )
+    .unwrap_err();
+    assert_eq!(refusal.0, "unavailable");
+    assert_eq!(refusal.1, "Media spending approval is unavailable.");
+}
+
+#[test]
+fn media_fleet_restart_skips_and_deletes_ended_calendar_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = crate::state::leased_test_state(&dir);
+    let mode = json!({"limit":4,"period":"month"});
+    // Same ID and start as our one-off rule, but the peer's calendar rule has
+    // a different digest and does not keep its old record alive.
+    configure_retention(&own, &once(4, JANUARY_FIRST));
+    own.identify_budget_computer_at(Some(OWN.parse().unwrap()), JANUARY_FIRST);
+    receive(&own, &media_record_at_month_boundary(&mode), JANUARY_FIRST);
+    own.save_fleet_totals(JANUARY_FIRST).unwrap();
+    drop(own);
+
+    let own = crate::state::leased_test_state(&dir);
+    own.identify_budget_computer_at(Some(OWN.parse().unwrap()), FEBRUARY_TENTH);
+    own.reconcile_budget_at(FEBRUARY_TENTH, zone("UTC"));
+    let totals = status(&own, FEBRUARY_TENTH);
+    assert_eq!(totals["computers"].as_array().unwrap().len(), 1);
+    assert_eq!(totals["media"][0]["spent_nanos"], 0);
+    own.save_fleet_totals(FEBRUARY_TENTH).unwrap();
+    let rows = own
+        .with_conn(|conn| {
+            astrocyte_core::budget_fleet::load_records(conn).map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert!(rows.is_empty());
+}

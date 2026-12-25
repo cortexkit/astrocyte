@@ -118,10 +118,11 @@ same applies to the monthly allowance usage other computers reported.
 approval unless this computer has published its totals and read the fleet
 totals within the last 60 seconds. Requests with no applicable limit or a zero
 estimate are unchanged. Without a hub credential or a provisioned totals bucket,
-local totals are still served. An unsynced connection degrades health only in
-`stop` mode. A media request covered by an ordinary limit still follows that
-limit's sync policy. A media allowance without an ordinary limit uses the
-last known matching totals even in `stop` mode. The settings declaration
+the last known peer totals remain available alongside local totals. An unsynced
+connection degrades health only in `stop` mode. A media request covered by an
+ordinary limit still follows that limit's sync policy. A media allowance without
+an ordinary limit uses the last known matching totals even in `stop` mode.
+The settings declaration
 treats a switch to `stop` as tightening the limit, and a switch to `keep_going`
 as loosening it.
 

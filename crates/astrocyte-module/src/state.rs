@@ -444,6 +444,7 @@ impl SharedState {
             }
         }
         state.reload_budget()?;
+        state.load_fleet_totals()?;
         state.refresh_projection()?;
         state.advance_recent_steps(&FeedWrites::default());
         Ok(state)
