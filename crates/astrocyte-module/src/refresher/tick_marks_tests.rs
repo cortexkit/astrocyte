@@ -7,7 +7,8 @@ use super::harness_drain::{
 use super::tests::NEVER_STOP;
 use super::*;
 use crate::state::test_state;
-use crate::test_support::{state_with_counted_log, wal_commit_frames};
+use crate::test_support::{state_with_counted_log, thalamus_payer, wal_commit_frames};
+use rusqlite::Connection;
 
 const PI_CALL: &str = concat!(
     r#"{"type":"session","id":"s","timestamp":"2026-09-01T00:00:00.000Z","cwd":"/work"}"#,
@@ -19,20 +20,24 @@ const PI_CALL: &str = concat!(
 /// Real readers over stores that are empty at first.
 struct Sources {
     directory: tempfile::TempDir,
+    opencode: opencode_source::OpenCodeSource,
     pi: pi_source::PiSource,
     claude_code: claude_code_source::ClaudeCodeSource,
     codex: codex_source::CodexSource,
     harnesses: Vec<Box<dyn HarnessSource>>,
 }
 
-const KEYS: [&str; 7] = [
+const KEYS: [&str; 10] = [
     "broca",
     "claude-code",
     "codex",
     "gemini",
     "kimi",
     "omp",
+    "opencode",
+    "opencode-v2",
     "pi",
+    "thalamus-payer",
 ];
 
 impl Sources {
@@ -44,7 +49,33 @@ impl Sources {
             path
         };
         store("codex/sessions");
+        let database = |name: &str, tables: &str| {
+            let path = directory.path().join(name);
+            let database = Connection::open(&path).unwrap();
+            database.execute_batch(tables).unwrap();
+            path
+        };
+        let opencode = database(
+            "opencode.db",
+            "CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,
+                 time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL,data TEXT NOT NULL);
+             CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT NOT NULL,
+                 tokens_output INTEGER NOT NULL,time_created INTEGER);",
+        );
+        let opencode_v2 = database(
+            "opencode-v2.db",
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,path TEXT);
+             CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,
+                 type TEXT NOT NULL,seq INTEGER NOT NULL,time_created INTEGER NOT NULL,
+                 time_updated INTEGER NOT NULL,data TEXT NOT NULL);
+             CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,
+                 time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL,data TEXT NOT NULL);",
+        );
+        drop(thalamus_payer::open_store(directory.path()));
+        let payers =
+            thalamus_payer_source::ThalamusPayerSource::from_data_home(directory.path().into());
         Self {
+            opencode: opencode_source::OpenCodeSource::at(opencode),
             pi: pi_source::PiSource::at(store("pi")),
             claude_code: claude_code_source::ClaudeCodeSource::at(store("claude")),
             codex: codex_source::CodexSource::at(store("codex")),
@@ -52,6 +83,8 @@ impl Sources {
                 Box::new(gemini_source::GeminiSource::at(store("gemini"))),
                 Box::new(kimi_source::KimiSource::at(store("kimi"))),
                 Box::new(omp_source::OmpSource::at(store("omp"))),
+                Box::new(opencode_v2_source::OpenCodeV2Source::at(opencode_v2)),
+                Box::new(payers),
             ],
             directory,
         }
@@ -61,9 +94,7 @@ impl Sources {
     fn tick(&self, state: &SharedState) -> Vec<String> {
         tick(
             state,
-            Some(&self.pi),
-            Some(&self.claude_code),
-            Some(&self.codex),
+            Some(self),
             &self
                 .harnesses
                 .iter()
@@ -75,9 +106,7 @@ impl Sources {
 
 fn tick(
     state: &SharedState,
-    pi: Option<&pi_source::PiSource>,
-    claude_code: Option<&claude_code_source::ClaudeCodeSource>,
-    codex: Option<&codex_source::CodexSource>,
+    sources: Option<&Sources>,
     harnesses: &[&dyn HarnessSource],
 ) -> Vec<String> {
     run_iteration_all(
@@ -86,10 +115,10 @@ fn tick(
             source_key: "broca".into(),
             client: Arc::new(QuietBroca),
         }],
-        None,
-        pi,
-        claude_code,
-        codex,
+        sources.map(|sources| &sources.opencode),
+        sources.map(|sources| &sources.pi),
+        sources.map(|sources| &sources.claude_code),
+        sources.map(|sources| &sources.codex),
         harnesses,
         None,
         false,
@@ -257,7 +286,7 @@ fn a_waiting_mark_does_not_hide_a_problem_found_after_it() {
     ] {
         let state = test_state();
         let started = current_time_ms();
-        tick(&state, None, None, None, &[&TwoBatches(second)]);
+        tick(&state, None, &[&TwoBatches(second)]);
         let (last_success, unknown) = runtime(&state, "omp");
         assert!(last_success.is_some_and(|at| at >= started));
         assert_eq!(unknown, pending);
