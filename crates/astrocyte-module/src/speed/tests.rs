@@ -847,6 +847,19 @@ fn speed_loads_the_last_hour_from_the_store() {
         .sum();
     assert_eq!(measured, 4, "three plain answers and the recorded one");
     assert_eq!(covered(&loaded), WINDOWS_MS);
+
+    // The event of a step that a harness file already recorded can arrive before
+    // the load, too. The recorded counts still win.
+    let restarted = Speed::default();
+    restarted.set_now_for_test(now);
+    let step = runner_step("recorded", now - 20_000, output(500));
+    restarted.announced(&step, None, true);
+    state
+        .with_conn(|conn| restarted.load(conn).map_err(|error| error.to_string()))
+        .unwrap();
+    let _again = restarted.attach();
+    restarted.lock().caught_up = true;
+    assert_eq!(json!(restarted.reply()), loaded);
 }
 
 /// Samples for the apps, made by the real event intake and the real handler.

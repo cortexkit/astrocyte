@@ -554,8 +554,14 @@ impl SharedState {
                 refresher_reader,
                 ..
             } => {
-                if let Some(reader) = read_pool::for_refresher(refresher_reader) {
-                    return self.run_read_transaction(&reader, operation);
+                if let Some(mut reader) = read_pool::for_refresher(refresher_reader) {
+                    let Some(caller_gone) = caller_gone else {
+                        return self.run_read_transaction(&reader, operation);
+                    };
+                    read_pool::stop_when(&mut reader, caller_gone).map_err(sqlite_read_failure)?;
+                    let output = self.run_read_transaction(&reader, operation);
+                    read_pool::never_stop(&mut reader).map_err(sqlite_read_failure)?;
+                    return output;
                 }
                 readers
                     .with(caller_gone, |conn| {
@@ -1281,44 +1287,74 @@ impl SharedState {
 
     /// Fill the recent-steps memory from the store: the sessions active in
     /// the last 24 hours, their newest steps each. Bounded by the memory's
-    /// own limits, and run on the reader connection in one snapshot. Called
-    /// once at startup, off the async executor. A failure is logged; the
-    /// store then serves every request. The last hour's output speed is
-    /// filled from the store right after it.
-    pub(crate) fn rebuild_recent_steps(&self) {
+    /// own limits. The refresher calls it once, before its first tick. A failure
+    /// is logged; the store then serves every request. The last hour's output
+    /// speed is filled from the store right after it. Once `stop` is set, the
+    /// running statement ends and neither is loaded.
+    ///
+    /// Steps are committed and requests are served meanwhile, and neither waits:
+    /// the snapshot is read into a memory of its own, and only taking that over
+    /// locks the shared one. It is taken over on the writer's connection, where
+    /// nothing can commit until it is done, together with every step recorded
+    /// after the snapshot.
+    pub(crate) fn load_recent_steps(&self, stop: &Arc<std::sync::atomic::AtomicBool>) {
+        use crate::recent_steps::RecentSteps;
+
         let now_ms = self.recent_steps_now_ms();
         let started = std::time::Instant::now();
-        let mut memory = self
-            .0
-            .recent_steps
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let rebuilt = self.with_read_conn_split(None, |conn| memory.rebuild(conn, now_ms));
-        match rebuilt {
+        let stopping: crate::abandoned_read::CallerGone = {
+            let stop = Arc::clone(stop);
+            Arc::new(move || stop.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let read_failure = |failure| match failure {
+            StoreFailure::Operation(error) => describe_sqlite_error(&error),
+            StoreFailure::Store(error) => error,
+        };
+        let memory = || {
+            self.0
+                .recent_steps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        memory().begin_load();
+        let loaded = self
+            .with_read_conn_split(Some(&stopping), |conn| RecentSteps::read(conn, now_ms))
+            .map_err(read_failure)
+            .and_then(|loaded| {
+                let mut memory = memory();
+                self.with_conn(|conn| {
+                    memory
+                        .finish_load(loaded, conn, now_ms)
+                        .map_err(|error| describe_sqlite_error(&error))
+                })
+            });
+        match loaded {
             Ok(()) => tracing::info!(target: "astrocyte",
                 elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "recent cache steps loaded"),
-            Err(failure) => {
-                *memory = crate::recent_steps::RecentSteps::default();
-                let error = match failure {
-                    StoreFailure::Operation(error) => describe_sqlite_error(&error),
-                    StoreFailure::Store(error) => error,
-                };
-                tracing::warn!(target: "astrocyte", %error,
-                    "recent cache steps not loaded; usage.cache.steps reads the store");
+            Err(error) => {
+                *memory() = RecentSteps::default();
+                if !stopping() {
+                    tracing::warn!(target: "astrocyte", %error,
+                        "recent cache steps not loaded; usage.cache.steps reads the store");
+                }
             }
         }
-        drop(memory);
+        if stopping() {
+            return;
+        }
         let loaded = self
-            .with_read_conn_split(None, |conn| self.speed().load(conn))
-            .map_err(|failure| match failure {
-                StoreFailure::Operation(error) => describe_sqlite_error(&error),
-                StoreFailure::Store(error) => error,
-            });
-        if let Err(error) = loaded {
+            .with_read_conn_split(Some(&stopping), |conn| self.speed().load(conn))
+            .map_err(read_failure);
+        if let Some(error) = loaded.err().filter(|_| !stopping()) {
             tracing::warn!(target: "astrocyte", %error,
                 "last hour's output speed not loaded; it counts from now on");
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuild_recent_steps(&self) {
+        self.load_recent_steps(&Arc::default());
     }
 
     /// `usage.cache.steps` from memory, or `None` when the store must answer.

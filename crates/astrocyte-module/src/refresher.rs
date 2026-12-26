@@ -293,6 +293,8 @@ pub struct DrainOutcome {
     pub high_water_ordinal: Option<i64>,
 }
 
+/// What must be known before the module connects. The limits, holds and cards
+/// must be, because a spending check can be the first request.
 pub fn hydrate_startup(state: &SharedState) {
     state.use_production_cadence();
     state.load_budget();
@@ -300,9 +302,6 @@ pub fn hydrate_startup(state: &SharedState) {
         tracing::warn!(%error, "could not delete the read watermarks of the last run");
     }
     crate::bus_publications::publish_watermark(state);
-    // Runs on a blocking thread before serving starts; a failure only leaves
-    // `usage.cache.steps` reading the store.
-    state.rebuild_recent_steps();
 }
 
 pub(crate) fn commit_desired(
@@ -763,6 +762,11 @@ fn spawn_refresher(
                     poll_interval_secs,
                     _budget_worker,
                 ) = startup?;
+                // The starter has returned, so the connection doesn't wait for this.
+                {
+                    let _reads = crate::state::RefresherReads::begin();
+                    state.load_recent_steps(&stop);
+                }
                 // The starter has already returned readiness to the serving
                 // loop. Run the first quota poll and catalog probe as soon as
                 // HELLO_ACK releases the routes, not one full interval later.

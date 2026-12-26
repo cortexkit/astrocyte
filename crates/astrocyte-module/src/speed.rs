@@ -10,7 +10,8 @@
 //!   the store's writer (`announced`);
 //! - every row the live step feed gains, which brings in the steps that only a
 //!   harness file knows, recorded counts and service levels (`fed`);
-//! - the feed's last hour, once at startup (`load`).
+//! - the feed's last hour, once after a start (`load`), while the other two
+//!   already add steps.
 //!
 //! A step counts whole at one moment, never spread over its duration.
 //!
@@ -428,6 +429,14 @@ impl Memory {
         step.row = self.rows.moved(step.row, facts, outranks);
     }
 
+    /// Take over what a feed row says about the step `known`.
+    fn correct(&mut self, key: StepKey, mut known: Step, row: &FeedRow, from_file: bool, now: i64) {
+        self.learn(&mut known, &row.facts(from_file), from_file);
+        known.recorded |= from_file;
+        known.whole_answer &= !row.cut_short();
+        self.put(key, known, now);
+    }
+
     fn new_step(&mut self, at_ms: i64, facts: &Facts<'_>) -> Step {
         Step {
             at_ms,
@@ -713,15 +722,11 @@ impl Speed {
         let mut memory = self.lock();
         for step in steps {
             let key = self.key(&step.harness, &step.step_ref);
-            let facts = step.row.facts(step.from_file);
-            if let Some(mut known) = memory.steps.get(&key).copied() {
-                memory.learn(&mut known, &facts, step.from_file);
-                known.recorded |= step.from_file;
-                known.whole_answer &= !step.row.cut_short();
-                memory.put(key, known, now);
+            if let Some(known) = memory.steps.get(&key).copied() {
+                memory.correct(key, known, &step.row, step.from_file, now);
             } else if step.from_file {
                 let at = memory.recorded_at(step.row.occurred_at_ms, now).min(now);
-                let new = memory.new_step(at, &facts);
+                let new = memory.new_step(at, &step.row.facts(true));
                 memory.put(key, new, now);
             }
             // A runner's row without an entry is a step that ended too long
@@ -766,22 +771,24 @@ impl Speed {
     }
 
     /// Fill the memory with the steps the feed gained in the last hour. A step
-    /// already counted since the start is left as it is. A file step counts at
-    /// its own time here, because when it was first recorded isn't stored.
-    /// Neither is the time from a request to its last content.
+    /// already counted since the start stays counted once; as in `fed`, the
+    /// recorded counts replace those of an event. A file step counts at its own
+    /// time here, because when it was first recorded isn't stored. Neither is the
+    /// time from a request to its last content.
+    ///
+    /// The lock is taken for one step at a time, so that neither an event nor a
+    /// request waits for the whole hour. A reply meanwhile claims to cover only
+    /// the time since the start.
     pub(crate) fn load(&self, conn: &Connection) -> rusqlite::Result<()> {
         let now = self.now();
         let from = now.saturating_sub(HOUR_MS);
         let mut statement = conn.prepare_cached(LAST_HOUR_SQL)?;
         let mut rows = statement.query([from])?;
-        let mut memory = self.lock();
         // Newest first, so the first row of a step is the one that counts.
         while let Some(row) = rows.next()? {
             let (harness, step_ref) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
             let key = self.key(harness, step_ref);
-            if memory.steps.contains_key(&key) {
-                continue;
-            }
+            let from_file = row.get_ref(2)?.as_str()? == "file";
             let Ok(stored) = serde_json::from_str::<FeedRow>(row.get_ref(3)?.as_str()?) else {
                 continue;
             };
@@ -789,13 +796,20 @@ impl Speed {
                 Some(facts) => serde_json::from_str(facts).unwrap_or_default(),
                 None => Evidence::default(),
             };
-            let from_file = row.get_ref(2)?.as_str()? == "file";
+            let mut memory = self.lock();
+            if let Some(known) = memory.steps.get(&key).copied() {
+                if from_file && !known.recorded {
+                    memory.correct(key, known, &stored, true, now);
+                }
+                continue;
+            }
             let mut step =
                 memory.new_step(stored.occurred_at_ms.min(now), &stored.facts(from_file));
             step.describe(harness, &evidence, None, stored.occurred_at_ms, now);
             step.whole_answer = !stored.cut_short();
             memory.put(key, step, now);
         }
+        let mut memory = self.lock();
         memory.known_from_ms = Some(memory.known_from_ms.map_or(from, |known| known.min(from)));
         Ok(())
     }

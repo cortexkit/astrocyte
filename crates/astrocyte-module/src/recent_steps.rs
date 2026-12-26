@@ -2,9 +2,10 @@
 //! can answer for an active session without reading the store.
 //!
 //! It keeps the newest steps of the sessions active in the last 24 hours,
-//! within fixed bounds, as compact records. It is rebuilt from the store at
-//! startup and then advanced after every committed write by reading only the
-//! events recorded since the last advance (see `SharedState::refresh_projection`).
+//! within fixed bounds, as compact records. The refresher's thread fills it from
+//! the store after a start, and every committed write then advances it by reading
+//! only the events recorded since the last advance (see
+//! `SharedState::load_recent_steps` and `SharedState::advance_recent_steps`).
 //! An answer from here is built by the same function from the same rows as an
 //! answer from the store, so the two cannot differ; when memory cannot answer
 //! exactly (the session is not here, or the window reaches past what is kept),
@@ -127,9 +128,13 @@ struct Stale;
 
 #[derive(Default)]
 pub(crate) struct RecentSteps {
-    /// False until a rebuild succeeds, and after a failed advance. Nothing is
+    /// False until a load finishes, and after a failed advance. Nothing is
     /// answered from memory while false.
     ready: bool,
+    /// While a load runs, the events that gained `step_detail` since it began.
+    /// The load can have read them without it, and their keys are not newer than
+    /// its snapshot, so `finish_load` must be told to read them again.
+    late_while_loading: Option<Vec<i64>>,
     /// Every event up to this key has been folded in.
     high_water: i64,
     sessions: HashMap<(String, String), Window>,
@@ -137,22 +142,51 @@ pub(crate) struct RecentSteps {
 }
 
 impl RecentSteps {
-    /// Replace the contents with the sessions active in the 24 hours before
-    /// `now_ms`, read from `conn` in one snapshot.
-    pub(crate) fn rebuild(&mut self, conn: &Connection, now_ms: i64) -> rusqlite::Result<()> {
-        *self = Self::default();
-        let high_water = cache::last_event_key(conn)?;
+    /// Drop the contents and note what `finish_load` needs from now on. Call it
+    /// before the snapshot that `read` is given opens.
+    pub(crate) fn begin_load(&mut self) {
+        *self = Self {
+            late_while_loading: Some(Vec::new()),
+            ..Self::default()
+        };
+    }
+
+    /// The sessions active in the 24 hours before `now_ms`, read from `conn` in
+    /// one snapshot. The result answers nothing until `finish_load` takes it over.
+    pub(crate) fn read(conn: &Connection, now_ms: i64) -> rusqlite::Result<Self> {
+        let mut memory = Self {
+            high_water: cache::last_event_key(conn)?,
+            ..Self::default()
+        };
         for (producer, session, _) in cache::active_sessions(
             conn,
             now_ms.saturating_sub(cache::RECENT_WINDOW_MS),
             None,
             MAX_SESSIONS,
         )? {
-            self.load(conn, producer, session)?;
+            memory.load(conn, producer, session)?;
         }
-        self.high_water = high_water;
-        self.ready = true;
-        Ok(())
+        Ok(memory)
+    }
+
+    /// Take over what `read` returned, and fold in what was committed after its
+    /// snapshot: events by their keys, which are higher than every key in the
+    /// snapshot, and details that arrived late by the list kept since
+    /// `begin_load`. Nothing may commit on `conn` while this runs. A commit whose
+    /// own `advance` is still to come is folded in here, and that call then finds
+    /// no event after `high_water`.
+    pub(crate) fn finish_load(
+        &mut self,
+        loaded: Self,
+        conn: &Connection,
+        now_ms: i64,
+    ) -> rusqlite::Result<()> {
+        let late = self.late_while_loading.take().unwrap_or_default();
+        *self = Self {
+            ready: true,
+            ..loaded
+        };
+        self.advance(conn, &late, now_ms)
     }
 
     /// Fold in what was committed since the last call. Runs after a commit,
@@ -168,6 +202,9 @@ impl RecentSteps {
         now_ms: i64,
     ) -> rusqlite::Result<()> {
         if !self.ready {
+            if let Some(missed) = &mut self.late_while_loading {
+                missed.extend_from_slice(late);
+            }
             return Ok(());
         }
         let result = self.fold_in(conn, late, now_ms);
@@ -545,6 +582,86 @@ mod tests {
         let after = state.recent_steps_answer(&query("s", 10)).unwrap();
         assert_eq!(after.steps[0].finish.as_deref(), Some("stop"));
         assert_eq!(after, from_store(&state, &query("s", 10)));
+    }
+
+    /// The store gains a step, an undated step, a finish reason for a step that
+    /// the load reads, and a new session, all after the load opened its snapshot.
+    /// Their commits must not wait for the load either: both run on this thread,
+    /// so a load that kept the memory locked would never end.
+    #[test]
+    fn what_is_committed_while_memory_loads_is_in_it_exactly_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = crate::state::leased_test_state(&directory);
+        state.set_recent_steps_now_for_test(NOW);
+        record(&state, &[request("s", 0, NOW - 10, 5, None)]);
+
+        let writer = state.clone();
+        state.pause_next_read_for_test(move |conn| {
+            // The first read opens the snapshot.
+            conn.query_row("SELECT count(*) FROM usage_event", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+            assert!(writer.recent_steps_answer(&query("s", 10)).is_none());
+            let undated = EventRecordRequest {
+                occurred_at_ms: None,
+                ..request("s", 2, NOW, 5, None)
+            };
+            record(&writer, &[request("s", 1, NOW - 5, 5, None), undated]);
+            record(&writer, &[request("s", 0, NOW - 10, 5, Some("stop"))]);
+            record(&writer, &[request("t", 0, NOW - 5, 5, None)]);
+        });
+        state.rebuild_recent_steps();
+
+        let same_as_store = |session: &str| {
+            let query = query(session, 10);
+            let memory = state.recent_steps_answer(&query).unwrap();
+            assert_eq!(memory, from_store(&state, &query), "{session}");
+            memory
+        };
+        let loaded = same_as_store("s");
+        let ids = loaded.steps.iter().map(|step| step.step_ref.as_str());
+        assert_eq!(ids.collect::<Vec<_>>(), ["s:0", "s:1"]);
+        assert_eq!(loaded.steps[0].finish.as_deref(), Some("stop"));
+        assert_eq!(same_as_store("t").steps.len(), 1);
+
+        record(&state, &[request("s", 3, NOW - 1, 5, None)]);
+        assert_eq!(same_as_store("s").steps.len(), 3);
+    }
+
+    #[test]
+    fn a_stop_interrupts_the_load_and_leaves_the_reader_usable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = crate::state::leased_test_state(&directory);
+        let _reads = crate::state::RefresherReads::begin();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopping, interrupted) = (Arc::clone(&stop), Arc::new(AtomicBool::new(false)));
+        let seen = Arc::clone(&interrupted);
+        let count = |conn: &Connection, rows: i64| {
+            conn.query_row(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                 SELECT count(*) FROM n",
+                [rows],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        state.pause_next_read_for_test(move |conn| {
+            stopping.store(true, Ordering::Relaxed);
+            let error = count(conn, 5_000_000).unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::OperationInterrupted)
+            );
+            seen.store(true, Ordering::Relaxed);
+        });
+        state.load_recent_steps(&stop);
+        assert!(interrupted.load(Ordering::Relaxed));
+        let counted = state.with_read_op(|conn| {
+            count(conn, 10_000).map_err(|error| ("internal".into(), error.to_string()))
+        });
+        assert_eq!(counted, Ok(10_000));
     }
 
     /// A session keeps its newest 1,000 steps; the steps it dropped still

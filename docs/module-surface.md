@@ -1110,11 +1110,11 @@ Context dashboard's:
   without a prompt was not answered, so there is nothing to compare.
 
 The serving side keeps the newest 1,000 steps of up to 200 sessions active in
-the last 24 hours in memory. It loads them at startup and adds each commit's
-new steps after the commit. A request it can answer exactly is answered from
-memory, and any other request is answered from the store, including every request
-with `before_cursor` and every request for `broca`. Both build the reply
-the same way. Tests: `drained_pi_steps_are_served_alike_from_memory_and_store`,
+the last 24 hours in memory. It loads them right after a start and adds each
+commit's new steps after the commit. A request it can answer exactly is answered
+from memory. Any other request is answered from the store, including every request
+before the steps are loaded, with `before_cursor` or for `broca`. Both build the
+reply the same way. Tests: `drained_pi_steps_are_served_alike_from_memory_and_store`,
 `store_steps_are_the_same_whatever_the_window`,
 `prefix_cache_verdicts_cover_every_band_and_edge`.
 
