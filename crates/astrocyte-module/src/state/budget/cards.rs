@@ -15,7 +15,7 @@ use subc_client_rs::{CallError, RouteHandle, SubcConsumer};
 use subc_protocol::RouteTarget;
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::{admission::Ask, now_ms, BudgetPeriods, SharedState};
+use super::{admission::Ask, mirror::limit_key, now_ms, BudgetPeriods, SharedState};
 use crate::config::AtLimit;
 use crate::peer_exchange::{self, PeerAccess};
 
@@ -124,6 +124,7 @@ pub(super) fn draft(
         hold_request_id: placement,
         hold_id: request.hold_id.clone(),
         limit: key,
+        further_limits: Vec::new(),
         // The budget request decoder bounds both estimate and maximum at 2^53 - 1 nanos.
         // The column can't be null, so an unknown price is stored as zero here and
         // as a missing estimate in the card's saved terms; read `BudgetCard::estimate`.
@@ -169,6 +170,49 @@ pub(super) fn pending(card: &BudgetCard, mut limit: SpendLimit) -> Verdict {
     }
 }
 
+/// Whether a card's approval passes all of these limits, because the card named each
+/// of them to the person.
+pub(super) fn names_limits(
+    card: &BudgetCard,
+    crossed: &[SpendLimit],
+    periods: BudgetPeriods,
+) -> bool {
+    crossed.iter().all(|limit| {
+        limit_key(limit, periods) == card.limit || names_limit(&card.further_limits, limit)
+    })
+}
+
+/// Whether the saved rows have this limit, with the same amount and for the same day
+/// or month.
+pub(super) fn names_limit(named: &[Value], limit: &SpendLimit) -> bool {
+    let members = ["scope", "id", "period", "limit_nanos", "resets_at_ms"];
+    names_row(named, &json!(limit), &members)
+}
+
+/// Whether the saved rows have this media allowance, with the same amount and for the
+/// same day or month, or counted from the same start.
+pub(super) fn names_allowance(named: &[Value], allowance: &Value) -> bool {
+    let members = [
+        "rule_id",
+        "scope",
+        "id",
+        "covers",
+        "period",
+        "limit_nanos",
+        "resets_at_ms",
+        "since_ms",
+    ];
+    names_row(named, allowance, &members)
+}
+
+fn names_row(named: &[Value], row: &Value, members: &[&str]) -> bool {
+    named.iter().any(|named| {
+        members
+            .iter()
+            .all(|member| named.get(member) == row.get(member))
+    })
+}
+
 pub(super) fn refused(state: &str) -> bool {
     matches!(state, "denied" | "dismissed" | "timed_out")
 }
@@ -178,6 +222,13 @@ fn usd(nanos: i64) -> String {
     let fraction = format!("{remainder:09}");
     let digits = fraction.trim_end_matches('0').len().max(2);
     format!("${dollars}.{}", &fraction[..digits])
+}
+
+fn period_adjective(period: &str) -> &'static str {
+    match period {
+        "day" => "daily",
+        _ => "monthly",
+    }
 }
 
 pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
@@ -191,9 +242,10 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     // grants nothing from it, and the card's subject stays this module.
     let limit = usd(card.limit.limit_nanos);
     let estimate = card.estimate().map(usd);
-    let (adjective, limit_label, spent_label) = match card.limit.period_kind.as_str() {
-        "day" => ("daily", "Daily limit", "Spent today"),
-        _ => ("monthly", "Monthly limit", "Spent this month"),
+    let adjective = period_adjective(&card.limit.period_kind);
+    let (limit_label, spent_label) = match adjective {
+        "daily" => ("Daily limit", "Spent today"),
+        _ => ("Monthly limit", "Spent this month"),
     };
     let reached = match card.limit.scope.as_str() {
         "overall" => format!("Your {limit} {adjective} limit is reached."),
@@ -224,11 +276,34 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
             json!({"label": "Price", "value": "Not known"}),
         ),
     };
-    let facts = [
+    let mut facts = vec![
         json!({"label": limit_label, "value": limit}),
         json!({"label": spent_label, "value": usd(card.counted_nanos)}),
         need_fact,
     ];
+    let mut also = String::new();
+    for limit in &card.further_limits {
+        let amount = |member| {
+            super::media::saved_limit_amount(limit, member)
+                .map(usd)
+                .ok_or("Saved budget card has a limit without its amounts.")
+        };
+        let (limit_amount, spent) = (amount("limit_nanos")?, amount("spent_nanos")?);
+        let adjective = period_adjective(limit["period"].as_str().unwrap_or_default());
+        let (whose, scope) = match limit["scope"].as_str() {
+            Some("overall") => ("your", "Overall"),
+            Some("sign_in") => ("this sign-in's", "Sign-in"),
+            Some("project") => ("this project's", "Project"),
+            _ => ("this Fonso's", "Fonso"),
+        };
+        also.push_str(&format!(
+            " It also passes {whose} {limit_amount} {adjective} limit."
+        ));
+        facts.push(json!({
+            "label": format!("{scope} {adjective} limit"),
+            "value": format!("{limit_amount} limit, {spent} spent"),
+        }));
+    }
     let action = card
         .filing_request
         .as_ref()
@@ -243,7 +318,7 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     let mut params = json!({
         "kind": "consent",
         "title": "Spending limit reached",
-        "prompt": format!("{reached} {need} {question}"),
+        "prompt": format!("{reached} {need}{also} {question}"),
         "target": {"kind": "spend", "label": "Spending Tracker"},
         "facts": facts,
         "scope": scope,

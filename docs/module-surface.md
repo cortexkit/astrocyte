@@ -2128,7 +2128,12 @@ becomes the amount checked and reserved.
   `card-requester-astrocyte/v1`; without that capability Astrocyte refuses
   and reports degraded health. Retry with the same `request_id` for the card
   outcome. If approved, a positive-estimate retry grants the original terms,
-  not any new amount.
+  not any new amount. The approval passes every limit that the card named, with
+  the same amount and for the same day or month. If other spending has reached
+  another limit since, the request is asked about again: `pending` with a new
+  `card_id`, whose card names that limit, too. `limit` stays one limit, the first
+  crossed one. Test:
+  `budget_card_approval_does_not_pass_a_limit_that_it_did_not_name`.
 
 Search cards explain that approval runs only the reviewed request,
 including when the agent has stopped waiting and later resumes it. Other cards,
@@ -2230,16 +2235,21 @@ and ordinary limits. The same request ID replays that card until it is approved
 (`allow` with a hold) or denied (`declined` after `ask`, `refuse` after
 `pending`). Approval covers only that request; its spend still counts
 toward every applicable limit. Before the first grant of an approved card, the
-ordinary limits are checked again as for a new request, because other spending
+ordinary limits and the media allowances are checked again as for a new request,
+under the settings in force then, because other spending
 can have used the room since the card was shown. The approval passes the limits
-that the card named, with the same amount and for the same day or month. If
-another limit that asks is crossed, the request is asked about again: `ask` or
-`pending` with a new `card_id`, whose card names that limit. A limit that refuses, `totals_unsynced` under `stop`, and
+that the card named, with the same amount and for the same day or month, and the
+allowances that it named, with the same rule ID, amount and day, month or one-off
+start. It also answers a rule that asks each time, whichever rule that is. If
+another limit that asks or another allowance is crossed, the request is asked
+about again: `ask` or `pending` with a new `card_id`, whose card names it and asks
+for the device check. A limit that refuses, `totals_unsynced` under `stop`, and
 totals that don't cover the current period yet return `refuse` without a hold.
 The card then stays approved, and the same request ID is allowed once there is
-room. Media allowances aren't checked again, and a hold that was already granted
-is replayed without a check. If approvals are unavailable when a new card is
-needed, the operation returns `unavailable` without placing a hold or filing a
+room. A hold that was already granted is replayed without a check. Tests:
+`media_rules_an_allowance_used_up_after_the_approval_is_asked_about`,
+`media_rules_an_approval_passes_only_the_allowance_that_its_card_named`.
+If approvals are unavailable when a new card is needed, the operation returns `unavailable` without placing a hold or filing a
 card; the spender must not proceed without a verdict. Budget examples are in
 `crates/astrocyte-module/test-vectors/budget-media-v1.1/`.
 
@@ -2321,7 +2331,12 @@ The scope is display data; it does not grant permission. The `prompt` and
   the crossed limit), `agent_id` when known, and `project_id` or `credential_id`
   for project or sign-in limits, respectively. When the request has no estimate,
   the prompt says "The price of this request isn't known." and a `Price` fact
-  reads `Not known`, in place of the amount it needs.
+  reads `Not known`, in place of the amount it needs. The card names every limit
+  that the request passes. The first sentence of the prompt, `scope.limit` and the
+  first two facts are about the first one. Each further limit adds a sentence such
+  as "It also passes your $500.00 monthly limit." and a fact such as
+  `Overall monthly limit`: `$500.00 limit, $498.20 spent`. Test:
+  `budget_card_names_every_limit_that_the_request_passes`.
 - A media card has `scope.spend_kind: "media"`, no top-level `limit`, and
   `request_id` plus the available owner IDs. `scope.workspace_id` is present
   for any reason when the request's project placement resolved a workspace at

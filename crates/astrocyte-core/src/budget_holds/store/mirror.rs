@@ -30,6 +30,10 @@ pub struct BudgetCard {
     pub hold_request_id: String,
     pub hold_id: Option<String>,
     pub limit: LimitKey,
+    /// The other limits that an ordinary card names, as they were when it was made.
+    /// Empty for a card saved before cards named more than one. A Fonso media card
+    /// keeps its limits in `media_context`.
+    pub further_limits: Vec<serde_json::Value>,
     pub estimated_nanos: i64,
     pub counted_nanos: i64,
     pub agent_id: Option<String>,
@@ -87,12 +91,16 @@ struct SavedCardRef<'a> {
     media: Option<&'a CardContext>,
     #[serde(skip_serializing_if = "Option::is_none")]
     filing_request: Option<&'a CardFilingRequest>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    further_limits: &'a [serde_json::Value],
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedOrdinaryCard {
     filing_request: CardFilingRequest,
+    #[serde(default)]
+    further_limits: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +110,8 @@ enum SavedCard {
         #[serde(flatten)]
         media: Box<CardContext>,
         filing_request: Option<CardFilingRequest>,
+        #[serde(default)]
+        further_limits: Vec<serde_json::Value>,
     },
     Ordinary(SavedOrdinaryCard),
 }
@@ -124,6 +134,7 @@ pub fn save_card(tx: &Transaction<'_>, card: &BudgetCard) -> rusqlite::Result<()
     let details = SavedCardRef {
         media: card.media_context.as_ref(),
         filing_request: card.filing_request.as_ref(),
+        further_limits: &card.further_limits,
     };
     tx.prepare_cached(
         "INSERT INTO budget_card(card_id,request_id,hold_request_id,scope,scope_id,period_kind,
@@ -152,19 +163,23 @@ pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
          FROM budget_card",
     )?;
     let rows = statement.query_map([], |row| {
-        let (media_context, filing_request) = match decode(row, 21)? {
+        let (media_context, filing_request, further_limits) = match decode(row, 21)? {
             Some(SavedCard::Media {
                 media,
                 filing_request,
-            }) => (Some(*media), filing_request),
-            Some(SavedCard::Ordinary(details)) => (None, Some(details.filing_request)),
-            None => (None, None),
+                further_limits,
+            }) => (Some(*media), filing_request, further_limits),
+            Some(SavedCard::Ordinary(details)) => {
+                (None, Some(details.filing_request), details.further_limits)
+            }
+            None => (None, None, Vec::new()),
         };
         Ok(BudgetCard {
             card_id: row.get(0)?,
             request_id: row.get(1)?,
             hold_request_id: row.get(2)?,
             limit: LimitKey::read(row, 3)?,
+            further_limits,
             estimated_nanos: row.get(8)?,
             agent_id: row.get(9)?,
             project_id: row.get(10)?,

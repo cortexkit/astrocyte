@@ -37,6 +37,16 @@ pub(super) fn saved_card_media(
     if !valid_amount(card.estimated_nanos) || !valid_amount(card.counted_nanos) {
         return Err("Saved budget card has an invalid amount.");
     }
+    let damaged = |limits: &[Value], members: [&str; 2]| {
+        limits.iter().any(|limit| {
+            members
+                .iter()
+                .any(|member| saved_limit_amount(limit, member).is_none())
+        })
+    };
+    if damaged(&card.further_limits, ["limit_nanos", "spent_nanos"]) {
+        return Err("Saved budget card has a limit without its amounts.");
+    }
     let Some(context) = &card.media_context else {
         return Ok(None);
     };
@@ -53,16 +63,10 @@ pub(super) fn saved_card_media(
     if !valid_cost {
         return Err("Saved budget card has an invalid request cost.");
     }
-    let damaged_limit = context
-        .crossed_media
-        .iter()
-        .chain(&context.crossed_ordinary)
-        .any(|limit| {
-            ["limit_nanos", "remaining_nanos"]
-                .iter()
-                .any(|member| saved_limit_amount(limit, member).is_none())
-        });
-    if damaged_limit {
+    if [&context.crossed_media, &context.crossed_ordinary]
+        .into_iter()
+        .any(|limits| damaged(limits, ["limit_nanos", "remaining_nanos"]))
+    {
         return Err("Saved budget card has a limit without its amounts.");
     }
     // Ordinary cards may save request costs too, but only Fonso media cards save rule or crossing details.

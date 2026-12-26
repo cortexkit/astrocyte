@@ -8,6 +8,7 @@ use astrocyte_core::budget_holds::{store, RequestTerms};
 
 mod approval_vectors;
 mod card_never;
+mod named_limits;
 mod withdrawal;
 
 const FIRST_OF_MONTH: i64 = 1_767_225_600_000;

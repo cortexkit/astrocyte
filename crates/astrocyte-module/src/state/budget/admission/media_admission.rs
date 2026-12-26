@@ -15,43 +15,28 @@ impl Published {
         spender: &str,
         now: i64,
     ) -> VerdictResult {
-        let mut outgrown = None;
-        if let Some(card) = self.ledger.active_card(&request.request_id).cloned() {
+        let approved = self.ledger.active_card(&request.request_id).cloned();
+        if let Some(card) = &approved {
             let context = card
                 .media_context
                 .as_ref()
                 .ok_or_else(|| malformed("media"))?;
             if card.state != "approved" {
-                return card_reply(&card, context);
+                return card_reply(card, context);
             }
-            let owner = HoldOwner {
-                agent_id: card.agent_id.clone(),
-                project_id: card.project_id.clone(),
-                credential_id: card.credential_id.clone(),
-            };
-            request.credential_id.clone_from(&owner.credential_id);
-            // Other spending can have used the room since the card was shown. The
-            // retry repeats the reviewed costs, so its estimate is the reviewed one.
-            // A refusal leaves the card approved for a later retry.
-            match self.ordinary_crossings(settings, &request, &owner, spender, now) {
-                ControlFlow::Break(refusal) => return Ok(refusal),
-                ControlFlow::Continue(crossed) if names_limits(context, &crossed) => {
-                    let terms = context.terms.clone();
-                    return self
-                        .grant_increment(request, owner, None, Some(card), Some(terms), now)
-                        .map_err(internal);
-                }
-                // The card said nothing about this limit and may not have asked for
-                // the device check that passing one needs. A new card does both.
-                ControlFlow::Continue(_) => outgrown = Some(card),
-            }
+            request.agent_id.clone_from(&card.agent_id);
+            request.project_id.clone_from(&card.project_id);
+            request.credential_id.clone_from(&card.credential_id);
         }
-
         let owner = HoldOwner {
             agent_id: request.agent_id.clone(),
             project_id: request.project_id.clone(),
             credential_id: request.credential_id.clone(),
         };
+        // An approved request is checked like a new one, because other spending can
+        // have used the room since its card was shown. The retry repeats the reviewed
+        // costs, so its estimate is the reviewed one. A refusal leaves the card
+        // approved for a later retry.
         let ordinary = match self.ordinary_crossings(settings, &request, &owner, spender, now) {
             ControlFlow::Continue(crossed) => crossed,
             ControlFlow::Break(refusal) => return Ok(refusal),
@@ -85,6 +70,18 @@ impl Published {
                 crossed_media.push(row);
             }
         }
+        let outgrown = match approved {
+            // An approval also answers a rule that asks each time, even if the rule
+            // was made after the card.
+            Some(card) if names_crossed(&card, &crossed_media, &ordinary) => {
+                return self
+                    .grant_increment(request, owner, None, Some(card), Some(terms), now)
+                    .map_err(internal);
+            }
+            // The card said nothing about one of these limits and may not have asked
+            // for the device check that passing one needs. A new card does both.
+            card => card,
+        };
         let media_approval =
             if deciding.is_none_or(|rule| matches!(rule.mode, MediaRuleMode::Ask(_))) {
                 Some((
@@ -156,11 +153,9 @@ impl Published {
             crossed_media: crossed_media
                 .iter()
                 .map(|row| {
+                    // The row keeps the start of a one-off allowance, which tells it
+                    // from one that was started again. The card's scope leaves it out.
                     let mut value = json!(row);
-                    // Status rows carry the one-off start; card scopes leave it out.
-                    if let Some(object) = value.as_object_mut() {
-                        object.remove("since_ms");
-                    }
                     value["remaining_nanos"] = json!(row.remaining());
                     value
                 })
@@ -326,16 +321,19 @@ impl Published {
     }
 }
 
-/// Whether the card named each of these limits to the person, with the same amount
-/// and for the same day or month.
-fn names_limits(context: &CardContext, crossed: &[SpendLimit]) -> bool {
-    crossed.iter().all(|limit| {
-        let limit = json!(limit);
-        context.crossed_ordinary.iter().any(|named| {
-            ["scope", "id", "period", "limit_nanos", "resets_at_ms"]
-                .into_iter()
-                .all(|member| named.get(member) == limit.get(member))
-        })
+/// Whether the card named each of these allowances and limits to the person.
+fn names_crossed(
+    card: &BudgetCard,
+    allowances: &[media::RuleStatus<'_>],
+    limits: &[SpendLimit],
+) -> bool {
+    card.media_context.as_ref().is_some_and(|context| {
+        allowances
+            .iter()
+            .all(|row| cards::names_allowance(&context.crossed_media, &json!(row)))
+            && limits
+                .iter()
+                .all(|limit| cards::names_limit(&context.crossed_ordinary, limit))
     })
 }
 

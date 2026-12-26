@@ -467,7 +467,7 @@ async fn media_rules_default_card_approves_once_and_pins_exact_request_across_re
     }
     settings(
         &state,
-        json!({"media":[rule("new-rule",json!({"overall":true}),"all",once(0,NOW))]}),
+        json!({"media":[rule("new-rule",json!({"overall":true}),"all",once(5,NOW))]}),
     );
     assert_eq!(
         verdict(&state, body.clone(), NOW),
@@ -623,6 +623,93 @@ async fn media_rules_an_approval_passes_the_limit_of_its_own_day_only() {
     state.with_budget_ledger(|ledger, _, _| {
         assert_eq!(ledger.cards()[card].state, "abandoned");
     });
+}
+
+/// Other media used the allowance up between the card and the approval. The card was
+/// approved with one tap, and passing an allowance needs the device check.
+#[tokio::test]
+async fn media_rules_an_allowance_used_up_after_the_approval_is_asked_about() {
+    let state = prepared_with_presence(true);
+    settings(
+        &state,
+        json!({"media":[
+            rule("ask", json!({"project":PROJECT}), "video", json!("ask")),
+            rule("shared", json!({"overall":true}), "all", once(1, NOW)),
+        ]}),
+    );
+    approved(&state, "first").await;
+    let silent = approved(&state, "second").await;
+    let first = verdict(&state, request("first", "alfonso", DOLLAR), NOW);
+    assert_eq!(first["decision"], "allow", "{first}");
+
+    let body = request("second", "alfonso", DOLLAR);
+    let again = verdict(&state, body.clone(), NOW);
+    assert_eq!(again["decision"], "ask", "{again}");
+    let card = again["card_id"].as_str().unwrap();
+    assert_ne!(card, silent);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_request("second").is_none());
+        assert_eq!(ledger.cards()[&silent].state, "abandoned");
+        let filing = cards::filing(&ledger.cards()[card]).unwrap();
+        assert_eq!(filing["require_presence"], true);
+        let allowances = filing["scope"]["media"]["allowances"].as_array().unwrap();
+        assert_eq!(allowances.len(), 1);
+        assert_eq!(allowances[0]["rule_id"], "shared");
+        assert_eq!(allowances[0]["remaining_nanos"], 0);
+    });
+    let held = || status(&state, NOW)["media"][1]["held_nanos"].clone();
+    assert_eq!(held(), DOLLAR);
+
+    // This card named the allowance, so its approval passes it without another.
+    cards::tests::approve_once(&state, card, NOW).await;
+    assert_eq!(verdict(&state, body, NOW)["decision"], "allow");
+    assert_eq!(held(), 2 * DOLLAR);
+}
+
+/// An approval passes the allowance that its card named. Another rule, another
+/// amount or a new start is another allowance, and the rules in force decide.
+#[tokio::test]
+async fn media_rules_an_approval_passes_only_the_allowance_that_its_card_named() {
+    let allowance = |id, amount, since| {
+        json!([rule(
+            id,
+            json!({"overall":true}),
+            "video",
+            once(amount, since)
+        )])
+    };
+    for (change, media, decision) in [
+        ("none", allowance("video", 1, NOW), "allow"),
+        ("a smaller amount", allowance("video", 0, NOW), "ask"),
+        ("a new start", allowance("video", 1, NOW - 1), "ask"),
+        ("another rule", allowance("other", 1, NOW), "ask"),
+        ("a larger amount", allowance("video", 5, NOW), "allow"),
+        ("no rule", json!([]), "allow"),
+    ] {
+        let state = prepared_with_presence(true);
+        settings(&state, json!({"media":allowance("video", 1, NOW)}));
+        let body = request("named", "alfonso", 2 * DOLLAR);
+        let ask = verdict(&state, body.clone(), NOW);
+        assert_eq!(ask["decision"], "ask", "{ask}");
+        let card = ask["card_id"].as_str().unwrap();
+        cards::tests::approve_once(&state, card, NOW).await;
+        // What the card named is still known after a restart.
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+
+        settings(&state, json!({"media":media}));
+        let reply = verdict(&state, body, NOW);
+        assert_eq!(reply["decision"], decision, "{change}: {reply}");
+        assert_ne!(reply["card_id"], ask["card_id"], "{change}");
+        state.with_budget_ledger(|ledger, _, _| {
+            assert_eq!(ledger.cards()[card].state, "abandoned", "{change}");
+            assert_eq!(
+                ledger.holds.by_request("named").is_some(),
+                decision == "allow",
+                "{change}"
+            );
+        });
+    }
 }
 
 #[tokio::test]

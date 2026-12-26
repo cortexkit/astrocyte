@@ -11,6 +11,7 @@ use cortexkit_role_budget::{
     is_wire_id, ApprovalCard, CardPolicy, Kind, MediaSpend, Period, Scope as WireScope, SpendLimit,
     Verdict, VerdictAsk, VerdictReply, MAX_NANOS,
 };
+use serde_json::json;
 
 use super::{
     cards, fleet::LocalSpend, media, mirror::limit_key, BudgetLedger, BudgetPeriods, Published,
@@ -332,13 +333,21 @@ impl Published {
             );
             Ok(reply)
         };
-        let crossing = match projection {
-            Ok(crossed) => crossed.into_iter().next(),
+        let crossed = match projection {
+            Ok(crossed) => crossed,
             Err(limit) => return record(&mut self.ledger, Verdict::Refuse { limit }),
         };
-        if let Some(limit) = crossing {
+        if let Some(limit) = crossed.first().cloned() {
             let key = limit_key(&limit, periods);
-            let matching = active.as_ref().filter(|card| card.limit == key);
+            // Other spending can have reached a limit that an approved card said
+            // nothing about. The request is then asked about again.
+            let matching = active.as_ref().filter(|card| {
+                if card.state == "approved" {
+                    cards::names_limits(card, &crossed, periods)
+                } else {
+                    card.limit == key
+                }
+            });
             if settings.at_limit != AtLimit::Card {
                 return record(&mut self.ledger, Verdict::Refuse { limit });
             }
@@ -385,6 +394,8 @@ impl Published {
                             now,
                         );
                         cards::record_filing_request(&mut card, &request, spender_module);
+                        card.further_limits =
+                            crossed[1..].iter().map(|limit| json!(limit)).collect();
                         card.media_context = terms.map(|terms| CardContext {
                             terms,
                             rule_id: None,
