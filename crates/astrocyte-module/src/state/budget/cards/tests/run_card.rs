@@ -106,7 +106,11 @@ fn run_card_accepts_only_its_own_verified_choice() {
         } else {
             (ALLOW, ALLOW_RUN)
         };
-        let mut answer:ConsentRecord=serde_json::from_value(json!({"kind":"consent","requester_ref":card.card_id,"elicitation_id":"el_1","answered_choice_id":right,"state":"answered","presence":"verified"})).unwrap();
+        let mut answer: ConsentRecord = serde_json::from_value(json!({
+            "kind": "consent", "requester_ref": card.card_id, "elicitation_id": "el_1",
+            "answered_choice_id": right, "state": "answered", "presence": "verified"
+        }))
+        .unwrap();
         assert_eq!(answer.outcome(&card), Some("approved"));
         answer.answered_choice_id = Some(wrong.into());
         assert_eq!(answer.outcome(&card), Some("denied"));
@@ -120,6 +124,58 @@ fn run_card_accepts_only_its_own_verified_choice() {
         assert_eq!(answer.outcome(&card), Some("approved"));
         answer.requester_ref = None;
         assert_eq!(answer.outcome(&card), None);
+    }
+}
+
+#[test]
+fn run_card_reads_recorded_replies_from_approvals() {
+    // Approvals recorded the three synthetic questions together, so each
+    // question has a different requester reference and approval ID.
+    let samples = [
+        (
+            "once",
+            "el_1",
+            example(280 * CENT, 800 * CENT, 580 * CENT, false),
+            "approved",
+        ),
+        (
+            "over",
+            "el_2",
+            example(700 * CENT, 8 * CENT, 100 * CENT, true),
+            "approved",
+        ),
+        (
+            "remaining",
+            "el_3",
+            example(280 * CENT, 400 * CENT, 500 * CENT, true),
+            "denied",
+        ),
+    ];
+    for (name, id, mut card, expected) in samples {
+        card.card_id = format!("example-card-{name}");
+        card.elicitation_id = Some(id.into());
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors/consent-requester-astrocyte-run-v1")
+            .join(format!("{name}-requester-get-reply.json"));
+        let bytes = std::fs::read(file).unwrap();
+        let answer: Envelope<ConsentRecord> = serde_json::from_slice(&bytes).unwrap();
+        let shown = serde_json::from_slice::<Value>(&bytes).unwrap();
+        let sent = filing(&card).unwrap();
+        for field in [
+            "title",
+            "prompt",
+            "facts",
+            "options",
+            "scope",
+            "require_presence",
+        ] {
+            assert_eq!(sent[field], shown["result"][field], "{name}: {field}");
+        }
+        assert_eq!(answer.result.outcome(&card), Some(expected), "{name}");
+        card.elicitation_id = None;
+        assert_eq!(answer.result.outcome(&card), Some(expected), "{name}");
+        card.card_id = "a-different-request".into();
+        assert_eq!(answer.result.outcome(&card), None, "{name}");
     }
 }
 
