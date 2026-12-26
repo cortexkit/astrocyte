@@ -41,10 +41,7 @@ impl Published {
         let sign_ins = request.credential_id.as_deref().into_iter().collect();
         let ordinary_limits = configured_limits(settings, &owner, sign_ins);
         let periods = BudgetPeriods::at(now, self.zone.zone());
-        let totals = self
-            .totals
-            .as_deref()
-            .filter(|totals| Some(totals.periods) == periods);
+        let totals = self.current_totals(now);
         let ordinary = if let Some(first) = ordinary_limits
             .first()
             .filter(|_| request.estimate != Some(0))
@@ -60,6 +57,7 @@ impl Published {
                     limit: first.wire(periods, 0),
                 });
             };
+            let current = totals.periods;
             let projected = self.crossings(
                 totals,
                 &ordinary_limits,
@@ -74,7 +72,7 @@ impl Published {
                     if let Some(limit) = limits.into_iter().next() {
                         return Ok(self.record_media_ordinary(
                             Verdict::Refuse { limit },
-                            totals.periods,
+                            current,
                             &request,
                             spender,
                             &owner,
@@ -86,7 +84,7 @@ impl Published {
                 Err(limit) => {
                     return Ok(self.record_media_ordinary(
                         Verdict::Refuse { limit },
-                        totals.periods,
+                        current,
                         &request,
                         spender,
                         &owner,

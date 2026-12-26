@@ -690,9 +690,7 @@ impl SharedState {
             let Some(computer) = published.fleet.own().cloned() else {
                 return Ok(None);
             };
-            let Some(totals) = published.totals.clone().filter(|totals| {
-                BudgetPeriods::at(now, published.zone.zone()) == Some(totals.periods)
-            }) else {
+            let Some(totals) = published.current_totals(now).cloned() else {
                 return Ok(None);
             };
             let reservations =

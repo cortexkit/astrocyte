@@ -291,10 +291,7 @@ impl Published {
             return Ok(refuse_totals_unsynced(first.wire(periods, spent)));
         }
 
-        let totals = self.totals.as_deref().filter(|totals| {
-            (totals.periods.day.start_ms..totals.periods.day.resets_at_ms).contains(&now)
-        });
-        let Some(totals) = totals else {
+        let Some(totals) = self.current_totals(now) else {
             let periods = BudgetPeriods::at(now, self.zone.zone());
             return Ok(Verdict::Refuse {
                 limit: first.wire(periods, 0),

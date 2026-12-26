@@ -475,6 +475,41 @@ fn budget_verdict_at_rollover_refuses_without_side_effects_until_fresh_totals() 
     hold(&verdict(&state, params, next_day));
 }
 
+/// The settings change is published before the worker reads the spend of the new
+/// day, so a request can arrive while only the old day's totals are there.
+#[test]
+fn budget_verdict_right_after_a_time_zone_change_does_not_use_the_old_day() {
+    let state = test_state();
+    let apply = |zone: &str, dollars: u64| {
+        let limits = json!({"overall": {"day_usd": dollars}, "time_zone": zone});
+        crate::managed_settings::apply(&state, json!({"spend_limits": limits})).unwrap();
+    };
+    // 23:30 on 1 January in UTC is 00:30 on 2 January in Madrid. NOW is 2 January.
+    let call = ingest(&state, "late", NOW - 510 * 60_000, "metered_api");
+    price(&state, &call);
+    apply("UTC", 5);
+    state.reconcile_budget_inner(NOW, None, false);
+    let counted = |totals: &BudgetTotals| totals.scopes[&Scope::Overall].day_nanos;
+    assert_eq!(counted(&state.budget_totals().unwrap()), 0);
+
+    apply("Europe/Madrid", 5);
+    let refused = verdict(&state, request("run", 1), NOW);
+    let madrid = BudgetPeriods::at(NOW, zone("Europe/Madrid").zone()).unwrap();
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["resets_at_ms"], madrid.day.resets_at_ms);
+    assert_eq!(refused["limit"]["spent_nanos"], 0);
+    assert_no_acknowledgement(&state, "run");
+
+    // Paris has the same days as Madrid, so the totals still fit there.
+    state.reconcile_budget_inner(NOW, None, false);
+    assert_eq!(counted(&state.budget_totals().unwrap()), i128::from(PRICE));
+    let refused = verdict(&state, request("run", 1), NOW);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["spent_nanos"], PRICE);
+    apply("Europe/Paris", 6);
+    hold(&verdict(&state, request("run", 1), NOW));
+}
+
 #[test]
 fn budget_verdict_places_a_hold_and_stages_a_refusal_while_the_store_is_unavailable() {
     let state = test_state();

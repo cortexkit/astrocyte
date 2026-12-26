@@ -129,6 +129,16 @@ impl Published {
             last_status: None,
         }
     }
+
+    /// The last totals, if they cover the day and the month that contain `now`
+    /// in the time zone in effect. They don't after midnight, or after a change of
+    /// the time zone moved midnight, until the next pass has read the new day.
+    fn current_totals(&self, now: i64) -> Option<&Arc<BudgetTotals>> {
+        let periods = BudgetPeriods::at(now, self.zone.zone())?;
+        self.totals
+            .as_ref()
+            .filter(|totals| totals.periods == periods)
+    }
 }
 
 #[derive(Default)]
