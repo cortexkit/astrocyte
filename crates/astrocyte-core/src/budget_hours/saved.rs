@@ -74,6 +74,8 @@ struct Matched<T> {
     billed: Option<(T, Day)>,
     nanos: i128,
     #[serde(skip_serializing_if = "Option::is_none")]
+    priced_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     unresolved_ms: Option<i64>,
 }
 
@@ -142,6 +144,7 @@ fn encode(entry: &Entry) -> Result<String, String> {
                     .as_ref()
                     .map(|(payer, date)| (&**payer, Day(*date))),
                 nanos: spend.priced_nanos,
+                priced_ms: spend.newest_priced_ms,
                 unresolved_ms: spend.earliest_unresolved_ms,
             })
             .collect(),
@@ -223,6 +226,7 @@ fn decode(
             };
             let spend = MatchedSpend {
                 priced_nanos: matched.nanos,
+                newest_priced_ms: matched.priced_ms,
                 earliest_unresolved_ms: matched.unresolved_ms,
             };
             (key, spend)

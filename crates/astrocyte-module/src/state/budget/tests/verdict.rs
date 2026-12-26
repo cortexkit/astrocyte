@@ -402,6 +402,10 @@ fn budget_verdict_release_keeps_only_the_unsettled_reservation_until_grace_ends(
     })).unwrap();
     price_amount(&state, event["event_id"].as_str().unwrap(), 3_000_000_000);
     state.reconcile_budget_at(NOW + 1, zone("UTC"));
+    // The next step's usage is still on its way when the run ends.
+    let mut step = request("run:step-2", 4);
+    step["hold_id"] = json!(id);
+    assert_eq!(hold(&verdict(&state, step, NOW + 1)), id);
     let release_at = NOW + 2;
     let release = |id| {
         dispatch_with_clock(&state, "budget.release", json!({"hold_id": id}), || {

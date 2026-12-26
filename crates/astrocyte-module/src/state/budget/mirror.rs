@@ -148,6 +148,37 @@ impl BudgetLedger {
         }
     }
 
+    /// Put aside the cards about a day or a month that is over. The next question of
+    /// their request is about the new one.
+    pub(super) fn abandon_ended_cards(&mut self, periods: BudgetPeriods, now: i64) {
+        let ended: Vec<_> = self
+            .active_cards
+            .values()
+            .filter_map(|id| self.cards.get(id))
+            .filter(|card| card.state == "pending" && !super::media::is_alfonso_card(card))
+            .filter(|card| {
+                let current = if card.limit.period_kind == "day" {
+                    periods.day.start_ms
+                } else {
+                    periods.month.start_ms
+                };
+                card.limit.period_start_ms != current
+            })
+            .cloned()
+            .collect();
+        for card in ended {
+            self.abandon_card(card, now);
+        }
+    }
+
+    /// Cards that were put aside without an answer, so that a person can still see
+    /// them although an answer changes nothing any more.
+    pub(super) fn unanswered_abandoned_cards(&self) -> impl Iterator<Item = &BudgetCard> {
+        self.cards
+            .values()
+            .filter(|card| card.state == "abandoned" && card.answered_at_ms.is_none())
+    }
+
     pub(super) fn durable_pending_cards(&self) -> impl Iterator<Item = &BudgetCard> {
         self.active_cards.values().filter_map(|id| {
             let card = self.cards.get(id)?;

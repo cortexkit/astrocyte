@@ -138,7 +138,8 @@ fn with_catalog(state: &SharedState, action: impl FnOnce()) {
 fn budget_matching_pricing_commit_survives_crash_before_next_mirror_flush() {
     let directory = tempfile::tempdir().unwrap();
     let state = leased_test_state(&directory);
-    place(&state, NOW);
+    // For a step after the call, so that some of it stays reserved.
+    place(&state, NOW + 1);
     assert!(state.flush_budget_mirror().unwrap());
     let id = pushed(&state, "priced-before-crash", RUN);
     with_catalog(&state, || {

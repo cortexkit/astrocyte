@@ -466,6 +466,7 @@ impl HourlySpend {
         let mut discounted = BTreeMap::<(&str, &str, NaiveDate), (i128, BilledFraction)>::new();
         for (key, matched) in self.hours.values().flat_map(|entry| &entry.matched) {
             let spend = requests.entry(&key.request).or_default();
+            spend.newest_priced_ms = spend.newest_priced_ms.max(matched.newest_priced_ms);
             spend.earliest_unresolved_ms = spend
                 .earliest_unresolved_ms
                 .into_iter()
@@ -773,7 +774,10 @@ impl CallReader<'_> {
                 billed: call.payer.clone().zip(call.date),
             };
             let spend = hour.matched.entry(key).or_default();
-            spend.priced_nanos = budget_totals::add(spend.priced_nanos, nanos.unwrap_or(0))?;
+            if let Some(nanos) = nanos {
+                spend.priced_nanos = budget_totals::add(spend.priced_nanos, nanos)?;
+                spend.newest_priced_ms = spend.newest_priced_ms.max(Some(call.at_ms));
+            }
             if unresolved {
                 spend.earliest_unresolved_ms = Some(
                     spend

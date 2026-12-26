@@ -342,6 +342,7 @@ pub fn read_billed_matched(
             row.map_err(|error| error.to_string())?;
         let spend = matched.entry(request.clone()).or_default();
         if let Some(nanos) = nanos {
+            spend.newest_priced_ms = spend.newest_priced_ms.max(Some(at));
             if let Some((key, day, fraction)) =
                 billing.and_then(|b| b.fraction(at, resolved.as_deref(), selected.as_deref()))
             {

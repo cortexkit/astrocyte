@@ -166,18 +166,46 @@ impl Hold {
         self.reservation_after(matched, 0)
     }
 
+    /// What the hold reserves with another grant of `increment_nanos`: the estimates
+    /// of the grants whose calls have no price yet, and never more than all
+    /// estimates less what was priced.
+    ///
+    /// Without the first part, an estimate that was too high would stay reserved
+    /// until the run ends: the one for a whole task with which routing places a
+    /// worker's hold, or those of a long chat whose prompt comes from the cache.
     pub fn reservation_after(
         &self,
         matched: MatchedSpend,
         increment_nanos: i128,
     ) -> Result<i128, String> {
-        let grants = self
-            .increments
-            .values()
-            .try_fold(increment_nanos, |sum, increment| {
-                checked_add(sum, i128::from(increment.estimated_nanos))
-            })?;
-        matched.reservation_for(grants)
+        let settled_before = self.settled_before_ms(matched);
+        let (mut all, mut open) = (increment_nanos, increment_nanos);
+        for increment in self.increments.values() {
+            let estimate = i128::from(increment.estimated_nanos);
+            all = checked_add(all, estimate)?;
+            if increment.granted_at_ms >= settled_before {
+                open = checked_add(open, estimate)?;
+            }
+        }
+        Ok(matched.reservation_for(all)?.min(open))
+    }
+
+    /// Grants from before this time have their price. The calls of a run follow each
+    /// other, so one that happened after a grant means that the earlier grants were
+    /// used. A call whose price is still missing keeps its grant and all later ones.
+    fn settled_before_ms(&self, matched: MatchedSpend) -> i64 {
+        let Some(priced) = matched.newest_priced_ms else {
+            return i64::MIN;
+        };
+        let waiting = matched.earliest_unresolved_ms.map_or(i64::MAX, |call| {
+            self.increments
+                .values()
+                .map(|increment| increment.granted_at_ms)
+                .filter(|granted| *granted <= call)
+                .max()
+                .unwrap_or(i64::MIN)
+        });
+        waiting.min(priced.saturating_add(1))
     }
 
     /// Free units granted to one key, less what the hold's calls have used of them.
@@ -550,6 +578,8 @@ impl HoldIndex {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MatchedSpend {
     pub priced_nanos: i128,
+    /// When the newest call with a price happened.
+    pub newest_priced_ms: Option<i64>,
     pub earliest_unresolved_ms: Option<i64>,
 }
 

@@ -387,3 +387,97 @@ async fn budget_card_wait_withdraw_replays_cingulate_recorded_replies() {
         serde_json::from_slice(&read("withdraw-unknown-withdraw-refusal.json")).unwrap();
     assert!(is_missing_card(refusal["code"].as_str().unwrap()));
 }
+
+fn peer_state(peer: &Fake, card: &str) -> Value {
+    peer.0.lock().unwrap().records[card]["state"].clone()
+}
+
+/// Four ways in which a card stops mattering without an answer. Approvals must not
+/// go on showing it, also when it can't be reached at that moment or the program
+/// starts again in between.
+#[tokio::test]
+async fn budget_card_that_no_longer_matters_is_taken_back() {
+    let day = 24 * 60 * 60 * 1_000;
+    let noon = NOW + day / 2;
+    for reason in ["raised", "refuse", "released", "midnight"] {
+        let temp = tempfile::tempdir().unwrap();
+        let state = leased_test_state(&temp);
+        prepare(&state, 5, 100);
+        let peer = Fake::default();
+        let run = verdict(&state, request("run", 1, None), noon);
+        let hold = run["hold_id"].as_str().unwrap();
+        let step = request("run:step-1", 9, Some(hold));
+        let pending = verdict(&state, step.clone(), noon);
+        let card = pending_id(&pending).to_owned();
+        flush_and_file(&state, &peer, noon).await;
+        assert_eq!(peer_state(&peer, &card), "pending");
+
+        let mut now = noon + 60_000;
+        match reason {
+            "raised" => {
+                limits(&state, 50, 100);
+                assert_eq!(verdict(&state, step, now)["decision"], "allow");
+            }
+            "refuse" => {
+                state
+                    .0
+                    .desired
+                    .write()
+                    .unwrap()
+                    .config
+                    .spend_limits
+                    .at_limit = AtLimit::Refuse;
+                assert_eq!(verdict(&state, step, now)["decision"], "refuse");
+            }
+            "released" => assert!(state.budget_release(hold, now)),
+            _ => now = NOW + day - 1_000,
+        }
+        if reason == "midnight" {
+            tick(&state, &peer, now).await;
+            assert_eq!(peer_state(&peer, &card), "pending", "the day isn't over");
+            now += 2_000;
+            tick(&state, &peer, now).await;
+        }
+        // Out of reach once, and started again.
+        assert!(state.flush_budget_mirror().unwrap(), "{reason}");
+        assert!(state.cards_to_take_back(now).len() <= 1);
+        state.reload_budget().unwrap();
+        tick(&state, &peer, now).await;
+        assert_eq!(peer_state(&peer, &card), "withdrawn", "{reason}");
+        let calls = peer.0.lock().unwrap().calls.len();
+        tick(&state, &peer, now + 2_000).await;
+        assert_eq!(peer.0.lock().unwrap().calls.len(), calls, "{reason}: once");
+        state.flush_budget_mirror().unwrap();
+        state.reload_budget().unwrap();
+        assert!(state.cards_to_take_back(now).is_empty(), "{reason}");
+    }
+}
+
+/// An approval that was used is over, and so is a card that Approvals has let
+/// expire: neither is asked about again.
+#[tokio::test]
+async fn budget_card_that_was_answered_or_expired_is_not_taken_back() {
+    let state = test_state();
+    prepare(&state, 1, 10);
+    let pending = verdict(&state, request("used", 2, None), NOW);
+    approve_once(&state, pending_id(&pending), NOW).await;
+    let granted = verdict(&state, request("used", 2, None), NOW);
+    assert_eq!(granted["decision"], "allow");
+    assert!(state.cards_to_take_back(NOW).is_empty());
+
+    let peer = Fake::default();
+    let pending = verdict(&state, request("old", 2, None), NOW);
+    let card = pending_id(&pending).to_owned();
+    file(&state, &peer).await;
+    limits(&state, 50, 100);
+    assert_eq!(
+        verdict(&state, request("old", 2, None), NOW)["decision"],
+        "allow"
+    );
+    assert_eq!(
+        state.cards_to_take_back(NOW + CARD_LIFETIME_MS - 1).len(),
+        1
+    );
+    assert!(state.cards_to_take_back(NOW + CARD_LIFETIME_MS).is_empty());
+    assert_eq!(peer_state(&peer, &card), "pending");
+}

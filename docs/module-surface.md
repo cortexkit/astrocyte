@@ -2264,14 +2264,29 @@ If no limit applies, it allows without a hold. Later paid extensions still
 have to pass the limit check.
 
 `budget.release` takes `hold_id` and returns `{"released":true}` for a known
-hold or `{"released":false}` otherwise. It abandons its open cards. A hold
-normally expires 30 minutes after its last grant; release shortens the remaining
-reservation to at most two minutes. A new granted extension can reopen a closed
-hold. The reservation is the granted estimates minus current matched priced
-spend, never below zero. A closed hold counts as estimated spend only while a
-matched metered call is unresolved and its budget period has not ended. An
-expiry without a report adds no money to any total, and a late usage report
-still matches the hold and counts when priced.
+hold or `{"released":false}` otherwise. It abandons its open cards.
+
+A card that stops mattering without an answer is also withdrawn from Cingulate
+with `consent.withdraw`: its limit was raised or no longer asks, its day or month
+ended, or its hold was released. If Cingulate can't be reached, that is tried
+again every two seconds, also after a restart, until the card has expired there.
+Test: `budget_card_that_no_longer_matters_is_taken_back`.
+
+A hold normally expires 30 minutes after its last grant; release shortens the
+remaining reservation to at most two minutes. A new granted extension can reopen a
+closed hold.
+
+A grant's estimate stays reserved until a matched call that happened at or
+after the grant has its price; a call whose price is still missing keeps its
+grant and all later ones. So an estimate that was too high goes with its step and
+doesn't add up over a long run. The reservation is never more than all granted
+estimates minus current matched priced spend, and never below zero. Test:
+`a_priced_call_ends_the_reservation_of_the_steps_up_to_it`.
+
+A closed hold counts as estimated spend only while a matched metered call is
+unresolved and its budget period has not ended. An expiry without a report adds no
+money to any total, and a late usage report still matches the hold and counts when
+priced.
 
 `budget.withdraw` takes `request_id` and returns `{"result":{"withdrawn":true}}`
 when it withdraws that spender's open approval card. A later verdict with the

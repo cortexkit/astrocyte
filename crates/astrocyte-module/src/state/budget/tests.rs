@@ -82,7 +82,8 @@ fn budget_reconciliation_publishes_priced_held_and_estimated_together() {
         .ordered_write(|tx| {
             let mut seed = || -> rusqlite::Result<_> {
                 for (event, request, granted) in [
-                    (&open, "open", NOW - 1),
+                    // For a step after the call that has its price.
+                    (&open, "open", NOW + 1),
                     (&closed, "closed", NOW - 31 * 60_000),
                 ] {
                     let hold = index

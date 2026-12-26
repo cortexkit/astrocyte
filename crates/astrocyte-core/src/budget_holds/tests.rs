@@ -432,6 +432,7 @@ fn budget_holds_closed_counts_only_unresolved_metered_measurements_and_their_per
         matched.get("partial").copied().unwrap_or_default(),
         MatchedSpend {
             priced_nanos: i128::from(3 * DOLLAR),
+            newest_priced_ms: Some(NOW),
             earliest_unresolved_ms: Some(NOW)
         }
     );
@@ -439,6 +440,7 @@ fn budget_holds_closed_counts_only_unresolved_metered_measurements_and_their_per
         matched["unpriced"],
         MatchedSpend {
             priced_nanos: 0,
+            newest_priced_ms: None,
             earliest_unresolved_ms: Some(NOW - DAY)
         }
     );
@@ -446,6 +448,7 @@ fn budget_holds_closed_counts_only_unresolved_metered_measurements_and_their_per
         matched["foreign"],
         MatchedSpend {
             priced_nanos: 0,
+            newest_priced_ms: None,
             earliest_unresolved_ms: Some(NOW)
         }
     );
@@ -502,7 +505,7 @@ fn budget_holds_closed_counts_only_unresolved_metered_measurements_and_their_per
             .unwrap()
             .reservation(matched["partial"])
             .unwrap();
-        assert_eq!(settled, i128::from(2 * DOLLAR));
+        assert_eq!(settled, 0);
         assert_eq!(matched["partial"].earliest_unresolved_ms, None);
     }
 }
@@ -527,6 +530,7 @@ fn budget_holds_skip_a_closed_settled_hold_before_adding_its_grants() {
     let overflowing = |earliest_unresolved_ms| {
         let spend = MatchedSpend {
             priced_nanos: i128::MIN,
+            newest_priced_ms: None,
             earliest_unresolved_ms,
         };
         MatchedByRequest::from([("closed".to_owned(), spend)])
@@ -735,4 +739,45 @@ fn a_call_uses_only_the_free_units_granted_before_it() {
             "{calls:?}"
         );
     }
+}
+
+/// Each step of a run is reserved until its own price is there. An estimate that was
+/// too high doesn't stay behind, and one that was too low doesn't hide the next step.
+#[test]
+fn a_priced_call_ends_the_reservation_of_the_steps_up_to_it() {
+    let mut holds = HoldIndex::default();
+    // Routing places a worker's hold with what the whole task may cost.
+    holds
+        .place("hold".into(), owner(), grant("run", 20, "a", NOW))
+        .unwrap();
+    let reserved = |holds: &HoldIndex, paid: i64, newest: Option<i64>, unpriced: Option<i64>| {
+        let matched = MatchedSpend {
+            priced_nanos: i128::from(paid * DOLLAR),
+            newest_priced_ms: newest,
+            earliest_unresolved_ms: unpriced,
+        };
+        let hold = holds.by_request("run").unwrap();
+        hold.reservation(matched).unwrap() / i128::from(DOLLAR)
+    };
+    let step = |holds: &mut HoldIndex, number: i64, estimate| {
+        let id = format!("run:step-{number}");
+        let at = NOW + number * MINUTE;
+        holds.extend("hold", grant(&id, estimate, "a", at)).unwrap();
+        at + 1_000
+    };
+    let first = step(&mut holds, 1, 3);
+    assert_eq!(reserved(&holds, 0, None, None), 23);
+    assert_eq!(reserved(&holds, 1, Some(first), None), 0);
+    let second = step(&mut holds, 2, 3);
+    assert_eq!(reserved(&holds, 1, Some(first), None), 3);
+    // The second step's call is recorded, but its price is missing.
+    assert_eq!(reserved(&holds, 1, Some(first), Some(second)), 3);
+    let third = step(&mut holds, 3, 3);
+    assert_eq!(reserved(&holds, 1, Some(first), None), 6);
+    assert_eq!(reserved(&holds, 2, Some(third), Some(second)), 6);
+    assert_eq!(reserved(&holds, 2, Some(second), None), 3);
+    assert_eq!(reserved(&holds, 3, Some(third), None), 0);
+    // A live call reserves minute after minute, and its usage can be dated at its
+    // start. Then all estimates less what was priced are the smaller amount.
+    assert_eq!(reserved(&holds, 28, Some(NOW), None), 1);
 }

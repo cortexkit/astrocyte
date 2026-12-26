@@ -48,6 +48,8 @@ const ALLOW: &str = "allow_once";
 const DENY: &str = "deny";
 const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How long Approvals keeps a card open.
+const CARD_LIFETIME_MS: i64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Capabilities {
@@ -257,7 +259,7 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         "material_damage": true,
         "on_expiry": "deny",
         "late_execution": "execute",
-        "expires_in_ms": 86_400_000,
+        "expires_in_ms": CARD_LIFETIME_MS,
     });
     if card.require_presence {
         params["require_presence"] = json!(true);
@@ -635,7 +637,8 @@ impl SharedState {
             return Ok(());
         }
         let cards = self.pending_card_work(now_ms());
-        if !cards.is_empty() {
+        let abandoned = self.cards_to_take_back(now_ms());
+        if !cards.is_empty() || !abandoned.is_empty() {
             let handle = open_card_route(subc).await?;
             // A route handle cannot resend after Cingulate is replaced. Recheck
             // the catalog after opening so the capability observation covers the bind.
@@ -644,46 +647,68 @@ impl SharedState {
             let Some(capabilities) = capabilities else {
                 return Ok(());
             };
-            self.poll_budget_cards(
-                &Route {
-                    consumer: subc,
-                    handle: &handle,
-                },
-                capabilities,
-                cards,
-                now_ms(),
-            )
-            .await;
+            let route = Route {
+                consumer: subc,
+                handle: &handle,
+            };
+            self.take_back_cards(&route, abandoned, now_ms()).await;
+            self.poll_budget_cards(&route, capabilities, cards, now_ms())
+                .await;
         }
         Ok(())
     }
 
     fn pending_card_work(&self, now: i64) -> Vec<BudgetCard> {
-        let published = self
+        let mut published = self
             .0
             .budget
             .published
-            .read()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(periods) = BudgetPeriods::at(now, published.zone.zone()) else {
             return Vec::new();
         };
-        published
-            .ledger
-            .durable_pending_cards()
-            .filter(|card| {
-                if super::media::is_alfonso_card(card) {
-                    return true;
+        published.ledger.abandon_ended_cards(periods, now);
+        published.ledger.durable_pending_cards().cloned().collect()
+    }
+
+    /// A card is put aside here when its limit was raised, its day ended or its run
+    /// was stopped. Approvals doesn't know that and would show it for up to a day.
+    fn cards_to_take_back(&self, now: i64) -> Vec<BudgetCard> {
+        self.with_budget_ledger(|ledger, _, _| {
+            ledger
+                .unanswered_abandoned_cards()
+                .filter(|card| card.elicitation_id.is_some())
+                .filter(|card| now.saturating_sub(card.created_at_ms) < CARD_LIFETIME_MS)
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// Withdraw each card, or try again at the next check. An answer that came first
+    /// changes nothing: nobody waits for it any more.
+    async fn take_back_cards(&self, peer: &impl ConsentPeer, cards: Vec<BudgetCard>, now: i64) {
+        for card in cards {
+            let gate = self.0.budget.card_gates.for_card(&card.card_id);
+            let _guard = gate.lock().await;
+            let id = card
+                .elicitation_id
+                .as_deref()
+                .expect("only filed cards are taken back");
+            if withdrawal::withdraw_peer_card(peer, &card, id)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let mut done = card.clone();
+            settle(&mut done, "abandoned", now);
+            self.with_budget_ledger(|ledger, _, _| {
+                if ledger.cards().get(&card.card_id) == Some(&card) {
+                    ledger.stage_card(done, now);
                 }
-                let start = if card.limit.period_kind == "day" {
-                    periods.day.start_ms
-                } else {
-                    periods.month.start_ms
-                };
-                card.limit.period_start_ms == start
-            })
-            .cloned()
-            .collect()
+            });
+        }
     }
 
     async fn poll_budget_cards(
@@ -726,6 +751,20 @@ impl SharedState {
                 // A verdict or release may have abandoned it while the peer was answering.
                 if ledger.active_card(&card.request_id) == Some(&card) {
                     ledger.stage_card(updated, now);
+                    return;
+                }
+                // Keep the ID of a card that was filed meanwhile, to take it back.
+                let abandoned = ledger
+                    .cards()
+                    .get(&card.card_id)
+                    .filter(|card| card.state == "abandoned" && card.elicitation_id.is_none());
+                if let (Some(abandoned), Some(id)) = (abandoned, updated.elicitation_id) {
+                    let filed = BudgetCard {
+                        elicitation_id: Some(id),
+                        sent_state: "sent".into(),
+                        ..abandoned.clone()
+                    };
+                    ledger.stage_card(filed, now);
                 }
             });
         }

@@ -162,10 +162,12 @@ fn budget_reconciliation_counts_heads_by_budget_date_and_resolves_each_owner_fie
 #[test]
 fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
     struct ReferenceHold {
-        granted: i64,
+        /// When each part was granted, and how much.
+        granted: [Option<(i64, i64)>; 2],
         open: bool,
         scopes: Vec<Scope>,
         priced: i64,
+        newest_priced: Option<i64>,
         unresolved: Option<i64>,
     }
 
@@ -228,6 +230,7 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
             let additional = i64::from(random(700));
             let open = random(2) == 0;
             let granted_at_ms = NOW - if open { 60_000 } else { 40 * 60_000 };
+            let extended_at_ms = granted_at_ms + i64::from(random(3)) * 20_000;
             let mut hold = holds
                 .place(
                     hold_id.clone(),
@@ -252,7 +255,7 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
                             request_id: format!("extension-{i}"),
                             estimated_nanos: additional,
                             credential_id: Some("second".into()),
-                            granted_at_ms,
+                            granted_at_ms: extended_at_ms,
                         },
                     )
                     .unwrap();
@@ -271,10 +274,14 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
             reference_holds.insert(
                 request_id,
                 ReferenceHold {
-                    granted: estimated + if extended { additional } else { 0 },
+                    granted: [
+                        Some((granted_at_ms, estimated)),
+                        extended.then_some((extended_at_ms, additional)),
+                    ],
                     open,
                     scopes,
                     priced: 0,
+                    newest_priced: None,
                     unresolved: None,
                 },
             );
@@ -319,6 +326,7 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
         if let Some(hold) = text(10).and_then(|id| reference_holds.get_mut(&id)) {
             if let Some(nanos) = nanos {
                 hold.priced += nanos;
+                hold.newest_priced = hold.newest_priced.max(Some(at));
             } else {
                 // Every call in this fixture has exactly one measurement.
                 hold.unresolved = Some(hold.unresolved.map_or(at, |earliest| earliest.min(at)));
@@ -344,7 +352,21 @@ fn budget_reconciliation_indexed_scan_matches_randomized_full_scan() {
     }
     let mut expected_reservations = BTreeMap::<Scope, ReservedSpend>::new();
     for hold in reference_holds.into_values() {
-        let remaining = i128::from((hold.granted - hold.priced).max(0));
+        let grants = || hold.granted.into_iter().flatten();
+        let all: i64 = grants().map(|(_, nanos)| nanos).sum();
+        // A grant is over once a call at or after it has its price, unless the
+        // earliest call without one belongs to it or to an earlier grant.
+        let waiting: i64 = grants()
+            .filter(|(granted, _)| {
+                let priced = hold.newest_priced.is_some_and(|at| at >= *granted);
+                let unpriced = hold
+                    .unresolved
+                    .is_some_and(|at| !grants().any(|(later, _)| later > *granted && later <= at));
+                !priced || unpriced
+            })
+            .map(|(_, nanos)| nanos)
+            .sum();
+        let remaining = i128::from((all - hold.priced).clamp(0, waiting));
         let day = hold
             .unresolved
             .is_some_and(|at| at >= periods.day.start_ms && at < periods.day.resets_at_ms);
