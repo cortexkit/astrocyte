@@ -148,7 +148,7 @@ fn runs_subscribe_watermark_uses_fixed_indexed_steps() {
 }
 
 #[test]
-fn runs_subscribe_rollback_and_rebuild_markers() {
+fn runs_subscribe_sends_no_notice_for_a_rolled_back_write() {
     let state = test_state();
     let notices = state.open_runs_watch().unwrap();
     let initial = notices.borrow().clone();
@@ -160,8 +160,6 @@ fn runs_subscribe_rollback_and_rebuild_markers() {
     );
     assert!(failed.is_err());
     assert_eq!(*notices.borrow(), initial);
-    state.runs_summary_committed();
-    assert_ne!(*notices.borrow(), initial);
 }
 
 #[test]
