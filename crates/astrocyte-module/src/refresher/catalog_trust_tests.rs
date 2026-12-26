@@ -71,6 +71,8 @@ fn refusal(body: &[u8]) -> CatalogCallError {
     }
 }
 
+type Interruption = Box<dyn FnOnce() + Send>;
+
 /// A Model Catalog whose trust, prices and reachability the test sets.
 struct Peer {
     /// The status reply, or `None` when the catalog does not answer.
@@ -80,6 +82,8 @@ struct Peer {
     withdrawn: AtomicBool,
     dollars_per_million: std::sync::atomic::AtomicI64,
     calls: Mutex<Vec<&'static str>>,
+    /// Runs once, while the next `catalog.get` is being answered.
+    during_get: Mutex<Option<Interruption>>,
 }
 
 impl Peer {
@@ -90,6 +94,7 @@ impl Peer {
             withdrawn: AtomicBool::new(false),
             dollars_per_million: 3.into(),
             calls: Mutex::default(),
+            during_get: Mutex::default(),
         })
     }
 
@@ -161,6 +166,10 @@ impl CatalogConnection for Peer {
         &self,
         request: CatalogGetRequest,
     ) -> Result<CatalogGetResponse, CatalogCallError> {
+        let during = self.during_get.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
         let model = format!(
             "{}/{}",
             request.provider_id.unwrap(),
@@ -740,6 +749,71 @@ fn catalog_withdrawn_calls_wait_for_the_facts_and_respect_an_operator() {
     );
     tracker.call("after", METERED);
     tracker.assert_recorded("after", "metered_api", "catalog:pair", &[]);
+}
+
+/// The pass reads a page of waiting calls and decides them one after another.
+/// An operator who corrects a call of that page in the meantime has the last
+/// word: the call only leaves the queue.
+#[test]
+fn a_correction_during_the_deferred_pass_is_not_overwritten() {
+    let (directory, peer, mut tracker) = verified();
+    withdraw(&directory, &peer);
+    tracker.tick();
+    tracker.call("first", METERED);
+    tracker.call("operator", METERED);
+    recover(&directory, &peer);
+    {
+        // Reads the facts of the new trust period without deciding a call.
+        let _hold = hold_pricing_pass_for_test(&tracker.state);
+        tracker.tick();
+    }
+    assert!(tracker.state.charge_basis_cache().snapshot().is_some());
+    let deferred = "SELECT COUNT(*) FROM charge_basis_deferred";
+    assert_eq!(tracker.count(deferred), 2);
+
+    let event_id: String = tracker
+        .state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT event_id FROM usage_event WHERE producer_ref='operator'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let state = tracker.state.clone();
+    // Pricing the first call asks the catalog, after the page was read.
+    *peer.during_get.lock().unwrap() = Some(Box::new(move || {
+        ops::dispatch(
+            &state,
+            ops::OP_BASIS_CORRECT,
+            json!({"event_id":event_id, "corrected_basis":"subscription_included", "reason":"mine"}),
+        )
+        .unwrap();
+    }));
+    let decided = deferred_basis::decide_deferred(
+        &tracker.state,
+        current_time_ms(),
+        &NEVER_STOP,
+        &mut deferred_basis::DeferredWalk::default(),
+        Duration::from_secs(600),
+    );
+    assert!(peer.during_get.lock().unwrap().is_none());
+    assert_eq!(decided, Ok(2));
+    tracker.assert_recorded(
+        "first",
+        "metered_api",
+        "catalog_withdrawn",
+        &[("priced", Some(3_000_000_000), "basis_correction")],
+    );
+    tracker.assert_recorded(
+        "operator",
+        "subscription_included",
+        "catalog_withdrawn",
+        &[("unpriced", None, "basis_correction")],
+    );
+    assert_eq!(tracker.count(deferred), 0);
 }
 
 /// The new period serves the same rates version, which alone must not keep the

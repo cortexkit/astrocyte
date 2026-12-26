@@ -172,7 +172,18 @@ fn commit_call(
 ) -> Result<Result<(), String>, String> {
     tx.execute_batch("SAVEPOINT deferred_basis")
         .map_err(|error| error.to_string())?;
-    let written = match correction {
+    // The plan was read after the page this call came from. An operator who
+    // corrected the call in between decided it, so there is nothing to correct.
+    let undecided = tx
+        .prepare_cached("SELECT charge_basis=?2 FROM usage_event WHERE event_key=?1")
+        .and_then(|mut basis| {
+            basis.query_row(
+                rusqlite::params![call.event_key, ChargeBasis::Unknown.as_str()],
+                |row| row.get::<_, bool>(0),
+            )
+        })
+        .map_err(|error| error.to_string())?;
+    let written = match correction.filter(|_| undecided) {
         Some((plan, resolved)) => correct_basis_in_tx(tx, plan, resolved, recorded_at_ms)
             .map(|_| ())
             .map_err(|error| describe(&error)),
