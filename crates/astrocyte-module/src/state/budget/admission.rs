@@ -144,6 +144,16 @@ impl SharedState {
             ) {
                 return Err(malformed(field));
             }
+            let placement = hold.request_id() == request.request_id;
+            let named = request
+                .credential_id
+                .take_if(|id| !hold.sign_ins().contains(id.as_str()));
+            if let (Kind::Media, true, Some(credential_id)) = (request.kind, placement, named) {
+                return published
+                    .name_media_sign_in(settings, request, credential_id, spender_module, now)
+                    .map(VerdictReply::new)
+                    .map_err(internal);
+            }
             return Ok(VerdictReply::new(granted(hold)));
         }
         if let Some(card) = published.ledger.active_card(&request.request_id) {

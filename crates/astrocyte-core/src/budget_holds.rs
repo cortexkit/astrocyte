@@ -407,6 +407,36 @@ impl HoldIndex {
         Ok(hold)
     }
 
+    /// Let another sign-in pay for a placement that nothing was spent on yet. Its
+    /// estimate and its free units are those of the new sign-in from then on.
+    pub fn name_sign_in(
+        &mut self,
+        request_id: &str,
+        credential_id: &str,
+        estimated_nanos: i64,
+        grant: Option<AllowanceGrant>,
+    ) {
+        let hold = self
+            .holds
+            .get_mut(request_id)
+            .expect("the hold was just looked up");
+        let increment = hold
+            .increments
+            .get_mut(request_id)
+            .expect("a hold has its placement");
+        increment.credential_id = Some(credential_id.to_owned());
+        increment.estimated_nanos = estimated_nanos;
+        hold.owner
+            .credential_id
+            .clone_from(&increment.credential_id);
+        hold.latest_credential_id
+            .clone_from(&increment.credential_id);
+        hold.allowance_grants.remove(request_id);
+        if let Some(grant) = grant {
+            self.set_allowance_grant(request_id, grant);
+        }
+    }
+
     pub fn release(&mut self, hold_id: &str, now: i64) -> Option<&Hold> {
         let hold = self.holds.get_mut(self.by_hold_id.get(hold_id)?)?;
         if hold.is_open(now) && hold.released_at_ms.is_none() {

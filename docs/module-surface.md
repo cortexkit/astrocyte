@@ -2168,6 +2168,19 @@ zero:
   card. Once a hold or an active card exists, adding an estimate is refused
   `malformed` with `detail.field` `est_cost_nanos`, also after a restart. After a
   `refuse` or an `allow` without a hold, the request is checked fresh.
+- A provider of media with several sign-ins can ask before one is chosen and
+  repeat the question with its `credential_id` before it sends anything. If the
+  hold of a `media` placement doesn't have this sign-in yet, only the limits of the
+  sign-in are checked, with all that the hold reserves. If it fits, the answer is
+  `allow` with the same hold, which counts toward this sign-in from then on and no
+  longer toward an earlier one, and the sign-in's free units come off. If it
+  doesn't fit, the answer is `refuse` with that limit, also where limits ask, and
+  no card is filed: the order has its approval, and the provider can't keep the
+  sign-in reserved until a person answers. The hold stays as it was until the
+  provider releases it or names another sign-in. For other kinds a repeat never
+  changes the hold's sign-in. Tests:
+  `media_key_named_after_the_first_question_is_held_to_its_limits`,
+  `media_only_a_run_that_names_another_key_keeps_its_hold`.
 - A repeat of a granted extension returns the existing hold with its current
   expiry and adds nothing. An extension that first carried an estimate can't
   drop it on a repeat of a grant or an active card. The refusal is `malformed`

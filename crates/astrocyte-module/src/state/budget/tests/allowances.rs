@@ -342,6 +342,41 @@ fn allowance_parallel_holds_cannot_both_claim_the_last_free_units_even_after_rel
     );
 }
 
+/// A picture's key can be known only after its first question. The free units of
+/// that key then come off what the order reserves.
+#[test]
+fn allowance_of_a_key_named_later_comes_off_the_media_hold() {
+    let state = state_with_limit();
+    let now = date(12);
+    state.0.desired.write().unwrap().config.spend_limits = serde_json::from_value(json!({
+        "time_zone": "UTC", "overall": {"month_usd": 50}, "sign_in": {(KEY): {"month_usd": 1}},
+        "at_limit": "refuse"
+    }))
+    .unwrap();
+    let mut order = json!({"request_id":"order", "kind":"media", "est_cost_nanos":2 * NANOS,
+        "media":{"kind":"speech", "use":"stack", "provider":"tavily", "model":"search",
+            "output":"one message"}});
+    let overall =
+        || read(&state, OP_LIMITS_STATUS, json!({}), now)["overall"]["month"]["held_nanos"].clone();
+    let placed = read(&state, OP_VERDICT, order.clone(), now);
+    assert_eq!(overall(), 2 * NANOS);
+    order["credential_id"] = json!(KEY);
+    // Without the free units, two dollars would not fit into this key's one.
+    assert_eq!(read(&state, OP_VERDICT, order.clone(), now), placed);
+    assert_eq!(overall(), 0);
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    assert_eq!(overall(), 0);
+    assert_eq!(read(&state, OP_VERDICT, order, now), placed);
+    state.with_budget_ledger(|ledger, totals, _| {
+        let month = totals.unwrap().periods.month.start_ms;
+        let held = ledger
+            .holds
+            .allowance_held(KEY, "request", month, &Default::default(), now);
+        assert_eq!(held, 2 * UNIT_SCALE);
+    });
+}
+
 #[test]
 fn allowance_reopened_hold_does_not_restore_released_or_expired_free_portions() {
     for released in [true, false] {

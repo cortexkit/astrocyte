@@ -66,9 +66,13 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
             hold.allowance_epoch,
         ],
     )?;
+    // A saved grant changes only when its sign-in was named later.
     let mut statement = tx.prepare_cached(
         "INSERT INTO budget_increment(request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms,request_terms,allowance_grant)
-         VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(request_id) DO NOTHING",
+         VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(request_id) DO UPDATE SET
+              estimated_nanos=excluded.estimated_nanos,credential_id=excluded.credential_id,
+              allowance_grant=excluded.allowance_grant
+         WHERE credential_id IS NOT excluded.credential_id",
     )?;
     for increment in hold.increments.values() {
         statement.execute(params![

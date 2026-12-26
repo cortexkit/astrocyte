@@ -9,6 +9,7 @@ const WORKSPACE: &str = "example-workspace";
 const DOLLAR: u64 = 1_000_000_000;
 
 mod fleet;
+mod sign_in;
 mod vectors;
 pub(super) use fleet::shared_zone_samples;
 

@@ -195,6 +195,58 @@ impl Published {
         Ok(reply)
     }
 
+    /// A media provider with several sign-ins asks before one of them is chosen, and
+    /// repeats its question with the chosen one before it sends anything. The hold
+    /// passed every other limit when it was placed, so only the limits of this
+    /// sign-in are left to check. Crossing one is a refusal even where limits ask:
+    /// the order has its approval, and the provider can't keep the sign-in reserved
+    /// until a person answers. The provider then gives the hold back.
+    pub(super) fn name_media_sign_in(
+        &mut self,
+        settings: &SpendLimits,
+        mut request: Ask,
+        credential_id: String,
+        spender: &str,
+        now: i64,
+    ) -> Result<Verdict, String> {
+        let hold = self
+            .ledger
+            .holds
+            .by_request(&request.request_id)
+            .ok_or("the repeated media request has no hold")?;
+        let owner = hold.owner().clone();
+        request.estimate = hold.original_estimate(&request.request_id);
+        request.credential_id = Some(credential_id.clone());
+        let mut limits =
+            configured_limits(settings, &owner, BTreeSet::from([credential_id.as_str()]));
+        limits.retain(|limit| matches!(limit.scope, Scope::SignIn(_)));
+        let crossed = match self.crossings_of(&limits, settings, &request, &owner, spender, now) {
+            ControlFlow::Break(refusal) => return Ok(refusal),
+            ControlFlow::Continue(crossed) => crossed,
+        };
+        if let Some(limit) = crossed.into_iter().next() {
+            let periods = self
+                .current_totals(now)
+                .ok_or("the limits were checked without current totals")?
+                .periods;
+            let refusal = Verdict::Refuse { limit };
+            return Ok(self.record_media_ordinary(refusal, periods, &request, spender, &owner, now));
+        }
+        let (billed, grant) = self.billed_estimate(&request, now);
+        self.ledger.holds.name_sign_in(
+            &request.request_id,
+            &credential_id,
+            i64::try_from(billed).map_err(|error| error.to_string())?,
+            grant,
+        );
+        self.ledger.stage_hold(&request.request_id, now);
+        self.ledger
+            .holds
+            .by_request(&request.request_id)
+            .map(granted)
+            .ok_or_else(|| "the renamed hold is gone".into())
+    }
+
     /// Check a request against the ordinary spending limits. Continues with the
     /// limits it crosses when crossing one asks for approval, and with none when
     /// it fits. Breaks with the refusal to return otherwise.
@@ -208,6 +260,19 @@ impl Published {
     ) -> ControlFlow<Verdict, Vec<SpendLimit>> {
         let sign_ins = request.credential_id.as_deref().into_iter().collect();
         let limits = configured_limits(settings, owner, sign_ins);
+        self.crossings_of(&limits, settings, request, owner, spender, now)
+    }
+
+    /// [`Self::ordinary_crossings`] for these limits only.
+    fn crossings_of(
+        &mut self,
+        limits: &[ConfiguredLimit],
+        settings: &SpendLimits,
+        request: &Ask,
+        owner: &HoldOwner,
+        spender: &str,
+        now: i64,
+    ) -> ControlFlow<Verdict, Vec<SpendLimit>> {
         let Some(first) = limits.first().filter(|_| request.estimate != Some(0)) else {
             return ControlFlow::Continue(Vec::new());
         };
@@ -224,7 +289,7 @@ impl Published {
             });
         };
         let current = totals.periods;
-        let limit = match self.crossings(totals, &limits, None, &BTreeSet::new(), request, now) {
+        let limit = match self.crossings(totals, limits, None, &BTreeSet::new(), request, now) {
             Ok(crossed) if settings.at_limit == AtLimit::Card => {
                 return ControlFlow::Continue(crossed);
             }
