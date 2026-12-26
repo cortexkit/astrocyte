@@ -1012,8 +1012,10 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(seen, ["a:1", "a:2", "a:3", "a:4", "a:5"]);
-        let refused = read(&state, json!({"after": "c99"})).err().unwrap();
-        assert_eq!(refused.code, "invalid_request");
+        for (after, code) in [("c99", "cursor_expired"), ("99", "invalid_request")] {
+            let refused = read(&state, json!({"after": after})).err().unwrap();
+            assert_eq!(refused.code, code, "{after}");
+        }
     }
 
     #[test]
