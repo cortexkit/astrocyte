@@ -3161,10 +3161,6 @@ mod tests {
                 "harness_ingest.exclude names producer 'omp' more than once",
             ),
             (
-                r#"{"enabled":false,"exclude":["omp"]}"#,
-                "harness_ingest.enabled is false but harness_ingest.exclude is not empty",
-            ),
-            (
                 r#"{"enabled":true,"exclude":[],"only":[]}"#,
                 "unknown field `only`",
             ),

@@ -49,7 +49,7 @@ Copies of a call in forked, resumed or moved sessions count once.
 
 **What it stores.** Everything lies in its data folder, `cortexkit/astrocyte` in your data home, and other accounts on the computer can't read it. The ledger, `store.db`, is append-only: a correction adds an entry and never changes an old one. What the desktop app's Cache panel shows live is kept for one day, and the evidence for lost caches for 30 days. Backup and Restore backs up the ledger.
 
-**What it sends.** It sends nothing to the providers or to any website. Your paired computers get your totals per limit and, when you open Analytics for all computers, summed figures. They travel through the Message Bus and Connected Devices.
+**What it sends.** It sends nothing to the providers or to any website. Your paired computers get what you spent today and this month, in total and for each project, Fonso and sign-in, so that a limit set there counts it. When you open Analytics for all computers, they get summed figures, too. They travel through the Message Bus and Connected Devices.
 
 **Who can ask it.** The Alfonso apps on this computer and your paired devices can read your spending. Other modules can read what they need for their work and ask whether they may spend. An automation can only read.
 

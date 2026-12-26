@@ -158,7 +158,7 @@ impl FleetTotals {
                     std::mem::take(&mut self.loaded)
                         .into_iter()
                         .filter(|(id, received)| {
-                            id != own && persist::still_counts(&received.record, now, settings)
+                            id != own && persist::is_listed(&received.record, now, settings)
                         }),
                 );
             if self

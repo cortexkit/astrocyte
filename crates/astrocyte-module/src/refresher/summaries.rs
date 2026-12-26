@@ -87,15 +87,17 @@ pub(super) fn summary_tick(
     summary_tick_within(state, summaries, stop, Duration::from_millis(1_500))
 }
 
-/// Build the summaries of every hour that has calls.
+/// Build the summaries of every hour that has calls. An hour is built once it has
+/// ended, so the clock here is an hour ahead.
 #[cfg(test)]
 pub(crate) fn rebuild_summaries_for_test(state: &SharedState) {
     let mut summaries = astrocyte_core::report::SummaryMaintenance::default();
-    let unfinished = summary_tick_within(
+    let unfinished = summary_tick_at(
         state,
         &mut summaries,
         &AtomicBool::new(false),
         crate::test_support::HANG_GUARD,
+        || current_time_ms() + 3_600_000,
     );
     assert!(!unfinished, "the summary rebuild did not finish");
 }
@@ -106,6 +108,16 @@ pub(super) fn summary_tick_within(
     stop: &AtomicBool,
     budget: Duration,
 ) -> bool {
+    summary_tick_at(state, summaries, stop, budget, current_time_ms)
+}
+
+fn summary_tick_at(
+    state: &SharedState,
+    summaries: &mut astrocyte_core::report::SummaryMaintenance,
+    stop: &AtomicBool,
+    budget: Duration,
+    clock: impl Fn() -> i64,
+) -> bool {
     let started = std::time::Instant::now();
     let mut slowest = Duration::ZERO;
     loop {
@@ -113,7 +125,7 @@ pub(super) fn summary_tick_within(
             return false;
         }
         let chunk = std::time::Instant::now();
-        let now = current_time_ms();
+        let now = clock();
         let ready = state.with_read_op(|conn| {
             interrupt_on_stop(conn, stop, || Ok(summaries.read_chunk(conn, now)))
                 .map_err(|error| ("internal".into(), error.to_string()))?

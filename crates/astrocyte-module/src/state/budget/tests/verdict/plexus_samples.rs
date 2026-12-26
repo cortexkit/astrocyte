@@ -162,6 +162,10 @@ fn plexus_budget_verdict_refuses_or_opens_a_card_at_the_stamped_limit() {
 #[test]
 fn plexus_search_question_is_held_to_the_limit_of_the_key_it_names() {
     const SET: &str = "plexus-search-key-limit-v1";
+    assert_checksums(
+        SET,
+        "c393863afc042ffed21e67a4572d288806b9ad88caa539bb0324376cd5657d45",
+    );
     for file in [
         "verdict.request.json",
         "01-broca-budget-verdict.request.json",

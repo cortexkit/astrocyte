@@ -26,7 +26,7 @@ pub(super) fn is_listed(record: &Record, now: i64, settings: &SpendLimits) -> bo
         || still_counts(record, now, settings)
 }
 
-pub(super) fn still_counts(record: &Record, now: i64, settings: &SpendLimits) -> bool {
+fn still_counts(record: &Record, now: i64, settings: &SpendLimits) -> bool {
     month_can_count(record, now)
         || record.media.iter().any(|row| {
             settings
@@ -151,7 +151,7 @@ impl SharedState {
                 fleet.history[saved..].to_vec(),
             )
         };
-        let keep = |received: &Received| still_counts(&received.record, now, &settings);
+        let keep = |received: &Received| is_listed(&received.record, now, &settings);
         // When a computer's ledger file is copied to a new computer, that one
         // names the old computer and the time of the change. The old computer's
         // record counts only if it was written after that time, or its spend

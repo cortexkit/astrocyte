@@ -1105,6 +1105,10 @@ fn v2_last_eligible_keeps_a_row_without_outside_hours() {
     eligible.pool_scope = Some(PoolScope::All);
     eligible.outside_hours = None;
     eligible.multiplier = Some(2.5);
+    // A day after the first public version, which didn't look for such hours.
+    let to = 1_798_502_400_000 / DAY;
+    let eligible = observation_days_later(&eligible, to - eligible.interval_end_ms / DAY);
+    assert_eq!(eligible.observation_day, "2026-12-28");
     let mut newest = observation_days_later(&eligible, 1);
     newest.routing_eligible = false;
     newest.eligibility_reasons = vec!["insufficient_clean_hours".into()];

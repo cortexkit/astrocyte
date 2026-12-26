@@ -85,10 +85,10 @@ skipped, and calls of a skipped source don't count toward limits. Valid keys are
 `opencode`, `opencode-thalamus`, `pi`, `pi-thalamus`, `thalamus-payer`,
 `gemini`, `goose`, `omp`, `kimi`, `broca`, `colliculus`. A skipped source
 is not read and its `source_runtime` row is removed, so it never reads as
-stale. Events it already recorded stay. Refused: an unknown key, a key listed
-twice, and `enabled: false` with a non-empty `exclude`. Tests:
+stale. Events it already recorded stay. Refused: an unknown key and a key listed
+twice. Tests:
 `an_unknown_excluded_producer_is_refused_by_name`,
-`ingestion_off_with_a_non_empty_exclude_is_refused_as_contradictory`.
+`with_the_apps_off_a_source_of_our_own_can_be_excluded_too`.
 
 The `pi-thalamus` source reads THALAMUS's declared on-demand Pi sessions under
 the [Pi sessions contract](thalamus-pi-sessions-contract.md). It is enabled

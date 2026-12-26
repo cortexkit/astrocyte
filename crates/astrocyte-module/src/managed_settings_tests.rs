@@ -358,10 +358,6 @@ async fn managed_config_apply_nacks_bad_views_without_replacing_the_generation()
             json!({"poll_interval_secs": 5, "harness_ingest": {"enabled": true, "exclude": []}}),
             "poll_interval_secs",
         ),
-        (
-            json!({"harness_ingest": {"enabled": false, "exclude": ["codex"]}}),
-            "exclude is not empty",
-        ),
     ] {
         let reasons = handler.config_apply(view(invalid)).await.unwrap_err();
         assert!(
@@ -458,17 +454,14 @@ async fn managed_config_review_uses_snapshots_and_the_approved_base_without_appl
 
     let refused = handler
         .config_review(request(
-            br#"{"harness_ingest":{"enabled":false,"exclude":["codex"]}}"#,
+            br#"{"harness_ingest":{"enabled":false,"exclude":["not-a-source"]}}"#,
             Some(previous),
         ))
         .await;
     assert!(refused.fields.is_empty());
     assert_eq!(refused.refusals.len(), 1);
-    assert_eq!(
-        refused.refusals[0].paths,
-        ["/harness_ingest/enabled", "/harness_ingest/exclude"]
-    );
-    assert!(refused.refusals[0].reasons[0].contains("exclude is not empty"));
+    assert_eq!(refused.refusals[0].paths, ["/harness_ingest/exclude"]);
+    assert!(refused.refusals[0].reasons[0].contains("unknown producer"));
     assert_eq!(
         handler
             .state

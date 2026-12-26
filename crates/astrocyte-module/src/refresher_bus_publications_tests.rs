@@ -295,34 +295,28 @@ async fn bus_publications_watermark_config_exclusion_revokes_and_reinclude_resto
             .as_ref(),
         br#"{"watermark_ms":123}"#
     );
-    for disable_all in [false, true] {
-        let mut document: serde_json::Value = serde_json::from_str(DESIRED).unwrap();
-        if disable_all {
-            document["harness_ingest"]["enabled"] = json!(false);
-        } else {
-            document["harness_ingest"]["exclude"] = json!(["opencode-thalamus"]);
-        }
-        let before = bus.attempts();
-        publish_document(&state, &document.to_string());
-        bus.after(before).await;
-        assert!(bus
-            .read_marks
+    let mut document: serde_json::Value = serde_json::from_str(DESIRED).unwrap();
+    document["harness_ingest"]["exclude"] = json!(["opencode-thalamus"]);
+    let before = bus.attempts();
+    publish_document(&state, &document.to_string());
+    bus.after(before).await;
+    assert!(bus
+        .read_marks
+        .get("thalamus.watermark")
+        .await
+        .unwrap()
+        .is_none());
+    let before = bus.attempts();
+    publish_desired(&state);
+    bus.after(before).await;
+    assert_eq!(
+        bus.read_marks
             .get("thalamus.watermark")
             .await
             .unwrap()
-            .is_none());
-        let before = bus.attempts();
-        publish_desired(&state);
-        bus.after(before).await;
-        assert_eq!(
-            bus.read_marks
-                .get("thalamus.watermark")
-                .await
-                .unwrap()
-                .unwrap()
-                .as_ref(),
-            br#"{"watermark_ms":123}"#
-        );
-    }
+            .unwrap()
+            .as_ref(),
+        br#"{"watermark_ms":123}"#
+    );
     bus.finish().await;
 }

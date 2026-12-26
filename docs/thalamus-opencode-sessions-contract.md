@@ -262,8 +262,8 @@ a request with any member is refused `invalid_params`:
   also when an earlier read returned a value: erase nothing.
 - Astrocyte answers only the `thalamus-harness` principal the daemon attested
   when the route was bound. Any other caller, and every caller while
-  `opencode-thalamus` is excluded in `harness_ingest` (or `enabled` is
-  `false`), is refused with `not_a_read_source`.
+  `harness_ingest.exclude` names `opencode-thalamus`, is refused with
+  `not_a_read_source`. `harness_ingest.enabled: false` doesn't stop this source.
 
 ## 5. Erasing a finished session (harness module)
 

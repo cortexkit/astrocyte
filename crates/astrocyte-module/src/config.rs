@@ -135,9 +135,6 @@ impl HarnessIngest {
                 )));
             }
         }
-        if !self.enabled && !self.exclude.is_empty() {
-            return Err(ConfigError::ContradictoryIngest);
-        }
         Ok(())
     }
 }
@@ -186,10 +183,7 @@ pub enum ConfigError {
     Canonical(String),
     UnknownMember(String),
     UnknownProducer(String),
-    ContradictoryIngest,
 }
-
-const CONTRADICTORY_INGEST: &str = "harness_ingest.enabled is false but harness_ingest.exclude is not empty; with ingestion off there is nothing to exclude";
 
 impl ConfigError {
     /// Settings refusals travel over the daemon connection. Invalid documents
@@ -207,7 +201,6 @@ impl ConfigError {
             }
             Self::UnknownMember(_) => "settings contain an unknown member".into(),
             Self::UnknownProducer(_) => "harness_ingest.exclude names an unknown producer".into(),
-            Self::ContradictoryIngest => CONTRADICTORY_INGEST.into(),
         }
     }
 }
@@ -225,7 +218,6 @@ impl std::fmt::Display for ConfigError {
                 "harness_ingest.exclude names unknown producer '{key}'; known producers are {}",
                 INGEST_SOURCES.join(", ")
             ),
-            Self::ContradictoryIngest => f.write_str(CONTRADICTORY_INGEST),
         }
     }
 }
@@ -650,14 +642,16 @@ mod tests {
     }
 
     #[test]
-    fn ingestion_off_with_a_non_empty_exclude_is_refused_as_contradictory() {
-        let error = decode(&with_ingest(r#"{"enabled":false,"exclude":["pi"]}"#)).unwrap_err();
-        assert!(
-            error.to_string().starts_with(
-                "harness_ingest.enabled is false but harness_ingest.exclude is not empty"
-            ),
-            "{error}"
-        );
+    fn with_the_apps_off_a_source_of_our_own_can_be_excluded_too() {
+        let off = decode(&with_ingest(
+            r#"{"enabled":false,"exclude":["pi","broca"]}"#,
+        ))
+        .unwrap();
+        let ingest = off.config.harness_ingest;
+        assert!(!ingest.ingests("broca"));
+        assert!(!ingest.ingests("pi"));
+        assert!(!ingest.ingests("codex"));
+        assert!(ingest.ingests("colliculus"));
     }
 
     #[test]

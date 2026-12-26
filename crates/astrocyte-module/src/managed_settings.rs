@@ -308,9 +308,6 @@ impl From<SettingsRefusal> for ConfigReviewRefusal {
             SettingsRefusal::Decode(error) => {
                 let paths = match error {
                     config::ConfigError::UnknownProducer(_) => vec![EXCLUDE.into()],
-                    config::ConfigError::ContradictoryIngest => {
-                        vec![ENABLED.into(), EXCLUDE.into()]
-                    }
                     _ => vec![],
                 };
                 (paths, error.settings_reason())

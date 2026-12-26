@@ -1310,8 +1310,8 @@ removal, so a later write cannot be mistaken for the revision that a builder rea
 earlier. No stored money, count or quantity total is maintained by applying
 deltas to the previous summary.
 
-Publication writes only the rows that differ. The current hour is rebuilt about
-every 30 seconds, and one new call changes a handful of its hundreds of rows.
+Publication writes only the rows that differ. A late call or a correction rebuilds
+an hour that has ended, and changes a handful of its hundreds of rows.
 SQLite writes whole pages, so rewriting an unchanged hour would write every page
 its rows are on, once in the log and again at the checkpoint. `Table::publish`
 in `report/hourly/row_diff.rs` therefore reads the stored rows by their key,

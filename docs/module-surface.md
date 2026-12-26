@@ -2597,7 +2597,8 @@ empty or null.
   answers, or after a listing without the key. The counts come from the hourly
   summaries, are taken in the background at most every five minutes, and can lag.
   Hours still being rebuilt can be missing until the next count, and so can a key
-  that was just added to the Vault. After a month starts or `time_zone` changes,
+  that was just added to the Vault. The running hour isn't counted until it has
+  ended, so the first calls of a new key can take an hour to appear here. After a month starts or `time_zone` changes,
   the member is absent until the next count. Summaries cover whole UTC hours, so in a time zone
   with a half-hour offset the hours that the month's start and end split are left
   out.
