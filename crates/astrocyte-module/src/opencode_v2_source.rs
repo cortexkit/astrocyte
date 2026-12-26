@@ -312,6 +312,7 @@ impl OpenCodeV2Source {
     }
 
     /// Make the next scheduled drain continue or start a full sweep.
+    #[cfg(test)]
     pub(crate) fn require_full_pass(&self) {
         self.cache
             .lock()
@@ -322,6 +323,7 @@ impl OpenCodeV2Source {
 
     /// A newly settled session can now emit open rows already visited by an
     /// in-progress sweep. Start again from the durable cursor and open floor.
+    /// Whoever calls this for every session must let a restarted sweep finish.
     pub(crate) fn restart_full_pass(&self) {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.full_progress = None;
@@ -329,7 +331,7 @@ impl OpenCodeV2Source {
         cache.schedule.require();
     }
 
-    /// Whether, since the last `require_full_pass`, a full pass has reached
+    /// Whether, since the last `restart_full_pass`, a full pass has reached
     /// the store's high water or a read found no OpenCode 2 layout at all.
     pub(crate) fn full_pass_reached_high_water(&self) -> bool {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());

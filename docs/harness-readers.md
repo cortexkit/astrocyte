@@ -949,9 +949,16 @@ Rules that affect what is recorded:
   ahead of the clock, because the clock was set back, isn't served, and the next
   full tick deletes it.
   A pass is complete, and moves the watermark, only when the roots file was
-  usable, every `done` folder has been read by a full pass to its high water,
-  every newly `done` shared session has had its final full pass, and every
-  declared store that still has its `opencode.db` was read and committed. A
+  usable, a full pass has read every `done` folder and every shared store with
+  `done` sessions to its high water, and every
+  declared store that still has its `opencode.db` was read and committed. That
+  full pass begins at once when a folder or session becomes `done`. It can take
+  many ticks in a large store. Sessions that end meanwhile don't start it over;
+  they share the next pass. Until that one has ended, the watermark stays at the
+  start of the earlier pass, minus 60 seconds, since it covers nothing done later.
+  Of a store with both OpenCode layouts, a part that has reached its high water is
+  not read again while the other part goes on. If the clock is set back during a
+  pass, the pass starts over. A
   store that cannot be resolved, opened or queried for any other reason, such
   as a corrupt file, holds the watermark back and degrades the source until it
   reads; the other stores are still read. A store whose
@@ -963,7 +970,9 @@ Rules that affect what is recorded:
   folder's owner is ambiguous. A record that is set aside as
   evidence counts as read. Excluding `opencode-thalamus` in `harness_ingest`
   reads nothing, removes the runtime row and leaves the watermark as it was.
-  Tests: `an_unreadable_folder_holds_the_watermark_and_degrades_but_others_read`,
+  Tests: `sessions_that_end_during_a_pass_share_the_next_one`,
+  `a_finished_opencode_1_part_is_not_read_again_for_the_same_pass`,
+  `an_unreadable_folder_holds_the_watermark_and_degrades_but_others_read`,
   `erasing_a_folder_between_ticks_neither_blocks_nor_degrades`,
   `two_entries_resolving_to_one_folder_read_it_once_and_hold_the_watermark`,
   `a_set_aside_record_does_not_hold_the_watermark`,

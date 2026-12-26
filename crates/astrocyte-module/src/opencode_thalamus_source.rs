@@ -117,13 +117,30 @@ struct Folder {
     database: PathBuf,
     v1: OpenCodeSource,
     v2: OpenCodeV2Source,
-    /// Since the folder or its latest done session was seen done, a full pass
-    /// of each layout has reached its high water and recorded its final calls.
-    settled: bool,
     folder_done: bool,
     /// Sessions already seen done. A newly done session requires a full pass
     /// even while the shared server continues writing other sessions.
     done_sessions: HashSet<String>,
+    /// The full pass that records the final calls of what was done when it
+    /// began.
+    pass: Option<SettlingPass>,
+    /// Something was done only after `pass` began. The pass may already have
+    /// gone by its open calls, so it waits for the next one. All that are done
+    /// during one pass share the next: starting over for each of them would
+    /// never reach the end of a store whose sessions keep ending.
+    owes_pass: bool,
+    /// The final calls of everything done before this time are recorded.
+    covered_from: Option<i64>,
+    /// When the folder was last read.
+    read_at: Option<i64>,
+}
+
+struct SettlingPass {
+    started_at: i64,
+    /// Whether each layout has been read to its high water since the start. A
+    /// finished layout isn't read again while the other one goes on.
+    v1_finished: bool,
+    v2_finished: bool,
 }
 
 impl Folder {
@@ -131,6 +148,59 @@ impl Folder {
         #[cfg(test)]
         PAYER_TOTAL_VISITS.with(|visits| visits.set(visits.get() + 1));
         self.v1.payer_waiting() + self.v2.payer_waiting()
+    }
+
+    /// Another store took this one's place, so everything done is read again.
+    fn start_over(&mut self) {
+        self.pass = None;
+        self.owes_pass = true;
+        self.covered_from = None;
+    }
+
+    /// Note at `at` what is done now, and begin a full pass if something is
+    /// newly done and no pass is running.
+    fn note_done(&mut self, at: i64, folder_done: bool, done_sessions: HashSet<String>) {
+        let newly_done =
+            (folder_done && !self.folder_done) || !done_sessions.is_subset(&self.done_sessions);
+        self.folder_done = folder_done;
+        self.done_sessions = done_sessions;
+        if self.read_at.replace(at).is_some_and(|earlier| at < earlier) {
+            // The clock was set back. A session that ends now has an earlier
+            // time than a pass that began before, but that pass can miss it.
+            self.covered_from = None;
+            self.owes_pass |= self.pass.take().is_some();
+        }
+        if !self.folder_done && self.done_sessions.is_empty() {
+            self.pass = None;
+            self.owes_pass = false;
+            return;
+        }
+        self.owes_pass |= newly_done;
+        if self.owes_pass && self.pass.is_none() {
+            self.owes_pass = false;
+            self.pass = Some(SettlingPass {
+                started_at: at,
+                v1_finished: false,
+                v2_finished: false,
+            });
+            self.v1.require_full_pass();
+            // A sweep under way may have gone by open calls that are final now.
+            self.v2.restart_full_pass();
+        }
+    }
+
+    /// Note after a read how far the settling pass has come. Returns whether
+    /// everything done is covered.
+    fn note_read(&mut self, has_v1: bool) -> bool {
+        if let Some(pass) = &mut self.pass {
+            pass.v1_finished |= !has_v1 || self.v1.full_pass_reached_high_water();
+            pass.v2_finished |= self.v2.full_pass_reached_high_water();
+            if pass.v1_finished && pass.v2_finished {
+                self.covered_from = Some(pass.started_at);
+                self.pass = None;
+            }
+        }
+        self.pass.is_none() && !self.owes_pass
     }
 
     fn new(folder: &Path, database: &Path) -> Self {
@@ -144,9 +214,12 @@ impl Folder {
             database: database.to_path_buf(),
             v1: OpenCodeSource::declared(database.to_path_buf(), home(LAYOUT_V1)),
             v2: OpenCodeV2Source::declared(database.to_path_buf(), home(LAYOUT_V2)),
-            settled: false,
             folder_done: false,
             done_sessions: HashSet::new(),
+            pass: None,
+            owes_pass: false,
+            covered_from: None,
+            read_at: None,
         }
     }
 }
@@ -162,9 +235,10 @@ enum FolderRead {
     Gone,
     /// Read and committed.
     Read {
-        /// Whether the store lets the watermark move: a done folder or newly
-        /// done shared session must finish its settling pass first.
-        recorded_all: bool,
+        /// The final calls of every folder and session done before this time are
+        /// recorded. `None` holds the watermark: a done folder or session has
+        /// not finished its settling pass, or a call waits for its payer.
+        covered_from: Option<i64>,
         multiplier_unread: bool,
         multiplier_covered_through_ms: Option<i64>,
         quarantined: usize,
@@ -295,6 +369,7 @@ impl OpenCodeThalamusSource {
         // An unusable roots file may declare a folder the last good list
         // lacks, so its pass cannot release anything.
         let mut complete = declarations_known;
+        let mut covered_from = at;
         let mut multiplier_pending = false;
         let mut multiplier_uncovered = false;
         let mut multiplier_covered_through_ms: Option<i64> = None;
@@ -377,26 +452,35 @@ impl OpenCodeThalamusSource {
                 reader.v1.retarget_declared(database.clone());
                 reader.v2.retarget_declared(database.clone());
                 reader.database = database.clone();
-                reader.settled = false;
+                reader.start_over();
             }
             let other_waiting = payer_waiting.saturating_sub(reader.payer_waiting());
             if !present {
+                reader.covered_from = None;
                 payer_waiting = other_waiting + reader.payer_waiting();
                 continue;
             }
             let read = read_folder(reader, entry, &database, state, at, stop, other_waiting);
             payer_waiting = other_waiting + reader.payer_waiting();
+            if !matches!(read, Ok(FolderRead::Read { .. })) {
+                // While this folder is left out, the watermark can move past
+                // what it had covered. It must cover later times to count again.
+                reader.covered_from = None;
+            }
             match read {
                 Ok(FolderRead::Gone) => {}
                 Ok(FolderRead::Read {
-                    recorded_all,
+                    covered_from: covered,
                     multiplier_unread: unread,
                     multiplier_covered_through_ms: covered_through,
                     quarantined: count,
                 }) => {
                     cache.unread_history |=
                         reader.v1.has_unread_history() || reader.v2.has_unread_history();
-                    complete &= recorded_all;
+                    match covered {
+                        Some(from) => covered_from = covered_from.min(from),
+                        None => complete = false,
+                    }
                     if unread {
                         multiplier_pending = true;
                         if let Some(cutoff) = covered_through {
@@ -453,7 +537,7 @@ impl OpenCodeThalamusSource {
                 .collect::<HashSet<_>>()
         });
 
-        let watermark = complete.then(|| at.saturating_sub(WATERMARK_MARGIN_MS));
+        let watermark = complete.then(|| covered_from.saturating_sub(WATERMARK_MARGIN_MS));
         // Active stores need not finish a sweep for the settlement watermark,
         // but unread OpenCode 2 rows can still change the multiplier day.
         let multiplier_pending = !complete || multiplier_pending;
@@ -575,24 +659,9 @@ fn read_folder(
         .collect::<HashSet<_>>();
     let done =
         matches!(&entry.store, Store::Folder(session) if session.state == SessionState::Done);
-    let newly_done =
-        (done && !folder.folder_done) || !done_sessions.is_subset(&folder.done_sessions);
-    if matches!(&entry.store, Store::Folder(_)) && !done || newly_done {
-        folder.settled = false;
-    }
-    folder.folder_done = done;
-    folder.done_sessions = done_sessions;
     // A final full pass finds calls the tail could have missed, including
     // incomplete rows below the cursor in a newly done shared session.
-    let settling = (done || !folder.done_sessions.is_empty()) && !folder.settled;
-    if settling {
-        folder.v1.require_full_pass();
-        if newly_done {
-            folder.v2.restart_full_pass();
-        } else {
-            folder.v2.require_full_pass();
-        }
-    }
+    folder.note_done(at, done, done_sessions);
     let options = ReadOptions {
         work_class: match &entry.store {
             Store::Folder(session) => Some(session.owner_principal.as_str()),
@@ -623,17 +692,17 @@ fn read_folder(
         skipped_imported = outcome.skipped_imported, skipped_recorded = outcome.skipped_recorded,
         "declared OpenCode 2 drain");
     state.set_payer_waiting(SOURCE_KEY, other_waiting + folder.payer_waiting());
-    if settling {
-        folder.settled = (!has_v1 || folder.v1.full_pass_reached_high_water())
-            && folder.v2.full_pass_reached_high_water();
-    }
+    let settled = folder.note_read(has_v1);
     let no_payer_waits = !folder.v1.has_payer_waits() && !folder.v2.has_payer_waits();
-    let recorded_all = (!settling || folder.settled) && no_payer_waits;
+    let recorded_all = settled && no_payer_waits;
+    if recorded_all {
+        folder.covered_from = Some(at);
+    }
     Ok(FolderRead::Read {
-        recorded_all,
+        covered_from: folder.covered_from.filter(|_| no_payer_waits),
         multiplier_unread: !recorded_all || outcome.multiplier_unread,
         multiplier_covered_through_ms: outcome.multiplier_covered_through_ms.filter(|_| {
-            no_payer_waits && (!settling || !has_v1 || folder.v1.full_pass_reached_high_water())
+            no_payer_waits && (settled || !has_v1 || folder.v1.full_pass_reached_high_water())
         }),
         quarantined,
     })

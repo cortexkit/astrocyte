@@ -808,6 +808,13 @@ impl OpenCodeSource {
             .is_complete()
     }
 
+    /// When the last completed full pass began.
+    #[cfg(test)]
+    pub(crate) fn last_full_pass_started(&self) -> Option<i64> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.schedule.last_started_at()
+    }
+
     pub(crate) fn payer_waiting(&self) -> usize {
         self.waiting.lock().unwrap_or_else(|p| p.into_inner()).len()
     }

@@ -1128,6 +1128,142 @@ fn declared_opencode_v2_revisits_completed_update_between_full_pages() {
     assert_eq!(f.v2_progress(folder).unwrap().0, updated + 1);
 }
 
+/// Sessions of a shared store end faster than a full pass can read it. The pass
+/// that began with the first one still ends, reaches the call at the back, and
+/// releases only what was done before it began.
+#[test]
+fn sessions_that_end_during_a_pass_share_the_next_one() {
+    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+
+    const SESSIONS: i64 = 40;
+    let f = Fixture::new();
+    let database = f.shared_path().join("opencode.db");
+    for session in 0..SESSIONS {
+        f.shared_call(
+            &format!("s-{session}"),
+            &format!("open-{session}"),
+            false,
+            T0,
+        );
+    }
+    fill(&database, Layout::V2, 1_500, T0 + 1);
+    f.shared_call("s-39", "back", true, T0 + 2_000);
+    let ended_at = |session: i64| T0 + (session + 1) * TICK;
+    let tick = |at: i64| {
+        f.declare(vec![f.shared_entry(
+            (0..SESSIONS)
+                .map(|session| {
+                    Fixture::shared_session(&format!("s-{session}"), ended_at(session) <= at)
+                })
+                .collect(),
+        )]);
+        f.tick(at);
+        assert_eq!(f.degraded(), None);
+        let (refs, watermark) = (f.refs(), f.watermark());
+        for session in 0..SESSIONS {
+            assert!(
+                watermark.is_none_or(|covered| ended_at(session) > covered)
+                    || refs.contains(&format!("open-{session}")),
+                "session {session} is released at {watermark:?} without its call"
+            );
+        }
+        (refs, watermark)
+    };
+
+    set_sweep_limits_for_tests(Some((500, 1_000)));
+    let mut released = None;
+    for session in 0..SESSIONS {
+        let (refs, watermark) = tick(ended_at(session));
+        if released.is_none() {
+            released = watermark.map(|watermark| (session, watermark, refs));
+        }
+    }
+    let (during, watermark, refs) = released.expect("the pass never ended while sessions did");
+    assert!(during > 1, "the pass took one drain");
+    assert_eq!(watermark, ended_at(0) - WATERMARK_MARGIN_MS);
+    assert!(
+        refs.contains(&"back".into()) && refs.contains(&"open-0".into()),
+        "{refs:?}"
+    );
+
+    // One more pass covers every session that ended during the last one.
+    let quiet = (SESSIONS..3 * SESSIONS)
+        .find(|drain| tick(ended_at(*drain)).1 == Some(ended_at(*drain) - WATERMARK_MARGIN_MS));
+    set_sweep_limits_for_tests(None);
+    assert!(quiet.is_some(), "the last pass never ended");
+    assert_eq!(
+        f.refs().len(),
+        usize::try_from(SESSIONS).unwrap() + 1,
+        "every call is recorded once"
+    );
+}
+
+/// OpenCode 1's table needs one drain and OpenCode 2's many. The first is not
+/// read again while the second goes on.
+#[test]
+fn a_finished_opencode_1_part_is_not_read_again_for_the_same_pass() {
+    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+
+    let f = Fixture::new();
+    let database = f.shared_path().join("opencode.db");
+    insert(
+        &database,
+        Layout::V1,
+        "static",
+        "assistant",
+        CREATED,
+        &payload(Layout::V1, true),
+    );
+    f.shared_call("done", "final", false, T0);
+    fill(&database, Layout::V2, 1_500, T0 + 1);
+    f.declare(vec![
+        f.shared_entry(vec![Fixture::shared_session("done", true)])
+    ]);
+    set_sweep_limits_for_tests(Some((500, 1_000)));
+    let mut drains = 0;
+    while f.watermark().is_none() {
+        f.tick(T0 + drains * TICK);
+        drains += 1;
+        assert!(drains < 100, "the pass never ended");
+        let cache = f.source.cache.lock().unwrap();
+        assert_eq!(
+            cache
+                .folders
+                .values()
+                .next()
+                .unwrap()
+                .v1
+                .last_full_pass_started(),
+            Some(T0),
+            "OpenCode 1 was read again in drain {drains}"
+        );
+    }
+    set_sweep_limits_for_tests(None);
+    assert!(drains > 2, "the pass took {drains} drains");
+    assert_eq!(f.refs(), ["final", "static"]);
+}
+
+/// After the clock is set back, a session can end before the time at which the
+/// running pass began.
+#[test]
+fn a_clock_set_back_starts_the_settling_pass_over() {
+    let f = Fixture::new();
+    let database = f.shared_path().join("opencode.db");
+    store(&database, Layout::V2);
+    let mut folder = Folder::new(database.parent().unwrap(), &database);
+    let done = |names: &[&str]| -> HashSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    };
+    folder.note_done(T0, false, done(&["one"]));
+    folder.note_done(T0 + 1, false, done(&["one", "two"]));
+    assert_eq!(folder.pass.as_ref().unwrap().started_at, T0);
+    assert!(folder.owes_pass);
+    folder.note_done(T0 - 1_000, false, done(&["one", "two"]));
+    assert_eq!(folder.pass.as_ref().unwrap().started_at, T0 - 1_000);
+    assert!(!folder.owes_pass);
+    assert_eq!(folder.covered_from, None);
+}
+
 #[test]
 fn opencode_payer_join_timeout_uses_completion_or_durable_first_seen() {
     for layout in LAYOUTS {
@@ -1226,7 +1362,7 @@ fn opencode_payer_join_wait_holds_ack_cursor_and_watermark_not_health() {
             )
             .unwrap(),
             FolderRead::Read {
-                recorded_all: false,
+                covered_from: None,
                 ..
             }
         ));
