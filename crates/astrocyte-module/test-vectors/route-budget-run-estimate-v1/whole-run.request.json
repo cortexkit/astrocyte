@@ -1,0 +1,1 @@
+{"method":"budget.verdict","params":{"agent_id":"fixture-head-agent","credential_id":"credential-1","decision_id":"priced-sample-whole-run","est_cost_nanos":3000000,"est_covers":"run","kind":"model","project_id":"fixture-project","request_id":"sample-whole-run"}}

@@ -12,6 +12,38 @@ const FRESH: &str = "06-continuation-fresh";
 const RELEASE: &str = "07-release-moved-login";
 const ESTIMATE: u64 = 195_072_000;
 
+/// Routing sends one estimate for a whole task. Unpriced steps use that
+/// reservation first, then grow it only by what the steps need beyond it.
+#[test]
+fn route_budget_run_estimate_covers_the_first_steps_without_adding_them_twice() {
+    const SET: &str = "route-budget-run-estimate-v1";
+    assert_checksums(
+        SET,
+        "dbb99c9a6429038c4951017b224d8b020bf4104972ac68ae5ac8e965d095e2bf",
+    );
+    let body = super::read_sample(SET, "whole-run.request.json");
+    let state = test_state();
+    set_daily_limit(&state, 0.01, "refuse");
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let first = send(&state, SET, &body, NOW);
+    let id = hold(&first);
+    assert_placement(&state, SET, &body, &first);
+    assert_eq!(hold(&send(&state, SET, &body, NOW + 1)), id);
+    assert_held(&state, SET, NOW + 1, 3_000_000);
+
+    for (n, estimate, held) in [(1, 2_000_000, 3_000_000), (2, 6_000_000, 8_000_000)] {
+        let mut step = extension(&format!("sample-whole-run:step-{n}"), 0, id);
+        step["est_cost_nanos"] = json!(estimate);
+        step["credential_id"] = body["params"]["credential_id"].clone();
+        assert_eq!(hold(&verdict(&state, step, NOW + 1 + n)), id);
+        assert_held(&state, SET, NOW + 1 + n, held);
+    }
+    let refused = verdict(&state, request("other-task", 1), NOW + 4);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["spent_nanos"], 8_000_000);
+    assert_eq!(refused["limit"]["held_nanos"], 8_000_000);
+}
+
 fn vector_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/route-budget-requests-v1")
 }
