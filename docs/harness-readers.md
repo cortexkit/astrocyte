@@ -494,7 +494,10 @@ Each source resolves its store path by these rules, implemented in
   so is a home that cannot be resolved. The source's drain then fails with the
   reason and its health is degraded. Tests:
   `empty_overrides_fall_back_and_missing_homes_refuse`,
-  `opencode_relative_xdg_refuses_instead_of_falling_back`.
+  `opencode_relative_xdg_refuses_instead_of_falling_back`. Oh My Pi's usual folder
+  doesn't depend on `XDG_DATA_HOME`, so a relative one leaves out only the folder
+  in it: the log says so once, and the rest is read (test:
+  `a_relative_xdg_data_home_leaves_out_only_oh_my_pi_s_data_folder`).
 - Goose's platform data directory is `<XDG data home>/goose` on Unix and
   `%APPDATA%\Block\goose\data` on Windows (test: `goose_windows_default`).
 - Pi's `sessionDir` counts only when `PI_CODING_AGENT_SESSION_DIR` isn't set. It is

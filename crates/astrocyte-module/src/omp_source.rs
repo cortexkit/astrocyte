@@ -71,6 +71,14 @@ impl OmpSource {
             Ok(folders) => (OmpRoot::Path(folders.usual.clone()), Some(folders)),
             Err(error) => (OmpRoot::Unresolved(error.to_string()), None),
         };
+        if let Some(reason) = folders.as_ref().and_then(|found| found.no_data.as_ref()) {
+            tracing::warn!(
+                target: "drain",
+                source = OMP_SOURCE_KEY,
+                %reason,
+                "sessions in Oh My Pi's data folder are not read"
+            );
+        }
         Self {
             root,
             folders,
@@ -676,6 +684,27 @@ mod tests {
         assert_eq!((second.files_read, second.rows_recorded), (files, calls));
         assert_eq!(second.quarantined_redeliveries, 0);
         assert_eq!(recorded(&state)[0], 2 + i64::try_from(calls).unwrap());
+    }
+
+    /// Oh My Pi itself uses its usual folder then, unless it was started where the
+    /// relative one exists.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_relative_xdg_data_home_leaves_out_only_oh_my_pi_s_data_folder() {
+        let temp = TempDir::new().unwrap();
+        let env = crate::harness_paths::TestEnv::default()
+            .set("HOME", temp.path().as_os_str())
+            .set("XDG_DATA_HOME", "data");
+        write_file(
+            temp.path(),
+            &format!(".omp/agent/sessions/{FILE}"),
+            &session(),
+        );
+        let state = test_state();
+        let source = OmpSource::from_env(&env);
+        assert_eq!(drain(&source, &state, 1).rows_recorded, 2);
+        let reason = source.folders.unwrap().no_data.unwrap();
+        assert!(reason.contains("XDG_DATA_HOME"), "{reason}");
     }
 
     /// What else can be listed is read, in the same profile and in the others.

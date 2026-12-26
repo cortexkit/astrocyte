@@ -319,18 +319,27 @@ pub(crate) struct OmpFolders {
     pub(crate) usual: PathBuf,
     profiles: PathBuf,
     data: Option<PathBuf>,
+    /// Why `$XDG_DATA_HOME/omp` can't be looked for.
+    pub(crate) no_data: Option<String>,
 }
 
+/// Oh My Pi takes a relative `XDG_DATA_HOME` from wherever it was started, which
+/// nobody can know here. The other folders don't depend on it, so only that one is
+/// left out.
 pub(crate) fn omp_folders(env: &impl EnvSource) -> Result<OmpFolders, PathsError> {
-    let data = if cfg!(any(target_os = "macos", target_os = "linux")) {
-        env_absolute_path(env, "XDG_DATA_HOME")?
+    let (data, no_data) = if cfg!(any(target_os = "macos", target_os = "linux")) {
+        match env_absolute_path(env, "XDG_DATA_HOME") {
+            Ok(data) => (data, None),
+            Err(error) => (None, Some(error.to_string())),
+        }
     } else {
-        None
+        (None, None)
     };
     Ok(OmpFolders {
         usual: omp(env)?,
         profiles: with_env(env).home()?.join(".omp").join("profiles"),
         data: data.map(|data| data.join("omp")),
+        no_data,
     })
 }
 
@@ -795,16 +804,6 @@ mod tests {
         ] {
             assert_eq!(windows_shell_path(shell).as_deref(), windows, "{shell}");
         }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn omp_relative_xdg_refuses_instead_of_falling_back() {
-        let env = TestEnv::default()
-            .set("HOME", absolute_root().as_os_str())
-            .set("XDG_DATA_HOME", "relative-data");
-        let error = omp_folders(&env).err().unwrap().to_string();
-        assert!(error.contains("XDG_DATA_HOME"), "{error}");
     }
 
     #[test]
