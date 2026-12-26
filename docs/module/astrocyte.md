@@ -57,14 +57,14 @@ Copies of a call in forked, resumed or moved sessions count once.
 
 **Known limits.**
 
-- A limit counts prices as published. Discounts, credits and taxes on your invoice are not known to it, except a monthly free amount you set yourself.
+- A limit uses published prices. It can subtract a monthly free amount you set. It does not know your discounts or taxes. **Paid extras on a subscription can appear as covered by the plan.** For example, a provider can draw on purchased credit after your quota runs out without telling the Tracker which calls cost extra.
 - **Limits cover what CortexKit and its Fonsos spend.** Claude Code, Codex and other apps that you start yourself don't ask before they spend, and their session files don't say which key or subscription paid. Analytics shows these calls with their list price, but they count neither as money spent nor toward a limit.
 - If you use the same subscription outside CortexKit as well, the hours in which you did so are left out when its worth is measured. If too few hours are left, no figure is shown.
 - Two computers can each let a request through in the seconds before their totals reach each other.
 - If you moved an app's folder with a variable such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, the Spending Tracker finds it only if the CortexKit service knows the variable, too. A line in `.zshrc` or `.bashrc` doesn't reach the service.
 - An app that runs inside WSL writes its session files there. Install CortexKit in WSL to see its calls.
 - While the Spending Tracker isn't running, for example in the seconds of an update, paid requests go out without a check. They are recorded afterwards and count toward the limit then. Only media that a Fonso makes is refused in that time.
-- A paid call without a published price adds nothing to the total. The Budgets page says how many there are.
+- When a paid call has no published price, its estimate can still count against a limit. If neither a price nor an estimate is available, the Tracker cannot add an amount. The total shown can be too low.
 
 ## Settings
 
@@ -107,7 +107,7 @@ A limit of 0 stops all paid usage in its scope. When several limits apply, each 
 
 ### `/spend_limits/when_unreachable`
 
-**When this computer can't reach the others.** `keep_going` (default) checks with the last totals it knows. `stop` refuses paid usage under a limit until the computers are connected again.
+**When this computer can't reach the others.** `keep_going` (default) checks against the last totals it knows. With `stop`, this computer refuses paid requests under a spending limit if it cannot read the shared totals or has not exchanged totals in the last minute. Another computer being switched off does not by itself stop work here. A media allowance on its own still uses the last known totals.
 
 ### `/spend_limits/time_zone`
 
@@ -126,6 +126,6 @@ Spending Tracker has no `ck` commands of its own. `ck health astrocyte` shows it
 - **Health says that new records of an app could not be read:** the app or module changed the way it writes its records, and this version doesn't know the new form yet. Spending is missing until it does. Update CortexKit; the message ends by itself.
 - **A call has no price:** the Model Catalog has none for that model or that kind of usage. Once it has one, new calls are priced; the count on the Budgets page covers this month.
 - **A subscription shows as pay-per-use:** the Credential Vault doesn't know the plan of that sign-in. Set it there.
-- **Paid work was refused although money is left:** another limit applies as well, for example the one for its project or sign-in. The message names the limit.
+- **Paid work was refused although money is left:** the next request may cost more than the remaining amount. Other requests may have reserved part of your budget. Check the limit named in the message: it may be for a project or a sign-in rather than for all spending.
 - **The totals of another computer are missing:** it is off or not connected. Its last known totals still count.
 - **After `ck upgrade --undo` some calls are missing:** the calls since the update are read again from your apps' histories. Those of chats that were deleted in between can't be, nor can media, web searches and embeddings. CortexKit itself deletes the files of its finished jobs after about an hour. **Limits don't count what is missing,** so more can be spent this day and month than you set. Lower a limit by that amount if it matters.

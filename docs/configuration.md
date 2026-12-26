@@ -121,10 +121,13 @@ the last known totals for matching periods, even if those totals are stale. The
 same applies to the monthly allowance usage other computers reported.
 `stop` refuses new paid requests under an ordinary limit without asking for
 approval unless this computer has published its totals and read the fleet
-totals within the last 60 seconds. Requests with no applicable limit or a zero
-estimate are unchanged. Without a hub credential or a provisioned totals bucket,
-the last known peer totals remain available alongside local totals. An unsynced
-connection degrades health only in `stop` mode. A media request covered by an
+totals within the last 60 seconds and can read the other computers' records.
+Another computer being offline does not by itself stop work. Requests with no
+applicable limit are unchanged. A zero estimate needs no check unless it would
+restore a whole-run reservation. If the computer cannot connect to the hub or
+the hub is not ready to store totals, the Tracker keeps the last known totals
+from other computers alongside local totals. It reports this connection problem
+as degraded health only in `stop` mode. A media request covered by an
 ordinary limit still follows that limit's sync policy. A media allowance without
 an ordinary limit uses the last known matching totals even in `stop` mode.
 The settings declaration
