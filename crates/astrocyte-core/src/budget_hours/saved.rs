@@ -277,11 +277,13 @@ impl HourlySpend {
         Ok(())
     }
 
-    /// What the bodies depend on besides the ledger: format, zone and units.
+    /// What the bodies depend on besides the ledger: format, zone and units. The
+    /// zone comes with the version of its rules, because the bodies hold local dates.
     fn computed_for(&self) -> Result<(i64, String, String), String> {
         let zone = self.zone.ok_or("hourly spend was never refreshed")?;
         let units = serde_json::to_string(&self.units).map_err(|error| error.to_string())?;
-        Ok((FORMAT, zone.name().to_owned(), units))
+        let zone = format!("{} {}", zone.name(), chrono_tz::IANA_TZDB_VERSION);
+        Ok((FORMAT, zone, units))
     }
 
     /// Whether the saved bodies were computed as the ones in memory are.

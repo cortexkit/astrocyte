@@ -255,9 +255,12 @@ impl HourlySpend {
         self.reads
     }
 
-    /// Re-read an hour on the next refresh even if its revisions stand still.
+    /// Re-read an hour on the next refresh even if its revisions stand still. It is
+    /// also saved again: if its mark came later than the write that left it, a save
+    /// in between could have kept the hour without that write.
     pub fn forget(&mut self, hour: Hour) {
         self.hours.remove(&hour);
+        self.outdated.insert(hour);
     }
 
     /// Bring every hour up to the caller's read snapshot, and return how many

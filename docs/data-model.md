@@ -34,7 +34,7 @@ of one.
 | `budget_card` | Each row records a limit challenge, its bound grant terms and the card's delivery and answer state. | derived; updated and pruned |
 | `spend_limit_event` | Each row records the first refusal or pending decision for a scope, period and limit value, with a durable cursor. | derived; prunable |
 | `budget_hour_saved` | What the [spend limits](#spend-limit-totals) keep in memory for an hour with paid calls, as JSON, with the revisions of the hour it was read at (migration 110). | derived; saved every ten minutes and at a graceful stop, deleted by trigger when a link or an owner stamp of the hour's calls changes |
-| `budget_hour_saved_for` | The format, time zone and allowance units that every row of `budget_hour_saved` was computed for. | one row; replaced together with all saved hours |
+| `budget_hour_saved_for` | The format, time zone with the version of its rules, and allowance units that every row of `budget_hour_saved` was computed for. | one row; replaced together with all saved hours |
 | `fleet_spend_record` | The last saved totals record per peer, with its receipt time. This is a copy, not evidence. | upsert on a refresher tick; delete when it no longer counts |
 | `ledger_computer` | The computer IDs this ledger has used, keyed by when each became current. | append on a change of ID |
 | `measurement` | Each row records one immutable event quantity for a role and unit. | insert only |
@@ -1414,9 +1414,10 @@ in the store differ from the ones in memory, or when a link or stamp of one of i
 calls was committed that no pass has seen. Durable triggers delete the saved row of an
 hour for the same writes that the TEMP triggers record. So a row whose revisions match
 is always current, and a missing, old or damaged row only costs reading that hour.
-Rows for another time zone, for other allowance units or of another format are ignored,
-and the next save deletes them. `FORMAT` in `budget_hours/saved.rs` must rise whenever
-the same calls would give an hour other contents.
+Rows for another time zone or other rules of the same one, for other allowance units or
+of another format are ignored, and the next save deletes them. `FORMAT` in
+`budget_hours/saved.rs` must rise whenever the same calls would give an hour other
+contents.
 
 Without saved hours the first pass reads every paid call. The worker's first pass, and
 one pass an hour after that, also adds up the ledger with the full queries. If the two results

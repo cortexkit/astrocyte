@@ -409,6 +409,7 @@ CREATE TABLE budget_hour_saved (
     PRIMARY KEY(kind,hour_number)
 ) STRICT, WITHOUT ROWID;
 -- What every saved body was computed under. Under anything else they are void.
+-- `zone` is the zone's name with the version of its rules.
 CREATE TABLE budget_hour_saved_for (
     id INTEGER PRIMARY KEY CHECK(id=1),
     format INTEGER NOT NULL,

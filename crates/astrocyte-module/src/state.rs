@@ -1321,6 +1321,13 @@ impl SharedState {
             .with_read_conn_split(Some(&stopping), |conn| RecentSteps::read(conn, now_ms))
             .map_err(read_failure)
             .and_then(|loaded| {
+                // First, so that a request for the memory doesn't wait for a write
+                // that is still running.
+                let _writer = self
+                    .0
+                    .writer
+                    .lock()
+                    .map_err(|_| "store writer fence poisoned".to_string())?;
                 let mut memory = memory();
                 self.with_conn(|conn| {
                     memory

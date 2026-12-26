@@ -8,6 +8,9 @@ const NOW: &str = "2026-03-20T12:30:00Z";
 const PAID_HOURS: usize = 42;
 
 type Units<'a> = BTreeMap<String, &'a str>;
+/// Why hours are read again, the change that causes it, the zone and units after
+/// it, and how many hours that takes.
+type Reason<'a> = (&'a str, &'a dyn Fn(), Tz, &'a Units<'a>, usize);
 
 fn token_units() -> Units<'static> {
     BTreeMap::from([("key".to_owned(), "token")])
@@ -156,7 +159,7 @@ fn budget_saved_hours_are_read_again_for_each_reason_and_saved_anew() {
         tx.execute_batch(sql).unwrap();
     };
     let none: &dyn Fn() = &|| {};
-    let cases: [(&str, &dyn Fn(), Tz, &Units<'_>, usize); 11] = [
+    let cases: [Reason<'_>; 12] = [
         ("nothing", none, zone, &units, 0),
         (
             "a new call",
@@ -222,6 +225,13 @@ fn budget_saved_hours_are_read_again_for_each_reason_and_saved_anew() {
             PAID_HOURS,
         ),
         (
+            "other rules of the same zone",
+            &|| run("UPDATE budget_hour_saved_for SET zone='UTC 2000a'"),
+            zone,
+            &units,
+            PAID_HOURS,
+        ),
+        (
             "a damaged body",
             &|| {
                 run(&format!(
@@ -281,6 +291,26 @@ fn budget_saving_leaves_out_an_hour_that_changed_after_the_refresh() {
     spend.forget(linked);
     refresh(&mut spend, &tx, now, zone, &units);
     assert_eq!(spend.unsaved(&tx, None).unwrap(), [repriced, linked]);
+}
+
+/// The saved row can be the one that a late mark is about, and its revisions look
+/// current then.
+#[test]
+fn budget_an_hour_read_again_for_its_mark_is_saved_again() {
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    let (now, zone, units) = (at(NOW), chrono_tz::UTC, token_units());
+    ledger(&tx, now);
+    let mut spend = start(&tx, now, zone, &units);
+    assert_eq!(save(&tx, &mut spend), PAID_HOURS);
+    assert!(spend.unsaved(&tx, None).unwrap().is_empty());
+
+    let hour = Hour::dated(now - 7 * HOUR_MS);
+    spend.forget(hour);
+    refresh(&mut spend, &tx, now, zone, &units);
+    assert_eq!(spend.unsaved(&tx, None).unwrap(), [hour]);
+    assert_eq!(save(&tx, &mut spend), 1);
+    assert!(spend.unsaved(&tx, None).unwrap().is_empty());
 }
 
 /// An hour that was saved after its details left the window lacks them for a
