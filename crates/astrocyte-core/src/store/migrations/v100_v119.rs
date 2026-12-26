@@ -693,3 +693,37 @@ ALTER TABLE source_runtime DROP COLUMN file_identity;
 pub(in crate::store) const V113: &str = r#"
 ALTER TABLE broca_attempt_detail ALTER COLUMN attempt_id DROP NOT NULL;
 "#;
+
+pub(in crate::store) const V114: &str = r#"
+-- Attribution cells now give outside calls a marked private dictionary tuple so
+-- one hour's stored cells can later be selected by origin without adding an
+-- attribution column. The attribution tables have no format mark and this
+-- migration runs once, so rebuild attribution projections in every hour that
+-- holds an outside `summary_cell` by its producer/runner key (`runner=0` is the
+-- dictionary's NULL row, and the nine producer names match Runs' unmanaged list)
+-- or is dirty or not cleanly built at summary format 6. Clean hours holding only
+-- inside cells are left alone. The undated hour (`kind=1`) follows the same rule.
+-- Ordinary summary, valuation and atom cells and their revisions stay untouched;
+-- existing `attribution_hour` revision triggers queue the bumped hours for Runs
+-- valuation and advance the Runs figure watermark.
+UPDATE attribution_hour SET revision=revision+1
+WHERE EXISTS (
+    SELECT 1 FROM summary_cell c
+    JOIN summary_value p ON p.value_id=c.producer
+    WHERE c.kind=attribution_hour.kind
+      AND c.hour_number=attribution_hour.hour_number
+      AND c.runner=0
+      AND p.value IN ('claude-code','codex','opencode','opencode-v2','pi','gemini','goose','omp','kimi')
+)
+OR EXISTS (
+    SELECT 1 FROM summary_hour s
+    WHERE s.kind=attribution_hour.kind
+      AND s.hour_number=attribution_hour.hour_number
+      AND (s.built_revision IS NOT s.revision OR s.format_version IS NOT 6)
+)
+OR EXISTS (
+    SELECT 1 FROM summary_dirty_hour d
+    WHERE d.kind=attribution_hour.kind
+      AND d.hour_number=attribution_hour.hour_number
+);
+"#;

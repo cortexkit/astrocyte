@@ -20,18 +20,6 @@ pub(in crate::report::hourly) const CELLS: Table = Table {
     owned: "kind=?1 AND hour_number=?2",
 };
 
-const UNMANAGED: &[&str] = &[
-    "claude-code",
-    "codex",
-    "opencode",
-    "opencode-v2",
-    "pi",
-    "gemini",
-    "goose",
-    "omp",
-    "kimi",
-];
-
 pub(crate) enum Ungrouped {
     Earlier(&'static str),
     Unmanaged(String),
@@ -39,7 +27,9 @@ pub(crate) enum Ungrouped {
 
 impl Ungrouped {
     pub(crate) fn classify(runner: Option<&str>, producer: String) -> Self {
-        if runner.is_none() && UNMANAGED.contains(&producer.as_str()) {
+        if crate::usage_origin::classify(&producer, runner)
+            == crate::usage_origin::Origin::Unmanaged
+        {
             Self::Unmanaged(producer)
         } else if runner == Some("thalamus") {
             Self::Earlier("recorded_before_run_data")

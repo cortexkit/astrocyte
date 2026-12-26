@@ -1,8 +1,10 @@
 //! Attribute spend without changing summary_cell or valuation_cell report keys.
 use super::*;
 use crate::report::hourly::attribution::{
-    Attribution, AttributionKey, Payload, ProjectedValue, ValuationProjection,
+    decode_dictionary_tuple, Attribution, AttributionKey, Payload, ProjectedValue,
+    ValuationProjection,
 };
+use crate::usage_origin::Origin;
 
 pub(crate) const CELLS_SQL:&str="SELECT currency,attribution,provider,model,plan_key,recorded,list_numerator,unvalued FROM attribution_valuation_cell WHERE kind=?1 AND hour_number=?2";
 pub(crate) const HOURS_SQL:&str="SELECT s.hour_number,s.revision,s.built_revision,s.format_version,EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=s.kind AND d.hour_number=s.hour_number),v.state='built' AND v.config_generation=g.config_generation AND NOT EXISTS(SELECT 1 FROM rate_dirty_hour d WHERE d.hour_number=s.hour_number),a.summary_revision=s.revision AND a.summary_attribution_revision=a.revision AND a.valuation_revision=v.revision AND a.valuation_attribution_revision=a.revision,s.events_total FROM summary_hour s LEFT JOIN valuation_hour v USING(kind,hour_number) LEFT JOIN attribution_hour a USING(kind,hour_number) CROSS JOIN valuation_state g WHERE s.kind=0 AND s.hour_number BETWEEN ?1 AND ?2 ORDER BY s.hour_number";
@@ -98,21 +100,17 @@ fn ordinary_key(_key: &AttributionKey) -> Key {
 type ReportCells = Vec<((AttributionKey, PlanMember), ProjectedValue)>;
 struct Dictionary<'c> {
     values: Values<'c>,
-    tuples: HashMap<i64, Attribution>,
+    tuples: HashMap<i64, (Attribution, Origin)>,
     members: HashMap<String, PlanMember>,
     dimensions: [bool; 2],
 }
 impl Dictionary<'_> {
-    fn tuple(&mut self, id: i64) -> Result<Attribution, ReportError> {
+    fn tuple(&mut self, id: i64) -> Result<(Attribution, Origin), ReportError> {
         if let Some(tuple) = self.tuples.get(&id) {
             return Ok(tuple.clone());
         }
-        let tuple: Attribution = self
-            .values
-            .get(id)?
-            .map(|encoded| decode(&encoded))
-            .transpose()?
-            .unwrap_or_default();
+        let decoded = self.values.get(id)?;
+        let tuple = decode_dictionary_tuple(decoded.as_deref())?;
         self.tuples.insert(id, tuple.clone());
         Ok(tuple)
     }
@@ -121,9 +119,11 @@ impl Dictionary<'_> {
         let mut rows = stmt.query(params![hour.kind, hour.number])?;
         let mut cells = Vec::new();
         while let Some(row) = rows.next()? {
+            let (attribution, origin) = self.tuple(row.get(1)?)?;
             let key = AttributionKey {
                 currency: self.values.get(row.get(0)?)?,
-                attribution: self.tuple(row.get(1)?)?,
+                attribution,
+                origin,
                 provider: if self.dimensions[0] {
                     self.values.get(row.get(2)?)?
                 } else {

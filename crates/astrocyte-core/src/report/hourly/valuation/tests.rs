@@ -8,6 +8,8 @@ use serde_json::json;
 
 #[path = "attribution_report_tests.rs"]
 mod attribution_report_tests;
+#[path = "origin_storage_tests.rs"]
+mod origin_storage_tests;
 #[path = "window_tests.rs"]
 mod window_tests;
 
@@ -1069,15 +1071,26 @@ fn attribution_only_backlog_writes_no_main_summary_or_valuation_rows() {
         0
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM attribution_hour a JOIN summary_hour s USING(kind,hour_number) JOIN valuation_hour v USING(kind,hour_number) WHERE a.summary_revision=s.revision AND a.summary_attribution_revision=a.revision AND a.valuation_revision=v.revision AND a.valuation_attribution_revision=a.revision",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-    assert_eq!(
-        conn.query_row(
-            "SELECT attribution,json_extract(payload,'$.cell.events') FROM attribution_cell",
+    let (attribution_id, attribution_text, events): (i64, Option<String>, u64) = conn
+        .query_row(
+            "SELECT c.attribution,v.value,json_extract(c.payload,'$.cell.events')
+             FROM attribution_cell c JOIN summary_value v ON v.value_id=c.attribution",
             [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            |r| Ok((r.get(0)?, r.get(1)?, crate::store::read_sql_integer(r, 2)?)),
         )
-        .unwrap(),
-        (0, 1)
+        .unwrap();
+    assert_ne!(
+        attribution_id, 0,
+        "an outside unattributed cell uses a marked tuple, not the shared NULL row"
     );
+    assert_eq!(
+        attribution::decode_dictionary_tuple(attribution_text.as_deref()).unwrap(),
+        (
+            crate::attribution::Attribution::default(),
+            crate::usage_origin::Origin::Unmanaged
+        )
+    );
+    assert_eq!(events, 1);
     assert_eq!(
         conn.query_row(
             "SELECT list_numerator FROM attribution_valuation_cell",

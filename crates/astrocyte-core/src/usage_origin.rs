@@ -1,0 +1,153 @@
+//! Origin of one recorded call: CortexKit's own runners and services, or an
+//! unmanaged harness call. Runs and reports both classify with this module so
+//! their populations cannot disagree.
+//!
+//! Classification reads only the recorded producer and runner. It never uses
+//! folder ownership, paying account, charge basis or pricing state as a proxy:
+//! those describe money, not who started the call.
+
+use serde::{Deserialize, Serialize};
+
+/// Producers of harness sessions started outside a CortexKit runner. These are
+/// the same nine names used for Runs' ungrouped `unmanaged` owner buckets.
+pub const UNMANAGED_PRODUCERS: [&str; 9] = [
+    "claude-code",
+    "codex",
+    "opencode",
+    "opencode-v2",
+    "pi",
+    "gemini",
+    "goose",
+    "omp",
+    "kimi",
+];
+
+/// SQL string literals of `UNMANAGED_PRODUCERS` for `IN (...)` predicates over a
+/// producer name column. Kept beside the Rust list and checked against it by a
+/// unit test so SQL predicates and the in-memory classifier share one list.
+pub const UNMANAGED_PRODUCERS_SQL: &str =
+    "'claude-code','codex','opencode','opencode-v2','pi','gemini','goose','omp','kimi'";
+
+/// Which population a call belongs to.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    /// Everything that is not an unmanaged call: every recorded runner label,
+    /// and runner-less calls from producers outside `UNMANAGED_PRODUCERS`
+    /// (including `broca`, Magic Context, Agent Tools and Service Connections
+    /// pushes, and Thalamus harness calls). This is the report default.
+    #[default]
+    CortexKit,
+    /// A producer in `UNMANAGED_PRODUCERS` with no recorded runner.
+    Unmanaged,
+}
+
+impl Origin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CortexKit => "cortexkit",
+            Self::Unmanaged => "unmanaged",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "cortexkit" => Some(Self::CortexKit),
+            "unmanaged" => Some(Self::Unmanaged),
+            _ => None,
+        }
+    }
+}
+
+pub fn is_unmanaged_producer(producer: &str) -> bool {
+    UNMANAGED_PRODUCERS.contains(&producer)
+}
+
+/// A call is unmanaged only when its producer is in `UNMANAGED_PRODUCERS` and
+/// its runner is missing. Any recorded runner label makes it CortexKit, and a
+/// `broca` call with no runner is a run call rather than an unmanaged one.
+pub fn classify(producer: &str, runner: Option<&str>) -> Origin {
+    if runner.is_none() && is_unmanaged_producer(producer) {
+        Origin::Unmanaged
+    } else {
+        Origin::CortexKit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmanaged_requires_a_listed_producer_and_missing_runner() {
+        assert_eq!(
+            UNMANAGED_PRODUCERS,
+            [
+                "claude-code",
+                "codex",
+                "opencode",
+                "opencode-v2",
+                "pi",
+                "gemini",
+                "goose",
+                "omp",
+                "kimi"
+            ]
+        );
+        let parsed_sql: Vec<&str> = UNMANAGED_PRODUCERS_SQL
+            .split(',')
+            .map(|part| part.trim_matches('\''))
+            .collect();
+        assert_eq!(parsed_sql, UNMANAGED_PRODUCERS);
+
+        for producer in UNMANAGED_PRODUCERS {
+            assert_eq!(classify(producer, None), Origin::Unmanaged, "{producer}");
+            for runner in [
+                "pi",
+                "claude-code",
+                "thalamus",
+                "broca",
+                "custom-runner",
+                "",
+            ] {
+                assert_eq!(
+                    classify(producer, Some(runner)),
+                    Origin::CortexKit,
+                    "{producer} with runner {runner:?}"
+                );
+            }
+        }
+
+        for producer in [
+            "broca",
+            "magic-context",
+            "agent-tools",
+            "service-connections",
+            "thalamus-harness",
+            "colliculus",
+            "",
+        ] {
+            assert_eq!(classify(producer, None), Origin::CortexKit, "{producer}");
+        }
+        assert_eq!(
+            classify("thalamus-harness", Some("thalamus")),
+            Origin::CortexKit,
+            "early Thalamus events stay CortexKit"
+        );
+    }
+
+    #[test]
+    fn origin_wire_names_and_default_match_report_vocabulary() {
+        assert_eq!(Origin::default(), Origin::CortexKit);
+        for origin in [Origin::CortexKit, Origin::Unmanaged] {
+            assert_eq!(Origin::parse(origin.as_str()), Some(origin));
+            let encoded = serde_json::to_string(&origin).unwrap();
+            assert_eq!(encoded, format!("\"{}\"", origin.as_str()));
+            assert_eq!(serde_json::from_str::<Origin>(&encoded).unwrap(), origin);
+        }
+        assert_eq!(Origin::parse("unmanaged-ish"), None);
+        assert_eq!(Origin::parse(""), None);
+    }
+}

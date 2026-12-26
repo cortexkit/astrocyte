@@ -3,6 +3,7 @@ use super::valuation::{PlanMember, Recorded, ValuedCell};
 use super::{row_diff::Table, *};
 pub(crate) use crate::attribution::Attribution;
 use crate::broca::ScopeStamp;
+use crate::usage_origin::{self, Origin};
 use serde::{Deserialize, Serialize};
 
 pub(super) const CELLS: Table = Table {
@@ -49,6 +50,41 @@ impl Attribution {
         } else {
             encode(self).map(Some)
         }
+    }
+}
+
+// Private dictionary tag for outside attribution cells. Inside values stay SQL
+// NULL (id 0) for the all-null tuple or a plain JSON Attribution object, so a
+// two-element JSON array never collides with an inside spelling. Keeping the tag
+// outside `Attribution` itself means it never enters public dimensions and Runs
+// cells, which encode `Attribution` directly, never carry it.
+const UNMANAGED_TUPLE_TAG: &str = "unmanaged";
+
+fn unmanaged_dictionary_value(attribution: &Attribution) -> Result<String, ReportError> {
+    encode(&(UNMANAGED_TUPLE_TAG, attribution))
+}
+
+/// Reads a private attribution dictionary value into its attribution tuple and
+/// origin. Outside cells always store a tagged array, including when their
+/// attribution tuple is all null, so they never share the NULL dictionary row
+/// with an inside unattributed cell.
+pub(super) fn decode_dictionary_tuple(
+    value: Option<&str>,
+) -> Result<(Attribution, Origin), ReportError> {
+    let Some(text) = value else {
+        return Ok((Attribution::default(), Origin::CortexKit));
+    };
+    if text.trim_start().starts_with('[') {
+        let (tag, attribution): (String, Attribution) = serde_json::from_str(text)
+            .map_err(|_| ReportError::Integrity("invalid attribution origin tuple"))?;
+        if tag != UNMANAGED_TUPLE_TAG {
+            return Err(ReportError::Integrity("unknown attribution origin tag"));
+        }
+        Ok((attribution, Origin::Unmanaged))
+    } else {
+        serde_json::from_str::<Attribution>(text)
+            .map(|attribution| (attribution, Origin::CortexKit))
+            .map_err(|_| ReportError::Integrity("invalid attribution tuple"))
     }
 }
 
@@ -155,6 +191,7 @@ pub(super) fn resolve(
 pub(super) struct AttributionKey {
     pub(super) currency: Option<String>,
     pub(super) attribution: Attribution,
+    pub(super) origin: Origin,
     pub(super) provider: Option<String>,
     pub(super) model: Option<String>,
 }
@@ -163,6 +200,10 @@ impl AttributionKey {
         Self {
             currency: key.1.clone(),
             attribution: attribution.clone(),
+            origin: usage_origin::classify(
+                key.0[Grouping::Producer as usize].as_deref().unwrap_or(""),
+                key.0[Grouping::Runner as usize].as_deref(),
+            ),
             provider: key.0[Grouping::Provider as usize].clone(),
             model: key.0[Grouping::Model as usize].clone(),
         }
@@ -173,7 +214,10 @@ impl AttributionKey {
         values: &mut HashMap<Option<String>, i64>,
     ) -> Result<[i64; 4], ReportError> {
         let mut ids = [0; 4];
-        let tuple = self.attribution.dictionary_value()?;
+        let tuple = match self.origin {
+            Origin::CortexKit => self.attribution.dictionary_value()?,
+            Origin::Unmanaged => Some(unmanaged_dictionary_value(&self.attribution)?),
+        };
         for (id, text) in ids
             .iter_mut()
             .zip([&self.currency, &tuple, &self.provider, &self.model])
