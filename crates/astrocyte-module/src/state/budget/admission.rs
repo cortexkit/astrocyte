@@ -232,8 +232,9 @@ impl Published {
             }
             return Ok(VerdictReply::new(granted(hold)));
         }
-        if let Some(card) = self.ledger.active_card(&request.request_id) {
-            media::saved_card_media(card).map_err(|error| internal(error.into()))?;
+        let saved_media = if let Some(card) = self.ledger.active_card(&request.request_id) {
+            let saved_media =
+                media::saved_card_media(card).map_err(|error| internal(error.into()))?;
             let saved = card.media_context.as_ref().map(|context| &context.terms);
             if let Some(field) = media::differing_media_terms(saved, terms.as_ref()) {
                 return Err(malformed(field));
@@ -243,13 +244,16 @@ impl Published {
             {
                 return Err(malformed("kind"));
             }
-        }
+            saved_media
+        } else {
+            None
+        };
         if let Some(maximum) = terms.as_ref().and_then(|terms| terms.max_cost_nanos) {
             request.estimate = Some(maximum);
         }
         let verdict = match terms {
             Some(terms) if terms.alfonso_kind().is_some() => {
-                self.media_verdict(settings, request, terms, spender_module, now)
+                self.media_verdict(settings, request, terms, saved_media, spender_module, now)
             }
             terms => self
                 .verdict(settings, request, terms, spender_module, now)

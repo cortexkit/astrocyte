@@ -2,9 +2,9 @@ use std::ops::ControlFlow;
 
 use super::*;
 use crate::config::MediaRuleMode;
+use crate::state::budget::media::{SavedAllowance, SavedMedia, SavedOrdinary};
 use astrocyte_core::budget_holds::store::LimitKey;
-use cortexkit_role_budget::{MediaRule as WireRule, UNAVAILABLE};
-use serde_json::json;
+use cortexkit_role_budget::UNAVAILABLE;
 
 impl Published {
     pub(super) fn media_verdict(
@@ -12,16 +12,14 @@ impl Published {
         settings: &SpendLimits,
         mut request: Ask,
         terms: RequestTerms,
+        saved: Option<SavedMedia>,
         spender: &str,
         now: i64,
     ) -> VerdictResult {
         let approved = self.ledger.active_card(&request.request_id).cloned();
         let mut named = None;
         if let Some(card) = &approved {
-            let context = card
-                .media_context
-                .as_ref()
-                .ok_or_else(|| malformed("media"))?;
+            let context = saved.as_ref().ok_or_else(|| malformed("media"))?;
             if card.state != "approved" {
                 return card_reply(card, context);
             }
@@ -72,10 +70,20 @@ impl Published {
                 crossed_media.push(row);
             }
         }
+        let allowances = crossed_media
+            .iter()
+            .map(SavedAllowance::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| internal(error.into()))?;
+        let limits: Vec<_> = ordinary.iter().map(SavedOrdinary::from).collect();
         let outgrown = match approved {
             // An approval also answers a rule that asks each time, even if the rule
             // was made after the card.
-            Some(card) if names_crossed(&card, &crossed_media, &ordinary) => {
+            Some(card)
+                if saved
+                    .as_ref()
+                    .is_some_and(|saved| saved.names_crossed(&allowances, &limits)) =>
+            {
                 return self
                     .grant_with_named_key(
                         settings,
@@ -156,31 +164,14 @@ impl Published {
                 now,
             )
         };
-        let context = CardContext {
+        let context = SavedMedia {
             terms,
             rule_id: media_approval
                 .as_ref()
                 .and_then(|(id, _)| id.map(str::to_owned)),
-            rule: media_approval.map(|(_, rule)| json!(rule)),
-            crossed_media: crossed_media
-                .iter()
-                .map(|row| {
-                    // The row keeps the start of a one-off allowance, which tells it
-                    // from one that was started again. The card's scope leaves it out.
-                    let mut value = json!(row);
-                    value["remaining_nanos"] = json!(row.remaining());
-                    value
-                })
-                .collect(),
-            crossed_ordinary: ordinary
-                .iter()
-                .map(|limit| {
-                    let mut row = json!(limit);
-                    row["remaining_nanos"] =
-                        json!(limit.limit_nanos.saturating_sub(limit.spent_nanos));
-                    row
-                })
-                .collect(),
+            rule: media_approval.map(|(_, rule)| rule),
+            crossed_media: allowances,
+            crossed_ordinary: limits,
         };
         let reply = card_reply(&card, &context)?;
         cards::record_filing_request(&mut card, &request, spender);
@@ -396,29 +387,11 @@ pub(super) fn named_beside_card(request: &Ask, card: &BudgetCard) -> Option<Stri
         .filter(|id| card.credential_id.as_ref() != Some(id))
 }
 
-/// Whether the card named each of these allowances and limits to the person.
-fn names_crossed(
-    card: &BudgetCard,
-    allowances: &[media::RuleStatus<'_>],
-    limits: &[SpendLimit],
-) -> bool {
-    card.media_context.as_ref().is_some_and(|context| {
-        allowances
-            .iter()
-            .all(|row| cards::names_allowance(&context.crossed_media, &json!(row)))
-            && limits
-                .iter()
-                .all(|limit| cards::names_limit(&context.crossed_ordinary, limit))
-    })
-}
-
-fn card_reply(card: &BudgetCard, context: &CardContext) -> VerdictResult {
+fn card_reply(card: &BudgetCard, context: &SavedMedia) -> VerdictResult {
     let pending = card.state == "pending";
     let card_id = card.card_id.clone();
-    let invalid =
-        |error: serde_json::Error| internal(format!("Invalid saved budget card: {error}"));
     if let Some(rule) = &context.rule {
-        let rule: WireRule = serde_json::from_value(rule.clone()).map_err(invalid)?;
+        let rule = rule.clone();
         return Ok(if pending {
             Verdict::Ask { rule, card_id }
         } else {
@@ -429,12 +402,10 @@ fn card_reply(card: &BudgetCard, context: &CardContext) -> VerdictResult {
         .crossed_ordinary
         .first()
         .ok_or_else(|| internal("Saved budget card has no limit.".into()))?;
-    let mut limit: SpendLimit = serde_json::from_value(limit.clone()).map_err(invalid)?;
+    let limit = limit.reply_limit(pending);
     Ok(if pending {
         Verdict::Pending { limit, card_id }
     } else {
-        // The saved split was for the pending request, not the current holds.
-        limit.held_nanos = None;
         Verdict::Refuse { limit }
     })
 }
