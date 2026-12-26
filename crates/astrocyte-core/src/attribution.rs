@@ -406,6 +406,18 @@ pub fn commit_page(
     page: &Page,
     now: i64,
 ) -> Result<bool, String> {
+    let mut aliases = resolve::Components::default();
+    commit_page_with(tx, publisher, request_cursor, page, now, &mut aliases)
+}
+
+fn commit_page_with(
+    tx: &Transaction<'_>,
+    publisher: Publisher,
+    request_cursor: Option<&Value>,
+    page: &Page,
+    now: i64,
+    aliases: &mut dyn AliasNames,
+) -> Result<bool, String> {
     let mut changed = false;
     let mut subjects = BTreeSet::new();
     let mut placements = BTreeSet::new();
@@ -516,10 +528,9 @@ pub fn commit_page(
         }
     }
     if !subjects.is_empty() || !placements.is_empty() {
-        let aliases = Aliases::load(tx)?;
         for subject in subjects {
             execution.inputs.extend(subject.execution_inputs());
-            dirty_with_children(tx, &aliases, &subject, None)?;
+            dirty_with_children(tx, aliases, &subject, None)?;
         }
         for (project, from) in placements {
             execution
@@ -530,7 +541,7 @@ pub fn commit_page(
             let bodies = sql(statement.query_map([project], |r| r.get::<_, String>(0)))?;
             for body in bodies {
                 let fact: Fact = serde_json::from_str(&sql(body)?).map_err(|e| e.to_string())?;
-                dirty_subject(tx, &aliases, &fact.subject, Some(from))?;
+                dirty_subject(tx, aliases, &fact.subject, Some(from))?;
             }
         }
     }
@@ -635,9 +646,45 @@ fn runner_spellings(runner: &str) -> (&str, &str) {
     (normalized, other)
 }
 
+/// Finds the names that a session is known by.
+trait AliasNames {
+    /// Every name connected to `name` through session aliases, itself included.
+    fn names(
+        &mut self,
+        conn: &Connection,
+        runner: &str,
+        name: &str,
+    ) -> Result<Arc<[String]>, String>;
+}
+
+/// For a commit, which changes few sessions: follows the stored neighbours of
+/// each name that is asked for. It remembers them, so it may only be asked after
+/// the commit's last alias is inserted.
+impl AliasNames for resolve::Components {
+    fn names(
+        &mut self,
+        conn: &Connection,
+        runner: &str,
+        name: &str,
+    ) -> Result<Arc<[String]>, String> {
+        resolve::Components::names(self, conn, runner, name)
+    }
+}
+
+/// The names of all sessions, for a migration that visits every one of them.
 #[derive(Default)]
 struct Aliases {
-    by_runner: HashMap<String, HashMap<String, Arc<Vec<String>>>>,
+    by_runner: HashMap<String, HashMap<String, Arc<[String]>>>,
+}
+impl AliasNames for Aliases {
+    fn names(
+        &mut self,
+        _conn: &Connection,
+        runner: &str,
+        name: &str,
+    ) -> Result<Arc<[String]>, String> {
+        Ok(self.component(runner, name))
+    }
 }
 impl Aliases {
     fn load(conn: &Connection) -> Result<Self, String> {
@@ -676,7 +723,7 @@ impl Aliases {
                         stack.extend(neighbors.iter().cloned());
                     }
                 }
-                let names = Arc::new(names.into_iter().collect::<Vec<_>>());
+                let names: Arc<[String]> = names.into_iter().collect();
                 for name in names.iter() {
                     index.insert(name.clone(), Arc::clone(&names));
                 }
@@ -684,13 +731,11 @@ impl Aliases {
         }
         Ok(result)
     }
-    fn names<'a>(&'a self, runner: &str, name: &'a str) -> impl Iterator<Item = &'a str> {
+    fn component(&self, runner: &str, name: &str) -> Arc<[String]> {
         self.by_runner
             .get(normalized_runner(runner))
             .and_then(|index| index.get(name))
-            .into_iter()
-            .flat_map(|names| names.iter().map(String::as_str))
-            .chain(std::iter::once(name))
+            .map_or_else(|| Arc::from([name.to_owned()]), Arc::clone)
     }
 }
 
@@ -721,34 +766,38 @@ enum Context {
     Flow(String),
 }
 impl Context {
-    fn subject(aliases: &Aliases, subject: &Subject) -> Option<Self> {
-        Some(match subject {
+    fn subject(
+        conn: &Connection,
+        aliases: &mut dyn AliasNames,
+        subject: &Subject,
+    ) -> Result<Option<Self>, String> {
+        Ok(Some(match subject {
             Subject::Session {
                 runner: Some(runner),
                 ..
             } => {
                 let mut names = BTreeSet::new();
                 for name in subject.names() {
-                    names.extend(aliases.names(runner, &name).map(str::to_owned));
+                    names.extend(aliases.names(conn, runner, &name)?.iter().cloned());
                 }
                 Self::Session {
                     runner: normalized_runner(runner).into(),
                     names,
                 }
             }
-            Subject::Session { runner: None, .. } => return None,
+            Subject::Session { runner: None, .. } => return Ok(None),
             Subject::Run { run_id, .. } => Self::Run(run_id.clone()),
             Subject::Flow { flow_id } => Self::Flow(flow_id.clone()),
-        })
+        }))
     }
 }
 fn dirty_subject(
     conn: &Connection,
-    aliases: &Aliases,
+    aliases: &mut dyn AliasNames,
     subject: &Subject,
     from: Option<i64>,
 ) -> Result<(), String> {
-    if let Some(context) = Context::subject(aliases, subject) {
+    if let Some(context) = Context::subject(conn, aliases, subject)? {
         dirty_context(conn, &context, from)?;
     }
     Ok(())
@@ -842,7 +891,7 @@ fn find_session_children(
 }
 
 fn dirty_children_of_existing_computed_aliases(conn: &Connection) -> Result<(), String> {
-    let aliases = Aliases::load(conn)?;
+    let mut aliases = Aliases::load(conn)?;
     let mut statement = sql(conn.prepare(COMPUTED_PARENT_CHILDREN))?;
     let mut children = BTreeSet::new();
     // Visit each stored alias spelling once per runner. Unlike new alias
@@ -855,7 +904,7 @@ fn dirty_children_of_existing_computed_aliases(conn: &Connection) -> Result<(), 
     for child in children {
         // The migration that fills computed parent references predates the
         // stamp table, so it can invalidate only ledger contexts.
-        if let Some(context) = Context::subject(&aliases, &child) {
+        if let Some(context) = Context::subject(conn, &mut aliases, &child)? {
             dirty_ledger_context(conn, &context, None)?;
         }
     }
@@ -868,18 +917,18 @@ fn dirty_children_of_existing_computed_aliases(conn: &Connection) -> Result<(), 
 // child's `parent_alfonso` as it was and dirties nothing below the parent.
 fn dirty_with_children(
     conn: &Connection,
-    aliases: &Aliases,
+    aliases: &mut dyn AliasNames,
     subject: &Subject,
     from: Option<i64>,
 ) -> Result<(), String> {
-    if let Some(context) = Context::subject(aliases, subject) {
+    if let Some(context) = Context::subject(conn, aliases, subject)? {
         dirty_context_with_children(conn, aliases, &context, from)?;
     }
     Ok(())
 }
 fn dirty_context_with_children(
     conn: &Connection,
-    aliases: &Aliases,
+    aliases: &mut dyn AliasNames,
     context: &Context,
     from: Option<i64>,
 ) -> Result<(), String> {
@@ -957,6 +1006,14 @@ pub fn append_alias_batch(
     tx: &Transaction<'_>,
     entries: &[SessionAliases],
 ) -> Result<bool, String> {
+    append_alias_batch_with(tx, entries, &mut resolve::Components::default())
+}
+
+fn append_alias_batch_with(
+    tx: &Transaction<'_>,
+    entries: &[SessionAliases],
+    aliases: &mut dyn AliasNames,
+) -> Result<bool, String> {
     let mut changed = false;
     let mut affected = BTreeSet::new();
     let mut execution = crate::execution::Changes::default();
@@ -982,22 +1039,18 @@ pub fn append_alias_batch(
         }
     }
     if changed {
-        let aliases = Aliases::load(tx)?;
         let mut contexts = BTreeSet::new();
         for (runner, recorded) in affected {
             // THALAMUS session-root items supply complete alias names. Their host label is not a
             // binding identity, so it must never be hashed into another name.
-            let names = aliases
-                .names(&runner, &recorded)
-                .map(str::to_owned)
-                .collect();
+            let names = aliases.names(tx, &runner, &recorded)?;
             contexts.insert(Context::Session {
                 runner: normalized_runner(&runner).into(),
-                names,
+                names: names.iter().cloned().collect(),
             });
         }
         for context in contexts {
-            dirty_context_with_children(tx, &aliases, &context, None)?;
+            dirty_context_with_children(tx, aliases, &context, None)?;
         }
     }
     execution.apply(tx)?;

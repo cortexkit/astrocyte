@@ -869,6 +869,34 @@ fn attribution_computed_parent_alias_commit_cost_does_not_grow_with_unrelated_pa
 }
 
 #[test]
+fn attribution_commit_cost_does_not_grow_with_unrelated_aliases() {
+    let steps = [1_000, 50_000].map(|unrelated| {
+        let mut conn = conn();
+        let runner = "thalamus-harness";
+        ingest(
+            &mut conn,
+            Publisher::Prefrontal,
+            vec![fact("first", session(runner, "opencode", "ses_a"))],
+        );
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO session_alias(runner,harness,host_session,bound_session)
+             SELECT 'thalamus-harness','opencode','host-'||i,'bound-'||i FROM n",
+            [unrelated],
+        )
+        .unwrap();
+        let counter = crate::store::VmCounter::start(&conn);
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(append_aliases(&tx, runner, "opencode", "ses_a", &["ses_b"]).unwrap());
+        let changed = page(vec![fact("second", session(runner, "opencode", "ses_b"))]);
+        assert!(commit_page(&tx, Publisher::Prefrontal, None, &changed, 20).unwrap());
+        tx.commit().unwrap();
+        counter.steps()
+    });
+    assert!(steps[1] <= steps[0] + 10, "{steps:?}");
+}
+
+#[test]
 fn attribution_alias_dirtying_does_not_invent_a_reference_from_the_host_harness_label() {
     let mut conn = conn();
     let not_an_alias =

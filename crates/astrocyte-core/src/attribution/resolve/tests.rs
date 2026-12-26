@@ -1,6 +1,9 @@
 use super::*;
 use crate::attribution::oracle::Maps;
-use crate::attribution::{append_aliases, commit_page, insert_session_ref, Fact, Page, Publisher};
+use crate::attribution::{
+    append_alias_batch_with, append_aliases, commit_page, commit_page_with, insert_session_ref,
+    AliasNames, Aliases, Fact, Page, Publisher, SessionAliases,
+};
 use serde_json::{json, Value};
 
 fn conn() -> Connection {
@@ -308,6 +311,160 @@ fn resolver_matches_whole_history_maps_on_directly_stored_evidence() {
 fn resolver_matches_whole_history_maps_on_ingested_evidence() {
     let attributed: usize = (1..=40).map(|seed| compare(seed, false)).sum();
     assert!(attributed > 40 * 300 / 4, "{attributed}");
+}
+
+/// The reference for a commit: finds names in the whole alias graph, which it
+/// loads at the first question, after the commit's last insert.
+#[derive(Default)]
+struct WholeGraph(Option<Aliases>);
+
+impl AliasNames for WholeGraph {
+    fn names(
+        &mut self,
+        conn: &Connection,
+        runner: &str,
+        name: &str,
+    ) -> Result<Arc<[String]>, String> {
+        if self.0.is_none() {
+            self.0 = Some(Aliases::load(conn)?);
+        }
+        self.0.as_mut().unwrap().names(conn, runner, name)
+    }
+}
+
+/// Calls and runs of every name a fact can be about, each in an hour of its own.
+fn ledger(conn: &Connection, names: &[String]) {
+    let mut hour = 0;
+    let mut call = |runner: &str, session: Option<&str>, run: Option<&str>, flow: Option<&str>| {
+        hour += 1;
+        conn.execute("INSERT INTO usage_event(event_id,producer,producer_ref,runner,harness,session,run_ref,flow_ref,occurred_at_ms,charge_basis,recorded_at_ms) VALUES(?1,'fixture',?1,?2,'opencode',?3,?4,?5,?6,'metered_api',1)",params![format!("call-{hour}"),runner,session,run,flow,hour*3_600_000_i64]).unwrap();
+    };
+    for name in names {
+        for runner in RUNNERS {
+            call(runner, Some(name), None, None);
+        }
+    }
+    for run in RUNS {
+        call("broca", None, Some(run), None);
+    }
+    for flow in FLOWS {
+        call("broca", None, None, Some(flow));
+    }
+    for (index, run) in RUNS.into_iter().enumerate() {
+        let tx = conn.unchecked_transaction().unwrap();
+        let event = crate::run_event::RunEvent {
+            event_key: run,
+            runner: crate::run_event::Runner::Broca {
+                run_id: run,
+                session: Some(&names[index]),
+            },
+            kind: crate::run_event::Kind::Started,
+            session_ref: &names[index + RUNS.len()],
+            epoch: None,
+            seq: None,
+            at_ms: 50,
+            terminal: None,
+            error_class: None,
+            body: b"fixture",
+        };
+        crate::run_event::record_run_event(&tx, &event, run, 50).unwrap();
+        tx.commit().unwrap();
+    }
+}
+
+/// The revision of every hour, and every execution with what it depends on.
+fn dirtied(conn: &Connection) -> Vec<String> {
+    [
+        "SELECT 'hour '||kind||' '||hour_number||' '||revision FROM attribution_hour ORDER BY 1",
+        "SELECT 'execution '||k.kind||' '||k.name||' '||e.state||' '||e.revision FROM execution_key e
+         JOIN execution_local_id k ON k.local_id=e.execution_id ORDER BY 1",
+        "SELECT 'depends '||k.kind||' '||k.name||' '||i.source||' '||i.name FROM execution_dependency d
+         JOIN execution_local_id k ON k.local_id=d.execution_id
+         JOIN execution_input_id i USING(input_id) ORDER BY 1",
+    ]
+    .into_iter()
+    .flat_map(|sql| {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap()
+    })
+    .collect()
+}
+
+/// Commits pages of facts and batches of aliases in random order to two stores.
+/// One finds a session's other names by its neighbours, the other in the whole
+/// graph.
+#[test]
+fn attribution_commits_dirty_the_same_as_with_the_whole_alias_graph() {
+    let mut through_aliases = 0;
+    for seed in 1..=20_u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let universe = universe(&mut rng, false);
+        let stores = [conn(), conn()];
+        for conn in &stores {
+            ledger(conn, &universe.names);
+        }
+        let mut facts: Vec<_> = universe.facts.iter().collect();
+        let mut aliases: Vec<_> = universe.aliases.iter().collect();
+        let mut step = 0;
+        while !facts.is_empty() || !aliases.is_empty() {
+            step += 1;
+            let of_aliases = facts.is_empty() || (!aliases.is_empty() && rng.chance(40));
+            let publisher = *rng.pick(&[Publisher::Prefrontal, Publisher::Basal]);
+            let take = 1 + rng.below(4);
+            let page = Page {
+                facts: if of_aliases {
+                    Vec::new()
+                } else {
+                    facts
+                        .drain(..take.min(facts.len()))
+                        .map(|(_, body)| body.clone())
+                        .collect()
+                },
+                next: None,
+                through: json!(1),
+            };
+            let entries: Vec<_> = if of_aliases {
+                aliases
+                    .drain(..take.min(aliases.len()))
+                    .map(|(runner, harness, host, bound)| SessionAliases {
+                        runner: runner.clone(),
+                        harness: harness.clone(),
+                        recorded: host.clone(),
+                        names: vec![bound.clone()],
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let results = stores.each_ref().map(|conn| {
+                let whole = std::ptr::eq(conn, &stores[1]);
+                let mut graph = WholeGraph::default();
+                let mut neighbours = Components::default();
+                let names: &mut dyn AliasNames = if whole { &mut graph } else { &mut neighbours };
+                let tx = conn.unchecked_transaction().unwrap();
+                let changed = if of_aliases {
+                    append_alias_batch_with(&tx, &entries, names).unwrap()
+                } else {
+                    commit_page_with(&tx, publisher, None, &page, 10, names).unwrap()
+                };
+                tx.commit().unwrap();
+                (changed, dirtied(conn))
+            });
+            assert_eq!(results[0], results[1], "seed {seed} step {step}");
+        }
+        let mut graph = Aliases::load(&stores[0]).unwrap();
+        through_aliases += universe
+            .names
+            .iter()
+            .filter(|name| graph.names(&stores[0], "thalamus", name).unwrap().len() > 2)
+            .count();
+    }
+    // Otherwise no session was reached over more than one alias.
+    assert!(through_aliases > 20, "{through_aliases}");
 }
 
 fn plan(conn: &Connection, sql: &str, parameters: usize) -> String {

@@ -120,7 +120,8 @@ impl Maps {
     fn session_index(&self, runner: &str, session: &str) -> Option<usize> {
         let names = self.sessions.get(normalized_runner(runner))?;
         self.aliases
-            .names(runner, session)
+            .component(runner, session)
+            .iter()
             .filter_map(|name| names.get(name).copied())
             .max_by(|a, b| self.facts[*a].order().cmp(&self.facts[*b].order()))
     }

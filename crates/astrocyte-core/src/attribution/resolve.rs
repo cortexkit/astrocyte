@@ -150,6 +150,11 @@ pub struct JobAttribution {
     pub attribution: Attribution,
 }
 
+/// (normalized runner, name) to every name in its alias component. Each is
+/// found once, outward from the name asked for.
+#[derive(Default)]
+pub(super) struct Components(HashMap<Pair, Arc<[String]>>);
+
 /// Answers are kept for the life of one summary build, valuation build or
 /// report. Within that life the attribution revision check discards a build
 /// whose hour gained evidence, so memoized answers never outlive a change
@@ -162,8 +167,7 @@ pub struct Resolver {
     groups: HashMap<(String, String, String), Option<usize>>,
     /// (normalized runner, name) to the newest winner filed under that name.
     names: HashMap<Pair, Option<usize>>,
-    /// (normalized runner, name) to every name in its alias component.
-    components: HashMap<Pair, Arc<[String]>>,
+    components: Components,
     /// (normalized runner, session) to the newest winner across its aliases.
     sessions: HashMap<Pair, Option<usize>>,
     runs: HashMap<String, Option<usize>>,
@@ -191,6 +195,48 @@ impl Attribution {
         }
         self.alfonso = Some(agent.to_owned());
         (self, false)
+    }
+}
+
+impl Components {
+    /// Walks the alias graph outward from one name through the host and bound
+    /// indexes, comparing runners by their normalized spelling and ignoring
+    /// harness labels, and remembers the whole component for each member.
+    pub(super) fn names(
+        &mut self,
+        conn: &Connection,
+        runner: &str,
+        name: &str,
+    ) -> Result<Arc<[String]>, String> {
+        let runner = normalized_runner(runner);
+        let key = (runner.to_owned(), name.to_owned());
+        if let Some(known) = self.0.get(&key) {
+            return Ok(Arc::clone(known));
+        }
+        let (first, second) = spellings(runner);
+        let mut host = sql(conn.prepare_cached(ALIAS_HOST_SQL))?;
+        let mut bound = sql(conn.prepare_cached(ALIAS_BOUND_SQL))?;
+        let mut visited = BTreeSet::from([name.to_owned()]);
+        let mut stack = vec![name.to_owned()];
+        while let Some(current) = stack.pop() {
+            for statement in [&mut host, &mut bound] {
+                let rows =
+                    sql(statement
+                        .query_map(params![current, first, second], |r| r.get::<_, String>(0)))?;
+                for neighbor in rows {
+                    let neighbor = sql(neighbor)?;
+                    if visited.insert(neighbor.clone()) {
+                        stack.push(neighbor);
+                    }
+                }
+            }
+        }
+        let names: Arc<[String]> = visited.into_iter().collect();
+        for member in names.iter() {
+            self.0
+                .insert((runner.to_owned(), member.clone()), Arc::clone(&names));
+        }
+        Ok(names)
     }
 }
 
@@ -521,43 +567,13 @@ impl Resolver {
         Ok(best)
     }
 
-    /// Walks the alias graph outward from one name through the host and bound
-    /// indexes, comparing runners by their normalized spelling and ignoring
-    /// harness labels, and remembers the whole component for each member.
     fn component(
         &mut self,
         conn: &Connection,
         runner: &str,
         name: &str,
     ) -> Result<Arc<[String]>, String> {
-        let key = (runner.to_owned(), name.to_owned());
-        if let Some(known) = self.components.get(&key) {
-            return Ok(Arc::clone(known));
-        }
-        let (first, second) = spellings(runner);
-        let mut host = sql(conn.prepare_cached(ALIAS_HOST_SQL))?;
-        let mut bound = sql(conn.prepare_cached(ALIAS_BOUND_SQL))?;
-        let mut visited = BTreeSet::from([name.to_owned()]);
-        let mut stack = vec![name.to_owned()];
-        while let Some(current) = stack.pop() {
-            for statement in [&mut host, &mut bound] {
-                let rows =
-                    sql(statement
-                        .query_map(params![current, first, second], |r| r.get::<_, String>(0)))?;
-                for neighbor in rows {
-                    let neighbor = sql(neighbor)?;
-                    if visited.insert(neighbor.clone()) {
-                        stack.push(neighbor);
-                    }
-                }
-            }
-        }
-        let names: Arc<[String]> = visited.into_iter().collect();
-        for member in names.iter() {
-            self.components
-                .insert((runner.to_owned(), member.clone()), Arc::clone(&names));
-        }
-        Ok(names)
+        self.components.names(conn, runner, name)
     }
 
     /// The newest winner among session subjects that answer to `name`, either
