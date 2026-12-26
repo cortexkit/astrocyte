@@ -370,9 +370,6 @@ impl Published {
                     now,
                 );
             }
-            if let Some(card) = active {
-                self.ledger.abandon_card(card, now);
-            }
             return Ok(Verdict::allow());
         };
 
@@ -691,12 +688,10 @@ impl Published {
             let (Some(spent), Some(after)) = (spent_wire, after) else {
                 return Err(Box::new(first.wire(periods, first_spent)));
             };
-            // Whether a request of unknown price crosses the limit can't be told,
-            // so it is stopped only once the limit is already reached.
-            let crosses = match request.estimate {
-                Some(_) => after > limit.nanos,
-                None => spent >= limit.nanos,
-            };
+            // An unpriced step adds no estimate, but it can reopen an expired
+            // hold. Its restored reservation must still fit in the limit.
+            let crosses =
+                after > limit.nanos || (request.estimate.is_none() && spent >= limit.nanos);
             if crosses {
                 let held = before
                     .held_nanos

@@ -44,6 +44,25 @@ fn budget_run_estimate_steps_share_the_placement_and_cross_only_above_the_limit(
 }
 
 #[test]
+fn budget_run_estimate_reopening_counts_the_restored_amount_even_without_a_step_price() {
+    for unpriced in [false, true] {
+        let state = test_state();
+        limits(&state, json!({"overall":{"day_usd":10}}));
+        state.reconcile_budget_at(NOW, zone("UTC"));
+        let original = served(&state, &run("paused", 8), NOW);
+        let now = NOW + HOLD_TIME;
+        hold(&served(&state, &request("other", 5), now));
+        let mut step = extension("resume", 0, hold(&original));
+        if unpriced {
+            step.as_object_mut().unwrap().remove("est_cost_nanos");
+        }
+        let reply = served(&state, &step, now + 1);
+        assert_eq!(reply["decision"], "refuse", "{step}: {reply}");
+        assert_eq!(spent_today(&state, now + 1), [0, 5, 0]);
+    }
+}
+
+#[test]
 fn budget_run_estimate_bills_only_current_placement_and_uses_unpriced_step_floor() {
     let state = test_state();
     limits(&state, json!({"overall":{"day_usd":50}}));
