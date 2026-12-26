@@ -2104,6 +2104,10 @@ mod tests {
                 .unwrap();
                 write_frame(&mut stream, &frame).await.unwrap();
                 stream.flush().await.unwrap();
+                // Keep the connection until the reader drops its runtime. An
+                // earlier close starts a reconnect for the previous listing.
+                let mut sink = tokio::io::sink();
+                let _ = tokio::io::copy(&mut stream, &mut sink).await;
             }
         });
         let checks = tokio::task::spawn_blocking(move || {
