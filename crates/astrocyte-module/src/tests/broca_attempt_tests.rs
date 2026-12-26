@@ -2428,6 +2428,16 @@ fn broca_plan_credit_bills_only_eligible_shares_and_keeps_hold_ownership() {
         "provider": "anthropic", "model": "claude-example", "segment_fact_id": "other-segment",
         "usage": {"input_tokens": 5},
     }));
+    // Check the reader before the ledger independently removes ineligible marks.
+    let decoded =
+        crate::wire_map::map_attempt(serde_json::from_value(mixed.clone()).unwrap()).unwrap();
+    assert_eq!(decoded.calls.len(), 2);
+    assert_eq!(
+        decoded.calls[0].event.plan_credit,
+        astrocyte_core::plan_credit::PlanCredit::new(true, Some(false))
+    );
+    assert_eq!(decoded.calls[1].event.plan_credit, None);
+
     let mut refresh = credit_segment("refresh");
     refresh["warm"] = json!(true);
     refresh["admission_id"] = json!("refresh-admission");
