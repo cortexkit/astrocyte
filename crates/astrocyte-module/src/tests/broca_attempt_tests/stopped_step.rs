@@ -174,6 +174,7 @@ fn broca_plan_credit_keeps_stopped_and_unmeasured_attempts() {
         ("model_attempt:stopped:0".into(), "metered_api".into(), 1, None, 2),
     ]);
     assert_eq!(count(&state, "measurement_estimate"), 2);
+    crate::charge_basis_cache::read_credit_timeline(&state, 1, json!([])).unwrap();
     price(&state, false, false);
     assert_eq!(
         read_rows(

@@ -246,6 +246,7 @@ fn broca_plan_credit_first_billed_fact_wins_across_order_and_restart() {
             assert_eq!(rejected(&state), expected_rejection);
         }
 
+        crate::charge_basis_cache::read_credit_timeline(&state, 1, json!([])).unwrap();
         price(&state, false, false);
         let billed = |state: &SharedState| {
             read_rows(state,

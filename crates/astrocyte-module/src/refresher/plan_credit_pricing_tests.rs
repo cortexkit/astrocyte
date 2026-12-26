@@ -2,8 +2,8 @@
 //! with plan credit: only by credit billing rules that were read from the Model
 //! Catalog in the present period of trust.
 
-use astrocyte_core::{multiplier::PlanPriceSource, plan_credit::PlanCredit};
-use fusiform_protocol::{catalog_trust_path, PlanPricesRequest, PlanPricesResponse};
+use astrocyte_core::plan_credit::PlanCredit;
+use fusiform_protocol::catalog_trust_path;
 use serde_json::{json, Value};
 
 use super::*;
@@ -11,29 +11,6 @@ use crate::ops::{dispatch, OP_BASIS_CORRECT, OP_CHARGE_EXPLAIN, OP_EVENT_REPRICE
 use crate::state::{leased_test_state, WeakState};
 
 const CHARGE_NANOS: i64 = 3_000;
-
-struct Timeline(PlanPricesResponse);
-
-impl PlanPriceSource for Timeline {
-    fn plan_prices(&self, _: PlanPricesRequest) -> Result<PlanPricesResponse, CatalogCallError> {
-        Ok(self.0.clone())
-    }
-}
-
-/// Reads a catalog reply with these credit billing rules as the refresher does.
-pub(super) fn read_credit_timeline(
-    state: &SharedState,
-    rates_version: i64,
-    rules: Value,
-) -> Result<(), String> {
-    let mut reply: Value = serde_json::from_str(include_str!(
-        "../../../astrocyte-core/test-vectors/fusiform-charge-basis-v2/synthetic-at-transition.json"
-    ))
-    .unwrap();
-    reply["credit_billing"] = rules;
-    let reply = serde_json::from_value(reply).unwrap();
-    state.refresh_charge_basis(&Timeline(reply), rates_version)
-}
 
 fn rule(from_call: i64) -> Value {
     json!({

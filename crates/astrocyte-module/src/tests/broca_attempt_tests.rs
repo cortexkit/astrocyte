@@ -2523,6 +2523,7 @@ fn broca_plan_credit_bills_only_eligible_shares_and_keeps_hold_ownership() {
             ]),
         ]
     );
+    crate::charge_basis_cache::read_credit_timeline(&state, 1, json!([])).unwrap();
     price(&state, false, false);
     assert_eq!(count(&state, "plan_credit"), 3);
     assert_eq!(read_rows(&state,

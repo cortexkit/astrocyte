@@ -3,6 +3,7 @@
 
 use super::tests::{insert_account_event, insert_event_unqueued, ACCOUNT, PROVIDER};
 use super::*;
+use crate::charge_basis_cache::read_credit_timeline;
 use crate::refresher::tests::{LateCatalog, NEVER_STOP};
 use crate::state::test_state;
 use astrocyte_core::catalog_client::CatalogCallError;
@@ -107,7 +108,7 @@ impl Rig {
     /// The catalog's credit timeline has been read and holds no rule.
     fn with_state(state: SharedState, group_events: usize, tick_events: usize) -> Self {
         let rig = Self::with_saved_facts(state, group_events, tick_events);
-        plan_credit::read_credit_timeline(&rig.state, 1, serde_json::json!([])).unwrap();
+        read_credit_timeline(&rig.state, 1, serde_json::json!([])).unwrap();
         rig
     }
 

@@ -66,6 +66,33 @@ impl SharedState {
     }
 }
 
+/// A successful plan read with no credit rules is different from a catalog
+/// that hasn't answered yet. Exercise the normal cache and restart path.
+#[cfg(test)]
+pub(crate) fn read_credit_timeline(
+    state: &SharedState,
+    rates_version: i64,
+    rules: serde_json::Value,
+) -> Result<(), String> {
+    use astrocyte_core::catalog_client::CatalogCallError;
+    use fusiform_protocol::PlanPricesResponse;
+
+    struct Timeline(PlanPricesResponse);
+    impl PlanPriceSource for Timeline {
+        fn plan_prices(&self, _: PlanPricesRequest) -> Result<PlanPricesResponse, CatalogCallError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let mut reply: serde_json::Value = serde_json::from_str(include_str!(
+        "../../astrocyte-core/test-vectors/fusiform-charge-basis-v2/synthetic-at-transition.json"
+    ))
+    .unwrap();
+    reply["credit_billing"] = rules;
+    let reply = serde_json::from_value(reply).unwrap();
+    state.refresh_charge_basis(&Timeline(reply), rates_version)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::VecDeque, sync::Mutex};
