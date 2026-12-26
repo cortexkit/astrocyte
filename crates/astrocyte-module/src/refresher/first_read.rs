@@ -10,9 +10,9 @@
 
 use super::*;
 
-/// Facts per piece for producers. A full tick's page of 10,000 can take much
-/// longer than the two seconds a piece may last.
-const PRODUCER_PIECE_LIMIT: u32 = 2_000;
+/// Facts per piece for producers, and per pull of the fast lane. A full tick's
+/// page of 10,000 can take much longer than the two seconds a piece may last.
+pub(super) const PRODUCER_PIECE_LIMIT: u32 = 2_000;
 
 /// The turn after the last source and producer belongs to pricing.
 enum Turn<'a> {

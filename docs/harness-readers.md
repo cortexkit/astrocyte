@@ -196,7 +196,11 @@ most half of one core, and the fast lane and quota events keep their turn. Sourc
 with unread history take turns. A source whose drain failed waits for the next
 full tick. When nothing is unread, the loop only checks flags in memory. A piece is meant
 to last two seconds at most: OpenCode 1 reads 2,000 rows per page instead of
-10,000 while history is unread, and BROCA 2,000 facts per piece. Pricing takes
+10,000 while history is unread, and BROCA 2,000 facts per piece. The fast lane,
+described below, doesn't pull from BROCA while facts are unread: both read on from
+one cursor, so it would only take the rest between two pieces. Otherwise it pulls
+at most 2,000 facts. Test:
+`the_fast_lane_leaves_a_producers_backlog_to_the_catch_up`. Pricing takes
 turns with the sources while its last pass ended at a limit, one second at a time.
 
 OpenCode 1's `message` table has no index on its update times, so an ordinary page

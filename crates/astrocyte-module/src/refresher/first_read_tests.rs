@@ -375,6 +375,116 @@ fn a_producer_with_unread_facts_is_drained_between_ticks_in_smaller_pages() {
     );
 }
 
+/// Serves one ordered backlog to both lanes, at 1 ms a fact.
+struct Backlog {
+    facts: AtomicU64,
+    read: AtomicU64,
+    /// Whether the last pull ended below the newest fact.
+    behind: AtomicBool,
+    clock: Clock,
+    /// Every pull as `(lane, limit, start, facts)`.
+    pulls: Mutex<Vec<(&'static str, u32, u64, u64)>>,
+}
+
+impl Backlog {
+    fn serve(&self, lane: &'static str, limit: u32) -> Result<ExportPage, PullError> {
+        let start = self.clock.ms();
+        let all = self.facts.load(Ordering::SeqCst);
+        let read = self.read.load(Ordering::SeqCst);
+        let taken = (all - read).min(u64::from(limit));
+        self.read.store(read + taken, Ordering::SeqCst);
+        self.behind.store(read + taken < all, Ordering::SeqCst);
+        self.clock.advance(taken);
+        self.pulls.lock().unwrap().push((lane, limit, start, taken));
+        let at = |ordinal| SourceCursor {
+            lineage: "instance:1".into(),
+            ordinal: i64::try_from(ordinal).unwrap(),
+        };
+        Ok(ExportPage {
+            broca_facts: Vec::new(),
+            set_aside: Vec::new(),
+            cursor: at(read + taken),
+            high_water: at(all),
+            pending_known: 0,
+            pending_unknown: read + taken < all,
+        })
+    }
+}
+
+impl SourceClient for Backlog {
+    fn pull(&self, _: Option<SourceCursor>, limit: u32) -> Result<ExportPage, PullError> {
+        self.serve("full", limit)
+    }
+
+    fn pull_fast(&self, _: Option<SourceCursor>, limit: u32) -> Result<ExportPage, PullError> {
+        self.serve("fast", limit)
+    }
+
+    fn has_unread_history(&self) -> bool {
+        self.behind.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn the_fast_lane_leaves_a_producers_backlog_to_the_catch_up() {
+    let (state, clock, drains) = (Arc::new(test_state()), Clock::default(), Drains::default());
+    let producer = Arc::new(Backlog {
+        facts: AtomicU64::new(18_000),
+        read: AtomicU64::new(0),
+        behind: AtomicBool::new(false),
+        clock: clock.clone(),
+        pulls: Mutex::default(),
+    });
+    let other = Arc::new(Paged::new("gemini", 4, 500, &clock, &drains));
+    let added_at = Mutex::new(None);
+    run(
+        &state,
+        vec![Producer {
+            source_key: "broca".into(),
+            client: producer.clone(),
+        }],
+        harnesses(&[&other]),
+        &clock,
+        || {
+            let mut added_at = added_at.lock().unwrap();
+            if added_at.is_none() && producer.read.load(Ordering::SeqCst) == 18_000 {
+                // The backlog is read. Three new facts arrive.
+                producer.facts.fetch_add(3, Ordering::SeqCst);
+                *added_at = Some(clock.ms());
+            }
+            clock.ms() > 38 * SECOND
+        },
+    );
+    let added_at = added_at.lock().unwrap().expect("the backlog was read");
+    let pulls = producer.pulls.lock().unwrap().clone();
+    let backlog = pulls
+        .iter()
+        .filter(|(_, _, start, facts)| *start < added_at && *facts > 0);
+    assert_eq!(
+        backlog
+            .map(|(lane, limit, ..)| (*lane, *limit))
+            .collect::<Vec<_>>(),
+        [
+            ("full", broca_source::PAGE_LIMIT),
+            ("full", 2_000),
+            ("full", 2_000),
+            ("full", 2_000),
+            ("full", 2_000)
+        ],
+        "{pulls:?}"
+    );
+    assert!(
+        !other.has_unread_history(),
+        "the other source had its turns"
+    );
+    let (lane, limit, _, facts) = pulls
+        .iter()
+        .find(|pull| pull.2 >= added_at && pull.3 > 0)
+        .expect("the new facts were read");
+    assert_eq!((*lane, *limit, *facts), ("fast", 2_000, 3), "{pulls:?}");
+    assert_eq!(producer.read.load(Ordering::SeqCst), 18_003);
+}
+
 const ROWS: i64 = 9_000;
 const FIRST_MS: i64 = 1_790_000_000_000;
 

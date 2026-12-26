@@ -1052,11 +1052,17 @@ fn run_fast_lane(
         {
             continue;
         }
+        // Both lanes read on from one cursor, so a fast pull of a backlog can't
+        // reach a new fact sooner. It would only take the rest between two
+        // pieces from the other sources.
+        if producer.client.has_unread_history() {
+            continue;
+        }
         if let Err(error) = drain_once_in_lane(
             state,
             producer.client.as_ref(),
             &producer.source_key,
-            broca_source::PAGE_LIMIT,
+            first_read::PRODUCER_PIECE_LIMIT,
             at,
             harness_drain::DrainMode::Fast,
         ) {
