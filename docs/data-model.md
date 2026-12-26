@@ -1707,6 +1707,12 @@ not recorded. Recording the event then queues its run and its hour. A row for an
 event that is already recorded stays refused, since nothing would queue them. Test:
 `migration_110_accepts_an_identity_after_the_link_until_its_event_is_recorded`.
 
+The new column `budget_hold.lapsed_nanos` is zero for every hold saved before. It keeps
+the estimates of grants whose hold had expired unused when their request was asked
+again. They reserve nothing, but the price of a call that is reported late comes off
+them before it comes off what the fresh hold reserves. Test:
+`migration_110_keeps_earlier_holds_with_nothing_lapsed`.
+
 The new column `step_detail.message_entries` is empty for every call recorded
 before. A start that reads the user's own transcripts again adds the row for a
 response that needs one. A response recorded from a folder that thalamus-harness

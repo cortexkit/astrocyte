@@ -2229,6 +2229,16 @@ zero:
 - After `budget.release`, if no usage was recorded for the hold, asking again with
   the same `request_id` is checked fresh, with the sign-in and estimate it names
   then. An `allow` places a new hold with a new `hold_id`.
+- The same holds once the hold has expired (30 minutes after its last grant), if no
+  usage was matched to it: other spending can have used its room since. A step that is
+  asked again is checked and granted under the hold of its run, whose `hold_id` stays;
+  what the step had reserved before isn't added again. If the answer isn't an `allow`
+  with a hold, the expired hold stays known, so that a late report still finds its
+  agent and project. The price of such a report counts, but doesn't use up what the
+  fresh hold reserves. A hold with matched usage is returned as it is, also after it
+  has expired. Tests: `budget_verdict_judges_a_request_afresh_after_its_hold_expired`,
+  `budget_verdict_judges_a_step_afresh_after_its_hold_expired`,
+  `budget_verdict_a_late_call_of_an_expired_hold_leaves_the_fresh_one_alone`.
 - Otherwise, asking again with the same `request_id` returns the same hold or open
   card. Once a hold or an active card exists, adding an estimate is refused
   `malformed` with `detail.field` `est_cost_nanos`, also after a restart. After a
@@ -2250,7 +2260,7 @@ zero:
   `media_key_named_after_the_first_question_is_held_to_its_limits`,
   `media_key_named_after_the_approval_is_held_to_its_limits`,
   `media_only_a_run_that_names_another_key_keeps_its_hold`.
-- A repeat of a granted extension returns the existing hold with its current
+- A repeat of a granted extension returns the open hold with its current
   expiry and adds nothing. An extension that first carried an estimate can't
   drop it on a repeat of a grant or an active card. The refusal is `malformed`
   with `detail.field` `est_cost_nanos`. For a placement, an ordinary spender
@@ -2303,7 +2313,7 @@ about again: `ask` or `pending` with a new `card_id`, whose card names it and as
 for the device check. A limit that refuses, `totals_unsynced` under `stop`, and
 totals that don't cover the current period yet return `refuse` without a hold.
 The card then stays approved, and the same request ID is allowed once there is
-room. A hold that was already granted is replayed without a check. Tests:
+room. An open hold that was already granted is replayed without a check. Tests:
 `media_rules_an_allowance_used_up_after_the_approval_is_asked_about`,
 `media_rules_an_approval_passes_only_the_allowance_that_its_card_named`.
 If approvals are unavailable when a new card is needed, the operation returns `unavailable` without placing a hold or filing a
@@ -2311,7 +2321,8 @@ card; the spender must not proceed without a verdict. Budget examples are in
 `crates/astrocyte-module/test-vectors/budget-media-v1.1/`.
 
 A granted placement or extension replays the same hold and its current expiry
-and adds nothing, even if the limit has since been removed. A refusal or an
+and adds nothing, even if the limit has since been removed. Once the hold has expired
+without matched usage, the request is [checked again](#requests-without-an-estimate). A refusal or an
 allow without a hold is checked again on retry. A pending retry on the same
 challenge uses the same card. A card denial, dismissal or timeout refuses that
 challenge without a new card until the limit value, mode or period changes; a

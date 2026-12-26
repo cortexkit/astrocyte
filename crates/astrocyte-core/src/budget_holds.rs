@@ -87,6 +87,19 @@ pub struct Hold {
     request_terms: BTreeMap<String, RequestTerms>,
     allowance_grants: BTreeMap<String, HeldAllowanceGrant>,
     allowance_epoch: Option<i64>,
+    /// Estimates of grants that ended unused and were asked for again. Nothing is
+    /// reserved for them. But the call of such a grant can still be reported, and its
+    /// price must not use up what the later grants reserve.
+    lapsed_nanos: i64,
+}
+
+/// What an expired hold had granted to one request, taken out by
+/// [`HoldIndex::take_lapsed`].
+#[derive(Debug)]
+pub struct Lapsed {
+    request_id: String,
+    /// The hold as it was.
+    hold: Hold,
 }
 
 impl Hold {
@@ -169,7 +182,8 @@ impl Hold {
 
     /// What the hold reserves with another grant of `increment_nanos`: the estimates
     /// of the grants whose calls have no price yet, and never more than all
-    /// estimates less what was priced.
+    /// estimates less what was priced. An estimate that lapsed counts only in the
+    /// second part, for a call that is reported late.
     ///
     /// Without the first part, an estimate that was too high would stay reserved
     /// until the run ends: the one for a whole task with which routing places a
@@ -180,7 +194,8 @@ impl Hold {
         increment_nanos: i128,
     ) -> Result<i128, String> {
         let settled_before = self.settled_before_ms(matched);
-        let (mut all, mut open) = (increment_nanos, increment_nanos);
+        let mut all = checked_add(increment_nanos, i128::from(self.lapsed_nanos))?;
+        let mut open = increment_nanos;
         for increment in self.increments.values() {
             let estimate = i128::from(increment.estimated_nanos);
             all = checked_add(all, estimate)?;
@@ -366,6 +381,61 @@ impl HoldIndex {
         }
     }
 
+    /// Take the grant of `request_id` out of its hold if that has expired, so that the
+    /// same question can be judged again. Pass the result to [`Self::settle_lapsed`]
+    /// after the verdict.
+    pub fn take_lapsed(&mut self, request_id: &str, now: i64) -> Option<Lapsed> {
+        let hold = self.by_increment(request_id)?;
+        if hold.is_open(now) {
+            return None;
+        }
+        let lapsed = Lapsed {
+            request_id: request_id.to_owned(),
+            hold: hold.clone(),
+        };
+        if lapsed.hold.request_id == request_id {
+            self.remove(request_id);
+        } else {
+            self.by_increment.remove(request_id);
+            let hold = self
+                .holds
+                .get_mut(&lapsed.hold.request_id)
+                .expect("indexed hold exists");
+            if let Some(grant) = hold.increments.remove(request_id) {
+                hold.lapsed_nanos = hold.lapsed_nanos.saturating_add(grant.estimated_nanos);
+            }
+            hold.request_terms.remove(request_id);
+            hold.allowance_grants.remove(request_id);
+        }
+        Some(lapsed)
+    }
+
+    /// If the request was granted again, its new hold remembers what lapsed. If not,
+    /// the expired hold comes back, because a late report still takes the agent and
+    /// the project of its call from it. Returns the placement request of a new grant.
+    pub fn settle_lapsed(&mut self, lapsed: Lapsed) -> Option<String> {
+        let Lapsed { request_id, hold } = lapsed;
+        if let Some(placement) = self.by_increment.get(&request_id) {
+            if hold.request_id == request_id {
+                let granted = self.holds.get_mut(placement).expect("indexed hold exists");
+                granted.lapsed_nanos = hold
+                    .increments
+                    .values()
+                    .map(|grant| grant.estimated_nanos)
+                    .fold(hold.lapsed_nanos, i64::saturating_add);
+            }
+            return Some(placement.clone());
+        }
+        let placement = hold.request_id.clone();
+        self.by_hold_id
+            .insert(hold.hold_id.clone(), placement.clone());
+        for id in hold.increments.keys() {
+            self.by_increment.insert(id.clone(), placement.clone());
+        }
+        self.holds.insert(placement, hold);
+        None
+    }
+
     pub fn place(
         &mut self,
         hold_id: String,
@@ -393,6 +463,7 @@ impl HoldIndex {
                 request_terms: BTreeMap::new(),
                 allowance_grants: BTreeMap::new(),
                 allowance_epoch: None,
+                lapsed_nanos: 0,
                 request_id,
                 hold_id,
                 owner,

@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use astrocyte_core::budget_holds::{
     store::{BudgetCard, CardContext},
-    AllowanceGrant, Hold, HoldOwner, Increment, RequestTerms, ReservationAmounts, ReservedSpend,
+    AllowanceGrant, Hold, HoldOwner, Increment, Lapsed, RequestTerms, ReservationAmounts,
+    ReservedSpend,
 };
 use astrocyte_core::budget_totals::{BudgetTotals, Scope};
 use astrocyte_core::verdict::project_spend;
@@ -132,75 +133,14 @@ impl SharedState {
         if request.hold_id.is_none() && !published.matched.contains_key(&request.request_id) {
             published.ledger.holds.forget_released(&request.request_id);
         }
-        if let Some(hold) = published.ledger.holds.by_increment(&request.request_id) {
-            let estimate = hold.original_estimate(&request.request_id);
-            if request.hold_id.is_some() || hold.request_id() != request.request_id {
-                check_step_estimate(estimate, request.estimate)?;
-            }
-            if let Some(field) = media::differing_terms(
-                hold.terms(&request.request_id),
-                terms.as_ref(),
-                estimate,
-                request.estimate,
-            ) {
-                return Err(malformed(field));
-            }
-            let placement = hold.request_id() == request.request_id;
-            let named = request
-                .credential_id
-                .take_if(|id| !hold.sign_ins().contains(id.as_str()));
-            if let (Kind::Media, true, Some(credential_id)) = (request.kind, placement, named) {
-                return published
-                    .name_media_sign_in(settings, request, credential_id, spender_module, now)
-                    .map(VerdictReply::new)
-                    .map_err(internal);
-            }
-            return Ok(VerdictReply::new(granted(hold)));
-        }
-        if let Some(card) = published.ledger.active_card(&request.request_id) {
-            media::saved_card_media(card).map_err(|error| internal(error.into()))?;
-            let estimate = card.estimate().and_then(|nanos| u64::try_from(nanos).ok());
-            if request.hold_id.is_some() || card.hold_id.is_some() {
-                check_step_estimate(estimate, request.estimate)?;
-            }
-            if let Some(field) = media::differing_terms(
-                card.media_context.as_ref().map(|context| &context.terms),
-                terms.as_ref(),
-                estimate,
-                request.estimate,
-            ) {
-                return Err(malformed(field));
+        let lapsed = published.take_lapsed(&mut request, now);
+        let reply = published.answer(settings, request, terms, spender_module, now);
+        if let Some(lapsed) = lapsed {
+            if let Some(placement) = published.ledger.holds.settle_lapsed(lapsed) {
+                published.ledger.stage_hold(&placement, now);
             }
         }
-        if let Some(maximum) = terms.as_ref().and_then(|terms| terms.max_cost_nanos) {
-            request.estimate = Some(maximum);
-        }
-        let verdict = match terms {
-            Some(terms) if terms.alfonso_kind().is_some() => {
-                published.media_verdict(settings, request, terms, spender_module, now)
-            }
-            terms => published
-                .verdict(settings, request, terms, spender_module, now)
-                .map_err(internal),
-        }?;
-        let card_id = match &verdict {
-            Verdict::Pending { card_id, .. }
-            | Verdict::Ask { card_id, .. }
-            | Verdict::Declined { card_id, .. } => card_id,
-            _ => return Ok(VerdictReply::new(verdict)),
-        };
-        let approval = published
-            .ledger
-            .cards()
-            .get(card_id)
-            .and_then(|card| card.elicitation_id.as_deref())
-            .filter(|id| is_wire_id(id));
-        let reply = VerdictReply::new(verdict);
-        if let Some(id) = approval {
-            Ok(reply.with_approval(ApprovalCard::new(id)))
-        } else {
-            Ok(reply)
-        }
+        reply
     }
 
     pub(crate) fn budget_release(&self, hold_id: &str, now: i64) -> bool {
@@ -229,6 +169,103 @@ fn check_step_estimate(stored: Option<u64>, retry: Option<u64>) -> Result<(), (S
 }
 
 impl Published {
+    /// A hold ends by itself after half an hour without a grant. It reserves nothing
+    /// then, and other spending can have used its room. So if no call was matched to
+    /// it, its question is a new one. A hold with a call was spent on, and its spender
+    /// only asks for it again.
+    fn take_lapsed(&mut self, request: &mut Ask, now: i64) -> Option<Lapsed> {
+        let holds = &mut self.ledger.holds;
+        let hold = holds.by_increment(&request.request_id)?;
+        if self.matched.contains_key(hold.request_id()) {
+            return None;
+        }
+        // A step that has lost its hold's ID still belongs to that hold.
+        let step_of = (hold.request_id() != request.request_id).then(|| hold.hold_id().to_owned());
+        let lapsed = holds.take_lapsed(&request.request_id, now)?;
+        request.hold_id = request.hold_id.take().or(step_of);
+        Some(lapsed)
+    }
+
+    /// Answer a decoded question from its open hold or card, or judge it.
+    fn answer(
+        &mut self,
+        settings: &SpendLimits,
+        mut request: Ask,
+        terms: Option<RequestTerms>,
+        spender_module: &str,
+        now: i64,
+    ) -> Result<VerdictReply, (String, String)> {
+        if let Some(hold) = self.ledger.holds.by_increment(&request.request_id) {
+            let estimate = hold.original_estimate(&request.request_id);
+            if request.hold_id.is_some() || hold.request_id() != request.request_id {
+                check_step_estimate(estimate, request.estimate)?;
+            }
+            if let Some(field) = media::differing_terms(
+                hold.terms(&request.request_id),
+                terms.as_ref(),
+                estimate,
+                request.estimate,
+            ) {
+                return Err(malformed(field));
+            }
+            let placement = hold.request_id() == request.request_id;
+            let named = request
+                .credential_id
+                .take_if(|id| !hold.sign_ins().contains(id.as_str()));
+            if let (Kind::Media, true, Some(credential_id)) = (request.kind, placement, named) {
+                return self
+                    .name_media_sign_in(settings, request, credential_id, spender_module, now)
+                    .map(VerdictReply::new)
+                    .map_err(internal);
+            }
+            return Ok(VerdictReply::new(granted(hold)));
+        }
+        if let Some(card) = self.ledger.active_card(&request.request_id) {
+            media::saved_card_media(card).map_err(|error| internal(error.into()))?;
+            let estimate = card.estimate().and_then(|nanos| u64::try_from(nanos).ok());
+            if request.hold_id.is_some() || card.hold_id.is_some() {
+                check_step_estimate(estimate, request.estimate)?;
+            }
+            if let Some(field) = media::differing_terms(
+                card.media_context.as_ref().map(|context| &context.terms),
+                terms.as_ref(),
+                estimate,
+                request.estimate,
+            ) {
+                return Err(malformed(field));
+            }
+        }
+        if let Some(maximum) = terms.as_ref().and_then(|terms| terms.max_cost_nanos) {
+            request.estimate = Some(maximum);
+        }
+        let verdict = match terms {
+            Some(terms) if terms.alfonso_kind().is_some() => {
+                self.media_verdict(settings, request, terms, spender_module, now)
+            }
+            terms => self
+                .verdict(settings, request, terms, spender_module, now)
+                .map_err(internal),
+        }?;
+        let card_id = match &verdict {
+            Verdict::Pending { card_id, .. }
+            | Verdict::Ask { card_id, .. }
+            | Verdict::Declined { card_id, .. } => card_id,
+            _ => return Ok(VerdictReply::new(verdict)),
+        };
+        let approval = self
+            .ledger
+            .cards()
+            .get(card_id)
+            .and_then(|card| card.elicitation_id.as_deref())
+            .filter(|id| is_wire_id(id));
+        let reply = VerdictReply::new(verdict);
+        if let Some(id) = approval {
+            Ok(reply.with_approval(ApprovalCard::new(id)))
+        } else {
+            Ok(reply)
+        }
+    }
+
     fn verdict(
         &mut self,
         settings: &SpendLimits,

@@ -14,6 +14,9 @@ struct ModelHold {
     idle_deadline: i64,
     release_deadline: Option<i64>,
     report: Option<Report>,
+    // Estimates of an expired hold that was asked for again. They only cover the price
+    // of a call that belongs to it.
+    lapsed: i64,
 }
 
 impl ModelHold {
@@ -22,13 +25,36 @@ impl ModelHold {
             .min(self.release_deadline.unwrap_or(i64::MAX))
     }
 
+    fn estimates(&self) -> i64 {
+        let estimates = self.grants.iter().filter_map(|(_, estimate)| *estimate);
+        estimates.sum()
+    }
+
     fn reservation(&self) -> i64 {
-        let total: i64 = self
-            .grants
-            .iter()
-            .filter_map(|(_, estimate)| *estimate)
-            .sum();
-        (total - self.priced().unwrap_or_default()).max(0)
+        let total = self.estimates();
+        (self.lapsed + total - self.priced().unwrap_or_default()).clamp(0, total)
+    }
+
+    /// Without a reported call, a repeat after the hold's end is a new question. So is
+    /// that of a placement that was given back.
+    fn repeated(&mut self, grant: usize, now: i64) -> bool {
+        let given_back = grant == 0 && self.release_deadline.is_some();
+        if self.report.is_some() || (now < self.deadline() && !given_back) {
+            return false;
+        }
+        if grant == 0 {
+            self.lapsed = if given_back {
+                0
+            } else {
+                self.lapsed + self.estimates()
+            };
+            self.grants.truncate(1);
+        } else {
+            self.lapsed += self.grants[grant].1.unwrap_or_default();
+        }
+        self.release_deadline = None;
+        self.idle_deadline = now + IDLE;
+        true
     }
 
     fn priced(&self) -> Option<i64> {
@@ -104,6 +130,7 @@ fn budget_unpriced_extension_random_sequences_follow_the_hold_model() {
                 idle_deadline: now + IDLE,
                 release_deadline: None,
                 report: None,
+                lapsed: 0,
             };
             run.assert_reply(&reply);
             model.push(run);
@@ -131,7 +158,12 @@ fn budget_unpriced_extension_random_sequences_follow_the_hold_model() {
                     } else {
                         step(id, &run.id, *estimate)
                     };
-                    run.assert_reply(&verdict(&state, params, now));
+                    let reply = verdict(&state, params, now);
+                    if run.repeated(index, now) && index == 0 {
+                        assert_ne!(hold(&reply), run.id);
+                        run.id = hold(&reply).to_owned();
+                    }
+                    run.assert_reply(&reply);
                 }
                 4 => {
                     let released = dispatch_with_clock(

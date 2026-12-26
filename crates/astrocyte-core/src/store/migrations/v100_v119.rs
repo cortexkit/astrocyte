@@ -546,4 +546,9 @@ CREATE TABLE media_entry_held (
 -- before it was applied to the calls and list values that were already there.
 -- The first pass over the rate timelines does that (rate_era/first_prices.rs).
 ALTER TABLE rate_cache_state ADD COLUMN first_prices_applied INTEGER NOT NULL DEFAULT 0;
+
+-- Estimates of grants whose hold had expired unused when their request was asked
+-- again. SQLite keeps the default of an added column outside the rows, so no row is
+-- read or written.
+ALTER TABLE budget_hold ADD COLUMN lapsed_nanos INTEGER NOT NULL DEFAULT 0;
 "#;

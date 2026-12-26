@@ -492,6 +492,142 @@ fn budget_verdict_returns_a_released_hold_that_was_spent_on() {
     assert_eq!(hold(&repeated), hold(&placed));
 }
 
+const HOLD_TIME: i64 = 30 * 60_000;
+
+/// Report a call under `request`, priced at `dollars` or without a price.
+fn report_call(state: &SharedState, request: &str, at: i64, dollars: Option<i64>, now: i64) {
+    let event = dispatch(state, OP_EVENT_INGEST, json!({
+        "producer":"fixture", "producer_ref":format!("{request}-{at}"),
+        "budget_request_id":request, "occurred_at_ms":at, "charge_basis":"metered_api",
+        "measurements":[{"role":"input","unit":"token","kind":"billed","source":"fixture","quantity_units":1,"quantity_exponent":0}]
+    })).unwrap();
+    if let Some(dollars) = dollars {
+        price_amount(
+            state,
+            event["event_id"].as_str().unwrap(),
+            dollars * 1_000_000_000,
+        );
+    }
+    state.reconcile_budget_at(now, zone("UTC"));
+}
+
+/// Dollars priced, held and estimated today.
+fn spent_today(state: &SharedState, now: i64) -> [u64; 3] {
+    let status = dispatch_with_clock(state, "spend.limits.status", json!({}), || now).unwrap();
+    ["priced_nanos", "held_nanos", "estimated_nanos"]
+        .map(|member| status["overall"]["day"][member].as_u64().unwrap() / 1_000_000_000)
+}
+
+/// A computer can sleep in the middle of a run. Its question comes again when the hold
+/// is over and others have used the room.
+#[test]
+fn budget_verdict_judges_a_request_afresh_after_its_hold_expired() {
+    let state = test_state();
+    limits(&state, json!({"overall": {"day_usd": 10}}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let ended = NOW + HOLD_TIME;
+    let mut run = request("run", 7);
+    run["agent_id"] = json!("example-agent");
+    let first = verdict(&state, run.clone(), NOW);
+    assert_eq!(verdict(&state, run.clone(), ended - 1), first);
+    hold(&verdict(&state, request("other", 5), ended));
+
+    let refused = verdict(&state, run.clone(), ended);
+    assert_eq!(refused["decision"], "refuse", "{refused}");
+    assert_eq!(refused["limit"]["spent_nanos"], 5_000_000_000_u64);
+    // A late report still finds whom the refused request was for.
+    state.with_budget_ledger(|ledger, _, _| {
+        let expired = ledger.holds.by_request("run").unwrap();
+        assert_eq!(expired.hold_id(), hold(&first));
+        assert_eq!(expired.owner().agent_id.as_deref(), Some("example-agent"));
+    });
+
+    limits(&state, json!({"overall": {"day_usd": 12}}));
+    let second = verdict(&state, run.clone(), ended);
+    assert_ne!(hold(&second), hold(&first));
+    assert_eq!(second["hold_expires_at_ms"], ended + HOLD_TIME);
+    assert_eq!(spent_today(&state, ended), [0, 12, 0]);
+    assert_eq!(verdict(&state, run, ended + 1), second);
+}
+
+/// The call of the expired hold can be reported after the fresh hold. Its price must
+/// not use up what the fresh one reserves, and nothing may be reserved twice.
+#[test]
+fn budget_verdict_a_late_call_of_an_expired_hold_leaves_the_fresh_one_alone() {
+    // A run asks once, and a later step asks under the hold of its run.
+    for step in [false, true] {
+        let state = test_state();
+        limits(&state, json!({"overall": {"day_usd": 50}}));
+        state.reconcile_budget_at(NOW, zone("UTC"));
+        let mut question = request("run", 7);
+        if step {
+            let placed = verdict(&state, request("run", 0), NOW);
+            question = extension("run:step-1", 7, hold(&placed));
+        }
+        let first = verdict(&state, question.clone(), NOW);
+        let ended = NOW + HOLD_TIME;
+        let second = verdict(&state, question.clone(), ended);
+        assert_eq!(second["hold_expires_at_ms"], ended + HOLD_TIME, "{step}");
+        assert_eq!(hold(&first) == hold(&second), step);
+        assert_eq!(spent_today(&state, ended), [0, 7, 0], "{step}");
+
+        report_call(&state, "run", NOW + 60_000, Some(3), ended + 1);
+        assert_eq!(spent_today(&state, ended + 1), [3, 7, 0], "{step}");
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        assert_eq!(
+            spent_today(&state, ended + 1),
+            [3, 7, 0],
+            "{step}: after a restart"
+        );
+
+        // The fresh hold settles with its own call.
+        report_call(&state, "run", ended + 60_000, Some(6), ended + 60_001);
+        assert_eq!(spent_today(&state, ended + 60_001), [9, 0, 0], "{step}");
+        // Now that calls are matched, a repeat gets the hold back, also when it is over.
+        assert_eq!(verdict(&state, question, ended + 2 * HOLD_TIME), second);
+    }
+}
+
+/// A late call without a price counts with one estimate, not with that of each hold.
+#[test]
+fn budget_verdict_a_late_call_without_a_price_counts_one_estimate() {
+    let state = test_state();
+    limits(&state, json!({"overall": {"day_usd": 50}}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let ended = NOW + HOLD_TIME;
+    for at in [NOW, ended] {
+        hold(&verdict(&state, request("run", 7), at));
+    }
+    report_call(&state, "run", NOW + 60_000, None, ended + 1);
+    assert_eq!(spent_today(&state, ended + 1), [0, 7, 0]);
+    assert_eq!(spent_today(&state, ended + HOLD_TIME), [0, 0, 7]);
+}
+
+/// A step is judged like a placement. If it is refused, its hold stays as it was.
+#[test]
+fn budget_verdict_judges_a_step_afresh_after_its_hold_expired() {
+    let state = test_state();
+    limits(&state, json!({"overall": {"day_usd": 10}}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let run = verdict(&state, request("run", 1), NOW);
+    let step = extension("run:step-1", 4, hold(&run));
+    verdict(&state, step.clone(), NOW);
+    let ended = NOW + HOLD_TIME;
+    hold(&verdict(&state, request("other", 8), ended));
+    for _ in 0..2 {
+        let refused = verdict(&state, step.clone(), ended);
+        assert_eq!(refused["decision"], "refuse", "{refused}");
+        assert_eq!(refused["limit"]["spent_nanos"], 8_000_000_000_u64);
+    }
+    limits(&state, json!({"overall": {"day_usd": 13}}));
+    let mut without_id = step;
+    without_id.as_object_mut().unwrap().remove("hold_id");
+    let granted = verdict(&state, without_id, ended);
+    assert_eq!(hold(&granted), hold(&run));
+    assert_eq!(spent_today(&state, ended), [0, 13, 0]);
+}
+
 #[test]
 fn budget_verdict_overflow_or_out_of_wire_range_names_the_first_set_limit() {
     use cortexkit_role_budget::MAX_NANOS;

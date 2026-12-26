@@ -42,18 +42,19 @@ fn decode<T: DeserializeOwned>(
 
 /// Save one hold and its grants in the caller's write transaction.
 pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
-    // An earlier hold of this request was given back unspent. Its grants go with
-    // it, so that a restart doesn't add them to this one's.
+    // An earlier hold of this request was given back unspent, or had expired when the
+    // request was asked again. Its grants go with it, so that a restart doesn't add
+    // them to this one's.
     tx.execute(
         "DELETE FROM budget_hold WHERE request_id=?1 AND hold_id<>?2",
         params![hold.request_id, hold.hold_id],
     )?;
     tx.execute(
         "INSERT INTO budget_hold(request_id,hold_id,agent_id,project_id,credential_id,
-              placed_at_ms,last_granted_at_ms,released_at_ms,allowance_epoch) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+              placed_at_ms,last_granted_at_ms,released_at_ms,allowance_epoch,lapsed_nanos) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
          ON CONFLICT(request_id) DO UPDATE SET last_granted_at_ms=excluded.last_granted_at_ms,
               released_at_ms=excluded.released_at_ms, credential_id=excluded.credential_id,
-              allowance_epoch=excluded.allowance_epoch",
+              allowance_epoch=excluded.allowance_epoch, lapsed_nanos=excluded.lapsed_nanos",
         params![
             hold.request_id,
             hold.hold_id,
@@ -64,15 +65,19 @@ pub fn save_hold(tx: &Transaction<'_>, hold: &Hold) -> rusqlite::Result<()> {
             hold.last_granted_at_ms,
             hold.released_at_ms,
             hold.allowance_epoch,
+            hold.lapsed_nanos,
         ],
     )?;
-    // A saved grant changes only when its sign-in was named later.
+    // A saved grant changes only when its sign-in was named later, or when its hold
+    // had expired and it was granted again.
     let mut statement = tx.prepare_cached(
         "INSERT INTO budget_increment(request_id,hold_request_id,estimated_nanos,credential_id,granted_at_ms,request_terms,allowance_grant)
          VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(request_id) DO UPDATE SET
               estimated_nanos=excluded.estimated_nanos,credential_id=excluded.credential_id,
+              granted_at_ms=excluded.granted_at_ms,request_terms=excluded.request_terms,
               allowance_grant=excluded.allowance_grant
-         WHERE credential_id IS NOT excluded.credential_id",
+         WHERE credential_id IS NOT excluded.credential_id
+            OR granted_at_ms<>excluded.granted_at_ms",
     )?;
     for increment in hold.increments.values() {
         statement.execute(params![
@@ -93,7 +98,7 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
     let mut index = HoldIndex::default();
     let mut holds = tx.prepare(
         "SELECT request_id,hold_id,agent_id,project_id,credential_id,placed_at_ms,
-                last_granted_at_ms,released_at_ms,allowance_epoch FROM budget_hold",
+                last_granted_at_ms,released_at_ms,allowance_epoch,lapsed_nanos FROM budget_hold",
     )?;
     let mut rows = holds.query([])?;
     while let Some(row) = rows.next()? {
@@ -113,6 +118,7 @@ pub fn load_holds(tx: &Connection) -> rusqlite::Result<HoldIndex> {
             request_terms: Default::default(),
             allowance_grants: Default::default(),
             allowance_epoch: row.get(8)?,
+            lapsed_nanos: row.get(9)?,
         };
         index
             .by_hold_id

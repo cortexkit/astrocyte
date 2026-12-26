@@ -326,3 +326,32 @@ fn migration_110_leaves_step_details_as_they_were() {
         })
         .unwrap();
 }
+
+#[test]
+fn migration_110_keeps_earlier_holds_with_nothing_lapsed() {
+    let (_directory, store) = migration_store();
+    let (before, _) = migration_parts(110);
+    store.migrate("astrocyte", before).unwrap();
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO budget_hold(request_id,hold_id,placed_at_ms,last_granted_at_ms)
+                   VALUES('run','hold',1,1);
+                 INSERT INTO budget_increment(request_id,hold_request_id,estimated_nanos,granted_at_ms)
+                   VALUES('run','run',7,1);",
+            )
+        })
+        .unwrap();
+    store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap();
+    store
+        .with_conn(|conn| {
+            let lapsed: i64 =
+                conn.query_row("SELECT lapsed_nanos FROM budget_hold", [], |row| row.get(0))?;
+            assert_eq!(lapsed, 0);
+            let holds = crate::budget_holds::store::load_holds(conn)?;
+            let reserved = holds.by_request("run").unwrap().reservation(Default::default());
+            assert_eq!(reserved, Ok(7));
+            Ok(())
+        })
+        .unwrap();
+}
