@@ -802,3 +802,33 @@ BEGIN
     );
 END;
 "#;
+
+pub(in crate::store) const V116: &str = r#"
+-- Credit evidence for one physical attempt that spent purchased plan credit or
+-- extra usage. Only an attempt carrying at least one marker has a row, and
+-- nothing historical is backfilled. Like other ledger evidence the row is
+-- immutable and may not be replaced through INSERT OR REPLACE.
+CREATE TABLE plan_credit (
+    event_key INTEGER PRIMARY KEY REFERENCES usage_event(event_key),
+    paid_credits INTEGER NOT NULL CHECK(paid_credits IN (0,1)),
+    provider_paid_credits INTEGER CHECK(provider_paid_credits IS NULL OR provider_paid_credits IN (0,1)),
+    CHECK(paid_credits=1 OR provider_paid_credits IS NOT NULL)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER plan_credit_no_update BEFORE UPDATE ON plan_credit BEGIN
+    SELECT RAISE(ABORT, 'plan_credit is immutable');
+END;
+CREATE TRIGGER plan_credit_no_delete BEFORE DELETE ON plan_credit BEGIN
+    SELECT RAISE(ABORT, 'plan_credit is immutable');
+END;
+CREATE TRIGGER plan_credit_no_replace BEFORE INSERT ON plan_credit
+WHEN EXISTS (SELECT 1 FROM plan_credit WHERE event_key=NEW.event_key) BEGIN
+    SELECT RAISE(ABORT, 'plan_credit is immutable');
+END;
+
+-- Optional credit marks on a mirrored payer row, NULL on every row mirrored
+-- before this migration and whenever the source row did not state them.
+ALTER TABLE thalamus_payer_record ADD COLUMN paid_credits INTEGER
+    CHECK(paid_credits IS NULL OR paid_credits=1);
+ALTER TABLE thalamus_payer_record ADD COLUMN provider_paid_credits INTEGER
+    CHECK(provider_paid_credits IS NULL OR provider_paid_credits IN (0,1));
+"#;

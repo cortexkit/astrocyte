@@ -239,3 +239,61 @@ fn charge_basis_reads_the_paying_logins_vault_plan_not_a_hand_plan() {
     );
     assert_eq!(rows, [decided.clone(), decided]);
 }
+
+#[test]
+fn plan_credit_decision_helper_reads_credential_method_and_bypasses_inputs() {
+    use crate::plan_credit::PlanCredit;
+    let conn = crate::test_support::conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    for (provider, credential, method) in [
+        ("openai", "chatgpt:openai:seat", "chatgpt"),
+        ("anthropic", "oauth:anthropic:seat", "oauth"),
+    ] {
+        let mut event: crate::ingest::EventRecordRequest =
+            serde_json::from_value(serde_json::json!({
+                "producer": "broca", "producer_ref": "helper-call", "provider": provider,
+                "auth_selection": "gateway:ignored",
+                "charge_basis": "subscription_included", "occurred_at_ms": TRANSITION,
+            }))
+            .unwrap();
+        event.resolved_credential = Some(credential.to_string());
+        for (paid, provider_paid, expected) in [
+            (true, None, ChargeBasis::MeteredApi),
+            (true, Some(false), ChargeBasis::SubscriptionIncluded),
+            (false, Some(true), ChargeBasis::MeteredApi),
+            (false, Some(false), ChargeBasis::SubscriptionIncluded),
+        ] {
+            let mark = PlanCredit::new(paid, provider_paid).unwrap();
+            event.plan_credit = Some(mark);
+            let decision = plan_credit_decision(&event, mark).unwrap();
+            assert_eq!(decision.basis, expected);
+            assert_eq!(decision.method, method);
+            assert_eq!(decision.source, "producer");
+            assert_eq!(decision.deferral, None);
+
+            // Whereas decide_event with DecisionInputs keeps its existing
+            // deferral / vault behavior for unmarked calls.
+            event.plan_credit = None;
+            let via_inputs = decide_event(
+                &tx,
+                &event,
+                DecisionInputs {
+                    method,
+                    vault: Some(VaultBasis {
+                        basis: ChargeBasis::Unknown,
+                        source: None,
+                    }),
+                    facts: None,
+                    deferral: Some(Deferral {
+                        cause: DeferralCause::Withdrawn,
+                        catalog_judges: true,
+                    }),
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(via_inputs.deferral.is_some());
+            assert_eq!(via_inputs.method, method);
+        }
+    }
+}

@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::canon::{canonical_hash, jcs_serialize, CanonError};
-use crate::charge_basis::{decide_event, record_decision_in_tx, DecisionInputs};
+use crate::charge_basis::{
+    decide_event, plan_credit_decision, record_decision_in_tx, DecisionInputs,
+};
 use crate::fact::{event_id, ChargeBasis};
-use crate::plan_credit::PlanCredit;
+use crate::plan_credit::{self, PlanCredit};
 use crate::project_root;
 
 mod budget_stamp;
@@ -394,6 +396,7 @@ struct EventPayload {
     account_ref: Option<String>,
     auth_selection: Option<String>,
     resolved_credential: Option<String>,
+    plan_credit: Option<PlanCredit>,
     /// The basis the producer sent, or `None` when a correction replaced it
     /// before anything else kept it. See [`producer_basis`].
     charge_basis: Option<ChargeBasis>,
@@ -420,7 +423,9 @@ impl EventPayload {
     /// after the column existed reads back NULL again and still matches. The
     /// stored row is never updated to the incoming value: the ledger is
     /// append-only. A stored value against a different incoming value
-    /// (including an absent one) is still a contradiction.
+    /// (including an absent one) is still a contradiction. Credit evidence is
+    /// compared exactly (both flags, and presence against absence) after
+    /// dropping marks for ineligible provider and credential pairs.
     ///
     /// When a correction left no record of the producer's charge basis, that
     /// field is not compared. Every other field must still match.
@@ -478,6 +483,7 @@ impl EventPayload {
             || (self.auth_selection.is_some() && self.auth_selection != incoming.auth_selection)
             || (self.resolved_credential.is_some()
                 && self.resolved_credential != incoming.resolved_credential)
+            || self.plan_credit != plan_credit::evidence_for_event(incoming, incoming.plan_credit)
             || (self.charge_basis_mapping_version.is_some()
                 && self.charge_basis_mapping_version != incoming.charge_basis_mapping_version)
             || (self.charge_basis_overrides.is_some()
@@ -669,6 +675,10 @@ pub fn record_event_with_facts_in_tx(
             ..request.clone()
         });
     let request = folded.as_ref().unwrap_or(request);
+    // Credit evidence is attached only by a store reader and only for an
+    // eligible provider sign-in; a mark on any other pair is dropped here so
+    // the call is recorded, compared and decided as if unmarked.
+    let credit = plan_credit::evidence_for_event(request, request.plan_credit);
     // Payer reads can name a hold without supplying any owner fields.
     let stamps_budget =
         delivery == DeliveryPath::Pushed || media.is_some() || request.budget_request_id.is_some();
@@ -738,10 +748,14 @@ pub fn record_event_with_facts_in_tx(
         });
     }
 
-    let decision = basis_inputs
-        .map(|inputs| decide_event(tx, request, inputs))
-        .transpose()?
-        .flatten();
+    let decision = if let Some(credit) = credit {
+        plan_credit_decision(request, credit)
+    } else {
+        basis_inputs
+            .map(|inputs| decide_event(tx, request, inputs))
+            .transpose()?
+            .flatten()
+    };
     let charge_basis = decision
         .as_ref()
         .map_or(request.charge_basis, |decision| decision.basis);
@@ -752,6 +766,9 @@ pub fn record_event_with_facts_in_tx(
         media.map(|media| &media.facts),
         charge_basis,
     )?;
+    if let Some(credit) = credit {
+        insert_plan_credit(tx, &local_event_id, credit)?;
+    }
     if let Some(decision) = &decision {
         record_decision_in_tx(tx, &local_event_id, request.charge_basis, decision)?;
     }
@@ -1180,6 +1197,22 @@ pub(crate) fn incoming_payload_value(
     {
         object.insert("resolved_credential".into(), json!(credential));
     }
+    // Written only when present, so quarantine payloads recorded before credit
+    // evidence existed keep their exact bytes. Each flag uses its valid wire
+    // spelling: `paid_credits` appears only as true, `provider_paid_credits` as
+    // true or false, and absent flags are omitted rather than written as null.
+    if let Some(credit) = plan_credit::evidence_for_event(request, request.plan_credit) {
+        let mut flags = serde_json::Map::new();
+        if credit.paid_credits {
+            flags.insert("paid_credits".into(), json!(true));
+        }
+        if let Some(provider_paid) = credit.provider_paid_credits {
+            flags.insert("provider_paid_credits".into(), json!(provider_paid));
+        }
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("plan_credit".into(), serde_json::Value::Object(flags));
+        }
+    }
     if let (Some(media), Some(object)) = (media, payload.as_object_mut()) {
         object.insert("media_facts".into(), json!(media.facts));
         if let Some(caller) = &media.caller {
@@ -1305,6 +1338,7 @@ fn load_event_payload(
                         account_ref: row.get(13)?,
                         auth_selection: row.get(14)?,
                         resolved_credential: row.get(21)?,
+                        plan_credit: None,
                         charge_basis: Some(ChargeBasis::parse(&charge_basis).ok_or_else(|| {
                             stored_value_error(15, "usage_event.charge_basis", &charge_basis)
                         })?),
@@ -1319,6 +1353,7 @@ fn load_event_payload(
     let Some((event_id, event_key, mut payload)) = stored else {
         return Ok(None);
     };
+    payload.plan_credit = load_plan_credit(tx, event_key)?;
     payload.charge_basis = producer_basis(tx, event_key, payload.charge_basis)?;
     if let Some(media) = payload.media.as_mut().filter(|_| include_media_caller) {
         media.caller = crate::media::read_caller(tx, event_key)?;
@@ -1373,6 +1408,48 @@ fn producer_basis(
     Ok(before
         .map(|basis| parse("priced_charge.charge_basis", basis))
         .transpose()?)
+}
+
+const PLAN_CREDIT_SQL: &str =
+    "SELECT paid_credits,provider_paid_credits FROM plan_credit WHERE event_key=?1";
+
+/// The stored credit evidence of a recorded event, if it has any. Called only
+/// after the `usage_event` lookup found an existing event, so a first delivery
+/// never queries `plan_credit`. On a historical fixture schema from before
+/// migration 116 there is no `plan_credit` table and no event has stored credit
+/// evidence, so redelivery on that schema compares against `None`.
+fn load_plan_credit(tx: &Transaction<'_>, event_key: i64) -> rusqlite::Result<Option<PlanCredit>> {
+    let mut statement = match tx.prepare_cached(PLAN_CREDIT_SQL) {
+        Ok(statement) => statement,
+        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            if message.contains("no such table: plan_credit") =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let stored = statement
+        .query_row([event_key], |row| {
+            Ok((row.get::<_, bool>(0)?, row.get::<_, Option<bool>>(1)?))
+        })
+        .optional()?;
+    Ok(stored.and_then(|(paid_credits, provider_paid_credits)| {
+        PlanCredit::new(paid_credits, provider_paid_credits)
+    }))
+}
+
+fn insert_plan_credit(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    credit: PlanCredit,
+) -> rusqlite::Result<()> {
+    execute_cached(
+        tx,
+        "INSERT INTO plan_credit(event_key,paid_credits,provider_paid_credits)
+         SELECT event_key,?2,?3 FROM usage_event WHERE event_id=?1",
+        params![event_id, credit.paid_credits, credit.provider_paid_credits],
+    )?;
+    Ok(())
 }
 
 fn load_measurements(

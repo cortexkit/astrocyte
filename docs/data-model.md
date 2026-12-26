@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 115.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 116.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -22,6 +22,7 @@ of one.
 |---|---|---|
 | `usage_event` | Each row records one usage event per producer reference and lineage, its admission selection (`auth_selection`), the paying credential (`resolved_credential`) when reported, and its pricing projection. | insert; three projection columns, see below |
 | `charge_basis_decision` | Stores the original producer basis, the Tracker's intake decision, the sign-in method and the decision's source. Redelivery compares against the producer basis. Pricing reads the call's basis in `usage_event`, and corrections do not change this evidence. Migration 99 renames the table without changing existing rows. Migration 106 admits the sources `catalog_withdrawn`, `catalog_trust_unreadable` and `catalog_trust_changed`, which mark a [deferred decision](#catalog-trust). | insert only, once per decided event |
+| `plan_credit` | Credit marks for one physical call that may have spent purchased plan credit or extra usage, keyed by `event_key` (schema 116). `paid_credits` is `0` or `1`, `provider_paid_credits` is null or `0` or `1`, and at least one marker is present (`paid_credits=1` or a non-null `provider_paid_credits`). Only calls with evidence have a row; nothing historical is backfilled. | insert only with a new marked event; update, delete and replacement refused |
 | `charge_basis_cache` | Stores the last good pair and plan timelines, their catalog `rates_version`, and the UTC millisecond when the reply was read. Migration 100 leaves the table empty until a successful read. | one row, replaced only on a successful refresh; deleted when the catalog's trust period changes |
 | `charge_basis_deferred` | One row per call whose decision still waits for the catalog's trust, with whether the catalog's rules may judge its sign-in method (migration 106). | A work queue: inserted with the deferred decision, deleted in the transaction that settles the call |
 | `catalog_trust_state` | The trust id every cached catalog copy was read under (null for copies from a catalog that served none), and the last trust state seen (migration 106). | one row; a new id is written with the deletion of the copies, and a withdrawal is written before it is acted on |
@@ -93,7 +94,7 @@ of one.
 | `media_entry_held` | Position in the current media feed of each entry that could not be read, as 20 digits, and since when. The acknowledgement stops before the oldest one for at most 30 days (migration 110). | insert with the page; delete when a later start reads the entry, when the acknowledgement passes it, or when the feed starts again |
 | `thalamus_payer_cursor` | The row records the payer store incarnation, committed sequence and the separate progress of the run-link backfill. | upsert with each mirror page |
 | `thalamus_payer_session` | Each row preserves the declared owner of a THALAMUS session. | insert once per harness and session |
-| `thalamus_payer_record` | Each row preserves one payer attempt, including its original usage JSON, after THALAMUS deletes its copy. | insert only |
+| `thalamus_payer_record` | Each row preserves one payer attempt, including its original usage JSON, after THALAMUS deletes its copy. Schema 116 adds nullable `paid_credits` (`NULL` or `1`) and `provider_paid_credits` (`NULL`, `0` or `1`); older mirrors read null and nothing is backfilled. | insert only |
 | `thalamus_payer_run_link` | Each row links a mirrored payer attempt to its turn and, when reported, its run handle. | insert only; invalidates the linked call's Runs atom hour |
 | `thalamus_payer_call_identity` | Each row records a ledger event identity claimed by a payer attempt, even before that event arrives. | insert only; once the attempt's link is recorded, only for an event that isn't recorded yet (migration 110) |
 | `thalamus_payer_first_seen` | Each row preserves when a transcript call first waited for its payer when its reported time was absent or in the future. | insert once per event |
@@ -557,7 +558,13 @@ compared with the one the producer first sent, not with a later decision or
 correction. That basis comes from the call's `charge_basis_decision` row, or
 otherwise from a charge written before the first `spend.basis.correct`. If a
 call without a decision was corrected before it was priced, its original basis
-was not kept, and only the other fields are compared. Tests:
+was not kept, and only the other fields are compared. For a call recorded with
+credit evidence, both flags and their presence are part of the comparison too,
+after dropping marks on ineligible provider and credential pairs. A redelivery
+whose credit evidence differs, whether a mark appears, disappears or changes
+which flag carries true, goes to `rejected_delivery` with its `plan_credit`
+object in the payload rather than correcting the call's basis. The same check
+runs in BROCA's attempt comparison before ordinary event comparison. Tests:
 `identity_hash_bytes_match_persisted_format`,
 `schema_v25_keeps_lineage_absent_keys_unique_through_the_derived_event_id`,
 `lineage_absent_and_empty_string_lineage_are_distinct_stored_events`,
@@ -565,7 +572,9 @@ was not kept, and only the other fields are compared. Tests:
 `read_exact_redelivery_writes_no_redelivery_log_row`,
 `identical_retry_without_a_provider_is_an_exact_redelivery`,
 `identical_retry_after_a_basis_correction_is_an_exact_redelivery`,
-`transcript_reread_after_a_basis_correction_is_an_exact_redelivery`.
+`transcript_reread_after_a_basis_correction_is_an_exact_redelivery`,
+`plan_credit_ordinary_redelivery_conflicts_keep_first_evidence_and_quarantine_flags`,
+`plan_credit_broca_credit_conflicts_and_exact_repeats`.
 
 `prior_event_ref` names an earlier event of the same producer and lineage.
 When the referring event's quantities agree with its target, the pair settles
@@ -1812,3 +1821,63 @@ for the same step. Test: `step_feed_origin_migration_backfills_retained_rows_and
 for a session and origin. A late step can extend either end. The ranges can
 overlap, so the reader still checks each event's runner. Test:
 `step_span_upgrade_and_late_events_match_the_same_origin_bounds`.
+
+## Schema 116: credit marks on plan sign-in calls
+
+Migration 116 adds the sparse side table `plan_credit` and two nullable integer
+columns on `thalamus_payer_record`. No earlier migration is edited and nothing
+historical is backfilled. Upgrading a store at schema 115 leaves existing
+events, measurements, charges, budget links and payer mirrors unchanged, and
+`plan_credit` stays empty until an event is recorded with eligible credit
+evidence. Test:
+`plan_credit_migration_116_upgrade_keeps_115_counts_prices_and_stays_sparse`.
+
+`plan_credit` is keyed by `event_key` referencing `usage_event(event_key)` and
+holds `paid_credits INTEGER NOT NULL` restricted to `0` or `1` and nullable
+`provider_paid_credits INTEGER` restricted to `0` or `1` when set. A table check
+requires `paid_credits=1` or a non-null `provider_paid_credits`, so both flags
+absent is never stored as a row. Triggers refuse update, delete and `INSERT OR
+REPLACE` even when recursive triggers are off. `thalamus_payer_record` gains
+`paid_credits` (null or `1`) and `provider_paid_credits` (null, `0` or `1`), and
+callers insert with explicit column lists. Tests:
+`plan_credit_migration_116_is_sequential_and_creates_immutable_checked_table`,
+`plan_credit_migration_116_payer_columns_allow_only_spec_values_and_no_backfill`.
+
+Intake keeps credit evidence only when the shared eligibility check accepts
+the call's normalized billed-share provider and paying credential
+(`resolved_credential` falling back to `auth_selection`): `openai` with
+`chatgpt:openai` or `chatgpt:openai:<label>`, or `anthropic` with
+`oauth:anthropic` or `oauth:anthropic:<label>`. A mark on any other pair, such as
+an API key, gateway, unrelated provider or a sign-in plugin's own selection, is
+dropped so the event is recorded, compared and decided as if unmarked. A missing
+owner, work class or budget never disqualifies an otherwise eligible mark.
+
+For an event with eligible evidence, `record_event_with_facts_in_tx` decides its
+charge basis from that evidence before and independently of any optional
+`DecisionInputs`. The attempt is paid when `provider_paid_credits` is true, or
+when that flag is absent and `paid_credits` is true; otherwise it is not paid. A
+paid attempt is recorded as `metered_api` and an unpaid one (provider false) as
+`subscription_included`. Vault answers, including a person's override, producer
+subscription hints, and withdrawn or unreadable catalog trust do not outrank or
+defer this decision, and the event never enters `charge_basis_deferred`. The
+`charge_basis_decision` row uses source `producer`, the credential's sign-in
+method (`chatgpt` or `oauth`), and the producer's own charge basis verbatim as
+`producer_basis`, even when that is `subscription_included` beside a true routing
+mark. The evidence row, decision, event and source position commit
+in the caller's one transaction. An ordinary first delivery reads no
+`plan_credit` row because there is no stored event yet. Tests:
+`plan_credit_decision_matrix_holds_without_inputs_against_vault_catalog_and_deferral`,
+`plan_credit_first_delivery_performs_no_per_event_evidence_lookup`,
+`plan_credit_commits_atomically_with_event_and_source_position_and_event_facts_unchanged`.
+
+Redelivery with identical eligible credit evidence is an exact redelivery after
+a plan or catalog change or a restart, changing no event, evidence, decision,
+charge, budget link or quarantine row, while pushed repeats still write
+`redelivery_log` and late step or media detail still land. Redelivery with
+differing evidence is a conflict in `rejected_delivery` and is not a basis
+correction or an operator correction. An operator can still correct a marked
+call's basis through `spend.basis.correct`; the evidence row stays and a later
+exact replay keeps the corrected basis. Tests:
+`plan_credit_exact_repeat_after_plan_change_and_restart_keeps_everything`,
+`plan_credit_operator_correction_keeps_evidence_and_repeats_stay_exact`,
+`plan_credit_never_shared_across_users_keys_plan_switches_runs_or_workers`.

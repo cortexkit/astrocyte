@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fact::ChargeBasis;
 use crate::ingest::EventRecordRequest;
+use crate::plan_credit::PlanCredit;
 
 mod cache;
 mod deferred;
@@ -476,6 +477,34 @@ fn decide_call<E>(
         DecisionSource::None => "none".into(),
     };
     Ok(Some((decision.basis, source)))
+}
+
+/// Decide an eligible call carrying credit evidence, before and independently
+/// of any optional [`DecisionInputs`]. For such a call a vault answer (including
+/// a person's override) or a producer subscription hint is not explicit proof,
+/// and withdrawn or unreadable catalog trust never defers the decision: the
+/// provider's explicit answer decides when present, else routing's mark. The
+/// returned decision has source `producer` and no deferral, so recording it
+/// leaves no `charge_basis_deferred` row. `producer_basis` is still stored by the
+/// caller from `event.charge_basis` verbatim.
+pub(crate) fn plan_credit_decision<'a>(
+    event: &'a EventRecordRequest,
+    credit: PlanCredit,
+) -> Option<EventDecision<'a>> {
+    let method = credential_sign_in_method(paying_credential(event)?)?;
+    if method.is_empty() {
+        return None;
+    }
+    Some(EventDecision {
+        basis: if credit.is_paid() {
+            ChargeBasis::MeteredApi
+        } else {
+            ChargeBasis::SubscriptionIncluded
+        },
+        method,
+        source: "producer".into(),
+        deferral: None,
+    })
 }
 
 pub(crate) fn record_decision_in_tx(
