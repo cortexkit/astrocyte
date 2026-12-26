@@ -1605,3 +1605,8 @@ The new column `multiplier_observation.outside_hours` is empty on every row reco
 before, because nobody looked then for calls that name neither an account nor a
 sign-in. No row is changed or read. Test:
 `migration_110_leaves_multiplier_observations_without_outside_hours`.
+
+Migration 110 also clears `rate_model.catalog_version` for the names that apps give
+to a subscription's sign-in, such as `openai-codex`. "No price" was stored for them
+as the catalog's current answer, and the vendor's prices stand for them now. Test:
+`migration_110_asks_again_for_the_prices_of_sign_in_names`.

@@ -1860,12 +1860,10 @@ fn report_pool_key(row: &Value) -> Option<(&str, &str, &str)> {
     ))
 }
 
-/// 2026-12-29T00:00Z. A row that ended then or later and has no `outside_hours`
-/// was measured without looking for calls that name nobody, so its value can be
-/// far too low. The first public version came out on 26 December, and an eligible
-/// row needs three active days, so no customer has one that ended before.
-const NAMELESS_CALLS_CHECKED_FROM_MS: i64 = 1_798_502_400_000;
-
+/// The newest value that routing may use, also one that was measured before
+/// anybody looked for calls that name nobody (`outside_hours` is null). It can be
+/// too low, but AI Model Routing counts a plan without a value at list price, and
+/// that is further off.
 fn attach_last_eligible(conn: &Connection, latest: &mut [Value]) -> Result<(), MultiplierError> {
     if latest.is_empty() {
         return Ok(());
@@ -1882,7 +1880,6 @@ fn attach_last_eligible(conn: &Connection, latest: &mut [Value]) -> Result<(), M
                 o.multiplier, o.fee_multiplier, o.pool_scope
          FROM multiplier_observation o
          WHERE o.quota_provider=?1 AND o.plan=?2 AND o.routing_eligible=1
-           AND (o.outside_hours IS NOT NULL OR o.interval_end_ms<?3)
            AND {UNREPLACED} AND {UNRETIRED}
          ORDER BY o.observation_day DESC, o.observation_id DESC"
     ))?;
@@ -1892,8 +1889,7 @@ fn attach_last_eligible(conn: &Connection, latest: &mut [Value]) -> Result<(), M
         })?;
         let covers_plan = row["pool_scope"] == "all";
         let mut eligible = None;
-        let mut candidates =
-            statement.query(params![provider, plan, NAMELESS_CALLS_CHECKED_FROM_MS])?;
+        let mut candidates = statement.query(params![provider, plan])?;
         while let Some(candidate) = candidates.next()? {
             let key: String = candidate.get(0)?;
             let Some(candidate_pool) = crate::capacity::pool_identity(&key) else {

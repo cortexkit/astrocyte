@@ -7,7 +7,7 @@
 //! calls have no list price. The ledger keeps the recorded name.
 
 /// The recorded provider and the catalog's.
-const SIGN_INS: [(&str, &str); 9] = [
+pub(crate) const SIGN_INS: [(&str, &str); 9] = [
     ("openai-codex", "openai"),
     ("chatgpt_codex", "openai"),
     ("kimi-coding", "kimi-code-plan-global"),

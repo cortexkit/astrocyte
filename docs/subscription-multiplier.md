@@ -294,9 +294,9 @@ the pool's logins. It counts in `unpriced_share`.
 - `fee_multiplier` doesn't change, because it never claimed to know all use.
 
 `outside_hours` counts the login-hours that would have been clean without this rule.
-An eligible row without it was measured before the rule. `last_eligible` skips such a
-row if its interval ended at or after 2026-12-29T00:00Z. An older one can't be a customer's:
-the first public version came out on 26 December, and a row needs three active days.
+An eligible row without it was measured before the rule and can read too low.
+`last_eligible` still takes it until a newer one exists: without a value, AI Model
+Routing counts the plan at list price, and that is further off.
 
 Each row measures one **(quota provider, plan, pool)**. Its numerator and
 denominator come from the same logins and clean hours. A call can contribute

@@ -249,6 +249,41 @@ fn migration_110_leaves_multiplier_observations_without_outside_hours() {
         .unwrap();
 }
 
+/// The stored answer "no price" for a sign-in's name is as new as the catalog, so
+/// nobody would ask again until a price changes.
+#[test]
+fn migration_110_asks_again_for_the_prices_of_sign_in_names() {
+    let (_directory, store) = migration_store();
+    let (before, _) = migration_parts(110);
+    store.migrate("astrocyte", before).unwrap();
+    store
+        .with_conn(|conn| {
+            for (name, vendor) in crate::sign_in_names::SIGN_INS {
+                for provider in [name, vendor] {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO rate_model(provider,model,catalog_version)
+                         VALUES(?1,'m',7)",
+                        [provider],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap();
+    store
+        .with_conn(|conn| {
+            let waiting: std::collections::BTreeSet<String> = conn
+                .prepare("SELECT provider FROM rate_model WHERE catalog_version IS NULL")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let names = crate::sign_in_names::SIGN_INS.map(|(name, _)| name.to_owned());
+            assert_eq!(waiting, names.into());
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[test]
 fn migration_110_leaves_step_details_as_they_were() {
     let (_directory, store) = migration_store();

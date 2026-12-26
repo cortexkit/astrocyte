@@ -870,9 +870,8 @@ dropping a successful computer.
   When a provider replaces a plan's limit, the new pool has no eligible head for
   some days. If its `pool_scope` is `all`, `last_eligible` then holds the newest
   eligible `all` head of a pool of the same plan that is no longer in `latest`,
-  and an additional `pool_id` names that pool. A row without `outside_hours` whose
-  interval ended at or after 2026-12-29T00:00Z is never taken, because it can read far too
-  low.
+  and an additional `pool_id` names that pool. It can come from a row without
+  `outside_hours`, which can read too low.
   `series` shows unsuperseded, unretired rows with `interval_end_ms` in
   `[from_ms, to_ms)`. Historical rows appear there only for keys without pool
   observations since migration 68. Refusal: `invalid_range` (`from_ms`

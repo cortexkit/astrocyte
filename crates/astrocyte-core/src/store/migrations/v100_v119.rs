@@ -509,4 +509,11 @@ ALTER TABLE step_detail ADD COLUMN message_entries INTEGER CHECK(message_entries
 -- observation. Null means that nobody looked for such calls. No CHECK, because
 -- adding one reads every row.
 ALTER TABLE multiplier_observation ADD COLUMN outside_hours INTEGER;
+
+-- The names that apps give to a subscription's sign-in had no list price, and that
+-- is stored as the catalog's answer. The vendor's prices stand for them now
+-- (sign_in_names.rs), so ask again without waiting for the next price change.
+UPDATE rate_model SET catalog_version=NULL WHERE provider IN (
+    'openai-codex','chatgpt_codex','kimi-coding','kimi-code','kimi-for-coding',
+    'xai-oauth','google-antigravity','antigravity','google-gemini-cli');
 "#;
