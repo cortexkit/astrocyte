@@ -105,6 +105,11 @@ impl ThalamusPayerSource {
                     Ok(((), true))
                 })?;
                 state.set_aside_watch().forget(SOURCE_KEY);
+                // A store that was read before is gone, not empty. The calls that
+                // wait for a payer record wait until it is back.
+                if !harness_drain::was_read_before(state, SOURCE_KEY)? {
+                    state.note_payer_read(at);
+                }
             }
             *last = Some(observed);
             return Ok(());
@@ -190,6 +195,7 @@ impl ThalamusPayerSource {
                     .map(|session| (session.harness, session.session)),
             );
             if complete {
+                state.note_payer_read(at);
                 *last = Some(observed);
                 return Ok(());
             }
@@ -1898,6 +1904,33 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn only_a_payer_store_that_was_never_there_counts_as_read_when_it_is_missing() {
+        let absent = TempDir::new().unwrap();
+        let state = test_state();
+        ThalamusPayerSource::from_data_home(absent.path().to_path_buf())
+            .drain_for_health(&state, 100_000, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(state.payer_read_at(), Some(100_000), "never installed");
+
+        let (_home, source, store, state) = fixture();
+        let stop = AtomicBool::new(false);
+        source.drain_for_health(&state, 100_000, &stop).unwrap();
+        assert_eq!(state.payer_read_at(), Some(100_000));
+        store
+            .execute(
+                "UPDATE payer_meta SET value='3' WHERE key='schema_version'",
+                [],
+            )
+            .unwrap();
+        source.drain_for_health(&state, 200_000, &stop).unwrap_err();
+        assert_eq!(state.payer_read_at(), Some(100_000), "a new schema");
+        drop(store);
+        std::fs::remove_file(&source.path).unwrap();
+        source.drain_for_health(&state, 300_000, &stop).unwrap();
+        assert_eq!(state.payer_read_at(), Some(100_000), "gone");
     }
 
     #[test]

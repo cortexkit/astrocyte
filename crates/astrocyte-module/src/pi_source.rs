@@ -1598,8 +1598,14 @@ fn record_calls_of_pass(
             return Err("Pi ingest stopped".into());
         }
         let mut newly_seen = record_set_aside_in_tx(tx, source_key, set_aside, recorded_at_ms)?;
-        let mut payer =
-            payer_wait.resolve_in_tx(tx, "pi", calls, recorded_at_ms, await_session_snapshot)?;
+        let mut payer = payer_wait.resolve_in_tx(
+            tx,
+            "pi",
+            calls,
+            recorded_at_ms,
+            await_session_snapshot,
+            super::thalamus_payer_join::PayerReads::of(state),
+        )?;
         let mut fork_copies = 0;
         if source_key == PI_SOURCE_KEY {
             let mut kept = Vec::with_capacity(payer.ready.len());
@@ -1717,7 +1723,7 @@ fn record_calls_of_pass(
     outcome.quarantined_redeliveries += tally.quarantined_redeliveries;
     outcome.observations_deduplicated += fork_copies;
     outcome.conflicting_copies.extend(conflicting_copies);
-    super::thalamus_payer_join::warn_overflow(source_key, payer.overflow_started);
+    super::thalamus_payer_join::warn_overflow(source_key, payer.overflowed);
     Ok(payer.next)
 }
 
@@ -2984,6 +2990,7 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
             assert_eq!(first.rows_recorded, 0);
             assert_eq!(table_count(&state, "usage_event"), 0);
             assert_eq!(source.cache.lock().unwrap().payer_wait.len(), 1);
+            payer_tick(&payer, &state, PI_COMPLETED + 600_000);
             let expired = source
                 .drain(&state, PI_COMPLETED + 600_000, &NEVER_STOP)
                 .unwrap();
@@ -3124,6 +3131,7 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
         }).unwrap();
         HarnessSource::drain_fast(&source, &state, PI_COMPLETED + 600_999, &NEVER_STOP).unwrap();
         assert_eq!(table_count(&state, "usage_event"), 1);
+        payer_tick(&payer, &state, PI_COMPLETED + 601_000);
         HarnessSource::drain_fast(&source, &state, PI_COMPLETED + 601_000, &NEVER_STOP).unwrap();
         assert_eq!(table_count(&state, "usage_event"), 2);
         assert_eq!(state.payer_waiting().get(PI_SOURCE_KEY), Some(&0));

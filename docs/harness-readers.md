@@ -1609,13 +1609,25 @@ the call unlinked. When otherwise compatible payer rows join the same call,
 their non-null IDs must agree to name a hold. Disagreeing IDs leave the call
 unlinked without changing its other payer facts.
 
-Without a matching row, the parsed call can wait in the reader's bounded queue
-up to ten minutes after completion. If completion is undated or in the future,
+Without a matching row, the parsed call waits in the reader's bounded queue until
+a payer read succeeds that began at least ten minutes after the call completed.
+While the payer store can't be read, it goes on waiting, because nobody could
+look. After a restart nobody has looked yet either. A store that was never there
+counts as read. One that was read before and is gone doesn't: its calls wait until
+it is back. If the payer source is excluded, the ten minutes alone decide. If
+completion is undated or in the future,
 the reader uses the persisted first observed time; a later usable completion
 time does not extend the wait. Queues are checked before
 new candidates on full and incremental drains, including when no file changed.
 They hold at most 10,000 calls per reader. Beyond the bound, new calls record
-unknown immediately, with one warning per overflow episode.
+unknown immediately, and a warning says how many. Tests:
+`a_call_waits_for_its_payer_as_long_as_nobody_could_look`,
+`only_a_payer_store_that_was_never_there_counts_as_read_when_it_is_missing`,
+`payer_wait_queue_bound_records_overflow_unknown_and_says_how_many`.
+
+While a call waits, the reader's durable position, its deletion acknowledgements
+and the session source's watermark don't move past it, and the source counts as
+having something left to read. So the multiplier's day waits too.
 
 Only committed records remove waits. Pi keeps its parsed waits beside its
 process-local resume state; restarting re-reads the files and stable event
@@ -1624,8 +1636,8 @@ it reopens a database that was replaced. Declared-session readers hold deletion
 acknowledgements and durable cursor progress past waiting calls. Successful
 full drains still refresh source health while calls wait. Timeout and overflow
 calls record unknown without a payer and count in coverage; waits do not degrade
-health. A call with a session ID absent from the mirror can also wait up to
-ten minutes, subject to the reader's 10,000-call queue limit. If snapshot
+health. A call with a session ID absent from the mirror can also wait,
+subject to the reader's 10,000-call queue limit. If snapshot
 waiting is enabled, the call waits while no completed payer pass started after
 the call began. This wait is for a payer snapshot, not for ownership.
 

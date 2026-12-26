@@ -1231,6 +1231,7 @@ mod costly_passes {
             let state = test_state();
             let source = v2_declared_source_for_payer_test(&path);
             let drain = |now| {
+                state.note_payer_read(now);
                 source
                     .drain_declared(&state, now, &STOP, ReadOptions::default(), &|_| None)
                     .unwrap()

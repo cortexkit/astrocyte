@@ -99,6 +99,8 @@ struct Inner {
     /// its runtime row so the change is logged only once.
     source_discovery: Mutex<HashMap<String, bool>>,
     payer_waiting: Mutex<BTreeMap<String, usize>>,
+    /// When the last successful read of the payer records began.
+    payer_read_at: Mutex<Option<i64>>,
     quota_bus: Arc<crate::quota_events::Control>,
     fleet_client: crate::fleet::FleetClient,
     run_events: crate::run_events::Control,
@@ -485,6 +487,7 @@ impl SharedState {
             }),
             source_discovery: Mutex::new(HashMap::new()),
             payer_waiting: Mutex::new(BTreeMap::new()),
+            payer_read_at: Mutex::new(None),
             quota_bus: Arc::default(),
             fleet_client: crate::fleet::FleetClient::default(),
             run_events: crate::run_events::Control::default(),
@@ -1117,6 +1120,24 @@ impl SharedState {
 
     pub(crate) fn tick_marks(&self) -> &crate::refresher::harness_drain::TickMarks {
         &self.0.tick_marks
+    }
+
+    /// Note that a read of THALAMUS's payer records that began at `at` succeeded.
+    /// Kept in memory only: after a restart nobody has looked yet.
+    pub(crate) fn note_payer_read(&self, at: i64) {
+        *self
+            .0
+            .payer_read_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(at);
+    }
+
+    pub(crate) fn payer_read_at(&self) -> Option<i64> {
+        *self
+            .0
+            .payer_read_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Returns true when this source's store is first seen or changes presence.

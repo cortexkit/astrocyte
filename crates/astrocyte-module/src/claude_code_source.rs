@@ -899,6 +899,7 @@ fn record_requests_with_coverage(
                     calls,
                     recorded_at_ms,
                     super::thalamus_payer_join::snapshot_wait_enabled(state),
+                    super::thalamus_payer_join::PayerReads::of(state),
                 )
             })
             .transpose()?;
@@ -1009,7 +1010,7 @@ fn record_requests_with_coverage(
         outcome.exact_redeliveries += resolved.already_recorded;
         *queue = resolved.next;
         state.set_payer_waiting(source_key, queue.len());
-        thalamus_payer_join::warn_overflow(source_key, resolved.overflow_started);
+        thalamus_payer_join::warn_overflow(source_key, resolved.overflowed);
     }
     outcome.quarantined_redeliveries += tally.quarantined_redeliveries;
     outcome.quarantined_refs.extend(quarantined_refs);

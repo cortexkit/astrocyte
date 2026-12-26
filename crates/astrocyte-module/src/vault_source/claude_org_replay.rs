@@ -1,6 +1,6 @@
 use super::*;
 use crate::refresher::harness_drain::HarnessSource;
-use crate::refresher::thalamus_payer_join::{WaitQueue, WaitingCall};
+use crate::refresher::thalamus_payer_join::{PayerReads, WaitQueue, WaitingCall};
 use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
 use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
 use astrocyte_core::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest};
@@ -126,6 +126,7 @@ fn record_new_call_from_payer(state: &SharedState, stop: &AtomicBool) -> String 
                 &[pending],
                 SWITCH + 1,
                 true,
+                PayerReads::LastSuccess(Some(SWITCH + 1)),
             )?;
             assert_eq!(resolved.ready.len(), 1);
             let request = &resolved.ready[0];

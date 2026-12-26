@@ -384,6 +384,7 @@ fn gateway_without_request_id_keys_the_call_by_message_id_and_joins_it() {
         vec![joined(first, None), joined(second, None)]
     );
     // With no payer row the third call waits, then is recorded without one.
+    gateway.drain_payer(AT + PAYER_WAIT);
     gateway.drain_sessions(AT + PAYER_WAIT);
     let mut expected = vec![joined(first, None), joined(second, None)];
     expected.push((third.into(), "unknown".into(), None, None, None));

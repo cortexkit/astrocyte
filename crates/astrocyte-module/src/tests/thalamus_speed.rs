@@ -536,6 +536,8 @@ fn thalamus_speed_late_payer_never_changes_a_recorded_call() {
     let state = test_state();
     native_transcript(&home, FAST);
     let at = AT + PAYER_WAIT_MS;
+    // A read of the payer store before it had this row.
+    state.note_payer_read(at);
     drain(&state, host(&home, FAST).as_ref(), at);
     let id = event_id(&state);
     let before = snapshot(&state);

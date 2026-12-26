@@ -48,7 +48,6 @@ impl WaitingCall {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WaitQueue {
     waiting: BTreeMap<(String, Option<PiTranscriptLocation>), WaitingCall>,
-    overflow_reported: bool,
     deferred_sessions: HashSet<String>,
 }
 
@@ -60,7 +59,8 @@ pub(crate) struct Resolution {
     pub(crate) declared_pi: Vec<DeclaredPiCall>,
     pub(crate) next: WaitQueue,
     pub(crate) already_recorded: usize,
-    pub(crate) overflow_started: bool,
+    /// Calls that had to wait but found the queue full.
+    pub(crate) overflowed: usize,
 }
 
 pub(crate) struct DeclaredPiCall {
@@ -90,6 +90,7 @@ impl Resolution {
         id: String,
         call: &WaitingCall,
         now: i64,
+        looked_at: Option<i64>,
     ) -> Result<bool, String> {
         let started = match call.completed_at_ms {
             Some(completed) if now.saturating_sub(completed) >= PAYER_WAIT_MS => completed,
@@ -100,17 +101,15 @@ impl Resolution {
             }
             _ => first_seen(tx, &id, now)?,
         };
-        if now.saturating_sub(started) < PAYER_WAIT_MS {
+        // No row says something about the call only if somebody could look for it.
+        if looked_at.is_none_or(|at| at.saturating_sub(started) < PAYER_WAIT_MS) {
             if self.next.len() < MAX_WAITING_CALLS {
                 self.next
                     .waiting
                     .insert((id, call.pi_location.clone()), call.clone());
                 return Ok(true);
             }
-            if !self.next.overflow_reported {
-                self.next.overflow_reported = true;
-                self.overflow_started = true;
-            }
+            self.overflowed += 1;
         }
         count_coverage(tx, "without_payer", &id)?;
         Ok(false)
@@ -122,6 +121,34 @@ pub(crate) fn snapshot_wait_enabled(state: &crate::state::SharedState) -> bool {
         .desired_config()
         .harness_ingest
         .ingests(super::thalamus_payer_source::SOURCE_KEY)
+}
+
+/// Whether the payer records could be read, for the calls that wait for one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PayerReads {
+    /// The person excluded the payer records, so nobody is going to look.
+    Excluded,
+    /// When the last read began that succeeded, since this program started.
+    LastSuccess(Option<i64>),
+}
+
+impl PayerReads {
+    pub(crate) fn of(state: &crate::state::SharedState) -> Self {
+        if snapshot_wait_enabled(state) {
+            Self::LastSuccess(state.payer_read_at())
+        } else {
+            Self::Excluded
+        }
+    }
+
+    /// Up to when somebody looked. A read dated after `now` was made before the
+    /// clock was set back, and says nothing about the time since.
+    fn looked_at(self, now: i64) -> Option<i64> {
+        match self {
+            Self::Excluded => Some(now),
+            Self::LastSuccess(at) => at.filter(|at| *at <= now),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -244,29 +271,18 @@ impl WaitQueue {
         calls: &[WaitingCall],
         now_ms: i64,
         await_session_snapshot: bool,
+        payer_reads: PayerReads,
     ) -> Result<Resolution, String> {
-        let snapshot_begin: Option<i64> =
-            if await_session_snapshot && (!calls.is_empty() || !self.is_empty()) {
-                tx.query_row(
-                    "SELECT updated_at_ms FROM read_watermark WHERE source_key=?1",
-                    [super::thalamus_payer_source::SOURCE_KEY],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?
-            } else {
-                None
-            };
+        let looked_at = payer_reads.looked_at(now_ms);
         let mut result = Resolution {
             ready: Vec::new(),
             declared_pi: Vec::new(),
             next: Self {
                 waiting: BTreeMap::new(),
-                overflow_reported: self.overflow_reported,
                 deferred_sessions: self.deferred_sessions.clone(),
             },
             already_recorded: 0,
-            overflow_started: false,
+            overflowed: 0,
         };
         if !self.deferred_sessions.is_empty() {
             result.next.waiting.extend(
@@ -323,7 +339,7 @@ impl WaitQueue {
                         None => first_seen(tx, &id, now_ms)?,
                     };
                     // Equal timestamps don't show whether the call began before the snapshot.
-                    if snapshot_begin.is_none_or(|begin| begin <= start) {
+                    if looked_at.is_none_or(|begin| begin <= start) {
                         if call.pi_location.is_none() && event_recorded(tx, &id)? {
                             result.already_recorded += 1;
                             continue;
@@ -331,7 +347,7 @@ impl WaitQueue {
                         if result.next.waiting.contains_key(&key) {
                             continue;
                         }
-                        if result.wait_for_payer(tx, id, call, now_ms)? {
+                        if result.wait_for_payer(tx, id, call, now_ms, looked_at)? {
                             continue;
                         }
                     }
@@ -422,16 +438,13 @@ impl WaitQueue {
                     if result.next.waiting.contains_key(&key) {
                         continue;
                     }
-                    if result.wait_for_payer(tx, id, call, now_ms)? {
+                    if result.wait_for_payer(tx, id, call, now_ms, looked_at)? {
                         continue;
                     }
                     unknown(&mut ready);
                 }
             }
             result.push_ready(call, ready);
-        }
-        if result.next.len() < MAX_WAITING_CALLS {
-            result.next.overflow_reported = false;
         }
         Ok(result)
     }
@@ -536,10 +549,11 @@ fn stored_first_seen(tx: &Transaction<'_>, id: &str) -> Result<Option<i64>, Stri
 }
 
 /// Call only after adopting a committed resolution, never before the write.
-pub(crate) fn warn_overflow(source: &str, started: bool) {
-    if started {
+pub(crate) fn warn_overflow(source: &str, calls: usize) {
+    if calls > 0 {
         tracing::warn!(
             source,
+            calls,
             limit = MAX_WAITING_CALLS,
             "payer wait queue full; new calls recorded without a payer"
         );
@@ -573,16 +587,32 @@ mod tests {
             Ok(((),true))
         }).unwrap();
     }
+    /// A pass right after the payer records were read.
     fn pass(
         state: &SharedState,
         queue: &mut WaitQueue,
         calls: &[WaitingCall],
         now: i64,
-    ) -> (usize, usize, bool) {
+    ) -> (usize, usize, usize) {
+        state.note_payer_read(now);
+        pass_without_a_look(state, queue, calls, now)
+    }
+    fn pass_without_a_look(
+        state: &SharedState,
+        queue: &mut WaitQueue,
+        calls: &[WaitingCall],
+        now: i64,
+    ) -> (usize, usize, usize) {
         let resolution = state
             .ordered_write(|tx| {
-                let resolution =
-                    queue.resolve_in_tx(tx, "pi", calls, now, snapshot_wait_enabled(state))?;
+                let resolution = queue.resolve_in_tx(
+                    tx,
+                    "pi",
+                    calls,
+                    now,
+                    snapshot_wait_enabled(state),
+                    PayerReads::of(state),
+                )?;
                 for request in &resolution.ready {
                     astrocyte_core::ingest::record_event_in_tx(
                         tx,
@@ -598,9 +628,9 @@ mod tests {
         let counts = (
             resolution.ready.len(),
             resolution.already_recorded,
-            resolution.overflow_started,
+            resolution.overflowed,
         );
-        warn_overflow("fixture", resolution.overflow_started);
+        warn_overflow("fixture", resolution.overflowed);
         *queue = resolution.next;
         counts
     }
@@ -663,8 +693,14 @@ mod tests {
             });
             state
                 .ordered_write(|tx| {
-                    let resolution =
-                        WaitQueue::default().resolve_in_tx(tx, harness, &calls, now, true)?;
+                    let resolution = WaitQueue::default().resolve_in_tx(
+                        tx,
+                        harness,
+                        &calls,
+                        now,
+                        true,
+                        PayerReads::of(&state),
+                    )?;
                     assert_eq!(resolution.next.len(), 1, "{harness}");
                     assert_eq!(resolution.ready.len(), 1, "{harness}");
                     let request = &resolution.ready[0];
@@ -720,22 +756,10 @@ mod tests {
     fn payer_waits_for_a_snapshot_that_can_see_a_new_declared_session() {
         let state = test_state();
         let original = call("new-session", Some(105));
-        let snapshot = |at| {
-            state
-                .ordered_write(|tx| {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO read_watermark VALUES ('thalamus-payer',?1,?2)",
-                        params![at - 60_000_i64, at],
-                    )
-                    .unwrap();
-                    Ok(((), true))
-                })
-                .unwrap();
-        };
-        snapshot(99);
+        state.note_payer_read(99);
         let mut queue = WaitQueue::default();
         assert_eq!(
-            pass(&state, &mut queue, std::slice::from_ref(&original), 106).0,
+            pass_without_a_look(&state, &mut queue, std::slice::from_ref(&original), 106).0,
             0
         );
         assert_eq!(queue.len(), 1);
@@ -743,7 +767,10 @@ mod tests {
 
         // A restart loses the process-local queue, not the unread transcript.
         let mut queue = WaitQueue::default();
-        assert_eq!(pass(&state, &mut queue, &[original], 110).0, 0);
+        assert_eq!(
+            pass_without_a_look(&state, &mut queue, &[original], 110).0,
+            0
+        );
         manage(&state);
         payer(
             &state,
@@ -752,8 +779,8 @@ mod tests {
             Some("metered_api"),
             "new-login",
         );
-        snapshot(111);
-        assert_eq!(pass(&state, &mut queue, &[], 112).0, 1);
+        state.note_payer_read(111);
+        assert_eq!(pass_without_a_look(&state, &mut queue, &[], 112).0, 1);
         assert_eq!(
             stored(&state),
             [(
@@ -765,23 +792,54 @@ mod tests {
         );
     }
 
+    /// Half of these calls belong to a declared session, and half to one that no
+    /// read has shown yet. Each half has a call without a time.
     #[test]
-    fn payer_wait_without_first_snapshot_is_bounded_across_an_undated_replay() {
+    fn a_call_waits_for_its_payer_as_long_as_nobody_could_look() {
+        const DAY: i64 = 86_400_000;
         let state = test_state();
-        let mut original = call("undated-session", None);
-        original.request.occurred_at_ms = None;
+        manage(&state);
+        let calls = ["session-a", "session-u"].map(|session| {
+            [Some(100), None].map(|completed| {
+                let mut call = call(&format!("{session}-{completed:?}"), completed);
+                call.request.occurred_at_ms = completed;
+                call.request.session = Some(session.into());
+                call
+            })
+        });
+        let calls = calls.concat();
         let mut queue = WaitQueue::default();
+        for now in [100, 600_100, DAY] {
+            assert_eq!(
+                pass_without_a_look(&state, &mut queue, &calls, now),
+                (0, 0, 0)
+            );
+        }
+        // A look in time that was followed by a fault says nothing about now.
+        state.note_payer_read(600_099);
+        queue = WaitQueue::default();
         assert_eq!(
-            pass(&state, &mut queue, std::slice::from_ref(&original), 100).0,
-            0
+            pass_without_a_look(&state, &mut queue, &calls[..2], DAY),
+            (0, 0, 0)
         );
-        let mut queue = WaitQueue::default();
-        assert_eq!(pass(&state, &mut queue, &[original], 600_099).0, 0);
-        assert_eq!(pass(&state, &mut queue, &[], 600_100).0, 1);
+        // Neither does one from before the clock was set back.
+        state.note_payer_read(DAY + 1);
         assert_eq!(
-            stored(&state),
-            [("undated-session".into(), "unknown".into(), None, None)]
+            pass_without_a_look(&state, &mut queue, &calls, DAY),
+            (0, 0, 0)
         );
+        assert!(stored(&state).is_empty());
+
+        // The store is back, and has the row of one of them.
+        payer(&state, "a", "session-a-None", Some("metered_api"), "login");
+        assert_eq!(pass(&state, &mut queue, &[], DAY).0, 4);
+        let recorded = stored(&state);
+        assert_eq!(recorded.len(), 4);
+        for (reference, basis, sign_in, _) in recorded {
+            let paid = reference == "session-a-None";
+            assert_eq!(basis == "metered_api", paid, "{reference}");
+            assert_eq!(sign_in.is_some(), paid, "{reference}");
+        }
     }
 
     #[test]
@@ -847,8 +905,9 @@ mod tests {
         let mut queue = WaitQueue::default();
         state
             .ordered_write(|tx| {
+                let calls = std::slice::from_ref(&original);
                 let resolved =
-                    queue.resolve_in_tx(tx, "pi", std::slice::from_ref(&original), 101, false)?;
+                    queue.resolve_in_tx(tx, "pi", calls, 101, false, PayerReads::Excluded)?;
                 assert_eq!(resolved.ready, vec![original.request.clone()]);
                 assert!(resolved.next.is_empty());
                 Ok(((), true))
@@ -915,7 +974,7 @@ mod tests {
             ]
         );
         payer(&state, "d", "known", Some("metered_api"), "different");
-        assert_eq!(pass(&state, &mut queue, &calls, 102), (0, 3, false));
+        assert_eq!(pass(&state, &mut queue, &calls, 102), (0, 3, 0));
         assert_eq!(stored(&state)[0].1, "subscription_included");
     }
 
@@ -987,7 +1046,8 @@ mod tests {
         queue = WaitQueue::default();
         assert_eq!(pass(&state, &mut queue, &[original], 609_999).0, 0);
         let failed = state.ordered_write::<()>(|tx| {
-            let proposed = queue.resolve_in_tx(tx, "pi", &[], 610_000, true)?;
+            let looked = PayerReads::LastSuccess(Some(610_000));
+            let proposed = queue.resolve_in_tx(tx, "pi", &[], 610_000, true, looked)?;
             assert_eq!(proposed.ready.len(), 1);
             assert!(proposed.next.is_empty());
             Err("injected failure before commit".into())
@@ -1050,20 +1110,26 @@ mod tests {
     }
 
     #[test]
-    fn payer_wait_queue_bound_records_overflow_unknown_and_warns_once_per_episode() {
+    fn payer_wait_queue_bound_records_overflow_unknown_and_says_how_many() {
         let state = test_state();
         manage(&state);
-        let calls = (0..=MAX_WAITING_CALLS)
+        let calls = (0..MAX_WAITING_CALLS + 2)
             .map(|index| call(&format!("step-{index}"), Some(100)))
             .collect::<Vec<_>>();
         let mut queue = WaitQueue::default();
-        assert_eq!(pass(&state, &mut queue, &calls, 101), (1, 0, true));
+        assert_eq!(pass(&state, &mut queue, &calls, 101), (2, 0, 2));
         assert_eq!(queue.len(), MAX_WAITING_CALLS);
         assert_eq!(
             pass(&state, &mut queue, &[call("another", Some(100))], 102),
-            (1, 0, false)
+            (1, 0, 1)
         );
-        assert_eq!(pass(&state, &mut queue, &[], 600_100).0, MAX_WAITING_CALLS);
+        // Nobody could look since, and still no more than that wait.
+        assert_eq!(
+            pass_without_a_look(&state, &mut queue, &[call("late", Some(100))], 900_000),
+            (1, 0, 1)
+        );
+        assert_eq!(queue.len(), MAX_WAITING_CALLS);
+        assert_eq!(pass(&state, &mut queue, &[], 900_001).0, MAX_WAITING_CALLS);
         assert!(queue.is_empty());
     }
 }

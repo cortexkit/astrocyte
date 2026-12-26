@@ -787,6 +787,7 @@ fn thalamus_stopped_payer_after_timeout_is_mirrored_and_counted_not_repriced() {
         .column("SELECT producer_ref FROM usage_event")
         .is_empty());
     let at = AT + PAYER_WAIT_MS;
+    replay.drain(&replay.payer, at);
     replay.drain(host.as_ref(), at);
     assert_usage(&replay, &["input/token=1"]);
     replay.price(at);

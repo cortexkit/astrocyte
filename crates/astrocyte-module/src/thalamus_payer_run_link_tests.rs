@@ -1,7 +1,7 @@
 use super::{sql, ThalamusPayerSource};
 use crate::refresher::{
     harness_drain::HarnessSource,
-    thalamus_payer_join::{WaitQueue, WaitingCall},
+    thalamus_payer_join::{PayerReads, WaitQueue, WaitingCall},
 };
 use crate::state::{test_state, SharedState};
 use crate::test_support::{
@@ -94,7 +94,14 @@ fn transcript_call(state: &SharedState, row: &Value, owner_session: &str, at: i6
     };
     state
         .ordered_write(|tx| {
-            let result = WaitQueue::default().resolve_in_tx(tx, harness, &[call], AT, false)?;
+            let result = WaitQueue::default().resolve_in_tx(
+                tx,
+                harness,
+                &[call],
+                AT,
+                false,
+                PayerReads::Excluded,
+            )?;
             assert!(result.next.is_empty());
             let [request] = <[_; 1]>::try_from(result.ready).expect("one transcript call");
             assert_eq!(request.auth_selection.as_deref(), Some("cred-1"));

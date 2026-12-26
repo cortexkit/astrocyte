@@ -187,11 +187,15 @@ and reading continues.
   mode is stated, list valuation and metered pricing use the payer's provider
   and model at that mode's rates, with no fallback to standard.
 - **Waiting.** The payer row and the transcript row are written separately. A
-  completed transcript call in a session listed in `payer_session` waits up to
-  10 minutes, the readers' existing quiet window, for its payer row. Without
-  one by then, it is recorded with basis unknown and no account. Coverage
-  counts those calls, and health does not change.
-  A call from a session store listed by THALAMUS in `roots.json` also waits within that bound if payer ingestion is enabled but no completed payer snapshot began after the call started.
+  completed transcript call in a session listed in `payer_session` waits
+  10 minutes, the readers' existing quiet window, for its payer row. If a read of
+  the payer store that began after that finds none, it is recorded with basis
+  unknown and no account. Coverage
+  counts those calls, and health does not change. While the store can't be read,
+  for example after a new `schema_version`, or is gone after it was read before,
+  the calls keep waiting and hold back the session watermark, so THALAMUS deletes
+  none of their sessions.
+  A call from a session store listed by THALAMUS in `roots.json` also waits if payer ingestion is enabled but no completed payer snapshot began after the call started.
 - **A row-less row** is recorded as its own call: producer `thalamus-harness`,
   the session as lineage, `attempt_id` as the producer reference, measurements
   from `usage_json`, the payer from the row, and the session's

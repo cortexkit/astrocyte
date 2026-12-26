@@ -1628,6 +1628,7 @@ fn commit_page_in_lane(
             calls,
             recorded_at_ms,
             thalamus_payer_join::snapshot_wait_enabled(state),
+            thalamus_payer_join::PayerReads::of(state),
         )?;
         let mut dispositions =
             vec![RecordDisposition::ExactRedelivery; resolution.already_recorded];
@@ -1688,7 +1689,7 @@ fn commit_page_in_lane(
     match committed {
         Ok((page, newly_seen, resolution)) => {
             *waiting = resolution.next;
-            thalamus_payer_join::warn_overflow(home.source_key(), resolution.overflow_started);
+            thalamus_payer_join::warn_overflow(home.source_key(), resolution.overflowed);
             let newly_recorded = page
                 .dispositions
                 .iter()
@@ -1745,16 +1746,24 @@ pub(crate) fn resolve_payer_in_tx(
     calls: &[WaitingCall],
     now: i64,
     await_session_snapshot: bool,
+    payer_reads: thalamus_payer_join::PayerReads,
 ) -> Result<Resolution, String> {
     if home.joins_payer() {
-        waiting.resolve_in_tx(tx, "opencode", calls, now, await_session_snapshot)
+        waiting.resolve_in_tx(
+            tx,
+            "opencode",
+            calls,
+            now,
+            await_session_snapshot,
+            payer_reads,
+        )
     } else {
         Ok(Resolution {
             declared_pi: Vec::new(),
             ready: calls.iter().map(|call| call.request.clone()).collect(),
             next: waiting.clone(),
             already_recorded: 0,
-            overflow_started: false,
+            overflowed: 0,
         })
     }
 }

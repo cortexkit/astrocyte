@@ -1374,6 +1374,7 @@ fn commit(
             &calls,
             now,
             super::thalamus_payer_join::snapshot_wait_enabled(state),
+            super::thalamus_payer_join::PayerReads::of(state),
         )?;
         outcome.skipped_recorded += resolution.already_recorded;
         let store = database.zip(page).map(|(database, page)| PageStore {
@@ -1456,7 +1457,7 @@ fn commit(
     match result {
         Ok((outcome, newly_seen, resolution)) => {
             *waiting = resolution.next;
-            thalamus_payer_join::warn_overflow(home.source_key(), resolution.overflow_started);
+            thalamus_payer_join::warn_overflow(home.source_key(), resolution.overflowed);
             harness_drain::note_committed(
                 state,
                 home.source_key(),
