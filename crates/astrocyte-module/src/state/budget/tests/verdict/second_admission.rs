@@ -167,7 +167,7 @@ fn budget_second_admission_batch_prices_use_one_grant_in_parts() {
         assert_eq!(day["priced_nanos"], count * DOLLAR);
         assert_eq!(day["held_nanos"], (5 - count) * DOLLAR);
         let matched = state
-            .with_conn(|conn| astrocyte_core::budget_holds::store::read_matched(conn))
+            .with_conn(astrocyte_core::budget_holds::store::read_matched)
             .unwrap();
         assert_eq!(matched[AGAIN].priced_nanos, i128::from(count * DOLLAR));
         assert_eq!(matched[AGAIN].newest_priced_ms, None);
