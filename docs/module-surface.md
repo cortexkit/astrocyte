@@ -2242,9 +2242,13 @@ zero:
   doesn't fit, the answer is `refuse` with that limit, also where limits ask, and
   no card is filed: the order has its approval, and the provider can't keep the
   sign-in reserved until a person answers. The hold stays as it was until the
-  provider releases it or names another sign-in. For other kinds a repeat never
-  changes the hold's sign-in. Tests:
+  provider releases it or names another sign-in. The same holds if the sign-in is
+  first named with the retry after an approval, or is another one than the card had:
+  the approval doesn't pass the limits of that sign-in. If one refuses, no hold is
+  placed and the card stays approved, so a retry can name a sign-in that has room. For
+  other kinds a repeat never changes the hold's sign-in. Tests:
   `media_key_named_after_the_first_question_is_held_to_its_limits`,
+  `media_key_named_after_the_approval_is_held_to_its_limits`,
   `media_only_a_run_that_names_another_key_keeps_its_hold`.
 - A repeat of a granted extension returns the existing hold with its current
   expiry and adds nothing. An extension that first carried an estimate can't

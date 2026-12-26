@@ -16,6 +16,7 @@ impl Published {
         now: i64,
     ) -> VerdictResult {
         let approved = self.ledger.active_card(&request.request_id).cloned();
+        let mut named = None;
         if let Some(card) = &approved {
             let context = card
                 .media_context
@@ -26,6 +27,7 @@ impl Published {
             }
             request.agent_id.clone_from(&card.agent_id);
             request.project_id.clone_from(&card.project_id);
+            named = named_beside_card(&request, card);
             request.credential_id.clone_from(&card.credential_id);
         }
         let owner = HoldOwner {
@@ -75,7 +77,17 @@ impl Published {
             // was made after the card.
             Some(card) if names_crossed(&card, &crossed_media, &ordinary) => {
                 return self
-                    .grant_increment(request, owner, None, Some(card), Some(terms), now)
+                    .grant_with_named_key(
+                        settings,
+                        request,
+                        named,
+                        owner,
+                        None,
+                        Some(card),
+                        Some(terms),
+                        spender,
+                        now,
+                    )
                     .map_err(internal);
             }
             // The card said nothing about one of these limits and may not have asked
@@ -193,9 +205,7 @@ impl Published {
     /// A media provider with several sign-ins asks before one of them is chosen, and
     /// repeats its question with the chosen one before it sends anything. The hold
     /// passed every other limit when it was placed, so only the limits of this
-    /// sign-in are left to check. Crossing one is a refusal even where limits ask:
-    /// the order has its approval, and the provider can't keep the sign-in reserved
-    /// until a person answers. The provider then gives the hold back.
+    /// sign-in are left to check. After a refusal the provider gives the hold back.
     pub(super) fn name_media_sign_in(
         &mut self,
         settings: &SpendLimits,
@@ -212,20 +222,10 @@ impl Published {
         let owner = hold.owner().clone();
         request.estimate = hold.original_estimate(&request.request_id);
         request.credential_id = Some(credential_id.clone());
-        let mut limits =
-            configured_limits(settings, &owner, BTreeSet::from([credential_id.as_str()]));
-        limits.retain(|limit| matches!(limit.scope, Scope::SignIn(_)));
-        let crossed = match self.crossings_of(&limits, settings, &request, &owner, spender, now) {
-            ControlFlow::Break(refusal) => return Ok(refusal),
-            ControlFlow::Continue(crossed) => crossed,
-        };
-        if let Some(limit) = crossed.into_iter().next() {
-            let periods = self
-                .current_totals(now)
-                .ok_or("the limits were checked without current totals")?
-                .periods;
-            let refusal = Verdict::Refuse { limit };
-            return Ok(self.record_media_ordinary(refusal, periods, &request, spender, &owner, now));
+        if let Some(refusal) =
+            self.media_key_refusal(settings, &request, &credential_id, &owner, spender, now)?
+        {
+            return Ok(refusal);
         }
         let (billed, grant) = self.billed_estimate(&request, now);
         self.ledger.holds.name_sign_in(
@@ -240,6 +240,65 @@ impl Published {
             .by_request(&request.request_id)
             .map(granted)
             .ok_or_else(|| "the renamed hold is gone".into())
+    }
+
+    /// Grant a request whose card may stand for another sign-in than the one it
+    /// names now. The approval passes only the limits that its card named, so those
+    /// of the named sign-in are checked first. If one refuses, nothing is held and
+    /// the card stays approved, so a retry can name another sign-in.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn grant_with_named_key(
+        &mut self,
+        settings: &SpendLimits,
+        mut request: Ask,
+        named: Option<String>,
+        owner: HoldOwner,
+        hold_id: Option<String>,
+        active: Option<BudgetCard>,
+        terms: Option<RequestTerms>,
+        spender: &str,
+        now: i64,
+    ) -> Result<Verdict, String> {
+        if let Some(credential_id) = named {
+            request.credential_id = Some(credential_id.clone());
+            if let Some(refusal) =
+                self.media_key_refusal(settings, &request, &credential_id, &owner, spender, now)?
+            {
+                return Ok(refusal);
+            }
+        }
+        self.grant_increment(request, owner, hold_id, active, terms, now)
+    }
+
+    /// Check a media request against the limits of one sign-in only. Crossing one is
+    /// a refusal even where limits ask: the order has its approval, and the provider
+    /// can't keep the sign-in reserved until a person answers.
+    fn media_key_refusal(
+        &mut self,
+        settings: &SpendLimits,
+        request: &Ask,
+        credential_id: &str,
+        owner: &HoldOwner,
+        spender: &str,
+        now: i64,
+    ) -> Result<Option<Verdict>, String> {
+        let mut limits = configured_limits(settings, owner, BTreeSet::from([credential_id]));
+        limits.retain(|limit| matches!(limit.scope, Scope::SignIn(_)));
+        let crossed = match self.crossings_of(&limits, settings, request, owner, spender, now) {
+            ControlFlow::Break(refusal) => return Ok(Some(refusal)),
+            ControlFlow::Continue(crossed) => crossed,
+        };
+        let Some(limit) = crossed.into_iter().next() else {
+            return Ok(None);
+        };
+        let periods = self
+            .current_totals(now)
+            .ok_or("the limits were checked without current totals")?
+            .periods;
+        let refusal = Verdict::Refuse { limit };
+        Ok(Some(self.record_media_ordinary(
+            refusal, periods, request, spender, owner, now,
+        )))
     }
 
     /// Check a request against the ordinary spending limits. Continues with the
@@ -319,6 +378,17 @@ impl Published {
         );
         verdict
     }
+}
+
+/// The sign-in that a media request names now, if its card has another one or none.
+/// A provider can choose its sign-in while the card is open, or change it because
+/// the first one ran out meanwhile.
+pub(super) fn named_beside_card(request: &Ask, card: &BudgetCard) -> Option<String> {
+    request
+        .credential_id
+        .clone()
+        .filter(|_| request.kind == Kind::Media && card.hold_id.is_none())
+        .filter(|id| card.credential_id.as_ref() != Some(id))
 }
 
 /// Whether the card named each of these allowances and limits to the person.

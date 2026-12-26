@@ -108,3 +108,96 @@ fn media_only_a_run_that_names_another_key_keeps_its_hold() {
     assert_eq!(held(&state, FIRST_KEY), DOLLAR);
     assert_eq!(held(&state, SECOND_KEY), DOLLAR);
 }
+
+/// Whether the request's hold exists, and the state of its card.
+fn hold_and_card(state: &SharedState, id: &str, card: &str) -> (bool, String) {
+    state.with_budget_ledger(|ledger, _, _| {
+        let held = ledger.holds.by_request(id).is_some();
+        (held, ledger.cards()[card].state.clone())
+    })
+}
+
+/// While the person decides, the first key can run out. The approval was about the
+/// limits that its card named, and those of the key named with the retry are not
+/// among them.
+#[tokio::test]
+async fn media_key_named_after_the_approval_is_held_to_its_limits() {
+    for usage in ["alfonso", "stack"] {
+        for first in [None, Some(FIRST_KEY)] {
+            for second_is_full in [true, false] {
+                let case = format!("{usage}, first {first:?}, second full: {second_is_full}");
+                let state = prepared();
+                settings(
+                    &state,
+                    json!({
+                        "overall": {"day_usd": 1}, "at_limit": "card",
+                        "sign_in": {(FIRST_KEY): {"day_usd": 5}, (SECOND_KEY): {"day_usd": 2}},
+                    }),
+                );
+                let used = if second_is_full { DOLLAR } else { 0 };
+                if second_is_full {
+                    let other = json!({"request_id":"other", "kind":"model",
+                        "est_cost_nanos":DOLLAR, "credential_id":SECOND_KEY});
+                    assert_eq!(verdict(&state, other, NOW)["decision"], "allow");
+                }
+                let order = request("order", usage, 2 * DOLLAR);
+                let question = first.map_or(order.clone(), |key| with_key(order.clone(), key));
+                let asked = verdict(&state, question, NOW);
+                let card = asked["card_id"].as_str().unwrap().to_owned();
+                cards::tests::approve_once(&state, &card, NOW).await;
+
+                let answer = verdict(&state, with_key(order.clone(), SECOND_KEY), NOW);
+                if !second_is_full {
+                    assert_eq!(answer["decision"], "allow", "{case}: {answer}");
+                    assert_eq!(held(&state, SECOND_KEY), 2 * DOLLAR, "{case}");
+                    assert_eq!(held(&state, FIRST_KEY), 0, "{case}");
+                    assert_eq!(verdict(&state, order, NOW), answer, "{case}");
+                    assert_eq!(overall_held(&state, NOW), 2 * DOLLAR, "{case}");
+                    continue;
+                }
+                assert_eq!(answer["decision"], "refuse", "{case}: {answer}");
+                assert_eq!(answer["limit"]["id"], SECOND_KEY, "{case}");
+                assert_eq!(answer["limit"]["spent_nanos"], DOLLAR, "{case}");
+                assert_eq!(
+                    hold_and_card(&state, "order", &card),
+                    (false, "approved".into()),
+                    "{case}"
+                );
+                assert_eq!(overall_held(&state, NOW), used, "{case}");
+
+                // The same approval still serves a key with room, but only once.
+                let retry = with_key(order, FIRST_KEY);
+                let granted = verdict(&state, retry.clone(), NOW);
+                assert_eq!(granted["decision"], "allow", "{case}: {granted}");
+                assert_eq!(
+                    hold_and_card(&state, "order", &card),
+                    (true, "abandoned".into()),
+                    "{case}"
+                );
+                assert_eq!(verdict(&state, retry, NOW), granted, "{case}");
+                assert_eq!(held(&state, FIRST_KEY), 2 * DOLLAR, "{case}");
+                assert_eq!(held(&state, SECOND_KEY), used, "{case}");
+                assert_eq!(overall_held(&state, NOW), used + 2 * DOLLAR, "{case}");
+            }
+        }
+    }
+}
+
+/// The limit that was asked about can be gone by the time of the retry. Then only the
+/// key named with the retry has one.
+#[tokio::test]
+async fn media_key_named_after_the_approval_is_checked_when_no_other_limit_is_left() {
+    let state = prepared();
+    let limited = json!({(SECOND_KEY): {"day_usd": 1}});
+    settings(
+        &state,
+        json!({"overall": {"day_usd": 1}, "at_limit": "card", "sign_in": limited}),
+    );
+    let order = request("order", "stack", 2 * DOLLAR);
+    let asked = verdict(&state, order.clone(), NOW);
+    cards::tests::approve_once(&state, asked["card_id"].as_str().unwrap(), NOW).await;
+    settings(&state, json!({"at_limit": "card", "sign_in": limited}));
+    let refused = verdict(&state, with_key(order, SECOND_KEY), NOW);
+    assert_eq!(refused["decision"], "refuse", "{refused}");
+    assert_eq!(refused["limit"]["id"], SECOND_KEY);
+}

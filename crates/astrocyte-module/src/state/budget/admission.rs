@@ -245,7 +245,9 @@ impl Published {
             }
         }
         let retry_estimate = request.estimate;
+        let mut named = None;
         let existing = if let Some(card) = &active {
+            named = media_admission::named_beside_card(&request, card);
             request.hold_id.clone_from(&card.hold_id);
             request.credential_id.clone_from(&card.credential_id);
             request.agent_id.clone_from(&card.agent_id);
@@ -283,13 +285,30 @@ impl Published {
         sign_ins.extend(request.credential_id.as_deref());
         let limits = configured_limits(settings, &owner, sign_ins);
         let Some(first) = limits.first() else {
-            if request
-                .credential_id
+            let needs_hold = |id: &String| {
+                self.allowances.keys.contains_key(id)
+                    || settings
+                        .sign_in
+                        .get(id)
+                        .is_some_and(|limits| !limits.is_empty())
+            };
+            if named
                 .as_ref()
-                .is_some_and(|id| self.allowances.keys.contains_key(id))
+                .or(request.credential_id.as_ref())
+                .is_some_and(needs_hold)
             {
                 let hold_id = existing.map(|hold| hold.hold_id().to_owned());
-                return self.grant_increment(request, owner, hold_id, active, terms, now);
+                return self.grant_with_named_key(
+                    settings,
+                    request,
+                    named,
+                    owner,
+                    hold_id,
+                    active,
+                    terms,
+                    spender_module,
+                    now,
+                );
             }
             if let Some(card) = active {
                 self.ledger.abandon_card(card, now);
@@ -300,7 +319,17 @@ impl Published {
         let hold_id = existing.map(|hold| hold.hold_id().to_owned());
         // Opening a hold without spending does not need current totals or approval.
         if retry_estimate == Some(0) {
-            return self.grant_increment(request, owner, hold_id, active, terms, now);
+            return self.grant_with_named_key(
+                settings,
+                request,
+                named,
+                owner,
+                hold_id,
+                active,
+                terms,
+                spender_module,
+                now,
+            );
         }
         if settings.when_unreachable == WhenUnreachable::Stop && !self.fleet.synced(now) {
             let periods = BudgetPeriods::at(now, self.zone.zone());
@@ -410,7 +439,17 @@ impl Published {
                 }
             }
         }
-        self.grant_increment(request, owner, hold_id, active, terms, now)
+        self.grant_with_named_key(
+            settings,
+            request,
+            named,
+            owner,
+            hold_id,
+            active,
+            terms,
+            spender_module,
+            now,
+        )
     }
 
     fn grant_increment(
