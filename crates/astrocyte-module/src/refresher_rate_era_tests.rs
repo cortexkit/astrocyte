@@ -11,6 +11,8 @@ struct TimelineFusiform {
     /// How many more requests are answered before the catalog is gone, as after
     /// it stopped or the connection to it closed. `None` keeps answering.
     answers_left: std::sync::Mutex<Option<usize>>,
+    /// How often the catalog was asked for its status.
+    statuses: AtomicUsize,
 }
 
 impl TimelineFusiform {
@@ -42,6 +44,7 @@ impl CatalogConnection for TimelineFusiform {
         _: fusiform_protocol::StatusRequest,
     ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
         self.outside_write_transaction();
+        self.statuses.fetch_add(1, Ordering::SeqCst);
         self.answer()?;
         Ok(serde_json::from_value(
             json!({"source":"synthetic","catalog_version":self.version.load(Ordering::SeqCst),
@@ -130,6 +133,7 @@ fn rate_era_refresher_rereads_alias_and_twin_timelines_on_catalog_advance() {
         timeouts: Default::default(),
         failing: Vec::new(),
         answers_left: Default::default(),
+        statuses: Default::default(),
     });
     state
         .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
@@ -210,6 +214,7 @@ fn a_rate_write_refreshes_nothing_that_is_served_from_memory() {
         timeouts: Default::default(),
         failing: vec!["target-a".into()],
         answers_left: Default::default(),
+        statuses: Default::default(),
     });
     state
         .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
@@ -267,6 +272,7 @@ fn each_model_read_gets_its_own_deadline_and_reads_continue_between_ticks() {
         timeouts: Default::default(),
         failing: Vec::new(),
         answers_left: Default::default(),
+        statuses: Default::default(),
     });
     state
         .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
@@ -327,6 +333,7 @@ fn a_model_fusiform_cannot_serve_waits_before_it_is_tried_again() {
         timeouts: Default::default(),
         failing: vec!["slow".into()],
         answers_left: Default::default(),
+        statuses: Default::default(),
     });
     state
         .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
@@ -393,6 +400,7 @@ fn a_catalog_that_goes_away_ends_the_pass_without_blaming_the_models() {
         timeouts: Default::default(),
         failing: Vec::new(),
         answers_left: Default::default(),
+        statuses: Default::default(),
     });
     state
         .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
@@ -437,6 +445,120 @@ fn a_catalog_that_goes_away_ends_the_pass_without_blaming_the_models() {
     *peer.answers_left.lock().unwrap() = None;
     stage.rates_pending = rate_era_tick(&state, &mut stage.rate_backoff).unwrap();
     assert!(peer.requests.lock().unwrap().len() > read);
+}
+
+/// Two full pages of calls to one model, and one call to another after them.
+/// Returns the state, its catalog and the newest call's key.
+fn long_import(directory: &tempfile::TempDir) -> (Arc<SharedState>, Arc<TimelineFusiform>, i64) {
+    let state = Arc::new(state::leased_test_state(directory));
+    publish_desired(&state);
+    let newest = state
+        .ordered_write(|tx| {
+            tx.execute(
+                "WITH RECURSIVE calls(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM calls WHERE i<=?1)
+                 INSERT INTO usage_event(event_id,producer,producer_ref,recorded_at_ms,provider,model,charge_basis)
+                 SELECT 'call-'||i,'opencode','call-'||i,0,'openai',
+                        CASE WHEN i>?1 THEN 'late' ELSE 'known' END,'unknown' FROM calls",
+                [2 * DISCOVERY_PAGE],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok((tx.last_insert_rowid(), true))
+        })
+        .unwrap();
+    let peer = Arc::new(TimelineFusiform {
+        store: directory.path().join("ledger.db"),
+        version: std::sync::atomic::AtomicI64::new(1),
+        requests: Default::default(),
+        delay: Duration::ZERO,
+        timeouts: Default::default(),
+        failing: Vec::new(),
+        answers_left: Default::default(),
+        statuses: Default::default(),
+    });
+    state
+        .install_catalog(Some(CatalogClient::connect(peer.clone()).unwrap()))
+        .unwrap();
+    (state, peer, newest)
+}
+
+/// The newest call whose model is known to the rate cache.
+fn discovered_through(state: &SharedState) -> i64 {
+    state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT after_event_key FROM rate_cache_state WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap()
+}
+
+#[test]
+fn the_models_of_a_long_import_are_found_between_ticks_without_a_status_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, peer, newest) = long_import(&directory);
+    let mut stage = MultiplierStage::new(None);
+    stage.rates_pending = rate_era_tick(&state, &mut stage.rate_backoff).unwrap();
+    let requested = |model: &str| ("openai".to_string(), model.to_string());
+    assert_eq!(*peer.requests.lock().unwrap(), [requested("known")]);
+    assert!(
+        stage.rates_behind(),
+        "a full page of calls must keep the discovery going"
+    );
+    let statuses = peer.statuses.load(Ordering::SeqCst);
+
+    stage.fill_rates(&state);
+    assert!(discovered_through(&state) < newest);
+    assert!(stage.rates_behind());
+    stage.fill_rates(&state);
+    assert_eq!(discovered_through(&state), newest);
+    assert!(!stage.rates_behind(), "the last page was not full");
+    assert_eq!(
+        *peer.requests.lock().unwrap(),
+        [requested("known"), requested("late")]
+    );
+    assert_eq!(peer.statuses.load(Ordering::SeqCst), statuses);
+}
+
+#[test]
+fn a_failed_discovery_page_is_read_again_from_the_same_call_on_the_next_full_tick() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, peer, newest) = long_import(&directory);
+    let mut stage = MultiplierStage::new(None);
+    stage.rates_pending = rate_era_tick(&state, &mut stage.rate_backoff).unwrap();
+    let wakes = state.event_wakes();
+    let catalog = crate::event_wakes::Source::Catalog;
+    wakes.attached(&[catalog], true);
+    wakes.begin(catalog, true, NOW).unwrap().finish(true);
+    let statuses = peer.statuses.load(Ordering::SeqCst);
+    let through = discovered_through(&state);
+
+    let execute = |sql: &str| {
+        state
+            .with_conn(|conn| conn.execute_batch(sql).map_err(|error| error.to_string()))
+            .unwrap();
+    };
+    execute(
+        "CREATE TRIGGER refuse_page BEFORE UPDATE OF after_event_key ON rate_cache_state
+         BEGIN SELECT RAISE(ABORT,'fixture failure'); END",
+    );
+    stage.fill_rates(&state);
+    assert_eq!(discovered_through(&state), through);
+    assert!(!stage.rates_behind(), "no between-tick passes until then");
+    assert!(
+        wakes.begin(catalog, true, NOW + 30_000).is_none(),
+        "the catalog did not fail, so it is not asked again"
+    );
+
+    execute("DROP TRIGGER refuse_page");
+    stage.tick_days(&state, false, NOW, &AtomicBool::new(false));
+    assert!(stage.rates_behind());
+    stage.fill_rates(&state);
+    assert_eq!(discovered_through(&state), newest);
+    assert_eq!(peer.requests.lock().unwrap().last().unwrap().1, "late");
+    assert_eq!(peer.statuses.load(Ordering::SeqCst), statuses);
 }
 
 /// Serves one base model with a `fast` rate and no row for any other name.

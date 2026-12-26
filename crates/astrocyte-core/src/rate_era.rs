@@ -38,7 +38,8 @@ fn catalog_error(error: impl std::fmt::Debug) -> MultiplierError {
 }
 
 /// Discover only newly ingested calls. The cursor bounds both startup and steady-state work.
-pub fn discover(conn: &Connection, limit: i64) -> Result<(), MultiplierError> {
+/// Returns whether the page was full, so that more calls may wait behind it.
+pub fn discover(conn: &Connection, limit: i64) -> Result<bool, MultiplierError> {
     let after: i64 = conn.query_row(
         "SELECT after_event_key FROM rate_cache_state WHERE id=1",
         [],
@@ -55,21 +56,27 @@ pub fn discover(conn: &Connection, limit: i64) -> Result<(), MultiplierError> {
         ))
     })?;
     let mut last = after;
+    let mut read = 0;
+    let mut models = BTreeSet::new();
     for row in rows {
         let (key, provider, model) = row?;
         last = key;
+        read += 1;
         if let (Some(provider), Some(model)) = (provider, model) {
-            conn.execute(
-                "INSERT OR IGNORE INTO rate_model(provider,model) VALUES(?1,?2)",
-                params![provider, model],
-            )?;
+            models.insert((provider, model));
         }
+    }
+    for (provider, model) in models {
+        conn.execute(
+            "INSERT OR IGNORE INTO rate_model(provider,model) VALUES(?1,?2)",
+            params![provider, model],
+        )?;
     }
     conn.execute(
         "UPDATE rate_cache_state SET after_event_key=?1 WHERE id=1",
         [last],
     )?;
-    Ok(())
+    Ok(read == limit)
 }
 
 /// A catalog version change queues every known model, including targets no longer used directly.

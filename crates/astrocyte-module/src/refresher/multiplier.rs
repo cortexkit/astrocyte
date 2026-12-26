@@ -44,16 +44,24 @@ pub(crate) struct MultiplierStage {
     /// try again (tick ms) and the current wait (ms).
     fleet_retry: BTreeMap<(String, String), (i64, i64)>,
     fleet_memo: Memo,
-    /// The rates version whose model timelines are still being read, set
-    /// when a full tick's pass ran out of time. Passes then continue between
-    /// ticks until every model is read.
-    pub(super) rates_pending: Option<i64>,
+    /// What a full tick's pass left unread. Passes then continue between ticks
+    /// until every call is looked at and every model is read.
+    pub(super) rates_pending: Option<RatesPending>,
     /// Models whose last timeline read failed, and when to try them again.
     pub(super) rate_backoff: RateBackoff,
     /// The catalog copies' epoch the retry waits above belong to.
     trust_epoch: u64,
     /// The reported retry reason is that catalog data may not be used now.
     waits_for_trust: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RatesPending {
+    /// The rates version whose model timelines are being read.
+    version: i64,
+    /// The last page of recorded calls was full, so models named only by later
+    /// calls are not known yet.
+    more_calls: bool,
 }
 
 struct DatedPlanBackoff {
@@ -223,22 +231,49 @@ impl MultiplierStage {
             .insert(key, (now_ms.saturating_add(wait_ms), wait_ms));
     }
 
-    /// True while model timelines for the current catalog are still unread.
+    /// True while model timelines for the current catalog are still unread, or
+    /// recorded calls may still name unknown models.
     pub(crate) fn rates_behind(&self) -> bool {
         self.rates_pending.is_some()
     }
 
-    /// One between-tick pass over the unread timelines. A failure leaves the
-    /// rest to the next full tick, which reads the catalog version again. The
-    /// failure has to be noted for that: while catalog events arrive, a full
-    /// tick reads only after a failed read, a notice or the ten-minute backstop.
+    /// One between-tick pass: the next page of recorded calls, if the last one
+    /// was full, and then the unread timelines. Any failure leaves the rest to
+    /// the next full tick. After a failed catalog read, that tick has to read
+    /// the catalog version again. The failure has to be noted for that: while
+    /// catalog events arrive, a full tick reads only after a failed read, a
+    /// notice or the ten-minute backstop.
     pub(crate) fn fill_rates(&mut self, state: &SharedState) {
-        let Some(version) = self.rates_pending else {
+        let Some(RatesPending {
+            version,
+            mut more_calls,
+        }) = self.rates_pending.take()
+        else {
             return;
         };
+        if more_calls {
+            // As on a full tick, nothing goes on while the catalog may not be
+            // used. The first full tick after that continues at the same call.
+            if state.catalog_trust().waiting().is_some() {
+                return;
+            }
+            more_calls = match state.ordered_write(|tx| {
+                let more = astrocyte_core::rate_era::discover(tx, DISCOVERY_PAGE)
+                    .map_err(|error| error.message())?;
+                Ok((more, RATES_CHANGE_SERVED_STATE))
+            }) {
+                Ok(more) => more,
+                Err(error) => {
+                    tracing::warn!(target: "valuation", %error, "model discovery deferred");
+                    return;
+                }
+            };
+        }
         self.rates_pending = match rate_era_fill(state, version, &mut self.rate_backoff) {
-            Ok(true) => Some(version),
-            Ok(false) => None,
+            Ok(unread) => (unread || more_calls).then_some(RatesPending {
+                version,
+                more_calls,
+            }),
             Err(error) => {
                 tracing::warn!(target: "valuation", %error, "rate timeline refresh deferred");
                 state
@@ -727,6 +762,10 @@ fn disclose_stale_sources(
     }
 }
 
+/// How many recorded calls one pass looks at for models not known yet, which
+/// bounds how long it holds the writer. A first import records far more, so
+/// discovery continues between full ticks while the pages are full.
+const DISCOVERY_PAGE: i64 = 2000;
 /// How long one pass keeps starting new model reads. Every catalog change makes
 /// every model's timeline stale, a few hundred reads, so passes continue between
 /// full ticks until none is left, as the summary backlog does.
@@ -747,13 +786,14 @@ const RATES_CHANGE_SERVED_STATE: bool = false;
 
 /// Refresh served timelines before multiplier work. The writer is held only for
 /// discovery and publication. Timelines are keyed on fusiform's rates version,
-/// so a catalog move that changes no price queues nothing. Returns that version
-/// when models that may be tried now are still unread after the pass.
+/// so a catalog move that changes no price queues nothing. Returns what is left
+/// for the passes between full ticks: recorded calls not looked at yet, or
+/// unread models that may be tried now.
 #[cfg(test)]
 pub(super) fn rate_era_tick(
     state: &SharedState,
     backoff: &mut RateBackoff,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<RatesPending>, String> {
     catalog_rates_tick(state, backoff, None)
 }
 
@@ -761,7 +801,7 @@ pub(super) fn catalog_rates_tick(
     state: &SharedState,
     backoff: &mut RateBackoff,
     plan_prices: Option<&dyn PlanPriceSource>,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<RatesPending>, String> {
     let Some(catalog) = state.catalog_client() else {
         return Ok(None);
     };
@@ -783,14 +823,18 @@ fn rate_era_refresh(
     state: &SharedState,
     version: i64,
     backoff: &mut RateBackoff,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<RatesPending>, String> {
     use astrocyte_core::rate_era;
-    state.ordered_write(|tx| {
-        rate_era::discover(tx, 2000).map_err(|error| error.message())?;
+    let more_calls = state.ordered_write(|tx| {
+        let more = rate_era::discover(tx, DISCOVERY_PAGE).map_err(|error| error.message())?;
         rate_era::prepare(tx, version).map_err(|error| error.message())?;
-        Ok(((), RATES_CHANGE_SERVED_STATE))
+        Ok((more, RATES_CHANGE_SERVED_STATE))
     })?;
-    Ok(rate_era_fill(state, version, backoff)?.then_some(version))
+    let unread = rate_era_fill(state, version, backoff)?;
+    Ok((unread || more_calls).then_some(RatesPending {
+        version,
+        more_calls,
+    }))
 }
 
 /// Reads unread model timelines for `version` until the pass budget is spent,

@@ -1309,7 +1309,9 @@ others nor interrupts runner steps, quota events or publication. Pricing's
 per-measurement catalog reads are unaffected.
 Local rate-era model discovery and timeline filling still run each full tick
 against the last authoritative catalog version, so a newly ingested model does
-not wait for the next status backstop.
+not wait for the next status backstop. One pass looks at 2,000 recorded calls.
+While its page was full, as during a first import, discovery continues between
+full ticks alongside the timeline reads, without another status read.
 
 A batch of messages schedules one coalesced read cycle. It supplies no billing or
 fact evidence and proves no source complete. The attribution subject only selects

@@ -779,6 +779,59 @@ fn catalog_trust_refresh_drops_and_rereads_every_copy() {
 }
 
 #[test]
+fn catalog_withdrawn_stops_the_discovery_between_ticks_until_the_catalog_returns() {
+    let (directory, peer, mut tracker) = verified();
+    tracker
+        .state
+        .ordered_write(|tx| {
+            tx.execute(
+                "WITH RECURSIVE calls(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM calls WHERE i<=4000)
+                 INSERT INTO usage_event(event_id,producer,producer_ref,recorded_at_ms,provider,model,charge_basis)
+                 SELECT 'call-'||i,'opencode','call-'||i,0,'anthropic',
+                        CASE WHEN i>4000 THEN 'late' ELSE 'claude' END,'unknown' FROM calls",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(((), true))
+        })
+        .unwrap();
+    let full_tick = |tracker: &mut Tracker| {
+        tracker
+            .stage
+            .tick_days(&tracker.state, false, current_time_ms(), &NEVER_STOP);
+    };
+    let through = "SELECT after_event_key FROM rate_cache_state WHERE id=1";
+    full_tick(&mut tracker);
+    assert!(tracker.stage.rates_behind());
+    let before = tracker.count(through);
+
+    withdraw(&directory, &peer);
+    tracker.state.catalog_trust().expire_check_for_test();
+    assert_eq!(
+        tracker.state.check_catalog_trust(),
+        Some(Waiting::Withdrawn)
+    );
+    peer.take_calls();
+    tracker.stage.fill_rates(&tracker.state);
+    assert_eq!(tracker.count(through), before);
+    assert!(!tracker.stage.rates_behind());
+    assert!(peer.take_calls().is_empty());
+
+    recover(&directory, &peer);
+    tracker.state.catalog_trust().expire_check_for_test();
+    assert_eq!(tracker.state.check_catalog_trust(), None);
+    full_tick(&mut tracker);
+    assert!(tracker.stage.rates_behind());
+    tracker.stage.fill_rates(&tracker.state);
+    assert_eq!(
+        tracker.count(
+            "SELECT COUNT(*) FROM rate_model WHERE model='late' AND catalog_version IS NOT NULL"
+        ),
+        1
+    );
+}
+
+#[test]
 fn catalog_trust_missing_file_with_an_older_catalog_behaves_as_before() {
     let directory = tempfile::tempdir().unwrap();
     let peer = Peer::new();

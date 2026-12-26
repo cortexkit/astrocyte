@@ -537,4 +537,40 @@ fn rate_era_migration_seeds_models_from_existing_calls() {
     );
 }
 
+#[test]
+fn a_discovery_page_inserts_each_model_once_and_tells_whether_it_was_full() {
+    let conn = conn();
+    for (id, model) in [("a", "m"), ("b", "m"), ("c", "m"), ("d", "n")] {
+        conn.execute(
+            "INSERT INTO usage_event(event_id,producer,producer_ref,recorded_at_ms,charge_basis,provider,model) VALUES(?1,'p',?1,1,'unknown','openai',?2)",
+            [id, model],
+        )
+        .unwrap();
+    }
+    // The trigger also sees an insert that is then ignored as a duplicate.
+    conn.execute_batch(
+        "CREATE TABLE attempted(model TEXT);
+         CREATE TRIGGER note_attempt BEFORE INSERT ON rate_model
+         BEGIN INSERT INTO attempted VALUES(NEW.model); END;",
+    )
+    .unwrap();
+    let attempted = || -> Vec<String> {
+        conn.prepare("SELECT model FROM attempted ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert!(discover(&conn, 3).unwrap(), "the page was full");
+    assert_eq!(attempted(), ["m"]);
+    assert!(
+        !discover(&conn, 3).unwrap(),
+        "nothing waits behind this page"
+    );
+    assert_eq!(attempted(), ["m", "n"]);
+    assert!(!discover(&conn, 3).unwrap());
+    assert_eq!(attempted(), ["m", "n"]);
+}
+
 mod mode_names;
