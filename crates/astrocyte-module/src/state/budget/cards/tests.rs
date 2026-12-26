@@ -335,6 +335,75 @@ async fn budget_media_card_files_typed_scope_from_pre_upgrade_context_after_relo
     assert_eq!(filed["scope"]["media"]["rule"], reply["rule"]);
 }
 
+/// A saved crossing without its remaining amount must not be shown as "$0.00
+/// left". Its card isn't filed and its request is refused, while another card
+/// saved beside it is filed as usual.
+#[tokio::test]
+async fn budget_media_card_with_a_damaged_saved_limit_is_refused_and_not_filed() {
+    for crossed in ["crossed_media", "crossed_ordinary"] {
+        let state = test_state();
+        state.0.desired.write().unwrap().config.spend_limits = serde_json::from_value(json!({
+            "overall": {"day_usd": 1}, "at_limit": "card",
+            "media": [{"id":"project-video", "scope":{"project":"project"}, "kind":"video",
+                "mode":{"limit":1, "period":"once", "since_ms":FIRST_OF_MONTH}}]
+        }))
+        .unwrap();
+        state.reconcile_budget_at(
+            FIRST_OF_MONTH,
+            super::super::BudgetTimezone::Local("UTC".parse().unwrap()),
+        );
+        state.publish_card_capabilities(Some(Capabilities::default()));
+        let media = |id: &str| {
+            json!({"request_id":id, "kind":"media", "agent_id":"sage", "project_id":"project",
+                "est_cost_nanos":2 * ONE_DOLLAR, "media":{"kind":"video", "use":"alfonso",
+                    "provider":"Provider A", "model":"Model B", "output":"one video"}})
+        };
+        assert_eq!(
+            verdict(&state, media("damaged"), FIRST_OF_MONTH)["decision"],
+            "ask"
+        );
+        let healthy = verdict(&state, media("healthy"), FIRST_OF_MONTH);
+        assert_eq!(healthy["decision"], "ask");
+        assert!(state.flush_budget_mirror().unwrap());
+        state
+            .ordered_write(|tx| {
+                let changed = tx
+                    .execute(
+                        "UPDATE budget_card SET media_context=json_remove(media_context,?1)
+                         WHERE request_id='damaged' AND json_type(media_context,?1) IS NOT NULL",
+                        [format!("$.{crossed}[0].remaining_nanos")],
+                    )
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(changed, 1, "{crossed}");
+                Ok(((), true))
+            })
+            .unwrap();
+        state.reload_budget().unwrap();
+
+        let peer = Fake::default();
+        tick(&state, &peer, FIRST_OF_MONTH).await;
+        let filed: Vec<_> = peer
+            .0
+            .lock()
+            .unwrap()
+            .filings
+            .iter()
+            .map(|filing| filing["dedup_key"].clone())
+            .collect();
+        assert_eq!(filed, [healthy["card_id"].clone()], "{crossed}");
+
+        let refused = dispatch_with_clock(&state, OP_VERDICT, media("damaged"), || FIRST_OF_MONTH);
+        assert_eq!(refused.unwrap_err().0, "internal", "{crossed}");
+        let waiting = verdict(&state, media("healthy"), FIRST_OF_MONTH);
+        assert_eq!(waiting["decision"], "ask");
+        assert_eq!(waiting["card_id"], healthy["card_id"]);
+        state.with_budget_ledger(|ledger, _, _| {
+            assert_eq!(ledger.cards().len(), 2);
+            assert!(ledger.holds.by_request("damaged").is_none());
+        });
+    }
+}
+
 #[tokio::test]
 async fn budget_card_persists_before_filing_and_recovers_after_restart_before_send() {
     let temp = tempfile::tempdir().unwrap();

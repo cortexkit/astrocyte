@@ -344,8 +344,12 @@ fn describe_media(
                 let period = limit["period"].as_str().unwrap_or("spending");
                 format!("{scope} {period} limit")
             };
-            let cap = usd(limit["limit_nanos"].as_i64().unwrap_or_default());
-            let left = usd(limit["remaining_nanos"].as_i64().unwrap_or_default());
+            let amount = |member| {
+                super::media::saved_limit_amount(limit, member)
+                    .map(usd)
+                    .ok_or("Saved media card has a limit without its amounts.")
+            };
+            let (cap, left) = (amount("limit_nanos")?, amount("remaining_nanos")?);
             facts.push(json!({"label":label, "value":format!("{cap} limit, {left} left")}));
         }
     }

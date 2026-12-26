@@ -2347,7 +2347,9 @@ edits do not change that snapshot. Neither field appears for `default_ask` or
 `rule_id`, `scope`, optional scope target `id`, `covers`, `period`,
 `limit_nanos` and `remaining_nanos`. `media.limits` lists the saved crossed
 ordinary limits as budget/v1 `SpendLimit` objects plus `remaining_nanos`.
-Both arrays are present, including when empty.
+Both arrays are present, including when empty. If a saved limit has lost its
+`limit_nanos` or `remaining_nanos`, the card isn't filed and its request is
+refused `internal`, because the card would show an amount that isn't known.
 
 #### Status, events and watch
 

@@ -24,6 +24,12 @@ pub(super) fn is_alfonso_card(card: &BudgetCard) -> bool {
         .is_some()
 }
 
+/// An amount of a saved crossed limit. `None` when the saved row is damaged: a
+/// missing amount isn't zero, and an approval must not show one it doesn't know.
+pub(super) fn saved_limit_amount(limit: &Value, member: &str) -> Option<i64> {
+    limit[member].as_i64().filter(|nanos| *nanos >= 0)
+}
+
 pub(super) fn saved_card_media(
     card: &BudgetCard,
 ) -> Result<Option<(&CardContext, &MediaDetails)>, &'static str> {
@@ -46,6 +52,18 @@ pub(super) fn saved_card_media(
     };
     if !valid_cost {
         return Err("Saved budget card has an invalid request cost.");
+    }
+    let damaged_limit = context
+        .crossed_media
+        .iter()
+        .chain(&context.crossed_ordinary)
+        .any(|limit| {
+            ["limit_nanos", "remaining_nanos"]
+                .iter()
+                .any(|member| saved_limit_amount(limit, member).is_none())
+        });
+    if damaged_limit {
+        return Err("Saved budget card has a limit without its amounts.");
     }
     // Ordinary cards may save request costs too, but only Fonso media cards save rule or crossing details.
     let has_approval_context = context.rule.is_some()
