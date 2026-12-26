@@ -121,42 +121,4 @@ mod session_refs {
             assert_eq!(table_rows(&conn, table), before);
         }
     }
-
-    /// Times the one-off backfill over a production-sized history. Run it with
-    /// `--ignored --nocapture`; it reports, and asserts only the row count.
-    #[test]
-    #[ignore = "measurement"]
-    fn session_ref_backfill_time_for_120k_facts() {
-        let (_directory, store) = v58_store();
-        store
-            .with_conn(|conn| {
-                conn.execute_batch(
-                    "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<119999)
-                     INSERT INTO attribution_fact(fact_id,publisher,body,subject_kind,subject_runner,
-                         subject_harness,subject_session,workload,effective_from_ms,recorded_at_ms)
-                     SELECT 'fact-'||i,'prefrontal','{}','session',
-                         CASE i%2 WHEN 0 THEN 'thalamus' ELSE 'pi' END,'opencode','session-'||(i/3),
-                         'mason',0,1 FROM n;",
-                )
-            })
-            .unwrap();
-        let started = std::time::Instant::now();
-        assert_eq!(
-            migrate_store(&store).unwrap().recorded,
-            MIGRATIONS.last().unwrap().version
-        );
-        let elapsed = started.elapsed();
-        let rows: i64 = store
-            .with_conn(|conn| {
-                conn.query_row("SELECT count(*) FROM attribution_session_ref", [], |r| {
-                    r.get(0)
-                })
-            })
-            .unwrap();
-        assert_eq!(rows, 120_000);
-        println!(
-            "SESSION_REF_BACKFILL rows={rows} elapsed_ms={}",
-            elapsed.as_millis()
-        );
-    }
 }

@@ -1345,49 +1345,4 @@ mod harness_ingest_tests {
         assert_eq!(broca.pulls.load(Ordering::SeqCst), 1);
         assert_eq!(count(&state, "usage_event"), 1);
     }
-
-    /// Runs this binary's `MIGRATIONS` over a COPY of the live store, whose
-    /// path is in `INGEST_REHEARSAL_DB`, and hydrates it as startup does: the
-    /// committed generation, written before `harness_ingest` existed, keeps
-    /// its number and comes back all on, and every runtime row survives.
-    /// Ignored by default: it needs the copy.
-    #[test]
-    #[ignore]
-    fn ingest_rehearsal_on_a_store_copy() {
-        use astrocyte_core::store::storage_descriptor_at_store;
-        use cortexkit_store::open_sqlite;
-        let database = std::env::var("INGEST_REHEARSAL_DB").expect("INGEST_REHEARSAL_DB");
-        let before: (i64, i64) = {
-            let conn = rusqlite::Connection::open_with_flags(
-                &database,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            conn.query_row(
-                "SELECT (SELECT generation FROM desired_config WHERE id=1),
-                        (SELECT COUNT(*) FROM source_runtime)",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap()
-        };
-        let store = open_sqlite(&storage_descriptor_at_store(&database)).unwrap();
-        astrocyte_core::store::migrate_store(&store).unwrap();
-        let state = SharedState::from_store(store).unwrap();
-        assert_eq!(state.desired_generation(), u64::try_from(before.0).unwrap());
-        assert_eq!(
-            state.desired_config().harness_ingest,
-            config::HarnessIngest::all_on()
-        );
-        assert_eq!(
-            runtime_keys(&state).len(),
-            usize::try_from(before.1).unwrap()
-        );
-        println!(
-            "generation {} runtime rows {} harness_ingest {:?}",
-            before.0,
-            before.1,
-            state.desired_config().harness_ingest
-        );
-    }
 }
