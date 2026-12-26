@@ -23,7 +23,7 @@ use serde::Deserialize;
 use super::declared_roots::{self, Contained, RootsFile};
 use super::harness_drain::{self, DrainMode, HarnessSource};
 use super::opencode_source::{CursorHome, OpenCodeSource, ReadOptions, SessionOptions};
-use super::opencode_v2_source::OpenCodeV2Source;
+use super::opencode_v2_source::{EndedChats, OpenCodeV2Source};
 use super::read_marks;
 use super::SourceDrainError;
 use crate::state::SharedState;
@@ -118,16 +118,19 @@ struct Folder {
     v1: OpenCodeSource,
     v2: OpenCodeV2Source,
     folder_done: bool,
-    /// Sessions already seen done. A newly done session requires a full pass
-    /// even while the shared server continues writing other sessions.
+    /// Sessions already seen done.
     done_sessions: HashSet<String>,
+    /// Those of them whose final calls are still to be read. No further write
+    /// can come to such a session, so reading its rows to the end is enough.
+    ended: EndedChats,
     /// The full pass that records the final calls of what was done when it
     /// began.
     pass: Option<SettlingPass>,
-    /// Something was done only after `pass` began. The pass may already have
-    /// gone by its open calls, so it waits for the next one. All that are done
-    /// during one pass share the next: starting over for each of them would
-    /// never reach the end of a store whose sessions keep ending.
+    /// Something is done that only a full pass covers. If `pass` is running, it
+    /// may already have gone by the open calls of what was done since it began,
+    /// so this waits for the next one. All that are done during one pass share
+    /// the next: starting over for each of them would never reach the end of a
+    /// store whose sessions keep ending.
     owes_pass: bool,
     /// The final calls of everything done before this time are recorded.
     covered_from: Option<i64>,
@@ -157,25 +160,37 @@ impl Folder {
         self.covered_from = None;
     }
 
-    /// Note at `at` what is done now, and begin a full pass if something is
-    /// newly done and no pass is running.
+    /// Note at `at` what is done now.
     fn note_done(&mut self, at: i64, folder_done: bool, done_sessions: HashSet<String>) {
-        let newly_done =
-            (folder_done && !self.folder_done) || !done_sessions.is_subset(&self.done_sessions);
+        self.owes_pass |= folder_done && !self.folder_done;
         self.folder_done = folder_done;
+        self.ended.retain(&done_sessions);
+        self.ended
+            .extend(done_sessions.difference(&self.done_sessions).cloned());
         self.done_sessions = done_sessions;
-        if self.read_at.replace(at).is_some_and(|earlier| at < earlier) {
+        let earlier = self.read_at.replace(at);
+        if earlier.is_some_and(|earlier| at < earlier) {
             // The clock was set back. A session that ends now has an earlier
             // time than a pass that began before, but that pass can miss it.
             self.covered_from = None;
-            self.owes_pass |= self.pass.take().is_some();
+            self.owes_pass |= self.pass.take().is_some() || !self.ended.is_empty();
         }
+        // Nobody knows what ended before the first read, or when.
+        self.owes_pass |= earlier.is_none() && !self.ended.is_empty();
         if !self.folder_done && self.done_sessions.is_empty() {
             self.pass = None;
             self.owes_pass = false;
-            return;
         }
-        self.owes_pass |= newly_done;
+    }
+
+    /// Begin the full pass that is owed, unless one is running. A store whose
+    /// sessions can't be read one by one needs a pass for those that ended.
+    fn begin_owed_pass(&mut self, at: i64, reads_single_sessions: bool) {
+        self.owes_pass |= !reads_single_sessions && !self.ended.is_empty();
+        if self.owes_pass {
+            // That pass begins after they ended, so it reads their final calls.
+            self.ended = EndedChats::default();
+        }
         if self.owes_pass && self.pass.is_none() {
             self.owes_pass = false;
             self.pass = Some(SettlingPass {
@@ -189,9 +204,8 @@ impl Folder {
         }
     }
 
-    /// Note after a read how far the settling pass has come. Returns whether
-    /// everything done is covered.
-    fn note_read(&mut self, has_v1: bool) -> bool {
+    /// Note after a read how far the settling pass has come.
+    fn note_read(&mut self, has_v1: bool) {
         if let Some(pass) = &mut self.pass {
             pass.v1_finished |= !has_v1 || self.v1.full_pass_reached_high_water();
             pass.v2_finished |= self.v2.full_pass_reached_high_water();
@@ -200,7 +214,11 @@ impl Folder {
                 self.pass = None;
             }
         }
-        self.pass.is_none() && !self.owes_pass
+    }
+
+    /// Whether the final calls of everything done are read.
+    fn settled(&self) -> bool {
+        self.pass.is_none() && !self.owes_pass && self.ended.is_empty()
     }
 
     fn new(folder: &Path, database: &Path) -> Self {
@@ -216,6 +234,7 @@ impl Folder {
             v2: OpenCodeV2Source::declared(database.to_path_buf(), home(LAYOUT_V2)),
             folder_done: false,
             done_sessions: HashSet::new(),
+            ended: EndedChats::default(),
             pass: None,
             owes_pass: false,
             covered_from: None,
@@ -236,8 +255,8 @@ enum FolderRead {
     /// Read and committed.
     Read {
         /// The final calls of every folder and session done before this time are
-        /// recorded. `None` holds the watermark: a done folder or session has
-        /// not finished its settling pass, or a call waits for its payer.
+        /// recorded. `None` holds the watermark: those of a done folder or session
+        /// have never been read to the end, or a call waits for its payer.
         covered_from: Option<i64>,
         multiplier_unread: bool,
         multiplier_covered_through_ms: Option<i64>,
@@ -251,9 +270,10 @@ struct Cache {
     entries: Vec<Entry>,
     /// Readers by canonical folder path.
     folders: HashMap<PathBuf, Folder>,
-    /// The last pass read a store that has more to read: unread history or the
-    /// rest of a full pass (`HarnessSource::has_unread_history`). A store it
-    /// could not read, or no longer found, waits for the next full tick.
+    /// The last pass read a store that has more to read: unread history, the
+    /// rest of a full pass or of sessions that ended
+    /// (`HarnessSource::has_unread_history`). A store it could not read, or no
+    /// longer found, waits for the next full tick.
     unread_history: bool,
     warned: HashSet<String>,
 }
@@ -481,8 +501,9 @@ impl OpenCodeThalamusSource {
                     multiplier_covered_through_ms: covered_through,
                     quarantined: count,
                 }) => {
-                    cache.unread_history |=
-                        reader.v1.has_unread_history() || reader.v2.has_unread_history();
+                    cache.unread_history |= reader.v1.has_unread_history()
+                        || reader.v2.has_unread_history()
+                        || !reader.ended.is_empty();
                     match covered {
                         Some(from) => covered_from = covered_from.min(from),
                         None => complete = false,
@@ -665,8 +686,8 @@ fn read_folder(
         .collect::<HashSet<_>>();
     let done =
         matches!(&entry.store, Store::Folder(session) if session.state == SessionState::Done);
-    // A final full pass finds calls the tail could have missed, including
-    // incomplete rows below the cursor in a newly done shared session.
+    // The tail can have missed calls of what is newly done, such as incomplete
+    // rows below the cursor, so its rows are read once more.
     folder.note_done(at, done, done_sessions);
     let options = ReadOptions {
         work_class: match &entry.store {
@@ -676,7 +697,11 @@ fn read_folder(
         settled: done,
         sessions: matches!(&entry.store, Store::Shared { .. }).then_some(&sessions),
     };
-    let has_v1 = opencode_v2::has_v1_message_table(database, stop).map_err(read_error)?;
+    let opencode_v2::StoreLayout {
+        has_v1,
+        reads_single_sessions,
+    } = opencode_v2::store_layout(database, stop).map_err(read_error)?;
+    folder.begin_owed_pass(at, reads_single_sessions);
     let mut quarantined = 0;
     if has_v1 {
         let outcome = folder.v1.drain_declared(state, at, stop, options)?;
@@ -689,16 +714,28 @@ fn read_folder(
         // waits in other layouts and folders.
         state.set_payer_waiting(SOURCE_KEY, other_waiting + folder.payer_waiting());
     }
-    let outcome = folder
+    let imported_through = |session: &str| imported.get(session).copied().flatten();
+    let mut outcome = folder
         .v2
-        .drain_declared(state, at, stop, options, &|session| {
-            imported.get(session).copied().flatten()
-        })?;
+        .drain_declared(state, at, stop, options, &imported_through)?;
+    state.set_payer_waiting(SOURCE_KEY, other_waiting + folder.payer_waiting());
+    folder.note_read(has_v1);
+    if !folder.ended.is_empty() {
+        let read = folder.v2.read_ended_chats(
+            state,
+            at,
+            stop,
+            options,
+            &imported_through,
+            &mut folder.ended,
+        )?;
+        outcome.add_read(&read);
+        state.set_payer_waiting(SOURCE_KEY, other_waiting + folder.payer_waiting());
+    }
     tracing::debug!(target: "drain", recorded = outcome.recorded,
         skipped_imported = outcome.skipped_imported, skipped_recorded = outcome.skipped_recorded,
         "declared OpenCode 2 drain");
-    state.set_payer_waiting(SOURCE_KEY, other_waiting + folder.payer_waiting());
-    let settled = folder.note_read(has_v1);
+    let settled = folder.settled();
     let no_payer_waits = !folder.v1.has_payer_waits() && !folder.v2.has_payer_waits();
     let recorded_all = settled && no_payer_waits;
     if recorded_all {
@@ -1173,7 +1210,9 @@ mod tests {
                 "CREATE TABLE IF NOT EXISTS session_v2(id TEXT PRIMARY KEY,directory TEXT,path TEXT);
                 CREATE TABLE IF NOT EXISTS session_message(id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL,type TEXT NOT NULL,seq INTEGER NOT NULL,
-                    time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL,data TEXT NOT NULL);"
+                    time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL,data TEXT NOT NULL);
+                CREATE UNIQUE INDEX IF NOT EXISTS session_message_session_seq_idx
+                    ON session_message(session_id,seq);"
             }
         })
         .unwrap();
@@ -1664,6 +1703,7 @@ mod tests {
             false,
             T0 + i64::try_from(count).unwrap() + 1,
         );
+        f.drop_session_index();
         f.declare(vec![
             f.shared_entry(vec![Fixture::shared_session("done", true)])
         ]);

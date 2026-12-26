@@ -1148,6 +1148,7 @@ fn sessions_that_end_during_a_pass_share_the_next_one() {
     }
     fill(&database, Layout::V2, 1_500, T0 + 1);
     f.shared_call("s-39", "back", true, T0 + 2_000);
+    f.drop_session_index();
     let ended_at = |session: i64| T0 + (session + 1) * TICK;
     let tick = |at: i64| {
         f.declare(vec![f.shared_entry(
@@ -1212,6 +1213,7 @@ fn a_session_that_ends_while_the_roots_file_is_unusable_is_not_released_unread()
     f.shared_call("busy", "front", false, T0);
     fill(&database, Layout::V2, 1_500, T0 + 1);
     f.shared_call("ending", "back", false, T0 + 2_000);
+    f.drop_session_index();
     let declare = |ended: bool| {
         f.declare(vec![f.shared_entry(vec![
             Fixture::shared_session("busy", false),
@@ -1312,14 +1314,32 @@ fn a_clock_set_back_starts_the_settling_pass_over() {
     let done = |names: &[&str]| -> HashSet<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
     };
-    folder.note_done(T0, false, done(&["one"]));
-    folder.note_done(T0 + 1, false, done(&["one", "two"]));
-    assert_eq!(folder.pass.as_ref().unwrap().started_at, T0);
-    assert!(folder.owes_pass);
-    folder.note_done(T0 - 1_000, false, done(&["one", "two"]));
-    assert_eq!(folder.pass.as_ref().unwrap().started_at, T0 - 1_000);
-    assert!(!folder.owes_pass);
-    assert_eq!(folder.covered_from, None);
+    let mut read = |at, sessions: &[&str], single: bool| {
+        folder.note_done(at, false, done(sessions));
+        folder.begin_owed_pass(at, single);
+        let started = folder.pass.as_ref().map(|pass| pass.started_at);
+        (started, folder.owes_pass, folder.ended.is_empty())
+    };
+    // Without an index on the sessions, the next one waits for another pass.
+    assert_eq!(read(T0, &["one"], false), (Some(T0), false, true));
+    assert_eq!(read(T0 + 1, &["one", "two"], false), (Some(T0), true, true));
+    let back = T0 - 1_000;
+    assert_eq!(read(back, &["one", "two"], false), (Some(back), false, true));
+    // With one, it is read alone while the pass goes on.
+    let three = ["one", "two", "three"];
+    assert_eq!(read(back + 1, &three, true), (Some(back), false, false));
+    assert_eq!(read(back - 1, &three, true), (Some(back - 1), false, true));
+    // Without a pass, a session that waits needs one after the clock was set back.
+    folder.pass = None;
+    folder.covered_from = Some(back);
+    let mut read = |at, sessions: &[&str]| {
+        folder.note_done(at, false, done(sessions));
+        folder.begin_owed_pass(at, true);
+        (folder.pass.is_some(), folder.ended.is_empty(), folder.covered_from)
+    };
+    let four = ["one", "two", "three", "four"];
+    assert_eq!(read(back, &four), (false, false, Some(back)));
+    assert_eq!(read(back - 1, &four), (true, true, None));
 }
 
 #[test]
@@ -1617,4 +1637,630 @@ fn a_declared_store_leaves_its_compactions_to_the_payer_records() {
         assert_eq!(f.refs(), ["reply"], "shared: {shared}");
         assert_eq!(f.degraded(), None);
     }
+}
+
+impl Fixture {
+    fn shared_database(&self) -> PathBuf {
+        self.shared_path().join("opencode.db")
+    }
+
+    /// Declare one shared store with these sessions; `true` for done.
+    fn declare_shared(&self, sessions: &[(&str, bool)]) {
+        self.declare(vec![self.shared_entry(
+            sessions
+                .iter()
+                .map(|(session, done)| Self::shared_session(session, *done))
+                .collect(),
+        )]);
+    }
+
+    /// Give `session` `count` user rows named `<session>-<seq>`.
+    fn fill_session(&self, session: &str, count: i64) {
+        store(&self.shared_database(), Layout::V2)
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<?2-1)
+                 INSERT INTO session_message
+                 SELECT ?1||'-'||i,?1,'user',i,?3,?3,'{}' FROM n",
+                params![session, count, CREATED],
+            )
+            .unwrap();
+    }
+
+    /// Turn a row into a call that only a full pass or a read of its session
+    /// finds, because the tail has read the row before.
+    fn unseen_call(&self, id: &str, complete: bool, updated: i64) {
+        rewrite(
+            &self.shared_database(),
+            Layout::V2,
+            id,
+            "assistant",
+            updated,
+            &payload(Layout::V2, complete),
+        );
+    }
+
+    fn probe(&self) -> crate::refresher::opencode_v2_source::SweepProbe {
+        self.source.single_v2_probe().unwrap()
+    }
+
+    /// Tick from `at` until the first pass has ended and a tail follows it.
+    /// Returns the time of the last tick.
+    fn read_through(&self, mut at: i64) -> i64 {
+        for part in ["pass", "tail"] {
+            self.tick(at);
+            while self.source.has_unread_history() {
+                at += TICK;
+                assert!(at < T0 + 100 * TICK, "the first {part} never ended");
+                self.tick(at);
+            }
+            at += TICK;
+        }
+        at - TICK
+    }
+
+    /// Leave the shared store without the index that leads to one session's
+    /// rows, so that a session that ends takes a full pass.
+    fn drop_session_index(&self) {
+        store(&self.shared_database(), Layout::V2)
+            .execute_batch("DROP INDEX session_message_session_seq_idx")
+            .unwrap();
+    }
+}
+
+fn covered(at: i64) -> Option<i64> {
+    Some(at - WATERMARK_MARGIN_MS)
+}
+
+#[test]
+fn an_ended_session_costs_the_same_in_a_store_of_any_size() {
+    let measure = |others: i64| {
+        let f = Fixture::new();
+        for other in 0..others {
+            f.fill_session(&format!("other-{other}"), 50);
+        }
+        f.fill_session("ending", 20);
+        f.shared_call("ending", "last", true, T0);
+        f.declare_shared(&[("ending", false)]);
+        let at = f.read_through(T0);
+        let before = f.probe();
+
+        f.declare_shared(&[("ending", true)]);
+        f.tick(at + TICK);
+        let after = f.probe();
+        assert_eq!(f.watermark(), covered(at + TICK));
+        assert_eq!((after.in_sweep, after.read_from), (false, before.read_from));
+        assert_eq!((after.verified, after.tail), (before.verified, before.tail));
+        f.tick(at + 2 * TICK);
+        assert_eq!(f.probe().ended_chats, after.ended_chats, "read once");
+        (after.vm_steps, after.ended_chats)
+    };
+    let (small, large) = (measure(10), measure(100));
+    assert_eq!(small.1.rows, 21);
+    assert_eq!(small, large);
+}
+
+/// The tail read the row before it became a call, so only the read of its
+/// session can find it. A full pass over this store takes many drains.
+#[test]
+fn a_call_that_the_tail_has_gone_by_is_recorded_when_its_session_ends() {
+    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+
+    let f = Fixture::new();
+    f.fill_session("ending", 2);
+    f.shared_call("ending", "in-flight", false, T0);
+    fill(&f.shared_database(), Layout::V2, 1_500, T0 + 1);
+    f.declare_shared(&[("ending", false), ("session", false)]);
+    set_sweep_limits_for_tests(Some((500, 1_000)));
+    let at = f.read_through(T0);
+    let progress = f.v2_progress(&f.shared_path());
+    assert_eq!(f.probe().open, 1);
+    f.unseen_call("ending-1", false, at + 1);
+    f.tick(at + TICK);
+    assert!(f.refs().is_empty());
+
+    f.declare_shared(&[("ending", true), ("session", false)]);
+    f.tick(at + 2 * TICK);
+    set_sweep_limits_for_tests(None);
+    assert_eq!(f.refs(), ["ending-1", "in-flight"]);
+    assert_eq!(f.watermark(), covered(at + 2 * TICK));
+    assert_eq!(f.probe().open, 0);
+    assert_eq!(f.v2_progress(&f.shared_path()), progress);
+}
+
+#[test]
+fn a_session_that_ends_while_another_is_read_waits_and_each_row_is_read_once() {
+    use crate::refresher::opencode_v2_source::set_page_limits_for_tests;
+
+    let f = Fixture::new();
+    f.fill_session("first", 10);
+    f.fill_session("second", 3);
+    f.declare_shared(&[("first", false), ("second", false)]);
+    set_page_limits_for_tests(Some((4, 2_000)));
+    let mut at = f.read_through(T0);
+    let held = f.watermark();
+    f.unseen_call("first-9", true, at);
+    f.unseen_call("second-2", false, at);
+
+    let mut read = Vec::new();
+    for second_done in [false, true, true, true] {
+        assert_eq!(f.watermark(), held);
+        f.declare_shared(&[("first", true), ("second", second_done)]);
+        at += TICK;
+        f.tick(at);
+        assert_eq!(f.source.has_unread_history(), read.len() < 3);
+        read.push(f.probe().ended_chats.rows);
+    }
+    set_page_limits_for_tests(None);
+    assert_eq!(read, [4, 8, 12, 13]);
+    assert_eq!(f.refs(), ["first-9", "second-2"]);
+    assert_eq!(f.watermark(), covered(at));
+    assert_eq!(f.degraded(), None);
+}
+
+#[test]
+fn a_session_that_ends_during_a_scheduled_pass_does_not_start_it_over() {
+    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+
+    let f = Fixture::new();
+    f.fill_session("ending", 2);
+    fill(&f.shared_database(), Layout::V2, 1_500, T0 + 1);
+    f.declare_shared(&[("ending", false)]);
+    set_sweep_limits_for_tests(Some((500, 1_000)));
+    let before = f.read_through(T0);
+    f.unseen_call("ending-1", false, before);
+    // The open call keeps the pass from ending in one drain.
+    let started = before + 61 * 60_000;
+    f.tick(started);
+    assert!(f.probe().in_sweep, "the scheduled pass took one drain");
+
+    f.declare_shared(&[("ending", true)]);
+    f.tick(started + TICK);
+    assert!(f.probe().in_sweep);
+    assert_eq!(f.refs(), ["ending-1"]);
+    assert_eq!(f.watermark(), covered(started + TICK));
+    let mut at = started + TICK;
+    while f.probe().in_sweep {
+        at += TICK;
+        assert!(at < started + 100 * TICK, "the pass never ended");
+        f.tick(at);
+        assert_eq!(f.watermark(), covered(at));
+    }
+    set_sweep_limits_for_tests(None);
+    assert_eq!(f.probe().read_from, Some(started));
+    assert_eq!(f.probe().ended_chats.rows, 2);
+}
+
+/// The first pass, which no tail accompanies, has met the call in flight.
+#[test]
+fn an_ended_sessions_open_call_is_no_longer_waited_for() {
+    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+
+    let f = Fixture::new();
+    f.shared_call("ending", "in-flight", false, T0);
+    fill(&f.shared_database(), Layout::V2, 1_500, T0 + 1);
+    f.declare_shared(&[("ending", false)]);
+    set_sweep_limits_for_tests(Some((500, 1_000)));
+    let mut at = T0;
+    f.tick(at);
+    while f.probe().open == 0 {
+        at += TICK;
+        assert!(at < T0 + 100 * TICK, "the pass never met the open call");
+        f.tick(at);
+    }
+    assert!(f.probe().in_sweep);
+    f.declare_shared(&[("ending", true)]);
+    f.tick(at + TICK);
+    set_sweep_limits_for_tests(None);
+    assert_eq!(f.refs(), ["in-flight"]);
+    assert_eq!(f.probe().open, 0);
+}
+
+#[test]
+fn an_error_while_an_ended_session_is_read_holds_the_watermark_until_it_is_read() {
+    use crate::refresher::opencode_v2_source::set_page_limits_for_tests;
+
+    let f = Fixture::new();
+    f.fill_session("ending", 10);
+    f.declare_shared(&[("ending", false)]);
+    set_page_limits_for_tests(Some((4, 2_000)));
+    let at = f.read_through(T0);
+    let held = f.watermark();
+    for id in ["ending-1", "ending-5", "ending-9"] {
+        f.unseen_call(id, true, at);
+    }
+    f.declare_shared(&[("ending", true)]);
+    f.tick(at + TICK);
+    assert_eq!(f.refs(), ["ending-1"]);
+
+    f.sql(
+        "CREATE TRIGGER fail_record BEFORE INSERT ON usage_event
+           BEGIN SELECT RAISE(ABORT, 'injected record failure'); END;",
+    );
+    f.tick(at + 2 * TICK);
+    assert!(f.degraded().unwrap().contains("injected record failure"));
+    assert!(!f.source.has_unread_history(), "it waits for the next tick");
+    assert_eq!((f.refs().len(), f.watermark()), (1, held));
+
+    f.sql("DROP TRIGGER fail_record;");
+    f.tick(at + 3 * TICK);
+    assert_eq!((f.refs().len(), f.watermark()), (2, held));
+    f.tick(at + 4 * TICK);
+    set_page_limits_for_tests(None);
+    assert_eq!(f.refs(), ["ending-1", "ending-5", "ending-9"]);
+    assert_eq!(f.watermark(), covered(at + 4 * TICK));
+    assert_eq!(f.probe().ended_chats.rows, 10);
+    assert_eq!(f.degraded(), None);
+}
+
+/// Nobody knows which sessions end while the roots file can't be used, so the reads
+/// of that time cover none of them.
+#[test]
+fn a_session_that_ended_unnoticed_is_released_only_after_it_is_read() {
+    use crate::refresher::opencode_v2_source::set_page_limits_for_tests;
+
+    let f = Fixture::new();
+    f.fill_session("ending", 6);
+    f.declare_shared(&[("ending", false)]);
+    set_page_limits_for_tests(Some((4, 2_000)));
+    let at = f.read_through(T0);
+    let held = f.watermark();
+    f.unseen_call("ending-5", false, at);
+    fs::write(&f.roots, "{").unwrap();
+    f.tick(at + TICK);
+    f.declare_shared(&[("ending", true)]);
+    f.tick(at + 2 * TICK);
+    assert_eq!((f.refs().len(), f.watermark()), (0, held));
+    f.tick(at + 3 * TICK);
+    set_page_limits_for_tests(None);
+    assert_eq!(f.refs(), ["ending-5"]);
+    assert_eq!(f.watermark(), covered(at + 3 * TICK));
+}
+
+/// Stop a drain in each of its transactions in turn. The last one is that of the
+/// ended session's page.
+#[test]
+fn a_stop_while_an_ended_session_is_read_loses_nothing() {
+    use crate::refresher::forked_copies::test_seam::after_next_page_read;
+    use crate::refresher::opencode_v2_source::set_page_limits_for_tests;
+
+    fn stop_in_transaction(earlier: usize, stop: Arc<AtomicBool>) {
+        after_next_page_read(move || {
+            if earlier == 0 {
+                stop.store(true, Ordering::Relaxed);
+            } else {
+                stop_in_transaction(earlier - 1, stop);
+            }
+        });
+    }
+
+    let f = Fixture::new();
+    f.fill_session("ending", 6);
+    f.declare_shared(&[("ending", false)]);
+    set_page_limits_for_tests(Some((4, 2_000)));
+    let mut at = f.read_through(T0);
+    let held = f.watermark();
+    f.unseen_call("ending-1", true, at);
+    f.unseen_call("ending-5", true, at);
+    f.declare_shared(&[("ending", true)]);
+    at += TICK;
+    f.tick(at);
+    assert_eq!(f.refs(), ["ending-1"]);
+    let mut stops = 0;
+    loop {
+        at += TICK;
+        let stop = Arc::new(AtomicBool::new(false));
+        stop_in_transaction(stops, stop.clone());
+        let result = f.source.drain(&f.state, at, &stop);
+        if !stop.load(Ordering::Relaxed) {
+            assert_eq!(result.unwrap(), None);
+            break;
+        }
+        assert!(matches!(result, Err(SourceDrainError::Stopped)), "{stops}");
+        assert_eq!(f.refs(), ["ending-1"], "{stops}");
+        assert_eq!(f.watermark(), held, "{stops}");
+        assert_eq!(f.probe().ended_chats.rows, 4, "{stops}");
+        stops += 1;
+    }
+    set_page_limits_for_tests(None);
+    assert!(stops > 0);
+    assert_eq!(f.refs(), ["ending-1", "ending-5"]);
+    assert_eq!(f.probe().ended_chats.rows, 6);
+    assert_eq!(f.watermark(), covered(at));
+}
+
+#[test]
+fn an_ended_session_still_takes_a_full_pass_where_reading_it_alone_proves_nothing() {
+    for cause in ["a start", "both layouts", "no index"] {
+        let mut f = Fixture::new();
+        f.fill_session("ending", 2);
+        f.declare_shared(&[("ending", false)]);
+        let at = f.read_through(T0) + TICK;
+        f.unseen_call("ending-1", false, at);
+        match cause {
+            "a start" => f.restart(),
+            "both layouts" => drop(store(&f.shared_database(), Layout::V1)),
+            _ => f.drop_session_index(),
+        }
+        f.declare_shared(&[("ending", true)]);
+        f.tick(at);
+        assert_eq!(f.probe().read_from, Some(at), "{cause}");
+        assert_eq!(f.probe().ended_chats.pages, 0, "{cause}");
+        assert_eq!(f.refs(), ["ending-1"], "{cause}");
+        assert_eq!(f.watermark(), covered(at), "{cause}");
+    }
+}
+
+/// A random history of chats in two equal stores. One lacks the index, so its
+/// ended chats take full passes; the other's are read alone. Whenever a store's
+/// watermark covers a chat, all calls of the chat are in its ledger, and in the
+/// end both ledgers hold the same.
+#[test]
+fn ended_sessions_are_recorded_like_in_a_full_pass() {
+    use crate::refresher::opencode_v2_source::set_page_limits_for_tests;
+    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+
+    /// Short enough that no scheduled pass finds what reading a chat missed.
+    const STEP: i64 = 5_000;
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, bound: usize) -> usize {
+            // SplitMix64.
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            usize::try_from((z ^ (z >> 31)) % u64::try_from(bound).unwrap()).unwrap()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Row {
+        id: String,
+        seq: i64,
+        kind: &'static str,
+        updated: Value,
+        data: String,
+        /// It can still change.
+        open: bool,
+        billed: bool,
+    }
+
+    #[derive(Default)]
+    struct Chat {
+        name: String,
+        rows: Vec<Row>,
+        imported_through: Option<i64>,
+        managed: bool,
+        done_at: Option<i64>,
+    }
+
+    fn write(row: &mut Row, kind: usize, at: i64) {
+        let mut data = payload(Layout::V2, true);
+        data["time"] = json!({"created": at - 5, "completed": at});
+        (row.kind, row.open, row.billed) = ("assistant", false, true);
+        row.updated = json!(at);
+        match kind {
+            0 => (row.kind, row.open, row.billed, data) = ("user", true, false, json!({})),
+            1 => {
+                data["time"]["completed"] = Value::Null;
+                row.open = true;
+            }
+            2 => {
+                data["time"]["completed"] = Value::Null;
+                data["tokens"] = Value::Null;
+                (row.open, row.billed) = (true, false);
+            }
+            3 => {
+                (row.kind, row.billed) = ("compaction", false);
+                data["status"] = json!("completed");
+            }
+            4 => {
+                data["model"] = Value::Null;
+                row.billed = false;
+            }
+            5 => {
+                row.updated = json!("not a time");
+                row.billed = false;
+            }
+            _ => {}
+        }
+        row.data = data.to_string();
+    }
+
+    fn save(stores: &[Fixture; 2], chat: &str, row: &Row) {
+        for f in stores {
+            let conn = Connection::open(f.shared_database()).unwrap();
+            conn.pragma_update(None, "synchronous", "OFF").unwrap();
+            let updated = match &row.updated {
+                Value::String(text) => rusqlite::types::Value::Text(text.clone()),
+                number => rusqlite::types::Value::Integer(number.as_i64().unwrap()),
+            };
+            conn.execute(
+                "INSERT INTO session_message VALUES (?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(id) DO UPDATE SET type=excluded.type,
+                     time_updated=excluded.time_updated,data=excluded.data",
+                params![row.id, chat, row.kind, row.seq, CREATED, updated, row.data],
+            )
+            .unwrap();
+        }
+    }
+
+    let ledger = |f: &Fixture| -> Vec<String> {
+        f.state
+            .with_conn(|conn| {
+                let mut lines = Vec::new();
+                for sql in [
+                    "SELECT json_array(e.producer_ref,e.session,e.work_class,e.runner,e.provider,
+                         e.model,e.occurred_at_ms,e.charge_basis,e.auth_selection,e.account_ref,
+                         d.finish,m.role,m.source,m.quantity_units)
+                     FROM usage_event e JOIN measurement m USING(event_key)
+                     LEFT JOIN step_detail d USING(event_key) ORDER BY 1",
+                    "SELECT json_array(locator,reason) FROM set_aside_record ORDER BY 1",
+                    "SELECT json_array(COUNT(*)) FROM rejected_delivery",
+                ] {
+                    let mut statement = conn.prepare(sql).unwrap();
+                    let rows = statement.query_map([], |row| row.get::<_, String>(0)).unwrap();
+                    lines.extend(rows.map(Result::unwrap));
+                }
+                Ok(lines)
+            })
+            .unwrap()
+    };
+
+    set_page_limits_for_tests(Some((7, 2_000)));
+    set_sweep_limits_for_tests(Some((40, 2_000)));
+    let (mut copies, mut waits, mut set_aside) = (0, 0, 0);
+    for seed in if cfg!(windows) { 0..4 } else { 0..24 } {
+        let mut rng = Rng(seed);
+        let stores = [Fixture::new(), Fixture::new()];
+        for f in &stores {
+            // The first message of an empty store would start another pass.
+            f.fill_session("front", 1);
+        }
+        stores[1].drop_session_index();
+        let mut chats: Vec<Chat> = Vec::new();
+        let mut payers: Vec<(String, String, i64)> = Vec::new();
+        let mut next_id = 0;
+        let mut at = T0;
+        let mut first_pass = None;
+        for step in 0..200 {
+            assert!(step < 199, "seed {seed}: a watermark never covered every chat");
+            let ending = step >= 25;
+            at += STEP;
+            if !ending {
+                for _ in 0..1 + rng.below(4) {
+                    let active: Vec<usize> = (0..chats.len())
+                        .filter(|chat| chats[*chat].done_at.is_none())
+                        .collect();
+                    if active.is_empty() || rng.below(5) == 0 {
+                        let mut chat = Chat {
+                            name: format!("chat-{}", chats.len()),
+                            managed: rng.below(3) == 0,
+                            ..Chat::default()
+                        };
+                        if !chats.is_empty() && rng.below(2) == 0 {
+                            let original = &chats[rng.below(chats.len())];
+                            chat.imported_through = original.rows.last().map(|row| row.seq);
+                            for row in &original.rows {
+                                next_id += 1;
+                                let mut copy = row.clone();
+                                copy.id = format!("m-{next_id}");
+                                (copy.open, copy.billed) = (false, false);
+                                save(&stores, &chat.name, &copy);
+                                chat.rows.push(copy);
+                            }
+                            copies += 1;
+                        }
+                        if chat.managed {
+                            for f in &stores {
+                                f.sql(&format!("INSERT INTO thalamus_payer_session VALUES ('opencode','{}','owner',0)", chat.name));
+                            }
+                        }
+                        chats.push(chat);
+                        continue;
+                    }
+                    let index = active[rng.below(active.len())];
+                    let chat = &mut chats[index];
+                    let changeable: Vec<usize> = (0..chat.rows.len())
+                        .filter(|row| chat.rows[*row].open)
+                        .collect();
+                    // A user row that becomes a call is one the tail can miss.
+                    let row = if !changeable.is_empty() && rng.below(2) == 0 {
+                        changeable[rng.below(changeable.len())]
+                    } else {
+                        next_id += 1;
+                        chat.rows.push(Row {
+                            id: format!("m-{next_id}"),
+                            // Numbers may have gaps.
+                            seq: chat.rows.last().map_or(0, |row| row.seq + 1)
+                                + i64::try_from(rng.below(2)).unwrap(),
+                            kind: "user",
+                            updated: Value::Null,
+                            data: String::new(),
+                            open: true,
+                            billed: false,
+                        });
+                        chat.rows.len() - 1
+                    };
+                    let kind = if rng.below(3) == 0 { 0 } else { rng.below(9) };
+                    let row = &mut chat.rows[row];
+                    write(row, kind, at);
+                    save(&stores, &chat.name, row);
+                }
+            }
+            for chat in &mut chats {
+                if chat.done_at.is_none() && (ending || rng.below(12) == 0) {
+                    chat.done_at = Some(at);
+                    for row in chat.rows.iter().filter(|row| row.billed && chat.managed) {
+                        let delay = STEP * i64::try_from(rng.below(6)).unwrap();
+                        payers.push((chat.name.clone(), row.id.clone(), at + delay));
+                    }
+                }
+            }
+            let sessions: Vec<Value> = chats
+                .iter()
+                .map(|chat| {
+                    let mut session = Fixture::shared_session(&chat.name, chat.done_at.is_some());
+                    session["owner_principal"] = json!(format!("owner of {}", chat.name));
+                    if let Some(through) = chat.imported_through {
+                        session["imported_through_seq"] = json!(through);
+                    }
+                    session
+                })
+                .collect();
+            for f in &stores {
+                for (session, step, _) in payers.iter().filter(|(_, _, due)| *due <= at) {
+                    f.sql(&format!(
+                        "INSERT INTO thalamus_payer_record
+                         (attempt_id,seq,incarnation,harness,session,request_kind,step_ref,
+                          recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref)
+                         VALUES ('{step}',1,'first','opencode','{session}','main','{step}',{at},
+                                 'anthropic','claude-sonnet-4','metered_api','login','account')"
+                    ));
+                }
+                f.declare(vec![f.shared_entry(sessions.clone())]);
+                f.tick(at);
+                assert_eq!(f.degraded(), None, "seed {seed}, step {step}");
+                let refs: HashSet<String> = f.refs().into_iter().collect();
+                let watermark = f.watermark();
+                for chat in &chats {
+                    if chat.done_at.is_some_and(|done| Some(done) <= watermark) {
+                        for row in chat.rows.iter().filter(|row| row.billed) {
+                            assert!(
+                                refs.contains(&row.id),
+                                "seed {seed}, step {step}: {} is covered without {}",
+                                chat.name,
+                                row.id
+                            );
+                        }
+                    }
+                }
+            }
+            waits += usize::from(stores[0].state.payer_waiting().get(SOURCE_KEY) != Some(&0));
+            payers.retain(|(_, _, due)| *due > at);
+            if first_pass.is_none() && !stores[0].probe().in_sweep {
+                first_pass = stores[0].probe().read_from;
+            }
+            if ending && stores.iter().all(|f| f.watermark() >= Some(T0 + 26 * STEP)) {
+                break;
+            }
+        }
+        let [alone, by_pass] = [stores[0].probe(), stores[1].probe()];
+        assert_eq!(alone.read_from, first_pass, "seed {seed}");
+        assert!(alone.ended_chats.rows > 0, "seed {seed}");
+        assert_eq!(by_pass.ended_chats.rows, 0, "seed {seed}");
+        let expected = ledger(&stores[1]);
+        assert_eq!(ledger(&stores[0]), expected, "seed {seed}");
+        let billed: HashSet<&String> = chats
+            .iter()
+            .flat_map(|chat| chat.rows.iter().filter(|row| row.billed))
+            .map(|row| &row.id)
+            .collect();
+        assert_eq!(stores[0].refs().iter().collect::<HashSet<_>>(), billed, "seed {seed}");
+        set_aside += expected.iter().filter(|line| line.contains("session_message:")).count();
+    }
+    set_page_limits_for_tests(None);
+    set_sweep_limits_for_tests(None);
+    assert!(copies > 0 && waits > 0 && set_aside > 0);
 }

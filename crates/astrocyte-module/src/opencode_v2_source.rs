@@ -3,7 +3,7 @@
 //! v1 rows remain the v1 reader's responsibility, including migrated copies.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -17,8 +17,8 @@ use astrocyte_readers::sessions::opencode::{
     OpenCodeMessage, OpenCodeReadError, OpenCodeScanCost, OpenCodeTailRequest,
 };
 use astrocyte_readers::sessions::opencode_v2::{
-    self, Page, SessionPolicy, SweepCoverage, SweepLineage, SweepMark, TailPageRequest,
-    TailPending, TailReader, TimeLimit,
+    self, EndedSessionsRequest, Page, SessionPolicy, SessionPosition, SweepCoverage, SweepLineage,
+    SweepMark, TailPageRequest, TailPending, TailReader, TimeLimit,
 };
 
 use super::forked_copies::{log_skipped, OpenCodeCopies, PageStore};
@@ -39,9 +39,12 @@ pub(crate) const SOURCE_KEY: &str = "opencode-v2";
 /// The shortest time between two full passes. `FullPassSchedule` waits longer
 /// where a pass is costly.
 const FULL_INTERVAL: i64 = 60 * 60 * 1_000;
-/// How long one read transaction of a repeated pass may keep starting work.
-/// OpenCode's write-ahead log grows while it is open.
+/// How long one read transaction of a repeated pass, or of the chats that have
+/// ended, may keep starting work. OpenCode's write-ahead log grows while it is
+/// open.
 const PAGE_TIME: Duration = Duration::from_millis(500);
+/// How much message data one page of the chats that have ended reads.
+const ENDED_CHATS_PAGE_BYTES: usize = 32 * 1024 * 1024;
 const OPEN_CAP: usize = 4_096;
 pub(crate) const PAGE_LIMIT: usize = 2_000;
 // Without a verified mark, a new tail starts this many rowids below the top.
@@ -129,6 +132,8 @@ struct Cache {
     sweep_picture: Option<StorePicture>,
     #[cfg(test)]
     last_vm_steps: u64,
+    #[cfg(test)]
+    ended_chats: EndedChatsCost,
 }
 
 impl Cache {
@@ -209,14 +214,14 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    /// Count what a tail read recorded before this full page.
-    fn add_tail(&mut self, tail: &Self) {
-        self.recorded += tail.recorded;
-        self.skipped_legacy += tail.skipped_legacy;
-        self.skipped_imported += tail.skipped_imported;
-        self.skipped_recorded += tail.skipped_recorded;
-        self.skipped_copies += tail.skipped_copies;
-        self.cost.add_assign_saturating(&tail.cost);
+    /// Count what another read of the same drain recorded.
+    pub(crate) fn add_read(&mut self, read: &Self) {
+        self.recorded += read.recorded;
+        self.skipped_legacy += read.skipped_legacy;
+        self.skipped_imported += read.skipped_imported;
+        self.skipped_recorded += read.skipped_recorded;
+        self.skipped_copies += read.skipped_copies;
+        self.cost.add_assign_saturating(&read.cost);
     }
 }
 
@@ -249,6 +254,47 @@ pub(crate) struct OpenCodeV2Source {
     waiting: Mutex<WaitQueue>,
 }
 
+/// Chats of a shared store that have ended and are still to be read, each from its
+/// first row to its last. Kept in memory only: a reader that has just started
+/// can't know which chats ended before, so its first read is a full pass.
+#[derive(Debug, Default)]
+pub(crate) struct EndedChats {
+    sessions: Vec<String>,
+    /// Where the last page ended in the first of them.
+    position: Option<SessionPosition>,
+}
+
+impl EndedChats {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    pub(crate) fn extend(&mut self, sessions: impl IntoIterator<Item = String>) {
+        self.sessions.extend(sessions);
+    }
+
+    /// Forget the chats that `ended` no longer lists.
+    pub(crate) fn retain(&mut self, ended: &HashSet<String>) {
+        if self
+            .sessions
+            .first()
+            .is_some_and(|first| !ended.contains(first))
+        {
+            self.position = None;
+        }
+        self.sessions.retain(|session| ended.contains(session));
+    }
+}
+
+/// What reading ended chats has cost since the reader started.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EndedChatsCost {
+    pub pages: usize,
+    pub rows: usize,
+    pub vm_steps: u64,
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SweepProbe {
@@ -265,6 +311,7 @@ pub(crate) struct SweepProbe {
     pub open: usize,
     /// Calls held for a payer record.
     pub waiting: usize,
+    pub ended_chats: EndedChatsCost,
 }
 
 pub(crate) fn registered() -> OpenCodeV2Source {
@@ -359,6 +406,7 @@ impl OpenCodeV2Source {
             tail: cache.tail_start.zip(cache.tail),
             open: cache.open.len(),
             waiting: self.payer_waiting(),
+            ended_chats: cache.ended_chats,
         }
     }
 
@@ -436,9 +484,94 @@ impl OpenCodeV2Source {
         };
         let mut outcome = drain(DrainMode::Full)?;
         if let Some(tail) = tail {
-            outcome.add_tail(&tail);
+            outcome.add_read(&tail);
         }
         Ok(outcome)
+    }
+
+    /// Read the next page of the chats that have ended, in whose rows nothing
+    /// changes any more, and take the ones read to the end off the list. It
+    /// records their calls as a page of a full pass would, and moves none of the
+    /// positions that the tail and the passes keep.
+    pub(crate) fn read_ended_chats(
+        &self,
+        state: &SharedState,
+        now: i64,
+        stop: &AtomicBool,
+        options: ReadOptions<'_>,
+        imported_through_seq: &dyn Fn(&str) -> Option<u64>,
+        ended: &mut EndedChats,
+    ) -> Result<Outcome, SourceDrainError> {
+        let path = self
+            .root
+            .as_ref()
+            .map_err(|reason| SourceDrainError::Failed(reason.clone()))?;
+        let read = opencode_v2::read_ended_sessions(
+            path,
+            &EndedSessionsRequest {
+                sessions: &ended.sessions,
+                position: ended.position.as_ref(),
+                limit: page_limit(),
+                byte_limit: ENDED_CHATS_PAGE_BYTES,
+                time_limit: TimeLimit {
+                    after: PAGE_TIME,
+                    clock: &read_clock,
+                },
+            },
+            now,
+            stop,
+            &|session| self.session_policy(options, imported_through_seq, session),
+        )
+        .map_err(read_error)?;
+        let outcome = commit(
+            state,
+            &self.home,
+            Some(path),
+            Some(&read.page),
+            None,
+            None,
+            None,
+            false,
+            now,
+            stop,
+            DrainMode::Fast,
+            options,
+            &mut self.waiting.lock().unwrap_or_else(|p| p.into_inner()),
+        )?;
+        ended.sessions.drain(..read.finished);
+        ended.position = read.position;
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        // What was in flight in these chats is final now.
+        for id in &read.call_ids {
+            cache.open.remove(id);
+            cache.sleeping.remove(id);
+        }
+        #[cfg(test)]
+        {
+            cache.ended_chats.pages += 1;
+            cache.ended_chats.rows += read.rows;
+            cache.ended_chats.vm_steps += outcome.cost.vm_steps;
+        }
+        Ok(outcome)
+    }
+
+    /// Finality belongs to a session in a shared store, not to the server:
+    /// another session may still be streaming while a done one is erased.
+    fn session_policy(
+        &self,
+        options: ReadOptions<'_>,
+        imported_through_seq: &dyn Fn(&str) -> Option<u64>,
+        session: &str,
+    ) -> SessionPolicy {
+        SessionPolicy {
+            settled: options.session_settled(session),
+            imported_through_seq: imported_through_seq(session),
+            // thalamus-harness keeps a record of every request that such a
+            // store's chats sent and who paid it, compactions included, and
+            // `thalamus-payer` counts them from there.
+            skip_compactions: self.home.joins_payer(),
+            read_created: self.home.finds_copies(),
+        }
     }
 
     fn drain_in_lane(
@@ -539,17 +672,7 @@ impl OpenCodeV2Source {
                 || cache.backlog
                 || cache.schedule.due(now, FULL_INTERVAL, cache.pass_owed()));
         let mut fallback_tail = None;
-        // Finality belongs to a session in a shared store, not to the server:
-        // another session may still be streaming while a done one is erased.
-        let sessions = |session: &str| SessionPolicy {
-            settled: options.session_settled(session),
-            imported_through_seq: imported_through_seq(session),
-            // thalamus-harness keeps a record of every request that such a
-            // store's chats sent and who paid it, compactions included, and
-            // `thalamus-payer` counts them from there.
-            skip_compactions: self.home.joins_payer(),
-            read_created: self.home.finds_copies(),
-        };
+        let sessions = |session: &str| self.session_policy(options, imported_through_seq, session);
         let identity = if mode.is_full() {
             signature.identity_key()
         } else {
@@ -932,7 +1055,7 @@ impl OpenCodeV2Source {
             Some(tail) => tail.pending,
         };
         if let Some(tail) = fallback_tail {
-            outcome.add_tail(&tail);
+            outcome.add_read(&tail);
         }
         #[cfg(test)]
         {

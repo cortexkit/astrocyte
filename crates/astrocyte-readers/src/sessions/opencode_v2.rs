@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Deserialize;
 
@@ -1445,13 +1446,187 @@ impl FullSweep<'_> {
     }
 }
 
-/// Whether the store at `path` has OpenCode 1's `message` table. An OpenCode 2
-/// store need not have one, and the OpenCode 1 reader fails on a store
-/// without it. Opened read-only like every other read here.
-pub fn has_v1_message_table(path: &Path, stop: &AtomicBool) -> Result<bool, OpenCodeReadError> {
+/// How a store can be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreLayout {
+    /// It has OpenCode 1's `message` table. An OpenCode 2 store need not have
+    /// one, and the OpenCode 1 reader fails on a store without it.
+    pub has_v1: bool,
+    /// It has only the OpenCode 2 layout, and an index that leads to the rows of
+    /// one session in the order of `seq`, so [`read_ended_sessions`] can read it.
+    pub reads_single_sessions: bool,
+}
+
+/// Whether a unique index on exactly `(session_id, seq)` covers every message.
+/// Without a unique `seq`, a page could end between two rows with the same one.
+const SESSION_INDEX: &str = "SELECT EXISTS(
+    SELECT 1 FROM pragma_index_list('session_message') AS i
+    WHERE i.\"unique\"=1 AND i.partial=0
+      AND (SELECT group_concat(COALESCE(c.name,'?')) FROM pragma_index_info(i.name) AS c)
+          ='session_id,seq')";
+
+/// Opened read-only like every other read here.
+pub fn store_layout(path: &Path, stop: &AtomicBool) -> Result<StoreLayout, OpenCodeReadError> {
     with_read_snapshot(path, stop, |connection| {
-        table_exists(connection, &mut OpenCodeScanCost::default(), "message")
-            .map_err(|e| sqlite_error(stop, "detect OpenCode 1 table", e))
+        let mut cost = OpenCodeScanCost::default();
+        (|| {
+            let has_v1 = table_exists(connection, &mut cost, "message")?;
+            Ok(StoreLayout {
+                has_v1,
+                reads_single_sessions: !has_v1
+                    && table_exists(connection, &mut cost, "session_v2")?
+                    && counted_query_row(connection, &mut cost, SESSION_INDEX, [], |row| {
+                        row.get(0)
+                    })?,
+            })
+        })()
+        .map_err(|e| sqlite_error(stop, "detect OpenCode layouts", e))
+    })
+}
+
+/// The rows of one session after a `seq`. Only calls bring their data: a user
+/// message can hold large attachments.
+const SESSION_ROWS: &str = concat!(
+    "SELECT rowid,id,session_id,time_updated,CASE WHEN type IN ",
+    call_types!(),
+    " THEN data END,seq,type FROM session_message
+     WHERE session_id=?1 AND seq>?2 ORDER BY seq"
+);
+
+/// The last row that was read of a session. The next page starts after it only if
+/// the same message is still there; otherwise it's another store.
+#[derive(Debug, Clone)]
+pub struct SessionPosition {
+    /// SQLite can store any type here, and orders them all.
+    seq: Value,
+    message_id: String,
+}
+
+pub struct EndedSessionsRequest<'a> {
+    /// Sessions that can no longer write, to be read one after the other.
+    pub sessions: &'a [String],
+    /// Where the last page ended in the first of them.
+    pub position: Option<&'a SessionPosition>,
+    /// The page ends at the row that reaches one of these.
+    pub limit: usize,
+    pub byte_limit: usize,
+    pub time_limit: TimeLimit<'a>,
+}
+
+#[derive(Debug, Default)]
+pub struct EndedSessionsPage {
+    /// Only what the rows hold. It says nothing about the rest of the store.
+    pub page: Page,
+    pub rows: usize,
+    /// How many of the requested sessions, from the first, are read to the end.
+    pub finished: usize,
+    /// Where the page ended in the session after those.
+    pub position: Option<SessionPosition>,
+    /// The messages that hold a call, whether it has anything to record or not.
+    pub call_ids: Vec<String>,
+}
+
+/// Read the rows of sessions that have ended, and nothing else of the store. Since
+/// no row of such a session changes any more, a page can continue from the last
+/// one's position, and reading a session to its end reads all its calls.
+/// Requires [`StoreLayout::reads_single_sessions`].
+pub fn read_ended_sessions(
+    path: &Path,
+    request: &EndedSessionsRequest<'_>,
+    now_ms: i64,
+    stop: &AtomicBool,
+    sessions: &dyn Fn(&str) -> SessionPolicy,
+) -> Result<EndedSessionsPage, OpenCodeReadError> {
+    with_read_snapshot(path, stop, |connection| {
+        let clock = request.time_limit.clock;
+        let until = clock().saturating_add(request.time_limit.after);
+        let mut read = EndedSessionsPage::default();
+        let legacy = table_exists(connection, &mut read.page.cost, "message")
+            .map_err(|e| sqlite_error(stop, "detect OpenCode 1 table", e))?;
+        let mut bytes = 0_usize;
+        for session in request.sessions {
+            let position = request.position.filter(|_| read.finished == 0);
+            let after = session_start(connection, &mut read.page.cost, session, position, stop)?;
+            let mut statement = crate::read_io::prepare_cached(connection, SESSION_ROWS)
+                .map_err(|e| sqlite_error(stop, "prepare OpenCode 2 session", e))?;
+            let mut rows = statement
+                .query(params![session, after])
+                .map_err(|e| sqlite_error(stop, "query OpenCode 2 session", e))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| sqlite_error(stop, "step OpenCode 2 session", e))?
+            {
+                let message_id: String = row
+                    .get(1)
+                    .map_err(|e| sqlite_error(stop, "read OpenCode 2 id", e))?;
+                if let Ok(ValueRef::Text(data)) = row.get_ref(4) {
+                    bytes = bytes.saturating_add(data.len());
+                }
+                let kind = row
+                    .get::<_, String>(6)
+                    .map_err(|e| sqlite_error(stop, "read OpenCode 2 type", e))?;
+                if holds_call(&kind) {
+                    take_row(
+                        connection,
+                        row,
+                        legacy,
+                        now_ms,
+                        stop,
+                        &mut read.page,
+                        sessions,
+                    )?;
+                    read.call_ids.push(message_id.clone());
+                }
+                read.rows += 1;
+                if read.rows >= request.limit || bytes >= request.byte_limit || clock() >= until {
+                    let seq = row
+                        .get(5)
+                        .map_err(|e| sqlite_error(stop, "read OpenCode 2 sequence", e))?;
+                    read.position = Some(SessionPosition { seq, message_id });
+                    break;
+                }
+            }
+            drop(rows);
+            read.page.cost.add_statement(&statement);
+            if read.position.is_some() {
+                break;
+            }
+            read.finished += 1;
+            if clock() >= until {
+                break;
+            }
+        }
+        read.page.add_sessions_created(connection, stop, sessions)?;
+        Ok(read)
+    })
+}
+
+/// The `seq` after which `session` is to be read. A session without a valid
+/// position is read from its first row; OpenCode counts up from zero.
+fn session_start(
+    connection: &Connection,
+    cost: &mut OpenCodeScanCost,
+    session: &str,
+    position: Option<&SessionPosition>,
+    stop: &AtomicBool,
+) -> Result<Value, OpenCodeReadError> {
+    let from_the_first = Value::Integer(i64::MIN);
+    let Some(position) = position else {
+        return Ok(from_the_first);
+    };
+    let there: Option<String> = counted_query_row(
+        connection,
+        cost,
+        "SELECT id FROM session_message WHERE session_id=?1 AND seq=?2",
+        params![session, position.seq],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| sqlite_error(stop, "read OpenCode 2 session position", e))?;
+    Ok(if there.as_ref() == Some(&position.message_id) {
+        position.seq.clone()
+    } else {
+        from_the_first
     })
 }
 
@@ -2085,4 +2260,150 @@ fn usage_time_ms(created: Option<&serde_json::Value>) -> Result<i64, &'static st
     #[allow(clippy::cast_possible_truncation)]
     let occurred_at_ms = created as i64;
     Ok(occurred_at_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+
+    fn store(index: &str) -> (tempfile::TempDir, std::path::PathBuf, Connection) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("opencode.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+             CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,
+                 type TEXT NOT NULL,seq INTEGER NOT NULL,time_created INTEGER NOT NULL,
+                 time_updated INTEGER NOT NULL,data TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(index).unwrap();
+        (temp, path, conn)
+    }
+
+    const INDEX: &str = "CREATE UNIQUE INDEX by_seq ON session_message(session_id,seq);";
+
+    #[test]
+    fn only_a_store_with_a_unique_index_on_the_sessions_reads_single_ones() {
+        for (index, single) in [
+            (INDEX, true),
+            ("", false),
+            ("CREATE INDEX i ON session_message(session_id,seq)", false),
+            (
+                "CREATE UNIQUE INDEX i ON session_message(session_id,seq,type)",
+                false,
+            ),
+            (
+                "CREATE UNIQUE INDEX i ON session_message(seq,session_id)",
+                false,
+            ),
+            (
+                "CREATE UNIQUE INDEX i ON session_message(session_id,seq) WHERE seq>1",
+                false,
+            ),
+        ] {
+            let (_temp, path, conn) = store(index);
+            let layout = |has_v1, reads_single_sessions| StoreLayout {
+                has_v1,
+                reads_single_sessions,
+            };
+            assert_eq!(
+                store_layout(&path, &STOP).unwrap(),
+                layout(false, single),
+                "{index}"
+            );
+            conn.execute_batch("CREATE TABLE message(id TEXT)").unwrap();
+            assert_eq!(
+                store_layout(&path, &STOP).unwrap(),
+                layout(true, false),
+                "{index}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rows_of_a_session_come_in_order_from_the_index() {
+        let (_temp, _path, conn) = store(INDEX);
+        // OpenCode has more indexes that begin with the session.
+        conn.execute_batch(
+            "CREATE INDEX by_type ON session_message(session_id,type,seq);
+             CREATE INDEX by_time ON session_message(session_id,time_created,id);",
+        )
+        .unwrap();
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SESSION_ROWS}"))
+            .unwrap()
+            .query_map(params!["s", 1], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            plan,
+            ["SEARCH session_message USING INDEX by_seq (session_id=? AND seq>?)"]
+        );
+    }
+
+    #[test]
+    fn a_page_of_ended_sessions_ends_at_each_limit_and_continues_there() {
+        let (_temp, path, conn) = store(INDEX);
+        for (session, seq) in [("a", 5), ("a", 3), ("a", 9), ("b", 1), ("other", 1)] {
+            conn.execute(
+                "INSERT INTO session_message VALUES (?1||?2,?1,'assistant',?2,1,1,'{}')",
+                params![session, seq],
+            )
+            .unwrap();
+        }
+        let sessions = ["a".to_owned(), "b".to_owned()];
+        let now = Cell::new(Duration::ZERO);
+        let clock = || now.replace(now.get() + Duration::from_secs(1));
+        let read =
+            |done: usize, position: Option<&SessionPosition>, limits: (usize, usize, u64)| {
+                read_ended_sessions(
+                    &path,
+                    &EndedSessionsRequest {
+                        sessions: &sessions[done..],
+                        position,
+                        limit: limits.0,
+                        byte_limit: limits.1,
+                        time_limit: TimeLimit {
+                            after: Duration::from_secs(limits.2),
+                            clock: &clock,
+                        },
+                    },
+                    2,
+                    &STOP,
+                    &|_| SessionPolicy::default(),
+                )
+                .unwrap()
+            };
+        let open = (usize::MAX, usize::MAX, 1_000);
+        // Two rows, the four bytes of two rows, or two looks at the clock.
+        for limits in [
+            (2, open.1, open.2),
+            (open.0, 3, open.2),
+            (open.0, open.1, 2),
+        ] {
+            let page = read(0, None, limits);
+            assert_eq!(
+                (page.call_ids, page.finished),
+                (vec!["a3".into(), "a5".into()], 0)
+            );
+            let rest = read(0, page.position.as_ref(), open);
+            assert_eq!(
+                (rest.call_ids, rest.finished),
+                (vec!["a9".into(), "b1".into()], 2)
+            );
+            assert!(rest.position.is_none());
+        }
+        let position = read(0, None, (2, open.1, open.2)).position;
+        let position = position.as_ref();
+        // The position belongs to the first session only.
+        assert_eq!(read(1, None, open).call_ids, ["b1"]);
+        // Another store: the message at the position is a different one.
+        conn.execute("UPDATE session_message SET id='new' WHERE id='a5'", [])
+            .unwrap();
+        assert_eq!(read(0, position, open).call_ids, ["a3", "new", "a9", "b1"]);
+    }
 }

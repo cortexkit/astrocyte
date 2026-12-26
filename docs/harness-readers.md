@@ -486,7 +486,8 @@ store was replaced. The tail poll records the completed calls it read because
 the ledger identifies them by message ID, not by rowid or store lineage. It
 does not advance the tail position or its anchors, and it keeps coverage pending
 for a full pass. In a declared store, saving those calls early does not stand
-in for the full pass required before a newly done session can be acknowledged.
+in for the read to the end that a newly done session or folder needs before it
+can be acknowledged.
 
 The full page that completes a sweep sets `pending_unknown` when rows still
 need a recheck, including calls still in flight and rows above the sweep's
@@ -1071,7 +1072,8 @@ Rules that affect what is recorded:
   folder an OpenCode 2 call with tokens but no completion waits for the quiet
   hour. In a `done` folder no further write can come, so such a call is
   recorded on the next read, and that read is a full pass from each durable
-  cursor, which also finds anything the tail reads could not see. OpenCode 1
+  cursor, which also finds anything the tail reads could not see (a session of a
+  shared store is read alone, as described below). OpenCode 1
   rows hold real token counts only once `finish` is written, so their rule is
   the same in both states. Tests:
   `declared_calls_keep_the_user_store_identity_and_carry_the_owner`,
@@ -1107,13 +1109,27 @@ Rules that affect what is recorded:
   ahead of the clock, because the clock was set back, isn't served, and the next
   full tick deletes it.
   A pass is complete, and moves the watermark, only when the roots file was
-  usable, a full pass has read every `done` folder and every shared store with
-  `done` sessions to its high water, and every
-  declared store that still has its `opencode.db` was read and committed. That
-  full pass begins at once when a folder or session becomes `done`. It can take
-  many ticks in a large store. Sessions that end meanwhile don't start it over;
-  they share the next pass. Until that one has ended, the watermark stays at the
-  start of the earlier pass, minus 60 seconds, since it covers nothing done later.
+  usable, every `done` folder and session was read to its end after it became
+  `done`, and every
+  declared store that still has its `opencode.db` was read and committed.
+  A shared session that becomes `done` is read alone: all its rows, in the order
+  of `seq`, through OpenCode's unique index on `(session_id, seq)`. Nothing in them
+  changes any more, so reading them to the end once is enough, however large the
+  store is. One page of this follows the ordinary read of each drain. It ends
+  after 2,000 rows, 32 MiB of message data or 500 ms, and the next one goes on
+  from there between ticks. Sessions that end meanwhile wait their turn, and until
+  none is left the watermark stays where it was. These reads record calls by the
+  same rules as a full pass. They move neither the cursor, the mark nor the tail,
+  and they don't start a pass, hasten one or start a running one over.
+
+  A full pass has to do this instead for a `done` folder, a store with both
+  OpenCode layouts and a store without that index. The same goes for the first
+  read after a start, since nobody knows what ended before it, for a store that
+  was replaced by one at another path, and for sessions that still have to be read
+  when the clock is set back. The pass begins at once and can take
+  many ticks in a large store. What needs a pass and ends meanwhile doesn't start
+  it over but shares the next one. Until that one has ended, the watermark stays at
+  the start of the earlier pass, minus 60 seconds, since it covers nothing done later.
   A read with an old list, because the roots file can't be used, covers nothing.
   Of a store with both OpenCode layouts, a part that has reached its high water is
   not read again while the other part goes on. If the clock is set back during a
@@ -1129,7 +1145,12 @@ Rules that affect what is recorded:
   folder's owner is ambiguous. A record that is set aside as
   evidence counts as read. Excluding `opencode-thalamus` in `harness_ingest`
   reads nothing, removes the runtime row and leaves the watermark as it was.
-  Tests: `sessions_that_end_during_a_pass_share_the_next_one`,
+  Tests: `an_ended_session_costs_the_same_in_a_store_of_any_size`,
+  `a_session_that_ends_while_another_is_read_waits_and_each_row_is_read_once`,
+  `a_session_that_ends_during_a_scheduled_pass_does_not_start_it_over`,
+  `an_ended_session_still_takes_a_full_pass_where_reading_it_alone_proves_nothing`,
+  `ended_sessions_are_recorded_like_in_a_full_pass`,
+  `sessions_that_end_during_a_pass_share_the_next_one`,
   `a_session_that_ends_while_the_roots_file_is_unusable_is_not_released_unread`,
   `a_finished_opencode_1_part_is_not_read_again_for_the_same_pass`,
   `an_unreadable_folder_holds_the_watermark_and_degrades_but_others_read`,
