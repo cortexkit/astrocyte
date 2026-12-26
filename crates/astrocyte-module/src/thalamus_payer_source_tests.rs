@@ -168,6 +168,82 @@ fn thalamus_payer_late_main_counts_existing_transcript_calls_for_each_harness() 
     }
 }
 
+#[test]
+fn thalamus_payer_harness_and_request_kind_recording_matrix() {
+    let (_home, source, store, state) = super::tests::fixture();
+    let kinds = [
+        "keep_warm",
+        "prime",
+        "resend_first_attempt",
+        "failed_before_row",
+        "title",
+        "compaction_hook",
+        "generate",
+        "fork_answer",
+        "main",
+    ];
+    let mut expected = Vec::new();
+    for harness in ["claude-code", "opencode", "pi", "antigravity"] {
+        for kind in kinds {
+            let attempt = format!("{harness}:{kind}");
+            if kind == "main" && harness != "antigravity" {
+                insert_main(&store, harness, &attempt, "transcript-step");
+                continue;
+            }
+            store.execute(
+                "INSERT INTO payer_record(attempt_id,harness,session,request_kind,recorded_at_ms,
+                 provider,model,charge_basis,auth_selection,usage_json)
+                 VALUES (?1,?2,'session-a',?3,1000,'anthropic','model-a','metered_api','login',?4)",
+                params![attempt, harness, kind, r#"{"usage":{"input_tokens":17,"output_tokens":11}}"#],
+            ).unwrap();
+            let id = event_id("thalamus-harness", Some("session-a"), &attempt).unwrap();
+            expected.push((
+                attempt,
+                id,
+                "thalamus-harness".to_owned(),
+                harness.to_owned(),
+                "session-a".to_owned(),
+                "session-a".to_owned(),
+                "thalamus".to_owned(),
+            ));
+        }
+    }
+    for (harness, kind) in [
+        ("opencode2", "keep_warm"),
+        ("broca", "main"),
+        ("pi", "not_a_kind"),
+    ] {
+        store.execute(
+            "INSERT INTO payer_record(attempt_id,harness,session,request_kind,recorded_at_ms,
+             provider,model,auth_selection) VALUES (?1,?2,'session-a',?3,1000,'anthropic','model-a','login')",
+            params![format!("{harness}:{kind}"), harness, kind],
+        ).unwrap();
+    }
+    expected.sort();
+    for now in [2_000, 3_000] {
+        source
+            .drain_for_health(&state, now, &AtomicBool::new(false))
+            .unwrap();
+        state.with_conn(|conn| {
+            let recorded = conn.prepare(
+                "SELECT producer_ref,event_id,producer,harness,producer_lineage,session,runner
+                 FROM usage_event ORDER BY producer_ref",
+            ).unwrap().query_map([], |row| Ok((
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert_eq!(recorded, expected);
+            let reasons = conn.prepare(
+                "SELECT reason FROM set_aside_record WHERE source_key='thalamus-payer' ORDER BY reason",
+            ).unwrap().query_map([], |row| row.get::<_, String>(0))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert_eq!(reasons, ["unknown payer harness", "unknown payer harness", r#"unknown request_kind "not_a_kind""#]);
+            Ok(())
+        }).unwrap();
+    }
+}
+
 /// Payer rows of recorded calls make no call of their own, so a source that is
 /// read well records none. Unread rows are compared with the rows read.
 #[test]

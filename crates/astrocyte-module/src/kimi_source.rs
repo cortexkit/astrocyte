@@ -757,6 +757,19 @@ mod tests {
         assert_eq!((outcome.rows_recorded, outcome.copies_skipped), (2, 0));
     }
 
+    #[test]
+    fn kimi_compares_a_known_message_reference_even_when_counts_differ() {
+        let temp = TempDir::new().unwrap();
+        write_file(temp.path(), WIRE, &status("chatcmpl-a", [7, 3, 0, 0]));
+        let state = test_state();
+        let source = KimiSource::at(temp.path());
+        assert_eq!(drain(&source, &state, 1).rows_recorded, 1);
+        write_file(temp.path(), FORK_WIRE, &status("chatcmpl-a", [7, 6, 0, 0]));
+        let outcome = drain(&source, &state, 2);
+        assert_eq!((outcome.rows_recorded, outcome.copies_skipped), (0, 1));
+        assert_eq!(recorded(&state), [1, 3, 1]);
+    }
+
     /// Copies recorded before copies were skipped come back unchanged.
     #[test]
     fn kimi_copies_already_recorded_stay_exact_redeliveries() {
@@ -803,7 +816,52 @@ mod tests {
     #[test]
     fn each_status_update_is_one_event_in_disjoint_roles() {
         let temp = TempDir::new().unwrap();
-        write_file(temp.path(), WIRE, &wire());
+        let path = write_file(temp.path(), WIRE, &wire());
+        let request = map_call(
+            astrocyte_readers::sessions::kimi::parse_kimi_wire_resumable(
+                &path,
+                None,
+                PrefixCheck::Full,
+            )
+            .calls
+            .remove(0),
+        )
+        .unwrap();
+        assert_eq!(request.producer, "kimi");
+        assert_eq!(request.producer_lineage.as_deref(), Some(SESSION));
+        assert_eq!(request.producer_ref, "chatcmpl-a");
+        assert_eq!(request.session.as_deref(), Some(SESSION));
+        assert_eq!(request.project_root, None);
+        assert_eq!(request.provider, None);
+        assert_eq!(request.model, None);
+        assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+        assert_eq!(request.plan_credit, None);
+        assert_eq!(
+            request.step_detail,
+            astrocyte_core::ingest::StepDetail {
+                message_id: Some("chatcmpl-a".into()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            request.measurements,
+            [
+                ("input", "input_other", 1_862),
+                ("cache_read", "input_cache_read", 4_864),
+                ("cache_write", "input_cache_creation", 0),
+                ("output", "output", 12_591),
+            ]
+            .map(
+                |(role, source, quantity)| astrocyte_core::ingest::MeasurementInput {
+                    role: role.into(),
+                    unit: "token".into(),
+                    kind: "billed".into(),
+                    source: format!("token_usage.{source}"),
+                    quantity_units: Some(quantity),
+                    quantity_exponent: Some(0),
+                }
+            )
+        );
         let state = test_state();
         let outcome = drain(&KimiSource::at(temp.path()), &state, 0);
         assert_eq!((outcome.files_read, outcome.rows_recorded), (1, 2));

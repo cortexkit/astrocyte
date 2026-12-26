@@ -1039,8 +1039,67 @@ mod tests {
     /// start, with the session's model, provider and working directory.
     #[test]
     fn a_session_is_one_event_once_its_quiet_window_has_passed() {
+        use astrocyte_readers::sessions::roles::DerivedRole;
+
         let temp = TempDir::new().unwrap();
         let path = store(temp.path());
+        let total = map_session(read_goose_sessions(&path).unwrap().sessions.remove(0)).unwrap();
+        let call = map_request(GooseRequest {
+            id: 8,
+            session_id: "20260711_1".into(),
+            created_at_s: 1_783_779_460,
+            created_at_ms: 1_783_779_460_000,
+            project_root: Some("/Users/u".into()),
+            provider: Some("chatgpt_codex".into()),
+            model: Some("gpt-5.5".into()),
+            usage: GooseUsage {
+                input: DerivedRole::Measured(11),
+                cache_read: Some(5),
+                cache_write: Some(0),
+                output: Some(7),
+            },
+        })
+        .unwrap();
+        for request in [&total, &call] {
+            assert_eq!(request.producer, "goose");
+            assert_eq!(request.producer_lineage.as_deref(), Some("20260711_1"));
+            assert_eq!(request.session.as_deref(), Some("20260711_1"));
+            assert_eq!(request.project_root.as_deref(), Some("/Users/u"));
+            assert_eq!(request.provider.as_deref(), Some("chatgpt_codex"));
+            assert_eq!(request.model.as_deref(), Some("gpt-5.5"));
+            assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+            assert_eq!(request.plan_credit, None);
+            assert_eq!(request.step_detail, Default::default());
+        }
+        assert_eq!(total.producer_ref, "20260711_1");
+        assert_eq!(total.occurred_at_ms, Some(1_783_779_450_000));
+        assert_eq!(call.producer_ref, "20260711_1:1783779460:8");
+        assert_eq!(call.occurred_at_ms, Some(1_783_779_460_000));
+        let measured = |role: &str, source: &str, quantity| MeasurementInput {
+            role: role.into(),
+            unit: "token".into(),
+            kind: "billed".into(),
+            source: source.into(),
+            quantity_units: Some(quantity),
+            quantity_exponent: Some(0),
+        };
+        assert_eq!(
+            total.measurements,
+            [
+                measured("input", "sessions.accumulated_input_tokens", 119_008),
+                measured("cache_read", "sessions.accumulated_cache_read_tokens", 0),
+                measured("output", "sessions.accumulated_output_tokens", 3_718),
+            ]
+        );
+        assert_eq!(
+            call.measurements,
+            [
+                measured("input", "usage_ledger.input_tokens", 11),
+                measured("cache_read", "usage_ledger.cache_read_tokens", 5),
+                measured("cache_write", "usage_ledger.cache_write_tokens", 0),
+                measured("output", "usage_ledger.output_tokens", 7),
+            ]
+        );
         let state = test_state();
         let source = GooseSource::at(&path);
         let live = drain(&source, &state, QUIET - 1);

@@ -2822,6 +2822,201 @@ mod tests {
     }
 
     #[test]
+    fn cache_app_live_and_history_names_keep_their_order_and_namespace() {
+        let live = [
+            "antigravity",
+            "claude-code",
+            "codex",
+            "gemini",
+            "kimi",
+            "omp",
+            "opencode",
+            "pi",
+        ];
+        assert_eq!(CACHE_HARNESSES, live);
+        assert_eq!(HISTORY_ONLY_HARNESSES, ["broca"]);
+        let history: Vec<&str> = live.into_iter().chain(["broca"]).collect();
+        let conn = conn();
+        for harness in history.iter().copied().chain([
+            "goose",
+            "opencode-v2",
+            "opencode2",
+            "thalamus-harness",
+            "unknown-app",
+        ]) {
+            let steps: CacheStepsRequest = serde_json::from_value(serde_json::json!({
+                "harness": harness, "session": "chat"
+            }))
+            .unwrap();
+            match steps.validate() {
+                Ok(query) => {
+                    assert!(history.contains(&harness));
+                    assert_eq!(query.producer, harness);
+                }
+                Err(CacheRefusal::UnknownHarness {
+                    harness: refused,
+                    served,
+                }) => {
+                    assert!(!history.contains(&harness));
+                    assert_eq!(refused, harness);
+                    assert_eq!(served, history);
+                }
+                Err(other) => panic!("{harness}: {other:?}"),
+            }
+            match cache_sessions(
+                &conn,
+                CacheSessionsRequest {
+                    harness: Some(harness.into()),
+                    since_ms: Some(0),
+                    limit: None,
+                    origin: Origin::CortexKit,
+                },
+                1_000,
+            ) {
+                Ok(reply) => {
+                    assert!(live.contains(&harness));
+                    assert!(reply.sessions.is_empty());
+                }
+                Err(CacheError::Refused(CacheRefusal::UnknownHarness {
+                    harness: refused,
+                    served,
+                })) => {
+                    assert!(!live.contains(&harness));
+                    assert_eq!(refused, harness);
+                    assert_eq!(served, live);
+                }
+                Err(other) => panic!("{harness}: {other:?}"),
+            }
+        }
+
+        let v115 = crate::store::migration_parts(115).1.statements;
+        let expected = "('claude-code','codex','gemini','kimi','omp','opencode','pi')";
+        for prefix in ["AND producer IN ", "AND NEW.producer IN "] {
+            assert!(v115.split_once(prefix).unwrap().1.starts_with(expected));
+        }
+        assert_eq!(harnesses_sql!(), expected);
+    }
+
+    #[test]
+    fn cache_app_timeline_and_history_keep_the_same_steps_in_a_mixed_chat() {
+        let mut conn = conn();
+        let session = "one-chat";
+        let counts = counts(Some(100), Some(1_000), None);
+        let mut fixture = Vec::new();
+        let mut expected = Vec::new();
+        for (producer, live) in [
+            ("claude-code", true),
+            ("codex", true),
+            ("opencode", true),
+            ("pi", true),
+            ("gemini", true),
+            ("goose", false),
+            ("omp", true),
+            ("kimi", true),
+            ("opencode-v2", false),
+            ("broca", false),
+            ("thalamus-harness", false),
+            ("antigravity-unknown-producer", false),
+        ] {
+            for runner in [None, Some("thalamus")] {
+                for (prefix, owner) in [
+                    ("chat:", None),
+                    ("compaction:", Some("opencode")),
+                    ("pi:operation:", Some("pi")),
+                    ("omp:operation:", Some("omp")),
+                    ("kimi:operation:", Some("kimi")),
+                    ("req:advisor:", Some("claude-code")),
+                    ("req:compaction:", Some("claude-code")),
+                ] {
+                    let index = i64::try_from(fixture.len()).unwrap();
+                    let reference = format!("{prefix}{index}");
+                    fixture.push(Step {
+                        step_ref: reference.clone(),
+                        runner,
+                        ..step(producer, session, 0, Some(1_000 + index), counts)
+                    });
+                    if live && owner != Some(producer) {
+                        expected.push((producer.to_owned(), reference, runner));
+                    }
+                }
+            }
+        }
+        for (harness, kind) in [
+            ("pi", "main"),
+            ("claude-code", "keep_warm"),
+            ("antigravity", "title"),
+            ("antigravity", "main"),
+        ] {
+            fixture.push(payer_call(harness, kind, session, 1, 2_000, counts));
+        }
+        expected.push((
+            "antigravity".into(),
+            "one-chat:antigravity:main:1".into(),
+            Some("thalamus"),
+        ));
+        record(&mut conn, &fixture);
+
+        let timeline = |steps: Vec<RecordedStep>| {
+            steps
+                .into_iter()
+                .map(|recorded| {
+                    assert_eq!(recorded.session, session);
+                    (recorded.producer, recorded.step.unwrap().step_ref)
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected_for = |managed_only: bool| {
+            expected
+                .iter()
+                .filter(|(_, _, runner)| !managed_only || runner.is_some())
+                .map(|(harness, reference, _)| (harness.clone(), reference.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            timeline(steps_recorded_after(&conn, 0).unwrap()),
+            expected_for(false)
+        );
+        assert_eq!(
+            timeline(cortexkit_steps_recorded_after(&conn, 0).unwrap()),
+            expected_for(true)
+        );
+        for harness in [
+            "antigravity",
+            "claude-code",
+            "codex",
+            "gemini",
+            "kimi",
+            "omp",
+            "opencode",
+            "pi",
+            "broca",
+        ] {
+            for origin in [Origin::CortexKit, Origin::Unmanaged] {
+                let query = StepsQuery {
+                    origin,
+                    ..query(harness, session, 100, None)
+                };
+                let mut actual = steps_from_store(&conn, &query)
+                    .unwrap()
+                    .steps
+                    .into_iter()
+                    .map(|step| step.step_ref)
+                    .collect::<Vec<_>>();
+                actual.sort();
+                let mut refs = expected
+                    .iter()
+                    .filter(|(app, _, runner)| {
+                        app == harness && runner.is_some() == (origin == Origin::CortexKit)
+                    })
+                    .map(|(_, reference, _)| reference.clone())
+                    .collect::<Vec<_>>();
+                refs.sort();
+                assert_eq!(actual, refs, "{harness} {origin:?}");
+            }
+        }
+    }
+
+    #[test]
     fn migration_28_preserves_existing_cache_cursors() {
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_connection(&conn).unwrap();

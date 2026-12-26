@@ -615,6 +615,59 @@ mod tests {
         ]));
     }
 
+    #[test]
+    fn harness_ingest_keeps_the_ordered_settings_allowlist_and_app_gate() {
+        assert_eq!(
+            INGEST_SOURCES,
+            [
+                "claude-code",
+                "claude-code-thalamus",
+                "pi-thalamus",
+                "codex",
+                "opencode",
+                "opencode-thalamus",
+                "thalamus-payer",
+                "pi",
+                "gemini",
+                "goose",
+                "omp",
+                "kimi",
+                "broca",
+                "colliculus",
+            ]
+        );
+        assert_eq!(
+            APP_SOURCES,
+            [
+                "claude-code",
+                "codex",
+                "opencode",
+                "pi",
+                "gemini",
+                "goose",
+                "omp",
+                "kimi"
+            ]
+        );
+        for key in INGEST_SOURCES {
+            let settings = format!(r#"{{"enabled":true,"exclude":["{key}"]}}"#);
+            let ingest = decode(&with_ingest(&settings))
+                .unwrap()
+                .config
+                .harness_ingest;
+            assert!(!ingest.ingests(key), "{key}");
+        }
+        for key in ["opencode-v2", "opencode2", "antigravity", "unknown-source"] {
+            let settings = format!(r#"{{"enabled":true,"exclude":["{key}"]}}"#);
+            assert_eq!(
+                decode(&with_ingest(&settings)).unwrap_err(),
+                ConfigError::UnknownProducer(key.into())
+            );
+        }
+        let off = decode(&with_ingest(r#"{"enabled":false}"#)).unwrap();
+        assert!(off.config.harness_ingest.ingests("unknown-source"));
+    }
+
     /// A typo in `exclude` must not leave the producer it meant running.
     #[test]
     fn an_unknown_excluded_producer_is_refused_by_name() {

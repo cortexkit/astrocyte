@@ -117,6 +117,44 @@ fn shared_session_owner_state_and_copy_cutoff_stay_in_the_declaring_store() {
 }
 
 #[test]
+fn declared_opencode_keeps_distinct_calls_even_with_local_fork_times() {
+    for layout in LAYOUTS {
+        let f = Fixture::new();
+        f.call(ONE, layout, "first", true, CREATED);
+        f.call(ONE, layout, "later-copy", true, CREATED + 5);
+        let conn = Connection::open(f.database(ONE)).unwrap();
+        conn.execute_batch(match layout {
+            Layout::V1 => "CREATE TABLE session(id TEXT PRIMARY KEY, time_created INTEGER);
+                UPDATE message SET session_id='forked' WHERE id='later-copy';",
+            Layout::V2 => "ALTER TABLE session_v2 ADD COLUMN time_created INTEGER;
+                UPDATE session_message SET session_id='forked' WHERE id='later-copy';",
+        }).unwrap();
+        let sql = match layout {
+            Layout::V1 => "INSERT INTO session VALUES (?1,?2)",
+            Layout::V2 => "INSERT INTO session_v2(id,time_created) VALUES (?1,?2)",
+        };
+        for (session, created) in [("session", CREATED - 1), ("forked", CREATED + 1)] {
+            conn.execute(sql, params![session, created]).unwrap();
+        }
+        f.declare(vec![f.entry(ONE, false)]);
+        f.tick(T0);
+        assert_eq!(f.refs(), ["first", "later-copy"], "{layout:?}");
+        f.state.with_conn(|conn| {
+            for (reference, expected_session) in [("first", "session"), ("later-copy", "forked")] {
+                let id = astrocyte_core::fact::event_id("opencode", None, reference).unwrap();
+                let stored = conn.query_row(
+                    "SELECT session,quantity_units FROM usage_event JOIN measurement USING(event_key)
+                     WHERE event_id=?1 AND role='output'",
+                    [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                ).unwrap();
+                assert_eq!(stored, (expected_session.into(), 5));
+            }
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
 fn watermark_get_waits_for_worker_store_while_other_stores_keep_recording() {
     let f = Fixture::new();
     let worker = f.worker_path();
@@ -638,6 +676,9 @@ fn opencode_payer_cache_split_records_lifetimes_and_prices_hour() {
         assert_eq!(f.payer_coverage_count("set_aside"), 0);
         assert_eq!(f.payer_coverage_count("cache_split_mismatch"), 0);
         f.state.with_conn(|conn| {
+            let id = astrocyte_core::fact::event_id("opencode", None, "split").unwrap();
+            let stored_id: String = conn.query_row("SELECT event_id FROM usage_event", [], |r| r.get(0)).unwrap();
+            assert_eq!(stored_id, id);
             let money = conn.prepare("SELECT unit,charge_nanos FROM priced_charge WHERE role='cache_write' ORDER BY unit").unwrap()
                 .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
             assert_eq!(money, vec![("token_cache_1h".into(),22_000),("token_cache_5m".into(),0)]);

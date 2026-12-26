@@ -471,6 +471,32 @@ mod tests {
                 }
                 assert_eq!(skipped, 2, "ids {with_ids}, fork first {fork_first}");
                 assert_eq!(recorded(&state), [2, 64, 0]);
+                let session_id = if fork_first { FORK } else { SESSION };
+                state
+                    .with_conn(|conn| {
+                        for (reference, output) in [("a1", 38), ("a2", 26)] {
+                            let id =
+                                astrocyte_core::fact::event_id("omp", Some(session_id), reference)
+                                    .unwrap();
+                            let kept = conn
+                                .query_row(
+                                    "SELECT session,producer_ref,quantity_units FROM usage_event
+                             JOIN measurement USING(event_key) WHERE event_id=?1 AND role='output'",
+                                    [id],
+                                    |r| {
+                                        Ok((
+                                            r.get::<_, String>(0)?,
+                                            r.get::<_, String>(1)?,
+                                            r.get::<_, i64>(2)?,
+                                        ))
+                                    },
+                                )
+                                .unwrap();
+                            assert_eq!(kept, (session_id.into(), reference.into(), output));
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
 
                 let again = drain(&OmpSource::at(temp.path()), &state, 3);
                 // Ingesting only copies had no ledger write to save the fork's read position.
@@ -503,6 +529,63 @@ mod tests {
             .into_iter()
             .map(|call| map_call(call).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn omp_mapper_keeps_the_response_id_and_disjoint_measurements() {
+        let temp = TempDir::new().unwrap();
+        let path = write_file(temp.path(), FILE, &session());
+        let request = &requests(&path)[0];
+        assert_eq!(request.producer, "omp");
+        assert_eq!(request.producer_lineage.as_deref(), Some(SESSION));
+        assert_eq!(request.producer_ref, "a1");
+        assert_eq!(request.session.as_deref(), Some(SESSION));
+        assert_eq!(request.project_root.as_deref(), Some("/work/p"));
+        assert_eq!(request.vendor_request_id.as_deref(), Some("resp_a1"));
+        assert_eq!(request.terminal_status.as_deref(), Some("toolUse"));
+        assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+        assert_eq!(request.plan_credit, None);
+        assert_eq!(request.step_detail, Default::default());
+        assert_eq!(
+            request.measurements,
+            [
+                ("input", "usage.input", 858),
+                ("cache_read", "usage.cacheRead", 28_416),
+                ("cache_write", "usage.cacheWrite", 0),
+                ("output", "usage.output-reasoningTokens", 38),
+                ("reasoning", "usage.reasoningTokens", 30),
+            ]
+            .map(
+                |(role, source, quantity)| astrocyte_core::ingest::MeasurementInput {
+                    role: role.into(),
+                    unit: "token".into(),
+                    kind: "billed".into(),
+                    source: source.into(),
+                    quantity_units: Some(quantity),
+                    quantity_exponent: Some(0),
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn omp_uses_the_known_response_id_even_if_entry_and_counts_change() {
+        let temp = TempDir::new().unwrap();
+        let state = test_state();
+        let source = OmpSource::at(temp.path());
+        let original =
+            one_call(r#"{"input":10,"output":2,"cacheRead":3,"cacheWrite":0,"totalTokens":15}"#);
+        write_file(temp.path(), FILE, &original);
+        assert_eq!(drain(&source, &state, 1).rows_recorded, 1);
+        let fork = original
+            .replace(SESSION, FORK)
+            .replace(r#""id":"a1""#, r#""id":"b1""#)
+            .replace(r#""output":2"#, r#""output":4"#)
+            .replace(r#""totalTokens":15"#, r#""totalTokens":17"#);
+        write_file(temp.path(), FORK_FILE, &fork);
+        let result = drain(&source, &state, 2);
+        assert_eq!((result.rows_recorded, result.copies_skipped), (0, 1));
+        assert_eq!(recorded(&state), [1, 2, 0]);
     }
 
     /// The part and the rest have different prices. A part that says nothing, or

@@ -333,6 +333,26 @@ pub(crate) mod tests {
             assert_eq!(rows, [2, 2, 2], "{order:?}");
             assert_eq!(quantity(&state, "output"), 26, "{order:?}");
 
+            state
+                .with_conn(|conn| {
+                    let session = order[0];
+                    for created in [1_000, 2_000] {
+                        let reference = format!("{session}_{created}");
+                        let id =
+                            astrocyte_core::fact::event_id("opencode", None, &reference).unwrap();
+                        let stored = conn
+                            .query_row(
+                                "SELECT session,producer_ref FROM usage_event WHERE event_id=?1",
+                                [id],
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                            )
+                            .unwrap();
+                        assert_eq!(stored, (session.into(), reference), "{order:?}");
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
             // A restart reads the store again and changes nothing.
             let before = snapshot(&state);
             forget_position(&state);

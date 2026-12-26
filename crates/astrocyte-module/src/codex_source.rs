@@ -1176,6 +1176,42 @@ mod tests {
             .into_iter()
             .map(|call| map_call(call).unwrap())
             .collect();
+        for request in &present {
+            assert_eq!(request.producer, "codex");
+            assert_eq!(request.producer_lineage.as_deref(), Some(THREAD));
+            assert_eq!(request.session.as_deref(), Some(THREAD));
+            assert_eq!(request.project_root.as_deref(), Some("/work/project"));
+            assert_eq!(request.provider.as_deref(), Some("openai"));
+            assert_eq!(request.model.as_deref(), Some("gpt-5.6-sol"));
+            assert_eq!(request.plan_credit, None);
+            assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+            assert_eq!(request.step_detail, StepDetail::default());
+        }
+        assert_eq!(present[0].producer_ref, format!("{TURN}:1"));
+        assert_eq!(
+            present[0].measurements,
+            [
+                (
+                    "input",
+                    "input_tokens-cached_input_tokens-cache_write_input_tokens",
+                    0
+                ),
+                ("cache_read", "cached_input_tokens", 40),
+                ("cache_write", "cache_write_input_tokens", 60),
+                ("output", "output_tokens-reasoning_output_tokens", 18),
+                ("reasoning", "reasoning_output_tokens", 12),
+            ]
+            .map(
+                |(role, source, quantity)| astrocyte_core::ingest::MeasurementInput {
+                    role: role.into(),
+                    unit: "token".into(),
+                    kind: "billed".into(),
+                    source: format!("last_token_usage.{source}"),
+                    quantity_units: Some(quantity),
+                    quantity_exponent: Some(0),
+                }
+            )
+        );
         let input = |request: &EventRecordRequest| {
             let input = request.measurements.iter().find(|m| m.role == "input");
             let input = input.unwrap();

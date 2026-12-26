@@ -119,3 +119,56 @@ fn broca_first_reply(conn: &Connection, run_id: &str) -> rusqlite::Result<Option
         .optional()?
         .flatten())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn execution_chat_links_use_runner_specific_harness_names() {
+        for (harness, linked) in [
+            ("claude-code", true),
+            ("codex", false),
+            ("opencode", false),
+            ("opencode-v2", false),
+            ("opencode2", true),
+            ("pi", true),
+            ("gemini", false),
+            ("goose", false),
+            ("omp", false),
+            ("kimi", false),
+            ("antigravity", true),
+            ("broca", false),
+            ("thalamus-harness", false),
+            ("unknown-app", false),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "harness": harness, "session": "app-session", "host_session": "host-session",
+                "system_mid": "runner-system", "start_mid": "runner-start",
+                "start_message": "host-start", "first_reply": "host-reply"
+            }))
+            .unwrap();
+            let refs = References::from_body(&RunnerKind::Thalamus, &body, Some("header".into()));
+            let mut expected = json!({"start_mid": "host-start", "first_reply_mid": "host-reply"});
+            if linked {
+                expected["chat"] = json!({"harness": harness, "session": "app-session"});
+            }
+            assert_eq!(serde_json::to_value(refs).unwrap(), expected, "{harness}");
+            let runner = References::from_body(&RunnerKind::Broca, &body, Some("header".into()));
+            assert_eq!(
+                serde_json::to_value(runner).unwrap(),
+                json!({"chat": {"harness": "broca", "session": "app-session"},
+                    "system_mid": "runner-system", "start_mid": "runner-start"})
+            );
+        }
+        let body = br#"{"harness":"pi"}"#;
+        let host = References::from_body(&RunnerKind::Thalamus, body, Some("header".into()));
+        let runner = References::from_body(&RunnerKind::Broca, body, Some("header".into()));
+        assert_eq!(serde_json::to_value(host).unwrap(), json!({}));
+        assert_eq!(
+            serde_json::to_value(runner).unwrap(),
+            json!({"chat": {"harness": "broca", "session": "header"}})
+        );
+    }
+}

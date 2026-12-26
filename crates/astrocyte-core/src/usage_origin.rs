@@ -150,4 +150,73 @@ mod tests {
         assert_eq!(Origin::parse("unmanaged-ish"), None);
         assert_eq!(Origin::parse(""), None);
     }
+
+    #[test]
+    fn unmanaged_names_and_classifier_match_ledger_sql_and_frozen_migrations() {
+        use crate::store::migration_parts;
+        use rusqlite::{params, Connection};
+
+        let names = [
+            "claude-code",
+            "codex",
+            "opencode",
+            "opencode-v2",
+            "pi",
+            "gemini",
+            "goose",
+            "omp",
+            "kimi",
+        ];
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::initialize_connection(&conn).unwrap();
+        let (before, v89) = migration_parts(89);
+        for migration in before.iter().chain(std::iter::once(v89)) {
+            conn.execute_batch(migration.statements).unwrap();
+        }
+        let buckets = conn
+            .prepare(
+                "SELECT name FROM execution_local_id WHERE kind='unmanaged' ORDER BY local_id DESC",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(buckets, names);
+
+        let v114 = migration_parts(114).1.statements;
+        let list = v114
+            .split_once("p.value IN (")
+            .unwrap()
+            .1
+            .split_once(')')
+            .unwrap()
+            .0;
+        assert_eq!(list, UNMANAGED_PRODUCERS_SQL);
+        let mut classify_sql = conn
+            .prepare(&format!(
+                "SELECT ?1 IN ({UNMANAGED_PRODUCERS_SQL}) AND ?2 IS NULL"
+            ))
+            .unwrap();
+        for (producer, unmanaged) in names.into_iter().map(|name| (name, true)).chain(
+            [
+                "thalamus-harness",
+                "broca",
+                "antigravity",
+                "opencode2",
+                "unknown-app",
+            ]
+            .into_iter()
+            .map(|name| (name, false)),
+        ) {
+            for runner in [None, Some("thalamus")] {
+                let expected = unmanaged && runner.is_none();
+                let sql: bool = classify_sql
+                    .query_row(params![producer, runner], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(sql, expected, "{producer} {runner:?}");
+                assert_eq!(classify(producer, runner) == Origin::Unmanaged, expected);
+            }
+        }
+    }
 }

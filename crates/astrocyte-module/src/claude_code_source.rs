@@ -1607,6 +1607,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn local_claude_skips_a_branch_only_when_it_restates_the_call() {
+        for (copied_output, skipped, quarantined) in [(5, 1, false), (6, 0, true)] {
+            let temp = TempDir::new().unwrap();
+            let state = test_state();
+            let source = ClaudeCodeSource::at(temp.path());
+            write_file(
+                temp.path(),
+                "project/parent.jsonl",
+                &record("req_shared", 5, Some("end_turn"), CWD),
+            );
+            assert_eq!(drain(&source, &state, 0).rows_recorded, 1);
+            let copy = record("req_shared", copied_output, Some("end_turn"), CWD)
+                .replace("session-1", "session-fork");
+            write_file(temp.path(), "project/fork.jsonl", &copy);
+            let result = drain(&source, &state, 1);
+            assert_eq!((result.rows_recorded, result.copies_skipped), (0, skipped));
+            assert_eq!(result.quarantined_refs.contains("req_shared"), quarantined);
+            let id = astrocyte_core::fact::event_id("claude-code", None, "req_shared").unwrap();
+            let stored = state.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT session,quantity_units FROM usage_event JOIN measurement USING(event_key)
+                     WHERE event_id=?1 AND role='output'",
+                    [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                ).map_err(|error| error.to_string())
+            }).unwrap();
+            assert_eq!(stored, ("session-1".into(), 5));
+        }
+    }
+
+    #[test]
+    fn claude_mapper_keeps_the_response_mode_and_the_parts_distinct_identity() {
+        use astrocyte_core::ingest::{MeasurementInput, StepDetail};
+        use astrocyte_readers::sessions::claudecode::parse_claude_file_resumable;
+        use serde_json::{json, Value};
+
+        let temp = TempDir::new().unwrap();
+        let mut line: Value =
+            serde_json::from_str(&record("req_advised", 5, Some("end_turn"), CWD)).unwrap();
+        let usage = &mut line["message"]["usage"];
+        let mut main = usage.clone();
+        main["type"] = json!("message");
+        usage["speed"] = json!("fast");
+        usage["iterations"] = json!([main, {
+            "type": "advisor_message", "model": "claude-fable-5", "input_tokens": 30, "output_tokens": 4,
+        }]);
+        let path = write_file(temp.path(), "project/session.jsonl", &format!("{line}\n"));
+        let requests: BTreeMap<_, _> =
+            parse_claude_file_resumable(&path, None, ClaudePrefixCheck::Full, 1, WINDOW)
+                .calls
+                .into_iter()
+                .map(|call| {
+                    let request = map_call(call).unwrap();
+                    (request.producer_ref.clone(), request)
+                })
+                .collect();
+        assert_eq!(requests.len(), 2);
+        for request in requests.values() {
+            assert_eq!(request.producer, "claude-code");
+            assert_eq!(request.producer_lineage, None);
+            assert_eq!(request.session.as_deref(), Some("session-1"));
+            assert_eq!(request.project_root.as_deref(), Some(CWD));
+            assert_eq!(request.provider.as_deref(), Some("anthropic"));
+            assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+            assert_eq!(request.plan_credit, None);
+        }
+        let response = &requests["req_advised"];
+        assert_eq!(response.vendor_request_id.as_deref(), Some("req_advised"));
+        assert_eq!(response.terminal_status.as_deref(), Some("end_turn"));
+        assert_eq!(
+            response.step_detail,
+            StepDetail {
+                message_id: Some("msg_req_advised".into()),
+                served_mode: Some("fast".into()),
+                ..StepDetail::default()
+            }
+        );
+        let part = &requests["req_advised:advisor:1"];
+        assert_eq!(part.model.as_deref(), Some("claude-fable-5"));
+        assert_eq!(part.vendor_request_id, None);
+        assert_eq!(part.terminal_status, None);
+        assert_eq!(part.step_detail, StepDetail::default());
+        assert_eq!(
+            part.measurements,
+            [
+                ("input", "input_tokens", 30),
+                ("output", "output_tokens", 4)
+            ]
+            .map(|(role, source, quantity)| MeasurementInput {
+                role: role.into(),
+                unit: "token".into(),
+                kind: "billed".into(),
+                source: format!("usage.iterations.{source}"),
+                quantity_units: Some(quantity),
+                quantity_exponent: Some(0),
+            })
+        );
+    }
+
     /// 5-minute and 1-hour cache writes are priced differently, so they are
     /// two measurements, never one summed cache write.
     #[test]

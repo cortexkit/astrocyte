@@ -2034,7 +2034,53 @@ mod tests {
             + "{\"type\":\"branch_summary\",\"id\":\"branch\",\"fromId\":\"assistant\",\"summary\":\"s\",\"usage\":{\"input\":40,\"output\":7}}\n"
             + "{\"type\":\"branch_summary\",\"id\":\"written-by-hand\",\"fromId\":\"assistant\",\"summary\":\"s\"}\n"
             + "{\"type\":\"usage\",\"kind\":\"subagent\",\"id\":\"own-transcript\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input\":9,\"output\":9}}\n";
-        write_fixture(temp.path(), "project", &contents);
+        let path = write_fixture(temp.path(), "project", &contents);
+        let mapped = parse_pi_file_resumable(&path, None, PiPrefixCheck::Full)
+            .messages
+            .into_iter()
+            .map(|message| map_message(message).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(mapped.len(), 4);
+        for request in &mapped {
+            assert_eq!(request.producer, "pi");
+            assert_eq!(request.producer_lineage, None);
+            assert_eq!(request.session.as_deref(), Some("session"));
+            assert_eq!(request.project_root.as_deref(), Some("/repo"));
+            assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+            assert_eq!(request.plan_credit, None);
+            assert_eq!(request.vendor_request_id, None);
+        }
+        assert_eq!(mapped[0].producer_ref, "pi:response:assistant");
+        assert_eq!(
+            mapped[0].step_detail,
+            StepDetail {
+                message_id: Some("entry-1".into()),
+                ..StepDetail::default()
+            }
+        );
+        let compact = &mapped[1];
+        assert_eq!(compact.producer_ref, "pi:operation:compact");
+        assert_eq!(compact.provider, None);
+        assert_eq!(compact.model, None);
+        assert_eq!(compact.step_detail, StepDetail::default());
+        assert_eq!(
+            compact.measurements,
+            [
+                ("input", "usage.input", 185_327),
+                ("output", "usage.output", 1_586),
+                ("reasoning", "usage.reasoning", 730),
+            ]
+            .map(
+                |(role, source, quantity)| astrocyte_core::ingest::MeasurementInput {
+                    role: role.into(),
+                    unit: "token".into(),
+                    kind: "billed".into(),
+                    source: source.into(),
+                    quantity_units: Some(quantity),
+                    quantity_exponent: Some(0),
+                }
+            )
+        );
         let source = PiSource::at(temp.path());
         let state = test_state();
         let outcome = source.drain(&state, 100, &NEVER_STOP).unwrap();
@@ -2662,17 +2708,19 @@ mod tests {
         let state = test_state();
         let result = PiSource::at(root).drain(&state, 100, &NEVER_STOP).unwrap();
         assert_eq!(result.observations_deduplicated, 1);
-        let owner: (String, String) = state
+        let id = astrocyte_core::fact::event_id("pi", None, "pi:response:shared").unwrap();
+        let owner: (String, String, i64) = state
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT session, project_root FROM usage_event WHERE producer='pi'",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    "SELECT session,project_root,quantity_units FROM usage_event
+                     JOIN measurement USING(event_key) WHERE event_id=?1 AND role='input'",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .map_err(|error| error.to_string())
             })
             .unwrap();
-        assert_eq!(owner, ("parent".into(), "/source".into()));
+        assert_eq!(owner, ("parent".into(), "/source".into(), 11));
     }
 
     #[test]

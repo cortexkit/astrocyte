@@ -58,6 +58,16 @@ mod tests {
             ("codex", "omp:operation:1", false),
             ("kimi", "kimi:operation:main:1:1", true),
             ("kimi", "main:1:1", false),
+            ("claude-code", "req:advisor:1", true),
+            ("claude-code", "req:compaction:1", true),
+            ("claude-code", ":advisor:", true),
+            ("claude-code", "req:Advisor:1", false),
+            ("claude-code", "req:advisor", false),
+            ("claude-code", "compaction:1", false),
+            ("opencode", "compaction:", true),
+            ("opencode", "before:compaction:1", false),
+            ("opencode-v2", "compaction:1", false),
+            ("unknown-app", "req:advisor:1", false),
         ] {
             let sql = concat!(
                 "SELECT ",

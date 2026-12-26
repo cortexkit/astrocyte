@@ -2,6 +2,50 @@ const PAYER_COMPLETION_MS: i64 = 1_788_220_801_000;
 const OWNER_SESSION: &str = "ses_core_bound_conversation";
 
 #[test]
+fn declared_claude_keeps_the_first_payload_and_skips_gateway_requests() {
+    let f = Fixture::new();
+    let original = f.temp.path().join("original");
+    write_call(&original, "copied", true);
+    run_iteration_with_claude_code(
+        &f.state, &[], &ClaudeCodeSource::at(original.join("projects")), &AtomicBool::new(false),
+    );
+    let gateway = serde_json::from_value(json!({
+        "producer": "thalamus", "producer_ref": "gateway", "session": "gateway-session",
+        "vendor_request_id": "overlap", "charge_basis": "unknown",
+    })).unwrap();
+    f.state.ordered_write(|tx| {
+        astrocyte_core::ingest::record_event_in_tx(tx, &gateway, 100, astrocyte_core::ingest::DeliveryPath::Read).unwrap();
+        Ok(((), true))
+    }).unwrap();
+    for request in ["copied", "overlap", "new"] {
+        f.call(SESSION, request, true);
+    }
+    let copy = f.config(SESSION).join("projects/encoded-cwd/session/subagents/copied.jsonl");
+    let changed = fs::read_to_string(&copy).unwrap().replace(r#""output_tokens":5"#, r#""output_tokens":99"#);
+    assert!(changed.contains(r#""output_tokens":99"#));
+    fs::write(copy, changed).unwrap();
+    f.declare(vec![f.owned_root(true)]);
+    f.tick(100);
+    assert_eq!(f.event_sessions(), [
+        ("copied".into(), SESSION.into()), ("gateway".into(), "gateway-session".into()),
+        ("new".into(), OWNER_SESSION.into()),
+    ]);
+    f.state.with_conn(|conn| {
+        let id = astrocyte_core::fact::event_id("claude-code", None, "copied").unwrap();
+        let stored = conn.query_row(
+            "SELECT work_class,quantity_units FROM usage_event JOIN measurement USING(event_key)
+             WHERE event_id=?1 AND role='output'",
+            [id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
+        ).unwrap();
+        assert_eq!(stored, (None, 5));
+        let rejected: i64 = conn.query_row("SELECT count(*) FROM rejected_delivery", [], |row| row.get(0)).unwrap();
+        assert_eq!(rejected, 0);
+        Ok(())
+    }).unwrap();
+    assert_eq!(f.acks()["read_through"], json!([{"session":SESSION,"at_ms":100}]));
+}
+
+#[test]
 fn claude_code_cache_hint_ttl_survives_thalamus_transcript_replacement() {
     use crate::refresher::thalamus_payer_source::ThalamusPayerSource;
     use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};

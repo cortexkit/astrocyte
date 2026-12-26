@@ -825,10 +825,46 @@ mod tests {
     #[test]
     fn each_token_message_is_one_event_in_disjoint_roles() {
         let temp = TempDir::new().unwrap();
-        write_file(
+        let path = write_file(
             temp.path(),
             DOC,
             &document(&[message("fc", [8075, 66, 6031, 23, 0])]),
+        );
+        let request = map_call(parse_gemini_json_document(&path).unwrap().calls.remove(0)).unwrap();
+        assert_eq!(request.producer, "gemini");
+        assert_eq!(request.producer_lineage.as_deref(), Some(SESSION));
+        assert_eq!(request.producer_ref, "fc");
+        assert_eq!(request.session.as_deref(), Some(SESSION));
+        assert_eq!(request.project_root, None);
+        assert_eq!(request.provider.as_deref(), Some("google"));
+        assert_eq!(request.model.as_deref(), Some("gemini-3-flash-preview"));
+        assert_eq!(request.charge_basis, ChargeBasis::Unknown);
+        assert_eq!(request.plan_credit, None);
+        assert_eq!(
+            request.step_detail,
+            astrocyte_core::ingest::StepDetail {
+                message_id: Some("fc".into()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            request.measurements,
+            [
+                ("input", "tokens.input-cached", 2_044),
+                ("cache_read", "tokens.cached", 6_031),
+                ("output", "tokens.output", 66),
+                ("reasoning", "tokens.thoughts", 23),
+            ]
+            .map(
+                |(role, source, quantity)| astrocyte_core::ingest::MeasurementInput {
+                    role: role.into(),
+                    unit: "token".into(),
+                    kind: "billed".into(),
+                    source: source.into(),
+                    quantity_units: Some(quantity),
+                    quantity_exponent: Some(0),
+                }
+            )
         );
         write_file(
             temp.path(),
