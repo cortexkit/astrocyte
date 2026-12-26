@@ -1779,6 +1779,26 @@ fn an_ended_sessions_open_call_is_no_longer_waited_for() {
 }
 
 #[test]
+fn an_ended_session_clears_an_open_call_between_hourly_lookups() {
+    let f = Fixture::new();
+    let old = T0 - 2 * 86_400_000;
+    f.shared_call("ending", "slow", false, old);
+    store(&f.shared_database(), Layout::V2)
+        .execute("UPDATE session_message SET data=json_remove(data,'$.tokens') WHERE id='slow'", [])
+        .unwrap();
+    f.declare_shared(&[("ending", false)]);
+    f.tick(T0);
+    assert_eq!(f.probe().open, 1);
+    // At this age ordinary ticks look only once an hour. The session's
+    // final read must settle the call without help from the next lookup.
+    f.unseen_call("slow", true, T0 + 1);
+    f.declare_shared(&[("ending", true)]);
+    f.tick(T0 + TICK);
+    assert_eq!(f.refs(), ["slow"]);
+    assert_eq!(f.probe().open, 0);
+}
+
+#[test]
 fn an_error_while_an_ended_session_is_read_holds_the_watermark_until_it_is_read() {
     use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
