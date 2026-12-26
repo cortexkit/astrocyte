@@ -5,6 +5,7 @@ mod broca_samples;
 mod events;
 pub(super) mod fleet;
 mod mc_spend_samples;
+mod plan_extras;
 mod plexus_samples;
 mod routing_samples;
 mod run_estimate;
