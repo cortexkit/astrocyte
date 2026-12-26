@@ -411,6 +411,7 @@ impl WaitQueue {
                     auth,
                     account,
                     admission_id,
+                    plan_credit: _,
                     cache_split,
                     stopped_usage,
                     provider_model,

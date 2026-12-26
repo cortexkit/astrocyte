@@ -1,11 +1,11 @@
-use super::ThalamusPayerSource;
+use super::{ThalamusPayerSource, SOURCE_KEY};
 use crate::ops::{budget_verdict_for_module_with_clock, dispatch_with_clock, OP_LIMITS_STATUS};
 use crate::refresher::{
     harness_drain::{DrainMode, HarnessSource},
     opencode_follow::{Follower, Outcome, ReadOptions, StoreHome},
     opencode_thalamus_source,
 };
-use crate::state::{test_state, SharedState};
+use crate::state::{leased_test_state, test_state, SharedState};
 use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
 use astrocyte_readers::sessions::opencode_rows::Layout;
 use rusqlite::{params, Connection};
@@ -385,4 +385,202 @@ fn thalamus_payer_schema_two_transcript_disagreement_leaves_only_the_id_unset() 
     assert_payer_facts(&call, "opencode");
     assert_eq!(call.stamp, None);
     assert_eq!(call.link, None);
+}
+
+#[test]
+fn thalamus_payer_credit_invalid_flags_set_the_row_aside_and_keep_draining() {
+    use crate::refresher::thalamus_payer_join::PAYER_WAIT_MS;
+
+    for valid_sibling in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let (store, source) = payer_store(home.path());
+        let (_db, transcript) = transcript(home.path());
+        let state = test_state();
+        store
+            .execute_batch(
+                "ALTER TABLE payer_record ADD COLUMN paid_credits;
+                 ALTER TABLE payer_record ADD COLUMN provider_paid_credits;",
+            )
+            .unwrap();
+        let invalid = [
+            ("0", "NULL"),
+            ("2", "0"),
+            ("1.0", "NULL"),
+            ("'1'", "NULL"),
+            ("x'01'", "NULL"),
+            ("NULL", "2"),
+            ("1", "0.0"),
+            ("NULL", "'0'"),
+            ("NULL", "x'00'"),
+        ];
+        let mut row = held_row();
+        for (index, (paid, answer)) in invalid.into_iter().enumerate() {
+            row["attempt_id"] = json!(format!("bad-{index}"));
+            row["charge_basis"] = json!("subscription_included");
+            insert_schema_two_row(&store, &row);
+            store
+                .execute(
+                    &format!(
+                        "UPDATE payer_record SET paid_credits={paid},provider_paid_credits={answer}
+                         WHERE attempt_id=?1"
+                    ),
+                    [row["attempt_id"].as_str().unwrap()],
+                )
+                .unwrap();
+        }
+        let mut good = held_row();
+        if !valid_sibling {
+            good["step_ref"] = json!("msg_other");
+        }
+        insert_schema_two_row(&store, &good);
+
+        source.drain_for_health(&state, AT, &STOP).unwrap();
+        assert_eq!(state.set_aside_watch().counted(SOURCE_KEY), (9, 1));
+        assert_eq!(mirrored_records(&state).as_array().unwrap().len(), 1);
+        assert_eq!(
+            mirrored_records(&state)[0]["attempt_id"],
+            good["attempt_id"]
+        );
+        state
+            .with_conn(|conn| {
+                for (sql, expected) in [
+                    ("SELECT COUNT(*) FROM set_aside_record", 9),
+                    ("SELECT through_seq FROM thalamus_payer_cursor", 10),
+                ] {
+                    assert_eq!(
+                        conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
+                        expected
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        if valid_sibling {
+            assert_eq!(read(&transcript, &state, AT).recorded, 1);
+            assert_payer_facts(&recorded_call(&state), "opencode");
+        } else {
+            assert_eq!(read(&transcript, &state, AT).recorded, 0);
+            let expired = AT + PAYER_WAIT_MS + 1;
+            source.drain_for_health(&state, expired, &STOP).unwrap();
+            assert_eq!(read(&transcript, &state, expired).recorded, 1);
+            state.with_conn(|conn| {
+                let payer = conn.query_row(
+                    "SELECT charge_basis,auth_selection FROM usage_event WHERE producer_ref='msg_held'",
+                    [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                ).unwrap();
+                assert_eq!(payer, ("unknown".to_owned(), None));
+                Ok(())
+            }).unwrap();
+        }
+    }
+}
+
+#[test]
+fn thalamus_payer_credit_columns_are_independent_of_schema_and_run_links() {
+    for (with_links, paid, answer, expected_basis) in [
+        (false, Some(1), None, "metered_api"),
+        (true, None, Some(0), "subscription_included"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let store = open_store(home.path());
+        let mut row = held_row();
+        rowless(&mut row);
+        row["auth_selection"] = json!("oauth:anthropic:personal");
+        if with_links {
+            upgrade(&store, "2");
+            store
+                .execute_batch(
+                    "ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER DEFAULT 0;
+                 ALTER TABLE payer_record ADD COLUMN turn_id TEXT DEFAULT 'turn-a';
+                 ALTER TABLE payer_record ADD COLUMN run_id TEXT DEFAULT 'run-a';",
+                )
+                .unwrap();
+            insert_schema_two_row(&store, &row);
+        } else {
+            store
+                .execute_batch("ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER DEFAULT 1")
+                .unwrap();
+            insert_recorded_row(&store, &row);
+        }
+        let state = test_state();
+        ThalamusPayerSource::from_data_home(home.path().to_owned())
+            .drain_for_health(&state, AT, &STOP)
+            .unwrap();
+
+        state.with_conn(|conn| {
+            let mirrored = conn.query_row(
+                "SELECT paid_credits,provider_paid_credits,admission_id FROM thalamus_payer_record",
+                [], |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Option<String>>(2)?)),
+            ).unwrap();
+            assert_eq!(mirrored, (paid, answer, with_links.then(|| ADMISSION.to_owned())));
+            let evidence = conn.query_row(
+                "SELECT charge_basis,paid_credits,provider_paid_credits
+                 FROM usage_event JOIN plan_credit USING(event_key)",
+                [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?)),
+            ).unwrap();
+            assert_eq!(evidence, (expected_basis.to_owned(), paid.unwrap_or(0), answer));
+            assert_eq!(conn.query_row(
+                "SELECT COUNT(*) FROM thalamus_payer_run_link WHERE turn_id='turn-a' AND run_id='run-a'",
+                [], |row| row.get::<_, i64>(0),
+            ).unwrap(), i64::from(with_links));
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn thalamus_payer_credit_stopped_rowless_keeps_first_mirror_after_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let (store, source) = payer_store(home.path());
+    let state = leased_test_state(&home);
+    store
+        .execute_batch(
+            "UPDATE payer_session SET owner_principal=NULL;
+         ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER DEFAULT 1;
+         ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER DEFAULT 1;",
+        )
+        .unwrap();
+    let mut row = held_row();
+    rowless(&mut row);
+    row["provider"] = json!("anthropic-platform");
+    row["auth_selection"] = json!("oauth:anthropic");
+    row["outcome"] = json!("stopped");
+    row["charge_basis"] = json!("subscription_included");
+    row["usage_json"] = json!(r#"{"usage":{"input_tokens":17},"estimated":["input_tokens"]}"#);
+    insert_schema_two_row(&store, &row);
+    source.drain_for_health(&state, AT, &STOP).unwrap();
+    let first = recorded_call(&state);
+    assert_eq!(first.basis, "metered_api");
+    drop(state);
+    drop(source);
+
+    store
+        .execute_batch(
+            "UPDATE payer_meta SET value='second' WHERE key='incarnation';
+         UPDATE payer_record SET provider_paid_credits=0,model='replayed-model';",
+        )
+        .unwrap();
+    let state = leased_test_state(&home);
+    ThalamusPayerSource::from_data_home(home.path().to_owned())
+        .drain_for_health(&state, AT + 1, &STOP)
+        .unwrap();
+    assert_eq!(recorded_call(&state), first);
+    state.with_conn(|conn| {
+        for (sql, expected) in [
+            ("SELECT COUNT(*) FROM thalamus_payer_record WHERE incarnation='first'
+                AND provider='anthropic-platform' AND model='claude'
+                AND paid_credits=1 AND provider_paid_credits=1", 1),
+            ("SELECT COUNT(*) FROM thalamus_payer_cursor WHERE incarnation='second' AND through_seq=1", 1),
+            ("SELECT COUNT(*) FROM usage_event JOIN plan_credit USING(event_key)
+                JOIN measurement USING(event_key) JOIN measurement_estimate USING(event_key,role,unit)
+                WHERE terminal_status='stopped' AND provider='anthropic' AND work_class IS NULL
+                AND paid_credits=1 AND provider_paid_credits=1 AND role='input' AND quantity_units=17", 1),
+            ("SELECT COUNT(*) FROM rejected_delivery", 0),
+            ("SELECT COUNT(*) FROM set_aside_record", 0),
+        ] {
+            assert_eq!(conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), expected, "{sql}");
+        }
+        Ok(())
+    }).unwrap();
 }

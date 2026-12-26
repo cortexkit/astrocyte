@@ -14,6 +14,7 @@ use astrocyte_core::{
     fact::{event_id, ChargeBasis},
     ingest::{EventRecordRequest, StepDetail},
     opencode_provider,
+    plan_credit::{self, PlanCredit},
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 
@@ -315,6 +316,7 @@ struct Record {
     provider_response_id: Option<String>,
     usage_json: Option<String>,
     admission_id: Option<String>,
+    plan_credit: Option<PlanCredit>,
     run_link: Option<RunLink>,
 }
 
@@ -325,8 +327,8 @@ struct RunLink {
 }
 
 impl Record {
-    /// Without the run link: the columns up to `admission_id`, in the order of the
-    /// payer store and of the mirror.
+    /// Reads payer facts from either the external store or the mirror. Run links
+    /// are decoded separately because a bad link does not invalidate the payer.
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             seq: row.get(0)?,
@@ -346,9 +348,25 @@ impl Record {
             provider_response_id: row.get(14)?,
             usage_json: row.get(15)?,
             admission_id: row.get(16)?,
+            plan_credit: read_plan_credit(row, 17)?,
             run_link: None,
         })
     }
+}
+
+fn read_plan_credit(row: &rusqlite::Row<'_>, paid: usize) -> rusqlite::Result<Option<PlanCredit>> {
+    let paid_credits = match row.get::<_, Option<i64>>(paid)? {
+        None => false,
+        Some(1) => true,
+        Some(other) => return Err(rusqlite::Error::IntegralValueOutOfRange(paid, other)),
+    };
+    let provider_paid_credits = match row.get::<_, Option<i64>>(paid + 1)? {
+        None => None,
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        Some(other) => return Err(rusqlite::Error::IntegralValueOutOfRange(paid + 1, other)),
+    };
+    Ok(PlanCredit::new(paid_credits, provider_paid_credits))
 }
 
 struct Cursor {
@@ -417,12 +435,14 @@ fn read_page(
         .max(after);
     // Schema 2 also exists without the turn columns. Only advance the fill
     // cursor when both columns are available in this read snapshot.
-    let has_links: bool = tx
+    let (has_links, has_paid_credits, has_provider_paid_credits): (bool, bool, bool) = tx
         .query_row(
-            "SELECT COUNT(*)=2 FROM pragma_table_info('payer_record')
-             WHERE name IN ('turn_id','run_id')",
+            "SELECT COUNT(*) FILTER (WHERE name IN ('turn_id','run_id'))=2,
+                    COUNT(*) FILTER (WHERE name='paid_credits')=1,
+                    COUNT(*) FILTER (WHERE name='provider_paid_credits')=1
+             FROM pragma_table_info('payer_record')",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(sql)?;
     let filling_links = has_links && link_through.unwrap_or(0) < after;
@@ -451,11 +471,22 @@ fn read_page(
     } else {
         "NULL AS turn_id,NULL AS run_id"
     };
+    let paid_credits = if has_paid_credits {
+        "paid_credits"
+    } else {
+        "NULL AS paid_credits"
+    };
+    let provider_paid_credits = if has_provider_paid_credits {
+        "provider_paid_credits"
+    } else {
+        "NULL AS provider_paid_credits"
+    };
     let mut statement = tx
         .prepare(&format!(
             "SELECT seq,attempt_id,harness,session,request_kind,step_ref,recorded_at_ms,
                 provider,model,charge_basis,auth_selection,account_ref,outcome,
-                provider_request_id,provider_response_id,usage_json,{admission_column},{link_columns}
+                provider_request_id,provider_response_id,usage_json,{admission_column},
+                {paid_credits},{provider_paid_credits},{link_columns}
          FROM payer_record WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT ?3"
         ))
         .map_err(sql)?;
@@ -549,7 +580,43 @@ fn mirror(tx: &Transaction<'_>, incarnation: &str, record: &Record) -> Result<bo
     if exists {
         return Ok(false);
     }
-    tx.execute("INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,request_kind,step_ref,recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref,outcome,provider_request_id,provider_response_id,usage_json,admission_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",params![record.attempt_id,record.seq,incarnation,record.harness,record.session,record.request_kind,record.step_ref,record.recorded_at,record.provider,record.model,record.charge_basis,record.auth_selection,record.account_ref,record.outcome,record.provider_request_id,record.provider_response_id,record.usage_json,record.admission_id]).map_err(sql)?;
+    let paid_credits = record
+        .plan_credit
+        .is_some_and(|credit| credit.paid_credits)
+        .then_some(true);
+    let provider_paid_credits = record
+        .plan_credit
+        .and_then(|credit| credit.provider_paid_credits);
+    tx.execute(
+        "INSERT INTO thalamus_payer_record(attempt_id,seq,incarnation,harness,session,request_kind,
+            step_ref,recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref,outcome,
+            provider_request_id,provider_response_id,usage_json,admission_id,paid_credits,
+            provider_paid_credits)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+        params![
+            record.attempt_id,
+            record.seq,
+            incarnation,
+            record.harness,
+            record.session,
+            record.request_kind,
+            record.step_ref,
+            record.recorded_at,
+            record.provider,
+            record.model,
+            record.charge_basis,
+            record.auth_selection,
+            record.account_ref,
+            record.outcome,
+            record.provider_request_id,
+            record.provider_response_id,
+            record.usage_json,
+            record.admission_id,
+            paid_credits,
+            provider_paid_credits,
+        ],
+    )
+    .map_err(sql)?;
     Ok(true)
 }
 
@@ -829,8 +896,10 @@ fn record_row(
         .optional()
         .map_err(sql)?
         .flatten();
+    // The mirror keeps the name as Thalamus wrote it; the event uses the vendor.
+    let provider = opencode_provider::vendor(record.provider.clone());
     for (index, usage) in decoded.models.into_iter().enumerate() {
-        let request = EventRecordRequest {
+        let mut request = EventRecordRequest {
             producer: "thalamus-harness".into(),
             producer_lineage: Some(record.session.clone()),
             producer_ref: rowless_ref(&record.attempt_id, decoded.by_model, index),
@@ -847,8 +916,7 @@ fn record_row(
             terminal_status: record.outcome.clone(),
             attempt_ordinal: None,
             vendor_request_id: record.provider_request_id.clone(),
-            // The mirrored record keeps the name as Thalamus wrote it.
-            provider: Some(opencode_provider::vendor(record.provider.clone())),
+            provider: Some(provider.clone()),
             model: Some(usage.model),
             account_ref: record.account_ref.clone(),
             auth_selection: Some(record.auth_selection.clone()),
@@ -865,6 +933,7 @@ fn record_row(
                 ..StepDetail::default()
             },
         };
+        request.plan_credit = plan_credit::evidence_for_event(&request, record.plan_credit);
         state
             .record_read_event_in_tx(tx, &request, at)
             .map_err(|error| format!("record payer call: {error:?}"))?;
@@ -880,6 +949,7 @@ pub(crate) enum PayerMatch {
         basis: ChargeBasis,
         auth: String,
         account: Option<String>,
+        plan_credit: Option<Box<(String, PlanCredit)>>,
         admission_id: Option<String>,
         cache_split: CacheSplitMatch,
         stopped_usage: Option<Box<StoppedAttemptUsage>>,
@@ -974,7 +1044,16 @@ struct MirroredPayer {
     admission_id: Option<String>,
     provider: String,
     model: String,
+    plan_credit: Option<PlanCredit>,
     usage: MainUsage,
+}
+
+impl MirroredPayer {
+    fn eligible_credit(&self) -> Option<(&str, PlanCredit)> {
+        // A payer row supplies auth_selection, with no separate resolved credential.
+        plan_credit::evidence_for(Some(&self.provider), Some(&self.auth), self.plan_credit)
+            .map(|credit| (self.provider.as_str(), credit))
+    }
 }
 
 fn payer_rows(
@@ -983,7 +1062,12 @@ fn payer_rows(
     session: &str,
     step: &str,
 ) -> Result<Vec<MirroredPayer>, String> {
-    let mut statement = tx.prepare("SELECT attempt_id,charge_basis,auth_selection,account_ref,usage_json,provider,model,admission_id FROM thalamus_payer_record WHERE harness=?1 AND step_ref=?2 AND session=?3 AND request_kind='main' ORDER BY attempt_id").map_err(sql)?;
+    let mut statement = tx.prepare(
+        "SELECT attempt_id,charge_basis,auth_selection,account_ref,usage_json,provider,model,
+                admission_id,paid_credits,provider_paid_credits
+         FROM thalamus_payer_record
+         WHERE harness=?1 AND step_ref=?2 AND session=?3 AND request_kind='main' ORDER BY attempt_id",
+    ).map_err(sql)?;
     let mut query = statement
         .query(params![harness, step, session])
         .map_err(sql)?;
@@ -1002,6 +1086,7 @@ fn payer_rows(
             provider: opencode_provider::vendor(row.get(5).map_err(sql)?),
             model: row.get(6).map_err(sql)?,
             admission_id: row.get(7).map_err(sql)?,
+            plan_credit: read_plan_credit(row, 8).map_err(sql)?,
             usage,
         });
     }
@@ -1019,9 +1104,11 @@ pub(crate) fn payer_match(
         return Ok(PayerMatch::Missing);
     };
     let requested_mode = &first.usage.requested_mode;
+    let plan_credit = first.eligible_credit();
     if rows.iter().any(|row| {
         (&row.charge, &row.auth, &row.account) != (&first.charge, &first.auth, &first.account)
             || &row.usage.requested_mode != requested_mode
+            || row.eligible_credit() != plan_credit
     }) {
         return Ok(PayerMatch::Conflict);
     }
@@ -1065,6 +1152,7 @@ pub(crate) fn payer_match(
         basis: basis(first.charge.as_deref()),
         auth: first.auth.clone(),
         account: first.account.clone(),
+        plan_credit: plan_credit.map(|(provider, credit)| Box::new((provider.to_owned(), credit))),
         admission_id,
         cache_split,
         stopped_usage: stopped_usage.cloned(),
