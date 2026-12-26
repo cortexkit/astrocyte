@@ -5,7 +5,9 @@
 use astrocyte_core::broca::ScopeStamp;
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput};
-use serde::Deserialize;
+use astrocyte_core::plan_credit::{evidence_for_event, PlanCredit};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WireSpendSegmentFact {
@@ -46,6 +48,10 @@ pub struct WireSpendSegmentFact {
     /// decides the recorded basis from the vault or the catalog.
     #[serde(default)]
     pub charge_basis: ChargeBasis,
+    #[serde(default, deserialize_with = "present_credit_value")]
+    paid_credits: Option<Value>,
+    #[serde(default, deserialize_with = "present_credit_value")]
+    provider_paid_credits: Option<Value>,
     pub usage: WireUsage,
     pub occurred_at_ms: Option<u64>,
     pub terminal_reason: Option<String>,
@@ -278,9 +284,37 @@ fn usage_measurements(
     Ok(measurements)
 }
 
+// Only a missing member gets None. Preserve a present null so billed facts
+// can reject it without making a usage_in_attempts summary fail to decode.
+fn present_credit_value<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
+}
+
+fn decode_plan_credit(
+    paid: Option<&Value>,
+    provider: Option<&Value>,
+) -> Result<Option<PlanCredit>, &'static str> {
+    let paid = match paid {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err("paid_credits must be true when present"),
+    };
+    let provider = match provider {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err("provider_paid_credits must be a boolean when present"),
+    };
+    Ok(PlanCredit::new(paid, provider))
+}
+
 pub fn map_fact(wire: WireSpendSegmentFact) -> Result<EventRecordRequest, String> {
+    let credit = decode_plan_credit(
+        wire.paid_credits.as_ref(),
+        wire.provider_paid_credits.as_ref(),
+    )
+    .map_err(|error| format!("segment of fact {}: {error}", wire.fact_id))?;
     let measurements = usage_measurements(&wire.usage, reasoning_is_inside_output(&wire))?;
-    Ok(EventRecordRequest {
+    let mut event = EventRecordRequest {
         producer: BROCA_PRODUCER.into(),
         // BROCA's content-hash references survive restarts. Adding an instance
         // lineage would turn a re-export of the same charge into a new event.
@@ -312,7 +346,9 @@ pub fn map_fact(wire: WireSpendSegmentFact) -> Result<EventRecordRequest, String
         charge_basis_overrides: wire.charge_basis_overrides,
         measurements,
         step_detail: Default::default(),
-    })
+    };
+    event.plan_credit = evidence_for_event(&event, credit);
+    Ok(event)
 }
 
 mod broca_attempt;

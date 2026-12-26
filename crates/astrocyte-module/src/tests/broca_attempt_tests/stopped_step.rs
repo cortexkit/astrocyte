@@ -144,6 +144,67 @@ fn completed_attempt() -> Value {
 }
 
 #[test]
+fn broca_plan_credit_keeps_stopped_and_unmeasured_attempts() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "credit-stopped", 1);
+    let mut stopped = captured_attempt("cancel-text.model_attempt.json");
+    stopped["fact_id"] = json!("stopped");
+    stopped["resolved_credential_id"] = json!("oauth:anthropic:personal");
+    stopped["paid_credits"] = json!(true);
+    let mut unmeasured = credit_attempt("no-usage");
+    unmeasured.as_object_mut().unwrap().remove("usage_by_model");
+    unmeasured["outcome"] = json!("chunk_error");
+    unmeasured["content_received"] = json!(false);
+    unmeasured["response_bytes"] = json!(0);
+    unmeasured["provider_paid_credits"] = json!(true);
+    append_values(&path, &[stopped, unmeasured]);
+
+    let state = test_state();
+    assert_eq!(drain(&state, &path).events_recorded, 2);
+    assert!(set_aside_rows(&state).is_empty());
+    assert_eq!(read_rows(&state,
+        "SELECT e.producer_ref,e.charge_basis,p.paid_credits,p.provider_paid_credits,COUNT(m.role)
+         FROM usage_event e JOIN broca_attempt_detail a USING(event_key) JOIN plan_credit p USING(event_key)
+         LEFT JOIN measurement m USING(event_key) GROUP BY e.event_key ORDER BY e.producer_ref",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(3)?, r.get::<_, i64>(4)?)),
+    ), [
+        ("model_attempt:no-usage:0".into(), "metered_api".into(), 0, Some(1), 0),
+        ("model_attempt:stopped:0".into(), "metered_api".into(), 1, None, 2),
+    ]);
+    assert_eq!(count(&state, "measurement_estimate"), 2);
+    price(&state, false, false);
+    assert_eq!(
+        read_rows(
+            &state,
+            "SELECT e.producer_ref,c.role,c.unpriced_reason,c.charge_nanos FROM usage_event e
+         JOIN priced_charge c USING(event_key) ORDER BY e.producer_ref,c.role",
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?
+            )),
+        ),
+        [
+            (
+                "model_attempt:stopped:0".into(),
+                "input".into(),
+                "no_rate".into(),
+                None
+            ),
+            (
+                "model_attempt:stopped:0".into(),
+                "output".into(),
+                "no_rate".into(),
+                None
+            ),
+        ]
+    );
+}
+
+#[test]
 fn broca_stopped_attempt_exact_redelivery_is_a_noop_but_changed_marks_quarantine() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("run-index.db");

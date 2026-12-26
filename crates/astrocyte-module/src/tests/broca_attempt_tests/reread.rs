@@ -187,3 +187,119 @@ fn a_long_list_is_tried_again_over_several_ticks() {
     assert_eq!(reader.reread_page(&state, 9).unwrap(), 0);
     assert_eq!(count(&state, "usage_event"), 1_100);
 }
+
+#[test]
+fn broca_plan_credit_first_billed_fact_wins_across_order_and_restart() {
+    for attempt_first in [false, true] {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        create_store(&path, "credit-order", 1);
+        let mut segment = credit_segment("segment");
+        segment["paid_credits"] = json!(true);
+        let mut attempt = credit_attempt("attempt");
+        attempt["provider_paid_credits"] = json!(true);
+        let mut rows = vec![segment, attempt];
+        if attempt_first {
+            rows.reverse();
+        }
+        append_values(&path, &rows);
+        let state = crate::state::leased_test_state(&directory);
+        assert_eq!(drain(&state, &path).consumed_ordinal, Some(2));
+        let rejected = |state: &SharedState| {
+            read_rows(
+                state,
+                "SELECT e.producer_ref,r.incoming_payload FROM rejected_delivery r
+                 JOIN usage_event e ON e.event_key=r.stored_event_key",
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .into_iter()
+            .map(|(id, body)| (id, serde_json::from_str::<Value>(&body).unwrap()))
+            .collect::<Vec<_>>()
+        };
+        let aside = set_aside_rows(&state);
+        assert_eq!(aside.len(), 1);
+        assert_eq!(aside[0].1, "segment_already_billed: segment");
+        assert_eq!(state.set_aside_watch().counted(BROCA_SOURCE_KEY), (0, 1));
+        let reference = if attempt_first {
+            "model_attempt:attempt:0"
+        } else {
+            "segment"
+        };
+        let expected_rejection = if attempt_first {
+            vec![]
+        } else {
+            vec![(
+                reference.to_owned(),
+                json!({
+                    "fact_id": "attempt", "share_index": 0, "segment_fact_id": "segment",
+                    "plan_credit": {"provider_paid_credits": true},
+                }),
+            )]
+        };
+        assert_eq!(rejected(&state), expected_rejection);
+
+        if !attempt_first {
+            let mut equal = credit_attempt("same-evidence");
+            equal["paid_credits"] = json!(true);
+            add_segment(&path, 3, "same-evidence", &equal.to_string());
+            assert_eq!(drain(&state, &path).consumed_ordinal, Some(3));
+            assert_eq!(rejected(&state), expected_rejection);
+        }
+
+        price(&state, false, false);
+        let billed = |state: &SharedState| {
+            read_rows(state,
+            "SELECT e.event_id,e.producer_ref,p.paid_credits,p.provider_paid_credits,
+                    c.charge_key,c.unpriced_reason,c.charge_nanos,m.quantity_units
+             FROM usage_event e JOIN plan_credit p USING(event_key) JOIN priced_charge c USING(event_key)
+             JOIN measurement m USING(event_key)",
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?,
+                    r.get::<_, Option<i64>>(6)?, r.get::<_, i64>(7)?)),
+        )
+        };
+        let before = billed(&state);
+        let [(_, stored_ref, paid, provider, _, reason, nanos, quantity)] = before.as_slice()
+        else {
+            panic!("expected one billed event, got {before:?}");
+        };
+        assert_eq!(stored_ref, reference);
+        assert_eq!(
+            (*paid, *provider),
+            if attempt_first {
+                (0, Some(1))
+            } else {
+                (1, None)
+            }
+        );
+        assert_eq!((reason.as_str(), *nanos, *quantity), ("no_rate", None, 9));
+        drop(state);
+
+        let store = Connection::open(&path).unwrap();
+        if !attempt_first {
+            // Changing usage on the skipped share should not add another rejected delivery.
+            rows[1]["usage_by_model"][0]["usage"]["input_tokens"] = json!(55);
+            store
+                .execute(
+                    "UPDATE export_facts SET segment_json=?1 WHERE fact_id='attempt'",
+                    [rows[1].to_string()],
+                )
+                .unwrap();
+        }
+        store
+            .execute("UPDATE export_meta SET source_epoch=2", [])
+            .unwrap();
+        let state = crate::state::leased_test_state(&directory);
+        let outcome = drain(&state, &path);
+        assert_eq!(
+            outcome.consumed_ordinal,
+            Some(if attempt_first { 2 } else { 3 })
+        );
+        assert_eq!(outcome.quarantined_redeliveries, 0);
+        price(&state, false, false);
+        assert_eq!(billed(&state), before);
+        assert_eq!(count(&state, "usage_event"), 1);
+        assert_eq!(count(&state, "priced_charge"), 1);
+        assert_eq!(rejected(&state), expected_rejection);
+    }
+}
