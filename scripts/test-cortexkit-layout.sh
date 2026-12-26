@@ -48,14 +48,27 @@ tracked_unignored_private_file_is_refused() {
   printf 'PASS %s\n' "${FUNCNAME[0]}"
 }
 
+# Skills live in .agents/skills/.
+skill_is_refused() {
+  make_repo skill
+  printf 'skill\n' > .cortexkit/skills/skill.md
+  git add .gitignore .cortexkit/skills/skill.md
+  run_checker
+  if [ "$actual_rc" -ne 1 ] || [[ "$output" != *'.cortexkit/skills/skill.md'* ]]; then
+    printf 'FAIL %s: expected exit 1 naming the skill (got %s)\n%s\n' \
+      "${FUNCNAME[0]}" "$actual_rc" "$output" >&2
+    return 1
+  fi
+  printf 'PASS %s\n' "${FUNCNAME[0]}"
+}
+
 allowed_files_pass() {
   make_repo allowed
   printf 'release\n' > .cortexkit/release-notes/release.md
-  printf 'skill\n' > .cortexkit/skills/skill.md
   printf 'rule\n' > .cortexkit/rules/rule.md
   printf 'worker\n' > .cortexkit/WORKER.md
-  git add .gitignore .cortexkit/release-notes/release.md .cortexkit/skills/skill.md \
-    .cortexkit/rules/rule.md .cortexkit/WORKER.md
+  git add .gitignore .cortexkit/release-notes/release.md .cortexkit/rules/rule.md \
+    .cortexkit/WORKER.md
   run_checker
   if [ "$actual_rc" -ne 0 ]; then
     printf 'FAIL %s: expected allowed files to pass (got %s)\n%s\n' \
@@ -111,6 +124,7 @@ git_listing_failure_is_not_clean() {
 
 status=0
 tracked_unignored_private_file_is_refused || status=1
+skill_is_refused || status=1
 allowed_files_pass || status=1
 project_settings_file_passes || status=1
 nested_jsonc_is_refused || status=1
