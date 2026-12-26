@@ -196,11 +196,39 @@ macro_rules! session_step_sql {
     };
     (side_calls, $origin:ident) => {
         concat!(
-            "+e.producer=?2",
-            file_origin_sql!($origin, "e"),
+            session_step_sql!(producer, $origin),
             " AND NOT ",
             side_call_sql!("e")
         )
+    };
+}
+
+// Keep the cursor in the seek itself: a separate upper bound could make
+// SQLite walk back from the end of the session on every page. An absent
+// span gives a NULL bound, i.e. no dated events of that origin.
+macro_rules! step_span_sql {
+    (key cortexkit) => { "session=?1 AND producer=?2 AND standalone=0" };
+    (key unmanaged) => { "session=?1 AND producer=?2 AND standalone=1" };
+    (first $origin:ident) => {
+        concat!("(SELECT first_ms FROM step_span WHERE ", step_span_sql!(key $origin), ")")
+    };
+    (last $origin:ident) => {
+        concat!("(SELECT last_ms FROM step_span WHERE ", step_span_sql!(key $origin), ")")
+    };
+    (all, $col:literal, before $time:literal) => { concat!(" AND ", $col, "<=", $time) };
+    ($origin:ident, $col:literal, before $time:literal) => {
+        concat!(" AND ", $col, " BETWEEN ", step_span_sql!(first $origin),
+                " AND min(", $time, ",", step_span_sql!(last $origin), ")")
+    };
+    (all, $col:literal, since) => { concat!(" AND ", $col, ">=?3") };
+    ($origin:ident, $col:literal, since) => {
+        concat!(" AND ", $col, " BETWEEN max(?3,", step_span_sql!(first $origin),
+                ") AND ", step_span_sql!(last $origin))
+    };
+    (all, $col:literal) => { "" };
+    ($origin:ident, $col:literal) => {
+        concat!(" AND ", $col, " BETWEEN ", step_span_sql!(first $origin),
+                " AND ", step_span_sql!(last $origin))
     };
 }
 
@@ -635,7 +663,8 @@ macro_rules! baseline_sql {
             " WHERE e.event_key=(SELECT r.event_key FROM cache_read_session c",
             " CROSS JOIN cache_read_step r ON r.session_id=c.session_id",
             " CROSS JOIN usage_event v ON v.event_key=r.event_key",
-            " WHERE c.producer=?2 AND c.session=?1 AND r.occurred_at_ms<=?3",
+            " WHERE c.producer=?2 AND c.session=?1",
+            step_span_sql!($origin, "r.occurred_at_ms", before "?3"),
             " AND (r.occurred_at_ms,r.cursor)<(?3,?4)",
             file_origin_sql!($origin, "v"),
             $($filter)*,
@@ -691,10 +720,10 @@ macro_rules! reads_cache_sql {
         reads_cache_sql!($steps through)
     };
     (producer through, $origin:ident) => {
-        reads_cache_sql!(file " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3", file_origin_sql!($origin, "v"))
+        reads_cache_sql!(file $origin, " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3", file_origin_sql!($origin, "v"))
     };
     (side_calls through, $origin:ident) => {
-        reads_cache_sql!(file " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3", file_origin_sql!($origin, "v"), " AND NOT ", side_call_sql!("v"))
+        reads_cache_sql!(file $origin, " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3", file_origin_sql!($origin, "v"), " AND NOT ", side_call_sql!("v"))
     };
     (producer) => {
         "SELECT EXISTS (SELECT 1 FROM cache_read_session
@@ -711,15 +740,15 @@ macro_rules! reads_cache_sql {
         reads_cache_sql!(side_calls where " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3")
     };
     (side_calls where $session:literal, $steps:literal) => {
-        reads_cache_sql!(file $session, $steps, " AND NOT ", side_call_sql!("v"))
+        reads_cache_sql!(file all, $session, $steps, " AND NOT ", side_call_sql!("v"))
     };
     (producer, $origin:ident) => {
-        reads_cache_sql!(file " AND c.first_positive_cursor IS NOT NULL", "", file_origin_sql!($origin, "v"))
+        reads_cache_sql!(file $origin, " AND c.first_positive_cursor IS NOT NULL", "", file_origin_sql!($origin, "v"))
     };
     (side_calls, $origin:ident) => {
-        reads_cache_sql!(file " AND c.first_positive_cursor IS NOT NULL", "", file_origin_sql!($origin, "v"), " AND NOT ", side_call_sql!("v"))
+        reads_cache_sql!(file $origin, " AND c.first_positive_cursor IS NOT NULL", "", file_origin_sql!($origin, "v"), " AND NOT ", side_call_sql!("v"))
     };
-    (file $session:literal, $steps:literal, $($filter:expr),+) => {
+    (file $origin:ident, $session:literal, $steps:literal, $($filter:expr),+) => {
         concat!(
             "SELECT CASE WHEN EXISTS (SELECT 1 FROM cache_read_session c",
             " CROSS JOIN cache_step_sequence s ON s.cursor=c.first_positive_cursor",
@@ -733,6 +762,7 @@ macro_rules! reads_cache_sql {
             " WHERE c.producer=?2 AND c.session=?1",
             $session,
             $steps,
+            step_span_sql!($origin, "r.occurred_at_ms"),
             $($filter,)+
             " AND EXISTS (SELECT 1 FROM measurement m WHERE m.event_key=r.event_key",
             " AND m.role='cache_read' AND m.unit IN ",
@@ -847,7 +877,8 @@ macro_rules! session_sql {
                 step_columns!($steps),
                 " WHERE e.session=?1 AND ",
                 session_step_sql!($steps, $origin),
-                " AND e.occurred_at_ms<=?4 AND (e.occurred_at_ms,e.event_key)<(?4,?5)",
+                step_span_sql!($origin, "e.occurred_at_ms", before "?4"),
+                " AND (e.occurred_at_ms,e.event_key)<(?4,?5)",
                 " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT ?3"
             ),
             dated_step: concat!(
@@ -862,7 +893,8 @@ macro_rules! session_sql {
                 " JOIN cache_step_sequence s ON s.event_key=e.event_key",
                 " WHERE e.session=?1 AND ",
                 session_step_sql!($steps, $origin),
-                " AND e.occurred_at_ms<=?3 AND (e.occurred_at_ms,s.cursor)<(?3,?4)",
+                step_span_sql!($origin, "e.occurred_at_ms", before "?3"),
+                " AND (e.occurred_at_ms,s.cursor)<(?3,?4)",
                 " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT 1) IS NOT NULL"
             ),
             latest_before: concat!(
@@ -870,7 +902,8 @@ macro_rules! session_sql {
                 " JOIN cache_step_sequence s ON s.event_key=e.event_key",
                 " WHERE e.session=?1 AND ",
                 session_step_sql!($steps, $origin),
-                " AND e.occurred_at_ms IS NOT NULL AND (e.occurred_at_ms,s.cursor)<(?3,?4)"
+                step_span_sql!($origin, "e.occurred_at_ms", before "?3"),
+                " AND (e.occurred_at_ms,s.cursor)<(?3,?4)"
             ),
             baseline: baseline_sql!($steps, $origin, ""),
             prompted_baseline: baseline_sql!($steps, $origin, has_prompt!("r.event_key")),
@@ -887,7 +920,8 @@ macro_rules! session_sql {
                 step_columns!($steps),
                 " WHERE e.session=?1 AND ",
                 session_step_sql!($steps, $origin),
-                " AND e.occurred_at_ms>=?3 ORDER BY e.occurred_at_ms, e.event_key"
+                step_span_sql!($origin, "e.occurred_at_ms", since),
+                " ORDER BY e.occurred_at_ms, e.event_key"
             ),
             summary: concat!(
                 "SELECT s.cursor,e.occurred_at_ms,d.context_limit,",
@@ -902,12 +936,14 @@ macro_rules! session_sql {
                 " JOIN cache_step_sequence s ON s.event_key=e.event_key",
                 " WHERE e.session=?1 AND ",
                 session_step_sql!($steps, $origin),
-                " AND e.occurred_at_ms>=?3 ORDER BY e.occurred_at_ms, e.event_key"
+                step_span_sql!($origin, "e.occurred_at_ms", since),
+                " ORDER BY e.occurred_at_ms, e.event_key"
             ),
             project_root: concat!(
                 "SELECT e.project_root FROM usage_event e WHERE e.session=?1 AND ",
                 session_step_sql!($steps, $origin),
-                " AND e.occurred_at_ms>=?3 AND e.project_root IS NOT NULL",
+                step_span_sql!($origin, "e.occurred_at_ms", since),
+                " AND e.project_root IS NOT NULL",
                 " ORDER BY e.occurred_at_ms DESC, e.event_key DESC LIMIT 1"
             ),
         }
@@ -3199,7 +3235,7 @@ mod tests {
     /// no sort, and its cost does not grow with the rest of the store.
     #[test]
     fn a_session_window_reads_its_own_index_range() {
-        let window_sql = PRODUCER_SQL.window;
+        let window_sql = CORTEXKIT_PRODUCER_SQL.window;
         let conn = long_session_store();
         // The session list walks the recent time range and the memory's
         // catch-up the new keys, never a producer's whole history.

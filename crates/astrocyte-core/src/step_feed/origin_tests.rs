@@ -75,6 +75,65 @@ fn step_feed_origin_request_defaults_only_when_omitted() {
 }
 
 #[test]
+fn step_span_upgrade_and_late_events_match_the_same_origin_bounds() {
+    let c = Connection::open_in_memory().unwrap();
+    initialize_connection(&c).unwrap();
+    let migration = MIGRATIONS
+        .iter()
+        .position(|m| m.statements.contains("CREATE TABLE step_span"))
+        .unwrap();
+    for m in &MIGRATIONS[..migration] {
+        c.execute_batch(m.statements).unwrap();
+    }
+    // Both sides of the same session overlap, and insertion is out of order.
+    let seed = |session: &str| {
+        for &producer in crate::cache_diagnostics::CACHE_HARNESSES
+            .iter()
+            .filter(|&&name| name != "antigravity")
+        {
+            for (at, runner) in [
+                (7, None),
+                (6, Some("thalamus")),
+                (3, None),
+                (8, Some("thalamus")),
+            ] {
+                record(
+                    &c,
+                    &event(producer, &format!("{session}:{at}"), session, at, runner),
+                );
+            }
+        }
+    };
+    seed("old");
+    c.execute_batch(MIGRATIONS[migration].statements).unwrap();
+    seed("new");
+    let spans = |session: &str| {
+        c.prepare("SELECT producer,standalone,first_ms,last_ms FROM step_span WHERE session=?1 ORDER BY 1,2")
+            .unwrap().query_map([session], |r| Ok((r.get::<_, String>(0)?,r.get::<_,bool>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let old = spans("old");
+    assert_eq!(old, spans("new"));
+    assert_eq!(
+        old.len(),
+        (crate::cache_diagnostics::CACHE_HARNESSES.len() - 1) * 2
+    );
+    for (_, outside, first, last) in old {
+        assert_eq!((first, last), if outside { (3, 7) } else { (6, 8) });
+    }
+    record(&c, &event("opencode", "late", "old", 1, Some("thalamus")));
+    record(&c, &event("opencode", "latest", "old", 10, None));
+    assert_eq!(
+        spans("old")
+            .into_iter()
+            .filter(|r| r.0 == "opencode")
+            .map(|r| (r.1, r.2, r.3))
+            .collect::<Vec<_>>(),
+        [(false, 1, 8), (true, 3, 10)]
+    );
+}
+
+#[test]
 fn step_feed_origin_migration_backfills_retained_rows_and_prunes_markers() {
     let conn = Connection::open_in_memory().unwrap();
     initialize_connection(&conn).unwrap();

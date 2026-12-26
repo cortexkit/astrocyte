@@ -60,6 +60,7 @@ of one.
 | `step_detail_late` | Each row queues detail for a previously recorded event using an increasing ID that is not reused when the queue empties. | insert; delete completed entries in the transaction that appends to the feed and advances `step_feed_state.late_detail_high_water` |
 | `step_message` | Each row records the host's own message id for a newly recorded event, for joining live feed rows within their harness and session. Old events are not backfilled. | insert only, once per event |
 | `cache_step_sequence` | Each row maps a ledger event to a durable cache cursor. | insert |
+| `step_span` | Earliest and latest dated event for one app, session and origin. These bounds narrow history reads without deciding which events match. | a new event can extend either end |
 | `cache_read_session` | Each row names a producer's session with a dated cache-read step and records the cursor of its first positive read. | derived; a measurement trigger inserts it and lowers the cursor |
 | `cache_read_step` | Each row locates one dated step of a session that carries a plain cache-read measurement, zero reads included. | derived; a measurement trigger inserts it |
 | `step_feed` | Each row is one emission of a served cache step for `usage.steps.read`; the newest row for a harness and step wins. | insert; rows older than 24 hours are deleted, once a minute |

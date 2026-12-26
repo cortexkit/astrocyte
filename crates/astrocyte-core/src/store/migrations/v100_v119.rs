@@ -729,6 +729,39 @@ OR EXISTS (
 "#;
 
 pub(in crate::store) const V115: &str = r#"
+-- The same chat can continue under a runner after years of standalone use.
+-- Bound the existing session and cache indexes, rather than rebuilding an
+-- index of every event on upgrade. The ranges can overlap: the event itself
+-- still decides which side it belongs to.
+CREATE TABLE step_span (
+    session TEXT NOT NULL,
+    producer TEXT NOT NULL,
+    standalone INTEGER NOT NULL,
+    first_ms INTEGER NOT NULL,
+    last_ms INTEGER NOT NULL,
+    PRIMARY KEY (session,producer,standalone)
+) WITHOUT ROWID;
+
+-- Read events in storage order, with no sort or per-event temporary table.
+INSERT INTO step_span
+SELECT session,producer,runner IS NULL,occurred_at_ms,occurred_at_ms
+FROM usage_event NOT INDEXED
+WHERE session IS NOT NULL AND occurred_at_ms IS NOT NULL
+  AND producer IN ('claude-code','codex','gemini','kimi','omp','opencode','pi')
+ON CONFLICT DO UPDATE SET first_ms=min(first_ms,excluded.first_ms),
+                          last_ms=max(last_ms,excluded.last_ms);
+
+CREATE TRIGGER step_span_insert AFTER INSERT ON usage_event
+WHEN NEW.session IS NOT NULL AND NEW.occurred_at_ms IS NOT NULL
+  AND NEW.producer IN ('claude-code','codex','gemini','kimi','omp','opencode','pi')
+BEGIN
+    INSERT INTO step_span VALUES (NEW.session,NEW.producer,NEW.runner IS NULL,
+                                  NEW.occurred_at_ms,NEW.occurred_at_ms)
+    ON CONFLICT DO UPDATE SET first_ms=min(first_ms,excluded.first_ms),
+                              last_ms=max(last_ms,excluded.last_ms)
+    WHERE excluded.first_ms NOT BETWEEN first_ms AND last_ms;
+END;
+
 -- Keep only the retained feed cursors whose records belong to an app, not to
 -- a runner. A file can hold both, and an announcement or a run ID is not a
 -- substitute for the recorded event's runner.

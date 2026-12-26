@@ -219,6 +219,52 @@ fn antigravity_is_never_an_outside_chat() {
     );
 }
 
+/// A session can contain a long standalone history and later continue on
+/// Model Runner. Looking for the first hosted OpenCode steps there must not
+/// walk either of the other histories, even to prove that none exist yet.
+#[test]
+fn a_missing_origin_is_an_empty_range_not_a_walk_of_the_other_histories() {
+    let costs = |length| {
+        let mut conn = conn();
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO usage_event(event_id,producer,producer_ref,session,occurred_at_ms,recorded_at_ms,charge_basis,runner)
+             SELECT 'noise'||i,CASE WHEN i%2=0 THEN 'broca' ELSE 'opencode' END,
+                'noise'||i,'shared',i,1,'unknown',CASE WHEN i%2=0 THEN 'broca' END FROM n",
+            [length],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO measurement SELECT event_key,'cache_read','token','billed','noise',500,0
+             FROM usage_event WHERE runner IS NULL",
+            [],
+        )
+        .unwrap();
+        let page = || query("opencode", "shared", 10, None);
+        let (empty, missing) = vm_steps(&conn, || steps_from_store(&conn, &page()).unwrap());
+        assert!(empty.steps.is_empty());
+        assert!(!empty.earlier_steps);
+        record(
+            &mut conn,
+            &[step(
+                "opencode",
+                "shared",
+                1,
+                Some(100_000),
+                counts(Some(10), Some(0), None),
+            )],
+        );
+        let (first, started) = vm_steps(&conn, || steps_from_store(&conn, &page()).unwrap());
+        assert_eq!(first.steps.len(), 1);
+        assert_eq!(first.steps[0].verdict, Verdict::Unknown);
+        assert!(!first.earlier_steps);
+        [missing, started]
+    };
+    let short = costs(200);
+    let long = costs(12_000);
+    assert!(short.into_iter().all(|n| n > 0));
+    assert_eq!(short, long);
+}
+
 /// Old standalone calls and recent managed calls use one OpenCode chat id.
 /// Once a page is in either part of the chat, requesting more pages must seek
 /// to the cursor rather than revisiting the other part of the timeline.
