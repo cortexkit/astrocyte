@@ -147,10 +147,10 @@ fn event_id(state: &SharedState) -> String {
 }
 
 fn reread(state: &SharedState, home: &Path, name: &str, at: i64) {
-    // Drop the saved OpenCode cursor so a fresh reader delivers the call again.
+    // Drop the saved OpenCode position so a fresh reader delivers the call again.
     state
         .ordered_write(|tx| {
-            tx.execute("DELETE FROM declared_store_cursor", [])
+            tx.execute("DELETE FROM opencode_position", [])
                 .map_err(|error| error.to_string())?;
             Ok(((), true))
         })

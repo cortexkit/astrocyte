@@ -12,21 +12,6 @@ impl Fixture {
     fn worker_entry(&self, sessions: Vec<Value>) -> Value {
         json!({"path": self.worker_path(), "kind": "shared", "sessions": sessions})
     }
-
-    fn v2_progress(&self, path: &Path) -> Option<(i64, Option<i64>)> {
-        self.state
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT consumed_ordinal,open_row_floor FROM declared_store_cursor
-                     WHERE source_key=?1 AND store_path=?2 AND layout=?3",
-                    params![SOURCE_KEY, path.to_string_lossy(), LAYOUT_V2],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|error| error.to_string())
-            })
-            .unwrap()
-    }
 }
 
 #[test]
@@ -66,12 +51,12 @@ fn both_shared_stores_record_listed_owners_and_keep_separate_progress() {
             ),
         ]
     );
-    assert_eq!(f.v2_progress(&shared), Some((T0 - 1, Some(2))));
-    assert_eq!(f.v2_progress(&worker), Some((T0 + 1, Some(1))));
+    let shared_progress = Some((3, "shared-open".into()));
+    assert_eq!(f.v2_progress(&shared), shared_progress);
+    assert_eq!(f.v2_progress(&worker), Some((3, "worker-open".into())));
 
-    // The worker's open row ages out first without changing its timestamp.
-    // On restart, the worker's floor gives the earliest row ID to check below
-    // the timestamp cursor. Using the other store's floor would miss it.
+    // The worker's open call has been quiet long enough first. After a restart
+    // it is only known from the position of its own store.
     let worker_quiet = T0 - 4 + QUIET_WINDOW;
     f.restart();
     f.tick(worker_quiet);
@@ -85,12 +70,12 @@ fn both_shared_stores_record_listed_owners_and_keep_separate_progress() {
             "worker-open"
         ]
     );
-    assert_eq!(f.v2_progress(&shared), Some((T0 - 1, Some(2))));
-    assert_eq!(f.v2_progress(&worker), Some((T0 + 1, Some(3))));
+    assert_eq!(f.v2_progress(&shared), shared_progress);
+    assert_eq!(f.v2_progress(&worker), Some((3, String::new())));
 
     f.declare(vec![shared_entry]);
     f.tick(worker_quiet + 1);
-    assert_eq!(f.v2_progress(&shared), Some((T0 - 1, Some(2))));
+    assert_eq!(f.v2_progress(&shared), shared_progress);
     assert_eq!(f.v2_progress(&worker), None);
     assert_eq!(f.degraded(), None);
 }
@@ -247,7 +232,7 @@ fn duplicate_shared_entries_are_malformed_and_keep_last_good_list() {
         f.tick(T0 + TICK);
         assert!(f.degraded().unwrap().contains("name one folder twice"));
         assert_eq!(f.watermark(), released);
-        assert_eq!(f.cursor_rows(), 2);
+        assert_eq!(f.position_rows(), 2);
         assert_eq!(
             f.events().last().unwrap(),
             &(
@@ -476,14 +461,17 @@ impl Fixture {
             .unwrap()
     }
 
-    fn cursor_positions(&self) -> Vec<(String, i64)> {
+    /// How far each layout was read, and the calls that a restart would look up.
+    fn positions(&self) -> Vec<(String, i64, String)> {
         self.state
             .with_conn(|conn| {
                 conn.prepare(
-                    "SELECT layout,consumed_ordinal FROM declared_store_cursor ORDER BY layout",
+                    "SELECT layout,read_rowid,
+                       (SELECT ifnull(group_concat(key),'') FROM json_each(open))
+                     FROM opencode_position ORDER BY layout",
                 )
                 .map_err(|e| e.to_string())?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .map_err(|e| e.to_string())?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|e| e.to_string())
@@ -980,8 +968,7 @@ fn opencode_payer_join_later_empty_full_or_fast_pass_records_once() {
             f.tick(T0);
             assert!(f.refs().is_empty(), "waiting for a payer: {layout:?}");
             assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&1));
-            // Seed each layout's in-memory rowid cursor with a second tick,
-            // so the payer resolves on a pass with no new transcript rows.
+            // The payer then resolves on a pass with no new transcript rows.
             f.tick(T0 + 1);
             f.payer_row("later", "metered_api");
             if fast {
@@ -1074,66 +1061,12 @@ fn declared_opencode_retarget_preserves_pending_payer_calls() {
     }
 }
 
-#[test]
-fn declared_opencode_v2_revisits_completed_update_between_full_pages() {
-    let f = Fixture::new();
-    let path = f.database(ONE);
-    let layout = Layout::V2;
-    let updated = T0 + 1;
-    insert(
-        &path,
-        layout,
-        "rewrite",
-        "user",
-        T0,
-        &json!({"type":"user"}),
-    );
-    f.declare(vec![f.entry(ONE, false)]);
-    f.tick(T0);
-    f.tick(T0 + 1);
-
-    let conn = store(&path, layout);
-    conn.execute(
-        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?1)
-         INSERT INTO session_message SELECT 'tie-'||x,'session','user',x+1,?2,?2,'{}' FROM n",
-        params![i64::try_from(page_limit(layout)).unwrap(), updated],
-    )
-    .unwrap();
-    insert(
-        &path,
-        layout,
-        "later",
-        "assistant",
-        updated + 1,
-        &payload(layout, true),
-    );
-    let folder = path.parent().unwrap();
-    f.source.cache.lock().unwrap().folders[folder]
-        .v2
-        .require_full_pass();
-    f.tick(T0 + 2);
-    assert_eq!(f.v2_progress(folder).unwrap().0, updated);
-    assert!(f.refs().is_empty());
-
-    rewrite(
-        &path,
-        layout,
-        "rewrite",
-        "assistant",
-        updated,
-        &payload(layout, true),
-    );
-    f.tick(T0 + 3);
-    assert_eq!(f.refs(), ["later", "rewrite"]);
-    assert_eq!(f.v2_progress(folder).unwrap().0, updated + 1);
-}
-
-/// Sessions of a shared store end faster than a full pass can read it. The pass
+/// Sessions of a shared store end faster than it can be looked through. The look
 /// that began with the first one still ends, reaches the call at the back, and
 /// releases only what was done before it began.
 #[test]
-fn sessions_that_end_during_a_pass_share_the_next_one() {
-    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+fn sessions_that_end_during_a_look_share_the_next_one() {
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
     const SESSIONS: i64 = 40;
     let f = Fixture::new();
@@ -1171,7 +1104,7 @@ fn sessions_that_end_during_a_pass_share_the_next_one() {
         (refs, watermark)
     };
 
-    set_sweep_limits_for_tests(Some((500, 1_000)));
+    set_page_limits(Some((100, 0)));
     let mut released = None;
     for session in 0..SESSIONS {
         let (refs, watermark) = tick(ended_at(session));
@@ -1179,19 +1112,19 @@ fn sessions_that_end_during_a_pass_share_the_next_one() {
             released = watermark.map(|watermark| (session, watermark, refs));
         }
     }
-    let (during, watermark, refs) = released.expect("the pass never ended while sessions did");
-    assert!(during > 1, "the pass took one drain");
+    let (during, watermark, refs) = released.expect("the look never ended while sessions did");
+    assert!(during > 1, "the look took one drain");
     assert_eq!(watermark, ended_at(0) - WATERMARK_MARGIN_MS);
     assert!(
         refs.contains(&"back".into()) && refs.contains(&"open-0".into()),
         "{refs:?}"
     );
 
-    // One more pass covers every session that ended during the last one.
+    // One more look covers every session that ended during the last one.
     let quiet = (SESSIONS..3 * SESSIONS)
         .find(|drain| tick(ended_at(*drain)).1 == Some(ended_at(*drain) - WATERMARK_MARGIN_MS));
-    set_sweep_limits_for_tests(None);
-    assert!(quiet.is_some(), "the last pass never ended");
+    set_page_limits(None);
+    assert!(quiet.is_some(), "the last look never ended");
     assert_eq!(
         f.refs().len(),
         usize::try_from(SESSIONS).unwrap() + 1,
@@ -1204,15 +1137,13 @@ fn sessions_that_end_during_a_pass_share_the_next_one() {
 /// count as covering it.
 #[test]
 fn a_session_that_ends_while_the_roots_file_is_unusable_is_not_released_unread() {
-    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
     let f = Fixture::new();
     let database = f.shared_path().join("opencode.db");
-    // The open call at the front makes every pass start there, so that the first
-    // drain of a pass doesn't reach the one at the back.
     f.shared_call("busy", "front", false, T0);
     fill(&database, Layout::V2, 1_500, T0 + 1);
-    f.shared_call("ending", "back", false, T0 + 2_000);
+    f.fill_session("ending", 1);
     f.drop_session_index();
     let declare = |ended: bool| {
         f.declare(vec![f.shared_entry(vec![
@@ -1220,18 +1151,21 @@ fn a_session_that_ends_while_the_roots_file_is_unusable_is_not_released_unread()
             Fixture::shared_session("ending", ended),
         ])]);
     };
-    set_sweep_limits_for_tests(Some((500, 1_000)));
+    set_page_limits(Some((100, 0)));
     let mut at = T0;
     declare(false);
     f.tick(at);
     while f.source.has_unread_history() {
         at += TICK;
-        assert!(at < T0 + 100 * TICK, "the first pass never ended");
+        assert!(at < T0 + 100 * TICK, "the first read never ended");
         f.tick(at);
     }
     let covered = Some(at - WATERMARK_MARGIN_MS);
     assert_eq!(f.watermark(), covered);
 
+    // Only a look over the whole store finds this call, and only its last page.
+    f.unseen_call("ending-0", false, at);
+    f.drop_session_index();
     fs::write(&f.roots, "{").unwrap();
     for _ in 0..6 {
         at += TICK;
@@ -1244,25 +1178,25 @@ fn a_session_that_ends_while_the_roots_file_is_unusable_is_not_released_unread()
     at += TICK;
     f.tick(at);
     assert!(
-        !f.refs().contains(&"back".into()),
-        "the pass took one drain"
+        !f.refs().contains(&"ending-0".into()),
+        "the look took one drain"
     );
     assert_eq!(f.watermark(), covered, "released before its call was read");
     let began = at;
     while f.watermark() == covered {
         at += TICK;
-        assert!(at < began + 100 * TICK, "the settling pass never ended");
+        assert!(at < began + 100 * TICK, "the look never ended");
         f.tick(at);
     }
-    set_sweep_limits_for_tests(None);
-    assert!(f.refs().contains(&"back".into()));
+    set_page_limits(None);
+    assert!(f.refs().contains(&"ending-0".into()));
 }
 
 /// OpenCode 1's table needs one drain and OpenCode 2's many. The first is not
 /// read again while the second goes on.
 #[test]
-fn a_finished_opencode_1_part_is_not_read_again_for_the_same_pass() {
-    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+fn a_finished_opencode_1_part_is_not_read_again_for_the_same_look() {
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
     let f = Fixture::new();
     let database = f.shared_path().join("opencode.db");
@@ -1279,34 +1213,24 @@ fn a_finished_opencode_1_part_is_not_read_again_for_the_same_pass() {
     f.declare(vec![
         f.shared_entry(vec![Fixture::shared_session("done", true)])
     ]);
-    set_sweep_limits_for_tests(Some((500, 1_000)));
+    set_page_limits(Some((100, 0)));
     let mut drains = 0;
     while f.watermark().is_none() {
         f.tick(T0 + drains * TICK);
         drains += 1;
-        assert!(drains < 100, "the pass never ended");
-        let cache = f.source.cache.lock().unwrap();
-        assert_eq!(
-            cache
-                .folders
-                .values()
-                .next()
-                .unwrap()
-                .v1
-                .last_full_pass_started(),
-            Some(T0),
-            "OpenCode 1 was read again in drain {drains}"
-        );
+        assert!(drains < 100, "the look never ended");
+        let first = f.source.single_folder(|folder| folder.v1.is_at_rest());
+        assert_eq!(first, Some(true), "OpenCode 1 is read again in drain {drains}");
     }
-    set_sweep_limits_for_tests(None);
-    assert!(drains > 2, "the pass took {drains} drains");
+    set_page_limits(None);
+    assert!(drains > 2, "the look took {drains} drains");
     assert_eq!(f.refs(), ["final", "static"]);
 }
 
 /// After the clock is set back, a session can end before the time at which the
-/// running pass began.
+/// running look began.
 #[test]
-fn a_clock_set_back_starts_the_settling_pass_over() {
+fn a_clock_set_back_starts_the_look_over() {
     let f = Fixture::new();
     let database = f.shared_path().join("opencode.db");
     store(&database, Layout::V2);
@@ -1316,30 +1240,30 @@ fn a_clock_set_back_starts_the_settling_pass_over() {
     };
     let mut read = |at, sessions: &[&str], single: bool| {
         folder.note_done(at, false, done(sessions));
-        folder.begin_owed_pass(at, single);
-        let started = folder.pass.as_ref().map(|pass| pass.started_at);
-        (started, folder.owes_pass, folder.ended.is_empty())
+        folder.begin_owed_look(at, single);
+        (folder.look, folder.owes_look, folder.ended.is_empty())
     };
-    // Without an index on the sessions, the next one waits for another pass.
+    // Without an index on the sessions, the next one waits for another look.
     assert_eq!(read(T0, &["one"], false), (Some(T0), false, true));
     assert_eq!(read(T0 + 1, &["one", "two"], false), (Some(T0), true, true));
     let back = T0 - 1_000;
     assert_eq!(read(back, &["one", "two"], false), (Some(back), false, true));
-    // With one, it is read alone while the pass goes on.
+    // With one, it is read alone while the look goes on.
     let three = ["one", "two", "three"];
     assert_eq!(read(back + 1, &three, true), (Some(back), false, false));
     assert_eq!(read(back - 1, &three, true), (Some(back - 1), false, true));
-    // Without a pass, a session that waits needs one after the clock was set back.
-    folder.pass = None;
+    // A session that is read alone can't be missed, but it must be read before
+    // anything is released.
+    folder.look = None;
     folder.covered_from = Some(back);
     let mut read = |at, sessions: &[&str]| {
         folder.note_done(at, false, done(sessions));
-        folder.begin_owed_pass(at, true);
-        (folder.pass.is_some(), folder.ended.is_empty(), folder.covered_from)
+        folder.begin_owed_look(at, true);
+        (folder.look.is_some(), folder.ended.is_empty(), folder.covered_from)
     };
     let four = ["one", "two", "three", "four"];
     assert_eq!(read(back, &four), (false, false, Some(back)));
-    assert_eq!(read(back - 1, &four), (true, true, None));
+    assert_eq!(read(back - 1, &four), (false, false, None));
 }
 
 #[test]
@@ -1405,50 +1329,44 @@ fn opencode_payer_join_restart_replays_wait_behind_newer_rows() {
     }
 }
 
+/// The queue of waiting calls lives in memory only. A restart finds them by the
+/// position's open calls, although the store was read past them.
 #[test]
-fn opencode_payer_join_wait_holds_ack_cursor_and_watermark_not_health() {
+fn opencode_payer_join_wait_survives_a_restart_and_holds_the_watermark_not_health() {
     for layout in LAYOUTS {
-        let f = Fixture::new();
+        let mut f = Fixture::new();
         store(&f.database(ONE), layout);
         f.declare(vec![f.entry(ONE, false)]);
         f.tick(T0 - TICK);
-        let cursor = f.cursor_positions();
         let watermark = f.watermark();
         f.manage_payer_session();
         f.payer_call(layout, "waiting", true, CREATED);
         f.outside_call(layout, "newer", CREATED + 100);
         f.declare(vec![f.entry(ONE, true)]);
+        let name = match layout {
+            Layout::V1 => "opencode-1",
+            Layout::V2 => "opencode-2",
+        };
         for at in [T0, T0 + 1, T0 + 150_000] {
             f.tick(at);
-            assert_eq!(f.cursor_positions(), cursor, "{layout:?}");
+            let position = (name.to_owned(), 2, "waiting".to_owned());
+            assert_eq!(f.positions(), [position]);
+            assert_eq!(f.refs(), ["newer"], "{layout:?}");
             assert_eq!(f.watermark(), watermark, "{layout:?}");
             assert_eq!(f.runtime(), Some((Some(at), true)));
             assert_eq!(f.degraded(), None);
+            f.restart();
         }
-        let database = f.database(ONE);
-        let mut folder = Folder::new(database.parent().unwrap(), &database);
-        let entry: Entry = serde_json::from_value(f.entry(ONE, true)).unwrap();
-        assert!(matches!(
-            read_folder(
-                &mut folder,
-                &entry,
-                &f.database(ONE),
-                &f.state,
-                T0 + 150_001,
-                &AtomicBool::new(false),
-                0,
-            )
-            .unwrap(),
-            FolderRead::Read {
-                covered_from: None,
-                ..
-            }
-        ));
+        f.tick(T0 + 150_001);
+        assert_eq!(f.watermark(), watermark, "{layout:?}");
+        f.restart();
         f.payer_row("waiting", "metered_api");
         f.tick(T0 + 150_002);
         assert_eq!(f.watermark(), Some(T0 + 150_002 - WATERMARK_MARGIN_MS));
         assert_eq!(f.runtime(), Some((Some(T0 + 150_002), false)));
         assert_eq!(f.refs(), vec!["newer", "waiting"]);
+        assert_eq!(f.payer_facts("waiting").0, "metered_api", "{layout:?}");
+        assert_eq!(f.positions()[0].2, "");
     }
 }
 
@@ -1462,7 +1380,7 @@ fn opencode_payer_join_failed_record_keeps_wait_for_empty_fast_retry() {
         f.tick(T0);
         assert!(f.refs().is_empty(), "{layout:?}");
         f.tick(T0 + 1);
-        let cursor = f.cursor_positions();
+        let position = f.positions();
         f.payer_row("retry", "metered_api");
         f.sql(
             "CREATE TRIGGER fail_payer_record BEFORE INSERT ON usage_event
@@ -1473,7 +1391,7 @@ fn opencode_payer_join_failed_record_keeps_wait_for_empty_fast_retry() {
             .drain_fast(&f.state, T0 + 2, &AtomicBool::new(false))
             .is_err());
         assert!(f.refs().is_empty());
-        assert_eq!(f.cursor_positions(), cursor);
+        assert_eq!(f.positions(), position);
         assert_eq!(f.state.payer_waiting().get(SOURCE_KEY), Some(&1));
         f.sql("DROP TRIGGER fail_payer_record;");
         f.fast_tick(T0 + 3);
@@ -1534,8 +1452,8 @@ fn opencode_payer_join_empty_fast_pass_never_starts_transaction_or_opens_files()
 }
 
 /// A declared store's unread history is read on between ticks only while a
-/// drain can get further: not while a call holds the cursor for its billing
-/// record, and not once the store is gone.
+/// drain can get further: also while a call waits for its billing record, but not
+/// once the store is gone.
 #[test]
 fn declared_stores_report_unread_history_only_while_they_can_read_on() {
     // Three pages of a first read in either layout.
@@ -1565,18 +1483,19 @@ fn declared_stores_report_unread_history_only_while_they_can_read_on() {
         assert!(!f.source.has_unread_history(), "{layout:?}");
     }
 
-    // OpenCode 1 repeats a page while its cursor is held. OpenCode 2 keeps its
-    // place in memory and reads on.
-    let f = Fixture::new();
-    f.manage_payer_session();
-    f.payer_call(Layout::V1, "waiting", true, CREATED);
-    fill(&f.database(ONE), Layout::V1, ROWS, T0);
-    f.declare(vec![f.entry(ONE, false)]);
-    f.tick(T0);
-    assert!(!f.source.has_unread_history());
-    f.payer_row("waiting", "metered_api");
-    f.tick(T0 + 1);
-    assert!(f.source.has_unread_history());
+    for layout in LAYOUTS {
+        let f = Fixture::new();
+        f.manage_payer_session();
+        f.payer_call(layout, "waiting", true, CREATED);
+        fill(&f.database(ONE), layout, ROWS, T0);
+        f.declare(vec![f.entry(ONE, false)]);
+        for tick in 0..4 {
+            assert_eq!(f.source.has_unread_history(), (1..4).contains(&tick));
+            f.tick(T0 + tick);
+        }
+        assert!(!f.source.has_unread_history(), "{layout:?}");
+        assert!(f.refs().is_empty());
+    }
 }
 
 /// THALAMUS reports the compactions of a store it declares in its payer
@@ -1666,8 +1585,8 @@ impl Fixture {
             .unwrap();
     }
 
-    /// Turn a row into a call that only a full pass or a read of its session
-    /// finds, because the tail has read the row before.
+    /// Turn a row that was read before into a call. Only a read of its session or a
+    /// look over the whole store finds it.
     fn unseen_call(&self, id: &str, complete: bool, updated: i64) {
         rewrite(
             &self.shared_database(),
@@ -1679,27 +1598,29 @@ impl Fixture {
         );
     }
 
-    fn probe(&self) -> crate::refresher::opencode_v2_source::SweepProbe {
+    fn probe(&self) -> crate::refresher::opencode_follow::test_seam::Probe {
         self.source.single_v2_probe().unwrap()
     }
 
-    /// Tick from `at` until the first pass has ended and a tail follows it.
-    /// Returns the time of the last tick.
+    fn ended(&self) -> EndedCost {
+        self.source.single_ended_cost().unwrap()
+    }
+
+    /// Tick from `at` until the store is read to its end, and once more. Returns
+    /// the time of the last tick.
     fn read_through(&self, mut at: i64) -> i64 {
-        for part in ["pass", "tail"] {
-            self.tick(at);
-            while self.source.has_unread_history() {
-                at += TICK;
-                assert!(at < T0 + 100 * TICK, "the first {part} never ended");
-                self.tick(at);
-            }
+        self.tick(at);
+        while self.source.has_unread_history() {
             at += TICK;
+            assert!(at < T0 + 100 * TICK, "the first read never ended");
+            self.tick(at);
         }
-        at - TICK
+        self.tick(at + TICK);
+        at + TICK
     }
 
     /// Leave the shared store without the index that leads to one session's
-    /// rows, so that a session that ends takes a full pass.
+    /// rows, so that a session that ends takes a look over the whole store.
     fn drop_session_index(&self) {
         store(&self.shared_database(), Layout::V2)
             .execute_batch("DROP INDEX session_message_session_seq_idx")
@@ -1728,54 +1649,57 @@ fn an_ended_session_costs_the_same_in_a_store_of_any_size() {
         f.tick(at + TICK);
         let after = f.probe();
         assert_eq!(f.watermark(), covered(at + TICK));
-        assert_eq!((after.in_sweep, after.read_from), (false, before.read_from));
-        assert_eq!((after.verified, after.tail), (before.verified, before.tail));
+        assert_eq!(after.read_rowid, before.read_rowid);
+        let ended = f.ended();
         f.tick(at + 2 * TICK);
-        assert_eq!(f.probe().ended_chats, after.ended_chats, "read once");
-        (after.vm_steps, after.ended_chats)
+        assert_eq!(f.ended(), ended, "read once");
+        (after.vm_steps, ended)
     };
     let (small, large) = (measure(10), measure(100));
     assert_eq!(small.1.rows, 21);
-    assert_eq!(small, large);
+    assert_eq!(small.1, large.1);
+    // A larger store has some more anchors to look at.
+    assert!(large.0 <= small.0 + 200, "{small:?} {large:?}");
 }
 
-/// The tail read the row before it became a call, so only the read of its
-/// session can find it. A full pass over this store takes many drains.
+/// The row was read before it became a call, so only the read of its session can
+/// find it. A look over this whole store takes many drains.
 #[test]
-fn a_call_that_the_tail_has_gone_by_is_recorded_when_its_session_ends() {
-    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+fn a_row_that_became_a_call_later_is_recorded_when_its_session_ends() {
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
     let f = Fixture::new();
     f.fill_session("ending", 2);
     f.shared_call("ending", "in-flight", false, T0);
     fill(&f.shared_database(), Layout::V2, 1_500, T0 + 1);
     f.declare_shared(&[("ending", false), ("session", false)]);
-    set_sweep_limits_for_tests(Some((500, 1_000)));
+    set_page_limits(Some((100, 0)));
     let at = f.read_through(T0);
-    let progress = f.v2_progress(&f.shared_path());
-    assert_eq!(f.probe().open, 1);
+    let before = f.probe();
+    assert_eq!(before.open, 1);
     f.unseen_call("ending-1", false, at + 1);
     f.tick(at + TICK);
     assert!(f.refs().is_empty());
 
     f.declare_shared(&[("ending", true), ("session", false)]);
     f.tick(at + 2 * TICK);
-    set_sweep_limits_for_tests(None);
+    set_page_limits(None);
     assert_eq!(f.refs(), ["ending-1", "in-flight"]);
     assert_eq!(f.watermark(), covered(at + 2 * TICK));
     assert_eq!(f.probe().open, 0);
-    assert_eq!(f.v2_progress(&f.shared_path()), progress);
+    assert_eq!(f.probe().read_rowid, before.read_rowid);
+    assert_eq!(f.ended().rows, 3);
 }
 
 #[test]
 fn a_session_that_ends_while_another_is_read_waits_and_each_row_is_read_once() {
-    use crate::refresher::opencode_v2_source::set_page_limits_for_tests;
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
     let f = Fixture::new();
     f.fill_session("first", 10);
     f.fill_session("second", 3);
     f.declare_shared(&[("first", false), ("second", false)]);
-    set_page_limits_for_tests(Some((4, 2_000)));
+    set_page_limits(Some((4, 2_000)));
     let mut at = f.read_through(T0);
     let held = f.watermark();
     f.unseen_call("first-9", true, at);
@@ -1788,9 +1712,9 @@ fn a_session_that_ends_while_another_is_read_waits_and_each_row_is_read_once() {
         at += TICK;
         f.tick(at);
         assert_eq!(f.source.has_unread_history(), read.len() < 3);
-        read.push(f.probe().ended_chats.rows);
+        read.push(f.ended().rows);
     }
-    set_page_limits_for_tests(None);
+    set_page_limits(None);
     assert_eq!(read, [4, 8, 12, 13]);
     assert_eq!(f.refs(), ["first-9", "second-2"]);
     assert_eq!(f.watermark(), covered(at));
@@ -1798,71 +1722,70 @@ fn a_session_that_ends_while_another_is_read_waits_and_each_row_is_read_once() {
 }
 
 #[test]
-fn a_session_that_ends_during_a_scheduled_pass_does_not_start_it_over() {
-    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+fn a_session_that_ends_during_the_second_look_does_not_start_it_over() {
+    use crate::refresher::opencode_follow::test_seam::{set_page_limits, take_faults};
 
+    const DAY: i64 = 24 * 60 * 60 * 1_000;
+    take_faults();
     let f = Fixture::new();
-    f.fill_session("ending", 2);
     fill(&f.shared_database(), Layout::V2, 1_500, T0 + 1);
+    f.fill_session("ending", 2);
     f.declare_shared(&[("ending", false)]);
-    set_sweep_limits_for_tests(Some((500, 1_000)));
+    set_page_limits(Some((500, 5_000)));
     let before = f.read_through(T0);
     f.unseen_call("ending-1", false, before);
-    // The open call keeps the pass from ending in one drain.
-    let started = before + 61 * 60_000;
+    // The first look only marks what the next one covers.
+    f.tick(before + DAY);
+    let started = before + 2 * DAY;
     f.tick(started);
-    assert!(f.probe().in_sweep, "the scheduled pass took one drain");
+    let look = f.probe().look;
+    assert_eq!((look.0, look.1), (500, 1_502), "one page of the look");
 
     f.declare_shared(&[("ending", true)]);
-    f.tick(started + TICK);
-    assert!(f.probe().in_sweep);
-    assert_eq!(f.refs(), ["ending-1"]);
-    assert_eq!(f.watermark(), covered(started + TICK));
     let mut at = started + TICK;
-    while f.probe().in_sweep {
+    f.tick(at);
+    assert_eq!(f.probe().look.0, 1_000);
+    assert_eq!(f.refs(), ["ending-1"]);
+    assert_eq!(f.watermark(), covered(at));
+    while f.source.has_unread_history() {
         at += TICK;
-        assert!(at < started + 100 * TICK, "the pass never ended");
+        assert!(at < started + 10 * TICK, "the look never ended");
         f.tick(at);
         assert_eq!(f.watermark(), covered(at));
     }
-    set_sweep_limits_for_tests(None);
-    assert_eq!(f.probe().read_from, Some(started));
-    assert_eq!(f.probe().ended_chats.rows, 2);
+    set_page_limits(None);
+    assert_eq!(f.probe().look, (1_502, 1_502, Some(at)));
+    assert_eq!(f.ended().rows, 2);
+    assert!(take_faults().is_empty(), "the look came second");
 }
 
-/// The first pass, which no tail accompanies, has met the call in flight.
+/// The first page of the first read has met the call in flight.
 #[test]
 fn an_ended_sessions_open_call_is_no_longer_waited_for() {
-    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
     let f = Fixture::new();
     f.shared_call("ending", "in-flight", false, T0);
     fill(&f.shared_database(), Layout::V2, 1_500, T0 + 1);
     f.declare_shared(&[("ending", false)]);
-    set_sweep_limits_for_tests(Some((500, 1_000)));
-    let mut at = T0;
-    f.tick(at);
-    while f.probe().open == 0 {
-        at += TICK;
-        assert!(at < T0 + 100 * TICK, "the pass never met the open call");
-        f.tick(at);
-    }
-    assert!(f.probe().in_sweep);
+    set_page_limits(Some((100, 0)));
+    f.tick(T0);
+    assert_eq!((f.probe().open, f.probe().unread), (1, true));
     f.declare_shared(&[("ending", true)]);
-    f.tick(at + TICK);
-    set_sweep_limits_for_tests(None);
+    f.tick(T0 + TICK);
+    set_page_limits(None);
     assert_eq!(f.refs(), ["in-flight"]);
-    assert_eq!(f.probe().open, 0);
+    assert_eq!((f.probe().open, f.probe().unread), (0, true));
 }
 
 #[test]
 fn an_error_while_an_ended_session_is_read_holds_the_watermark_until_it_is_read() {
-    use crate::refresher::opencode_v2_source::set_page_limits_for_tests;
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
     let f = Fixture::new();
     f.fill_session("ending", 10);
     f.declare_shared(&[("ending", false)]);
-    set_page_limits_for_tests(Some((4, 2_000)));
+    set_page_limits(Some((4, 2_000)));
     let at = f.read_through(T0);
     let held = f.watermark();
     for id in ["ending-1", "ending-5", "ending-9"] {
@@ -1885,10 +1808,10 @@ fn an_error_while_an_ended_session_is_read_holds_the_watermark_until_it_is_read(
     f.tick(at + 3 * TICK);
     assert_eq!((f.refs().len(), f.watermark()), (2, held));
     f.tick(at + 4 * TICK);
-    set_page_limits_for_tests(None);
+    set_page_limits(None);
     assert_eq!(f.refs(), ["ending-1", "ending-5", "ending-9"]);
     assert_eq!(f.watermark(), covered(at + 4 * TICK));
-    assert_eq!(f.probe().ended_chats.rows, 10);
+    assert_eq!(f.ended().rows, 10);
     assert_eq!(f.degraded(), None);
 }
 
@@ -1896,12 +1819,12 @@ fn an_error_while_an_ended_session_is_read_holds_the_watermark_until_it_is_read(
 /// of that time cover none of them.
 #[test]
 fn a_session_that_ended_unnoticed_is_released_only_after_it_is_read() {
-    use crate::refresher::opencode_v2_source::set_page_limits_for_tests;
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
     let f = Fixture::new();
     f.fill_session("ending", 6);
     f.declare_shared(&[("ending", false)]);
-    set_page_limits_for_tests(Some((4, 2_000)));
+    set_page_limits(Some((4, 2_000)));
     let at = f.read_through(T0);
     let held = f.watermark();
     f.unseen_call("ending-5", false, at);
@@ -1911,7 +1834,7 @@ fn a_session_that_ended_unnoticed_is_released_only_after_it_is_read() {
     f.tick(at + 2 * TICK);
     assert_eq!((f.refs().len(), f.watermark()), (0, held));
     f.tick(at + 3 * TICK);
-    set_page_limits_for_tests(None);
+    set_page_limits(None);
     assert_eq!(f.refs(), ["ending-5"]);
     assert_eq!(f.watermark(), covered(at + 3 * TICK));
 }
@@ -1921,7 +1844,7 @@ fn a_session_that_ended_unnoticed_is_released_only_after_it_is_read() {
 #[test]
 fn a_stop_while_an_ended_session_is_read_loses_nothing() {
     use crate::refresher::forked_copies::test_seam::after_next_page_read;
-    use crate::refresher::opencode_v2_source::set_page_limits_for_tests;
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
     fn stop_in_transaction(earlier: usize, stop: Arc<AtomicBool>) {
         after_next_page_read(move || {
@@ -1936,7 +1859,7 @@ fn a_stop_while_an_ended_session_is_read_loses_nothing() {
     let f = Fixture::new();
     f.fill_session("ending", 6);
     f.declare_shared(&[("ending", false)]);
-    set_page_limits_for_tests(Some((4, 2_000)));
+    set_page_limits(Some((4, 2_000)));
     let mut at = f.read_through(T0);
     let held = f.watermark();
     f.unseen_call("ending-1", true, at);
@@ -1958,48 +1881,68 @@ fn a_stop_while_an_ended_session_is_read_loses_nothing() {
         assert!(matches!(result, Err(SourceDrainError::Stopped)), "{stops}");
         assert_eq!(f.refs(), ["ending-1"], "{stops}");
         assert_eq!(f.watermark(), held, "{stops}");
-        assert_eq!(f.probe().ended_chats.rows, 4, "{stops}");
+        assert_eq!(f.ended().rows, 4, "{stops}");
         stops += 1;
     }
-    set_page_limits_for_tests(None);
+    set_page_limits(None);
     assert!(stops > 0);
     assert_eq!(f.refs(), ["ending-1", "ending-5"]);
-    assert_eq!(f.probe().ended_chats.rows, 6);
+    assert_eq!(f.ended().rows, 6);
+    assert_eq!(f.watermark(), covered(at));
+}
+
+/// Rows that were read before the restart come back only with their session.
+#[test]
+fn all_ended_sessions_are_read_alone_after_a_start() {
+    let mut f = Fixture::new();
+    f.fill_session("known", 3);
+    f.fill_session("ending", 2);
+    f.fill_session("active", 5);
+    f.declare_shared(&[("known", true), ("ending", false), ("active", false)]);
+    let at = f.read_through(T0) + TICK;
+    let held = f.watermark();
+    f.source.save_position(&f.state).unwrap();
+    f.unseen_call("known-1", true, at);
+    f.unseen_call("ending-1", false, at);
+    f.unseen_call("active-1", true, at);
+    f.restart();
+    assert_eq!(f.watermark(), held);
+    f.declare_shared(&[("known", true), ("ending", true), ("active", false)]);
+    f.tick(at);
+    assert_eq!(f.refs(), ["ending-1", "known-1"]);
+    assert_eq!((f.ended().rows, f.probe().read_rowid), (5, 10));
     assert_eq!(f.watermark(), covered(at));
 }
 
 #[test]
-fn an_ended_session_still_takes_a_full_pass_where_reading_it_alone_proves_nothing() {
-    for cause in ["a start", "both layouts", "no index"] {
-        let mut f = Fixture::new();
+fn an_ended_session_takes_a_look_over_the_store_where_reading_it_alone_proves_nothing() {
+    for cause in ["both layouts", "no index"] {
+        let f = Fixture::new();
         f.fill_session("ending", 2);
         f.declare_shared(&[("ending", false)]);
         let at = f.read_through(T0) + TICK;
         f.unseen_call("ending-1", false, at);
         match cause {
-            "a start" => f.restart(),
             "both layouts" => drop(store(&f.shared_database(), Layout::V1)),
             _ => f.drop_session_index(),
         }
         f.declare_shared(&[("ending", true)]);
         f.tick(at);
-        assert_eq!(f.probe().read_from, Some(at), "{cause}");
-        assert_eq!(f.probe().ended_chats.pages, 0, "{cause}");
+        assert_eq!(f.ended().pages, 0, "{cause}");
         assert_eq!(f.refs(), ["ending-1"], "{cause}");
         assert_eq!(f.watermark(), covered(at), "{cause}");
     }
 }
 
 /// A random history of chats in two equal stores. One lacks the index, so its
-/// ended chats take full passes; the other's are read alone. Whenever a store's
+/// ended chats take looks over the whole store; the other's are read alone. Whenever a store's
 /// watermark covers a chat, all calls of the chat are in its ledger, and in the
 /// end both ledgers hold the same.
 #[test]
-fn ended_sessions_are_recorded_like_in_a_full_pass() {
-    use crate::refresher::opencode_v2_source::set_page_limits_for_tests;
-    use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
+fn ended_sessions_are_recorded_like_in_a_look_over_the_store() {
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
 
-    /// Short enough that no scheduled pass finds what reading a chat missed.
+    /// Short enough that no second look finds what reading a chat missed.
     const STEP: i64 = 5_000;
 
     struct Rng(u64);
@@ -2108,22 +2051,19 @@ fn ended_sessions_are_recorded_like_in_a_full_pass() {
             .unwrap()
     };
 
-    set_page_limits_for_tests(Some((7, 2_000)));
-    set_sweep_limits_for_tests(Some((40, 2_000)));
+    set_page_limits(Some((7, 2_000)));
     let (mut copies, mut waits, mut set_aside) = (0, 0, 0);
     for seed in if cfg!(windows) { 0..4 } else { 0..24 } {
         let mut rng = Rng(seed);
         let stores = [Fixture::new(), Fixture::new()];
         for f in &stores {
-            // The first message of an empty store would start another pass.
-            f.fill_session("front", 1);
+            drop(store(&f.shared_database(), Layout::V2));
         }
         stores[1].drop_session_index();
         let mut chats: Vec<Chat> = Vec::new();
         let mut payers: Vec<(String, String, i64)> = Vec::new();
         let mut next_id = 0;
         let mut at = T0;
-        let mut first_pass = None;
         for step in 0..200 {
             assert!(step < 199, "seed {seed}: a watermark never covered every chat");
             let ending = step >= 25;
@@ -2165,7 +2105,7 @@ fn ended_sessions_are_recorded_like_in_a_full_pass() {
                     let changeable: Vec<usize> = (0..chat.rows.len())
                         .filter(|row| chat.rows[*row].open)
                         .collect();
-                    // A user row that becomes a call is one the tail can miss.
+                    // A user row can become a call after it was read.
                     let row = if !changeable.is_empty() && rng.below(2) == 0 {
                         changeable[rng.below(changeable.len())]
                     } else {
@@ -2239,17 +2179,12 @@ fn ended_sessions_are_recorded_like_in_a_full_pass() {
             }
             waits += usize::from(stores[0].state.payer_waiting().get(SOURCE_KEY) != Some(&0));
             payers.retain(|(_, _, due)| *due > at);
-            if first_pass.is_none() && !stores[0].probe().in_sweep {
-                first_pass = stores[0].probe().read_from;
-            }
             if ending && stores.iter().all(|f| f.watermark() >= Some(T0 + 26 * STEP)) {
                 break;
             }
         }
-        let [alone, by_pass] = [stores[0].probe(), stores[1].probe()];
-        assert_eq!(alone.read_from, first_pass, "seed {seed}");
-        assert!(alone.ended_chats.rows > 0, "seed {seed}");
-        assert_eq!(by_pass.ended_chats.rows, 0, "seed {seed}");
+        assert!(stores[0].ended().rows > 0, "seed {seed}");
+        assert_eq!(stores[1].ended().rows, 0, "seed {seed}");
         let expected = ledger(&stores[1]);
         assert_eq!(ledger(&stores[0]), expected, "seed {seed}");
         let billed: HashSet<&String> = chats
@@ -2260,7 +2195,6 @@ fn ended_sessions_are_recorded_like_in_a_full_pass() {
         assert_eq!(stores[0].refs().iter().collect::<HashSet<_>>(), billed, "seed {seed}");
         set_aside += expected.iter().filter(|line| line.contains("session_message:")).count();
     }
-    set_page_limits_for_tests(None);
-    set_sweep_limits_for_tests(None);
+    set_page_limits(None);
     assert!(copies > 0 && waits > 0 && set_aside > 0);
 }

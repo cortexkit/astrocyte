@@ -78,7 +78,7 @@ fn v2_bounded_drain_waits_for_older_pending_usage() {
     );
 }
 
-fn seed_sweep_plan_calls(state: &SharedState) {
+fn seed_plan_calls(state: &SharedState) {
     seed_usage_with(state, false);
     state
         .ordered_write(|tx| {
@@ -109,7 +109,7 @@ fn seed_sweep_plan_calls(state: &SharedState) {
         .unwrap();
 }
 
-fn sweep_day_report(state: &SharedState) -> serde_json::Value {
+fn day_report(state: &SharedState) -> serde_json::Value {
     let report = crate::ops::dispatch(
         state,
         crate::ops::OP_MULTIPLIER_REPORT,
@@ -120,52 +120,33 @@ fn sweep_day_report(state: &SharedState) -> serde_json::Value {
     report["series"][0].clone()
 }
 
+/// The second look at a day's rows takes many pages and holds nothing up.
 #[test]
-fn v2_maintenance_sweep_does_not_make_provider_day_ineligible() {
-    use crate::refresher::opencode_v2_source::tests::consumed_sweep_fixture;
+fn v2_a_running_second_look_does_not_make_provider_day_ineligible() {
+    use crate::refresher::harness_drain::HarnessSource;
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
+    use crate::refresher::opencode_v2_source::tests::read_fixture;
 
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
     publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
-    seed_sweep_plan_calls(&state);
-    let (_store, source) = consumed_sweep_fixture(&state, 500_000, DAY_START - 120_000);
-
+    seed_plan_calls(&state);
     let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
+    set_page_limits(Some((100, 1_000)));
     let stop = AtomicBool::new(false);
-    let mut stage = MultiplierStage::new(Some(fusiform));
-    // Finish the seed's overlap check before testing a maintenance-only pass.
-    let previous_sweep_start = DAY_START + 60_000;
-    source.require_full_pass();
-    for _ in 0..10 {
-        assert_eq!(
-            source
-                .drain(&state, previous_sweep_start, &stop)
-                .unwrap()
-                .recorded,
-            0
-        );
-        if source.full_pass_reached_high_water() {
-            break;
-        }
-    }
-    assert!(source.full_pass_reached_high_water());
+    let (_store, source) = read_fixture(&state, 1_000, deadline - 2 * DAY_MS - 60_000);
+    // The first look only marks what the next one covers.
+    source.drain(&state, deadline - DAY_MS, &stop).unwrap();
     let page = source.drain(&state, deadline, &stop).unwrap();
-    assert_eq!(page.recorded, 0);
-    assert!(!source.full_pass_reached_high_water());
-    assert_eq!(
-        page.multiplier_covered_through_ms,
-        Some(previous_sweep_start)
-    );
+    set_page_limits(None);
+    assert!(page.read && source.has_unread_history(), "the look goes on");
+    assert_eq!(page.multiplier_covered_through_ms, Some(deadline));
+    let mut stage = MultiplierStage::new(Some(fusiform));
     stage.tick(&state, false, deadline);
-    let row = sweep_day_report(&state);
+    let row = day_report(&state);
     assert_eq!(row["api_nanos"], 400_000_000);
-    assert!(row["eligibility_reasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|reason| reason == "source_backlog"));
     assert_eq!(
         (
             &row["routing_eligible"],
@@ -173,39 +154,30 @@ fn v2_maintenance_sweep_does_not_make_provider_day_ineligible() {
             &row["eligibility_reasons"],
         ),
         (&json!(true), &json!([]), &json!([])),
-        "an unfinished maintenance sweep must not block an otherwise eligible day"
     );
-}
-
-#[test]
-fn multiplier_cutoff_waits_for_in_place_completion_in_unscanned_window() {
-    sweep_day_with_in_place_completion(false);
 }
 
 #[test]
 fn v2_cutoff_publishes_when_a_row_lands_before_each_full_snapshot() {
     use crate::refresher::harness_drain::HarnessSource;
-    use crate::refresher::opencode_v2_source::tests::consumed_sweep_fixture;
+    use crate::refresher::opencode_v2_source::tests::read_fixture;
 
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
     publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
-    seed_sweep_plan_calls(&state);
-    let (store, source) = consumed_sweep_fixture(&state, 500_000, DAY_START - 120_000);
+    seed_plan_calls(&state);
+    let (store, source) = read_fixture(&state, 5, DAY_START - 120_000);
     let db = rusqlite::Connection::open(store.path().join("opencode.db")).unwrap();
     let stop = AtomicBool::new(false);
     let mut stage = MultiplierStage::new(Some(fusiform));
     let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
-    // As in the eligibility control: a sweep starts on the first minute
-    // after the interval end.
-    source.require_full_pass();
     for minute in 1..=130 {
         let tick = DAY_START + minute * 60_000;
         source.drain_fast(&state, tick, &stop).unwrap();
-        // The scheduler reads the fast lane and drains maintenance on
-        // different ticks, and OpenCode finishes a call in between.
+        // The fast lane and full ticks read at different times, and OpenCode
+        // finishes a call in between.
         let data = json!({"type":"assistant", "agent":"build", "finish":"stop",
             "model":{"providerID":"openai", "id":"m"}, "tokens":{"input":1000},
             "time":{"created":tick - 1_000, "completed":tick}});
@@ -237,15 +209,15 @@ fn v2_cutoff_publishes_when_a_row_lands_before_each_full_snapshot() {
 #[test]
 fn v2_day_becomes_eligible_while_calls_stream_at_every_full_tick() {
     use crate::refresher::harness_drain::HarnessSource;
-    use crate::refresher::opencode_v2_source::tests::consumed_sweep_fixture;
+    use crate::refresher::opencode_v2_source::tests::read_fixture;
 
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
     publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
-    seed_sweep_plan_calls(&state);
-    let (store, source) = consumed_sweep_fixture(&state, 500_000, DAY_START - 120_000);
+    seed_plan_calls(&state);
+    let (store, source) = read_fixture(&state, 5, DAY_START - 120_000);
     let db = rusqlite::Connection::open(store.path().join("opencode.db")).unwrap();
     let stop = AtomicBool::new(false);
     let mut stage = MultiplierStage::new(Some(fusiform));
@@ -253,7 +225,6 @@ fn v2_day_becomes_eligible_while_calls_stream_at_every_full_tick() {
     let mut last_cutoff = None;
     let mut last_row = json!(null);
 
-    source.require_full_pass();
     for minute in 1..=130 {
         let tick = DAY_START + minute * 60_000;
         source.drain_fast(&state, tick, &stop).unwrap();
@@ -304,15 +275,9 @@ fn v2_day_becomes_eligible_while_calls_stream_at_every_full_tick() {
 }
 
 #[test]
-#[ignore = "synthetic provider-day hold measurement, run explicitly"]
-fn v2_maintenance_sweep_measures_provider_day_hold_with_appends() {
-    sweep_day_with_in_place_completion(true);
-}
-
-#[test]
 fn v2_day_waits_for_a_call_open_across_the_interval_end() {
     use crate::refresher::harness_drain::HarnessSource;
-    use crate::refresher::opencode_v2_source::tests::consumed_sweep_fixture;
+    use crate::refresher::opencode_v2_source::tests::read_fixture;
 
     for completed_before_end in [true, false] {
         let directory = tempfile::tempdir().unwrap();
@@ -320,13 +285,13 @@ fn v2_day_waits_for_a_call_open_across_the_interval_end() {
         publish_desired(&state);
         let fusiform = FakeFusiform::new(false);
         install_catalog(&state, &fusiform);
-        seed_sweep_plan_calls(&state);
-        let (store, source) = consumed_sweep_fixture(&state, 5, DAY_START);
+        seed_plan_calls(&state);
+        let (store, source) = read_fixture(&state, 5, DAY_START);
         let db = rusqlite::Connection::open(store.path().join("opencode.db")).unwrap();
         let stop = AtomicBool::new(false);
         let mut stage = MultiplierStage::new(Some(fusiform));
         let started = DAY_START - 180_000;
-        let first_tail = DAY_START + 120_000;
+        let first_read = DAY_START + 120_000;
         let completed = if completed_before_end {
             DAY_START - 60_000
         } else {
@@ -338,15 +303,15 @@ fn v2_day_waits_for_a_call_open_across_the_interval_end() {
         if completed_before_end {
             data["time"]["completed"] = json!(completed);
         }
-        // The row is first visible after the +1 minute sweep has committed.
+        // The row arrives after the store was read.
         db.execute(
             "INSERT INTO session_message VALUES ('across-end','session','assistant',100,?1,?2,?3)",
-            params![started, if completed_before_end { completed } else { first_tail }, data.to_string()],
+            params![started, if completed_before_end { completed } else { first_read }, data.to_string()],
         )
         .unwrap();
-        source.drain_fast(&state, first_tail, &stop).unwrap();
+        source.drain_fast(&state, first_read, &stop).unwrap();
         if !completed_before_end {
-            stage.tick(&state, false, first_tail);
+            stage.tick(&state, false, first_read);
             assert!(
                 !observation_days(&state).contains(&DAY.to_string()),
                 "the provider-day opened while its in-day call was still streaming"
@@ -360,8 +325,8 @@ fn v2_day_waits_for_a_call_open_across_the_interval_end() {
             source.drain_fast(&state, completed, &stop).unwrap();
         }
 
-        stage.tick(&state, false, completed.max(first_tail));
-        let row = sweep_day_report(&state);
+        stage.tick(&state, false, completed.max(first_read));
+        let row = day_report(&state);
         assert_eq!(row["routing_eligible"], json!(true));
         assert_eq!(row["source_backlog"], json!([]));
         // The user's own store doesn't say which plan a call used. So its hour is
@@ -374,22 +339,21 @@ fn v2_day_waits_for_a_call_open_across_the_interval_end() {
 #[test]
 fn v2_day_waits_for_a_tracked_call_to_finish_after_front_prune() {
     use crate::refresher::harness_drain::HarnessSource;
-    use crate::refresher::opencode_v2_source::{
-        set_page_limits_for_tests, tests::consumed_sweep_fixture,
-    };
+    use crate::refresher::opencode_follow::test_seam::set_page_limits;
+    use crate::refresher::opencode_v2_source::tests::read_fixture;
 
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(state::leased_test_state(&directory));
     publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
-    seed_sweep_plan_calls(&state);
-    let (store, source) = consumed_sweep_fixture(&state, 5, DAY_START);
+    seed_plan_calls(&state);
+    let (store, source) = read_fixture(&state, 5, DAY_START);
     let db = rusqlite::Connection::open(store.path().join("opencode.db")).unwrap();
     let stop = AtomicBool::new(false);
     let mut stage = MultiplierStage::new(Some(fusiform));
     let started = DAY_START - 180_000;
-    let sweep_start = DAY_START + 120_000;
+    let read_at = DAY_START + 120_000;
     let mut open = json!({"type":"assistant", "agent":"build", "finish":"stop",
         "model":{"providerID":"openai", "id":"m"}, "tokens":{"input":1000},
         "time":{"created":started}});
@@ -400,31 +364,24 @@ fn v2_day_waits_for_a_tracked_call_to_finish_after_front_prune() {
     .unwrap();
     db.execute(
         "INSERT INTO session_message VALUES ('during-prune','session','assistant',100,?1,?2,?3)",
-        params![started, sweep_start, open.to_string()],
+        params![started, read_at, open.to_string()],
     )
     .unwrap();
     db.execute(
         "INSERT INTO session_message VALUES ('later-1','session','user',101,?1,?1,'{}'),
                                             ('later-2','session','user',102,?1,?1,'{}')",
-        [sweep_start + 1],
+        [read_at + 1],
     )
     .unwrap();
 
-    source.require_full_pass();
-    set_page_limits_for_tests(Some((1, 1)));
-    for _ in 0..10 {
-        assert!(source.drain(&state, sweep_start + 2, &stop).unwrap().full);
-        if source.sweep_probe().open == 1 {
-            break;
-        }
-    }
-    let before = source.sweep_probe();
-    assert!(
-        before.in_sweep,
-        "the first open row must be read on a partial page"
-    );
-    assert_eq!(before.open, 1);
-    stage.tick(&state, false, sweep_start + 2);
+    set_page_limits(Some((1, 0)));
+    let probe = || {
+        let probe = source.follower.probe().unwrap();
+        (probe.open, probe.unread)
+    };
+    source.drain(&state, read_at + 2, &stop).unwrap();
+    assert_eq!(probe(), (1, true));
+    stage.tick(&state, false, read_at + 2);
     assert!(current_day_observations(&state).is_empty());
 
     db.execute_batch(
@@ -432,24 +389,14 @@ fn v2_day_waits_for_a_tracked_call_to_finish_after_front_prune() {
          DELETE FROM session_v2 WHERE id='oldest';",
     )
     .unwrap();
-    source.drain_fast(&state, sweep_start + 3, &stop).unwrap();
-    assert_eq!(
-        source.sweep_probe().open,
-        1,
-        "a fast poll cannot decide file lineage"
-    );
-    assert!(source.drain(&state, sweep_start + 4, &stop).unwrap().full);
-    assert_eq!(source.sweep_probe().open, 1, "the full sweep kept its open call");
-    for _ in 0..20 {
-        if source.full_pass_reached_high_water() {
-            break;
-        }
-        assert!(source.drain(&state, sweep_start + 5, &stop).unwrap().full);
-    }
-    assert!(source.full_pass_reached_high_water());
-    source.drain_fast(&state, sweep_start + 6, &stop).unwrap();
+    source.drain_fast(&state, read_at + 3, &stop).unwrap();
+    source.drain(&state, read_at + 4, &stop).unwrap();
+    assert_eq!(probe(), (1, true));
+    source.drain(&state, read_at + 5, &stop).unwrap();
+    assert_eq!(probe(), (1, false));
+    source.drain_fast(&state, read_at + 6, &stop).unwrap();
 
-    let completed = sweep_start + 7;
+    let completed = read_at + 7;
     open["time"]["completed"] = json!(completed);
     db.execute(
         "UPDATE session_message SET time_updated=?1,data=?2 WHERE id='during-prune'",
@@ -462,7 +409,7 @@ fn v2_day_waits_for_a_tracked_call_to_finish_after_front_prune() {
         "the in-day call is not read yet"
     );
     source.drain_fast(&state, completed, &stop).unwrap();
-    set_page_limits_for_tests(None);
+    set_page_limits(None);
     let calls = state
         .with_conn(|conn| {
             conn.query_row(
@@ -476,10 +423,13 @@ fn v2_day_waits_for_a_tracked_call_to_finish_after_front_prune() {
         .unwrap();
     assert_eq!(calls, 1);
     stage.tick(&state, false, completed);
-    assert_eq!(sweep_day_report(&state)["routing_eligible"], json!(true));
+    assert_eq!(day_report(&state)["routing_eligible"], json!(true));
 }
 
-fn sweep_day_with_in_place_completion(append_each_drain: bool) {
+/// A call of a declared store holds its day while it runs, and then until its payer
+/// record says which plan it used.
+#[test]
+fn multiplier_day_waits_for_a_declared_call_and_its_payer() {
     use crate::refresher::harness_drain::HarnessSource;
     use crate::refresher::opencode_thalamus_source::OpenCodeThalamusSource;
 
@@ -488,176 +438,59 @@ fn sweep_day_with_in_place_completion(append_each_drain: bool) {
     publish_desired(&state);
     let fusiform = FakeFusiform::new(false);
     install_catalog(&state, &fusiform);
-    seed_sweep_plan_calls(&state);
-
+    seed_plan_calls(&state);
     let home = std::fs::canonicalize(directory.path()).unwrap();
-    let roots = home.join("cortexkit/thalamus-harness/opencode-sessions");
-    let folder = roots.join("session");
-    std::fs::create_dir_all(&folder).unwrap();
-    let declare = |status, done_at_ms| {
-        std::fs::write(
-            roots.join("roots.json"),
-            json!({"version": 1, "roots": [{"path": folder, "session_ref": "session",
-                "owner_principal": "owner", "state": status, "done_at_ms": done_at_ms}]})
-            .to_string(),
-        )
-        .unwrap();
-    };
-    declare("active", None);
-    let db = rusqlite::Connection::open(folder.join("opencode.db")).unwrap();
-    db.execute_batch(
-        "CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,path TEXT);
-         CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,
-             type TEXT NOT NULL,seq INTEGER NOT NULL,time_created INTEGER NOT NULL,
-             time_updated INTEGER NOT NULL,data TEXT NOT NULL);",
-    )
-    .unwrap();
-    let created = DAY_START - 3 * 3_600_000;
-    db.execute(
-        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<500000)
-         INSERT INTO session_message SELECT 'user-'||x,'session','user',x,?1,?1,'{}' FROM n",
-        [created],
-    )
-    .unwrap();
+    let db = declared_store(&home);
     let source = OpenCodeThalamusSource::from_data_home(home);
     let stop = AtomicBool::new(false);
-    let drain = |tick| assert_eq!(source.drain_for_health(&state, tick, &stop).unwrap(), None);
-    let runtime = || {
-        state
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT pending_unknown,multiplier_covered_through_ms FROM source_runtime
-             WHERE source_key='opencode-thalamus'",
-                    [],
-                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
-                )
-                .map_err(|error| error.to_string())
-            })
-            .unwrap()
-    };
-    let settled = DAY_START - 60_000;
-    // The cold seed takes tight windows. Keep its clock fixed so no new sweep
-    // starts before the rewrite, even after the seed reaches the high water.
-    for _ in 0..500 {
-        drain(DAY_START - 3_600_000);
-    }
-    let floor = state
-        .with_conn(|conn| {
-            conn.query_row(
-        "SELECT open_row_floor FROM declared_store_cursor WHERE source_key='opencode-thalamus'",
-        [], |row| row.get::<_, Option<i64>>(0),
-    ).map_err(|error| error.to_string())
-        })
-        .unwrap();
-    assert_eq!(floor, Some(500_000));
-
-    // Settlement rewrites a history row without changing the rowid high water.
-    let step = "user-450000";
-    let data = json!({"type":"assistant", "agent":"build", "finish":"stop",
-        "model":{"providerID":"openai", "id":"m"}, "tokens":{"input":1000},
-        "time":{"created":created, "completed":settled}});
-    assert_eq!(
-        db.execute(
-            "UPDATE session_message SET type='assistant',time_updated=?1,data=?2 WHERE id=?3",
-            params![settled, data.to_string(), step],
-        )
-        .unwrap(),
-        1
-    );
-    state
-        .ordered_write(|tx| {
-            tx.execute(
-                "INSERT INTO thalamus_payer_session VALUES ('opencode','session','owner',0)",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
-            tx.execute(
-                "INSERT INTO thalamus_payer_record
-                (attempt_id,seq,incarnation,harness,session,request_kind,step_ref,
-                 recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref)
-             VALUES (?1,1,'first','opencode','session','main',?1,?2,
-                     'openai','m','subscription_included','vault-login','acct')",
-                params![step, settled],
-            )
-            .map_err(|error| error.to_string())?;
-            Ok(((), true))
-        })
-        .unwrap();
-    let recorded = || {
-        state.with_conn(|conn| conn.query_row(
-        "SELECT COUNT(*) FROM usage_event WHERE producer_ref=?1 AND charge_basis='subscription_included'",
-        [step], |row| row.get::<_, i64>(0),
-    ).map_err(|error| error.to_string())).unwrap()
-    };
-
-    if !append_each_drain {
-        declare("done", Some(settled));
-    }
-    let append = |tick| {
-        if append_each_drain {
-            db.execute(
-                "INSERT INTO session_message VALUES (?1,'session','user',?2,?2,?2,'{}')",
-                params![format!("append-{tick}"), tick],
-            )
-            .unwrap();
-        }
-    };
-    let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
-    append(deadline);
-    drain(deadline);
-    assert_eq!(
-        recorded(),
-        0,
-        "the first drain has not read the rewritten call"
-    );
-    let (pending, cutoff) = runtime();
-    assert!(pending);
     let mut stage = MultiplierStage::new(Some(fusiform));
-    stage.tick(&state, false, deadline);
-    let row = sweep_day_report(&state);
-    assert_eq!(
-        row["source_backlog"],
+    let mut day_at = |tick| {
+        assert_eq!(source.drain_for_health(&state, tick, &stop).unwrap(), None);
+        stage.tick(&state, false, tick);
+        let row = day_report(&state);
+        (
+            row["routing_eligible"].clone(),
+            row["source_backlog"].clone(),
+            row["api_nanos"].clone(),
+        )
+    };
+    let held = (
+        json!(false),
         json!(["opencode-thalamus"]),
-        "cutoff: {cutoff:?}"
+        json!(400_000_000),
     );
-    assert_eq!(row["routing_eligible"], false);
-    assert_eq!(row["api_nanos"], 400_000_000);
+    let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
+    let started = DAY_START - 2 * 3_600_000;
+    let mut data = json!({"type":"assistant", "agent":"build",
+        "model":{"providerID":"openai", "id":"m"}, "time":{"created":started}});
+    db.execute(
+        "INSERT INTO session_message VALUES ('plan-step','session','assistant',1,?1,?2,?3)",
+        params![started, deadline - 1, data.to_string()],
+    )
+    .unwrap();
+    manage_session(&state);
+    assert_eq!(day_at(deadline), held, "it still runs");
 
-    for minute in 1..10 {
-        let tick = deadline + minute * 60_000;
-        append(tick);
-        drain(tick);
-        let (pending, cutoff) = runtime();
-        if !pending {
-            assert_eq!(recorded(), 1);
-            stage.tick(&state, false, tick);
-            let latest = sweep_day_report(&state);
-            assert_eq!(latest["source_backlog"], json!([]));
-            assert_eq!(latest["routing_eligible"], true);
-            assert_eq!(latest["api_nanos"], 410_000_000);
-            eprintln!(
-                "provider-day (append each drain: {append_each_drain}) held for {minute} minutes after the source wait deadline"
-            );
-            return;
-        }
-        assert!(cutoff.is_none_or(|cutoff| cutoff < DAY_START));
-    }
-    panic!("provider-day still held after ten maintenance drains");
+    let ended = deadline + 60_000;
+    data["finish"] = json!("stop");
+    data["tokens"] = json!({"input":1000});
+    data["time"]["completed"] = json!(ended);
+    db.execute(
+        "UPDATE session_message SET time_updated=?1,data=?2",
+        params![ended, data.to_string()],
+    )
+    .unwrap();
+    assert_eq!(day_at(ended), held, "nobody knows who paid for it");
+
+    record_payer(&state, "plan-step", ended);
+    assert_eq!(
+        day_at(ended + 60_000),
+        (json!(true), json!([]), json!(410_000_000))
+    );
 }
 
-#[test]
-fn multiplier_declared_tail_reads_rows_added_during_first_sweep() {
-    use crate::refresher::harness_drain::HarnessSource;
-    use crate::refresher::opencode_thalamus_source::OpenCodeThalamusSource;
-
-    let directory = tempfile::tempdir().unwrap();
-    let state = Arc::new(state::leased_test_state(&directory));
-    publish_desired(&state);
-    let fusiform = FakeFusiform::new(false);
-    install_catalog(&state, &fusiform);
-    seed_sweep_plan_calls(&state);
-
-    let home = std::fs::canonicalize(directory.path()).unwrap();
+/// The declared store of one session, still empty.
+fn declared_store(home: &std::path::Path) -> rusqlite::Connection {
     let roots = home.join("cortexkit/thalamus-harness/opencode-sessions");
     let folder = roots.join("session");
     std::fs::create_dir_all(&folder).unwrap();
@@ -676,6 +509,54 @@ fn multiplier_declared_tail_reads_rows_added_during_first_sweep() {
              time_updated INTEGER NOT NULL,data TEXT NOT NULL);",
     )
     .unwrap();
+    db
+}
+
+/// Calls of the declared session wait for payer records from now on.
+fn manage_session(state: &SharedState) {
+    state
+        .ordered_write(|tx| {
+            tx.execute(
+                "INSERT INTO thalamus_payer_session VALUES ('opencode','session','owner',0)",
+                [],
+            )
+            .map(|_| ((), true))
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+}
+
+fn record_payer(state: &SharedState, step: &str, at: i64) {
+    state
+        .ordered_write(|tx| {
+            tx.execute(
+                "INSERT INTO thalamus_payer_record
+                    (attempt_id,seq,incarnation,harness,session,request_kind,step_ref,
+                     recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref)
+                 VALUES (?1,1,'first','opencode','session','main',?1,?2,
+                         'openai','m','subscription_included','vault-login','acct')",
+                params![step, at],
+            )
+            .map(|_| ((), true))
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+}
+
+#[test]
+fn multiplier_day_waits_for_a_declared_call_that_arrives_during_the_first_read() {
+    use crate::refresher::harness_drain::HarnessSource;
+    use crate::refresher::opencode_thalamus_source::OpenCodeThalamusSource;
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(state::leased_test_state(&directory));
+    publish_desired(&state);
+    let fusiform = FakeFusiform::new(false);
+    install_catalog(&state, &fusiform);
+    seed_plan_calls(&state);
+
+    let home = std::fs::canonicalize(directory.path()).unwrap();
+    let db = declared_store(&home);
     let created = DAY_START - 3 * 3_600_000;
     db.execute(
         "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<20000)
@@ -689,8 +570,8 @@ fn multiplier_declared_tail_reads_rows_added_during_first_sweep() {
     let deadline = DAY_START + MULTIPLIER_SOURCE_WAIT_MS;
     drain(deadline);
 
-    // During the first sweep, a finished plan call arrives, followed by more
-    // rows than a tail seeded from the top would read back.
+    // During the first read a finished plan call arrives, followed by more rows
+    // than one page.
     let step = "plan-step";
     let settled = DAY_START - 60_000;
     let data = json!({"type":"assistant", "agent":"build", "finish":"stop",
@@ -707,25 +588,8 @@ fn multiplier_declared_tail_reads_rows_added_during_first_sweep() {
         [deadline],
     )
     .unwrap();
-    state
-        .ordered_write(|tx| {
-            tx.execute(
-                "INSERT INTO thalamus_payer_session VALUES ('opencode','session','owner',0)",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
-            tx.execute(
-                "INSERT INTO thalamus_payer_record
-                (attempt_id,seq,incarnation,harness,session,request_kind,step_ref,
-                 recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref)
-             VALUES (?1,1,'first','opencode','session','main',?1,?2,
-                     'openai','m','subscription_included','vault-login','acct')",
-                params![step, settled],
-            )
-            .map_err(|error| error.to_string())?;
-            Ok(((), true))
-        })
-        .unwrap();
+    manage_session(&state);
+    record_payer(&state, step, settled);
     let recorded = || {
         state.with_conn(|conn| conn.query_row(
             "SELECT COUNT(*) FROM usage_event WHERE producer_ref=?1 AND charge_basis='subscription_included'",
@@ -738,7 +602,7 @@ fn multiplier_declared_tail_reads_rows_added_during_first_sweep() {
         let tick = deadline + minute * 60_000;
         drain(tick);
         stage.tick(&state, false, tick);
-        let row = sweep_day_report(&state);
+        let row = day_report(&state);
         if recorded() == 0 {
             assert_eq!(
                 (&row["source_backlog"], &row["routing_eligible"]),

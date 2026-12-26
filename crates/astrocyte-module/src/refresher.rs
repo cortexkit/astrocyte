@@ -73,12 +73,19 @@ mod first_read_measure;
 mod first_read_tests;
 #[path = "refresher/forked_copies.rs"]
 mod forked_copies;
-#[path = "refresher/full_pass_schedule.rs"]
-mod full_pass_schedule;
 #[path = "refresher/harness_drain.rs"]
 pub(crate) mod harness_drain;
 #[path = "refresher/multiplier.rs"]
 mod multiplier_stage;
+#[path = "refresher/opencode_calls.rs"]
+mod opencode_calls;
+#[path = "refresher/opencode_follow.rs"]
+pub(crate) mod opencode_follow;
+#[cfg(test)]
+#[path = "refresher/opencode_follow_tests.rs"]
+mod opencode_follow_tests;
+#[path = "refresher/opencode_position.rs"]
+mod opencode_position;
 #[path = "refresher/pricing.rs"]
 mod pricing;
 #[path = "refresher/queue.rs"]
@@ -87,8 +94,6 @@ mod queue;
 pub(crate) mod read_marks;
 #[path = "refresher/source_drain.rs"]
 mod source_drain;
-#[path = "refresher/store_picture.rs"]
-mod store_picture;
 #[path = "refresher/summaries.rs"]
 mod summaries;
 #[cfg(test)]
@@ -986,6 +991,12 @@ fn run_loop_full_with_clock(
                 );
             }
             pause(Duration::from_millis(250).min(full_due.saturating_sub(elapsed())));
+        }
+    }
+    for source in file_sources.all() {
+        if let Err(error) = source.save_position(&state) {
+            // Without it the next start only reads a few rows again.
+            tracing::debug!(source = source.source_key(), %error, "read position not saved");
         }
     }
     vault.join();

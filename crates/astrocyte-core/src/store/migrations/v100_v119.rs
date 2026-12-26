@@ -597,3 +597,52 @@ CREATE TABLE goose_position (
     position TEXT NOT NULL CHECK(json_valid(position))
 ) STRICT, WITHOUT ROWID;
 "#;
+
+pub(in crate::store) const V111: &str = r#"
+-- How far each OpenCode store was read, one row per store and layout. The user's
+-- own store has an empty store_path. A row whose rowid is at or below read_rowid was
+-- read; the anchors are some of those rows, as [[rowid,message id],...], oldest
+-- first, and show whether the store still has the numbering they were read in. The
+-- open calls, as {message id: [rowid, first seen]}, were read before they could be
+-- recorded. The rows after look_from through look_through are read once more a day
+-- after looked_at_ms; it is null until a store was read to its end once.
+CREATE TABLE opencode_position (
+    source_key TEXT NOT NULL,
+    store_path TEXT NOT NULL,
+    layout TEXT NOT NULL CHECK(layout IN ('opencode-1','opencode-2')),
+    read_rowid INTEGER NOT NULL CHECK(read_rowid>=0),
+    anchors TEXT NOT NULL CHECK(json_valid(anchors)),
+    open TEXT NOT NULL CHECK(json_valid(open)),
+    look_from INTEGER NOT NULL,
+    look_through INTEGER NOT NULL,
+    looked_at_ms INTEGER,
+    -- A higher version in the program reads the store once more.
+    reader_version INTEGER NOT NULL,
+    PRIMARY KEY(source_key,store_path,layout),
+    CHECK(look_from<=look_through)
+) STRICT, WITHOUT ROWID;
+
+-- OpenCode 2 kept a mark, up to which every row was read, and the oldest row with
+-- an open call. Read on before that call, so that all open ones are found again.
+-- OpenCode 1 kept only a time, which names no row, so it is read once more.
+INSERT INTO opencode_position
+SELECT source_key,'','opencode-2',
+       max(0,min(sweep_mark_rowid,ifnull(open_row_floor-1,sweep_mark_rowid))),
+       json_array(json_array(sweep_mark_rowid,sweep_mark_id)),'{}',0,0,NULL,1
+FROM source_runtime
+WHERE source_key='opencode-v2' AND sweep_mark_rowid IS NOT NULL AND sweep_mark_id IS NOT NULL
+UNION ALL
+SELECT source_key,store_path,'opencode-2',
+       max(0,min(sweep_mark_rowid,ifnull(open_row_floor-1,sweep_mark_rowid))),
+       json_array(json_array(sweep_mark_rowid,sweep_mark_id)),'{}',0,0,NULL,1
+FROM declared_store_cursor
+WHERE layout='opencode-2' AND sweep_mark_rowid IS NOT NULL AND sweep_mark_id IS NOT NULL;
+
+DROP TABLE opencode_store_picture;
+DROP TABLE declared_store_cursor;
+ALTER TABLE source_runtime DROP COLUMN open_row_floor;
+ALTER TABLE source_runtime DROP COLUMN open_row_floor_id;
+ALTER TABLE source_runtime DROP COLUMN sweep_mark_rowid;
+ALTER TABLE source_runtime DROP COLUMN sweep_mark_id;
+ALTER TABLE source_runtime DROP COLUMN file_identity;
+"#;

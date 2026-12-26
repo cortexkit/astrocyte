@@ -3,12 +3,12 @@
 //! rows have been recorded and may be erased. The binding contract is
 //! `docs/thalamus-opencode-sessions-contract.md`.
 //!
-//! Each declared folder's `opencode.db` is read with the same OpenCode 1 and
-//! OpenCode 2 readers as the user's own store, each with its own durable
-//! cursor per folder. The folders are read on full refresher ticks, and between
-//! them while one holds unread history; the fast lane only rechecks queued payer
-//! joins. Calls keep producer `opencode` and OpenCode's message id,
-//! and carry the listed session's declaring module as `work_class`.
+//! Each declared folder's `opencode.db` is read like the user's own store, with
+//! its own position per folder and layout (`refresher/opencode_follow.rs`). The
+//! folders are read on full refresher ticks, and between them while one holds
+//! unread history; the fast lane only rechecks queued payer joins. Calls keep
+//! producer `opencode` and OpenCode's message id, and carry the listed session's
+//! declaring module as `work_class`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,14 +16,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use astrocyte_readers::sessions::opencode::OpenCodeReadError;
+use astrocyte_readers::sessions::opencode_rows::Layout;
 use astrocyte_readers::sessions::opencode_v2;
 use rusqlite::params;
 use serde::Deserialize;
 
 use super::declared_roots::{self, Contained, RootsFile};
 use super::harness_drain::{self, DrainMode, HarnessSource};
-use super::opencode_source::{CursorHome, OpenCodeSource, ReadOptions, SessionOptions};
-use super::opencode_v2_source::{EndedChats, OpenCodeV2Source};
+use super::opencode_follow::{Follower, ReadOptions, SessionOptions, StoreHome};
+use super::opencode_v2_source::EndedChats;
 use super::read_marks;
 use super::SourceDrainError;
 use crate::state::SharedState;
@@ -33,10 +34,6 @@ pub(crate) const SOURCE_KEY: &str = "opencode-thalamus";
 /// The watermark trails the start of the complete pass it reports by this
 /// margin, as the contract's section 4 fixes.
 const WATERMARK_MARGIN_MS: i64 = 60_000;
-
-/// `declared_store_cursor.layout` of each reader.
-const LAYOUT_V1: &str = "opencode-1";
-const LAYOUT_V2: &str = "opencode-2";
 
 #[derive(Clone, Deserialize)]
 struct Entry {
@@ -115,35 +112,38 @@ enum SessionState {
 /// The two readers of one declared folder's `opencode.db`.
 struct Folder {
     database: PathBuf,
-    v1: OpenCodeSource,
-    v2: OpenCodeV2Source,
+    v1: Follower,
+    v2: Follower,
     folder_done: bool,
     /// Sessions already seen done.
     done_sessions: HashSet<String>,
     /// Those of them whose final calls are still to be read. No further write
     /// can come to such a session, so reading its rows to the end is enough.
     ended: EndedChats,
-    /// The full pass that records the final calls of what was done when it
-    /// began.
-    pass: Option<SettlingPass>,
-    /// Something is done that only a full pass covers. If `pass` is running, it
-    /// may already have gone by the open calls of what was done since it began,
-    /// so this waits for the next one. All that are done during one pass share
-    /// the next: starting over for each of them would never reach the end of a
-    /// store whose sessions keep ending.
-    owes_pass: bool,
+    /// When the look over the whole store began that records the final calls of what
+    /// was done by then.
+    look: Option<i64>,
+    /// Something is done that only such a look covers. If one is running, it may
+    /// already have gone by the open calls of what was done since it began, so this
+    /// waits for the next one. All that are done during one look share the next:
+    /// starting over for each of them would never reach the end of a store whose
+    /// sessions keep ending.
+    owes_look: bool,
     /// The final calls of everything done before this time are recorded.
     covered_from: Option<i64>,
     /// When the folder was last read.
     read_at: Option<i64>,
+    #[cfg(test)]
+    ended_cost: EndedCost,
 }
 
-struct SettlingPass {
-    started_at: i64,
-    /// Whether each layout has been read to its high water since the start. A
-    /// finished layout isn't read again while the other one goes on.
-    v1_finished: bool,
-    v2_finished: bool,
+/// What reading ended sessions by themselves has cost since the reader started.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EndedCost {
+    pub pages: usize,
+    pub rows: usize,
+    pub vm_steps: u64,
 }
 
 impl Folder {
@@ -153,92 +153,83 @@ impl Folder {
         self.v1.payer_waiting() + self.v2.payer_waiting()
     }
 
-    /// Another store took this one's place, so everything done is read again.
+    /// Another store may have taken this one's place, so everything done is read
+    /// again.
     fn start_over(&mut self) {
-        self.pass = None;
-        self.owes_pass = true;
+        self.look = None;
+        self.owes_look = true;
         self.covered_from = None;
     }
 
-    /// Note at `at` what is done now.
+    /// Note at `at` what is done now. After a start that is everything that is
+    /// listed as done.
     fn note_done(&mut self, at: i64, folder_done: bool, done_sessions: HashSet<String>) {
-        self.owes_pass |= folder_done && !self.folder_done;
+        self.owes_look |= folder_done && !self.folder_done;
         self.folder_done = folder_done;
         self.ended.retain(&done_sessions);
         self.ended
             .extend(done_sessions.difference(&self.done_sessions).cloned());
         self.done_sessions = done_sessions;
-        let earlier = self.read_at.replace(at);
-        if earlier.is_some_and(|earlier| at < earlier) {
+        if self.read_at.replace(at).is_some_and(|earlier| at < earlier) {
             // The clock was set back. A session that ends now has an earlier
-            // time than a pass that began before, but that pass can miss it.
+            // time than a look that began before, but that look can miss it.
             self.covered_from = None;
-            self.owes_pass |= self.pass.take().is_some() || !self.ended.is_empty();
+            self.owes_look |= self.look.take().is_some();
         }
-        // Nobody knows what ended before the first read, or when.
-        self.owes_pass |= earlier.is_none() && !self.ended.is_empty();
         if !self.folder_done && self.done_sessions.is_empty() {
-            self.pass = None;
-            self.owes_pass = false;
+            self.look = None;
+            self.owes_look = false;
         }
     }
 
-    /// Begin the full pass that is owed, unless one is running. A store whose
-    /// sessions can't be read one by one needs a pass for those that ended.
-    fn begin_owed_pass(&mut self, at: i64, reads_single_sessions: bool) {
-        self.owes_pass |= !reads_single_sessions && !self.ended.is_empty();
-        if self.owes_pass {
-            // That pass begins after they ended, so it reads their final calls.
+    /// Begin the look that is owed, unless one is running. A store whose sessions
+    /// can't be read one by one needs a look for those that ended.
+    fn begin_owed_look(&mut self, at: i64, reads_single_sessions: bool) {
+        self.owes_look |= !reads_single_sessions && !self.ended.is_empty();
+        if self.owes_look {
+            // That look begins after they ended, so it reads their final calls.
             self.ended = EndedChats::default();
         }
-        if self.owes_pass && self.pass.is_none() {
-            self.owes_pass = false;
-            self.pass = Some(SettlingPass {
-                started_at: at,
-                v1_finished: false,
-                v2_finished: false,
-            });
-            self.v1.require_full_pass();
-            // A sweep under way may have gone by open calls that are final now.
-            self.v2.restart_full_pass();
+        if self.owes_look && self.look.is_none() {
+            self.owes_look = false;
+            self.look = Some(at);
+            self.v1.want_whole_look();
+            self.v2.want_whole_look();
         }
     }
 
-    /// Note after a read how far the settling pass has come.
-    fn note_read(&mut self, has_v1: bool) {
-        if let Some(pass) = &mut self.pass {
-            pass.v1_finished |= !has_v1 || self.v1.full_pass_reached_high_water();
-            pass.v2_finished |= self.v2.full_pass_reached_high_water();
-            if pass.v1_finished && pass.v2_finished {
-                self.covered_from = Some(pass.started_at);
-                self.pass = None;
-            }
-        }
+    /// Whether every row of both layouts was read, by a whole look, too, if one was
+    /// wanted.
+    fn is_at_rest(&self, has_v1: bool) -> bool {
+        (!has_v1 || self.v1.is_at_rest()) && self.v2.is_at_rest()
     }
 
     /// Whether the final calls of everything done are read.
     fn settled(&self) -> bool {
-        self.pass.is_none() && !self.owes_pass && self.ended.is_empty()
+        self.look.is_none() && !self.owes_look && self.ended.is_empty()
     }
 
     fn new(folder: &Path, database: &Path) -> Self {
-        let store = folder.to_string_lossy().into_owned();
-        let home = |layout| CursorHome::Declared {
-            source_key: SOURCE_KEY,
-            store: store.clone(),
-            layout,
+        let follower = |layout| {
+            let home = StoreHome::Declared {
+                source_key: SOURCE_KEY,
+                store: folder.to_string_lossy().into_owned(),
+            };
+            Follower::new(layout, Ok(database.to_path_buf()), home)
         };
         Self {
             database: database.to_path_buf(),
-            v1: OpenCodeSource::declared(database.to_path_buf(), home(LAYOUT_V1)),
-            v2: OpenCodeV2Source::declared(database.to_path_buf(), home(LAYOUT_V2)),
+            v1: follower(Layout::V1),
+            v2: follower(Layout::V2),
             folder_done: false,
             done_sessions: HashSet::new(),
             ended: EndedChats::default(),
-            pass: None,
-            owes_pass: false,
+            look: None,
+            owes_look: false,
             covered_from: None,
             read_at: None,
+            #[cfg(test)]
+            ended_cost: EndedCost::default(),
         }
     }
 }
@@ -270,8 +261,8 @@ struct Cache {
     entries: Vec<Entry>,
     /// Readers by canonical folder path.
     folders: HashMap<PathBuf, Folder>,
-    /// The last pass read a store that has more to read: unread history, the
-    /// rest of a full pass or of sessions that ended
+    /// The last pass read a store that has more to read: unread history, or the
+    /// rest of a look over the whole store or of sessions that ended
     /// (`HarnessSource::has_unread_history`). A store it could not read, or no
     /// longer found, waits for the next full tick.
     unread_history: bool,
@@ -321,18 +312,27 @@ impl OpenCodeThalamusSource {
         }
     }
 
-    /// The OpenCode 2 sweep state of the only declared folder, for tests that
-    /// follow sweeps from outside.
+    /// What the OpenCode 2 reader of the only declared folder knows.
     #[cfg(test)]
-    pub(crate) fn single_v2_probe(&self) -> Option<super::opencode_v2_source::SweepProbe> {
-        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let mut folders = cache.folders.values();
-        let probe = folders.next().map(|folder| folder.v2.sweep_probe());
-        assert!(folders.next().is_none(), "more than one declared folder");
-        probe
+    pub(crate) fn single_v2_probe(&self) -> Option<super::opencode_follow::test_seam::Probe> {
+        self.single_folder(|folder| folder.v2.probe()).flatten()
     }
 
-    /// One full pass over every declared folder. The watermark moves only when
+    #[cfg(test)]
+    pub(crate) fn single_ended_cost(&self) -> Option<EndedCost> {
+        self.single_folder(|folder| folder.ended_cost)
+    }
+
+    #[cfg(test)]
+    fn single_folder<T>(&self, get: impl FnOnce(&Folder) -> T) -> Option<T> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut folders = cache.folders.values();
+        let got = folders.next().map(get);
+        assert!(folders.next().is_none(), "more than one declared folder");
+        got
+    }
+
+    /// One drain of every declared folder. The watermark moves only when
     /// the roots file was usable and every declared folder that passes the
     /// containment rule and still has its `opencode.db` was read, and only in
     /// the transaction that records the pass, after every folder's own
@@ -395,6 +395,8 @@ impl OpenCodeThalamusSource {
         let mut multiplier_covered_through_ms: Option<i64> = None;
         let mut quarantined = 0;
         let mut seen = HashSet::new();
+        // Declared folders that aren't read now, by the path they had.
+        let mut away = HashSet::new();
         let mut aliases = Vec::new();
         let entries = cache.entries.clone();
         // Borrow the cache's fields apart, through the guard, so a folder's
@@ -428,8 +430,12 @@ impl OpenCodeThalamusSource {
                     warn_once(&mut cache.warned, reason);
                     continue;
                 }
-                Ok(Contained::Gone) => continue,
+                Ok(Contained::Gone) => {
+                    away.insert(resolve_missing(&entry.path));
+                    continue;
+                }
                 Err(reason) => {
+                    away.insert(resolve_missing(&entry.path));
                     complete = false;
                     problems.push(reason);
                     continue;
@@ -473,8 +479,8 @@ impl OpenCodeThalamusSource {
             if present && reader.database != database {
                 // The new store may not contain calls already parsed from the
                 // old one that are still waiting for their billing records.
-                reader.v1.retarget_declared(database.clone());
-                reader.v2.retarget_declared(database.clone());
+                reader.v1.retarget(database.clone());
+                reader.v2.retarget(database.clone());
                 reader.database = database.clone();
                 reader.start_over();
             }
@@ -501,9 +507,8 @@ impl OpenCodeThalamusSource {
                     multiplier_covered_through_ms: covered_through,
                     quarantined: count,
                 }) => {
-                    cache.unread_history |= reader.v1.has_unread_history()
-                        || reader.v2.has_unread_history()
-                        || !reader.ended.is_empty();
+                    cache.unread_history |=
+                        reader.v1.reads_on() || reader.v2.reads_on() || !reader.ended.is_empty();
                     match covered {
                         Some(from) => covered_from = covered_from.min(from),
                         None => complete = false,
@@ -560,13 +565,14 @@ impl OpenCodeThalamusSource {
         complete &= payer_waiting == 0;
         let stores = declarations_known.then(|| {
             seen.iter()
+                .chain(&away)
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect::<HashSet<_>>()
         });
 
         let watermark = complete.then(|| covered_from.saturating_sub(WATERMARK_MARGIN_MS));
-        // Active stores need not finish a sweep for the settlement watermark,
-        // but unread OpenCode 2 rows can still change the multiplier day.
+        // Calls in flight don't hold the settlement watermark, but they can still
+        // change the multiplier day.
         let multiplier_pending = !complete || multiplier_pending;
         let multiplier_covered_through_ms = multiplier_covered_through_ms.filter(|_| {
             declarations_known && problems.is_empty() && !multiplier_uncovered && payer_waiting == 0
@@ -646,6 +652,15 @@ impl HarnessSource for OpenCodeThalamusSource {
     ) -> Result<Option<String>, SourceDrainError> {
         self.drain(state, at, stop)
     }
+
+    fn save_position(&self, state: &SharedState) -> Result<(), String> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        for folder in cache.folders.values() {
+            folder.v1.save_position(state)?;
+            folder.v2.save_position(state)?;
+        }
+        Ok(())
+    }
 }
 
 /// Read one declared folder's `opencode.db`, both layouts, and commit what
@@ -686,9 +701,8 @@ fn read_folder(
         .collect::<HashSet<_>>();
     let done =
         matches!(&entry.store, Store::Folder(session) if session.state == SessionState::Done);
-    // The tail can have missed calls of what is newly done, such as incomplete
-    // rows below the cursor, so its rows are read once more.
     folder.note_done(at, done, done_sessions);
+    let imported_through = |session: &str| imported.get(session).copied().flatten();
     let options = ReadOptions {
         work_class: match &entry.store {
             Store::Folder(session) => Some(session.owner_principal.as_str()),
@@ -696,57 +710,76 @@ fn read_folder(
         },
         settled: done,
         sessions: matches!(&entry.store, Store::Shared { .. }).then_some(&sessions),
+        imported_through: &imported_through,
     };
     let opencode_v2::StoreLayout {
         has_v1,
         reads_single_sessions,
     } = opencode_v2::store_layout(database, stop).map_err(read_error)?;
-    folder.begin_owed_pass(at, reads_single_sessions);
+    folder.begin_owed_look(at, reads_single_sessions);
     let mut quarantined = 0;
+    let mut first = None;
     if has_v1 {
-        let outcome = folder.v1.drain_declared(state, at, stop, options)?;
-        if outcome.root_absent {
+        let outcome = folder
+            .v1
+            .drain(state, at, stop, DrainMode::Full, &options)?;
+        if outcome.absent {
             return Ok(FolderRead::Gone);
         }
-        quarantined = outcome.quarantined_redeliveries;
+        quarantined += outcome.quarantined;
+        first = Some(outcome);
         // A v2 read can fail after the v1 recording transaction commits.
         // Publish the v1 reader's updated in-memory queue count now, including
         // waits in other layouts and folders.
         state.set_payer_waiting(SOURCE_KEY, other_waiting + folder.payer_waiting());
     }
-    let imported_through = |session: &str| imported.get(session).copied().flatten();
-    let mut outcome = folder
+    let second = folder
         .v2
-        .drain_declared(state, at, stop, options, &imported_through)?;
+        .drain(state, at, stop, DrainMode::Full, &options)?;
+    quarantined += second.quarantined;
+    second.log("declared OpenCode 2 drain");
     state.set_payer_waiting(SOURCE_KEY, other_waiting + folder.payer_waiting());
-    folder.note_read(has_v1);
+    let at_rest = folder.is_at_rest(has_v1);
+    if at_rest {
+        if let Some(began) = folder.look.take() {
+            folder.covered_from = Some(began);
+        }
+    }
     if !folder.ended.is_empty() {
-        let read = folder.v2.read_ended_chats(
-            state,
-            at,
-            stop,
-            options,
-            &imported_through,
-            &mut folder.ended,
-        )?;
-        outcome.add_read(&read);
+        let (outcome, rows) = folder.ended.read(&folder.v2, state, at, stop, &options)?;
+        quarantined += outcome.quarantined;
+        outcome.log("ended OpenCode 2 sessions");
+        tracing::trace!(target: "drain", rows, "rows of ended OpenCode 2 sessions");
+        #[cfg(test)]
+        {
+            folder.ended_cost.pages += 1;
+            folder.ended_cost.rows += rows;
+            folder.ended_cost.vm_steps += outcome.cost.vm_steps;
+        }
         state.set_payer_waiting(SOURCE_KEY, other_waiting + folder.payer_waiting());
     }
-    tracing::debug!(target: "drain", recorded = outcome.recorded,
-        skipped_imported = outcome.skipped_imported, skipped_recorded = outcome.skipped_recorded,
-        "declared OpenCode 2 drain");
     let settled = folder.settled();
     let no_payer_waits = !folder.v1.has_payer_waits() && !folder.v2.has_payer_waits();
-    let recorded_all = settled && no_payer_waits;
-    if recorded_all {
+    if settled && at_rest && no_payer_waits {
         folder.covered_from = Some(at);
     }
+    // Each layout covers its own rows. A second layout that isn't there has none.
+    let layouts: Vec<_> = first
+        .iter()
+        .chain((!second.absent).then_some(&second))
+        .collect();
+    let covered_through = layouts
+        .iter()
+        .try_fold(at, |covered, layout| {
+            Some(covered.min(layout.multiplier_covered_through_ms?))
+        })
+        .filter(|_| no_payer_waits);
     Ok(FolderRead::Read {
         covered_from: folder.covered_from.filter(|_| no_payer_waits),
-        multiplier_unread: !recorded_all || outcome.multiplier_unread,
-        multiplier_covered_through_ms: outcome.multiplier_covered_through_ms.filter(|_| {
-            no_payer_waits && (settled || !has_v1 || folder.v1.full_pass_reached_high_water())
-        }),
+        multiplier_unread: !settled
+            || !no_payer_waits
+            || layouts.iter().any(|layout| layout.multiplier_unread),
+        multiplier_covered_through_ms: covered_through,
         quarantined,
     })
 }
@@ -756,6 +789,17 @@ fn read_error(error: OpenCodeReadError) -> SourceDrainError {
         OpenCodeReadError::Stopped => SourceDrainError::Stopped,
         OpenCodeReadError::Failed(reason) => SourceDrainError::Failed(reason),
     }
+}
+
+/// The canonical path of a folder that may not exist: the part that does exist is
+/// resolved.
+fn resolve_missing(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            let rest = path.strip_prefix(ancestor).ok()?;
+            Some(std::fs::canonicalize(ancestor).ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn gone(path: &Path) -> bool {
@@ -784,29 +828,16 @@ fn warn_once(warned: &mut HashSet<String>, reason: String) {
     }
 }
 
-/// No roots file means no sessions: no runtime row, and no folder cursors.
-/// The watermark stays as it was.
+/// No roots file means no sessions, so there is no runtime row. The watermark and the
+/// folders' positions stay: the file's disk may only be away for a while.
 fn forget_source(state: &SharedState) -> Result<(), String> {
-    state.set_aside_watch().forget(SOURCE_KEY);
-    state.ordered_write(|tx| {
-        let changed = tx
-            .execute(
-                "DELETE FROM source_runtime WHERE source_key=?1",
-                [SOURCE_KEY],
-            )
-            .map_err(|e| format!("remove absent {SOURCE_KEY} source runtime: {e}"))?
-            + tx.execute(
-                "DELETE FROM declared_store_cursor WHERE source_key=?1",
-                [SOURCE_KEY],
-            )
-            .map_err(|e| format!("remove {SOURCE_KEY} folder cursors: {e}"))?;
-        Ok(((), changed > 0))
-    })
+    harness_drain::remove_runtime_row(state, SOURCE_KEY)
 }
 
-/// Record the pass's success, and with a usable roots file drop the cursors of
-/// folders no longer declared. A new session always gets a new folder, so a
-/// removed folder's cursor is never needed again.
+/// Record the pass's success, and with a usable roots file drop the positions of
+/// folders no longer declared. A new session always gets a new folder, so such a
+/// position is never needed again. One that is declared but missing keeps its
+/// position, since its disk may only be away.
 fn record_pass_in_tx(
     tx: &rusqlite::Transaction<'_>,
     at: i64,
@@ -837,7 +868,7 @@ fn record_pass_in_tx(
     };
     let recorded = {
         let mut statement = tx
-            .prepare("SELECT DISTINCT store_path FROM declared_store_cursor WHERE source_key=?1")
+            .prepare("SELECT DISTINCT store_path FROM opencode_position WHERE source_key=?1")
             .map_err(|e| e.to_string())?;
         let rows = statement
             .query_map([SOURCE_KEY], |row| row.get::<_, String>(0))
@@ -848,10 +879,10 @@ fn record_pass_in_tx(
     };
     for store in recorded.iter().filter(|store| !stores.contains(*store)) {
         tx.execute(
-            "DELETE FROM declared_store_cursor WHERE source_key=?1 AND store_path=?2",
+            "DELETE FROM opencode_position WHERE source_key=?1 AND store_path=?2",
             params![SOURCE_KEY, store],
         )
-        .map_err(|e| format!("remove undeclared folder cursor: {e}"))?;
+        .map_err(|e| format!("remove undeclared folder position: {e}"))?;
     }
     Ok(())
 }
@@ -859,11 +890,13 @@ fn record_pass_in_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::refresher::opencode_follow::PAGE_ROWS;
     use crate::refresher::opencode_source::OpenCodeSource;
+    use crate::refresher::opencode_v2_source::OpenCodeV2Source;
     use crate::refresher::run_iteration_with_harness;
     use crate::state::test_state;
     use astrocyte_core::catalog_client::{CatalogCallError, CatalogClient, CatalogConnection};
-    use astrocyte_readers::sessions::opencode_v2::QUIET_WINDOW;
+    use astrocyte_readers::sessions::opencode_rows::QUIET_WINDOW;
     use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse, StatusRequest, StatusResponse};
     use rusqlite::{Connection, OptionalExtension};
     use serde_json::{json, Value};
@@ -1167,10 +1200,10 @@ mod tests {
             self.state.producer_degraded_reason(SOURCE_KEY)
         }
 
-        fn cursor_rows(&self) -> i64 {
+        fn position_rows(&self) -> i64 {
             self.state
                 .with_conn(|conn| {
-                    conn.query_row("SELECT COUNT(*) FROM declared_store_cursor", [], |row| {
+                    conn.query_row("SELECT COUNT(*) FROM opencode_position", [], |row| {
                         row.get(0)
                     })
                     .map_err(|e| e.to_string())
@@ -1178,17 +1211,25 @@ mod tests {
                 .unwrap()
         }
 
-        fn v2_floor(&self) -> Option<i64> {
+        /// The saved position of one store: how far it was read, and its open calls.
+        fn v2_progress(&self, path: &Path) -> Option<(i64, String)> {
             self.state
                 .with_conn(|conn| {
                     conn.query_row(
-                        "SELECT open_row_floor FROM declared_store_cursor WHERE layout=?1",
-                        [LAYOUT_V2],
-                        |row| row.get(0),
+                        "SELECT read_rowid,(SELECT ifnull(group_concat(key),'') FROM json_each(open))
+                         FROM opencode_position
+                         WHERE source_key=?1 AND store_path=?2 AND layout='opencode-2'",
+                        params![SOURCE_KEY, path.to_string_lossy()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
+                    .optional()
                     .map_err(|e| e.to_string())
                 })
                 .unwrap()
+        }
+
+        fn shared_progress(&self) -> Option<(i64, String)> {
+            self.v2_progress(&self.shared_path())
         }
 
         fn sql(&self, sql: &str) {
@@ -1254,18 +1295,8 @@ mod tests {
         .unwrap();
     }
 
-    /// The most rows one full pass of `layout` reads in one drain.
-    fn page_limit(layout: Layout) -> usize {
-        match layout {
-            Layout::V1 => crate::refresher::opencode_source::PAGE_LIMIT,
-            Layout::V2 => crate::refresher::opencode_v2_source::PAGE_LIMIT,
-        }
-    }
-
     /// Insert `count` user messages updated one millisecond apart, from
-    /// `first_updated` on. A full pass counts every row towards its page but
-    /// records none of these, so a page limit of them makes the pass need a
-    /// second drain.
+    /// `first_updated` on. They count towards a page but record nothing.
     fn fill(path: &Path, layout: Layout, count: usize, first_updated: i64) {
         let mut conn = store(path, layout);
         let tx = conn.transaction().unwrap();
@@ -1667,11 +1698,11 @@ mod tests {
     }
 
     #[test]
-    fn a_session_settled_mid_sweep_revisits_open_rows_from_earlier_pages() {
+    fn a_session_that_ends_while_its_store_is_first_read_leaves_no_open_call_behind() {
         let f = Fixture::new();
         f.shared_call("done", "early-open", false, T0);
         let database = f.shared_path().join("opencode.db");
-        fill(&database, Layout::V2, page_limit(Layout::V2) + 2, T0 + 1);
+        fill(&database, Layout::V2, PAGE_ROWS + 2, T0 + 1);
         f.declare(vec![
             f.shared_entry(vec![Fixture::shared_session("done", false)])
         ]);
@@ -1686,7 +1717,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_done_sessions_hold_watermark_until_their_final_full_pass_finishes() {
+    fn shared_done_sessions_hold_watermark_until_the_look_over_the_store_ends() {
         let f = Fixture::new();
         f.shared_call("done", "first", true, CREATED);
         f.declare(vec![
@@ -1694,7 +1725,7 @@ mod tests {
         ]);
         f.tick(T0);
         let released = f.watermark();
-        let count = page_limit(Layout::V2) + 2;
+        let count = PAGE_ROWS + 2;
         let database = f.shared_path().join("opencode.db");
         fill(&database, Layout::V2, count, T0 + 1);
         f.shared_call(
@@ -1718,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_front_tail_preserves_calls_without_releasing_the_deletion_watermark() {
+    fn a_deleted_front_session_delays_no_call_and_releases_no_other_store() {
         let f = Fixture::new();
         let layout = Layout::V2;
         let shared = f.shared_path().join("opencode.db");
@@ -1747,9 +1778,9 @@ mod tests {
         let held = Some(T0 + TICK - WATERMARK_MARGIN_MS);
         assert_eq!(f.watermark(), held);
 
-        let limit = page_limit(layout);
-        // The tracked call is within reach of the tail's message-ID lookup
-        // but falls after the first page of the fallback sweep.
+        let limit = PAGE_ROWS;
+        // The open call is looked up by its message ID, although a whole page of
+        // rows came after it.
         fill(&shared, layout, limit, T0 + TICK + 1);
         writer
             .execute("DELETE FROM session_message WHERE session_id='first'", [])
@@ -1778,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_session_erasure_below_the_cursor_does_not_block_later_calls() {
+    fn an_erased_session_at_the_top_does_not_block_later_calls() {
         let mut f = Fixture::new();
         f.shared_call("keeper", "keeper", true, CREATED);
         f.shared_call("interrupted", "interrupted", false, T0 - 1);
@@ -1787,7 +1818,7 @@ mod tests {
             f.shared_entry(vec![Fixture::shared_session("done", true)])
         ]);
         f.tick(T0);
-        assert_eq!(f.v2_floor(), Some(2));
+        assert_eq!(f.shared_progress(), Some((3, "interrupted".into())));
         Connection::open(f.shared_path().join("opencode.db"))
             .unwrap()
             .execute("DELETE FROM session_message WHERE session_id='done'", [])
@@ -1802,12 +1833,12 @@ mod tests {
         f.shared_call("keeper", "later", true, T0 + 2 * TICK);
         f.tick(T0 + 3 * TICK);
         assert_eq!(f.refs(), vec!["erased", "interrupted", "keeper", "later"]);
-        assert_eq!(f.v2_floor(), Some(2));
+        assert_eq!(f.shared_progress(), Some((3, String::new())));
         assert_eq!(f.degraded(), None);
     }
 
     #[test]
-    fn shared_v2_floor_survives_restart_and_advances_after_completion() {
+    fn a_shared_stores_open_call_survives_a_restart() {
         let mut f = Fixture::new();
         f.shared_call("front", "front", true, CREATED);
         f.shared_call("pending", "pending", false, T0);
@@ -1816,17 +1847,12 @@ mod tests {
         ]);
         f.tick(T0);
         assert_eq!(f.refs(), vec!["front"]);
-        assert_eq!(f.v2_floor(), Some(2));
+        assert_eq!(f.shared_progress(), Some((2, "pending".into())));
         f.shared_call("later", "later", true, T0 + TICK);
         f.restart();
         f.tick(T0 + TICK);
         assert_eq!(f.refs(), vec!["front", "later"]);
-        assert_eq!(f.v2_floor(), Some(2));
-
-        f.sql("UPDATE declared_store_cursor SET open_row_floor=NULL");
-        f.restart();
-        f.tick(T0 + 2 * TICK);
-        assert_eq!(f.v2_floor(), Some(2));
+        assert_eq!(f.shared_progress(), Some((3, "pending".into())));
         let conn = Connection::open(f.shared_path().join("opencode.db")).unwrap();
         conn.execute(
             "UPDATE session_message SET data=?1,time_updated=?2 WHERE id='pending'",
@@ -1837,7 +1863,7 @@ mod tests {
         f.restart();
         f.tick(T0 + 3 * TICK);
         assert_eq!(f.refs(), vec!["front", "later", "pending"]);
-        assert_eq!(f.v2_floor(), Some(3));
+        assert_eq!(f.shared_progress(), Some((3, String::new())));
         let output: i64 = f
             .state
             .with_conn(|conn| {
@@ -1851,111 +1877,6 @@ mod tests {
             .unwrap();
         assert_eq!(output, 15);
         assert_eq!(f.degraded(), None);
-    }
-
-    #[test]
-    fn shared_v2_unmarked_million_row_sweep_is_bounded() {
-        unmarked_million_row_sweep(false);
-    }
-
-    #[test]
-    fn shared_v2_unmarked_million_row_sweep_catches_calls_finishing_during_it() {
-        unmarked_million_row_sweep(true);
-    }
-
-    fn unmarked_million_row_sweep(streaming: bool) {
-        use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
-
-        const HISTORY: i64 = 1_070_000;
-        const START: i64 = T0 + TICK;
-        const DRAIN_LIMIT: i64 = 10;
-        // As with marked sweeps, a drain can finish the window it started
-        // below 3M instructions, then finish the bounded payload page.
-        const VM_STEP_LIMIT: u64 = 3_200_000;
-
-        let mut f = Fixture::new();
-        f.shared_call("heads", "front", true, CREATED - 1);
-        f.shared_call("heads", "floor", true, CREATED);
-        f.declare(vec![
-            f.shared_entry(vec![Fixture::shared_session("heads", false)])
-        ]);
-        let writer = Connection::open(f.shared_path().join("opencode.db")).unwrap();
-        writer
-            .execute(
-                "UPDATE session_message SET rowid=?1,seq=?1 WHERE id='floor'",
-                [HISTORY],
-            )
-            .unwrap();
-        // Establish the saved cursor and floor with just the two anchors,
-        // then materialize the already-consumed history without draining it.
-        set_sweep_limits_for_tests(Some((HISTORY, 3_000_000)));
-        f.tick(T0);
-        set_sweep_limits_for_tests(None);
-        assert_eq!(f.v2_floor(), Some(HISTORY));
-        assert_eq!(f.refs(), ["floor", "front"]);
-        writer
-            .execute(
-                "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<?1-1)
-                 INSERT INTO session_message(rowid,id,session_id,type,seq,time_created,time_updated,data)
-                 SELECT i,'history-'||i,'heads','user',i,?2,?2,'{}' FROM n
-                 UNION ALL SELECT ?1+1,'latest','heads','user',?1+1,?3,?3,'{}'",
-                params![HISTORY, CREATED - 1, START - 1],
-            )
-            .unwrap();
-        f.sql("UPDATE declared_store_cursor SET sweep_mark_rowid=NULL, sweep_mark_id=NULL");
-        f.restart();
-
-        let mut steps = Vec::new();
-        for drain in 0..DRAIN_LIMIT {
-            f.tick(START + drain * TICK);
-            let probe = f.source.single_v2_probe().unwrap();
-            steps.push(probe.vm_steps);
-            assert!(
-                probe.vm_steps <= VM_STEP_LIMIT,
-                "drain {}: {steps:?}",
-                drain + 1
-            );
-            if !probe.in_sweep {
-                assert_eq!(probe.verified, Some(HISTORY + 1));
-                assert_eq!(f.v2_floor(), Some(HISTORY + 1));
-                assert!(!f.runtime().unwrap().1);
-                assert_eq!(
-                    f.refs(),
-                    if streaming {
-                        vec!["floor", "front", "history-2"]
-                    } else {
-                        vec!["floor", "front"]
-                    }
-                );
-                eprintln!(
-                    "unmarked sweep (streaming={streaming}): {} drains, VM steps {steps:?}",
-                    steps.len()
-                );
-                return;
-            }
-            assert_eq!(probe.verified, None);
-            assert!(f.runtime().unwrap().1);
-            if streaming && drain < 2 {
-                // This row is behind the first drain's listing boundary.
-                // Catch-up must find the in-place completion before publishing.
-                let mut data = payload(Layout::V2, drain == 1);
-                data["time"]["created"] = json!(START - 3);
-                if drain == 1 {
-                    data["time"]["completed"] = json!(START - 2);
-                }
-                assert_eq!(
-                    writer
-                        .execute(
-                            "UPDATE session_message SET type='assistant',time_updated=?1,data=?2
-                             WHERE id='history-2'",
-                            params![START - 3 + drain, data.to_string()],
-                        )
-                        .unwrap(),
-                    1
-                );
-            }
-        }
-        panic!("the unmarked sweep did not finish in {DRAIN_LIMIT} drains: VM steps {steps:?}");
     }
 
     #[test]
@@ -2080,7 +2001,7 @@ mod tests {
                 ("unlisted-call".into(), "opencode".into(), None),
             ]
         );
-        assert_eq!(f.v2_floor(), Some(6));
+        assert_eq!(f.source.single_v2_probe().unwrap().open, 0);
         assert_eq!(f.watermark(), Some(T0 - WATERMARK_MARGIN_MS));
 
         f.shared_call("copy", "live-next", true, T0 + TICK);
@@ -2095,7 +2016,7 @@ mod tests {
             f.refs(),
             vec!["live-first", "live-next", "ordinary-call", "unlisted-call"]
         );
-        assert_eq!(f.v2_floor(), Some(7));
+        assert_eq!(f.source.single_v2_probe().unwrap().open, 0);
         assert_eq!(f.watermark(), Some(T0 + QUIET_WINDOW - WATERMARK_MARGIN_MS));
         assert_eq!(f.degraded(), None);
     }
@@ -2666,18 +2587,22 @@ mod tests {
     }
 
     #[test]
-    fn absent_roots_remove_runtime_and_cursors_but_keep_the_watermark() {
+    fn absent_roots_remove_the_runtime_but_keep_watermark_and_positions() {
         let f = Fixture::new();
         f.call(ONE, Layout::V2, "first", true, CREATED);
         f.declare(vec![f.entry(ONE, true)]);
         f.tick(T0);
-        assert!(f.cursor_rows() > 0);
+        assert!(f.position_rows() > 0);
         fs::remove_file(&f.roots).unwrap();
         f.tick(T0 + TICK);
         assert_eq!(f.runtime(), None);
-        assert_eq!(f.cursor_rows(), 0);
+        assert_eq!(f.position_rows(), 1);
         assert_eq!(f.degraded(), None);
         assert_eq!(f.watermark(), Some(T0 - WATERMARK_MARGIN_MS));
+
+        f.declare(vec![]);
+        f.tick(T0 + 2 * TICK);
+        assert_eq!(f.position_rows(), 0);
     }
 
     #[test]
@@ -2696,15 +2621,15 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_seen_done_gets_a_full_pass_before_it_releases_the_watermark() {
+    fn a_folder_seen_done_is_looked_through_before_it_releases_the_watermark() {
         for layout in LAYOUTS {
             let f = Fixture::new();
             f.call(ONE, layout, "first", true, T0);
             f.declare(vec![f.entry(ONE, false)]);
             f.tick(T0);
-            // A row the tail sees as a user message, and passes, is turned
-            // into a finished call in place. Only a full pass from the durable
-            // cursor finds it again; the hourly one is not due yet.
+            // A row that was read as a user message is turned into a finished
+            // call in place. Only a look over the whole store finds it again; the
+            // second look is not due yet.
             let mut user = payload(layout, true);
             user["role"] = json!("user");
             insert(&f.database(ONE), layout, "late", "user", T0 + 1, &user);
@@ -2732,7 +2657,7 @@ mod tests {
     }
 
     #[test]
-    fn a_done_folder_holds_the_watermark_until_its_full_pass_reaches_high_water() {
+    fn a_done_folder_holds_the_watermark_until_it_is_read_to_its_end() {
         for layout in LAYOUTS {
             let f = Fixture::new();
             f.call(ONE, layout, "first", true, T0);
@@ -2740,15 +2665,11 @@ mod tests {
             f.tick(T0);
             let held = Some(T0 - WATERMARK_MARGIN_MS);
             assert_eq!(f.watermark(), held, "{layout:?}");
-            // More rows above the durable cursor than one page holds.
-            fill(&f.database(ONE), layout, page_limit(layout), T0 + 1);
+            // As many new rows as one page holds, so the look has to wait.
+            fill(&f.database(ONE), layout, PAGE_ROWS, T0 + 1);
             f.declare(vec![f.entry(ONE, true)]);
             f.tick(T0 + TICK);
-            assert_eq!(
-                f.watermark(),
-                held,
-                "{layout:?}: one page is not high water"
-            );
+            assert_eq!(f.watermark(), held, "{layout:?}: the look has not begun");
             assert_eq!(f.degraded(), None, "{layout:?}");
             assert_eq!(f.runtime(), Some((Some(T0 + TICK), true)), "{layout:?}");
             f.tick(T0 + 2 * TICK);
@@ -2764,24 +2685,23 @@ mod tests {
     }
 
     #[test]
-    fn a_row_only_the_full_pass_finds_holds_its_done_folder_until_it_is_recorded() {
+    fn a_row_only_the_look_finds_holds_its_done_folder_until_it_is_recorded() {
         for layout in LAYOUTS {
             let f = Fixture::new();
             let database = f.database(ONE);
             f.call(ONE, layout, "first", true, T0);
             f.declare(vec![f.entry(ONE, false)]);
             f.tick(T0);
-            // The tail reads this row as a user message and passes its rowid.
+            // This row is read as a user message.
             let mut user = payload(layout, true);
             user["role"] = json!("user");
             insert(&database, layout, "late", "user", T0 + 1, &user);
             f.tick(T0 + TICK);
             let held = Some(T0 + TICK - WATERMARK_MARGIN_MS);
             assert_eq!(f.watermark(), held, "{layout:?}");
-            // It becomes a finished call in place, updated after a full page
-            // of other rows, so the settling full pass reaches it only on its
-            // second drain and no tail read ever does.
-            let limit = page_limit(layout);
+            // It becomes a finished call in place, and a full page of other rows
+            // follows. The look comes after those, so on the second drain.
+            let limit = PAGE_ROWS;
             fill(&database, layout, limit, T0 + TICK + 1);
             let after_page = T0 + TICK + 1 + i64::try_from(limit).unwrap();
             rewrite(
@@ -2925,7 +2845,7 @@ mod tests {
             f.declare(vec![f.entry(ONE, true), f.entry(TWO, false)]);
             f.tick(T0);
             f.tick(T0 + TICK);
-            assert_eq!(f.cursor_rows(), 2, "{layout:?}");
+            assert_eq!(f.position_rows(), 2, "{layout:?}");
             fs::remove_dir_all(f.folder.join(ONE)).unwrap();
             f.call(TWO, layout, "three", true, CREATED);
             f.tick(T0 + 2 * TICK);
@@ -2933,17 +2853,17 @@ mod tests {
             assert_eq!(f.runtime(), Some((Some(T0 + 2 * TICK), false)));
             assert_eq!(f.watermark(), Some(T0 + 2 * TICK - WATERMARK_MARGIN_MS));
             assert_eq!(f.refs(), vec!["one", "three", "two"], "{layout:?}");
-            // An erased folder's cursor is never needed again.
-            assert_eq!(f.cursor_rows(), 1, "{layout:?}");
+            // Nothing says yet that it won't come back.
+            assert_eq!(f.position_rows(), 2, "{layout:?}");
             // A folder without its database yet is skipped the same way.
             fs::create_dir_all(f.folder.join(ONE)).unwrap();
             f.tick(T0 + 3 * TICK);
             assert_eq!(f.degraded(), None, "{layout:?}");
             assert_eq!(f.watermark(), Some(T0 + 3 * TICK - WATERMARK_MARGIN_MS));
-            // Once an entry is removed, its cursor goes too.
+            // Once an entry is removed, its position goes too.
             f.declare(vec![]);
             f.tick(T0 + 4 * TICK);
-            assert_eq!(f.cursor_rows(), 0, "{layout:?}");
+            assert_eq!(f.position_rows(), 0, "{layout:?}");
         }
     }
 
@@ -2982,12 +2902,53 @@ mod tests {
         assert_eq!(f.watermark(), Some(T0 - WATERMARK_MARGIN_MS));
     }
 
+    /// The folder and then the roots file are on a disk that is away for a while, and
+    /// the program starts again meanwhile.
+    #[test]
+    fn a_folder_that_comes_back_is_not_read_again() {
+        for layout in LAYOUTS {
+            for whole_disk in [false, true] {
+                let mut f = Fixture::new();
+                f.call(ONE, layout, "one", true, CREATED);
+                f.call(TWO, layout, "two", true, CREATED);
+                f.declare(vec![f.entry(ONE, false), f.entry(TWO, false)]);
+                f.tick(T0);
+                let disk = if whole_disk {
+                    f.folder.clone()
+                } else {
+                    f.folder.join(ONE)
+                };
+                let away = f.temp.path().join("away");
+                fs::rename(&disk, &away).unwrap();
+                f.restart();
+                f.tick(T0 + TICK);
+                f.restart();
+                fs::rename(&away, &disk).unwrap();
+                f.call(ONE, layout, "three", true, CREATED);
+                f.tick(T0 + 2 * TICK);
+                assert_eq!(f.refs(), ["one", "three", "two"], "{layout:?}");
+                let read: Vec<_> = f
+                    .source
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .folders
+                    .values()
+                    .map(|folder| match layout {
+                        Layout::V1 => folder.v1.probe().unwrap().skipped_recorded,
+                        Layout::V2 => folder.v2.probe().unwrap().skipped_recorded,
+                    })
+                    .collect();
+                assert_eq!(read, [0, 0], "{layout:?}, whole disk: {whole_disk}");
+            }
+        }
+    }
+
     #[test]
     fn a_declared_store_never_keeps_its_connection() {
-        let home = CursorHome::Declared {
+        let home = StoreHome::Declared {
             source_key: SOURCE_KEY,
             store: "/sessions/s-0001".into(),
-            layout: LAYOUT_V1,
         };
         assert!(!home.retains_connection());
     }
@@ -3002,7 +2963,7 @@ mod tests {
             f.call(ONE, layout, "one", true, CREATED);
             f.declare(vec![f.entry(ONE, false)]);
             f.tick(T0);
-            // A tail read on the second tick. The declared reader must close
+            // New rows on the second tick. The declared reader must close
             // its connection after it, or the owner could not delete the
             // database below.
             f.call(ONE, layout, "two", true, CREATED);

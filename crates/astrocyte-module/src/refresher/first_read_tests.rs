@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::state::test_state;
-use astrocyte_readers::sessions::opencode_v2::set_sweep_limits_for_tests;
 use harness_drain::HarnessSource;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::Mutex;
@@ -629,166 +628,65 @@ fn a_restart_in_the_middle_of_a_first_read_finishes_the_history_once() {
     );
 }
 
-fn drain_v2(
-    source: &opencode_v2_source::OpenCodeV2Source,
-    state: &SharedState,
-    at: i64,
-) -> opencode_v2_source::Outcome {
-    source.drain(state, at, &AtomicBool::new(false)).unwrap()
-}
-
-/// OpenCode 2 is drained between ticks until a sweep ends, whether it reads
-/// history for the first time or again, and while the tail is behind.
+/// A reader goes on between ticks until it has read everything, and says so
+/// whenever rows are left: in the first read, after a restart in the middle of it,
+/// after a burst of new rows, and when another store takes the place of this one.
 #[test]
-fn an_unfinished_sweep_and_a_tail_that_is_behind_read_on_between_ticks() {
-    const HOUR: i64 = 60 * 60 * 1_000;
-    let temp = tempfile::tempdir().unwrap();
-    let state = test_state();
-    let path = temp.path().join("opencode.db");
-    fill(&path, 2, 0, ROWS);
-    let source = opencode_v2_source::OpenCodeV2Source::at(&path);
-    assert!(!source.has_unread_history(), "nothing is known yet");
-    let mut now = FIRST_MS + ROWS * 1_000;
-    let finish = |source: &opencode_v2_source::OpenCodeV2Source, now: i64| {
-        let mut pages = 0;
-        while !source.full_pass_reached_high_water() {
-            assert!(source.has_unread_history(), "after {pages} pages");
-            assert!(drain_v2(source, &state, now).full);
-            pages += 1;
-            assert!(pages < 100, "the sweep never finished");
-        }
-        assert!(!source.has_unread_history());
-        pages
-    };
-    drain_v2(&source, &state, now);
-    assert!(finish(&source, now) > 1, "a first sweep");
-    drain_v2(&source, &state, now);
+fn an_opencode_store_is_read_on_between_ticks_until_nothing_is_left() {
+    use astrocyte_readers::sessions::opencode_rows::Layout;
+    use harness_drain::DrainMode;
+    use opencode_follow::{Follower, ReadOptions, StoreHome};
 
-    // The next hourly sweep needs several pages for the same rows.
-    now += HOUR;
-    set_sweep_limits_for_tests(Some((500, 1_000)));
-    source.require_full_pass();
-    drain_v2(&source, &state, now);
-    let pages = finish(&source, now);
-    set_sweep_limits_for_tests(None);
-    assert!(pages > 3, "the sweep took only {pages} more pages");
+    for (table, layout, key) in [(1, Layout::V1, "opencode"), (2, Layout::V2, "opencode-v2")] {
+        let temp = tempfile::tempdir().unwrap();
+        let state = test_state();
+        let path = temp.path().join("opencode.db");
+        fill(&path, table, 0, ROWS);
+        let now = FIRST_MS + ROWS * 1_000;
+        let open = || Follower::new(layout, Ok(path.clone()), StoreHome::Runtime(key));
+        let drain = |source: &Follower| {
+            let stop = AtomicBool::new(false);
+            source
+                .drain(&state, now, &stop, DrainMode::Full, &ReadOptions::default())
+                .unwrap()
+        };
+        let events = || number(&state, "SELECT COUNT(*) FROM usage_event");
+        let page = i64::try_from(opencode_follow::PAGE_ROWS).unwrap();
+        let finish = |source: &Follower| {
+            while source.reads_on() {
+                assert!(drain(source).read);
+            }
+        };
 
-    // After a restart the tail starts empty. Rows added meanwhile lie beyond
-    // the mark, until the fast lane has read them.
-    fill(&path, 2, ROWS, 3_000);
-    let restarted = opencode_v2_source::OpenCodeV2Source::at(&path);
-    opencode_v2_source::set_page_limits_for_tests(Some((1_000, 2_000)));
-    now += HOUR;
-    drain_v2(&restarted, &state, now);
-    assert!(restarted.sweep_probe().in_sweep);
-    let stop = AtomicBool::new(false);
-    for _ in 0..4 {
-        restarted.drain_fast(&state, now, &stop).unwrap();
+        let source = open();
+        assert!(!source.reads_on(), "nothing is known yet");
+        drain(&source);
+        assert_eq!(events(), page, "{key}");
+        assert!(source.reads_on());
+
+        let restarted = open();
+        drain(&restarted);
+        assert_eq!(events(), 2 * page, "it goes on where the other one stopped");
+        assert!(restarted.reads_on());
+        finish(&restarted);
+        assert_eq!(events(), ROWS);
+
+        fill(&path, table, ROWS, 3_000);
+        drain(&restarted);
+        assert_eq!(events(), ROWS + page);
+        assert!(restarted.reads_on(), "it stopped before the newest row");
+        finish(&restarted);
+        assert_eq!(events(), ROWS + 3_000);
+
+        let replacement = temp.path().join("replacement.db");
+        fill(&replacement, table, 20_000, ROWS);
+        std::fs::rename(&replacement, &path).unwrap();
+        drain(&restarted);
+        assert!(restarted.reads_on(), "another store starts over");
+
+        // The store disappears in the middle of a first read.
+        std::fs::rename(&path, temp.path().join("moved.db")).unwrap();
+        assert!(drain(&restarted).absent);
+        assert!(!restarted.reads_on());
     }
-    finish(&restarted, now);
-
-    // A tail that stops at its limit knows of rows it has not read.
-    fill(&path, 2, ROWS + 3_000, 3_000);
-    assert!(!drain_v2(&restarted, &state, now).full);
-    assert!(
-        restarted.has_unread_history(),
-        "a tail behind the newest row"
-    );
-    while restarted.has_unread_history() {
-        assert!(!drain_v2(&restarted, &state, now).full);
-    }
-    assert_eq!(
-        number(&state, "SELECT COUNT(*) FROM usage_event"),
-        ROWS + 6_000
-    );
-
-    // Another store at the same path starts over.
-    let replacement = temp.path().join("replacement.db");
-    fill(&replacement, 2, 20_000, ROWS);
-    std::fs::rename(&replacement, &path).unwrap();
-    drain_v2(&restarted, &state, now);
-    assert!(finish(&restarted, now) > 1, "a sweep after a reset");
-    opencode_v2_source::set_page_limits_for_tests(None);
-}
-
-/// A first sweep stores its cursor and floor while it is still reading. The
-/// floor then already sits at the newest row, so without a mark the stored
-/// position can't be taken for a finished sweep.
-#[test]
-fn a_restarted_first_sweep_still_counts_as_unread() {
-    let temp = tempfile::tempdir().unwrap();
-    let state = test_state();
-    let path = temp.path().join("opencode.db");
-    fill(&path, 2, 0, ROWS);
-    let now = FIRST_MS + ROWS * 1_000;
-    let source = opencode_v2_source::OpenCodeV2Source::at(&path);
-    drain_v2(&source, &state, now);
-    drain_v2(&source, &state, now);
-    let stored = |column: &str| {
-        number(
-            &state,
-            &format!("SELECT {column} FROM source_runtime WHERE source_key='opencode-v2'"),
-        )
-    };
-    assert_eq!(stored("open_row_floor"), ROWS);
-    assert_eq!(stored("sweep_mark_rowid IS NULL"), 1);
-
-    let restarted = opencode_v2_source::OpenCodeV2Source::at(&path);
-    drain_v2(&restarted, &state, now);
-    assert!(restarted.has_unread_history());
-}
-
-/// OpenCode 1's hourly pass re-reads what the tail has recorded. That is
-/// routine however large it is, and it keeps the larger page.
-#[test]
-fn opencode_1_reads_small_pages_only_while_history_is_unread() {
-    const HOUR: i64 = 60 * 60 * 1_000;
-    let temp = tempfile::tempdir().unwrap();
-    let state = test_state();
-    let path = temp.path().join("opencode.db");
-    fill(&path, 1, 0, 5_000);
-    let source = opencode_source::OpenCodeSource::at(&path);
-    let stop = AtomicBool::new(false);
-    let drain = |at| source.drain(&state, at, &stop).unwrap();
-    let mut now = FIRST_MS;
-
-    assert_eq!(drain(now).emitted.records, 2_000);
-    assert!(source.has_unread_history());
-    while source.has_unread_history() {
-        drain(now);
-    }
-    assert!(source.full_pass_reached_high_water());
-    assert_eq!(number(&state, "SELECT COUNT(*) FROM usage_event"), 5_000);
-    drain(now);
-
-    // The tail reads the first large page of new rows. While it is behind the
-    // newest row, more unread rows are known.
-    fill(&path, 1, 5_000, 12_000);
-    drain(now);
-    assert_eq!(
-        number(&state, "SELECT COUNT(*) FROM usage_event"),
-        5_000 + i64::from(harness_drain::PAGE_LIMIT)
-    );
-    assert!(source.has_unread_history(), "the tail stopped at its limit");
-    while source.has_unread_history() {
-        drain(now);
-    }
-    assert_eq!(number(&state, "SELECT COUNT(*) FROM usage_event"), 17_000);
-
-    now += HOUR;
-    let routine = drain(now);
-    assert_eq!(
-        routine.emitted.records,
-        u64::from(harness_drain::PAGE_LIMIT)
-    );
-    assert!(routine.consumed_ordinal < routine.high_water_ordinal);
-    assert!(!source.has_unread_history(), "a routine pass");
-
-    // The store disappears in the middle of a first read.
-    let restarted = opencode_source::OpenCodeSource::at(&path);
-    restarted.drain(&state, now, &stop).unwrap();
-    assert!(restarted.has_unread_history());
-    std::fs::rename(&path, temp.path().join("moved.db")).unwrap();
-    assert!(restarted.drain(&state, now, &stop).unwrap().root_absent);
-    assert!(!restarted.has_unread_history());
 }

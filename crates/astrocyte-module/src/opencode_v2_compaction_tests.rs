@@ -8,8 +8,9 @@ mod compactions {
     use astrocyte_core::cache_diagnostics as cache;
     use subc_client_rs::HandlerOutcome;
 
-    const START: i64 = 1_000 * FULL_INTERVAL;
     const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const START: i64 = 1_000 * HOUR;
     /// Input, output, reasoning, cache read and cache write.
     const TOKENS: [i64; 5] = [120, 30, 7, 9_000, 400];
 
@@ -38,7 +39,7 @@ mod compactions {
              CREATE INDEX session_message_time_created_idx ON session_message (time_created);",
         )
         .unwrap();
-        session(&conn, "chat", START - FULL_INTERVAL);
+        session(&conn, "chat", START - HOUR);
         (temp, path, conn)
     }
 
@@ -177,19 +178,19 @@ mod compactions {
 
     const LUNA: Option<(&str, &str)> = Some(("openai", "gpt-6.3-luna"));
 
-    /// The calls the tail waits for, and those only full ticks look up.
-    fn waiting(source: &OpenCodeV2Source) -> [String; 2] {
-        let cache = source.cache.lock().unwrap();
-        [&cache.open, &cache.sleeping].map(|calls| {
-            calls
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(",")
-        })
+    /// How many calls are looked up again, and how many of them still run.
+    fn waiting(source: &OpenCodeV2Source) -> (usize, usize) {
+        let probe = source.follower.probe().unwrap();
+        (probe.open, probe.flights)
     }
 
-    /// A full pass, the tail and a pass below the cursor each read compactions.
+    fn fast(source: &OpenCodeV2Source, state: &SharedState, now: i64) -> Outcome {
+        source
+            .drain_in_lane(state, now, &STOP, DrainMode::Fast)
+            .unwrap()
+    }
+
+    /// Both lanes and a repeated first read each read compactions.
     /// The failed one follows a reply and doesn't take the reply's model.
     #[test]
     fn finished_compactions_are_recorded_once_under_their_own_model() {
@@ -220,7 +221,7 @@ mod compactions {
         );
         let state = test_state();
         let source = OpenCodeV2Source::at(&path);
-        assert_eq!(drain_full_sweep(&source, &state, START + 100).recorded, 3);
+        assert_eq!(read_all(&source, &state, START + 100).recorded, 3);
         write(
             &conn,
             "chat",
@@ -232,7 +233,7 @@ mod compactions {
         let mut unnamed = completed(START + 102);
         unnamed.as_object_mut().unwrap().remove("model");
         write(&conn, "chat", "msg_5", "compaction", START + 103, &unnamed);
-        assert_eq!(poll_replay_tail(&source, &state, START + 104).recorded, 2);
+        assert_eq!(fast(&source, &state, START + 104).recorded, 2);
         let expected = [
             recorded("msg_2", START + 10, LUNA),
             recorded("msg_3", START + 91, None),
@@ -247,49 +248,16 @@ mod compactions {
 
         // Neither a restart nor a reader that lost its position counts one again.
         let ledger = snapshot(&state);
-        // The first one goes on from the saved position and meets only the last
-        // three rows again.
-        for (forget, met) in [(false, 3), (true, 5)] {
+        for (forget, met) in [(false, 0), (true, 5)] {
             if forget {
-                state
-                    .with_conn(|conn| {
-                        conn.execute("DELETE FROM source_runtime", [])
-                            .map_err(|error| error.to_string())
-                    })
-                    .unwrap();
+                forget_position(&state);
             }
-            let again = drain_full_sweep(&OpenCodeV2Source::at(&path), &state, START + 200);
+            let again = read_all(&OpenCodeV2Source::at(&path), &state, START + 200);
             assert_eq!(again.recorded, 0);
             // All by the look-up that spares the ledger a delivery.
             assert_eq!(again.skipped_recorded, met);
         }
         assert_eq!(snapshot(&state), ledger);
-
-        // A row that changed behind the cursor is found from the start.
-        write(
-            &conn,
-            "chat",
-            "msg_6",
-            "compaction",
-            START + 1,
-            &completed(START + 1),
-        );
-        state
-            .with_conn(|conn| {
-                conn.execute(
-                    "UPDATE source_runtime SET open_row_floor=NULL,open_row_floor_id=NULL,
-                         sweep_mark_rowid=NULL,sweep_mark_id=NULL",
-                    [],
-                )
-                .map_err(|error| error.to_string())
-            })
-            .unwrap();
-        let below = drain_full_sweep(&OpenCodeV2Source::at(&path), &state, START + 300);
-        assert_eq!(below.recorded, 1);
-        assert_eq!(
-            compactions(&state).last(),
-            Some(&recorded("msg_6", START + 1, LUNA))
-        );
     }
 
     /// A running compaction has no tokens, and even if a version stored some
@@ -299,11 +267,7 @@ mod compactions {
     fn a_running_compaction_is_recorded_when_it_ends() {
         for (ended, model) in [(completed as fn(i64) -> Value, LUNA), (failed, None)] {
             for partial in [false, true] {
-                for (quiet, restart) in [
-                    (1, false),
-                    (3 * FULL_INTERVAL, false),
-                    (3 * FULL_INTERVAL, true),
-                ] {
+                for (quiet, restart) in [(1, false), (3 * HOUR, false), (3 * HOUR, true)] {
                     let case =
                         format!("{model:?}, partial {partial}, quiet {quiet}, restart {restart}");
                     let (_temp, path, conn) = store();
@@ -322,16 +286,12 @@ mod compactions {
                     write(&conn, "chat", "msg_2", "compaction", START, &data);
                     let state = test_state();
                     let mut source = OpenCodeV2Source::at(&path);
-                    assert_eq!(
-                        drain_full_sweep(&source, &state, START + 1).recorded,
-                        1,
-                        "{case}"
-                    );
-                    assert_eq!(waiting(&source), ["msg_2", ""], "{case}");
+                    assert_eq!(read_all(&source, &state, START + 1).recorded, 1, "{case}");
+                    assert_eq!(waiting(&source), (1, 1), "{case}");
 
                     let mut now = START + quiet;
                     if quiet > QUIET_WINDOW {
-                        // The durable cursor and floor go past it meanwhile.
+                        // The position goes past it meanwhile.
                         write(
                             &conn,
                             "chat",
@@ -340,37 +300,78 @@ mod compactions {
                             now,
                             &reply(now, [1; 5]),
                         );
-                        poll_replay_tail(&source, &state, now);
-                        drain_full_sweep(&source, &state, now + 1);
+                        fast(&source, &state, now);
+                        read_all(&source, &state, now + 1);
                         now += MINUTE;
                         if restart {
                             source = OpenCodeV2Source::at(&path);
-                            drain_full_sweep(&source, &state, now);
+                            read_all(&source, &state, now);
                         }
-                        assert!(!source.drain(&state, now + 1, &STOP).unwrap().full);
-                        assert_eq!(waiting(&source), ["", "msg_2"], "{case}");
+                        source.drain(&state, now + 1, &STOP).unwrap();
+                        assert_eq!(waiting(&source), (1, 0), "{case}");
                     }
-                    poll_replay_tail(&source, &state, now + 2);
+                    fast(&source, &state, now + 2);
                     assert!(events(&state).iter().all(|event| event.detail), "{case}");
 
                     end(&conn, "msg_2", now + 3, &ended(START));
                     let outcome = if quiet > QUIET_WINDOW {
                         source.drain(&state, now + 3, &STOP).unwrap()
                     } else {
-                        poll_replay_tail(&source, &state, now + 3)
+                        fast(&source, &state, now + 3)
                     };
-                    assert!(!outcome.full, "no pass is needed to see it: {case}");
                     assert_eq!(outcome.recorded, 1, "{case}");
                     assert_eq!(
                         events(&state).last(),
                         Some(&recorded("msg_2", START, model)),
                         "{case}"
                     );
-                    assert_eq!(waiting(&source), ["", ""], "{case}");
+                    assert_eq!(waiting(&source), (0, 0), "{case}");
                     assert_eq!(count(&state, "rejected_delivery"), 0, "{case}");
                 }
             }
         }
+    }
+
+    /// The second look counts it like a reply, although no step names its message.
+    #[test]
+    fn a_compaction_that_only_the_second_look_finds_is_reported() {
+        const DAY: i64 = 24 * HOUR;
+        let (_temp, path, conn) = store();
+        write(
+            &conn,
+            "chat",
+            "msg_1",
+            "user",
+            START,
+            &json!({"time": {"created": START}}),
+        );
+        let state = test_state();
+        test_seam::set_page_limits(Some((100, 0)));
+        test_seam::take_faults();
+        let source = OpenCodeV2Source::at(&path);
+        read_all(&source, &state, START);
+        write(
+            &conn,
+            "chat",
+            "msg_2",
+            "user",
+            START,
+            &json!({"time": {"created": START}}),
+        );
+        read_all(&source, &state, START + 1);
+        end(&conn, "msg_2", START + 2, &completed(START));
+        conn.execute(
+            "UPDATE session_message SET type='compaction' WHERE id='msg_2'",
+            [],
+        )
+        .unwrap();
+        for day in 1..=2 {
+            assert!(test_seam::take_faults().is_empty());
+            read_all(&source, &state, START + day * DAY);
+        }
+        test_seam::set_page_limits(None);
+        assert_eq!(events(&state), [recorded("msg_2", START, LUNA)]);
+        assert_eq!(test_seam::take_faults(), [(1, "msg_2".to_owned())]);
     }
 
     /// No provider was asked, so there is nothing to record or to wait for, not
@@ -401,13 +402,13 @@ mod compactions {
         write(&conn, "chat", "msg_4", "compaction", START, &old);
         let state = test_state();
         let source = OpenCodeV2Source::at(&path);
-        assert_eq!(drain_full_sweep(&source, &state, START + 1).recorded, 1);
-        assert_eq!(waiting(&source), ["msg_2", ""]);
+        assert_eq!(read_all(&source, &state, START + 1).recorded, 1);
+        assert_eq!(waiting(&source), (1, 1));
         end(&conn, "msg_2", START + 2, &without_tokens(failed(START)));
-        assert_eq!(poll_replay_tail(&source, &state, START + 3).recorded, 0);
-        assert_eq!(waiting(&source), ["", ""]);
+        assert_eq!(fast(&source, &state, START + 3).recorded, 0);
+        assert_eq!(waiting(&source), (0, 0));
 
-        let now = START + 2 * FULL_INTERVAL;
+        let now = START + 2 * HOUR;
         write(
             &conn,
             "chat",
@@ -416,11 +417,11 @@ mod compactions {
             now,
             &reply(now, [1; 5]),
         );
-        drain_full_sweep(&source, &state, now);
+        read_all(&source, &state, now);
         for tick in 1..=2 {
             let restarted = OpenCodeV2Source::at(&path);
-            drain_full_sweep(&restarted, &state, now + tick);
-            assert_eq!(waiting(&restarted), ["", ""]);
+            read_all(&restarted, &state, now + tick);
+            assert_eq!(waiting(&restarted), (0, 0));
         }
         assert_eq!(events(&state).len(), 2);
         assert_eq!(count(&state, "set_aside_record"), 0);
@@ -436,7 +437,7 @@ mod compactions {
         write(&conn, "chat", "msg_1", "compaction", START, &data);
         let state = test_state();
         let source = OpenCodeV2Source::at(&path);
-        assert_eq!(drain_full_sweep(&source, &state, START + 1).recorded, 0);
+        assert_eq!(read_all(&source, &state, START + 1).recorded, 0);
         assert_eq!(count(&state, "set_aside_record"), 1);
     }
 
@@ -463,7 +464,8 @@ mod compactions {
                 }
                 assert_eq!(outcomes, [(1, 0), (0, 1)], "{order:?}");
                 // A new reader meets the copy again.
-                drain_full_sweep(&OpenCodeV2Source::at(&path), &state, START + FULL_INTERVAL);
+                forget_position(&state);
+                read_all(&OpenCodeV2Source::at(&path), &state, START + HOUR);
                 let events = events(&state);
                 assert_eq!(events.len(), 1, "{order:?}");
                 assert_eq!(events[0].session, order[0]);
@@ -537,7 +539,7 @@ mod compactions {
             write(&conn, "chat", id, kind, START + 2, &data);
         }
         let state = test_state();
-        drain_full_sweep(&OpenCodeV2Source::at(&path), &state, START + 3);
+        read_all(&OpenCodeV2Source::at(&path), &state, START + 3);
         let events = events(&state);
         let named = Some(("openai".into(), "gpt-6.3-luna-fast".into()));
         assert_eq!([&events[0].model, &events[1].model], [&named, &named]);
@@ -633,12 +635,16 @@ mod compactions {
             write(&conn, "chat", "msg_1", "compaction", START, &running(START));
             let state = test_state();
             let source = OpenCodeV2Source::at(&path);
-            drain_full_sweep(&source, &state, START + 1);
+            read_all(&source, &state, START + 1);
             for tick in 2..5 {
-                poll_replay_tail(&source, &state, START + tick);
+                fast(&source, &state, START + tick);
             }
-            assert_eq!(source.sweep_probe().open, 1);
-            poll_replay_tail(&source, &state, START + 5).cost
+            assert_eq!(waiting(&source), (1, 1));
+            conn.execute("UPDATE session_message SET seq=seq WHERE id='msg_1'", [])
+                .unwrap();
+            let read = fast(&source, &state, START + 5);
+            assert!(read.read);
+            read.cost
         };
         assert_eq!(cost(100), cost(5_000));
     }

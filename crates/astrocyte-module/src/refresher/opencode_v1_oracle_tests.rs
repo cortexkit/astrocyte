@@ -1,16 +1,22 @@
-//! Compares two OpenCode 1 readers over one random store after every drain. One
-//! pages through its list of rows, the other searches the table for every
-//! page. Both must record the same calls and stand at the same cursor.
+//! Compares two OpenCode 1 readers over one random store. One follows it from its
+//! saved position, a few rows at a time. The other forgets its position before every
+//! drain and reads every row, so it says what a store holds. Whenever the follower
+//! has read everything, both must have recorded the same calls and evidence.
+//!
+//! The follower may miss only what was deleted before it could read it.
 //!
 //! A failure names the seed. `ASTROCYTE_V1_ORACLE_SEEDS=first..end` replaces
 //! the default range.
 
-use super::*;
-use crate::refresher::harness_drain::HarnessSource;
-use crate::state::test_state;
-use rusqlite::Connection;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 
-const DEFAULT_SEEDS: std::ops::Range<u64> = 0..8;
+use super::super::opencode_follow::test_seam;
+use super::*;
+use crate::state::test_state;
+use rusqlite::{params, Connection};
+
+const DEFAULT_SEEDS: std::ops::Range<u64> = 0..40;
 const T0: i64 = 1_800_000_000_000;
 const MINUTE: i64 = 60_000;
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -40,15 +46,16 @@ impl Rng {
 struct Reader {
     state: SharedState,
     source: OpenCodeSource,
-    scans_every_page: bool,
 }
 
-/// What a reader recorded, and where its durable cursor stands.
-type Ledger = (
-    Vec<(String, String, i64, i64)>,
-    Vec<String>,
-    Option<(Option<String>, Option<i64>)>,
-);
+/// The calls and the evidence that a reader recorded.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Ledger {
+    /// Each call with its token counts. Which copy of a forked call is recorded
+    /// depends on which was read first, so all copies go by the original's ID.
+    calls: BTreeSet<(String, String, i64, i64)>,
+    evidence: BTreeSet<String>,
+}
 
 struct World {
     seed: u64,
@@ -57,11 +64,27 @@ struct World {
     ids: u32,
     path: PathBuf,
     store: Connection,
-    interval_ms: i64,
-    listing: Reader,
+    following: Reader,
     scanning: Reader,
     history: Vec<String>,
-    list_pages: usize,
+    /// Rows deleted before the follower had read them.
+    missed: BTreeSet<String>,
+    /// Calls that ended after more than a week.
+    given_up: BTreeSet<String>,
+    /// Calls that ran for more than a day, which are only looked up every hour, and
+    /// until when they can be missing.
+    late: BTreeMap<String, i64>,
+    /// The calls that ended while the follower watched.
+    finished: BTreeSet<String>,
+    /// Calls whose tokens were rewritten after they had ended, or that ended twice.
+    /// The two readers can have read different ones.
+    rewritten: BTreeSet<String>,
+    /// The program ends after every drain, always without saving its position.
+    restarts_always: bool,
+    /// An older copy of the store.
+    backup: Option<PathBuf>,
+    /// Draws the events of `change_file`, so that they don't change the rest.
+    file_rng: Rng,
     _temp: tempfile::TempDir,
 }
 
@@ -78,25 +101,30 @@ impl World {
                  CREATE TABLE session (id TEXT PRIMARY KEY, time_created INTEGER);"
             ))
             .unwrap();
-        let interval_ms = if rng.one_in(2) { 0 } else { 60 * MINUTE };
-        let reader = |scans_every_page| Reader {
+        // This draw once chose how often the store was read.
+        let _ = rng.one_in(2);
+        let reader = || Reader {
             state: test_state(),
-            source: Self::source(&path, interval_ms, scans_every_page),
-            scans_every_page,
+            source: OpenCodeSource::at(&path),
         };
-        let (listing, scanning) = (reader(false), reader(true));
         let mut world = Self {
             seed,
             rng,
             now: T0 - 40 * 24 * 60 * MINUTE,
             ids: 0,
+            following: reader(),
+            scanning: reader(),
             path,
             store,
-            interval_ms,
-            listing,
-            scanning,
             history: Vec::new(),
-            list_pages: 0,
+            missed: BTreeSet::new(),
+            given_up: BTreeSet::new(),
+            late: BTreeMap::new(),
+            finished: BTreeSet::new(),
+            rewritten: BTreeSet::new(),
+            restarts_always: seed % 5 == 4,
+            backup: None,
+            file_rng: Rng(!seed),
             _temp: temp,
         };
         for _ in 0..8 + world.rng.below(12) {
@@ -104,34 +132,7 @@ impl World {
             world.now += world.rng.below(60) * MINUTE;
         }
         world.now = T0;
-        world.stamp_store();
         world
-    }
-
-    fn source(path: &Path, interval_ms: i64, scans_every_page: bool) -> OpenCodeSource {
-        OpenCodeSource {
-            scans_every_page,
-            ..OpenCodeSource::with_cadence(
-                OpenCodeRoot::Path(path.to_path_buf()),
-                OpenCodeCadence {
-                    full_pass_interval_ms: interval_ms,
-                    seed_rows: 5,
-                    ..PRODUCTION_CADENCE
-                },
-            )
-        }
-    }
-
-    /// Give the store's file the test clock's time, as a real write would. A
-    /// restart decides from it whether the store must be read.
-    fn stamp_store(&self) {
-        let now = std::time::Duration::from_millis(u64::try_from(self.now).unwrap());
-        std::fs::File::options()
-            .write(true)
-            .open(&self.path)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + now))
-            .unwrap();
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -233,6 +234,7 @@ impl World {
 
     fn delete_session(&mut self, session: &str) {
         self.note(format!("delete {session}"));
+        self.miss_unread(&format!("session_id='{session}'"));
         self.store
             .execute(
                 "DELETE FROM message WHERE session_id=?1 AND id NOT LIKE 'badtime%'",
@@ -258,6 +260,27 @@ impl World {
                     return;
                 };
                 self.note(format!("finish {id}"));
+                self.missed.remove(&id);
+                if !self.finished.insert(id.clone()) {
+                    // A restored backup had let it run again.
+                    self.rewritten.insert(id.clone());
+                }
+                let began: i64 = self
+                    .store
+                    .query_row(
+                        "SELECT time_updated FROM message WHERE id=?1",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let hour = 60 * MINUTE;
+                if self.now - began >= 6 * 24 * hour {
+                    // Nobody waits for a call for longer than a week. If it ends
+                    // after all, only a second look can find it.
+                    self.given_up.insert(id.clone());
+                } else if self.now - began >= 23 * hour {
+                    self.late.insert(id.clone(), self.now + hour);
+                }
                 let data = self.payload(at, true);
                 self.store
                     .execute(
@@ -272,6 +295,9 @@ impl World {
                 };
                 let rewritten = self.rng.one_in(3);
                 self.note(format!("touch {id}, tokens rewritten: {rewritten}"));
+                if rewritten {
+                    self.rewritten.insert(original(&id));
+                }
                 self.store
                     .execute(
                         "UPDATE message SET time_updated=?2,data=CASE WHEN ?3
@@ -283,6 +309,7 @@ impl World {
             9 => {
                 if let Some((id, _)) = self.pick("1") {
                     self.note(format!("delete {id}"));
+                    self.miss_unread(&format!("id='{id}'"));
                     self.store
                         .execute("DELETE FROM message WHERE id=?1", [id])
                         .unwrap();
@@ -343,70 +370,223 @@ impl World {
             .unwrap();
     }
 
-    fn restart(&mut self) {
-        self.note("restart");
-        for reader in [&mut self.listing, &mut self.scanning] {
-            reader.source = Self::source(&self.path, self.interval_ms, reader.scans_every_page);
+    /// Note the rows that `condition` names and that the follower has not recorded.
+    fn miss_unread(&mut self, condition: &str) {
+        let recorded = ledger(&self.following.state);
+        let ids: Vec<String> = self
+            .store
+            .prepare(&format!("SELECT id FROM message WHERE {condition}"))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for id in ids {
+            let original = original(&id);
+            if !recorded.calls.iter().any(|(call, ..)| *call == original) {
+                self.missed.insert(original);
+            }
+            if !recorded.evidence.contains(&id) {
+                self.missed.insert(id);
+            }
         }
     }
 
-    /// One full drain of each reader. Sometimes the durable cursor then stays
-    /// where it was, as it does while a call waits for its billing record.
-    fn drain(&mut self, limit: usize) -> bool {
-        let held = self.rng.one_in(8);
-        self.note(format!("drain {limit}, cursor held: {held}"));
-        let mut backlog = false;
-        for listing in [true, false] {
-            let reader = if listing {
-                &self.listing
-            } else {
-                &self.scanning
-            };
-            let before = ledger(&reader.state).2;
-            let outcome = reader
-                .source
-                .drain_with_limit(&reader.state, self.now, limit, &STOP)
-                .unwrap_or_else(|error| self.fail(&error.to_string()));
-            backlog = outcome.consumed_ordinal < outcome.high_water_ordinal;
-            if listing
-                && outcome.pass == Some(OpenCodePass::Full)
-                && outcome.cost.fullscan_steps == 0
-            {
-                self.list_pages += 1;
+    /// Put another file in the store's place: a copy of it, or an older copy of it,
+    /// into the same file or as a new one. Or give its rows the opposite order.
+    fn change_file(&mut self) {
+        // The follower's open connection can still read a file that is replaced here.
+        self.scan();
+        let folder = self.path.parent().unwrap().to_path_buf();
+        let copy_to = |store: &Connection, name: &str| {
+            let copy = folder.join(name);
+            let _ = std::fs::remove_file(&copy);
+            store
+                .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+                .unwrap();
+            copy
+        };
+        match self.file_rng.below(5) {
+            0 => {
+                self.note("back the store up");
+                self.backup = Some(copy_to(&self.store, "backup.db"));
             }
-            if held {
-                let (lineage, ordinal) = before.unwrap_or_default();
-                reader
-                    .state
-                    .with_conn(|conn| {
-                        conn.execute(
-                            "UPDATE source_runtime SET lineage=?1,consumed_ordinal=?2,
-                             high_water_ordinal=?2 WHERE source_key='opencode'",
-                            params![lineage, ordinal],
-                        )
-                        .map_err(|error| error.to_string())
-                    })
+            1 => {
+                self.note("copy the store to a new file");
+                let copy = copy_to(&self.store, "copy.db");
+                self.replace_file(&copy);
+            }
+            kind @ (2 | 3) => {
+                let Some(backup) = self.backup.clone() else {
+                    return;
+                };
+                self.note(format!(
+                    "restore the backup, into a new file: {}",
+                    kind == 3
+                ));
+                // What came after the backup is deleted, and a call that has ended
+                // since runs again.
+                let gone_before = self.missed.clone();
+                self.miss_unread("1");
+                let copy = folder.join("restored.db");
+                std::fs::copy(&backup, &copy).unwrap();
+                if kind == 3 {
+                    self.replace_file(&copy);
+                } else {
+                    let source = Connection::open(&copy).unwrap();
+                    rusqlite::backup::Backup::new(&source, &mut self.store)
+                        .unwrap()
+                        .run_to_completion(100, std::time::Duration::ZERO, None)
+                        .unwrap();
+                }
+                // A row that comes back below the position and wasn't there when the
+                // rows around it were read is not read either: nothing shows it.
+                let missed = std::mem::take(&mut self.missed);
+                self.missed = missed
+                    .into_iter()
+                    .filter(|id| gone_before.contains(id) || !self.is_final(id))
+                    .collect();
+            }
+            _ => {
+                self.note("turn the order of the rows around");
+                self.store
+                    .execute_batch(&format!(
+                        "BEGIN; CREATE TABLE turned {TABLE};
+                         INSERT INTO turned SELECT * FROM message ORDER BY rowid DESC;
+                         DROP TABLE message; ALTER TABLE turned RENAME TO message; COMMIT;"
+                    ))
                     .unwrap();
             }
         }
-        self.compare(false);
-        backlog || held
+    }
+
+    /// Whether the store has the row, and in the state in which it is recorded.
+    fn is_final(&self, id: &str) -> bool {
+        self.store
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM message WHERE id=?1
+                   AND CASE WHEN json_valid(data) THEN json_extract(data,'$.finish') IS NOT NULL
+                       ELSE 1 END)",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn replace_file(&mut self, file: &std::path::Path) {
+        // Windows doesn't replace an open file.
+        self.store = Connection::open_in_memory().unwrap();
+        std::fs::rename(file, &self.path).unwrap();
+        self.store = Connection::open(&self.path).unwrap();
+        self.store.execute_batch("PRAGMA synchronous=OFF").unwrap();
+    }
+
+    fn restart(&mut self, saves: bool) {
+        self.note(format!("restart, position saved: {saves}"));
+        if saves {
+            let reader = &self.following;
+            reader.source.follower.save_position(&reader.state).unwrap();
+        }
+        self.following.source = OpenCodeSource::at(&self.path);
+    }
+
+    /// Read every row again with the other reader.
+    fn scan(&mut self) {
+        self.scanning
+            .state
+            .with_conn(|conn| {
+                conn.execute("DELETE FROM opencode_position", [])
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        self.scanning.source = OpenCodeSource::at(&self.path);
+        let read = self
+            .scanning
+            .source
+            .drain(&self.scanning.state, self.now, &STOP);
+        if let Err(error) = read {
+            self.fail(&error.to_string());
+        }
+        assert!(!self.scanning.source.has_unread_history());
+    }
+
+    /// One full drain of the follower. Returns whether it goes on reading.
+    fn drain(&mut self, limit: usize) -> bool {
+        // The other reader comes first. A row that is gone when the follower reads
+        // is gone for both.
+        self.scan();
+        self.note(format!("drain {limit}"));
+        test_seam::set_page_limits(Some((limit, 8)));
+        let reader = &self.following;
+        let read = reader.source.drain(&reader.state, self.now, &STOP);
+        test_seam::set_page_limits(None);
+        if let Err(error) = read {
+            self.fail(&error.to_string());
+        }
+        let goes_on = self.following.source.has_unread_history();
+        self.compare(!goes_on);
+        for (calls, first) in test_seam::take_faults() {
+            // A copied call with other tokens isn't a copy any more. And a row that was
+            // deleted unread can come back below the position.
+            if self.given_up.contains(&first)
+                || self.rewritten.contains(&original(&first))
+                || self.missed.contains(&original(&first))
+            {
+                continue;
+            }
+            self.fail(&format!(
+                "only the second look found {calls} calls, first {first}"
+            ));
+        }
+        goes_on
     }
 
     fn compare(&self, settled: bool) {
-        let [listing, scanning] = [&self.listing, &self.scanning].map(|reader| {
-            let (calls, mut evidence, cursor) = ledger(&reader.state);
-            if !settled {
-                // Only ordinary pages collect rows without a usable time.
-                evidence.retain(|locator| !locator.contains("badtime"));
+        let [mut following, mut scanning] =
+            [&self.following, &self.scanning].map(|reader| ledger(&reader.state));
+        for ledger in [&mut following, &mut scanning] {
+            for id in &self.rewritten {
+                let of_call: Vec<_> = ledger
+                    .calls
+                    .iter()
+                    .filter(|(call, ..)| call == id)
+                    .cloned()
+                    .collect();
+                for (call, role, at, tokens) in of_call {
+                    ledger
+                        .calls
+                        .remove(&(call.clone(), role.clone(), at, tokens));
+                    ledger.calls.insert((call, role, 0, 0));
+                }
             }
-            (calls, evidence, cursor)
-        });
-        if listing != scanning {
-            self.fail(&format!("list: {listing:?}\nscan: {scanning:?}"));
         }
-        if self.listing.source.has_unread_history() != self.scanning.source.has_unread_history() {
-            self.fail("only one reader knows of unread history");
+        if let Some(call) = following.calls.difference(&scanning.calls).next() {
+            let known: Vec<_> = scanning
+                .calls
+                .iter()
+                .filter(|(id, ..)| *id == call.0)
+                .collect();
+            self.fail(&format!("the store never had {call:?}, but {known:?}"));
+        }
+        if let Some(record) = following.evidence.difference(&scanning.evidence).next() {
+            self.fail(&format!("the store never had {record}"));
+        }
+        if !settled {
+            return;
+        }
+        let missing = scanning
+            .calls
+            .difference(&following.calls)
+            .map(|(call, ..)| call)
+            .chain(scanning.evidence.difference(&following.evidence))
+            .find(|id| {
+                !self.missed.contains(*id)
+                    && !self.given_up.contains(*id)
+                    && self.late.get(*id).is_none_or(|until| *until < self.now)
+            });
+        if let Some(id) = missing {
+            let probe = self.following.source.follower.probe();
+            self.fail(&format!("{id} was not read; {probe:?}"));
         }
     }
 
@@ -414,84 +594,95 @@ impl World {
         panic!("seed {}: {reason}\n{}", self.seed, self.history.join("\n"));
     }
 
-    fn run(mut self) -> usize {
+    fn run(mut self) {
         for _ in 0..30 {
             self.now += match self.rng.below(12) {
                 0 => 90 * MINUTE,
                 1 | 2 => 2 * MINUTE,
                 _ => self.rng.below(5_000),
             };
-            let changes = self.rng.below(3);
-            for _ in 0..changes {
+            if self.file_rng.one_in(8) {
+                // Days pass, so the second look falls among the other events.
+                self.now += 13 * 60 * MINUTE;
+            }
+            for _ in 0..self.rng.below(3) {
                 self.mutate();
             }
-            if changes > 0 {
-                self.stamp_store();
+            if self.file_rng.one_in(4) {
+                self.change_file();
             }
             if self.rng.one_in(3) {
                 self.note("fast lane");
-                for reader in [&self.listing, &self.scanning] {
-                    reader
-                        .source
-                        .drain_fast(&reader.state, self.now, &STOP)
-                        .unwrap();
-                }
+                self.scan();
+                let reader = &self.following;
+                reader
+                    .source
+                    .drain_fast(&reader.state, self.now, &STOP)
+                    .unwrap();
+                self.compare(false);
             }
             let limit = 3 + usize::try_from(self.rng.below(12)).unwrap();
-            self.drain(limit);
-            if self.rng.one_in(12) {
-                self.restart();
+            for _ in 0..self.file_rng.below(6) {
+                if !self.drain(limit) {
+                    break;
+                }
+            }
+            if self.restarts_always {
+                self.restart(false);
+            } else if self.rng.one_in(12) {
+                let saves = self.file_rng.one_in(2);
+                self.restart(saves);
             }
         }
-        self.now += 90 * MINUTE;
-        for _ in 0..1_000 {
-            if !self.drain(12) {
-                self.compare(true);
-                assert!(self.listing.source.cache.lock().unwrap().row_list.is_none());
-                return self.list_pages;
+        for _ in 0..3 {
+            self.now += 25 * 60 * MINUTE;
+            let mut pages = 0;
+            while self.drain(12) {
+                pages += 1;
+                if pages > 1_000 {
+                    self.fail("the store was never read to its end");
+                }
             }
         }
-        self.fail("the pass never finished");
     }
 }
 
+/// The ID of the call that `id` is a copy of, or `id` itself.
+fn original(id: &str) -> String {
+    id.split("-in-").next().unwrap_or(id).to_owned()
+}
+
 fn ledger(state: &SharedState) -> Ledger {
-    fn rows<T>(
-        conn: &Connection,
-        sql: &str,
-        map: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-    ) -> Result<Vec<T>, String> {
-        conn.prepare(sql)
-            .and_then(|mut statement| statement.query_map([], map)?.collect())
-            .map_err(|error| error.to_string())
-    }
     state
         .with_conn(|conn| {
-            Ok((
-                rows(
-                    conn,
-                    "SELECT e.producer_ref,m.role,e.occurred_at_ms,m.quantity_units
-                     FROM usage_event e JOIN measurement m USING(event_key) ORDER BY 1,2",
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )?,
-                rows(
-                    conn,
-                    "SELECT locator FROM set_aside_record ORDER BY 1",
-                    |row| row.get(0),
-                )?,
-                rows(
-                    conn,
-                    "SELECT lineage,consumed_ordinal FROM source_runtime WHERE source_key='opencode'",
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?
-                .pop(),
-            ))
+            let read = || -> rusqlite::Result<Ledger> {
+                Ok(Ledger {
+                    calls: conn
+                        .prepare_cached(
+                            "SELECT e.producer_ref,m.role,e.occurred_at_ms,m.quantity_units
+                             FROM usage_event e JOIN measurement m USING(event_key)",
+                        )?
+                        .query_map([], |row| {
+                            let id: String = row.get(0)?;
+                            Ok((original(&id), row.get(1)?, row.get(2)?, row.get(3)?))
+                        })?
+                        .collect::<rusqlite::Result<_>>()?,
+                    evidence: conn
+                        .prepare_cached("SELECT locator FROM set_aside_record")?
+                        .query_map([], |row| {
+                            let locator: String = row.get(0)?;
+                            Ok(locator.rsplit(':').next().unwrap().to_owned())
+                        })?
+                        .collect::<rusqlite::Result<_>>()?,
+                })
+            };
+            read().map_err(|error| error.to_string())
         })
         .unwrap()
 }
 
 #[test]
-fn v1_oracle_list_and_table_scans_record_the_same_calls() {
+fn v1_oracle_the_follower_records_what_the_store_holds() {
     let seeds = std::env::var("ASTROCYTE_V1_ORACLE_SEEDS")
         .ok()
         .and_then(|range| {
@@ -499,8 +690,18 @@ fn v1_oracle_list_and_table_scans_record_the_same_calls() {
             Some(first.parse().ok()?..end.parse().ok()?)
         })
         .unwrap_or(DEFAULT_SEEDS);
-    let count = usize::try_from(seeds.end - seeds.start).unwrap();
-    let list_pages: usize = seeds.map(|seed| World::new(seed).run()).sum();
-    eprintln!("OpenCode 1 oracle: {count} seeds passed, {list_pages} pages came from a list");
-    assert!(list_pages > count, "too few pages came from a list");
+    let count = seeds.end - seeds.start;
+    let next = std::sync::atomic::AtomicU64::new(seeds.start);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= seeds.end {
+                    break;
+                }
+                World::new(seed).run();
+            });
+        }
+    });
+    eprintln!("OpenCode 1 oracle: {count} seeds passed");
 }

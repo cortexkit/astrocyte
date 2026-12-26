@@ -859,6 +859,7 @@ mod tests {
     include!("store/v106_tests.rs");
     include!("store/v107_tests.rs");
     include!("store/v110_tests.rs");
+    include!("store/v111_tests.rs");
 
     #[test]
     fn vm_counter_measures_transaction_before_connection_closes() {

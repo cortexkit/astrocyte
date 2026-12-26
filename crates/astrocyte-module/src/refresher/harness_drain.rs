@@ -366,8 +366,8 @@ pub(crate) trait HarnessSource: Send + Sync {
     /// Whether the refresher should also drain this source between full ticks,
     /// because it knows of recorded history it has not read once. Routine
     /// re-checks of history that was already read don't count, with one
-    /// exception: a full pass of OpenCode 2 counts until it ends, since its
-    /// pages are short and the multiplier's day waits for the last one.
+    /// exception: the second look at an OpenCode store counts until it ends,
+    /// since its pages are short and a watermark can wait for the last one.
     fn has_unread_history(&self) -> bool {
         false
     }
@@ -421,6 +421,12 @@ pub(crate) trait HarnessSource: Send + Sync {
             health_reason,
             more: false,
         })
+    }
+
+    /// Save what the source keeps in memory about how far it has read, before the
+    /// refresher ends.
+    fn save_position(&self, _state: &SharedState) -> Result<(), String> {
+        Ok(())
     }
 
     /// Read only cheap tails. Sources without an incremental path stay on full ticks.

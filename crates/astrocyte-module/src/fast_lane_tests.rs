@@ -428,7 +428,7 @@ fn absent_v2_marker_keeps_fast_cycles_query_free_until_a_full_tick() {
 }
 
 #[test]
-fn v2_fast_lane_never_runs_an_overdue_full_pass() {
+fn v2_fast_lane_leaves_the_source_row_alone() {
     let mut corpus = Corpus::new();
     corpus.files.opencode = None;
     corpus.files.pi = None;
@@ -621,7 +621,17 @@ fn new_opencode_row_reuses_prepared_statements() {
     let state = test_state();
     corpus.full(&state, NOW);
     run_fast_lane(&state, &corpus.producers, &corpus.files, NOW, &corpus.stop);
+    // The first read of a store has no place to check, so the second one prepares
+    // that statement.
     corpus.append_opencode(2);
+    run_fast_lane(
+        &state,
+        &corpus.producers,
+        &corpus.files,
+        NOW + 1000,
+        &corpus.stop,
+    );
+    corpus.append_opencode(3);
     read_io::reset_counts();
     run_fast_lane(
         &state,
@@ -633,8 +643,8 @@ fn new_opencode_row_reuses_prepared_statements() {
     let counts = read_io::counts();
     assert_eq!(counts.connection_opens, 0, "{counts:?}");
     assert_eq!(counts.statement_prepares, 0, "{counts:?}");
-    assert_eq!(rows(&state, "usage_event").len(), 3);
-    assert_eq!(rows(&state, "step_detail").len(), 3);
+    assert_eq!(rows(&state, "usage_event").len(), 4);
+    assert_eq!(rows(&state, "step_detail").len(), 4);
     for connection in [&corpus.opencode, &corpus.broca] {
         let (busy, _, _): (i64, i64, i64) = connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -950,7 +960,7 @@ fn fast_lane_never_runs_due_full_passes_or_full_only_sources() {
         .harnesses
         .push(Arc::new(FullOnly(full_only.clone())));
     corpus.append_opencode(2);
-    // A full OpenCode pass is overdue, but only a normal tick may move its durable cursor.
+    // Only a full tick may say when the source was read.
     run_fast_lane(
         &state,
         &[],

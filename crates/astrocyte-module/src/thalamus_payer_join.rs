@@ -250,6 +250,12 @@ impl WaitQueue {
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }
+    /// The harness's own IDs of the messages whose calls wait.
+    pub(crate) fn message_ids(&self) -> impl Iterator<Item = &str> {
+        self.waiting
+            .values()
+            .filter_map(|call| call.request.step_detail.message_id.as_deref())
+    }
     pub(crate) fn len(&self) -> usize {
         self.waiting.len()
     }

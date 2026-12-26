@@ -1,12 +1,13 @@
 use super::ThalamusPayerSource;
 use crate::ops::{budget_verdict_for_module_with_clock, dispatch_with_clock, OP_LIMITS_STATUS};
 use crate::refresher::{
-    harness_drain::HarnessSource,
-    opencode_source::{CursorHome, OpenCodeSource},
+    harness_drain::{DrainMode, HarnessSource},
+    opencode_follow::{Follower, Outcome, ReadOptions, StoreHome},
     opencode_thalamus_source,
 };
 use crate::state::{test_state, SharedState};
 use crate::test_support::thalamus_payer::{insert_recorded_row, open_store};
+use astrocyte_readers::sessions::opencode_rows::Layout;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -144,7 +145,7 @@ fn rowless(row: &mut Value) {
     row["usage_json"] = json!(r#"{"usage":{"input_tokens":1000000}}"#);
 }
 
-fn transcript(home: &Path) -> (Connection, OpenCodeSource) {
+fn transcript(home: &Path) -> (Connection, Follower) {
     let path = home.join("opencode.db");
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
@@ -164,12 +165,17 @@ fn transcript(home: &Path) -> (Connection, OpenCodeSource) {
         params![AT, data.to_string()],
     )
     .unwrap();
-    let cursor = CursorHome::Declared {
+    let home = StoreHome::Declared {
         source_key: opencode_thalamus_source::SOURCE_KEY,
         store: path.to_str().unwrap().into(),
-        layout: "opencode-1",
     };
-    (db, OpenCodeSource::declared(path, cursor))
+    (db, Follower::new(Layout::V1, Ok(path), home))
+}
+
+fn read(transcript: &Follower, state: &SharedState, at: i64) -> Outcome {
+    transcript
+        .drain(state, at, &STOP, DrainMode::Full, &ReadOptions::default())
+        .unwrap()
 }
 
 pub(super) fn place_hold(state: &SharedState) {
@@ -317,23 +323,14 @@ fn thalamus_payer_schema_two_held_transcript_call_settles_reservation() {
     place_hold(&state);
     insert_schema_two_row(&store, &held_row());
     source.drain_for_health(&state, AT, &STOP).unwrap();
-    assert_eq!(
-        transcript.drain(&state, AT, &STOP).unwrap().rows_recorded,
-        1
-    );
+    assert_eq!(read(&transcript, &state, AT).recorded, 1);
     let first = assert_call_priced_under_hold(&state, "opencode");
 
-    // Moving the row past the cursor makes OpenCode deliver the same call again.
+    // A look over the whole store meets the same call again.
     db.execute("UPDATE message SET time_updated=?1", [AT + 1])
         .unwrap();
-    transcript.require_full_pass();
-    assert_eq!(
-        transcript
-            .drain(&state, AT + 1, &STOP)
-            .unwrap()
-            .exact_redeliveries,
-        1
-    );
+    transcript.want_whole_look();
+    assert_eq!(read(&transcript, &state, AT + 1).skipped_recorded, 1);
     assert_eq!(recorded_call(&state), first);
     assert_status(&state, AT + 1, PRICE, 0);
 }
@@ -371,10 +368,7 @@ fn transcript_with_sibling(admission: Option<&str>) -> RecordedCall {
     insert_schema_two_row(&store, &sibling);
     insert_schema_two_row(&store, &held_row());
     source.drain_for_health(&state, AT, &STOP).unwrap();
-    assert_eq!(
-        transcript.drain(&state, AT, &STOP).unwrap().rows_recorded,
-        1
-    );
+    assert_eq!(read(&transcript, &state, AT).recorded, 1);
     recorded_call(&state)
 }
 

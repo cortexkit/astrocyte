@@ -23,7 +23,7 @@ use astrocyte_core::opencode_provider;
 use astrocyte_readers::sessions::opencode::{OpenCodeSessionTimes, OpenCodeSessionsCreated};
 use rusqlite::{params, OptionalExtension, Transaction};
 
-use super::opencode_source::CursorHome;
+use super::opencode_follow::StoreHome;
 use super::thalamus_payer_join::WaitingCall;
 
 /// Calls of the same producer, provider and model that started at the same
@@ -256,7 +256,7 @@ pub(crate) struct PageStore<'a> {
 
 impl<'a> OpenCodeCopies<'a> {
     pub(crate) fn new(
-        home: &CursorHome,
+        home: &StoreHome,
         store: Option<PageStore<'a>>,
         calls: &'a [WaitingCall],
     ) -> Self {
