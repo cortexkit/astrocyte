@@ -344,6 +344,16 @@ fn a_forked_kimi_code_session_counts_each_call_once() {
 
 #[test]
 fn kimi_code_calls_with_different_counts_are_both_counted() {
+    let home = Home::new();
+    let state = test_state();
+    home.agent("ses-1", "main", &[step(AT, [1, 2, 3, 4])]);
+    home.agent("ses-2", "main", &[step(AT, [1, 2, 3, 5])]);
+    let outcome = drain(&home.source(), &state, LATER);
+    assert_eq!((outcome.rows_recorded, outcome.copies_skipped), (2, 0));
+}
+
+#[test]
+fn kimi_code_checks_every_counter_against_an_earlier_copy() {
     let counts = [1, 2, 3, 4];
     for (index, role) in ["input", "cache_read", "cache_write", "output"]
         .into_iter()
