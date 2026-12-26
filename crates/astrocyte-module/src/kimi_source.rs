@@ -25,8 +25,11 @@ use std::sync::atomic::AtomicBool;
 
 use std::sync::Mutex;
 
+use astrocyte_core::app_rules::TranscriptApp;
+#[cfg(test)]
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::EventRecordRequest;
+use astrocyte_core::transcript_call::TranscriptCall;
 use astrocyte_readers::sessions::kimi::{
     try_parse_kimi_wire_resumable, KimiCall, KimiParseCounts, KimiResumePoint,
 };
@@ -369,8 +372,7 @@ fn map_line(line: KimiLine) -> Result<EventRecordRequest, String> {
     }
 }
 
-/// A Kimi Code call. Its reference is unique only within the session, which is
-/// therefore its lineage.
+/// A Kimi Code call.
 fn map_code_call(reference: String, call: KimiCodeCall) -> Result<EventRecordRequest, String> {
     let usage = call.usage;
     let mut measurements = vec![
@@ -393,35 +395,17 @@ fn map_code_call(reference: String, call: KimiCodeCall) -> Result<EventRecordReq
         .filter(|_| usage.estimated)
         .map(|measurement| (measurement.role.clone(), measurement.unit.clone()))
         .collect();
-    Ok(EventRecordRequest {
-        producer: KIMI_SOURCE_KEY.to_string(),
-        producer_lineage: Some(call.session_id.clone()),
+    Ok(TranscriptCall {
+        app: TranscriptApp::Kimi,
         producer_ref: reference,
-        prior_event_ref: None,
-        harness: None,
         project_root: call.project_root,
         session: Some(call.session_id),
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
         work_class: None,
         occurred_at_ms: Some(call.occurred_at_ms),
-        emitted_at_ms: None,
         terminal_status: None,
-        attempt_ordinal: None,
         vendor_request_id: None,
         provider: call.provider,
         model: call.model,
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        // The line names a login at most, not whether a plan or a key paid.
-        charge_basis: ChargeBasis::Unknown,
         measurements,
         step_detail: astrocyte_core::ingest::StepDetail {
             // The line has no message id. The reader's copy check therefore compares
@@ -430,7 +414,8 @@ fn map_code_call(reference: String, call: KimiCodeCall) -> Result<EventRecordReq
             estimated_measurements,
             ..Default::default()
         },
-    })
+    }
+    .into())
 }
 
 fn map_call(call: KimiCall) -> Result<EventRecordRequest, String> {
@@ -459,50 +444,28 @@ fn map_call(call: KimiCall) -> Result<EventRecordRequest, String> {
         usage.output,
     )?);
 
-    Ok(EventRecordRequest {
-        producer: KIMI_SOURCE_KEY.to_string(),
-        // The session directory's id. `message_id` is an OpenAI-style
-        // completion id, unique per response on its own; the lineage keeps
-        // a copy of a session under another group directory on the same
-        // identity only if it is the same session. A fork copies the lines into
-        // a new session directory; the reader's message-id check skips those.
-        producer_lineage: Some(call.session_id.clone()),
+    Ok(TranscriptCall {
+        app: TranscriptApp::Kimi,
         producer_ref: call.message_id.clone(),
-        prior_event_ref: None,
-        harness: None,
         // A wire record carries no working directory.
         project_root: None,
         session: Some(call.session_id),
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
         work_class: None,
         occurred_at_ms: call.occurred_at_ms,
-        emitted_at_ms: None,
         terminal_status: None,
-        attempt_ordinal: None,
         vendor_request_id: None,
         // A wire record names neither. The configured default model in
         // `~/.kimi/config.toml` is a current setting, not a statement about
         // a past response, so it is not read.
         provider: None,
         model: None,
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        // No wire record says how Kimi CLI authenticated.
-        charge_basis: ChargeBasis::Unknown,
         measurements,
         step_detail: astrocyte_core::ingest::StepDetail {
             message_id: Some(call.message_id),
             ..Default::default()
         },
-    })
+    }
+    .into())
 }
 
 #[cfg(test)]

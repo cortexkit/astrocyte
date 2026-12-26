@@ -132,8 +132,52 @@ macro_rules! payer_name_literal {
     };
 }
 
+macro_rules! transcript_lineage {
+    (None, $session:ident) => {
+        None
+    };
+    (Session, $session:ident) => {
+        $session.map(str::to_owned)
+    };
+}
+
 macro_rules! define_apps {
-    ($d:tt; $(
+    ($d:tt; transcripts: $(
+        $transcript:ident {
+            producer: $producer:literal,
+            saved_alias: $alias:tt,
+            lineage: $lineage:ident,
+            $($rules:tt)*
+        }
+    )+; other_apps: $($other:tt)+) => {
+        define_apps! { @all $d; $(
+            $transcript {
+                producer: $producer,
+                saved_alias: $alias,
+                lineage: $lineage,
+                $($rules)*
+            }
+        )+ $($other)+ }
+
+        /// Apps whose calls come from a transcript mapper.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum TranscriptApp { $($transcript),+ }
+
+        impl TranscriptApp {
+            pub(crate) const fn producer(self) -> &'static str {
+                match self {
+                    $(Self::$transcript => App::$transcript.rules().producer),+
+                }
+            }
+
+            pub(crate) fn producer_lineage(self, session: Option<&str>) -> Option<String> {
+                match self {
+                    $(Self::$transcript => transcript_lineage!($lineage, session)),+
+                }
+            }
+        }
+    };
+    (@all $d:tt; $(
         $app:ident {
             producer: $producer:literal,
             saved_alias: $alias:tt,
@@ -187,9 +231,11 @@ macro_rules! define_apps {
 
 define_apps! {
     $;
+    transcripts:
     ClaudeCode {
         producer: "claude-code",
         saved_alias: none,
+        // Request IDs identify the call across files without a session qualifier.
         lineage: None,
         unmanaged: true,
         chat: Some(ChatReference::Thalamus("claude-code")),
@@ -200,6 +246,7 @@ define_apps! {
     Codex {
         producer: "codex",
         saved_alias: none,
+        // A resumed rollout and its subagent forks carry the conversation ID.
         lineage: Session,
         unmanaged: true,
         chat: None,
@@ -210,6 +257,7 @@ define_apps! {
     OpenCode {
         producer: "opencode",
         saved_alias: "opencode-v2",
+        // The message ID is the primary key, independent of the session.
         lineage: None,
         unmanaged: true,
         chat: Some(ChatReference::Thalamus("opencode2")),
@@ -220,6 +268,7 @@ define_apps! {
     Pi {
         producer: "pi",
         saved_alias: none,
+        // Forks retain both response IDs and the fallback key built from the entry and its usage.
         lineage: None,
         unmanaged: true,
         chat: Some(ChatReference::Thalamus("pi")),
@@ -230,6 +279,7 @@ define_apps! {
     Gemini {
         producer: "gemini",
         saved_alias: none,
+        // Copies of the same chat retain the recording's session ID.
         lineage: Session,
         unmanaged: true,
         chat: None,
@@ -250,6 +300,7 @@ define_apps! {
     OhMyPi {
         producer: "omp",
         saved_alias: none,
+        // Entry IDs are scoped to the session in the file header.
         lineage: Session,
         unmanaged: true,
         chat: None,
@@ -260,6 +311,7 @@ define_apps! {
     Kimi {
         producer: "kimi",
         saved_alias: none,
+        // Kimi Code references are session-scoped; CLI replays also use the session ID.
         lineage: Session,
         unmanaged: true,
         chat: None,
@@ -267,6 +319,7 @@ define_apps! {
         cache: (LiveAndHistory, "kimi"),
         steps: ExcludeSideCalls ["kimi:operation:*"],
     }
+    ; other_apps:
     Antigravity {
         producer: "thalamus-harness",
         saved_alias: none,

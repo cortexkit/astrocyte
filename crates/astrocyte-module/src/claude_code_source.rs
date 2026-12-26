@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use astrocyte_core::app_rules::{CopyPolicy, Source};
+use astrocyte_core::app_rules::{CopyPolicy, Source, TranscriptApp};
+#[cfg(test)]
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, IngestError};
+use astrocyte_core::transcript_call::TranscriptCall;
 use astrocyte_readers::provider_identity::inferred_provider_from_model;
 use astrocyte_readers::sessions::claudecode::{
     parse_claude_file_part, ClaudeCodeCall, ClaudeFileOptions, ClaudeParseCounts,
@@ -813,43 +815,22 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
         .as_deref()
         .and_then(inferred_provider_from_model)
         .map(str::to_string);
-    Ok(EventRecordRequest {
-        producer: CLAUDE_CODE_SOURCE_KEY.to_string(),
-        // `requestId` is globally unique in the measured corpus (1,469
-        // distinct ids, none in two files, one-to-one with `message.id`), so
-        // a lineage would change identity without disambiguating anything.
-        producer_lineage: None,
-        producer_ref: call.call_key.clone(),
-        prior_event_ref: None,
-        harness: None,
+    Ok(TranscriptCall {
+        app: TranscriptApp::ClaudeCode,
+        producer_ref: call.call_key,
         project_root: call.project_root,
         session: call.session_id,
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
         work_class: None,
         occurred_at_ms: call.occurred_at_ms,
-        emitted_at_ms: None,
         // Claude Code's stop_reason verbatim; absent for an interrupted call. A
         // call inside a response has none: the reason is the response's own.
         terminal_status: call.stop_reason.clone().filter(|_| call.part_of.is_none()),
-        attempt_ordinal: None,
         // Absent for a call keyed by its message id: a message id is not a
         // request id. Absent for a call inside a response too: the response has
         // the id, and an event is looked up by it.
         vendor_request_id: call.request_id,
         provider,
         model: call.model,
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        // Nothing in a transcript says who paid for the call.
-        charge_basis: ChargeBasis::Unknown,
         measurements,
         step_detail: astrocyte_core::ingest::StepDetail {
             message_id: call.message_id.filter(|id| !id.is_empty()),
@@ -860,7 +841,8 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
             message_entries,
             ..Default::default()
         },
-    })
+    }
+    .into())
 }
 
 /// Record every request in one transaction, skipping calls the `thalamus`

@@ -15,9 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use astrocyte_core::app_rules::{CopyPolicy, Source};
+use astrocyte_core::app_rules::{CopyPolicy, Source, TranscriptApp};
+#[cfg(test)]
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, StepDetail, PI_CACHE_WRITE};
+use astrocyte_core::transcript_call::TranscriptCall;
 #[cfg(test)]
 use astrocyte_readers::sessions::pi::{
     parse_pi_file, parse_pi_file_resumable, PI_PREFIX_WINDOW_BYTES,
@@ -1281,30 +1283,16 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
     .collect::<Result<Vec<_>, String>>()?;
     measurements.extend(cache_writes.map_err(|error| format!("Pi {error}"))?);
 
-    Ok(EventRecordRequest {
-        producer: PI_SOURCE_KEY.to_string(),
-        // Both response keys and the fallback composite are globally scoped,
-        // content-stable references. The fallback contains the entry id,
-        // recorded timestamp, resolved provider, model, input, normalized
-        // output, cache-read and cache-write counts. A process/session lineage
-        // would turn a Pi fork's copied call into a second event instead of one
-        // observation.
-        producer_lineage: None,
+    Ok(TranscriptCall {
+        app: TranscriptApp::Pi,
         producer_ref,
-        prior_event_ref: None,
-        harness: None,
         project_root: message.workspace_key,
         session: Some(message.session_id),
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
         work_class: None,
         // `None` when the record carries no timestamp: the ledger keeps it
         // undated rather than dated by a guess.
         occurred_at_ms,
-        emitted_at_ms: None,
         terminal_status: None,
-        attempt_ordinal: None,
         vendor_request_id: None,
         provider: operation
             .as_ref()
@@ -1313,15 +1301,6 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
             })
             .map(astrocyte_core::opencode_provider::vendor),
         model: operation.map_or(Some(message.model_id), |operation| operation.model),
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        charge_basis: ChargeBasis::Unknown,
         measurements,
         // `stopReason` is kept beside the event for cache diagnostics; it is
         // not part of the event, so decoding it changes no ledger row.
@@ -1331,7 +1310,8 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
             message_id,
             ..Default::default()
         },
-    })
+    }
+    .into())
 }
 
 #[derive(Debug)]

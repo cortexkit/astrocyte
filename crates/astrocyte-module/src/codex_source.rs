@@ -15,10 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use astrocyte_core::app_rules::TranscriptApp;
+#[cfg(test)]
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{
     EventRecordRequest, MeasurementInput, StepDetail, CODEX_INPUT, CODEX_INPUT_BESIDE_WRITE,
 };
+use astrocyte_core::transcript_call::TranscriptCall;
 use astrocyte_readers::sessions::codex::{
     independent_thread, is_codex_archive, parse_codex_file_with_stop, CodexCall, CodexDerived,
     CodexParseCounts, CodexResumePoint,
@@ -699,43 +702,19 @@ fn map_call(call: CodexCall) -> Result<EventRecordRequest, String> {
             measurement.source = measurement.source.replace("last_token_usage", "usage");
         }
     }
-    Ok(EventRecordRequest {
-        producer: CODEX_SOURCE_KEY.to_string(),
-        // The conversation id. Measured stable across a resume (Codex appends
-        // to the same rollout) and shared by a subagent fork, which carries
-        // its parent's `session_id`, so a replayed response that escaped the
-        // reader's replay check lands on the parent's identity.
-        producer_lineage: Some(call.session_id.clone()),
+    Ok(TranscriptCall {
+        app: TranscriptApp::Codex,
         producer_ref: call.producer_ref,
-        prior_event_ref: None,
-        harness: None,
         project_root: call.project_root,
         session: Some(call.session_id),
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
         work_class: None,
         occurred_at_ms: call.occurred_at_ms,
-        emitted_at_ms: None,
         // A `token_count` is written only for a completed response; Codex
         // records no per-response status.
         terminal_status: None,
-        attempt_ordinal: None,
         vendor_request_id: None,
         provider: call.provider,
         model: call.model,
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        // No rollout record says how Codex authenticated (ChatGPT sign-in or
-        // API key); `rate_limits.plan_type` names a plan tier on some
-        // records and is not read as a statement of who paid.
-        charge_basis: ChargeBasis::Unknown,
         measurements,
         // The context window is kept beside the event for cache diagnostics;
         // it is not part of the event, so decoding it changes no ledger row.
@@ -749,7 +728,8 @@ fn map_call(call: CodexCall) -> Result<EventRecordRequest, String> {
             requested_mode: call.requested_mode,
             ..Default::default()
         },
-    })
+    }
+    .into())
 }
 
 /// Commit good records, evidence and progress together; a stop rolls back all three.

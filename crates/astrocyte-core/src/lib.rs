@@ -56,6 +56,7 @@ mod step_tier;
 mod step_turn;
 pub mod store;
 pub mod subscription;
+pub mod transcript_call;
 pub mod usage_origin;
 pub mod valuation;
 pub mod vault_plan;

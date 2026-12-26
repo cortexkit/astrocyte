@@ -23,8 +23,11 @@ use std::sync::atomic::AtomicBool;
 
 use std::sync::Mutex;
 
+use astrocyte_core::app_rules::TranscriptApp;
+#[cfg(test)]
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, OMP_CACHE_WRITE};
+use astrocyte_core::transcript_call::TranscriptCall;
 use astrocyte_readers::sessions::omp::{
     try_parse_omp_file_resumable, OmpCall, OmpOutput, OmpParseCounts, OmpResumePoint,
 };
@@ -290,12 +293,8 @@ fn map_call(call: OmpCall) -> Result<EventRecordRequest, String> {
         usage.reasoning,
     )?);
 
-    Ok(EventRecordRequest {
-        producer: OMP_SOURCE_KEY.to_string(),
-        // The session header's id; the entry id is unique within it
-        // (measured: 14 distinct entry ids over 14 usage records). A fork copies
-        // entries under a new session id; the reader's response-id check skips those.
-        producer_lineage: Some(call.session_id.clone()),
+    Ok(TranscriptCall {
+        app: TranscriptApp::OhMyPi,
         // The prefix keeps a call beside the chat out of the chat's steps, by the
         // list in `astrocyte-core/src/side_calls.rs`.
         producer_ref: if call.beside_chat {
@@ -303,36 +302,19 @@ fn map_call(call: OmpCall) -> Result<EventRecordRequest, String> {
         } else {
             call.entry_id
         },
-        prior_event_ref: None,
-        harness: None,
         project_root: call.project_root,
         session: Some(call.session_id),
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
         work_class: None,
         occurred_at_ms: call.occurred_at_ms,
-        emitted_at_ms: None,
         // Oh My Pi's `stopReason` verbatim (`stop`, `toolUse`, `aborted`).
         terminal_status: call.stop_reason,
-        attempt_ordinal: None,
         vendor_request_id: call.response_id,
         provider: call.provider,
         model: call.model,
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        // No record states how Oh My Pi authenticated. The provider id
-        // (`openai-codex`) names an API route, not who paid.
-        charge_basis: ChargeBasis::Unknown,
         measurements,
         step_detail: Default::default(),
-    })
+    }
+    .into())
 }
 
 // Test fixtures use fixed prefix windows, small line counts and nonnegative ledger totals.

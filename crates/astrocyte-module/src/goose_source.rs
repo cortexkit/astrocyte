@@ -37,9 +37,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use astrocyte_core::app_rules::TranscriptApp;
 use astrocyte_core::clock::due;
+#[cfg(test)]
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput};
+use astrocyte_core::transcript_call::TranscriptCall;
 use astrocyte_readers::sessions::goose::{
     read_goose, GooseAnchor, GooseReadCounts, GooseReadFrom, GooseRequest, GooseSession, GooseUsage,
 };
@@ -746,15 +749,21 @@ fn map_request(request: GooseRequest) -> Result<EventRecordRequest, String> {
         "usage_ledger.output_tokens",
         usage.output,
     )?);
-    Ok(EventRecordRequest {
+    Ok(TranscriptCall {
+        app: TranscriptApp::Goose,
         producer_ref: request_ref(&request),
         project_root: request.project_root,
+        session: Some(request.session_id),
         occurred_at_ms: Some(request.created_at_ms),
+        terminal_status: None,
+        vendor_request_id: None,
+        work_class: None,
         provider: request.provider,
         model: request.model,
         measurements,
-        ..event_of(request.session_id)
-    })
+        step_detail: Default::default(),
+    }
+    .into())
 }
 
 /// These quantities are ONE SESSION'S ACCUMULATED USAGE, not one call's. The
@@ -787,55 +796,23 @@ fn total_measurements(usage: GooseUsage) -> Result<Vec<MeasurementInput>, String
 }
 
 fn map_session(session: GooseSession) -> Result<EventRecordRequest, String> {
-    Ok(EventRecordRequest {
+    Ok(TranscriptCall {
+        app: TranscriptApp::Goose,
         // One total per session: the session id is the whole identity.
         producer_ref: session.session_id.clone(),
         project_root: session.project_root,
+        session: Some(session.session_id),
         // The session's start, as upstream dates it.
         occurred_at_ms: session.created_at_ms,
+        terminal_status: None,
+        vendor_request_id: None,
+        work_class: None,
         provider: session.provider,
         model: session.model,
         measurements: total_measurements(session.usage)?,
-        ..event_of(session.session_id)
-    })
-}
-
-/// What every Goose event of a session has in common.
-fn event_of(session_id: String) -> EventRecordRequest {
-    EventRecordRequest {
-        producer: GOOSE_SOURCE_KEY.to_string(),
-        producer_lineage: Some(session_id.clone()),
-        producer_ref: String::new(),
-        prior_event_ref: None,
-        harness: None,
-        project_root: None,
-        session: Some(session_id),
-        run_ref: None,
-        flow_ref: None,
-        runner: None,
-        work_class: None,
-        occurred_at_ms: None,
-        emitted_at_ms: None,
-        terminal_status: None,
-        attempt_ordinal: None,
-        vendor_request_id: None,
-        provider: None,
-        model: None,
-        account_ref: None,
-        auth_selection: None,
-        resolved_credential: None,
-        plan_credit: None,
-        budget_request_id: None,
-        owner: None,
-        charge_basis_mapping_version: None,
-        charge_basis_overrides: None,
-        // No column states how Goose authenticated; `provider_name` (for
-        // example `chatgpt_codex`) names a provider integration, not who
-        // paid.
-        charge_basis: ChargeBasis::Unknown,
-        measurements: Vec::new(),
         step_detail: Default::default(),
     }
+    .into())
 }
 
 #[cfg(test)]
