@@ -1222,6 +1222,11 @@ impl CodexResumePoint {
     pub fn offset(&self) -> u64 {
         self.0.offset()
     }
+
+    /// Request usage still needs a confirming record before it can be emitted.
+    pub fn awaits_usage(&self) -> bool {
+        self.0.state.pending.is_some()
+    }
 }
 
 /// A line kept as evidence because it could not become a call.

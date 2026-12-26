@@ -41,6 +41,7 @@ use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
 
 pub(crate) const OMP_SOURCE_KEY: &str = "omp";
+const READER_VERSION: i64 = 1;
 
 pub(crate) type OmpDrainOutcome = JsonlDrainOutcome<OmpParseCounts>;
 
@@ -153,6 +154,7 @@ impl OmpSource {
         let outcome = drain_jsonl(
             state,
             OMP_SOURCE_KEY,
+            READER_VERSION,
             "Oh My Pi",
             &self.root,
             others,
@@ -171,8 +173,9 @@ impl OmpSource {
                     hashed_bytes: parse.hashed_bytes,
                     counts: parse.counts,
                     calls: parse.calls,
-                    dropped: Vec::new(),
+                    dropped: parse.dropped,
                     resume: parse.resume,
+                    unsettled: false,
                     more: parse.more,
                 })
             },
@@ -214,6 +217,14 @@ impl HarnessSource for OmpSource {
 
     fn source_key(&self) -> &'static str {
         OMP_SOURCE_KEY
+    }
+
+    fn flush_history(&self, state: &SharedState) -> Result<(), String> {
+        self.cache
+            .lock()
+            .map_err(|_| "omp cache lock poisoned".to_owned())?
+            .history
+            .flush(state, OMP_SOURCE_KEY)
     }
 
     fn drain_for_health(
@@ -458,6 +469,7 @@ mod tests {
                 assert_eq!(recorded(&state), [2, 64, 0]);
 
                 let again = drain(&OmpSource::at(temp.path()), &state, 3);
+                // Ingesting only copies had no ledger write to save the fork's read position.
                 assert_eq!(
                     (
                         again.rows_recorded,
@@ -465,7 +477,7 @@ mod tests {
                         again.quarantined_redeliveries,
                         again.copies_skipped
                     ),
-                    (0, 2, 0, 2)
+                    (0, 0, 0, 2)
                 );
                 assert_eq!(recorded(&state), [2, 64, 0]);
             }
@@ -607,7 +619,7 @@ mod tests {
         write_file(temp.path(), FILE, &text);
         write_file(temp.path(), FORK_FILE, &text.replace(SESSION, FORK));
         let state = test_state();
-        for (at, recorded, again) in [(1, 3, 0), (2, 0, 3)] {
+        for (at, recorded, copies) in [(1, 3, 3), (2, 0, 0)] {
             let outcome = drain(&OmpSource::at(temp.path()), &state, at);
             assert_eq!(
                 (
@@ -616,7 +628,7 @@ mod tests {
                     outcome.quarantined_redeliveries,
                     outcome.copies_skipped
                 ),
-                (recorded, again, 0, 3)
+                (recorded, 0, 0, copies)
             );
         }
     }
@@ -892,7 +904,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(home.join(".omp"), home.join(".omp/profiles/linked")).unwrap();
         let xdg = cfg!(any(target_os = "macos", target_os = "linux"));
-        let (files, calls) = if xdg { (5, 6) } else { (3, 2) };
+        let (files, calls) = if xdg { (4, 6) } else { (2, 2) };
         let source = OmpSource::from_env(&env);
         let second = drain(&source, &state, 2);
         assert_eq!((second.files_read, second.rows_recorded), (files, calls));
@@ -975,21 +987,19 @@ mod tests {
         );
     }
 
-    /// Re-reading from scratch writes no rows and no redelivery rows; an
-    /// appended message is read from the stored offset; a corrupt line is
-    /// counted per file.
+    /// Restart skips settled history. The running reader resumes the append
+    /// from its offset and counts the corrupt line per file.
     #[test]
     fn re_reads_write_no_rows_appends_resume_and_corrupt_lines_count() {
         let temp = TempDir::new().unwrap();
         let path = write_file(temp.path(), FILE, &session());
         let state = test_state();
-        drain(&OmpSource::at(temp.path()), &state, 0);
+        let source = OmpSource::at(temp.path());
+        drain(&source, &state, 0);
         let again = drain(&OmpSource::at(temp.path()), &state, 1);
-        assert_eq!((again.rows_recorded, again.exact_redeliveries), (0, 2));
+        assert_eq!((again.rows_recorded, again.exact_redeliveries), (0, 0));
         assert_eq!(count(&state, "SELECT COUNT(*) FROM redelivery_log"), 0);
 
-        let source = OmpSource::at(temp.path());
-        drain(&source, &state, 2);
         append(
             &path,
             &("not json\n".to_string() + &assistant("a3", r#"{"input":1,"output":1}"#)),

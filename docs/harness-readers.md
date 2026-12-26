@@ -46,10 +46,9 @@ Tests: `a_renamed_member_degrades_health_until_the_hour_has_passed`,
 Readers open SQLite stores read-only inside one read snapshot, and read JSONL and JSON
 files with plain reads. JSONL readers resume from a byte offset that always
 ends on a newline; an unterminated tail is left for the next read. Before
-trusting the offset they re-hash the consumed prefix with SHA-256: the last
-64 KiB on ordinary content checks, the whole prefix on a periodic cadence
-(`jsonl_resume.rs`; Pi keeps its own copy). A shrunk file, a changed inode or
-a changed prefix makes the file be read again from the start. Events already
+trusting the offset they re-hash the last 64 KiB before it with SHA-256
+(`jsonl_resume.rs`; Pi keeps its own copy). A shrunk file, a changed file identity
+or a changed tail makes the file be read again from the start. Events already
 recorded then come back as exact redeliveries, because each event's identity
 and content come from the file alone.
 
@@ -159,13 +158,12 @@ file journals after their combined ledger transaction, before writing
 acknowledgements. A file rewrite starts with fresh
 history and leaves the old snapshot intact until the replacement commits.
 
-Pi, Claude Code, Codex, Oh My Pi, Kimi and Gemini
-JSONL verify the whole consumed prefix at least every 24 hours. Each path has
-a deterministic daily phase, so adding files does not move existing deadlines.
-The first deadline is within 24 hours of a verified read, not a day plus an
-offset. Appends never renew that deadline. Due files are checked whole, even
-when one oversized file exceeds a soft byte budget. Cold starts and restarts
-still read every file in full.
+Pi, Claude Code, Codex, Oh My Pi, Kimi and Gemini save the size, modification
+time and identity of files they read to a settled end. A file with an unfinished
+line, an open call or a record set aside for an unreadable format does not get
+this mark. At a start, a file with matching metadata and reader version is not
+opened for content. It is read from the beginning if it changes. Declared
+Claude Code and Pi folders still use their own read marks and acknowledgements.
 
 Every full drain still discovers and stats every file. After one observed hour
 without change, a complete file with no pending Claude calls may defer its
@@ -180,10 +178,10 @@ transcript on every tick for an hour. Tests:
 `quiet_files_read_together_are_checked_at_different_times`. Changed size, modification
 time or file identity wakes the file immediately; unknown metadata cannot
 authorize deferral. Unchanged metadata never extends the five-minute bound.
-Once a file change is detected, every-tick checking resumes, and a due
-full-prefix check overrides deferral. Thus window rewrites and hidden appends
-are detected on the next tick for active files, or within five minutes for
-quiet files. Rewrites before the window are detected within 24 hours. Add
+Once a file change is detected, every-tick checking resumes. For files
+already open in the reader, window rewrites and hidden appends are detected on
+the next tick for active files or within five minutes for quiet files. A
+rewrite outside the checked window may not be detected. Add
 full-drain latency to these bounds. Changed payloads with existing event identities
 reach quarantine rather than replacing ledger facts. Even an entirely deferred
 full drain advances `source_runtime.last_success_ms`, in the transaction that the
@@ -193,17 +191,15 @@ and Oh My Pi readers: the readable files are recorded, health is degraded with t
 file's reason, and the drain preserves the previous success time and sets
 `pending_unknown` in the same transaction as the records it did read. A Pi file
 that disappears between the listing and the read is not an error. Pi, Claude
-Code and Codex keep the bad file's resume point and its last full-check time, so
-the next full drain resumes it, or runs its overdue daily check, once it can be
-read. A store root, or a directory below it, that cannot be listed still fails
+Code and Codex keep the bad file's resume point, so the next full drain resumes
+it once it can be read. An unreadable file does not get a saved end mark.
+A store root, or a directory below it, that cannot be listed still fails
 the whole drain, apart from the folders that Pi, Oh My Pi and Kimi have beside their
 usual one (below), and so does any unreadable file in a Claude Code session folder
 that thalamus-harness declared. Tests:
-`unreadable_codex_file_is_reported_and_retried_while_others_record`,
-`unreadable_codex_file_stays_due_for_its_daily_full_check`,
-`unreadable_claude_code_file_is_reported_and_retried_while_others_record`,
-`unreadable_claude_code_file_stays_due_for_its_daily_full_check`. Stopped
-or rolled back drains do not consume scheduled checks. Gemini JSON documents
+`unreadable_codex_file_is_reported_and_retried_while_others_record` and
+`unreadable_claude_code_file_is_reported_and_retried_while_others_record`.
+Stopped or rolled back drains do not save end marks. Gemini JSON documents
 retain their separate hourly verification policy. Goose stays on full ticks.
 
 A full tick reads one page per SQLite store. A new store with a million calls
@@ -505,10 +501,9 @@ Module health does not read `pending_unknown`. A declared store reports the
 same coverage to its source's pass, independently of settlement.
 
 Codex `.jsonl.zst` archives are immutable snapshots, not appendable streams.
-After a verified read, unchanged size, modification time and file identity skip
-all decompression until the same staggered daily full-check deadline. A change
-or replacement wakes the archive immediately. Unknown metadata never authorizes
-deferral. Cold starts read every archive again.
+After a complete read, matching metadata skips decompression, including after
+a restart. A changed or replaced archive is unpacked again. Unknown metadata
+never authorizes a skip.
 
 Records a reader cannot use are counted, not guessed at. The BROCA, Claude
 Code, Codex, OpenCode and Pi sources also store them as `set_aside_record`
@@ -1019,8 +1014,8 @@ Rules that affect what is recorded:
   `a_call_recorded_with_a_small_drive_letter_stays_the_same_call`.
 - Goose writes one `usage_ledger` row per model request since version 1.45
   (schema version 15), and each row is one event, recorded at the next full tick.
-  Rows are read by `id`, 2,000 per drain. The position lives in the process, so a
-  restart reads all rows again. A row is recorded only when its `id` is higher, or
+  Rows are read by `id`, 2,000 per drain. A restart continues from the saved
+  position only if the row still holds the same request. A row is recorded only when its `id` is higher, or
   its time later, than that of the chat's last recorded request. So nothing is
   delivered twice, and a database that a person deleted, whose ids start at 1
   again, is still read. A row with an unreadable counter is set aside. A chat
@@ -1059,9 +1054,11 @@ Rules that affect what is recorded:
   `chats_another_reader_counts_are_left_out`,
   `requests_passed_over_before_a_provider_change_stay_out_after_a_restart`.
 - Each tick selects Goose sessions at or beyond the last committed update time,
-  including timestamp ties, and reconsiders live or unreadable sessions. The
-  cursor is process-local and advances only after the ledger write succeeds.
-  A daily full read, or a detected store replacement, catches backdated updates.
+  including ties, and sessions with a newer row number. This finds new chats
+  with old times. The reader also rechecks live or unreadable sessions by ID.
+  A restart checks the saved session row still holds the same ID; if either
+  saved row no longer matches, the reader starts at the beginning. Arbitrary
+  later edits to closed old sessions are not checked.
   The reader never adds an index to Goose's database: without a producer-owned
   update-time index SQLite still scans timestamp metadata, but it does not decode
   every historical session's payload and model JSON on each tick.

@@ -290,10 +290,12 @@ struct EntryTypeProbe {
 
 fn parse_line(
     payload: &[u8],
+    offset: u64,
     buffer: &mut Vec<u8>,
     state: &mut OmpParseState,
     counts: &mut OmpParseCounts,
     calls: &mut Vec<OmpCall>,
+    dropped: &mut Vec<super::DroppedUsage>,
 ) {
     let Ok(text) = std::str::from_utf8(payload) else {
         counts.skipped_lines += 1;
@@ -310,16 +312,22 @@ fn parse_line(
                 Some(EntryTypeProbe { entry_type, .. })
                     if entry_type.as_deref() == Some("model_usage") =>
                 {
-                    parse_model_usage(trimmed, buffer, state, counts, calls);
+                    parse_model_usage(trimmed, offset, buffer, state, counts, calls, dropped);
                 }
                 Some(EntryTypeProbe { entry_type, .. })
                     if !matches!(entry_type.as_deref(), Some("session") | Some("message")) => {}
                 Some(probe) if probe.entry_type.as_deref() == Some("message") => {
                     counts.skipped_lines += 1;
-                    counts.unreadable_usage += u64::from(probe.message.is_some_and(|message| {
+                    if probe.message.is_some_and(|message| {
                         message.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
                             && message.get("usage").is_some_and(|usage| !usage.is_null())
-                    }));
+                    }) {
+                        counts.unreadable_usage += 1;
+                        dropped.push(super::DroppedUsage {
+                            place: format!("byte:{offset}"),
+                            reason: "Oh My Pi assistant message has unreadable usage",
+                        });
+                    }
                 }
                 _ => counts.skipped_lines += 1,
             }
@@ -336,7 +344,7 @@ fn parse_line(
         return;
     }
     if entry.entry_type == "model_usage" {
-        return parse_model_usage(trimmed, buffer, state, counts, calls);
+        return parse_model_usage(trimmed, offset, buffer, state, counts, calls, dropped);
     }
     if entry.entry_type != "message" {
         return;
@@ -356,6 +364,7 @@ fn parse_line(
         entry.id.filter(|id| !id.is_empty()),
     ) else {
         counts.records_unidentifiable += 1;
+        dropped.push(unidentifiable_usage(offset));
         return;
     };
     let usage = OmpCallUsage::from_usage(&usage);
@@ -379,10 +388,12 @@ fn parse_line(
 /// names the provider and the model itself.
 fn parse_model_usage(
     line: &str,
+    offset: u64,
     buffer: &mut Vec<u8>,
     state: &OmpParseState,
     counts: &mut OmpParseCounts,
     calls: &mut Vec<OmpCall>,
+    dropped: &mut Vec<super::DroppedUsage>,
 ) {
     let Some(entry) = parse_json_line::<OmpModelUsage>(line, buffer) else {
         counts.skipped_lines += 1;
@@ -397,6 +408,7 @@ fn parse_model_usage(
         entry.id.filter(|id| !id.is_empty()),
     ) else {
         counts.records_unidentifiable += 1;
+        dropped.push(unidentifiable_usage(offset));
         return;
     };
     let reported = usage
@@ -422,6 +434,13 @@ fn parse_model_usage(
         occurred_at_ms: parse_rfc3339_millis(entry.timestamp.as_deref()),
         usage,
     });
+}
+
+fn unidentifiable_usage(offset: u64) -> super::DroppedUsage {
+    super::DroppedUsage {
+        place: format!("byte:{offset}"),
+        reason: "Oh My Pi usage has no session or entry id",
+    }
 }
 
 fn count_roles(usage: &OmpCallUsage, counts: &mut OmpParseCounts) {
@@ -459,6 +478,7 @@ pub struct OmpResumableParse {
     pub io_error: Option<String>,
     /// Calls read by this call, in file order.
     pub calls: Vec<OmpCall>,
+    pub dropped: Vec<super::DroppedUsage>,
     /// True when the previous point's prefix verified and parsing started at
     /// its offset; false for a full read from the start.
     pub resumed: bool,
@@ -507,6 +527,7 @@ pub fn try_parse_omp_file_resumable(
 ) -> std::io::Result<OmpResumableParse> {
     let mut counts = OmpParseCounts::default();
     let mut calls = Vec::new();
+    let mut dropped = Vec::new();
     let mut buffer = Vec::with_capacity(4096);
     let collected = std::cell::Cell::new(0);
     let read = read_appended_lines(
@@ -514,19 +535,28 @@ pub fn try_parse_omp_file_resumable(
         previous.map(|point| point.0),
         ReadOptions::live(check, stop, part, &collected),
         OmpParseState::default,
-        |state, _, payload, _| {
+        |state, offset, payload, _| {
             counts.lines += 1;
             if let Some(payload) = payload {
-                parse_line(payload, &mut buffer, state, &mut counts, &mut calls);
+                parse_line(
+                    payload,
+                    offset,
+                    &mut buffer,
+                    state,
+                    &mut counts,
+                    &mut calls,
+                    &mut dropped,
+                );
             } else {
                 counts.skipped_lines += 1;
             }
-            collected.set(calls.len());
+            collected.set(calls.len() + dropped.len());
         },
     )?;
     Ok(OmpResumableParse {
         io_error: None,
         calls,
+        dropped,
         resumed: read.resumed,
         resume: Some(OmpResumePoint(read.cursor.with_state(read.state))),
         hashed_bytes: read.hashed_bytes,
@@ -589,17 +619,21 @@ mod tests {
         let mut state = OmpParseState::default();
         let mut counts = OmpParseCounts::default();
         let mut calls = Vec::new();
+        let mut dropped = Vec::new();
         let before = super::super::utils::json_decodes();
         parse_line(
             br#"{"type":"message","message":{"role":"assistant","usage":{"input":-1}}}"#,
+            37,
             &mut buffer,
             &mut state,
             &mut counts,
             &mut calls,
+            &mut dropped,
         );
         let decodes = super::super::utils::json_decodes() - before;
         assert_eq!(counts.skipped_lines, 1);
         assert!(calls.is_empty());
+        assert_eq!(dropped[0].place, "byte:37");
         eprintln!("malformed usage record: {decodes} JSON decodes");
         assert_eq!(decodes, 1, "the type probe must reuse the decoded tape");
     }

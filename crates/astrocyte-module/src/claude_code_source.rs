@@ -32,6 +32,7 @@ use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
 
 pub(crate) const CLAUDE_CODE_SOURCE_KEY: &str = "claude-code";
+const READER_VERSION: i64 = 1;
 
 /// The retired `thalamus` gateway recorded Claude Code API calls from the wire.
 /// Its retained events store the transcript's `requestId` as `vendor_request_id`,
@@ -224,6 +225,11 @@ impl ClaudeCodeSource {
                         false,
                     );
                     mode.remove_runtime(state, CLAUDE_CODE_SOURCE_KEY)?;
+                    *self
+                        .cache
+                        .lock()
+                        .map_err(|_| "Claude Code cache lock poisoned".to_owned())? =
+                        ClaudeCodeCache::default();
                     self.pass.reset();
                     return Ok(ClaudeCodeDrainOutcome {
                         root_absent: true,
@@ -241,13 +247,24 @@ impl ClaudeCodeSource {
             }
         }
         with_cache(&self.cache, "Claude Code", |cache| {
-            let files = if mode.is_full() {
+            let mut files = if mode.is_full() {
                 jsonl_files(root)
                     .map(|files| files.into_iter().map(|(path, _)| path).collect())
                     .map_err(|error| projects_root_error(root, &error))?
             } else {
                 cache.windows.hot_paths(recorded_at_ms)
             };
+            if mode.is_full() {
+                cache.history.retain_unread(
+                    state,
+                    CLAUDE_CODE_SOURCE_KEY,
+                    READER_VERSION,
+                    recorded_at_ms,
+                    &mut files,
+                    &[],
+                    stop,
+                )?;
+            }
             let mut reader = ClaudeCodeFiles {
                 state,
                 root,
@@ -261,6 +278,7 @@ impl ClaudeCodeSource {
                     options: ClaudeFileOptions::default(),
                     unreadable: UnreadableFile::ReadOthers,
                     before_restart: None,
+                    track_checkpoints: true,
                 },
             };
             read_in_batches(&mut reader, self.pass.lane(mode), &files, stop)
@@ -332,6 +350,11 @@ impl BatchReader for ClaudeCodeFiles<'_> {
             self.files.mode,
             None,
             coverage,
+            Some(super::harness_drain::file_history::SaveFiles {
+                history: &mut self.cache.history,
+                changes: &batch.files.checkpoints,
+                now: self.files.recorded_at_ms,
+            }),
         )
     }
 
@@ -409,6 +432,7 @@ pub(crate) fn read_projects(
         options,
         unreadable,
         before_restart,
+        track_checkpoints: false,
     };
     let mut batch = ClaudeCodeBatch::default();
     let mut outcome = ClaudeCodeDrainOutcome::default();
@@ -432,10 +456,8 @@ pub(crate) fn read_projects(
                 keep_file_state(
                     path.clone(),
                     previous.resume.get(&path).cloned(),
-                    previous.prefix_verified_ms.get(&path).copied(),
                     previous.windows.get(&path),
                     &mut next.resume,
-                    &mut next.prefix_verified_ms,
                     &mut next.windows,
                 );
             }
@@ -473,6 +495,7 @@ struct ProjectFiles<'a, 'r> {
     options: ClaudeFileOptions,
     unreadable: UnreadableFile,
     before_restart: Option<&'r mut (dyn FnMut() -> std::io::Result<u64> + 'r)>,
+    track_checkpoints: bool,
 }
 
 impl ProjectFiles<'_, '_> {
@@ -485,9 +508,13 @@ impl ProjectFiles<'_, '_> {
         outcome: &mut ClaudeCodeDrainOutcome,
     ) -> Result<FileRead, SourceDrainError> {
         let (mode, now, stop) = (self.mode, self.recorded_at_ms, self.stop);
+        let evidence_before = batch.set_aside.len();
         let stat = match crate::refresher::harness_drain::FileStat::read_in_lane(path, mode) {
             Ok(stat) => stat,
             Err(error) => {
+                if self.track_checkpoints {
+                    batch.files.checkpoints.insert(path.to_path_buf(), None);
+                }
                 let reason = format!("stat Claude Code session {}: {error}", path.display());
                 return self.unreadable(reason, outcome);
             }
@@ -497,13 +524,7 @@ impl ProjectFiles<'_, '_> {
             return Ok(FileRead::Kept);
         }
         let point = previous.resume.get(path);
-        let verified = previous.prefix_verified_ms.get(path).copied();
-        let check = mode.prefix_check(path, point.is_some(), verified, now);
-        if point.is_some()
-            && window.is_some_and(|window| {
-                window.defer(path, &stat, now, check == ClaudePrefixCheck::Full)
-            })
-        {
+        if point.is_some() && window.is_some_and(|window| window.defer(path, &stat, now)) {
             return Ok(FileRead::Kept);
         }
         let previous_offset = point.map(|point| point.offset());
@@ -521,7 +542,7 @@ impl ProjectFiles<'_, '_> {
         let (parse, transaction) = parse_claude_file_part(
             path,
             point.map(|point| ClaudeResumePoint::clone(point)),
-            check,
+            ClaudePrefixCheck::Window,
             now,
             self.quiet_window_ms,
             file_options,
@@ -533,6 +554,9 @@ impl ProjectFiles<'_, '_> {
             // Undo this file's staged call history at once, so its old resume
             // point is usable again whatever happens to the other files.
             transaction.rollback();
+            if self.track_checkpoints {
+                batch.files.checkpoints.insert(path.to_path_buf(), None);
+            }
             if stop.load(Ordering::Relaxed) {
                 return Err(SourceDrainError::Stopped);
             }
@@ -576,9 +600,6 @@ impl ProjectFiles<'_, '_> {
                     spending_missing: true,
                 }
             }));
-        if let Some(verified) = mode.verified_after(check, parse.resumed, verified, now) {
-            next.prefix_verified_ms.insert(path.to_path_buf(), verified);
-        }
         if parse.more {
             next.unfinished.insert(path.to_path_buf());
         } else {
@@ -625,6 +646,15 @@ impl ProjectFiles<'_, '_> {
                 }),
             }
         }
+        if self.track_checkpoints {
+            batch.files.note_checkpoint(
+                previous,
+                path,
+                parse.resumed,
+                batch.set_aside.len() != evidence_before,
+                !parse.more,
+            );
+        }
         Ok(FileRead::Replaced(FilePart::of(parse.more)))
     }
 
@@ -658,6 +688,14 @@ impl crate::refresher::harness_drain::HarnessSource for ClaudeCodeSource {
 
     fn source_key(&self) -> &'static str {
         CLAUDE_CODE_SOURCE_KEY
+    }
+
+    fn flush_history(&self, state: &SharedState) -> Result<(), String> {
+        self.cache
+            .lock()
+            .map_err(|_| "claude_code cache lock poisoned".to_owned())?
+            .history
+            .flush(state, CLAUDE_CODE_SOURCE_KEY)
     }
 
     fn drain_for_health(
@@ -856,6 +894,7 @@ pub(crate) fn record_requests_in_lane(
         mode,
         payer_wait,
         coverage,
+        None,
     )
 }
 
@@ -871,15 +910,19 @@ fn record_requests_with_coverage(
     mode: DrainMode,
     payer_wait: Option<(&mut WaitQueue, &[WaitingCall])>,
     coverage: Coverage,
+    save_files: Option<super::harness_drain::file_history::SaveFiles<'_>>,
 ) -> Result<(), SourceDrainError> {
     let payer_has_work = payer_wait
         .as_ref()
         .is_some_and(|(queue, calls)| !queue.is_empty() || !calls.is_empty());
-    if !payer_has_work && !mode.has_work(requests.len(), set_aside.len()) {
+    if !save_files.as_ref().is_some_and(|files| files.has_work())
+        && !payer_has_work
+        && !mode.has_work(requests.len(), set_aside.len())
+    {
         return Ok(());
     }
     let mut stopped = false;
-    let committed = mode.write(state, source_key, |tx| {
+    let committed = mode.write_files(state, source_key, save_files, |tx| {
         if requests.is_empty() && stop_requested() {
             stopped = true;
             return Err("Claude Code ingest stopped".into());
@@ -1286,32 +1329,6 @@ mod tests {
             run_iteration_with_claude_code(&state, &[], &source, &NEVER_STOP);
             assert!(state.producer_degraded_reason("claude-code").is_none());
         }
-    }
-
-    /// A file that cannot be read when its daily whole-file check is due keeps
-    /// its old check time, so the first drain that can read it runs the check.
-    #[cfg(unix)]
-    #[test]
-    fn unreadable_claude_code_file_stays_due_for_its_daily_full_check() {
-        const DAY: i64 = 86_400_000;
-        let temp = TempDir::new().unwrap();
-        let bad = write_file(
-            temp.path(),
-            "project/a.jsonl",
-            &record("bad-1", 5, Some("end_turn"), CWD),
-        );
-        let state = test_state();
-        let source = ClaudeCodeSource::at(temp.path());
-        let start = crate::refresher::jsonl_schedule::phase(&bad, DAY) + 1;
-        drain(&source, &state, start);
-        set_mode(&bad, 0o0);
-        assert_eq!(drain(&source, &state, start + DAY).read_errors.len(), 1);
-        let verified = |path: &Path| source.cache.lock().unwrap().prefix_verified_ms[path];
-        assert_eq!(verified(&bad), start);
-        set_mode(&bad, 0o600);
-        let checked = drain(&source, &state, start + DAY + 1);
-        assert_eq!((checked.files_read, checked.exact_redeliveries), (1, 0));
-        assert_eq!(verified(&bad), start + DAY + 1);
     }
 
     const WINDOW: i64 = CLAUDE_CODE_QUIET_WINDOW_MS;

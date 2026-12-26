@@ -18,7 +18,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 - **One bad record never stops a source.** It is set aside as evidence with its
   location and reason, and reading continues.
 - **No peer blocks startup or ends the process.** Work that needs a peer waits.
-- **Cost follows new work.** Readers tail changes; whole-history checks run daily.
+- **Cost follows new work.** Readers tail changes and save where they stopped.
 
 ## Terms
 
@@ -45,7 +45,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 110; an older
+5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 111; an older
 binary refuses a newer store. Immutable-table triggers reject rewrites even
 through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
 [data model](docs/data-model.md#tables) describes the tables.

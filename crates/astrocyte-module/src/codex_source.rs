@@ -34,6 +34,7 @@ use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
 
 pub(crate) const CODEX_SOURCE_KEY: &str = "codex";
+const READER_VERSION: i64 = 1;
 
 /// The session directories below the Codex home, in read order.
 const SESSION_DIRECTORIES: [&str; 2] = ["sessions", "archived_sessions"];
@@ -217,6 +218,10 @@ impl CodexSource {
                 false,
             );
             mode.remove_runtime(state, CODEX_SOURCE_KEY)?;
+            *self
+                .cache
+                .lock()
+                .map_err(|_| "Codex cache lock poisoned".to_owned())? = CodexCache::default();
             self.pass.reset();
             return Ok(CodexDrainOutcome {
                 root_absent: true,
@@ -256,6 +261,15 @@ impl CodexSource {
                 })
                 .map_err(|error| error.to_string())?;
             if mode.is_full() {
+                cache.files.history.retain_unread(
+                    state,
+                    CODEX_SOURCE_KEY,
+                    READER_VERSION,
+                    recorded_at_ms,
+                    &mut files,
+                    &[],
+                    stop,
+                )?;
                 let live = home.join(SESSION_DIRECTORIES[0]);
                 files = cache.recent_first.order(
                     state,
@@ -328,6 +342,7 @@ impl BatchReader for CodexFiles<'_> {
         let stat = match crate::refresher::harness_drain::FileStat::read_in_lane(path, mode) {
             Ok(stat) => stat,
             Err(error) if archive => {
+                batch.files.checkpoints.insert(path.to_path_buf(), None);
                 outcome
                     .archive_retries
                     .push(format!("inspect Codex archive {}: {error}", path.display()));
@@ -335,6 +350,7 @@ impl BatchReader for CodexFiles<'_> {
                 return Ok(FilePart::Finished);
             }
             Err(error) => {
+                batch.files.checkpoints.insert(path.to_path_buf(), None);
                 outcome
                     .read_errors
                     .push(format!("stat Codex session {}: {error}", path.display()));
@@ -354,17 +370,9 @@ impl BatchReader for CodexFiles<'_> {
         if previous_failure.is_some_and(|failure| failure.handled) {
             return Ok(FilePart::Finished);
         }
-        let verified = self.cache.files.prefix_verified_ms.get(path).copied();
-        let check = mode.prefix_check(
-            path,
-            previous.is_some() || (archive && window.is_some()),
-            verified,
-            now,
-        );
-        let full_check = check == PrefixCheck::Full;
         let deferred = window.is_some_and(|window| {
-            (archive && window.defer_archive(&stat, now, full_check))
-                || (previous.is_some() && window.defer(path, &stat, now, full_check))
+            (archive && window.defer_archive(&stat))
+                || (previous.is_some() && window.defer(path, &stat, now))
         });
         if deferred {
             return Ok(FilePart::Finished);
@@ -373,12 +381,13 @@ impl BatchReader for CodexFiles<'_> {
         let (parse, transaction) = parse_codex_file_with_stop(
             path,
             previous.map(|point| CodexResumePoint::clone(point)),
-            check,
+            PrefixCheck::Window,
             self.stop,
             part,
         );
         if let Some(reason) = parse.io_error {
             transaction.rollback();
+            batch.files.checkpoints.insert(path.to_path_buf(), None);
             if self.stop.load(Ordering::Relaxed) {
                 return Err(SourceDrainError::Stopped);
             }
@@ -404,7 +413,7 @@ impl BatchReader for CodexFiles<'_> {
                     .push((path.to_path_buf(), FailedArchive { stat, handled }));
                 return Ok(FilePart::Finished);
             }
-            // The old resume point and full-check time stand.
+            // The old resume point stands.
             outcome.read_errors.push(format!(
                 "read Codex session file {}: {reason}",
                 path.display()
@@ -415,6 +424,11 @@ impl BatchReader for CodexFiles<'_> {
         batch.files.paths.push(path.to_path_buf());
         let next = &mut batch.files.next;
         let offset = parse.resume.as_ref().map(CodexResumePoint::offset);
+        let unresolved = parse.set_aside.iter().any(|entry| entry.spending_missing);
+        let open = parse
+            .resume
+            .as_ref()
+            .is_some_and(CodexResumePoint::awaits_usage);
         next.windows.insert(
             path.to_path_buf(),
             crate::refresher::harness_drain::WindowSchedule::after_read(
@@ -437,9 +451,6 @@ impl BatchReader for CodexFiles<'_> {
                         spending_missing: entry.spending_missing,
                     }),
             );
-        if let Some(verified) = mode.verified_after(check, parse.resumed, verified, now) {
-            next.prefix_verified_ms.insert(path.to_path_buf(), verified);
-        }
         if parse.more {
             next.unfinished.insert(path.to_path_buf());
         } else {
@@ -474,6 +485,13 @@ impl BatchReader for CodexFiles<'_> {
                 }),
             }
         }
+        batch.files.note_checkpoint(
+            &self.cache.files,
+            path,
+            parse.resumed,
+            unresolved,
+            !parse.more && !open,
+        );
         Ok(FilePart::of(parse.more))
     }
 
@@ -496,6 +514,11 @@ impl BatchReader for CodexFiles<'_> {
             &|| self.stop.load(Ordering::Relaxed),
             self.mode,
             more_to_read,
+            super::harness_drain::file_history::SaveFiles {
+                history: &mut self.cache.files.history,
+                changes: &batch.files.checkpoints,
+                now: self.recorded_at_ms,
+            },
         )
     }
 
@@ -543,6 +566,15 @@ impl crate::refresher::harness_drain::HarnessSource for CodexSource {
 
     fn source_key(&self) -> &'static str {
         CODEX_SOURCE_KEY
+    }
+
+    fn flush_history(&self, state: &SharedState) -> Result<(), String> {
+        self.cache
+            .lock()
+            .map_err(|_| "codex cache lock poisoned".to_owned())?
+            .files
+            .history
+            .flush(state, CODEX_SOURCE_KEY)
     }
 
     fn drain_for_health(
@@ -727,15 +759,16 @@ fn record_requests(
     stop_requested: &dyn Fn() -> bool,
     mode: DrainMode,
     more_to_read: bool,
+    files: super::harness_drain::file_history::SaveFiles<'_>,
 ) -> Result<(), SourceDrainError> {
-    if !mode.has_work(requests.len(), set_aside.len()) {
+    if !files.has_work() && !mode.has_work(requests.len(), set_aside.len()) {
         return Ok(());
     }
     use crate::refresher::harness_drain::{
         progress_mark, record_events_in_tx, record_set_aside_in_tx, Coverage, RecordTally,
     };
     let mut stopped = false;
-    let committed = mode.write(state, CODEX_SOURCE_KEY, |tx| {
+    let committed = mode.write_files(state, CODEX_SOURCE_KEY, Some(files), |tx| {
         if requests.is_empty() && stop_requested() {
             stopped = true;
             return Err("Codex ingest stopped".into());
@@ -892,15 +925,12 @@ mod tests {
     }
 
     #[test]
-    fn archive_steady_tick_skips_decode_but_changes_and_daily_deadline_wake_it() {
+    fn archive_steady_tick_skips_decode_until_it_changes() {
         let temp = TempDir::new().unwrap();
         let path = write_archive(temp.path(), "a.jsonl.zst", &parent_rollout());
         let state = test_state();
         let source = CodexSource::at(temp.path());
-        // The daily verification phase comes from the temporary path, so a fixed
-        // clock would put a full check inside this window on some runs. Start just
-        // after this path's daily deadline, so the next one is nearly a day away.
-        let start = crate::refresher::jsonl_schedule::phase(&path, 86_400_000) + 1;
+        let start = 1;
         assert!(drain(&source, &state, start).decompressed_bytes > 0);
         for now in [start + 1, start + 301_000, start + 3_601_000] {
             let outcome = drain(&source, &state, now);
@@ -931,7 +961,18 @@ mod tests {
             drain(&source, &state, start + 3_601_004).decompressed_bytes,
             0
         );
-        assert!(drain(&source, &state, start + 3_601_003 + 86_400_000).decompressed_bytes > 0);
+        assert_eq!(
+            drain(&source, &state, start + 3_601_003 + 86_400_000).decompressed_bytes,
+            0
+        );
+        crate::refresher::harness_drain::HarnessSource::flush_history(&source, &state).unwrap();
+        astrocyte_readers::read_io::reset_counts();
+        let restarted = CodexSource::at(temp.path());
+        assert_eq!(
+            drain(&restarted, &state, start + 3_601_004 + 86_400_000).decompressed_bytes,
+            0
+        );
+        assert_eq!(astrocyte_readers::read_io::counts().file_opens, 0);
         assert_eq!(event_refs(&state).len(), 2);
     }
 
@@ -1101,6 +1142,7 @@ mod tests {
         assert_eq!(quantities(&state, &supplemental)["input"], Some(100));
         assert_eq!(quantities(&state, &supplemental)["output"], Some(15));
         assert_eq!(quantities(&state, &format!("{TURN}:2"))["input"], Some(40));
+        forget_file_history(&state);
         let full = drain(&CodexSource::at(temp.path()), &state, 300);
         assert_eq!(full.exact_redeliveries, 3);
         assert_eq!(full.quarantined_redeliveries, 0);
@@ -1278,6 +1320,7 @@ mod tests {
         append(&path, &native);
         assert_eq!(drain(&source, &state, 300).rows_recorded, 1);
         write_archive(temp.path(), "a.jsonl.zst", &(contents + &native));
+        forget_file_history(&state);
         let replay = drain(&CodexSource::at(temp.path()), &state, 400);
         assert_eq!(replay.exact_redeliveries, 2);
         assert_eq!(replay.quarantined_redeliveries, 0);
@@ -1688,34 +1731,6 @@ mod tests {
         }
     }
 
-    /// A file that cannot be read when its daily whole-file check is due keeps
-    /// its old check time, so the first drain that can read it runs the check.
-    #[cfg(unix)]
-    #[test]
-    fn unreadable_codex_file_stays_due_for_its_daily_full_check() {
-        const DAY: i64 = 86_400_000;
-        let temp = TempDir::new().unwrap();
-        let bad = write_file(
-            temp.path(),
-            "sessions/a.jsonl",
-            &(session_meta(THREAD, None)
-                + &turn(1, "bad")
-                + &token_count(3, [1, 0, 0, 0, 0], [1, 0, 0, 0, 0])),
-        );
-        let state = test_state();
-        let source = CodexSource::at(temp.path());
-        let start = crate::refresher::jsonl_schedule::phase(&bad, DAY) + 1;
-        drain(&source, &state, start);
-        set_mode(&bad, 0o0);
-        assert_eq!(drain(&source, &state, start + DAY).read_errors.len(), 1);
-        let verified = |path: &Path| source.cache.lock().unwrap().files.prefix_verified_ms[path];
-        assert_eq!(verified(&bad), start);
-        set_mode(&bad, 0o600);
-        let checked = drain(&source, &state, start + DAY + 1);
-        assert_eq!((checked.files_read, checked.exact_redeliveries), (1, 0));
-        assert_eq!(verified(&bad), start + DAY + 1);
-    }
-
     const THREAD: &str = "019f48b9-8c8f-7351-8841-9387ce1e709f";
     const TURN: &str = "019f48b9-8d15-7612-a4ec-17a0ce833015";
     const FORK: &str = "019f48b9-cb62-7b40-9bb3-db9ad8062d69";
@@ -2034,7 +2049,7 @@ mod tests {
         );
     }
 
-    /// Re-reading, from scratch or from an archived copy, writes no new rows
+    /// Adding an archived copy reads only the archive. It writes no new events
     /// and no redelivery rows: a file reader is not a pushed producer.
     #[test]
     fn re_reads_and_archived_copies_write_no_rows() {
@@ -2054,13 +2069,22 @@ mod tests {
             again.files_by_directory,
             BTreeMap::from([("archived_sessions", 1), ("sessions", 1)])
         );
-        assert_eq!((again.rows_recorded, again.exact_redeliveries), (0, 4));
+        assert_eq!((again.rows_recorded, again.exact_redeliveries), (0, 2));
         assert_eq!(count(&state, "SELECT COUNT(*) FROM usage_event"), 2);
         assert_eq!(count(&state, "SELECT COUNT(*) FROM redelivery_log"), 0);
     }
 
-    /// A restart loses the in-memory file positions, so the reader delivers every
-    /// call again with the basis it first gave, not the operator's correction.
+    fn forget_file_history(state: &SharedState) {
+        state
+            .with_conn(|conn| {
+                conn.execute("DELETE FROM harness_file WHERE source_key='codex'", [])
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+    }
+
+    /// If there is no saved end mark, the reader delivers every call again
+    /// with its original basis, not the operator's correction.
     #[test]
     fn transcript_reread_after_a_basis_correction_is_an_exact_redelivery() {
         let temp = TempDir::new().unwrap();
@@ -2091,6 +2115,7 @@ mod tests {
         }
         let charges = count(&state, "SELECT COUNT(*) FROM priced_charge");
 
+        forget_file_history(&state);
         let again = drain(&CodexSource::at(temp.path()), &state, 1);
         assert_eq!((again.rows_recorded, again.exact_redeliveries), (0, 2));
         assert_eq!(again.quarantined_redeliveries, 0);

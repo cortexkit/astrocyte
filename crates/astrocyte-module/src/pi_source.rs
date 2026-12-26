@@ -37,11 +37,12 @@ use crate::harness_paths::{session_folders, OtherFolders, PiSettings, SessionFol
 use crate::refresher::harness_drain::read_batches::{
     read_in_batches, retain_paths, with_cache, BatchReader, FilePart, Lane, ReadPass, StagedFiles,
 };
-use crate::refresher::jsonl_schedule::{full_due, FileStat, WindowSchedule};
+use crate::refresher::jsonl_schedule::{FileStat, WindowSchedule};
 use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
 
 pub(crate) const PI_SOURCE_KEY: &str = "pi";
+const READER_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PiTotals {
@@ -182,31 +183,11 @@ struct CachedIdentity {
     submitted_in: u32,
 }
 
-/// How often a file's whole consumed prefix is re-hashed instead of just the
-/// trailing window, measured against the drain's `recorded_at_ms` clock.
-/// Ordinary drains verify only `PI_PREFIX_WINDOW_BYTES` before resuming; a
-/// drain at or past this interval verifies every consumed byte.
-///
-/// The gap this accepts: a rewrite of already-consumed bytes OUTSIDE the
-/// trailing window is not seen until the cadence fires. What that costs:
-/// records ingested before the rewrite changed on disk. The ledger is
-/// write-once, so when the periodic check (or any window mismatch) catches
-/// the rewrite, the full re-read re-delivers the changed records as
-/// same-identity-different-payload into `rejected_delivery` — visible, never
-/// silently absorbed — and records appended in the gap were read correctly
-/// throughout. Do not "fix" this back to a per-tick full hash: that is what
-/// re-read and re-hashed ~300 MB every drain on the one active Pi session
-/// file (~10 MB/s of continuous SHA-256 — the dominant share of the daemon's
-/// 6-8% of one core, measured in production 2026-09-23), growing with the
-/// file forever.
-const PI_FULL_PREFIX_VERIFY_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
-
 /// One file's bounded resume state. Both Pi roots stage this state until their
 /// ledger transaction commits; its verified header id travels with the offset.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PiFileState {
     resume: Option<PiResumePoint>,
-    prefix_verified_ms: Option<i64>,
     window: Option<WindowSchedule>,
 }
 
@@ -221,9 +202,8 @@ impl PiFileState {
         self.resume.as_ref().and_then(PiResumePoint::session_id)
     }
 
-    /// Metadata may wake a quiet file, but only a due content check may extend
-    /// its verification deadlines. Grown files resume after a bounded tail
-    /// check; the staggered full-prefix check still catches older rewrites.
+    /// Metadata may wake a quiet file, and a bounded tail check verifies its
+    /// resume point before the reader continues.
     pub(crate) fn read(
         &self,
         path: &Path,
@@ -257,30 +237,16 @@ impl PiFileState {
             });
         }
         let previous = resumable.then_some(self.resume.as_ref()).flatten();
-        let check = if previous.is_some()
-            && mode.is_full()
-            && full_due(
-                path,
-                self.prefix_verified_ms,
-                at,
-                PI_FULL_PREFIX_VERIFY_INTERVAL_MS,
-            ) {
-            PiPrefixCheck::Full
-        } else {
-            PiPrefixCheck::Window
-        };
         let window = resumable.then_some(self.window.as_ref()).flatten();
-        if previous.is_some()
-            && window
-                .is_some_and(|window| window.defer(path, &stat, at, check == PiPrefixCheck::Full))
-        {
+        if previous.is_some() && window.is_some_and(|window| window.defer(path, &stat, at)) {
             return Ok(PiFileRead {
                 state: self.clone(),
                 parsed: None,
                 has_unread_tail: false,
             });
         }
-        let parsed = parse_pi_file_part(path, previous, check, before_restart, part);
+        let parsed =
+            parse_pi_file_part(path, previous, PiPrefixCheck::Window, before_restart, part);
         let offset = parsed.resume.as_ref().map(PiResumePoint::offset);
         let start = previous
             .filter(|_| parsed.resumed)
@@ -296,12 +262,6 @@ impl PiFileState {
                 offset == Some(observed_len),
             ));
             state.resume = parsed.resume.clone();
-            state.prefix_verified_ms =
-                if mode.is_full() && (check == PiPrefixCheck::Full || !parsed.resumed) {
-                    Some(at)
-                } else {
-                    self.prefix_verified_ms
-                };
         }
         Ok(PiFileRead {
             state,
@@ -506,9 +466,7 @@ impl PiSource {
                         .cache
                         .lock()
                         .map_err(|_| "Pi cache lock poisoned".to_string())?;
-                    cache.identities.clear();
-                    cache.identities_by_file.clear();
-                    cache.ranks.clear();
+                    *cache = PiCache::default();
                     self.pass.reset();
                     return Ok(PiDrainOutcome {
                         root_absent: true,
@@ -531,7 +489,7 @@ impl PiSource {
         let pass = (mode.is_full() && resumable).then_some(&self.pass);
         let outcome = with_cache(&self.cache, "Pi", |cache| {
             let mut unlisted = Vec::new();
-            let files = mode
+            let mut files = mode
                 .files(&cache.files.windows, recorded_at_ms, || {
                     let found = session_files(folders, &|path| {
                         path.extension()
@@ -541,6 +499,17 @@ impl PiSource {
                     Ok(found.files)
                 })
                 .map_err(|error| format!("read Pi session root {}: {error}", root.display()))?;
+            if pass.is_some() {
+                cache.files.history.retain_unread(
+                    state,
+                    PI_SOURCE_KEY,
+                    READER_VERSION,
+                    recorded_at_ms,
+                    &mut files,
+                    &unlisted,
+                    stop,
+                )?;
+            }
             // The fast lane only follows files that grow and writes once, so it
             // needs no order between files and opens none to find one.
             let (files, unreadable) = if pass.is_some() {
@@ -624,6 +593,15 @@ impl crate::refresher::harness_drain::HarnessSource for PiSource {
 
     fn source_key(&self) -> &'static str {
         PI_SOURCE_KEY
+    }
+
+    fn flush_history(&self, state: &SharedState) -> Result<(), String> {
+        self.cache
+            .lock()
+            .map_err(|_| "pi cache lock poisoned".to_owned())?
+            .files
+            .history
+            .flush(state, PI_SOURCE_KEY)
     }
 
     fn drain_for_health(
@@ -790,6 +768,9 @@ impl BatchReader for PiFiles<'_> {
         outcome: &mut PiDrainOutcome,
     ) -> Result<FilePart, SourceDrainError> {
         if let Some(reason) = self.unreadable.remove(path) {
+            if self.resumable() {
+                batch.files.checkpoints.insert(path.to_path_buf(), None);
+            }
             report_unreadable(path, reason, outcome);
             return Ok(FilePart::Finished);
         }
@@ -801,7 +782,6 @@ impl BatchReader for PiFiles<'_> {
         let resumable = self.resumable();
         let previous = PiFileState {
             resume: self.cache.files.resume.get(path).cloned(),
-            prefix_verified_ms: self.cache.files.prefix_verified_ms.get(path).copied(),
             window: self.cache.files.windows.get(path).cloned(),
         };
         let read = match previous.read_part(
@@ -814,6 +794,9 @@ impl BatchReader for PiFiles<'_> {
         ) {
             Ok(read) => read,
             Err(reason) => {
+                if resumable {
+                    batch.files.checkpoints.insert(path.to_path_buf(), None);
+                }
                 report_unreadable(path, reason, outcome);
                 return Ok(FilePart::Finished);
             }
@@ -822,6 +805,9 @@ impl BatchReader for PiFiles<'_> {
             return Ok(FilePart::Finished);
         };
         if let Some(error) = parse.io_error {
+            if resumable {
+                batch.files.checkpoints.insert(path.to_path_buf(), None);
+            }
             let reason = format!("read Pi session file {}: {error}", path.display());
             report_unreadable(path, reason, outcome);
             return Ok(FilePart::Finished);
@@ -851,6 +837,9 @@ impl BatchReader for PiFiles<'_> {
             match session_header_timestamp(path, previous_header_scan, header_cacheable_to) {
                 Ok(header) => Some(header),
                 Err(reason) => {
+                    if resumable {
+                        batch.files.checkpoints.insert(path.to_path_buf(), None);
+                    }
                     report_unreadable(path, reason, outcome);
                     return Ok(FilePart::Finished);
                 }
@@ -865,13 +854,11 @@ impl BatchReader for PiFiles<'_> {
             if let Some(point) = read.state.resume {
                 next.resume.insert(path.to_path_buf(), point);
             }
-            if let Some(verified) = read.state.prefix_verified_ms {
-                next.prefix_verified_ms.insert(path.to_path_buf(), verified);
-            }
             if parse.more {
                 next.unfinished.insert(path.to_path_buf());
             }
         }
+        let evidence_before = batch.set_aside.len();
         batch
             .set_aside
             .extend(parse.set_aside.into_iter().map(|(offset, reason)| {
@@ -907,6 +894,15 @@ impl BatchReader for PiFiles<'_> {
             // result still holds under the new resume point.
             if let (Some(scan), Some(_)) = (previous_header_scan, header_cacheable_to) {
                 batch.header_scans.insert(path.to_path_buf(), scan);
+            }
+            if resumable {
+                batch.files.note_checkpoint(
+                    &self.cache.files,
+                    path,
+                    parse.resumed,
+                    batch.set_aside.len() != evidence_before || parse.skipped_lines > 0,
+                    !parse.more,
+                );
             }
             return Ok(read);
         };
@@ -957,6 +953,15 @@ impl BatchReader for PiFiles<'_> {
         if let Some(rank) = rank {
             batch.ranks.insert(path.to_path_buf(), rank);
         }
+        if resumable {
+            batch.files.note_checkpoint(
+                &self.cache.files,
+                path,
+                parse.resumed,
+                batch.set_aside.len() != evidence_before || parse.skipped_lines > 0,
+                !parse.more,
+            );
+        }
         Ok(read)
     }
 
@@ -984,9 +989,16 @@ impl BatchReader for PiFiles<'_> {
         batch.resubmitted = resubmitted;
         outcome.observations_deduplicated += observations_deduplicated;
         let waiting = &self.cache.payer_wait;
-        if !self
-            .mode
-            .has_work(requests.len() + waiting.len(), batch.set_aside.len())
+        let resumable = self.resumable();
+        let files = resumable.then_some(super::harness_drain::file_history::SaveFiles {
+            history: &mut self.cache.files.history,
+            changes: &batch.files.checkpoints,
+            now: self.recorded_at_ms,
+        });
+        if !files.as_ref().is_some_and(|files| files.has_work())
+            && !self
+                .mode
+                .has_work(requests.len() + waiting.len(), batch.set_aside.len())
         {
             return Ok(waiting.clone());
         }
@@ -1003,6 +1015,7 @@ impl BatchReader for PiFiles<'_> {
             outcome,
             &|| self.stop.load(Ordering::Relaxed),
             waiting,
+            files,
         )
     }
 
@@ -1507,6 +1520,7 @@ fn record_requests(
     outcome: &mut PiDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     payer_wait: &super::thalamus_payer_join::WaitQueue,
+    save_files: Option<super::harness_drain::file_history::SaveFiles<'_>>,
 ) -> Result<super::thalamus_payer_join::WaitQueue, SourceDrainError> {
     let calls = requests
         .into_iter()
@@ -1529,6 +1543,7 @@ fn record_requests(
         outcome,
         stop_requested,
         payer_wait,
+        save_files,
     )
 }
 
@@ -1560,6 +1575,7 @@ pub(crate) fn record_calls(
         outcome,
         stop_requested,
         payer_wait,
+        None,
     )
 }
 
@@ -1580,6 +1596,7 @@ fn record_calls_of_pass(
     outcome: &mut PiDrainOutcome,
     stop_requested: &dyn Fn() -> bool,
     payer_wait: &super::thalamus_payer_join::WaitQueue,
+    save_files: Option<super::harness_drain::file_history::SaveFiles<'_>>,
 ) -> Result<super::thalamus_payer_join::WaitQueue, SourceDrainError> {
     use crate::refresher::harness_drain::{
         progress_mark, record_events_in_tx, record_set_aside_in_tx, RecordTally,
@@ -1592,118 +1609,124 @@ fn record_calls_of_pass(
     };
     let await_session_snapshot = source_key == super::pi_thalamus_source::SOURCE_KEY
         && super::thalamus_payer_join::snapshot_wait_enabled(state);
-    let committed = mode.write(state, source_key, |tx| {
-        if stop_requested() {
-            stopped = true;
-            return Err("Pi ingest stopped".into());
-        }
-        let mut newly_seen = record_set_aside_in_tx(tx, source_key, set_aside, recorded_at_ms)?;
-        let mut payer = payer_wait.resolve_in_tx(
-            tx,
-            "pi",
-            calls,
-            recorded_at_ms,
-            await_session_snapshot,
-            super::thalamus_payer_join::PayerReads::of(state),
-        )?;
-        let mut fork_copies = 0;
-        if source_key == PI_SOURCE_KEY {
-            let mut kept = Vec::with_capacity(payer.ready.len());
-            for request in std::mem::take(&mut payer.ready) {
-                if is_recorded_fork_copy(tx, &request)? {
-                    fork_copies += 1;
-                } else {
-                    kept.push(request);
-                }
+    let committed = mode.write_files_when(
+        state,
+        source_key,
+        save_files,
+        |tx| {
+            if stop_requested() {
+                stopped = true;
+                return Err("Pi ingest stopped".into());
             }
-            payer.ready = kept;
-        }
-        let mut dispositions = record_events_in_tx(
-            state,
-            tx,
-            "Pi",
-            &payer.ready,
-            None,
-            recorded_at_ms,
-            stop_requested,
-            &mut stopped,
-        )?;
-        let mut copied = 0;
-        let mut conflicting_copies = HashSet::new();
-        let mut conflicts = Vec::new();
-        for call in &payer.declared_pi {
-            let request = &call.request;
-            let id = astrocyte_core::fact::event_id(
-                &request.producer,
-                request.producer_lineage.as_deref(),
-                &request.producer_ref,
-            )
-            .map_err(|e| format!("derive Pi identity: {e:?}"))?;
-            let stored: Option<i64> = tx
-                .query_row(
-                    "SELECT event_key FROM usage_event WHERE event_id=?1",
-                    [&id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?;
-            if let Some(event_key) = stored {
-                if copy_tokens_match(tx, event_key, &call.transcript_measurements)
-                    .map_err(|error| error.to_string())?
-                    || copy_stopped_usage_matches(tx, event_key, call)?
-                {
-                    copied += 1;
-                } else {
-                    let location = &call.location;
-                    conflicting_copies.insert(location.path.clone());
-                    conflicts.push(super::SetAsideRecord {
-                        locator: format!("{:?}:byte:{}", location.path, location.offset),
-                        reason: format!(
-                            "Pi token measurements disagree with recorded call {}",
-                            request.producer_ref
-                        ),
-                        spending_missing: false,
-                    });
+            let mut newly_seen = record_set_aside_in_tx(tx, source_key, set_aside, recorded_at_ms)?;
+            let mut payer = payer_wait.resolve_in_tx(
+                tx,
+                "pi",
+                calls,
+                recorded_at_ms,
+                await_session_snapshot,
+                super::thalamus_payer_join::PayerReads::of(state),
+            )?;
+            let mut fork_copies = 0;
+            if source_key == PI_SOURCE_KEY {
+                let mut kept = Vec::with_capacity(payer.ready.len());
+                for request in std::mem::take(&mut payer.ready) {
+                    if is_recorded_fork_copy(tx, &request)? {
+                        fork_copies += 1;
+                    } else {
+                        kept.push(request);
+                    }
                 }
-                continue;
+                payer.ready = kept;
             }
-            dispositions.extend(record_events_in_tx(
+            let mut dispositions = record_events_in_tx(
                 state,
                 tx,
                 "Pi",
-                std::slice::from_ref(request),
+                &payer.ready,
                 None,
                 recorded_at_ms,
                 stop_requested,
                 &mut stopped,
+            )?;
+            let mut copied = 0;
+            let mut conflicting_copies = HashSet::new();
+            let mut conflicts = Vec::new();
+            for call in &payer.declared_pi {
+                let request = &call.request;
+                let id = astrocyte_core::fact::event_id(
+                    &request.producer,
+                    request.producer_lineage.as_deref(),
+                    &request.producer_ref,
+                )
+                .map_err(|e| format!("derive Pi identity: {e:?}"))?;
+                let stored: Option<i64> = tx
+                    .query_row(
+                        "SELECT event_key FROM usage_event WHERE event_id=?1",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|error| error.to_string())?;
+                if let Some(event_key) = stored {
+                    if copy_tokens_match(tx, event_key, &call.transcript_measurements)
+                        .map_err(|error| error.to_string())?
+                        || copy_stopped_usage_matches(tx, event_key, call)?
+                    {
+                        copied += 1;
+                    } else {
+                        let location = &call.location;
+                        conflicting_copies.insert(location.path.clone());
+                        conflicts.push(super::SetAsideRecord {
+                            locator: format!("{:?}:byte:{}", location.path, location.offset),
+                            reason: format!(
+                                "Pi token measurements disagree with recorded call {}",
+                                request.producer_ref
+                            ),
+                            spending_missing: false,
+                        });
+                    }
+                    continue;
+                }
+                dispositions.extend(record_events_in_tx(
+                    state,
+                    tx,
+                    "Pi",
+                    std::slice::from_ref(request),
+                    None,
+                    recorded_at_ms,
+                    stop_requested,
+                    &mut stopped,
+                )?);
+            }
+            newly_seen.extend(record_set_aside_in_tx(
+                tx,
+                source_key,
+                &conflicts,
+                recorded_at_ms,
             )?);
-        }
-        newly_seen.extend(record_set_aside_in_tx(
-            tx,
-            source_key,
-            &conflicts,
-            recorded_at_ms,
-        )?);
-        let mark = update_runtime.then(|| {
-            // A call that waits for its payer isn't recorded yet.
-            let coverage = match coverage {
-                Coverage::Complete if !payer.next.is_empty() => Coverage::MoreToRead,
-                coverage => coverage,
-            };
-            progress_mark(source_key, "Pi", recorded_at_ms, coverage)
-        });
-        Ok((
-            (
-                dispositions,
-                newly_seen,
-                payer,
-                copied,
-                conflicting_copies,
-                fork_copies,
-            ),
-            mark,
-        ))
-    });
+            let mark = update_runtime.then(|| {
+                // A call that waits for its payer isn't recorded yet.
+                let coverage = match coverage {
+                    Coverage::Complete if !payer.next.is_empty() => Coverage::MoreToRead,
+                    coverage => coverage,
+                };
+                progress_mark(source_key, "Pi", recorded_at_ms, coverage)
+            });
+            Ok((
+                (
+                    dispositions,
+                    newly_seen,
+                    payer,
+                    copied,
+                    conflicting_copies,
+                    fork_copies,
+                ),
+                mark,
+            ))
+        },
+        |(_, _, payer, _, _, _)| payer.next.is_empty(),
+    );
     let (dispositions, newly_seen, payer, copied, conflicting_copies, fork_copies) = match committed
     {
         Ok(committed) => committed,
@@ -1955,6 +1978,7 @@ fn drain_file_without_cache(
         &mut outcome,
         &|| false,
         &super::thalamus_payer_join::WaitQueue::default(),
+        None,
     )?;
     Ok(outcome)
 }
@@ -2016,7 +2040,7 @@ mod tests {
         let reread = PiSource::at(temp.path())
             .drain(&state, 200, &NEVER_STOP)
             .unwrap();
-        assert_eq!(reread.exact_redeliveries, 4);
+        assert_eq!(reread.exact_redeliveries, 0);
         assert_eq!(reread.quarantined_redeliveries, 0);
     }
 
@@ -3044,12 +3068,12 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
         assert_eq!(replay.rows_recorded, 0);
         assert_eq!(replay.exact_redeliveries, 1);
         assert_eq!(replay.quarantined_redeliveries, 0);
-        // A fresh reader also replays the file without its process-local caches.
+        // A fresh reader can use the saved end mark.
         let replay = PiSource::at(&sessions)
             .drain(&state, PI_COMPLETED + 86_400_000, &NEVER_STOP)
             .unwrap();
         assert_eq!(replay.rows_recorded, 0);
-        assert_eq!(replay.exact_redeliveries, 1);
+        assert_eq!(replay.exact_redeliveries, 0);
         assert_eq!(replay.quarantined_redeliveries, 0);
         assert_eq!(ledger_dump(&state), before);
         assert_eq!(table_count(&state, "rejected_delivery"), 0);
@@ -3174,6 +3198,7 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
             0
         );
         assert_eq!(source.cache.lock().unwrap().payer_wait.len(), 1);
+        assert_eq!(table_count(&state, "harness_file"), 0);
         drop(source);
         payer_call(&store, "attempt-1", "pi:response:response-1", "vault-login");
         payer_tick(&payer, &state, PI_COMPLETED + 2);
@@ -3189,7 +3214,7 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
         let source = PiSource::at(&sessions);
         let replay = source.drain(&state, PI_COMPLETED + 3, &NEVER_STOP).unwrap();
         assert_eq!(replay.rows_recorded, 0);
-        assert_eq!(replay.exact_redeliveries, 1);
+        assert_eq!(replay.exact_redeliveries, 0);
         assert_eq!(table_count(&state, "usage_event"), 1);
         state
             .with_conn(|conn| {
@@ -3547,151 +3572,6 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
             "only the appended record is read"
         );
         assert_eq!(per_tick.quarantined_redeliveries, 0);
-
-        // One more append, and the full verification interval has elapsed.
-        fs::write(
-            &path,
-            format!(
-                "{rewritten}{}\n{}\n",
-                message_line("entry-2", "response-2", 21),
-                message_line("entry-3", "response-3", 31)
-            ),
-        )
-        .unwrap();
-        let due = source
-            .drain(
-                &state,
-                200 + PI_FULL_PREFIX_VERIFY_INTERVAL_MS + 1_000,
-                &NEVER_STOP,
-            )
-            .unwrap();
-        assert_eq!(
-            due.files_resumed, 0,
-            "the due full check must catch the rewrite"
-        );
-        assert_eq!(due.parsed.records, 3, "the whole file is parsed again");
-        assert_eq!(due.rows_recorded, 1, "response-3 is new");
-        assert_eq!(due.exact_redeliveries, 1, "response-2 is unchanged");
-        assert_eq!(
-            due.quarantined_redeliveries, 1,
-            "response-1 kept its identity but changed payload"
-        );
-    }
-
-    /// The production shape the single-jump test above cannot see: the active
-    /// session file grows on EVERY tick, so every tick resumes it through
-    /// the window check. A middle rewrite outside the window must stay
-    /// uncaught while less than the full-verification interval has elapsed
-    /// since the last full verification, and the first drain at or past that
-    /// point must catch it — no matter how many window-verified resumes
-    /// happened in between. Counting a window-verified resume as a full
-    /// verification (refreshing the stored verification time on the
-    /// carry-forward branch) would push the full check out forever on
-    /// exactly the file it exists for; that mutant reddens this test.
-    #[test]
-    fn pi_file_growing_every_tick_still_gets_its_periodic_full_verification() {
-        let temp = TempDir::new().unwrap();
-        let contents = padded(
-            format!(
-                "{PAD_TEST_HEADER}\n{}\n",
-                message_line("entry-1", "response-1", 11)
-            ),
-            PI_PREFIX_WINDOW_BYTES as usize * 2,
-        );
-        let path = write_fixture(temp.path(), "encoded", &contents);
-        let state = test_state();
-        let source = PiSource::at(temp.path());
-        // Start at the file's daily phase so its next deadline is a literal day.
-        let start = crate::refresher::jsonl_schedule::phase(&path, 86_400_000);
-        assert_eq!(
-            source
-                .drain(&state, start, &NEVER_STOP)
-                .unwrap()
-                .parsed
-                .records,
-            1
-        );
-
-        // Append on every hourly tick of the fake clock for a full day.
-        // On tick 5 the same append also carries a same-length rewrite of
-        // entry-1, far outside the trailing window.
-        let tick_ms = 3_600_000_i64;
-        let ticks_per_interval = 24;
-        let mut current = contents;
-        for tick in 1..=ticks_per_interval {
-            if tick == 5 {
-                current = current.replacen(
-                    &message_line("entry-1", "response-1", 11),
-                    &message_line("entry-1", "response-1", 19),
-                    1,
-                );
-            }
-            current.push_str(&format!(
-                "{}\n",
-                message_line(&format!("entry-t{tick}"), &format!("response-t{tick}"), 21)
-            ));
-            fs::write(&path, &current).unwrap();
-            let outcome = source
-                .drain(&state, start + tick * tick_ms, &NEVER_STOP)
-                .unwrap();
-            if tick * tick_ms < 86_400_000 {
-                assert_eq!(
-                    outcome.files_resumed, 1,
-                    "tick {tick}: no full verification is due yet"
-                );
-                assert_eq!(outcome.parsed.records, 1, "tick {tick}: append only");
-                assert_eq!(outcome.quarantined_redeliveries, 0, "tick {tick}");
-            } else {
-                assert_eq!(
-                    outcome.files_resumed, 0,
-                    "the first drain at the interval must re-read in full"
-                );
-                assert_eq!(
-                    outcome.parsed.records,
-                    u64::try_from(ticks_per_interval).unwrap() + 1,
-                    "the whole file is parsed again"
-                );
-                assert_eq!(outcome.quarantined_redeliveries, 1, "entry-1 changed");
-            }
-        }
-    }
-
-    #[test]
-    fn pi_daily_deadlines_stay_staggered_as_inventory_grows() {
-        use crate::refresher::jsonl_schedule::phase;
-        let temp = TempDir::new().unwrap();
-        let contents = padded(
-            format!(
-                "{PAD_TEST_HEADER}\n{}\n",
-                message_line("entry", "response", 11)
-            ),
-            131_072,
-        );
-        let mut deadlines = Vec::new();
-        for index in 0..32 {
-            let path = write_fixture(temp.path(), &format!("project-{index}"), &contents);
-            let phase = phase(&path, 86_400_000);
-            deadlines.push((if phase == 0 { 86_400_000 } else { phase }, path));
-        }
-        deadlines.sort();
-        assert!(deadlines.windows(2).all(|pair| pair[0].0 != pair[1].0));
-        let source = PiSource::at(temp.path());
-        let state = test_state();
-        source.drain(&state, 0, &NEVER_STOP).unwrap();
-        for (index, (deadline, path)) in deadlines.iter().take(8).enumerate() {
-            write_fixture(temp.path(), &format!("added-{index}"), &contents);
-            source.drain(&state, deadline - 1, &NEVER_STOP).unwrap();
-            assert_eq!(
-                source.cache.lock().unwrap().files.prefix_verified_ms[path],
-                0
-            );
-            let due = source.drain(&state, *deadline, &NEVER_STOP).unwrap();
-            assert!(due.hashed_bytes >= u64::try_from(contents.len()).unwrap());
-            assert_eq!(
-                source.cache.lock().unwrap().files.prefix_verified_ms[path],
-                *deadline
-            );
-        }
     }
 
     /// A truncated file (size below the stored offset) and an atomic replace
@@ -4125,6 +4005,7 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
                 asked.get() == 3
             },
             &super::super::thalamus_payer_join::WaitQueue::default(),
+            None,
         );
 
         assert_eq!(result.unwrap_err(), SourceDrainError::Stopped);

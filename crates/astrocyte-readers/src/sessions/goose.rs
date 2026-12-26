@@ -54,7 +54,7 @@
 use super::normalize_workspace_key;
 use super::roles::DerivedRole;
 use rusqlite::types::Value;
-use rusqlite::{Connection, Row, Statement};
+use rusqlite::{Connection, OptionalExtension, Row, Statement};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -199,10 +199,18 @@ pub struct GooseReadFrom {
     pub updated: Option<f64>,
     /// Sessions to read again even if they did not change.
     pub recheck: HashSet<String>,
-    /// Read the ledger rows whose id is higher than this one.
-    pub request_id: i64,
+    /// Last committed row of each table, together with the value needed to
+    /// tell that row from a new record using the same number.
+    pub requests: Option<GooseAnchor>,
+    pub sessions: Option<GooseAnchor>,
     /// Ledger rows to read at most.
     pub request_limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GooseAnchor {
+    rowid: i64,
+    record: String,
 }
 
 /// Result of one [`read_goose`] call.
@@ -216,18 +224,25 @@ pub struct GooseRead {
     pub through: Option<f64>,
     /// Unreadable rows must be reconsidered even if their update time is old.
     pub recheck: HashSet<String>,
-    /// IDs seen by the main query, including sessions without usable usage.
-    /// Only a read without an `updated` cursor inventories the whole store.
-    pub seen: HashSet<String>,
+    pub restarted: bool,
+    pub sessions_anchor: Option<GooseAnchor>,
     /// The database has `usage_ledger`.
     pub has_ledger: bool,
     /// Ordered by id.
     pub requests: Vec<GooseRequest>,
     pub unreadable_requests: Vec<GooseUnreadableRequest>,
-    /// The highest ledger id this read saw, for the next `request_id`.
-    pub last_request_id: Option<i64>,
+    /// The highest ledger id this read saw, including unreadable rows.
+    pub requests_anchor: Option<GooseAnchor>,
+    pub unreadable_sessions: Vec<GooseUnreadableSession>,
     /// The read stopped at `request_limit`, so more rows may follow.
     pub more_requests: bool,
+}
+
+#[derive(Debug)]
+pub struct GooseUnreadableSession {
+    pub rowid: i64,
+    pub provider: Option<String>,
+    pub reason: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -255,13 +270,22 @@ fn readonly_uri(path: &Path) -> Result<String, String> {
     Ok(crate::sqlite_uri::sqlite_readonly_uri(raw))
 }
 
-const SESSIONS_QUERY: &str = "SELECT id, working_dir, created_at, updated_at, provider_name,
+const SESSIONS_QUERY: &str = "SELECT rowid, id, working_dir, created_at, updated_at, provider_name,
         model_config_json, accumulated_input_tokens, accumulated_output_tokens,
         accumulated_cache_read_tokens, accumulated_cache_write_tokens,
         julianday(updated_at) AS update_ordinal FROM sessions";
 
 /// The rows that `cost_source` marks as carried forward are no requests.
 const NO_REQUEST: &str = "'carried_forward'";
+
+// Only producer-owned ledger fields identify a request. The session joined to
+// it can change its provider or working directory without replacing that row.
+const REQUEST_RECORD: &str = "json_array(typeof(l.session_id),hex(l.session_id),
+    typeof(l.created_timestamp),hex(l.created_timestamp),typeof(l.model),hex(l.model),
+    typeof(l.input_tokens),hex(l.input_tokens),typeof(l.output_tokens),hex(l.output_tokens),
+    typeof(l.cache_read_tokens),hex(l.cache_read_tokens),typeof(l.cache_write_tokens),
+    hex(l.cache_write_tokens),typeof(l.cost_source),hex(l.cost_source))";
+const SESSION_RECORD: &str = "json_array(typeof(id),hex(id))";
 
 /// When the database got `usage_ledger`: that is part of schema version 15,
 /// and a new database starts with its current version only.
@@ -289,20 +313,28 @@ pub fn read_goose(db_path: &Path, from: &GooseReadFrom) -> Result<GooseRead, Str
     let connection =
         super::sqlite_read::open_read_snapshot(readonly_uri(db_path)?, db_path, "Goose")?;
     let mut ledger = LedgerSums::open(&connection)?;
+    let (from, restarted) = checked_start(&connection, ledger.is_some(), from)
+        .map_err(|error| format!("check Goose position: {error}"))?;
     let mut read = GooseRead {
         has_ledger: ledger.is_some(),
+        restarted,
+        requests_anchor: from.requests.clone(),
+        sessions_anchor: from.sessions.clone(),
         ..GooseRead::default()
     };
     if ledger.is_some() && from.request_limit > 0 {
-        read_requests(&connection, from, &mut read)
+        read_requests(&connection, &from, &mut read)
             .map_err(|error| format!("read Goose usage ledger: {error}"))?;
     }
 
     let mut statement = connection
-        .prepare(&format!("{SESSIONS_QUERY} WHERE ?1 IS NULL OR julianday(updated_at)>=?1 OR julianday(updated_at) IS NULL OR typeof(id)!='text' OR id='' ORDER BY id"))
+        .prepare(&format!("{SESSIONS_QUERY} WHERE julianday(updated_at)>=?1 OR ?2 IS NULL OR rowid>?2 ORDER BY id"))
         .map_err(|error| format!("prepare Goose sessions query: {error}"))?;
     let mut rows = statement
-        .query([from.updated])
+        .query(rusqlite::params![
+            from.updated,
+            from.sessions.as_ref().map(|anchor| anchor.rowid)
+        ])
         .map_err(|error| format!("query Goose sessions: {error}"))?;
     let mut seen = HashSet::new();
     loop {
@@ -337,8 +369,64 @@ pub fn read_goose(db_path: &Path, from: &GooseReadFrom) -> Result<GooseRead, Str
     }
     read.sessions
         .sort_by(|left, right| left.session_id.cmp(&right.session_id));
-    read.seen = seen;
+    read.sessions_anchor = connection
+        .query_row(
+            &format!("SELECT rowid,{SESSION_RECORD} FROM sessions ORDER BY rowid DESC LIMIT 1"),
+            [],
+            |row| {
+                Ok(GooseAnchor {
+                    rowid: row.get(0)?,
+                    record: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| format!("anchor Goose sessions: {error}"))?;
     Ok(read)
+}
+
+fn anchor_rowid(anchor: Option<&GooseAnchor>) -> i64 {
+    anchor.map_or(0, |anchor| anchor.rowid)
+}
+
+fn checked_start(
+    connection: &Connection,
+    has_ledger: bool,
+    from: &GooseReadFrom,
+) -> rusqlite::Result<(GooseReadFrom, bool)> {
+    let fits = |anchor: &GooseAnchor, sql: &str| -> rusqlite::Result<bool> {
+        let record = connection
+            .query_row(sql, [anchor.rowid], |row| row.get::<_, String>(0))
+            .optional()?;
+        Ok(record.as_ref() == Some(&anchor.record))
+    };
+    let requests_fit = match &from.requests {
+        Some(anchor) => {
+            has_ledger
+                && fits(
+                    anchor,
+                    &format!("SELECT {REQUEST_RECORD} FROM usage_ledger l WHERE l.id=?1"),
+                )?
+        }
+        None => true,
+    };
+    let sessions_fit = match &from.sessions {
+        Some(anchor) => fits(
+            anchor,
+            &format!("SELECT {SESSION_RECORD} FROM sessions WHERE rowid=?1"),
+        )?,
+        None => from.updated.is_none(),
+    };
+    if requests_fit && sessions_fit {
+        return Ok((from.clone(), false));
+    }
+    Ok((
+        GooseReadFrom {
+            request_limit: from.request_limit,
+            ..GooseReadFrom::default()
+        },
+        true,
+    ))
 }
 
 fn text(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<String>> {
@@ -363,17 +451,21 @@ fn read_requests(
                 l.cache_read_tokens AS cache_read_tokens,
                 l.cache_write_tokens AS cache_write_tokens,
                 l.cost_source IS {NO_REQUEST} AS carried_forward,
-                s.provider_name AS provider_name, s.working_dir AS working_dir
+                s.provider_name AS provider_name, s.working_dir AS working_dir,
+                {REQUEST_RECORD} AS anchor
          FROM usage_ledger l LEFT JOIN sessions s ON s.id=l.session_id
          WHERE l.id>?1 ORDER BY l.id LIMIT ?2"
     ))?;
     let limit = i64::try_from(from.request_limit).unwrap_or(i64::MAX);
-    let mut rows = statement.query([from.request_id, limit])?;
+    let mut rows = statement.query([anchor_rowid(from.requests.as_ref()), limit])?;
     let mut rows_read = 0;
     while let Some(row) = rows.next()? {
         rows_read += 1;
         let id = row.get("id")?;
-        read.last_request_id = Some(id);
+        read.requests_anchor = Some(GooseAnchor {
+            rowid: id,
+            record: row.get("anchor")?,
+        });
         if row.get("carried_forward")? {
             continue;
         }
@@ -578,7 +670,6 @@ fn read_row(
         .is_some_and(|since| created_at_ms.is_some_and(|created| created >= since));
     // A chat from after the ledger has its usage in there, so a total that
     // can't be read hides nothing.
-    let unreadable = u64::from(!created_with_ledger);
     let counters = [
         "accumulated_input_tokens",
         "accumulated_output_tokens",
@@ -591,7 +682,9 @@ fn read_row(
         match value? {
             Ok(value) => *slot = value,
             Err(()) => {
-                read.counts.unreadable_rows += unreadable;
+                if !created_with_ledger {
+                    unreadable_session(row, read, "session has an unreadable accumulated counter")?;
+                }
                 return Ok(());
             }
         }
@@ -601,7 +694,7 @@ fn read_row(
         return Ok(());
     }
     let Some(session_id) = text(row, "id")?.filter(|id| !id.is_empty()) else {
-        read.counts.unreadable_rows += 1;
+        unreadable_session(row, read, "session with usage has no readable id")?;
         return Ok(());
     };
     let total = Counters {
@@ -615,7 +708,13 @@ fn read_row(
         None => (false, Ok(total)),
     };
     let Ok(rest) = rest else {
-        read.counts.unreadable_rows += unreadable;
+        if !created_with_ledger {
+            unreadable_session(
+                row,
+                read,
+                "cannot separate unreadable requests from the accumulated session counters",
+            )?;
+        }
         return Ok(());
     };
     read.sessions.push(GooseSession {
@@ -630,6 +729,20 @@ fn read_row(
         has_requests,
         created_with_ledger,
         usage: GooseUsage::of_total(rest),
+    });
+    Ok(())
+}
+
+fn unreadable_session(
+    row: &Row<'_>,
+    read: &mut GooseRead,
+    reason: &'static str,
+) -> rusqlite::Result<()> {
+    read.counts.unreadable_rows += 1;
+    read.unreadable_sessions.push(GooseUnreadableSession {
+        rowid: row.get("rowid")?,
+        provider: non_blank(text(row, "provider_name")?),
+        reason,
     });
     Ok(())
 }
@@ -772,10 +885,13 @@ mod tests {
     }
 
     fn requests_after(path: &Path, request_id: i64, request_limit: usize) -> GooseRead {
+        let requests = (request_id > 0)
+            .then(|| requests_after(path, 0, usize::try_from(request_id).unwrap()).requests_anchor)
+            .flatten();
         read_goose(
             path,
             &GooseReadFrom {
-                request_id,
+                requests,
                 request_limit,
                 ..GooseReadFrom::default()
             },
@@ -841,13 +957,16 @@ mod tests {
         let (_dir, path) = ledger_store(&[row; 5]);
         let first = requests_after(&path, 0, 2);
         assert_eq!(
-            (first.last_request_id, first.more_requests),
+            (
+                first.requests_anchor.map(|anchor| anchor.rowid),
+                first.more_requests
+            ),
             (Some(2), true)
         );
         let last = requests_after(&path, 2, 4);
         let ids: Vec<_> = last.requests.iter().map(|request| request.id).collect();
         assert_eq!((ids, last.more_requests), (vec![3, 4, 5], false));
-        assert_eq!(requests_after(&path, 5, 2).last_request_id, None);
+        assert!(requests_after(&path, 5, 2).requests.is_empty());
     }
 
     #[test]

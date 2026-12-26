@@ -233,7 +233,13 @@ impl GeminiParseState {
         counts.token_messages += 1;
         let Ok(message) = GeminiMessage::deserialize(value) else {
             counts.skipped_lines += 1;
-            counts.unreadable_usage += u64::from(!tokens_value.is_null());
+            if !tokens_value.is_null() {
+                counts.unreadable_usage += 1;
+                dropped.push(DroppedUsage {
+                    place: place(),
+                    reason: "Gemini CLI token message could not be decoded",
+                });
+            }
             return;
         };
         let Some(tokens) = message.tokens else {
@@ -428,6 +434,10 @@ fn parse_document(document: &GeminiDocument) -> GeminiDocumentParse {
     let text = text.trim_start_matches('\u{feff}');
     let Ok(session) = serde_json::from_str::<GeminiSession>(text) else {
         parse.counts.unreadable_documents = 1;
+        parse.dropped.push(DroppedUsage {
+            place: "document".to_owned(),
+            reason: "Gemini CLI recording could not be decoded as a chat document",
+        });
         return parse;
     };
     let mut state = GeminiParseState {

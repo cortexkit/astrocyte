@@ -574,3 +574,24 @@ CREATE TABLE run_end_learned (
 CREATE INDEX run_event_thalamus_chat ON run_event(session_ref,at_ms)
     WHERE runner='thalamus' AND kind='started';
 "#;
+
+pub(in crate::store) const V111: &str = r#"
+-- The metadata of each chat file that was read to a settled end.
+CREATE TABLE harness_file (
+    source_key TEXT NOT NULL REFERENCES source_runtime(source_key) ON DELETE CASCADE,
+    path BLOB NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK(size_bytes>=0),
+    modified_ns INTEGER NOT NULL,
+    identity TEXT NOT NULL,
+    reader_version INTEGER NOT NULL,
+    PRIMARY KEY (source_key,path)
+) STRICT, WITHOUT ROWID;
+
+-- A rebuildable position, not evidence. The Goose reader verifies it in its
+-- own read-only snapshot before using it, and can begin again without it.
+CREATE TABLE goose_position (
+    source_key TEXT PRIMARY KEY REFERENCES source_runtime(source_key) ON DELETE CASCADE,
+    path BLOB NOT NULL,
+    position TEXT NOT NULL CHECK(json_valid(position))
+) STRICT, WITHOUT ROWID;
+"#;

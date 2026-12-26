@@ -72,8 +72,8 @@ A library shared by two binaries: `main.rs` (`ck-astrocyte`) and the tool
 - Harness sources, one per source key: `claude_code_source.rs`, `codex_source.rs`,
   `opencode_source.rs`, `opencode_v2_source.rs`, `pi_source.rs`,
   `gemini_source.rs`, `goose_source.rs`, `omp_source.rs`, `kimi_source.rs`.
-  `jsonl_schedule.rs` holds each JSONL file's next read deadlines, such as the
-  staggered daily full re-read.
+  `jsonl_schedule.rs` schedules quiet-file tail checks.
+  `refresher/file_history.rs` saves metadata to skip unchanged files.
 - Declared folders: `declared_roots.rs` (roots, containment and atomic acks),
   `claude_thalamus_source.rs`, `pi_thalamus_source.rs` and
   `opencode_thalamus_source.rs`. `harness_paths.rs` resolves every harness path.

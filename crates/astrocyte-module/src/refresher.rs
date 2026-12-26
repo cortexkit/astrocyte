@@ -989,6 +989,15 @@ fn run_loop_full_with_clock(
         }
     }
     vault.join();
+    let ingest = state.desired_config().harness_ingest;
+    for source in file_sources
+        .all()
+        .filter(|source| ingest.ingests(ingest_key(source.source_key())))
+    {
+        if let Err(reason) = source.flush_history(&state) {
+            tracing::warn!(source = source.source_key(), %reason, "could not save the final history position");
+        }
+    }
 }
 
 const FAST_LANE_INTERVAL: Duration = Duration::from_secs(2);

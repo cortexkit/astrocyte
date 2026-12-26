@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 110.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 111.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -36,6 +36,8 @@ of one.
 | `budget_hour_saved` | What the [spend limits](#spend-limit-totals) keep in memory for an hour with paid calls, as JSON, with the revisions of the hour it was read at (migration 110). | derived; saved every ten minutes and at a graceful stop, deleted by trigger when a link or an owner stamp of the hour's calls changes |
 | `budget_hour_saved_for` | The format, time zone with the version of its rules, and allowance units that every row of `budget_hour_saved` was computed for. | one row; replaced together with all saved hours |
 | `opencode_store_picture` | Identity, size and modification time of an OpenCode store's file and of its write-ahead log when the last complete full pass over it began, with the cursor that pass stored and the ID at the smallest rowid, one row for each of the `opencode` and `opencode-v2` sources (migration 110). A start that finds the same files [doesn't read the store](harness-readers.md). | derived; replaced by a complete pass that left nothing open, deleted with the source's `source_runtime` row |
+| `harness_file` | Size, modification time, file identity and reader version for a chat file read to a settled end. A matching row lets a start skip the file's contents. | derived; saved with the file's calls or later, removed when the file or source goes away |
+| `goose_position` | The store path, saved request and session positions with their anchor records, and session IDs to check again. | derived; replaced after a successful read, deleted with the source's `source_runtime` row |
 | `fleet_spend_record` | The last saved totals record per peer, with its receipt time. This is a copy, not evidence. | upsert on a refresher tick; delete when it no longer counts |
 | `fleet_unreadable_record` | Each other computer whose last totals record this version couldn't read, with a digest of the record and the time it was first seen (migration 110). This is a copy, not evidence. | upsert on a refresher tick; delete when a readable record of that computer came or its key was deleted |
 | `ledger_computer` | The computer IDs this ledger has used, keyed by when each became current. | append on a change of ID |

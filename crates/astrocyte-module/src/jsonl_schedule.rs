@@ -9,17 +9,8 @@ use std::time::SystemTime;
 use astrocyte_core::clock::due;
 use astrocyte_readers::file_identity::{inode_of, same_identity};
 
-pub(crate) const DAILY_VERIFY_MS: i64 = 24 * 60 * 60 * 1000;
 const QUIET_AFTER_MS: i64 = 60 * 60 * 1000;
 const QUIET_CHECK_MS: i64 = 5 * 60 * 1000;
-
-/// The next occurrence of a path's fixed daily phase, strictly after verification.
-/// Inventory growth cannot move existing deadlines. The first wait is at most a
-/// day, not a day plus a phase offset. Whole due files are never budget-delayed:
-/// an oversized due file may exceed any soft per-drain byte budget.
-pub(crate) fn full_due(path: &Path, verified: Option<i64>, now: i64, interval: i64) -> bool {
-    verified.is_none_or(|verified| phase_passed(path, verified, now, interval))
-}
 
 /// Whether the path's phase has come round since `checked`, or the clock went
 /// backwards.
@@ -32,8 +23,7 @@ fn phase_passed(path: &Path, checked: i64, now: i64, interval: i64) -> bool {
 pub(super) fn phase(path: &Path, interval: i64) -> i64 {
     // Match the resume cache's Path equality: redundant separators and '.'
     // components, plus '/' versus '\\' on Windows, must not move a deadline.
-    // A new DefaultHasher has fixed keys; phases need not survive a toolchain
-    // change because restarting the process fully verifies every file again.
+    // A new DefaultHasher has fixed keys for the life of this process.
     let mut hasher = DefaultHasher::new();
     path.hash(&mut hasher);
     i64::try_from(
@@ -52,6 +42,56 @@ pub(crate) struct FileStat {
 }
 
 impl FileStat {
+    /// Inspect a saved file without opening it for content.
+    pub(crate) fn checkpoint_stat(path: &Path) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // A metadata-only handle can query the volume and file index even
+            // though Rust's path metadata does not expose them on stable Rust.
+            let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
+            let metadata = file.metadata()?;
+            Self::from_metadata(&metadata, inode_of(&file, &metadata), false)
+        }
+        #[cfg(not(windows))]
+        {
+            let metadata = astrocyte_readers::read_io::metadata(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o444 == 0 {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+            }
+            let identity = astrocyte_readers::file_identity::metadata_identity(&metadata);
+            Self::from_metadata(&metadata, identity, false)
+        }
+    }
+
+    pub(crate) fn fingerprint(&self) -> Option<super::harness_drain::file_history::Fingerprint> {
+        Self::fingerprint_of(self.len, self.modified, self.identity)
+    }
+
+    pub(crate) fn fingerprint_of(
+        len: u64,
+        modified: Option<SystemTime>,
+        identity: Option<(u64, u64)>,
+    ) -> Option<super::harness_drain::file_history::Fingerprint> {
+        let modified = modified?;
+        let modified_ns = match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(age) => i64::try_from(age.as_nanos()).ok()?,
+            Err(error) => i64::try_from(error.duration().as_nanos())
+                .ok()?
+                .checked_neg()?,
+        };
+        let (device, index) = identity?;
+        Some(super::harness_drain::file_history::Fingerprint {
+            size_bytes: i64::try_from(len).ok()?,
+            modified_ns,
+            identity: format!("{device:016x}:{index:016x}"),
+        })
+    }
+
     pub(crate) fn same_file_and_size(&self, other: &Self) -> bool {
         self.len == other.len && self.same_file(other)
     }
@@ -189,19 +229,33 @@ pub(crate) struct WindowSchedule {
 }
 
 impl WindowSchedule {
-    /// Skip archive decompression between daily full-file verifications when
-    /// its size, modification time and file identity have not changed.
-    pub(crate) fn defer_archive(&self, stat: &FileStat, now: i64, full_due: bool) -> bool {
-        self.ready && !full_due && stat.same(&self.stat) && now >= self.checked_ms
+    pub(crate) fn checkpoint(
+        &self,
+        path: &Path,
+    ) -> Option<super::harness_drain::file_history::Fingerprint> {
+        self.ready
+            .then(|| self.stat.fingerprint())
+            .flatten()
+            .filter(|before| {
+                FileStat::checkpoint_stat(path)
+                    .ok()
+                    .and_then(|after| after.fingerprint())
+                    .as_ref()
+                    == Some(before)
+            })
+    }
+
+    /// Skip decompression when the archive has not changed.
+    pub(crate) fn defer_archive(&self, stat: &FileStat) -> bool {
+        self.ready && stat.same(&self.stat)
     }
 
     /// Whether a quiet file's content check can wait for the next occurrence of
     /// its path's five-minute phase.
-    pub(crate) fn defer(&self, path: &Path, stat: &FileStat, now: i64, full_due: bool) -> bool {
+    pub(crate) fn defer(&self, path: &Path, stat: &FileStat, now: i64) -> bool {
         // One quiet hour avoids backing off pauses in active sessions.
         // Stat can only wake a file early; it never renews the content deadline.
         self.ready
-            && !full_due
             && stat.same(&self.stat)
             && (self.old_when_first_read || now.saturating_sub(self.changed_ms) >= QUIET_AFTER_MS)
             && !phase_passed(path, self.checked_ms, now, QUIET_CHECK_MS)
@@ -340,8 +394,8 @@ mod tests {
         };
         let window = super::WindowSchedule::after_read(None, stat.clone(), 0, false, true);
         let path = std::path::Path::new("session.jsonl");
-        assert!(!window.defer(path, &stat, 60 * 60 * 1000, false));
-        assert!(!window.defer_archive(&stat, 1, false));
+        assert!(!window.defer(path, &stat, 60 * 60 * 1000));
+        assert!(!window.defer_archive(&stat));
         assert!(!stat.same(&stat));
         let mut fast = stat.clone();
         fast.path_only = true;
@@ -349,7 +403,7 @@ mod tests {
         assert_eq!(fast.fast_changed(Some(&window), 1), !cfg!(windows));
         let mut fast_window = super::WindowSchedule::after_read(None, fast, 0, false, true);
         fast_window.changed_ms = -60 * 60 * 1000;
-        assert!(!fast_window.defer(path, &stat, 1, false));
+        assert!(!fast_window.defer(path, &stat, 1));
     }
     use super::*;
     use crate::refresher::{
@@ -358,45 +412,11 @@ mod tests {
         pi_source::PiSource, SourceDrainError,
     };
     use crate::state::{test_state, SharedState};
-    use std::sync::{atomic::AtomicBool, Arc};
+    use std::sync::atomic::AtomicBool;
 
     const DAY: i64 = 86_400_000;
     const HOUR: i64 = 3_600_000;
     const FIVE_MINUTES: i64 = 300_000;
-
-    #[test]
-    fn equivalent_paths_keep_the_same_daily_phase() {
-        let path = Path::new("sessions/pi/session.jsonl");
-        let alternate = Path::new("sessions//pi/./session.jsonl");
-        assert_eq!(path, alternate);
-        assert_eq!(phase(path, DAY), phase(alternate, DAY));
-        #[cfg(windows)]
-        {
-            let native = Path::new(r"sessions\pi\session.jsonl");
-            assert_eq!(path, native);
-            assert_eq!(phase(path, DAY), phase(native, DAY));
-        }
-    }
-
-    #[test]
-    fn distinct_paths_are_due_at_their_own_daily_phases() {
-        let paths = [
-            Path::new("sessions/pi/session-a.jsonl"),
-            Path::new("sessions/pi/session-b.jsonl"),
-        ];
-        let phases = paths.map(|path| phase(path, DAY));
-        assert_ne!(phases[0], phases[1]);
-        for (path, phase) in paths.into_iter().zip(phases) {
-            assert!(
-                (1..DAY).contains(&phase),
-                "fixture must have a nonzero phase"
-            );
-            assert!(!full_due(path, Some(0), phase - 1, DAY));
-            assert!(full_due(path, Some(0), phase, DAY));
-            assert!(!full_due(path, Some(phase), phase + DAY - 1, DAY));
-            assert!(full_due(path, Some(phase), phase + DAY, DAY));
-        }
-    }
 
     struct Tick {
         hashed: u64,
@@ -414,6 +434,17 @@ mod tests {
     }
 
     impl Reader {
+        fn restart(&self, root: &Path) -> Self {
+            match self {
+                Self::Pi(_) => Self::Pi(Box::new(PiSource::at(root.join("pi")))),
+                Self::Claude(_) => Self::Claude(ClaudeCodeSource::at(root.join("claude"))),
+                Self::Codex(_) => Self::Codex(CodexSource::at(root.join("codex"))),
+                Self::Omp(_) => Self::Omp(OmpSource::at(root.join("omp"))),
+                Self::Kimi(_) => Self::Kimi(KimiSource::at(root.join("kimi"))),
+                Self::Gemini(_) => Self::Gemini(GeminiSource::at(root.join("gemini"))),
+            }
+        }
+
         fn key(&self) -> &str {
             match self {
                 Self::Pi(_) => "pi",
@@ -569,11 +600,323 @@ mod tests {
             .unwrap();
         assert!(reason.contains("read Oh My Pi session"), "{reason}");
         assert_eq!(count(&state, "usage_event"), 1);
+        assert_eq!(count(&state, "harness_file"), 1);
         std::fs::write(&path, contents).unwrap();
         let retried = source.drain(&state, 101, &stop).unwrap();
         assert!(retried.read_errors.is_empty());
         assert_eq!(retried.rows_recorded, 1);
         assert_eq!(count(&state, "usage_event"), 2);
+        assert_eq!(count(&state, "harness_file"), 2);
+    }
+
+    #[test]
+    fn read_history_once_chat_start_opens_nothing_but_same_stat_replacement_wakes_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        let at = 1_800_000_000_000;
+        for (reader, path, contents) in fixtures(temp.path(), false) {
+            let key = reader.key();
+            let state = test_state();
+            set_modified_ms(&path, at);
+            assert_eq!(
+                reader.drain(&state, at, &stop).unwrap().recorded,
+                1,
+                "{key}"
+            );
+            assert_eq!(count(&state, "harness_file"), 1, "{key}");
+
+            let restarted = reader.restart(temp.path());
+            astrocyte_readers::read_io::reset_counts();
+            let quiet = restarted.drain(&state, at + 1, &stop).unwrap();
+            assert_eq!(quiet.hashed, 0, "{key}");
+            assert_eq!(astrocyte_readers::read_io::counts().file_opens, 0, "{key}");
+
+            let replacement = contents.replace("one", "two");
+            assert_eq!(contents.len(), replacement.len());
+            std::fs::rename(&path, path.with_extension("old")).unwrap();
+            std::fs::write(&path, replacement).unwrap();
+            set_modified_ms(&path, at);
+            assert_eq!(
+                restarted.drain(&state, at + 2, &stop).unwrap().recorded,
+                1,
+                "{key}"
+            );
+            assert_eq!(count(&state, "usage_event"), 2, "{key}");
+        }
+    }
+
+    #[test]
+    fn read_history_once_incomplete_line_and_open_call_are_not_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        for (reader, path, contents) in fixtures(temp.path(), false) {
+            let state = test_state();
+            let key = reader.key();
+            let incomplete = if key == "claude-code" {
+                contents.replace("\"end_turn\"", "null")
+            } else {
+                contents.strip_suffix("}\n").unwrap().to_owned()
+            };
+            std::fs::write(&path, &incomplete).unwrap();
+            reader.drain(&state, 10, &stop).unwrap();
+            assert_eq!(count(&state, "harness_file"), 0, "{key}");
+            let restarted = reader.restart(temp.path());
+            astrocyte_readers::read_io::reset_counts();
+            restarted.drain(&state, 11, &stop).unwrap();
+            assert!(astrocyte_readers::read_io::counts().file_opens > 0, "{key}");
+            std::fs::write(&path, contents).unwrap();
+            assert_eq!(
+                restarted.drain(&state, 12, &stop).unwrap().recorded,
+                1,
+                "{key}"
+            );
+            assert_eq!(count(&state, "harness_file"), 1, "{key}");
+        }
+    }
+
+    #[test]
+    fn read_history_once_file_receipt_follows_commit_and_idle_marks_stay_batched() {
+        use crate::refresher::harness_drain::write_tick_marks;
+        let temp = tempfile::tempdir().unwrap();
+        let (reader, path, _) = fixtures(temp.path(), false)
+            .into_iter()
+            .find(|(reader, _, _)| reader.key() == "omp")
+            .unwrap();
+        let state = test_state();
+        let stop = AtomicBool::new(false);
+        let sql = |sql| {
+            state
+                .with_conn(|conn| conn.execute_batch(sql).map_err(|error| error.to_string()))
+                .unwrap()
+        };
+        sql("CREATE TRIGGER refuse_history BEFORE INSERT ON usage_event BEGIN SELECT RAISE(ABORT,'test rollback'); END;");
+        assert!(reader.drain(&state, 100, &stop).is_err());
+        assert_eq!(count(&state, "usage_event"), 0);
+        assert_eq!(count(&state, "harness_file"), 0);
+        sql("DROP TRIGGER refuse_history");
+        let restarted = reader.restart(temp.path());
+        assert_eq!(restarted.drain(&state, 101, &stop).unwrap().recorded, 1);
+        assert_eq!(count(&state, "harness_file"), 1);
+
+        sql("CREATE TRIGGER refuse_receipt BEFORE INSERT ON harness_file BEGIN SELECT RAISE(ABORT,'no idle receipt write'); END;");
+        state.tick_marks().begin();
+        assert_eq!(restarted.drain(&state, 102, &stop).unwrap().recorded, 0);
+        assert_eq!(success(&state, "omp"), 101);
+        assert!(write_tick_marks(&state).is_empty());
+        assert_eq!(success(&state, "omp"), 102);
+        sql("DROP TRIGGER refuse_receipt");
+
+        std::fs::remove_file(path).unwrap();
+        restarted.drain(&state, 600_102, &stop).unwrap();
+        assert_eq!(count(&state, "harness_file"), 0);
+        assert_eq!(count(&state, "usage_event"), 1);
+    }
+
+    fn ledger(state: &SharedState) -> Vec<(String, String, Option<i64>)> {
+        state
+            .with_conn(|conn| {
+                let mut query = conn
+                    .prepare(
+                        "SELECT event_id,role,quantity_units FROM usage_event
+                JOIN measurement USING(event_key) ORDER BY event_id,role,unit",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let rows = query
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(|error| error.to_string())?;
+                rows.collect::<Result<_, _>>()
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    }
+
+    fn randomized_file_history(whole_document: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let (reader, mut path, initial) = fixtures(temp.path(), false)
+            .into_iter()
+            .find(|(reader, _, _)| reader.key() == if whole_document { "gemini" } else { "omp" })
+            .unwrap();
+        let stop = AtomicBool::new(false);
+        let mut current = reader.restart(temp.path());
+        if whole_document {
+            std::fs::remove_file(&path).unwrap();
+            path.set_extension("json");
+        }
+        let fast = test_state();
+        let oracle = test_state();
+        let (header, _) = initial.split_once('\n').unwrap();
+        let mut records = vec![reader.record("initial", 11)];
+        let mut rng = 723_223_u32;
+        let mut modified = 1_800_000_000_000;
+        for index in 0..80 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let mutation = rng % 7;
+            if mutation <= 2 {
+                if mutation == 1 {
+                    records.truncate(records.len().saturating_sub(2));
+                } else if mutation == 2 {
+                    records.clear();
+                }
+                records.push(reader.record(&format!("message-{index}"), 20 + index));
+            }
+            let present = mutation != 6;
+            if mutation == 2 && path.exists() {
+                let old = path.with_extension("old");
+                std::fs::rename(&path, &old).unwrap();
+                std::fs::remove_file(old).unwrap();
+            }
+            if present {
+                let data = if whole_document {
+                    format!(
+                        "{{\"sessionId\":\"session\",\"messages\":[{}]}}",
+                        records
+                            .iter()
+                            .map(|record| record.trim_end())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                } else {
+                    format!("{header}\n{}", records.concat())
+                };
+                if mutation != 4 || !path.exists() {
+                    std::fs::write(&path, data).unwrap();
+                    modified += if mutation == 5 { -500 } else { 1000 };
+                }
+                set_modified_ms(&path, modified);
+            } else if path.exists() {
+                std::fs::remove_file(&path).unwrap();
+            }
+
+            let now = 1_800_000_000_000 + i64::try_from(index).unwrap() * FIVE_MINUTES;
+            let before = ledger(&fast);
+            let crashed = reader.restart(temp.path());
+            let _ = crashed.drain(&fast, now, &AtomicBool::new(true));
+            assert_eq!(ledger(&fast), before, "stopped drain, step {index}");
+            if rng & 0x80 != 0 {
+                current = reader.restart(temp.path());
+            }
+            current.drain(&fast, now, &stop).unwrap();
+            oracle
+                .with_conn(|conn| {
+                    conn.execute_batch("DELETE FROM harness_file")
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            reader
+                .restart(temp.path())
+                .drain(&oracle, now, &stop)
+                .unwrap();
+            assert_eq!(
+                ledger(&fast),
+                ledger(&oracle),
+                "step {index}, operation {mutation}"
+            );
+        }
+        assert!(ledger(&fast).len() > 25);
+    }
+
+    #[test]
+    fn read_history_once_append_reader_matches_full_history_after_restarts() {
+        randomized_file_history(false);
+    }
+
+    #[test]
+    fn read_history_once_whole_document_matches_full_history_after_restarts() {
+        randomized_file_history(true);
+    }
+
+    #[test]
+    fn read_history_once_fast_read_keeps_malformed_usage_with_its_byte_offset() {
+        use crate::refresher::harness_drain::HarnessSource;
+        let temp = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        let at = 1_800_000_000_000;
+        for (reader, path, contents) in fixtures(temp.path(), false) {
+            let (source, bad, evidence): (&dyn HarnessSource, &str, i64) = match &reader {
+                Reader::Gemini(source) => (source, r#"{"id":"bad","tokens":{"input":-1}}"#, 1),
+                Reader::Kimi(source) => (source, r#"{"message":{"type":"StatusUpdate","payload":{"message_id":"bad","token_usage":{"input_other":-1}}}}"#, 1),
+                Reader::Omp(source) => (source, "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":-1}}}\n{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":1}}}", 2),
+                _ => continue,
+            };
+            let state = test_state();
+            set_modified_ms(&path, at);
+            assert_eq!(reader.drain(&state, at, &stop).unwrap().recorded, 1);
+            std::fs::write(&path, format!("{contents}{bad}\n")).unwrap();
+            set_modified_ms(&path, at + 50);
+            source.drain_fast(&state, at + 50, &stop).unwrap();
+            assert_eq!(count(&state, "usage_event"), 1, "{}", reader.key());
+            assert_eq!(
+                count(&state, "set_aside_record"),
+                evidence,
+                "{}",
+                reader.key()
+            );
+            let locator = format!("{path:?}:byte:{}", contents.len());
+            let rows = state
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT count(*) FROM set_aside_record WHERE locator=?1",
+                        [locator],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            assert_eq!(rows, 1, "{}", reader.key());
+            assert_eq!(count(&state, "harness_file"), 0, "{}", reader.key());
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic inventory read census"]
+    fn read_history_once_measure_start_and_idle_day() {
+        use crate::refresher::harness_drain::HarnessSource;
+        let stop = AtomicBool::new(false);
+        let start = 1_800_000_000_000;
+        let poll_ms = 60_000;
+        for size in [10_u64, 1_000, 10_000] {
+            let temp = tempfile::tempdir().unwrap();
+            let (reader, first, contents) = fixtures(temp.path(), false)
+                .into_iter()
+                .find(|(reader, _, _)| reader.key() == "omp")
+                .unwrap();
+            let folder = first.parent().unwrap();
+            std::fs::remove_file(first.as_path()).unwrap();
+            for index in 0..size {
+                let path = folder.join(format!("session-{index}.jsonl"));
+                std::fs::write(&path, &contents).unwrap();
+                set_modified_ms(&path, start - 2 * HOUR);
+            }
+            let state = test_state();
+            astrocyte_readers::read_io::reset_counts();
+            let first_pass = reader.drain(&state, start, &stop).unwrap();
+            let baseline_start = astrocyte_readers::read_io::counts().file_opens;
+            let Reader::Omp(source) = &reader else {
+                unreachable!()
+            };
+            source.flush_history(&state).unwrap();
+
+            let restarted = reader.restart(temp.path());
+            astrocyte_readers::read_io::reset_counts();
+            let after_start = restarted.drain(&state, start + 1, &stop).unwrap();
+            let after_start_opens = astrocyte_readers::read_io::counts().file_opens;
+            assert_eq!((after_start_opens, after_start.hashed), (0, 0));
+
+            astrocyte_readers::read_io::reset_counts();
+            let mut day_bytes = 0;
+            for elapsed in (poll_ms..=DAY).step_by(usize::try_from(poll_ms).unwrap()) {
+                day_bytes += restarted
+                    .drain(&state, start + elapsed, &stop)
+                    .unwrap()
+                    .hashed;
+            }
+            let after_day_opens = astrocyte_readers::read_io::counts().file_opens;
+            assert_eq!((after_day_opens, day_bytes), (0, 0));
+            println!("files={size} unmarked start opens/bytes {baseline_start}/{}; marked start {after_start_opens}/{}; idle day {after_day_opens}/{day_bytes}",
+                first_pass.hashed, after_start.hashed);
+        }
     }
 
     #[test]
@@ -667,7 +1010,7 @@ mod tests {
         for index in 0..500 {
             let path = PathBuf::from(format!("sessions/session-{index}.jsonl"));
             let minute = (1..=5)
-                .find(|minute| !window.defer(&path, &stat, start + minute * 60_000, false))
+                .find(|minute| !window.defer(&path, &stat, start + minute * 60_000))
                 .expect("every file is checked within five minutes");
             due_in_minute[usize::try_from(minute - 1).unwrap()] += 1;
         }
@@ -755,260 +1098,6 @@ mod tests {
                 assert_eq!(tick.quarantined, 1, "{} {field}", reader.key());
                 assert_eq!(count(&state, "rejected_delivery"), 1);
             }
-        }
-    }
-
-    #[test]
-    fn daily_literal_deadline_overrides_quiet_deferral_and_quarantines_old_bytes() {
-        let temp = tempfile::tempdir().unwrap();
-        for (reader, path, contents) in fixtures(temp.path(), true) {
-            let state = test_state();
-            let stop = AtomicBool::new(false);
-            // Directory walking and callers can spell the same path differently.
-            // Keep the exact deadline even when the clock uses an equivalent path.
-            let alternate = path
-                .parent()
-                .unwrap()
-                .join(".")
-                .join(path.file_name().unwrap());
-            assert_eq!(path, alternate);
-            let start = phase(&alternate, DAY);
-            reader.drain(&state, start, &stop).unwrap();
-            let stat = FileStat::read(&path).unwrap();
-            std::fs::write(&path, contents.replace(":11", ":19")).unwrap();
-            let _fake = FakeStat::set(stat);
-            let before = reader.drain(&state, start + DAY - 1, &stop).unwrap();
-            assert_eq!(before.hashed, 65_536);
-            assert_eq!(before.quarantined, 0);
-            let due = reader.drain(&state, start + DAY, &stop).unwrap();
-            assert!(due.hashed > 131_072, "{}", reader.key());
-            assert_eq!(due.quarantined, 1, "{}", reader.key());
-            assert_eq!(count(&state, "rejected_delivery"), 1);
-            assert_changed_payload(&state);
-            assert_eq!(count(&state, "usage_event"), 1);
-        }
-    }
-
-    #[test]
-    fn stopped_or_rolled_back_drain_does_not_spend_a_daily_check() {
-        for stopped in [true, false] {
-            let temp = tempfile::tempdir().unwrap();
-            for (reader, path, _) in fixtures(temp.path(), true) {
-                let state = test_state();
-                let stop = Arc::new(AtomicBool::new(false));
-                let start = phase(&path, DAY);
-                reader.drain(&state, start, &stop).unwrap();
-                if stopped {
-                    let stop = stop.clone();
-                    AFTER_STAT.with(|hook| {
-                        *hook.borrow_mut() = Some(Box::new(move || {
-                            stop.store(true, std::sync::atomic::Ordering::Relaxed)
-                        }))
-                    });
-                } else {
-                    state.with_conn(|conn| conn.execute_batch("CREATE TRIGGER refuse_health BEFORE UPDATE ON source_runtime BEGIN SELECT RAISE(ABORT,'test rollback'); END;").map_err(|error| error.to_string())).unwrap();
-                }
-                assert!(reader.drain(&state, start + DAY, &stop).is_err());
-                assert_eq!(success(&state, reader.key()), start);
-                stop.store(false, std::sync::atomic::Ordering::Relaxed);
-                state
-                    .with_conn(|conn| {
-                        conn.execute_batch("DROP TRIGGER IF EXISTS refuse_health")
-                            .map_err(|error| error.to_string())
-                    })
-                    .unwrap();
-                assert!(reader.drain(&state, start + DAY, &stop).unwrap().hashed > 131_072);
-                assert_eq!(success(&state, reader.key()), start + DAY);
-                assert_eq!(count(&state, "usage_event"), 1);
-            }
-        }
-    }
-
-    #[test]
-    fn daily_checks_are_not_postponed_by_appends_on_every_tick() {
-        let temp = tempfile::tempdir().unwrap();
-        for (reader, path, mut contents) in fixtures(temp.path(), true) {
-            let state = test_state();
-            let stop = AtomicBool::new(false);
-            let start = phase(&path, DAY);
-            reader.drain(&state, start, &stop).unwrap();
-            contents = contents.replace(":11", ":19");
-            for tick in 1..=24 {
-                contents.push_str(&reader.record(&format!("tick-{tick}"), 20 + tick));
-                std::fs::write(&path, &contents).unwrap();
-                let outcome = reader
-                    .drain(&state, start + i64::try_from(tick).unwrap() * HOUR, &stop)
-                    .unwrap();
-                assert_eq!(outcome.recorded, 1, "{} tick {tick}", reader.key());
-                assert_eq!(
-                    outcome.quarantined,
-                    usize::from(tick == 24),
-                    "{} tick {tick}",
-                    reader.key()
-                );
-            }
-            assert_eq!(count(&state, "usage_event"), 25);
-            assert_changed_payload(&state);
-        }
-    }
-
-    #[test]
-    fn clock_reversal_forces_content_verification_and_restart_replays_safely() {
-        let temp = tempfile::tempdir().unwrap();
-        for (reader, path, contents) in fixtures(temp.path(), true) {
-            let state = test_state();
-            let stop = AtomicBool::new(false);
-            let start = phase(&path, DAY) + 2 * DAY;
-            reader.drain(&state, start, &stop).unwrap();
-            std::fs::write(&path, contents.replace(":11", ":19")).unwrap();
-            let reversed = reader.drain(&state, start - 1, &stop).unwrap();
-            assert_eq!(reversed.quarantined, 1, "{}", reader.key());
-            assert_changed_payload(&state);
-        }
-        // Recreate each source with empty process-local caches over the same files.
-        let original = fixtures(temp.path(), true);
-        for (reader, _, _) in &original {
-            let state = test_state();
-            let stop = AtomicBool::new(false);
-            reader.drain(&state, DAY, &stop).unwrap();
-            let restarted = fixtures(temp.path(), true);
-            let (new_reader, _, _) = restarted
-                .iter()
-                .find(|(new_reader, _, _)| new_reader.key() == reader.key())
-                .unwrap();
-            let replay = new_reader.drain(&state, DAY + 1, &stop).unwrap();
-            assert!(replay.hashed > 131_072);
-            assert_eq!(replay.recorded, 0);
-            assert_eq!(replay.quarantined, 0);
-            assert_eq!(count(&state, "usage_event"), 1);
-        }
-    }
-
-    #[test]
-    #[ignore = "synthetic 379-file logical-byte census; hashes about 115 GB, no live sessions"]
-    fn synthetic_inventory_daily_read_bytes_before_and_after() {
-        use astrocyte_readers::sessions::{
-            jsonl_resume::PrefixCheck, omp::parse_omp_file_resumable,
-        };
-        use std::io::Write;
-
-        fn distribute(files: &mut Vec<(u64, bool)>, count: u64, bytes: u64, active: u64) {
-            for index in 0..count {
-                files.push((
-                    bytes / count + u64::from(index < bytes % count),
-                    index < active,
-                ));
-            }
-        }
-        // Match the inventoried file-byte and capped 64 KiB-window totals,
-        // file counts, six active windows, and Pi's two dominant files.
-        // Sizes within the smaller groups are synthetic because only aggregate
-        // metadata is available; no real session contents are needed.
-        let mut files = vec![(589_407_728, true), (356_757_464, true)];
-        distribute(&mut files, 33, 36_595_476, 0);
-        distribute(&mut files, 194, 1_241_426, 0);
-        distribute(&mut files, 101, 42_243_636, 2);
-        distribute(&mut files, 35, 1_540_764, 0);
-        distribute(&mut files, 6, 53_097_970, 2);
-        distribute(&mut files, 1, 125_607, 0);
-        distribute(&mut files, 4, 31_021, 0);
-        distribute(&mut files, 1, 135_863, 0);
-        distribute(&mut files, 2, 7_825, 0);
-        assert_eq!(files.len(), 379);
-        assert_eq!(files.iter().map(|(len, _)| len).sum::<u64>(), 1_081_184_780);
-        assert_eq!(
-            files.iter().map(|(len, _)| (*len).min(65_536)).sum::<u64>(),
-            12_258_220
-        );
-        let temp = tempfile::tempdir().unwrap();
-        let mut totals = [(0_u64, 0_u64); 2];
-        for (index, (len, active)) in files.into_iter().enumerate() {
-            // Scheduling is independent per file, so reuse one scratch file's
-            // disk space instead of retaining a gigabyte of synthetic logs.
-            let path = temp.path().join(format!("session-{index}.jsonl"));
-            let mut file = std::fs::File::create(&path).unwrap();
-            let mut remaining = len;
-            while remaining > 0 {
-                let mut chunk = remaining.min(32_768);
-                if remaining > chunk && remaining - chunk < 64 {
-                    chunk = remaining - 64;
-                }
-                let prefix = "{\"type\":\"custom\",\"text\":\"";
-                let suffix = "\"}\n";
-                let padding = usize::try_from(chunk).unwrap() - prefix.len() - suffix.len();
-                write!(file, "{prefix}{}{suffix}", "x".repeat(padding)).unwrap();
-                remaining -= chunk;
-            }
-            drop(file);
-            for (slot, poll_ms) in [60_000_i64, 30_000].into_iter().enumerate() {
-                let start = phase(&path, DAY) + 2 * DAY;
-                let cold = parse_omp_file_resumable(&path, None, PrefixCheck::Full);
-                let warm = parse_omp_file_resumable(&path, cold.resume, PrefixCheck::Full);
-                let mut before = parse_omp_file_resumable(&path, None, PrefixCheck::Full).resume;
-                let mut after = warm.resume;
-                let stat = FileStat::read(&path).unwrap();
-                let old =
-                    WindowSchedule::after_read(None, stat.clone(), start - 2 * HOUR, false, true);
-                let mut window = WindowSchedule::after_read(Some(&old), stat, start, true, true);
-                let mut verified = start;
-                for tick in 1..=DAY / poll_ms {
-                    let now = start + tick * poll_ms;
-                    let baseline = parse_omp_file_resumable(
-                        &path,
-                        before,
-                        if tick * poll_ms % HOUR == 0 {
-                            PrefixCheck::Full
-                        } else {
-                            PrefixCheck::Window
-                        },
-                    );
-                    totals[slot].0 += baseline.hashed_bytes;
-                    before = baseline.resume;
-                    if active {
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .open(&path)
-                            .unwrap()
-                            .set_times(std::fs::FileTimes::new().set_modified(
-                                SystemTime::UNIX_EPOCH
-                                    + std::time::Duration::from_millis(u64::try_from(now).unwrap()),
-                            ))
-                            .unwrap();
-                    }
-                    let stat = FileStat::read(&path).unwrap();
-                    let due = full_due(&path, Some(verified), now, DAY);
-                    if !window.defer(&path, &stat, now, due) {
-                        let parsed = parse_omp_file_resumable(
-                            &path,
-                            after,
-                            if due {
-                                PrefixCheck::Full
-                            } else {
-                                PrefixCheck::Window
-                            },
-                        );
-                        totals[slot].1 += parsed.hashed_bytes;
-                        after = parsed.resume;
-                        window = WindowSchedule::after_read(Some(&window), stat, now, true, true);
-                        if due {
-                            verified = now;
-                        }
-                    }
-                }
-            }
-            std::fs::remove_file(path).unwrap();
-        }
-        for ((before, after), poll_ms) in totals.into_iter().zip([60_000_i64, 30_000]) {
-            println!("synthetic files=379 F=1081184780 W=12258220 active_W=393216 poll_ms={poll_ms} before_bytes={before} after_bytes={after} saved_bytes={}", before - after);
-            let ticks = u64::try_from(DAY / poll_ms).unwrap();
-            assert_eq!(
-                before,
-                ticks * 12_258_220 + 24 * (1_081_184_780 - 12_258_220)
-            );
-            assert_eq!(
-                after,
-                1_081_184_780 + 287 * 11_865_004 + (ticks - 1) * 393_216
-            );
         }
     }
 }

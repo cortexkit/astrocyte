@@ -243,11 +243,16 @@ fn parse_line(
     let payload = message.get("payload");
     let Some(status) = payload.and_then(|payload| StatusPayload::deserialize(payload).ok()) else {
         counts.skipped_lines += 1;
-        counts.unreadable_usage += u64::from(
-            payload
-                .and_then(|payload| payload.get("token_usage"))
-                .is_some_and(|usage| !usage.is_null()),
-        );
+        if payload
+            .and_then(|payload| payload.get("token_usage"))
+            .is_some_and(|usage| !usage.is_null())
+        {
+            counts.unreadable_usage += 1;
+            dropped.push(DroppedUsage {
+                place: format!("byte:{offset}"),
+                reason: "Kimi CLI token usage could not be decoded",
+            });
+        }
         return;
     };
     let Some(usage) = status.token_usage else {

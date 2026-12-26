@@ -273,6 +273,11 @@ set aside per source, ingest freshness, rate staleness and capacity state.
 Use it before and after each act above to confirm the change moved the count
 you expected. There is nothing to reverse.
 
+After the first read, a restart checks chat-file metadata and reads only files
+without a matching mark. Goose resumes from its saved position if the anchor
+rows still match. A deleted cache or an interrupted write may cause another
+read, but does not change calls already recorded in the ledger.
+
 ## 7. Read health
 
 `ck health astrocyte` shows one sentence about the most important problem, if there

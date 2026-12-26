@@ -125,6 +125,30 @@ fn assert_a_start_changes_nothing(home: &Home, state: &SharedState, at: i64) {
 
 const CLI_WIRE: &str = ".kimi/sessions/c63e/cli-session/wire.jsonl";
 
+#[test]
+fn read_history_once_kimi_code_still_reads_calls_waiting_for_a_project() {
+    let home = Home::new();
+    let state = test_state();
+    home.agent("project-pending", "main", &[step(AT, [10, 0, 0, 2])]);
+    let project = home.state_file("project-pending", "");
+    fs::remove_file(project).unwrap();
+    let source = home.source();
+    assert_eq!(drain(&source, &state, AT + 1).rows_recorded, 0);
+    source.flush_history(&state).unwrap();
+    assert_eq!(
+        rows(&state, "SELECT count(*) FROM harness_file"),
+        [[json!(0)]]
+    );
+
+    home.state_file("project-pending", r#"{"id":"x","cwd":"/work/p"}"#);
+    let restarted = home.source();
+    assert_eq!(drain(&restarted, &state, AT + 2).rows_recorded, 1);
+    assert_eq!(
+        rows(&state, "SELECT project_root FROM usage_event"),
+        [[json!("/work/p")]]
+    );
+}
+
 fn cli_call() -> String {
     r#"{"timestamp": 1771258960.6, "message": {"type": "StatusUpdate", "payload": {"token_usage": {"input_other": 5, "output": 6, "input_cache_read": 7, "input_cache_creation": 0}, "message_id": "chatcmpl-a"}}}"#
         .to_string()

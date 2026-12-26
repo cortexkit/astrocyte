@@ -1074,13 +1074,7 @@ fn declared_pi_history_scaling_unchanged_and_grown_files_parse_only_new_bytes() 
         }
         let file = f.folder.join("session.jsonl");
         fs::write(&file, &transcript).unwrap();
-        // Start just after this file's daily phase so the short ticks cannot
-        // accidentally cross a scheduled full verification deadline.
-        let phase = crate::refresher::jsonl_schedule::phase(
-            &file,
-            crate::refresher::jsonl_schedule::DAILY_VERIFY_MS,
-        );
-        let at = phase + 1001;
+        let at = 1001;
         let mut root = f.root();
         root["session"] = json!("pi-synthetic-one");
         if !done {
@@ -1127,19 +1121,19 @@ fn declared_pi_history_scaling_unchanged_and_grown_files_parse_only_new_bytes() 
         );
         assert_eq!(f.count("usage_event"), 1001);
 
-        let due = phase + crate::refresher::jsonl_schedule::DAILY_VERIFY_MS;
-        assert_eq!(f.tick(due), None);
+        let next_day = at + 86_400_000;
+        assert_eq!(f.tick(next_day), None);
         let (read, hashed) = f.source.cache.lock().unwrap().last_read;
         assert_eq!(read, 0);
         assert!(
-            hashed >= u64::try_from(transcript.len() + appended.len()).unwrap(),
-            "scheduled full verification was skipped"
+            hashed <= PI_PREFIX_WINDOW_BYTES,
+            "the next day should still need at most one tail check"
         );
 
         root["session"] = json!("different-native-session");
         f.declare(vec![root]);
         assert!(f
-            .tick(due + 30_000)
+            .tick(next_day + 30_000)
             .unwrap()
             .contains("session header mismatch"));
         assert_eq!(f.acks()["read_through"], json!([]));

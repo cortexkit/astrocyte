@@ -501,6 +501,7 @@ pub(crate) struct StagedFiles<P> {
     /// `next` has none, so that the file is read from the start.
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) next: ResumeCache<P>,
+    pub(crate) checkpoints: super::file_history::FileChanges,
 }
 
 impl<P> Default for StagedFiles<P> {
@@ -508,6 +509,7 @@ impl<P> Default for StagedFiles<P> {
         Self {
             paths: Vec::new(),
             next: ResumeCache::default(),
+            checkpoints: Default::default(),
         }
     }
 }
@@ -516,16 +518,15 @@ impl<P> ResumeCache<P> {
     pub(crate) fn adopt(&mut self, staged: StagedFiles<P>, mode: DrainMode) {
         for path in &staged.paths {
             self.resume.remove(path);
+            self.with_set_aside.remove(path);
             self.unfinished.remove(path);
-            // The fast lane verifies nothing, so what it does not replace stands.
+            // The fast lane keeps the prior quiet schedule if no new one was read.
             if mode.is_full() {
-                self.prefix_verified_ms.remove(path);
                 self.windows.remove(path);
             }
         }
         self.resume.extend(staged.next.resume);
-        self.prefix_verified_ms
-            .extend(staged.next.prefix_verified_ms);
+        self.with_set_aside.extend(staged.next.with_set_aside);
         self.windows.extend(staged.next.windows);
         self.unfinished.extend(staged.next.unfinished);
     }
@@ -544,7 +545,6 @@ impl<P> ResumeCache<P> {
             self.resume.remove(path);
             self.unfinished.remove(path);
             if mode.is_full() {
-                self.prefix_verified_ms.remove(path);
                 self.windows.remove(path);
             }
         }
@@ -562,9 +562,36 @@ impl<P> ResumeCache<P> {
 
     pub(crate) fn retain_files(&mut self, files: &HashSet<&PathBuf>) {
         retain_paths(&mut self.resume, files);
-        retain_paths(&mut self.prefix_verified_ms, files);
+        self.with_set_aside.retain(|path| files.contains(path));
         self.windows.retain(|path| files.contains(path));
         self.unfinished.retain(|path| files.contains(path));
+    }
+}
+
+impl<P> StagedFiles<P> {
+    /// An end mark is safe only when this prefix contains no set-aside records
+    /// and the parser closed its last call and consumed the observed file.
+    pub(crate) fn note_checkpoint(
+        &mut self,
+        previous: &ResumeCache<P>,
+        path: &Path,
+        resumed: bool,
+        found_set_aside: bool,
+        complete: bool,
+    ) {
+        let blocked = found_set_aside || (resumed && previous.with_set_aside.contains(path));
+        if blocked {
+            self.next.with_set_aside.insert(path.to_path_buf());
+        }
+        let checkpoint = if complete && !blocked {
+            self.next
+                .windows
+                .get(path)
+                .and_then(|window| window.checkpoint(path))
+        } else {
+            None
+        };
+        self.checkpoints.insert(path.to_path_buf(), checkpoint);
     }
 }
 

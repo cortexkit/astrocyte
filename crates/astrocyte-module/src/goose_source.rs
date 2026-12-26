@@ -33,9 +33,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(test, feature = "test-support"))]
 use std::ffi::OsString;
-#[cfg(any(test, feature = "test-support"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -43,14 +41,14 @@ use astrocyte_core::clock::due;
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput};
 use astrocyte_readers::sessions::goose::{
-    read_goose, GooseReadCounts, GooseReadFrom, GooseRequest, GooseSession, GooseUsage,
+    read_goose, GooseAnchor, GooseReadCounts, GooseReadFrom, GooseRequest, GooseSession, GooseUsage,
 };
 use rusqlite::OptionalExtension;
 
 use crate::refresher::harness_drain::{
-    derived_measurement, ensure_runtime_row, health_reason, record_requests_and_progress,
-    record_source_discovery, remove_runtime_row, verbatim_measurement, Coverage, DrainMode,
-    HarnessSource,
+    derived_measurement, ensure_runtime_row, health_reason, note_committed, progress_mark,
+    record_events_in_tx, record_set_aside_in_tx, record_source_discovery, remove_runtime_row,
+    verbatim_measurement, Coverage, DrainMode, HarnessSource, RecordTally,
 };
 use crate::refresher::{SetAsideRecord, SourceDrainError};
 use crate::state::SharedState;
@@ -61,7 +59,7 @@ pub(crate) const GOOSE_SOURCE_KEY: &str = "goose";
 /// accumulated usage is recorded. A day: Goose sessions are interactive, and
 /// one resumed within a day of its last change is still being used.
 pub(crate) const GOOSE_QUIET_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
-const FULL_PASS_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+const POSITION_SAVE_MS: i64 = 10 * 60 * 1000;
 
 /// Ledger rows read and committed at once.
 const REQUEST_PAGE: usize = 2_000;
@@ -125,15 +123,66 @@ struct GooseCache {
     /// every re-send of its changed totals would add another rejected
     /// delivery row.
     sent: HashMap<String, EventRecordRequest>,
-    through: Option<f64>,
-    recheck: HashSet<String>,
-    last_full_ms: Option<i64>,
-    /// The highest ledger row id read and committed. After a start it is 0, and
-    /// [`RecordedChat`] keeps recorded requests from being delivered again.
-    request_id: i64,
+    position: GoosePosition,
+    saved: GoosePosition,
+    saved_for_other_store: bool,
+    save_at_ms: Option<i64>,
     /// The last page was full, so more ledger rows may be waiting.
     more_requests: bool,
     signature: Option<(Option<(u64, u64)>, u64)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct GoosePosition {
+    // Keep the exact SQLite update-time bound through a JSON round trip.
+    through_bits: Option<u64>,
+    recheck: HashSet<String>,
+    requests: Option<GooseAnchor>,
+    sessions: Option<GooseAnchor>,
+}
+
+impl GoosePosition {
+    fn load(state: &SharedState, path: &Path) -> Result<(Self, bool), String> {
+        let saved = state.with_conn(|conn| {
+            conn.query_row(
+                "SELECT path,position FROM goose_position WHERE source_key=?1",
+                [GOOSE_SOURCE_KEY],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())
+        })?;
+        let Some((saved_path, json)) = saved else {
+            return Ok((Self::default(), false));
+        };
+        if saved_path == path.as_os_str().as_encoded_bytes() {
+            if let Ok(position) = serde_json::from_str(&json) {
+                return Ok((position, false));
+            }
+        }
+        // A moved store or invalid mark must not leave the old row behind
+        // even when the new store turns out to be empty.
+        Ok((Self::default(), true))
+    }
+
+    fn save(&self, tx: &rusqlite::Transaction<'_>, path: &Path) -> Result<(), String> {
+        if self == &Self::default() {
+            tx.execute(
+                "DELETE FROM goose_position WHERE source_key=?1",
+                [GOOSE_SOURCE_KEY],
+            )
+            .map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+        let json = serde_json::to_string(self).map_err(|error| error.to_string())?;
+        tx.execute(
+            "INSERT INTO goose_position (source_key,path,position) VALUES (?1,?2,?3)
+             ON CONFLICT(source_key) DO UPDATE SET path=excluded.path,position=excluded.position",
+            rusqlite::params![GOOSE_SOURCE_KEY, path.as_os_str().as_encoded_bytes(), json],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
 /// A process-local view over Goose's session store.
@@ -214,10 +263,9 @@ impl GooseSource {
     /// The store is queried on every drain, never skipped on an unchanged
     /// length or mtime: file metadata is not a reliable change signal. Update
     /// times select changed sessions; live and unreadable sessions are also
-    /// reconsidered. A daily full read catches backdated writes. Every drain
-    /// also commits, even with nothing to record, because that commit is
-    /// what marks the source current for health. Setting `stop` abandons the drain and
-    /// returns `SourceDrainError::Stopped` having committed nothing.
+    /// reconsidered. Row numbers also find new sessions with old times. An
+    /// idle drain marks health without writing history. Setting `stop` abandons
+    /// the drain without adopting its position.
     pub(crate) fn drain(
         &self,
         state: &SharedState,
@@ -242,12 +290,7 @@ impl GooseSource {
                     .cache
                     .lock()
                     .map_err(|_| "Goose cache lock poisoned".to_string())?;
-                cache.through = None;
-                cache.last_full_ms = None;
-                cache.recheck.clear();
-                cache.sent.clear();
-                cache.request_id = 0;
-                cache.more_requests = false;
+                *cache = GooseCache::default();
                 return Ok(GooseDrainOutcome {
                     root_absent: true,
                     ..GooseDrainOutcome::default()
@@ -281,24 +324,35 @@ impl GooseSource {
             .cache
             .lock()
             .map_err(|_| "Goose cache lock poisoned".to_string())?;
+        if cache.save_at_ms.is_none() {
+            let (saved, stale) = GoosePosition::load(state, db_path)?;
+            cache.position = saved.clone();
+            cache.saved = saved;
+            cache.saved_for_other_store = stale;
+            cache.save_at_ms = Some(recorded_at_ms);
+        }
         let replaced = cache
             .signature
             .is_some_and(|old| old.0 != signature.0 || signature.1 < old.1);
-        let full = replaced || due(cache.last_full_ms, FULL_PASS_INTERVAL_MS, recorded_at_ms);
-        let from_request = if replaced { 0 } else { cache.request_id };
+        let from = if replaced {
+            GoosePosition::default()
+        } else {
+            cache.position.clone()
+        };
         let read = read_goose(
             db_path,
             &GooseReadFrom {
-                updated: if full { None } else { cache.through },
-                recheck: cache.recheck.clone(),
-                request_id: from_request,
+                updated: from.through_bits.map(f64::from_bits),
+                recheck: from.recheck,
+                requests: from.requests,
+                sessions: from.sessions,
                 request_limit: self.request_page,
             },
         )?;
         outcome.store_read = true;
         outcome.counts = read.counts;
 
-        let evidence: Vec<_> = read
+        let mut evidence: Vec<_> = read
             .unreadable_requests
             .iter()
             .filter(|row| !counted_elsewhere(row.provider.as_deref()))
@@ -308,6 +362,16 @@ impl GooseSource {
                 spending_missing: true,
             })
             .collect();
+        evidence.extend(
+            read.unreadable_sessions
+                .iter()
+                .filter(|row| !counted_elsewhere(row.provider.as_deref()))
+                .map(|row| SetAsideRecord {
+                    locator: format!("{db_path:?}:sessions:rowid:{}", row.rowid),
+                    reason: row.reason.to_owned(),
+                    spending_missing: true,
+                }),
+        );
         let mut requests = new_requests(state, read.requests, &read.sessions)?;
         outcome.requests_emitted = requests.len();
 
@@ -334,6 +398,11 @@ impl GooseSource {
             } else {
                 match session.updated_at_ms {
                     None => {
+                        evidence.push(SetAsideRecord {
+                            locator: format!("{db_path:?}:sessions:id:{:?}", session.session_id),
+                            reason: "session with usage has no readable update time".to_owned(),
+                            spending_missing: true,
+                        });
                         recheck.insert(session.session_id);
                         outcome.sessions_without_update_time += 1;
                         continue;
@@ -349,44 +418,94 @@ impl GooseSource {
                 }
             }
             let request = map_session(session)?;
-            if cache.sent.get(&request.producer_ref) != Some(&request) {
+            if replaced || read.restarted || cache.sent.get(&request.producer_ref) != Some(&request)
+            {
                 sent_now.push((request.producer_ref.clone(), request.clone()));
                 requests.push(request);
             }
         }
         outcome.sessions_emitted = sent_now.len();
 
-        let tally = record_requests_and_progress(
+        let through = if replaced || read.restarted {
+            read.through
+        } else {
+            read.through
+                .into_iter()
+                .chain(from.through_bits.map(f64::from_bits))
+                .reduce(f64::max)
+        };
+        let position = GoosePosition {
+            through_bits: through.map(f64::to_bits),
+            recheck,
+            requests: read.requests_anchor,
+            sessions: read.sessions_anchor,
+        };
+        let mark = progress_mark(
+            GOOSE_SOURCE_KEY,
+            GOOSE_SOURCE_KEY,
+            recorded_at_ms,
+            Coverage::of(read.more_requests, false),
+        );
+        let mut stopped = false;
+        let committed = DrainMode::Full.write(state, GOOSE_SOURCE_KEY, |tx| {
+            if stop.load(Ordering::Relaxed) {
+                stopped = true;
+                return Err("Goose ingest stopped".to_owned());
+            }
+            let before = tx.total_changes();
+            let dispositions = record_events_in_tx(
+                state,
+                tx,
+                GOOSE_SOURCE_KEY,
+                &requests,
+                None,
+                recorded_at_ms,
+                &|| stop.load(Ordering::Relaxed),
+                &mut stopped,
+            )?;
+            let newly_seen =
+                record_set_aside_in_tx(tx, GOOSE_SOURCE_KEY, &evidence, recorded_at_ms)?;
+            let save = (position != cache.saved || cache.saved_for_other_store)
+                && (tx.total_changes() != before
+                    || due(cache.save_at_ms, POSITION_SAVE_MS, recorded_at_ms));
+            if save {
+                position.save(tx, db_path)?;
+            }
+            Ok((
+                (
+                    RecordTally::from_dispositions(dispositions),
+                    newly_seen,
+                    save,
+                ),
+                Some(mark),
+            ))
+        });
+        let (tally, newly_seen, saved) = match committed {
+            Ok(result) => result,
+            Err(_) if stopped => return Err(SourceDrainError::Stopped),
+            Err(reason) => return Err(SourceDrainError::Failed(reason)),
+        };
+        note_committed(
             state,
             GOOSE_SOURCE_KEY,
-            &requests,
-            &evidence,
-            None,
             recorded_at_ms,
-            &|| stop.load(Ordering::Relaxed),
-            DrainMode::Full,
-            Coverage::of(read.more_requests, false),
-        )?;
+            &newly_seen,
+            tally.recorded,
+        );
         outcome.rows_recorded = tally.recorded;
         outcome.exact_redeliveries = tally.exact_redeliveries;
         outcome.quarantined_redeliveries = tally.quarantined_redeliveries;
 
+        if replaced || read.restarted {
+            cache.sent.clear();
+        }
         cache.sent.extend(sent_now);
-        if full {
-            cache.sent.retain(|id, _| read.seen.contains(id));
+        if saved {
+            cache.saved = position.clone();
+            cache.saved_for_other_store = false;
+            cache.save_at_ms = Some(recorded_at_ms);
         }
-        cache.recheck = recheck;
-        cache.through = if full {
-            read.through
-        } else {
-            read.through
-                .or(cache.through)
-                .map(|next| cache.through.map_or(next, |old| old.max(next)))
-        };
-        if full {
-            cache.last_full_ms = Some(recorded_at_ms);
-        }
-        cache.request_id = read.last_request_id.unwrap_or(from_request);
+        cache.position = position;
         cache.more_requests = read.more_requests;
         cache.signature = Some(signature);
         Ok(outcome)
@@ -396,6 +515,25 @@ impl GooseSource {
 impl HarnessSource for GooseSource {
     fn source_key(&self) -> &'static str {
         GOOSE_SOURCE_KEY
+    }
+
+    fn flush_history(&self, state: &SharedState) -> Result<(), String> {
+        let GooseStore::Path(path) = &self.store else {
+            return Ok(());
+        };
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "Goose cache lock poisoned".to_owned())?;
+        if cache.position != cache.saved || cache.saved_for_other_store {
+            state.ordered_tail_write(|tx| {
+                cache.position.save(tx, path)?;
+                Ok(((), true))
+            })?;
+            cache.saved = cache.position.clone();
+            cache.saved_for_other_store = false;
+        }
+        Ok(())
     }
 
     fn has_unread_history(&self) -> bool {
@@ -757,26 +895,23 @@ mod tests {
     }
 
     #[test]
-    fn full_inventory_prunes_only_deleted_goose_sessions() {
+    fn goose_reused_session_rowid_invalidates_the_saved_position() {
         let temp = TempDir::new().unwrap();
         let path = store(temp.path());
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("INSERT INTO sessions (id,working_dir,created_at,updated_at,provider_name,model_config_json,accumulated_input_tokens,accumulated_output_tokens) SELECT 'keep',working_dir,created_at,updated_at,provider_name,model_config_json,accumulated_input_tokens,accumulated_output_tokens FROM sessions").unwrap();
         let source = GooseSource::at(&path);
         let state = test_state();
         let at = 1_800_000_000_000;
-        assert_eq!(drain(&source, &state, at).rows_recorded, 2);
-        db.execute("DELETE FROM sessions WHERE id != 'keep'", [])
-            .unwrap();
-        drain(&source, &state, at + 1);
-        assert_eq!(source.cache.lock().unwrap().sent.len(), 2);
-        drain(&source, &state, at + FULL_PASS_INTERVAL_MS);
-        let cache = source.cache.lock().unwrap();
-        assert_eq!(cache.sent.len(), 1);
-        assert!(cache
-            .sent
-            .values()
-            .any(|request| request.session.as_deref() == Some("keep")));
+        assert_eq!(drain(&source, &state, at).rows_recorded, 1);
+        db.execute(
+            "UPDATE sessions SET id='restored',updated_at='2026-07-10 00:00:00'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            drain(&GooseSource::at(&path), &state, at + 1).rows_recorded,
+            1
+        );
         assert_eq!(
             count(
                 &state,
@@ -860,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn history_scaling_goose_failed_commit_keeps_cursor_and_daily_full_finds_backdated_updates() {
+    fn history_scaling_goose_failed_commit_keeps_cursor_and_tail_finds_backdated_inserts() {
         let temp = TempDir::new().unwrap();
         let path = store(temp.path());
         let state = test_state();
@@ -869,10 +1004,10 @@ mod tests {
         assert!(source.drain(&state, QUIET, &NEVER_STOP).is_err());
         {
             let cache = source.cache.lock().unwrap();
-            assert!(cache.through.is_none());
+            assert!(cache.position.through_bits.is_none());
             assert!(cache.sent.is_empty());
-            assert!(cache.last_full_ms.is_none());
         }
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM goose_position"), 0);
         state
             .with_conn(|conn| {
                 conn.execute_batch("DROP TRIGGER fail_goose")
@@ -880,18 +1015,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(drain(&source, &state, QUIET + 1).rows_recorded, 1);
-        grow(&path, "2026-07-10 00:00:00");
-        assert_eq!(drain(&source, &state, QUIET + 2).sessions_emitted, 0);
-        assert_eq!(
-            drain(&source, &state, QUIET + 1 + FULL_PASS_INTERVAL_MS).quarantined_redeliveries,
-            1
-        );
+        Connection::open(&path).unwrap().execute_batch("INSERT INTO sessions (id,working_dir,created_at,updated_at,provider_name,model_config_json,accumulated_input_tokens,accumulated_output_tokens) SELECT 'backdated',working_dir,created_at,'2026-07-10 00:00:00',provider_name,model_config_json,accumulated_input_tokens,accumulated_output_tokens FROM sessions").unwrap();
+        let restarted = GooseSource::at(&path);
+        assert_eq!(drain(&restarted, &state, QUIET + 2).rows_recorded, 1);
         assert_eq!(
             count(
                 &state,
                 "SELECT COUNT(*) FROM usage_event WHERE producer='goose'"
             ),
-            1
+            2
         );
         assert_eq!(quantities(&state)["output"], Some(3718));
     }

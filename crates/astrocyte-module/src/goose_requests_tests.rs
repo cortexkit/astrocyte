@@ -7,6 +7,203 @@ use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 static NEVER_STOP: AtomicBool = AtomicBool::new(false);
+
+#[test]
+fn read_history_once_goose_request_anchor_matches_record_not_just_number() {
+    let temp = TempDir::new().unwrap();
+    let goose = Goose::new(&temp);
+    let state = test_state();
+    goose.chat("original", "openai", LEDGER);
+    goose.request("original", usage(20, 2, 0, 0), LEDGER + 1);
+    let now = (LEDGER + DAY) * 1000;
+    assert_eq!(
+        goose
+            .source()
+            .drain(&state, now, &NEVER_STOP)
+            .unwrap()
+            .rows_recorded,
+        1
+    );
+
+    goose.chat("replacement", "openai", LEDGER);
+    // Keep the highest number but replace the record at that number.
+    goose
+        .db
+        .execute(
+            "UPDATE usage_ledger SET session_id='replacement',input_tokens=27",
+            [],
+        )
+        .unwrap();
+    let restarted = goose.source();
+    assert_eq!(
+        restarted
+            .drain(&state, now + 1, &NEVER_STOP)
+            .unwrap()
+            .rows_recorded,
+        1
+    );
+    assert_eq!(
+        restarted
+            .drain(&state, now + 2, &NEVER_STOP)
+            .unwrap()
+            .requests_emitted,
+        0
+    );
+    let refs = state
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT count(DISTINCT session) FROM usage_event WHERE producer='goose'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    assert_eq!(refs, 2);
+}
+
+#[test]
+fn read_history_once_goose_saves_live_sessions_on_graceful_stop() {
+    let temp = TempDir::new().unwrap();
+    let goose = Goose::old(&temp);
+    let state = test_state();
+    // This older chat will drop below the inclusive timestamp cursor.
+    goose.chat("live", "openai", LEDGER);
+    goose.set_total("live", usage(20, 2, 0, 0), LEDGER);
+    goose.chat("cursor", "openai", LEDGER + 1);
+    let source = goose.source();
+    let now = LEDGER * 1000;
+    assert_eq!(
+        source
+            .drain(&state, now, &NEVER_STOP)
+            .unwrap()
+            .sessions_live,
+        1
+    );
+    source.flush_history(&state).unwrap();
+    let restarted = goose.source();
+    assert_eq!(
+        restarted
+            .drain(&state, now + DAY * 1000, &NEVER_STOP)
+            .unwrap()
+            .rows_recorded,
+        1
+    );
+    assert_eq!(
+        restarted
+            .drain(&state, now + DAY * 1000 + 1, &NEVER_STOP)
+            .unwrap()
+            .rows_recorded,
+        0
+    );
+}
+
+#[test]
+fn read_history_once_goose_persists_unreadable_session_usage() {
+    let temp = TempDir::new().unwrap();
+    let goose = Goose::old(&temp);
+    let state = test_state();
+    goose.chat("damaged", "openai", LEDGER);
+    goose
+        .db
+        .execute(
+            "UPDATE sessions SET accumulated_input_tokens='invalid' WHERE id='damaged'",
+            [],
+        )
+        .unwrap();
+    let now = (LEDGER + DAY) * 1000;
+    assert_eq!(
+        goose
+            .source()
+            .drain(&state, now, &NEVER_STOP)
+            .unwrap()
+            .counts
+            .unreadable_rows,
+        1
+    );
+    assert_set_aside(&state, GOOSE_SOURCE_KEY, 1);
+    assert_eq!(
+        goose
+            .source()
+            .drain(&state, now + 1, &NEVER_STOP)
+            .unwrap()
+            .counts
+            .unreadable_rows,
+        1
+    );
+    assert_set_aside(&state, GOOSE_SOURCE_KEY, 1);
+}
+
+#[test]
+fn read_history_once_goose_matches_full_history_after_restarts() {
+    let temp = TempDir::new().unwrap();
+    let goose = Goose::new(&temp);
+    let resumed = test_state();
+    let oracle = test_state();
+    let mut source = goose.source();
+    let ledger = |state: &SharedState| -> Vec<(String, String, i64)> {
+        state
+            .with_conn(|conn| {
+                let mut query = conn
+                    .prepare(
+                        "SELECT event_id,role,quantity_units FROM usage_event
+                JOIN measurement USING(event_key) ORDER BY event_id,role,unit",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let rows = query
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(|error| error.to_string())?;
+                rows.collect::<Result<_, _>>()
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap()
+    };
+    let mut rng = 19_230_u32;
+    let mut chats: Vec<String> = Vec::new();
+    for step in 1..=64_i64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        match rng % 5 {
+            0 if !chats.is_empty() => {
+                let id = chats.pop().unwrap();
+                goose.delete_chat(&id);
+            }
+            1 if !chats.is_empty() => goose.set_provider(&chats[0], "openai", LEDGER + step),
+            kind => {
+                let chat = format!("chat-{step}");
+                if kind % 2 == 0 {
+                    // Inserted after the newer sessions, but spent before them.
+                    let old = LEDGER - DAY - step;
+                    goose.chat(&chat, "openai", old);
+                    goose.set_total(&chat, usage(30 + step, 2, 0, 0), old);
+                } else {
+                    goose.chat(&chat, "openai", LEDGER + step);
+                    goose.request(&chat, usage(30 + step, 2, 0, 0), LEDGER + step);
+                }
+                chats.push(chat);
+            }
+        }
+        let now = (LEDGER + DAY * 2 + step) * 1000;
+        let before = ledger(&resumed);
+        let _ = goose.source().drain(&resumed, now, &AtomicBool::new(true));
+        assert_eq!(ledger(&resumed), before, "stopped drain, step {step}");
+        if rng & 0x80 != 0 {
+            source = goose.source();
+        }
+        source.drain(&resumed, now, &NEVER_STOP).unwrap();
+        oracle
+            .with_conn(|conn| {
+                conn.execute_batch("DELETE FROM goose_position")
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        goose.source().drain(&oracle, now, &NEVER_STOP).unwrap();
+        assert_eq!(ledger(&resumed), ledger(&oracle), "step {step}");
+    }
+    assert!(ledger(&resumed).len() > 25);
+}
+
 const SCHEMA_V14: &str =
     include_str!("../../astrocyte-readers/tests/fixtures/goose/schema-v14.sql");
 const UPGRADE: &str =
@@ -397,7 +594,9 @@ fn a_damaged_request_holds_back_the_old_part_until_it_is_repaired() {
         assert_eq!(drain(&source, &state, LEDGER + 100).rows_recorded, 1);
         assert_eq!(refs(&state), [good.as_str()], "{damage}");
         assert_eq!(recorded(&state, "output"), 60, "{damage}");
-        assert_set_aside(&state, "goose", 1);
+        // The unreadable request and the accumulated usage it prevents us
+        // from separating are distinct places in the store.
+        assert_set_aside(&state, "goose", 2);
 
         set(repair);
         drain(&source, &state, LEDGER + 130);

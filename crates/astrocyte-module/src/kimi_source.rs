@@ -48,6 +48,7 @@ use crate::refresher::SourceDrainError;
 use crate::state::SharedState;
 
 pub(crate) const KIMI_SOURCE_KEY: &str = "kimi";
+const READER_VERSION: i64 = 1;
 
 pub(crate) type KimiDrainOutcome = JsonlDrainOutcome<KimiCounts>;
 
@@ -208,6 +209,7 @@ impl KimiSource {
         let outcome = drain_jsonl(
             state,
             KIMI_SOURCE_KEY,
+            READER_VERSION,
             "Kimi",
             &self.root,
             others,
@@ -239,6 +241,7 @@ impl KimiSource {
                         },
                         calls: parse.records.into_iter().map(KimiLine::Code).collect(),
                         dropped: Vec::new(),
+                        unsettled: parse.resume.awaits_project(),
                         resume: Some(KimiPoint::Code(parse.resume)),
                         more: parse.more,
                     });
@@ -258,6 +261,7 @@ impl KimiSource {
                     calls: parse.calls.into_iter().map(KimiLine::Cli).collect(),
                     dropped: parse.dropped,
                     resume: parse.resume.map(KimiPoint::Cli),
+                    unsettled: false,
                     more: parse.more,
                 })
             },
@@ -308,6 +312,14 @@ impl HarnessSource for KimiSource {
 
     fn source_key(&self) -> &'static str {
         KIMI_SOURCE_KEY
+    }
+
+    fn flush_history(&self, state: &SharedState) -> Result<(), String> {
+        self.cache
+            .lock()
+            .map_err(|_| "kimi cache lock poisoned".to_owned())?
+            .history
+            .flush(state, KIMI_SOURCE_KEY)
     }
 
     fn drain_for_health(
@@ -708,6 +720,7 @@ mod tests {
                 None
             );
             let again = drain(&KimiSource::at(temp.path()), &state, 4);
+            // Ingesting only copies had no ledger write to save the fork's read position.
             assert_eq!(
                 (
                     again.rows_recorded,
@@ -715,7 +728,7 @@ mod tests {
                     again.quarantined_redeliveries,
                     again.copies_skipped
                 ),
-                (0, 2, 0, 2)
+                (0, 0, 0, 2)
             );
             assert_eq!(recorded(&state), [2, 12_999, 2]);
         }
@@ -807,20 +820,19 @@ mod tests {
         );
     }
 
-    /// Re-reading from scratch writes no new rows and no redelivery rows; an
-    /// appended response is read from the stored offset.
+    /// Restart skips the settled history. Running readers resume appends from
+    /// their offset and do not write redelivery rows.
     #[test]
     fn re_reads_write_no_rows_and_appends_resume() {
         let temp = TempDir::new().unwrap();
         let path = write_file(temp.path(), WIRE, &wire());
         let state = test_state();
-        drain(&KimiSource::at(temp.path()), &state, 0);
+        let source = KimiSource::at(temp.path());
+        drain(&source, &state, 0);
         let again = drain(&KimiSource::at(temp.path()), &state, 1);
-        assert_eq!((again.rows_recorded, again.exact_redeliveries), (0, 2));
+        assert_eq!((again.rows_recorded, again.exact_redeliveries), (0, 0));
         assert_eq!(count(&state, "SELECT COUNT(*) FROM redelivery_log"), 0);
 
-        let source = KimiSource::at(temp.path());
-        drain(&source, &state, 2);
         append(&path, &status("chatcmpl-c", [1, 2, 3, 0]));
         let grown = drain(&source, &state, 3);
         assert_eq!((grown.files_resumed, grown.counts.cli.lines), (1, 1));

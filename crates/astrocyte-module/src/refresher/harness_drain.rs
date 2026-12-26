@@ -306,6 +306,8 @@ pub(crate) fn step_details(
         })
         .unwrap()
 }
+#[path = "file_history.rs"]
+pub(crate) mod file_history;
 #[path = "read_batches.rs"]
 pub(crate) mod read_batches;
 
@@ -355,6 +357,11 @@ impl DrainHealth {
 pub(crate) trait HarnessSource: Send + Sync {
     /// The `source_runtime` key and the ledger's `producer`.
     fn source_key(&self) -> &'static str;
+
+    /// Save the last already committed read state at a graceful stop.
+    fn flush_history(&self, _state: &SharedState) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Whether the refresher should also drain this source between full ticks,
     /// because it knows of recorded history it has not read once. Routine
@@ -456,9 +463,36 @@ impl DrainMode {
         key: &str,
         operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, Option<Mark>), String>,
     ) -> Result<T, String> {
-        state.ordered_tail_write(|tx| {
+        self.write_files(state, key, None, operation)
+    }
+
+    pub(crate) fn write_files<T>(
+        self,
+        state: &SharedState,
+        key: &str,
+        save_files: Option<file_history::SaveFiles<'_>>,
+        operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, Option<Mark>), String>,
+    ) -> Result<T, String> {
+        self.write_files_when(state, key, save_files, operation, |_| true)
+    }
+
+    pub(crate) fn write_files_when<T>(
+        self,
+        state: &SharedState,
+        key: &str,
+        save_files: Option<file_history::SaveFiles<'_>>,
+        operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, Option<Mark>), String>,
+        checkpoints_allowed: impl FnOnce(&T) -> bool,
+    ) -> Result<T, String> {
+        let (value, written, allowed) = state.ordered_tail_write(|tx| {
             let before = tx.total_changes();
             let (value, mark) = operation(tx)?;
+            let allowed = checkpoints_allowed(&value);
+            let written = save_files
+                .as_ref()
+                .map(|save| save.write_if_due(tx, key, tx.total_changes() != before, allowed))
+                .transpose()?
+                .flatten();
             let mark = if tx.total_changes() == before {
                 mark.and_then(|mark| state.tick_marks().keep(key, mark))
             } else {
@@ -471,8 +505,12 @@ impl DrainMode {
             if let Some(mark) = mark {
                 mark(tx)?;
             }
-            Ok((value, true))
-        })
+            Ok(((value, written, allowed), true))
+        })?;
+        if let Some(save) = save_files {
+            save.committed(written, allowed);
+        }
+        Ok(value)
     }
     pub(crate) fn is_full(self) -> bool {
         self == Self::Full
@@ -480,34 +518,6 @@ impl DrainMode {
 
     pub(crate) fn has_work(self, events: usize, evidence: usize) -> bool {
         self.is_full() || events != 0 || evidence != 0
-    }
-
-    pub(crate) fn prefix_check(
-        self,
-        path: &Path,
-        resumed: bool,
-        verified: Option<i64>,
-        now: i64,
-    ) -> PrefixCheck {
-        if self.is_full() {
-            prefix_check(path, resumed, verified, now)
-        } else {
-            PrefixCheck::Window
-        }
-    }
-
-    pub(crate) fn verified_after(
-        self,
-        check: PrefixCheck,
-        resumed: bool,
-        verified: Option<i64>,
-        now: i64,
-    ) -> Option<i64> {
-        if self.is_full() {
-            verified_after(check, resumed, verified, now)
-        } else {
-            verified
-        }
     }
 
     pub(crate) fn ensure_runtime(self, state: &SharedState, key: &str) -> Result<(), String> {
@@ -604,13 +614,9 @@ pub(crate) fn note_fast_file_visit() {
 
 pub(crate) const PAGE_LIMIT: u32 = 10_000;
 
-/// How often a file's whole consumed prefix is re-hashed instead of only
-/// the trailing window, on the drain's clock. Gemini JSON documents retain
-/// their separate hourly policy.
-pub(crate) const FULL_PREFIX_VERIFY_INTERVAL_MS: i64 = super::jsonl_schedule::DAILY_VERIFY_MS;
 pub(crate) use super::jsonl_schedule::{FileStat, WindowSchedule, WindowSchedules};
 
-/// Resume points and full-verification times for one source's files.
+/// Resume points and quiet-file schedules for one source's files.
 ///
 /// New points are published only after the ledger write that holds the calls
 /// before them commits. Rereading a file from an older point records nothing
@@ -618,8 +624,10 @@ pub(crate) use super::jsonl_schedule::{FileStat, WindowSchedule, WindowSchedules
 #[derive(Debug, Clone)]
 pub(crate) struct ResumeCache<P> {
     pub resume: HashMap<PathBuf, P>,
-    pub prefix_verified_ms: HashMap<PathBuf, i64>,
     pub windows: WindowSchedules,
+    pub history: file_history::FileHistory,
+    /// A reader version may be able to recover records this version set aside.
+    pub with_set_aside: HashSet<PathBuf>,
     /// Files whose resume point is not at the end that was there to read: they
     /// are read in parts, and more parts follow.
     pub unfinished: std::collections::HashSet<PathBuf>,
@@ -629,8 +637,9 @@ impl<P> Default for ResumeCache<P> {
     fn default() -> Self {
         Self {
             resume: HashMap::new(),
-            prefix_verified_ms: HashMap::new(),
             windows: WindowSchedules::default(),
+            history: file_history::FileHistory::default(),
+            with_set_aside: HashSet::new(),
             unfinished: std::collections::HashSet::new(),
         }
     }
@@ -638,62 +647,19 @@ impl<P> Default for ResumeCache<P> {
 
 /// Carry one file's committed read state into the next cache unchanged, for a
 /// file this drain did not read: one not due yet, or one that could not be
-/// read. The next drain then resumes where the last successful read stopped,
-/// and a daily full check that was due is still due.
+/// read. The next drain then resumes where the last successful read stopped.
 pub(crate) fn keep_file_state<P>(
     path: PathBuf,
     point: Option<P>,
-    verified: Option<i64>,
     window: Option<&WindowSchedule>,
     resume: &mut HashMap<PathBuf, P>,
-    prefix_verified_ms: &mut HashMap<PathBuf, i64>,
     windows: &mut WindowSchedules,
 ) {
     if let Some(point) = point {
         resume.insert(path.clone(), point);
     }
-    if let Some(verified) = verified {
-        prefix_verified_ms.insert(path.clone(), verified);
-    }
     if let Some(window) = window {
         windows.insert(path, window.clone());
-    }
-}
-
-/// A resumed file gets a full check at its next daily phase, when its
-/// verification time is unknown, or when the drain clock moves backwards.
-pub(crate) fn prefix_check(
-    path: &Path,
-    has_resume_point: bool,
-    verified_ms: Option<i64>,
-    recorded_at_ms: i64,
-) -> PrefixCheck {
-    if has_resume_point
-        && super::jsonl_schedule::full_due(
-            path,
-            verified_ms,
-            recorded_at_ms,
-            FULL_PREFIX_VERIFY_INTERVAL_MS,
-        )
-    {
-        PrefixCheck::Full
-    } else {
-        PrefixCheck::Window
-    }
-}
-
-/// When the file's whole consumed prefix is next known verified: now,
-/// after a full check or a read from the start; else the old time.
-pub(crate) fn verified_after(
-    check: PrefixCheck,
-    resumed: bool,
-    previous_verified_ms: Option<i64>,
-    recorded_at_ms: i64,
-) -> Option<i64> {
-    if check == PrefixCheck::Full || !resumed {
-        Some(recorded_at_ms)
-    } else {
-        previous_verified_ms
     }
 }
 
@@ -1227,6 +1193,7 @@ pub(crate) fn record_requests(
 }
 
 /// Record requests, set-aside evidence and progress in one transaction.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_requests_and_progress(
     state: &SharedState,
@@ -1239,11 +1206,42 @@ pub(crate) fn record_requests_and_progress(
     mode: DrainMode,
     coverage: Coverage,
 ) -> Result<RecordTally, SourceDrainError> {
-    if !mode.has_work(requests.len(), evidence.len()) {
+    record_requests_progress_and_files(
+        state,
+        key,
+        requests,
+        evidence,
+        copies,
+        recorded_at_ms,
+        stop_requested,
+        mode,
+        coverage,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_requests_progress_and_files(
+    state: &SharedState,
+    key: &str,
+    requests: &[EventRecordRequest],
+    evidence: &[super::SetAsideRecord],
+    copies: Option<CopyRule>,
+    recorded_at_ms: i64,
+    stop_requested: &dyn Fn() -> bool,
+    mode: DrainMode,
+    coverage: Coverage,
+    files: Option<file_history::SaveFiles<'_>>,
+) -> Result<RecordTally, SourceDrainError> {
+    if !files
+        .as_ref()
+        .is_some_and(file_history::SaveFiles::has_work)
+        && !mode.has_work(requests.len(), evidence.len())
+    {
         return Ok(RecordTally::default());
     }
     let mut stopped = false;
-    let committed = mode.write(state, key, |tx| {
+    let committed = mode.write_files(state, key, files, |tx| {
         if requests.is_empty() && stop_requested() {
             stopped = true;
             return Err(format!("{key} ingest stopped"));
@@ -1421,6 +1419,7 @@ pub(crate) struct JsonlRead<P, C, Call> {
     /// Usage that the parser counted but could not turn into a call.
     pub dropped: Vec<DroppedUsage>,
     pub resume: Option<P>,
+    pub unsettled: bool,
     /// The read stopped at its part limit.
     pub more: bool,
 }
@@ -1488,6 +1487,7 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
                     .read_errors
                     .push(format!("stat {label} session {}: {error}", path.display()));
                 batch.files.paths.push(path.to_path_buf());
+                batch.files.checkpoints.insert(path.to_path_buf(), None);
                 return Ok(FilePart::Finished);
             }
         };
@@ -1496,18 +1496,13 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
             return Ok(FilePart::Finished);
         }
         let resumable = self.cache.resume.contains_key(path);
-        let verified = self.cache.prefix_verified_ms.get(path).copied();
-        let check = mode.prefix_check(path, resumable, verified, now);
-        if resumable
-            && window
-                .is_some_and(|window| window.defer(path, &stat, now, check == PrefixCheck::Full))
-        {
+        if resumable && window.is_some_and(|window| window.defer(path, &stat, now)) {
             return Ok(FilePart::Finished);
         }
         batch.files.paths.push(path.to_path_buf());
         let point = self.cache.resume.remove(path);
         let previous_offset = point.as_ref().map(self.offset);
-        let parsed = match (self.parse)(path, point, check, part) {
+        let parsed = match (self.parse)(path, point, PrefixCheck::Window, part) {
             Ok(parsed) => parsed,
             Err(_) if self.stop.load(std::sync::atomic::Ordering::Relaxed) => {
                 return Err(SourceDrainError::Stopped)
@@ -1522,6 +1517,7 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
                     path.to_path_buf(),
                     WindowSchedule::after_read(window, stat, now, false, false),
                 );
+                batch.files.checkpoints.insert(path.to_path_buf(), None);
                 return Ok(FilePart::Finished);
             }
         };
@@ -1533,16 +1529,9 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
                 stat.clone(),
                 now,
                 parsed.resumed && next_offset == previous_offset,
-                next_offset == Some(stat.len),
+                next_offset == Some(stat.len) && !parsed.unsettled,
             ),
         );
-        if let Some(verified) = mode.verified_after(check, parsed.resumed, verified, now) {
-            batch
-                .files
-                .next
-                .prefix_verified_ms
-                .insert(path.to_path_buf(), verified);
-        }
         if parsed.more {
             batch.files.next.unfinished.insert(path.to_path_buf());
         } else {
@@ -1561,6 +1550,7 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
         if let Some(point) = parsed.resume {
             batch.files.next.resume.insert(path.to_path_buf(), point);
         }
+        let evidence_before = batch.evidence.len();
         batch.evidence.extend(dropped_usage(path, parsed.dropped));
         for call in parsed.calls {
             let reference = (self.reference)(&call).to_owned();
@@ -1577,6 +1567,13 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
                 }
             }
         }
+        batch.files.note_checkpoint(
+            self.cache,
+            path,
+            parsed.resumed,
+            batch.evidence.len() != evidence_before || skipped > 0,
+            !parsed.more,
+        );
         Ok(FilePart::of(parsed.more))
     }
 
@@ -1590,7 +1587,7 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
         outcome: &mut Self::Outcome,
         more_to_read: bool,
     ) -> Result<(), SourceDrainError> {
-        let tally = record_requests_and_progress(
+        let tally = record_requests_progress_and_files(
             self.state,
             self.key,
             &batch.requests,
@@ -1603,6 +1600,11 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
                 more_to_read,
                 !(outcome.read_errors.is_empty() && self.unlisted.is_empty()),
             ),
+            Some(file_history::SaveFiles {
+                history: &mut self.cache.history,
+                changes: &batch.files.checkpoints,
+                now: self.recorded_at_ms,
+            }),
         )?;
         outcome.rows_recorded += tally.recorded;
         outcome.exact_redeliveries += tally.exact_redeliveries;
@@ -1632,6 +1634,7 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
 pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
     state: &SharedState,
     key: &str,
+    reader_version: i64,
     label: &str,
     root: &SourceRoot,
     // Read together with the root on a full drain.
@@ -1661,6 +1664,9 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
     let root = first.as_ref().unwrap_or(root);
     let Some(root) = present_root_in_lane(state, key, root, &root_label, mode)? else {
         pass.reset();
+        *cache
+            .lock()
+            .map_err(|_| format!("{label} cache lock poisoned"))? = ResumeCache::default();
         return Ok(JsonlDrainOutcome {
             root_absent: true,
             ..JsonlDrainOutcome::default()
@@ -1668,13 +1674,24 @@ pub(crate) fn drain_jsonl<P, C: Clone + Default, Call>(
     };
     with_cache(cache, label, |cache| {
         let mut unlisted = Vec::new();
-        let files = mode
+        let mut files = mode
             .files(&cache.windows, recorded_at_ms, || {
                 let found = session_files(folders, keep)?;
                 unlisted = found.unlisted;
                 Ok(found.files)
             })
             .map_err(|error| format!("read {root_label} root {}: {error}", root.display()))?;
+        if mode.is_full() {
+            cache.history.retain_unread(
+                state,
+                key,
+                reader_version,
+                recorded_at_ms,
+                &mut files,
+                &unlisted,
+                stop,
+            )?;
+        }
         let mut reader = JsonlFiles {
             state,
             key,
@@ -1771,6 +1788,7 @@ mod tests {
         let outcome = drain_jsonl(
             &state,
             key,
+            1,
             "Oh My Pi",
             &SourceRoot::Path(root.path().to_path_buf()),
             OtherFolders::default(),
@@ -1790,6 +1808,7 @@ mod tests {
                     hashed_bytes: 0,
                     resumed: false,
                     resume: None,
+                    unsettled: false,
                     more: false,
                 })
             },

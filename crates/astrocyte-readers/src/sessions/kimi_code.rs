@@ -307,6 +307,11 @@ impl KimiCodeResumePoint {
     pub fn offset(&self) -> u64 {
         self.0.offset()
     }
+
+    /// Calls in this file still wait for their session's project attribution.
+    pub fn awaits_project(&self) -> bool {
+        !self.0.state.waiting.is_empty()
+    }
 }
 
 /// Result of one [`try_parse_kimi_code_wire_resumable`] call.
