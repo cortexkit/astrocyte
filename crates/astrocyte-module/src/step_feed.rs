@@ -26,6 +26,7 @@ use subc_client_rs::{async_trait, HandlerOutcome, RequestCtx};
 use subc_protocol::Principal;
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 
+use crate::ops::decode::{typed, Refusal};
 use crate::speed::FedStep;
 use crate::state::SharedState;
 
@@ -86,6 +87,14 @@ pub struct FeedSubscribeRequest {
     pub harness: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
+}
+
+pub(crate) fn decode_subscribe(params: Value) -> Result<FeedSubscribeRequest, Refusal> {
+    typed(params, "steps subscribe")
+}
+
+pub(crate) fn decode_read(params: Value) -> Result<FeedReadRequest, Refusal> {
+    typed(params, "steps read")
 }
 
 struct Subscriber {
@@ -513,9 +522,9 @@ pub async fn subscribe(
     sink: &dyn NoticeSink,
     mut stopping: watch::Receiver<bool>,
 ) -> HandlerOutcome {
-    let request = match serde_json::from_value::<FeedSubscribeRequest>(params) {
+    let request = match decode_subscribe(params) {
         Ok(request) => request,
-        Err(error) => return refusal("malformed", format!("steps subscribe params: {error}")),
+        Err((code, message)) => return refusal(&code, message),
     };
     let filter = match FeedFilter::from_pair(request.harness, request.session) {
         Ok(filter) => filter,
@@ -577,18 +586,15 @@ pub struct ReadRefusal {
 /// Serve one `usage.steps.read` from the read-only connection, in one
 /// snapshot. The caller has already checked the route's principal.
 pub fn read(state: &SharedState, params: Value) -> Result<FeedPage, ReadRefusal> {
-    let request: FeedReadRequest = serde_json::from_value(params).map_err(|error| ReadRefusal {
-        code: "malformed".into(),
-        message: format!("steps read params: {error}"),
+    let plain = |(code, message)| ReadRefusal {
+        code,
+        message,
         detail: None,
-    })?;
+    };
+    let request = decode_read(params).map_err(plain)?;
     let page = state
         .with_read_op(|conn| Ok(feed::read(conn, state.step_feed().now_ms(), request)))
-        .map_err(|(code, message)| ReadRefusal {
-            code,
-            message,
-            detail: None,
-        })?;
+        .map_err(plain)?;
     page.map_err(|error| match error {
         FeedError::Refused(refused) => ReadRefusal {
             code: refused.code.into(),

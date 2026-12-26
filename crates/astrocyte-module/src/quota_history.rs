@@ -2,13 +2,10 @@
 
 use crate::{ops::OpResult, state::SharedState};
 use astrocyte_core::quota_history::{quota_history, QuotaHistoryRequest};
-use serde_json::Value;
 
-pub(crate) fn read(state: &SharedState, params: Value) -> OpResult {
-    let request: QuotaHistoryRequest = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("quota history params: {error}")))?;
+pub(crate) fn read(state: &SharedState, request: &QuotaHistoryRequest) -> OpResult {
     state.with_read_op(|conn| {
-        quota_history(conn, &request)
+        quota_history(conn, request)
             .map(|history| serde_json::json!(history))
             .map_err(|error| (error.code().into(), error.message()))
     })
@@ -18,7 +15,7 @@ pub(crate) fn read(state: &SharedState, params: Value) -> OpResult {
 mod tests {
     use super::*;
     use rusqlite::params;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
 
     const DIR: &str = concat!(
@@ -45,7 +42,7 @@ mod tests {
     }
 
     fn served(state: &SharedState, params: Value) -> Value {
-        match read(state, params) {
+        match crate::ops::dispatch(state, crate::ops::OP_QUOTA_HISTORY, params) {
             Ok(result) => json!({"result": result}),
             Err((code, message)) => json!({"error":{"code":code,"message":message}}),
         }

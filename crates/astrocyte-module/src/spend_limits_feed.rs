@@ -9,7 +9,10 @@ use serde_json::{json, Value};
 use subc_client_rs::HandlerOutcome;
 use tokio::sync::watch;
 
-use crate::ops::OpResult;
+use crate::ops::{
+    decode::{typed, Refusal},
+    OpResult,
+};
 use crate::state::SharedState;
 use crate::step_feed::{NoticeSink, MAX_FEED_SUBSCRIPTIONS};
 
@@ -17,17 +20,17 @@ const NOTICE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EmptyRequest {}
+pub(crate) struct EmptyRequest {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AllowanceRequest {
+pub(crate) struct AllowanceRequest {
     credentials: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EventsRequest {
+pub(crate) struct EventsRequest {
     after: Option<String>,
     limit: Option<u32>,
 }
@@ -48,16 +51,29 @@ struct EventRow {
     project_id: Option<String>,
 }
 
-fn decode<T: serde::de::DeserializeOwned>(
-    params: Value,
-    label: &str,
-) -> Result<T, (String, String)> {
-    serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("{label} params: {error}")))
+pub(crate) fn decode_status(params: Value) -> Result<EmptyRequest, Refusal> {
+    typed(params, "limits status")
+}
+
+pub(crate) fn decode_allowance_left(params: Value) -> Result<AllowanceRequest, Refusal> {
+    let request: AllowanceRequest = typed(params, "allowance left")?;
+    if !(1..=64).contains(&request.credentials.len())
+        || request.credentials.iter().any(String::is_empty)
+    {
+        return Err((
+            "malformed".into(),
+            "allowance left params: expected 1 to 64 credential ids".into(),
+        ));
+    }
+    Ok(request)
+}
+
+pub(crate) fn decode_events(params: Value) -> Result<EventsRequest, Refusal> {
+    typed(params, "limits events")
 }
 
 pub(crate) fn status(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    decode::<EmptyRequest>(params, "limits status")?;
+    decode_status(params)?;
     state
         .read_budget_status(clock())
         .map_err(|error| ("internal".into(), error))
@@ -68,15 +84,7 @@ pub(crate) fn allowance_left(
     params: Value,
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
-    let request = decode::<AllowanceRequest>(params, "allowance left")?;
-    if !(1..=64).contains(&request.credentials.len())
-        || request.credentials.iter().any(String::is_empty)
-    {
-        return Err((
-            "malformed".into(),
-            "allowance left params: expected 1 to 64 credential ids".into(),
-        ));
-    }
+    let request = decode_allowance_left(params)?;
     let reply = state
         .read_allowance_left(request.credentials, clock())
         .map_err(|error| ("internal".into(), error))?;
@@ -84,7 +92,7 @@ pub(crate) fn allowance_left(
 }
 
 pub(crate) fn events(state: &SharedState, params: Value) -> OpResult {
-    let request = decode::<EventsRequest>(params, "limits events")?;
+    let request = decode_events(params)?;
     let limit = request.limit.unwrap_or(READ_DEFAULT_LIMIT);
     if limit == 0 {
         return Err(("invalid_request".into(), "limit must be at least 1".into()));
@@ -162,8 +170,8 @@ fn event_row((cursor, event): (i64, LimitEvent)) -> Result<EventRow, String> {
     })
 }
 
-fn decode_subscribe(params: Value) -> Result<EmptyRequest, (String, String)> {
-    decode(params, "limits subscribe")
+pub(crate) fn decode_subscribe(params: Value) -> Result<EmptyRequest, Refusal> {
+    typed(params, "limits subscribe")
 }
 
 pub(crate) fn dispatch_subscribe(params: Value) -> OpResult {

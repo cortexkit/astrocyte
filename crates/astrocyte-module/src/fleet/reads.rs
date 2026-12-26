@@ -23,7 +23,8 @@ use super::{
 };
 use crate::{
     ops::{
-        self, map_report_error, map_runs_error,
+        computers_member::ComputersRead,
+        map_report_error, map_runs_error,
         share_read::{self, SharePart},
         OpResult,
     },
@@ -31,48 +32,46 @@ use crate::{
     state::{now_ms, SharedState},
 };
 
-pub(crate) fn dispatch(
+pub(crate) fn read_report(
     state: &SharedState,
-    method: &str,
-    params: Value,
-    clock: impl FnOnce() -> i64,
+    read: ComputersRead<ReportRequest>,
+    now: i64,
 ) -> OpResult {
-    match method {
-        ops::OP_REPORT => {
-            let request = decode(&params, "malformed", "report params")?;
-            let now = clock();
-            let share = share_read::encode(SharePart::Report, members(params, Some(now))?.into())?;
-            Session::discover(state)?.report(state, &request, share, now)
-        }
-        ops::OP_QUOTA_HISTORY => {
-            let request = decode(&params, "malformed", "quota history params")?;
-            let share = share_read::encode(SharePart::Quota, members(params, None)?.into())?;
-            Session::discover(state)?.quota(state, &request, share)
-        }
-        ops::OP_RUNS_LIST => {
-            let request = decode(&params, "invalid_request", "runs list v2 params")?;
-            let now = clock();
-            Session::discover(state)?.list(state, &request, members(params, Some(now))?, now)
-        }
-        ops::OP_RUNS_DETAIL => {
-            let request = decode(&params, "invalid_request", "runs detail v2 params")?;
-            let share = share_read::encode(
-                SharePart::RunsDetail,
-                members(params, Some(clock()))?.into(),
-            )?;
-            Session::discover(state)?.detail(state, &request, share)
-        }
-        _ => unreachable!("only fleet reads dispatch here"),
-    }
+    let share = share_read::encode(SharePart::Report, members(read.params, Some(now))?.into())?;
+    Session::discover(state)?.report(state, &read.request, share, now)
+}
+
+pub(crate) fn read_quota(
+    state: &SharedState,
+    read: ComputersRead<QuotaHistoryRequest>,
+) -> OpResult {
+    let share = share_read::encode(SharePart::Quota, members(read.params, None)?.into())?;
+    Session::discover(state)?.quota(state, &read.request, share)
+}
+
+pub(crate) fn list_runs(
+    state: &SharedState,
+    read: ComputersRead<ListRequest>,
+    now: i64,
+) -> OpResult {
+    Session::discover(state)?.list(state, &read.request, members(read.params, Some(now))?, now)
+}
+
+pub(crate) fn run_detail(
+    state: &SharedState,
+    read: ComputersRead<DetailRequest>,
+    now: i64,
+) -> OpResult {
+    let share = share_read::encode(
+        SharePart::RunsDetail,
+        members(read.params, Some(now))?.into(),
+    )?;
+    Session::discover(state)?.detail(state, &read.request, share)
 }
 
 type Refusal = (String, String);
 type Result<T> = std::result::Result<T, Refusal>;
 type RemoteReply<T> = std::result::Result<T, Failure>;
-
-fn decode<T: DeserializeOwned>(params: &Value, code: &str, context: &str) -> Result<T> {
-    T::deserialize(params).map_err(|error| (code.into(), format!("{context}: {error}")))
-}
 
 fn members(params: Value, now: Option<i64>) -> Result<Map<String, Value>> {
     let Value::Object(mut members) = params else {

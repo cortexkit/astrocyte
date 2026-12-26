@@ -471,10 +471,23 @@ mod tests {
             .clone()
     }
 
+    fn without_patterns(value: &mut Value) {
+        match value {
+            Value::Object(members) => {
+                members.remove("pattern");
+                members.values_mut().for_each(without_patterns);
+            }
+            Value::Array(items) => items.iter_mut().for_each(without_patterns),
+            _ => {}
+        }
+    }
+
     fn original_share_schema() -> Value {
         // Keep the published vectors pinned to their five-part contract. New
         // allowance parts are covered by the current handler and schema tests.
+        // The pattern on run keys only states what their decoder always refused.
         let mut schema = published_schema();
+        without_patterns(&mut schema);
         let parts = schema["oneOf"].as_array_mut().unwrap();
         parts.retain(|part| part["properties"]["part"]["enum"][0] != "allowance_usage");
         for part in parts {

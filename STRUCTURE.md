@@ -61,6 +61,7 @@ A library shared by two binaries: `main.rs` (`ck-astrocyte`) and the tool
   serving and route-level refusals.
 - `doctor.rs`: read-only store checks.
 - `ops.rs`: `PUBLIC_OPERATION_NAMES` and `dispatch`.
+- `ops/decode.rs`: typed request decoding.
 - `state.rs`: shared state, write ordering and health. `set_aside_watch.rs` counts
   unread records. `state/budget/fleet/persist.rs` loads and saves peer totals.
 - `config.rs`: closed configuration decoding and `INGEST_SOURCES`.

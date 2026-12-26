@@ -1675,7 +1675,9 @@ runs and flows separately and is no longer served. Test:
 The list has one row per execution: a job with its member runs, or one standalone
 run. Keys are `{computer, kind, id}`. A job ID is `{job_kind, id}` with kind
 `worker`, `seat` or `sidekick`; a run ID is `{runner:"broca", run_id}` or
-`{runner:"thalamus", turn_id}`. `kind` is `job` or `run` respectively.
+`{runner:"thalamus", turn_id}`. `kind` is `job` or `run` respectively. The computer and
+the ID text must hold a character that isn't white space. Test:
+`run_key_schema_and_decoder_agree_on_blank_text`.
 
 List and rows take the same half-open range (at most 31 days), optional
 `include_unmanaged` (default false) and `where`. Filter fields are arrays:

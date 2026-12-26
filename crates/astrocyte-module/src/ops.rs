@@ -4,22 +4,19 @@
 //! consumes the same list. This makes an accidental operation addition visible
 //! as a source change instead of allowing two independently maintained counts.
 
-use astrocyte_core::report::{ReportError, ReportRequest};
+use astrocyte_core::report::ReportError;
 #[cfg(test)]
 #[path = "../tests/support/analytics_vectors.rs"]
 mod analytics_vectors;
 pub(crate) mod computers_member;
+pub(crate) mod decode;
 #[doc(hidden)]
 pub mod share_read;
 pub use share_read::dispatch_share_read;
 
-use cortexkit_role_budget::{
-    decode_verdict_ask, ReleaseReply, ReleaseRequest, WithdrawReply, WithdrawRequest, MALFORMED,
-    MAX_NANOS,
-};
-use cortexkit_role_llm_runner::watermark::{
-    WatermarkReply, WatermarkRequest, NOT_A_READ_SOURCE, WATERMARK_GET,
-};
+use computers_member::Computers;
+use cortexkit_role_budget::{ReleaseReply, WithdrawReply, MAX_NANOS};
+use cortexkit_role_llm_runner::watermark::{WatermarkReply, NOT_A_READ_SOURCE, WATERMARK_GET};
 use serde_json::{json, Value};
 use subc_protocol::Principal;
 
@@ -536,8 +533,14 @@ fn runs_filters_schema(string: &Value, optional_string: &Value) -> Value {
     )
 }
 
+/// Matches text with a character that isn't white space. The class lists what
+/// Unicode calls white space, because `\s` in a JSON Schema pattern is a
+/// slightly different set from the one the key decoder trims.
+const NOT_BLANK: &str =
+    "[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+
 fn execution_key_schema() -> Value {
-    let text = json!({"type":"string","minLength":1});
+    let text = json!({"type":"string","minLength":1,"pattern":NOT_BLANK});
     let key = |kind, id| {
         closed_object(
             &["computer", "kind", "id"],
@@ -598,39 +601,19 @@ pub(crate) fn map_runs_error(error: astrocyte_core::runs::Error) -> (String, Str
         astrocyte_core::runs::Error::Store(error) => map_report_error(error),
     }
 }
-/// Runs list, detail and watch requests must select version 2. Another version,
-/// or none, is refused before the rest of the request is read, because its
-/// members have a different meaning there.
-pub(crate) fn require_runs_v2(params: &Value, method_params: &str) -> Result<(), (String, String)> {
-    if params.get("v").and_then(Value::as_u64) == Some(2) {
-        Ok(())
-    } else {
-        Err((
-            "invalid_request".into(),
-            format!("{method_params}: only v: 2 is served"),
-        ))
-    }
-}
 
-fn op_runs_list(state: &SharedState, mut params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    require_runs_v2(&params, "runs list v2 params")?;
+fn op_runs_list(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+    let read = decode::runs_list(params)?;
     let now = clock();
-    let computers = computers_member::take(&mut params, "invalid_request", "runs list v2 params")?;
-    if computers == computers_member::Computers::Fleet {
-        return crate::fleet::dispatch(state, OP_RUNS_LIST, params, || now);
+    if read.computers == Computers::Fleet {
+        return crate::fleet::list_runs(state, read, now);
     }
-    let request = serde_json::from_value(params).map_err(|e| {
-        (
-            "invalid_request".into(),
-            format!("runs list v2 params: {e}"),
-        )
-    })?;
     let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
     let computer = state.attested_computer();
     read_value(state, |conn| {
         astrocyte_core::execution::read::list_cached(
             conn,
-            &request,
+            &read.request,
             computer.as_deref(),
             status,
             now,
@@ -642,8 +625,7 @@ fn op_runs_list(state: &SharedState, mut params: Value, clock: impl FnOnce() -> 
 }
 
 fn op_runs_rows(state: &SharedState, params: Value, now: i64) -> OpResult {
-    let request = serde_json::from_value(params)
-        .map_err(|e| ("invalid_request".into(), format!("runs rows params: {e}")))?;
+    let request = decode::runs_rows(params)?;
     let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
     let computer = state.attested_computer();
     read_value(state, |conn| {
@@ -660,26 +642,24 @@ fn op_runs_rows(state: &SharedState, params: Value, now: i64) -> OpResult {
     })
 }
 
-fn op_runs_detail(state: &SharedState, mut params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    require_runs_v2(&params, "runs detail v2 params")?;
-    let computers =
-        computers_member::take(&mut params, "invalid_request", "runs detail v2 params")?;
-    if computers == computers_member::Computers::Fleet {
-        return crate::fleet::dispatch(state, OP_RUNS_DETAIL, params, clock);
-    }
-    let request = serde_json::from_value(params).map_err(|e| {
-        (
-            "invalid_request".into(),
-            format!("runs detail v2 params: {e}"),
-        )
-    })?;
+fn op_runs_detail(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+    let read = decode::runs_detail(params)?;
     let now = clock();
+    if read.computers == Computers::Fleet {
+        return crate::fleet::run_detail(state, read, now);
+    }
     let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
     let computer = state.attested_computer();
     read_value(state, |conn| {
-        astrocyte_core::execution::read::detail(conn, &request, computer.as_deref(), status, now)
-            .map(|reply| json!(reply))
-            .map_err(map_runs_error)
+        astrocyte_core::execution::read::detail(
+            conn,
+            &read.request,
+            computer.as_deref(),
+            status,
+            now,
+        )
+        .map(|reply| json!(reply))
+        .map_err(map_runs_error)
     })
 }
 
@@ -697,7 +677,7 @@ pub(crate) fn dispatch_with_clock(
         OP_VERDICT => op_verdict(state, &params, "unknown", clock),
         OP_BUDGET_RELEASE => op_budget_release(state, params, clock),
         OP_BUDGET_WITHDRAW => {
-            decode_budget_withdraw(params)?;
+            decode::budget_withdraw(params)?;
             Err((
                 cortexkit_role_budget::NOT_PERMITTED.into(),
                 "Budget operations require a reserved module principal".into(),
@@ -750,8 +730,7 @@ pub(crate) fn dispatch_with_clock(
 }
 
 fn op_event_reprice(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::pricing::RepriceRequest = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("reprice params: {error}")))?;
+    let request = decode::event_reprice(params)?;
     let plan = state
         .with_conn(|conn| {
             Ok(astrocyte_core::subscription::read_reprice(
@@ -782,13 +761,7 @@ fn op_event_reprice(state: &SharedState, params: Value) -> OpResult {
 }
 
 fn op_basis_correct(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::ingest::BasisCorrectRequest = serde_json::from_value(params)
-        .map_err(|error| {
-            (
-                "malformed".into(),
-                format!("basis correction params: {error}"),
-            )
-        })?;
+    let request = decode::basis_correct(params)?;
     let plan = state
         .with_conn(|conn| {
             Ok(astrocyte_core::subscription::read_basis_correction(
@@ -811,8 +784,7 @@ fn op_basis_correct(state: &SharedState, params: Value) -> OpResult {
 }
 
 fn op_event_ingest(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::ingest::EventRecordRequest = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("event params: {error}")))?;
+    let request = decode::event_ingest(params)?;
     state.ordered_op_write(|tx| {
         let recorded_at = now_ms();
         let outcome = state
@@ -835,17 +807,8 @@ fn op_event_ingest(state: &SharedState, params: Value) -> OpResult {
     })
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CorrectionIngestRequest {
-    correction_id: String,
-    #[serde(flatten)]
-    adjustment: astrocyte_core::ingest::AdjustmentRecordRequest,
-}
-
 fn op_correction_ingest(state: &SharedState, params: Value) -> OpResult {
-    let request: CorrectionIngestRequest = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("correction params: {error}")))?;
+    let request = decode::correction_ingest(params)?;
     state.ordered_op_write(|tx| {
         let context = astrocyte_core::ingest::AdjustmentWriteContext::correction_ingest(
             request.correction_id.clone(),
@@ -862,8 +825,7 @@ fn op_correction_ingest(state: &SharedState, params: Value) -> OpResult {
 }
 
 fn op_chargeability_settle(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::ingest::EventSettleRequest = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("settlement params: {error}")))?;
+    let request = decode::chargeability_settle(params)?;
     state.ordered_op_write(|tx| {
         let outcome = astrocyte_core::ingest::settle_event_in_tx(tx, &request, now_ms())
             .map_err(map_ingest_error)?;
@@ -872,9 +834,7 @@ fn op_chargeability_settle(state: &SharedState, params: Value) -> OpResult {
 }
 
 fn op_statement_import(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::statement_import::StatementImportRequest =
-        serde_json::from_value(params)
-            .map_err(|error| ("malformed".into(), format!("statement params: {error}")))?;
+    let request = decode::statement_import(params)?;
     // Read and parse the file before taking the writer lock: every call the
     // ledger records waits for that lock, and a large file takes seconds.
     let bytes = read_statement_file(state, &request.path)?;
@@ -1010,9 +970,7 @@ fn read_statement_bytes(reader: impl std::io::Read) -> Result<Vec<u8>, (String, 
 }
 
 fn op_subscription_set(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::subscription::SetSubscriptionRequest =
-        serde_json::from_value(params)
-            .map_err(|error| ("malformed".into(), format!("subscription params: {error}")))?;
+    let request = decode::subscription_set(params)?;
     state.ordered_op_write(|tx| {
         let outcome = astrocyte_core::subscription::set_subscription_in_tx(tx, &request, None)
             .map_err(map_subscription_error)?;
@@ -1022,13 +980,7 @@ fn op_subscription_set(state: &SharedState, params: Value) -> OpResult {
 }
 
 fn op_subscription_close(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::subscription::CloseSubscriptionRequest =
-        serde_json::from_value(params).map_err(|error| {
-            (
-                "malformed".into(),
-                format!("subscription close params: {error}"),
-            )
-        })?;
+    let request = decode::subscription_close(params)?;
     state.ordered_op_write(|tx| {
         let outcome = astrocyte_core::subscription::close_subscription_in_tx(tx, &request)
             .map_err(map_subscription_error)?;
@@ -1056,8 +1008,7 @@ fn op_verdict(
     spender_module: &str,
     clock: impl FnOnce() -> i64,
 ) -> OpResult {
-    let outcome = decode_verdict_ask(params)
-        .map_err(|error| (error.code.to_owned(), error.field))
+    let outcome = decode::verdict(params)
         .and_then(|ask| state.budget_verdict(ask, spender_module, clock()))
         .and_then(|verdict| {
             serde_json::to_value(verdict).map_err(|error| ("internal".into(), error.to_string()))
@@ -1079,13 +1030,7 @@ fn op_verdict(
 }
 
 fn op_budget_release(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    let malformed = |field: &str| (MALFORMED.into(), field.to_owned());
-    let members = params.as_object().ok_or_else(|| malformed("params"))?;
-    if let Some(field) = members.keys().find(|field| *field != "hold_id") {
-        return Err(malformed(field));
-    }
-    let request: ReleaseRequest =
-        serde_json::from_value(params).map_err(|_| malformed("hold_id"))?;
+    let request = decode::budget_release(params)?;
     Ok(json!(ReleaseReply::new(
         state.budget_release(&request.hold_id, clock())
     )))
@@ -1109,67 +1054,38 @@ pub(crate) async fn dispatch_budget_withdraw<F>(
 where
     F: std::future::Future<Output = Result<bool, String>>,
 {
-    let request = decode_budget_withdraw(params)?;
+    let request = decode::budget_withdraw(params)?;
     let withdrawn = withdraw(request.request_id)
         .await
         .map_err(|message| ("internal".into(), message))?;
     Ok(json!(WithdrawReply::new(withdrawn)))
 }
 
-fn decode_budget_withdraw(params: Value) -> Result<WithdrawRequest, (String, String)> {
-    let malformed = |field: &str| (MALFORMED.into(), field.to_owned());
-    let members = params.as_object().ok_or_else(|| malformed("params"))?;
-    if let Some(field) = members.keys().find(|field| *field != "request_id") {
-        return Err(malformed(field));
-    }
-    let request: WithdrawRequest =
-        serde_json::from_value(params).map_err(|_| malformed("request_id"))?;
-    request
-        .validate()
-        .map_err(|error| (error.code.to_owned(), error.field))?;
-    Ok(request)
-}
-
 fn op_media_check(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        agent_id: String,
-        project_id: Option<String>,
-    }
-    let request: Request = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("media check params: {error}")))?;
+    let request = decode::media_check(params)?;
     state
         .read_media_check(request.agent_id, request.project_id, clock())
         .map_err(|error| ("internal".into(), error))
 }
 
-fn op_report(state: &SharedState, mut params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    let computers = computers_member::take(&mut params, "malformed", "report params")?;
-    if computers == computers_member::Computers::Fleet {
-        return crate::fleet::dispatch(state, OP_REPORT, params, clock);
+fn op_report(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
+    let read = decode::report(params)?;
+    if read.computers == Computers::Fleet {
+        return crate::fleet::read_report(state, read, clock());
     }
-    let request: ReportRequest = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("report params: {error}")))?;
-    state.public_projection().report(&request, clock())
+    state.public_projection().report(&read.request, clock())
 }
 
-fn op_quota_history(state: &SharedState, mut params: Value) -> OpResult {
-    let computers = computers_member::take(&mut params, "malformed", "quota history params")?;
-    if computers == computers_member::Computers::Fleet {
-        return crate::fleet::dispatch(state, OP_QUOTA_HISTORY, params, now_ms);
+fn op_quota_history(state: &SharedState, params: Value) -> OpResult {
+    let read = decode::quota_history(params)?;
+    if read.computers == Computers::Fleet {
+        return crate::fleet::read_quota(state, read);
     }
-    crate::quota_history::read(state, params)
+    crate::quota_history::read(state, &read.request)
 }
 
 fn op_subscription_report(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::report::SubscriptionReportRequest = serde_json::from_value(params)
-        .map_err(|error| {
-            (
-                "malformed".into(),
-                format!("subscription report params: {error}"),
-            )
-        })?;
+    let request = decode::subscription_report(params)?;
     read_value(state, |conn| {
         astrocyte_core::report::subscription_report(conn, &request)
             .map(|value| {
@@ -1186,13 +1102,7 @@ fn op_subscription_report(state: &SharedState, params: Value) -> OpResult {
 }
 
 fn op_workclass_report(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::report::WorkClassReportRequest = serde_json::from_value(params)
-        .map_err(|error| {
-            (
-                "malformed".into(),
-                format!("workclass report params: {error}"),
-            )
-        })?;
+    let request = decode::workclass_report(params)?;
     read_value(state, |conn| {
         astrocyte_core::report::work_class_report(conn, &request)
             .map(|value| json!(value))
@@ -1201,8 +1111,7 @@ fn op_workclass_report(state: &SharedState, params: Value) -> OpResult {
 }
 
 fn op_ledger_coverage(state: &SharedState, params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    let request: astrocyte_core::report::LedgerCoverageRequest = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("coverage params: {error}")))?;
+    let request = decode::ledger_coverage(params)?;
     read_value(state, |conn| {
         let deferred = astrocyte_core::charge_basis::deferred_count(conn)
             .map_err(|error| map_report_error(error.into()))?;
@@ -1231,8 +1140,7 @@ fn op_ledger_coverage(state: &SharedState, params: Value, clock: impl FnOnce() -
 }
 
 fn op_charge_explain(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::report::ChargeExplainRequest = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("charge params: {error}")))?;
+    let request = decode::charge_explain(params)?;
     read_value(state, |conn| {
         astrocyte_core::report::explain_charge(conn, &request)
             .map(|value| json!(value))
@@ -1241,8 +1149,7 @@ fn op_charge_explain(state: &SharedState, params: Value) -> OpResult {
 }
 
 fn op_reconcile(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::reconcile::ReconcileRequest = serde_json::from_value(params)
-        .map_err(|error| ("malformed".into(), format!("reconcile params: {error}")))?;
+    let request = decode::reconcile(params)?;
     read_value(state, |conn| {
         astrocyte_core::reconcile::run_reconciliation(conn, &request)
             .map(|value| json!(value))
@@ -1253,13 +1160,7 @@ fn op_reconcile(state: &SharedState, params: Value) -> OpResult {
 /// Current pool heads from each quota provider's newest recorded day, and
 /// historical heads in the requested range.
 fn op_multiplier_report(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::multiplier::MultiplierReportRequest =
-        serde_json::from_value(params).map_err(|error| {
-            (
-                "malformed".into(),
-                format!("multiplier report params: {error}"),
-            )
-        })?;
+    let request = decode::multiplier_report(params)?;
     read_value(state, |conn| {
         astrocyte_core::multiplier::multiplier_report(conn, &request)
             .map_err(|error| (error.code().into(), error.message()))
@@ -1267,13 +1168,7 @@ fn op_multiplier_report(state: &SharedState, params: Value) -> OpResult {
 }
 
 fn op_multiplier_pace(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::multiplier::MultiplierPaceRequest = serde_json::from_value(params)
-        .map_err(|error| {
-            (
-                "malformed".into(),
-                format!("multiplier pace params: {error}"),
-            )
-        })?;
+    let request = decode::multiplier_pace(params)?;
     read_value(state, |conn| {
         astrocyte_core::multiplier::multiplier_pace(conn, &request)
             .map_err(|error| (error.code().into(), error.message()))
@@ -1289,13 +1184,7 @@ fn op_multiplier_pace(state: &SharedState, params: Value) -> OpResult {
 /// when there are candidate pools. The client is dropped here, inside the
 /// blocking section the transport runs dispatch in.
 fn op_multiplier_recompute(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::multiplier::MultiplierRecomputeRequest =
-        serde_json::from_value(params).map_err(|error| {
-            (
-                "malformed".into(),
-                format!("multiplier recompute params: {error}"),
-            )
-        })?;
+    let request = decode::multiplier_recompute(params)?;
     let plan_prices = match state.catalog_access() {
         Some(access) => {
             let client = crate::fusiform_client::FusiformClient::new(access)
@@ -1320,13 +1209,7 @@ fn op_multiplier_recompute(state: &SharedState, params: Value) -> OpResult {
 /// Harness sessions with recent steps, with their cache health. Read from
 /// the store on the reader connection.
 fn op_cache_sessions(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::cache_diagnostics::CacheSessionsRequest =
-        serde_json::from_value(params).map_err(|error| {
-            (
-                "malformed".into(),
-                format!("cache sessions params: {error}"),
-            )
-        })?;
+    let request = decode::cache_sessions(params)?;
     read_value(state, |conn| {
         astrocyte_core::cache_diagnostics::cache_sessions(conn, request, now_ms())
             .map(|reply| json!(reply))
@@ -1339,9 +1222,7 @@ fn op_cache_sessions(state: &SharedState, params: Value) -> OpResult {
 /// the whole window, otherwise from the store on the reader connection; both
 /// build the reply the same way.
 fn op_cache_steps(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::cache_diagnostics::CacheStepsRequest =
-        serde_json::from_value(params)
-            .map_err(|error| ("malformed".into(), format!("cache steps params: {error}")))?;
+    let request = decode::cache_steps(params)?;
     let query = request
         .validate()
         .map_err(|refusal| (refusal.code().into(), refusal.message()))?;
@@ -1368,13 +1249,7 @@ fn op_cache_steps(state: &SharedState, params: Value) -> OpResult {
 /// before dispatch (see `step_feed::subscribe`). Reached here, it is a unary
 /// call, and is refused once its params decode.
 fn op_steps_subscribe(params: Value) -> OpResult {
-    let _: crate::step_feed::FeedSubscribeRequest =
-        serde_json::from_value(params).map_err(|error| {
-            (
-                "malformed".into(),
-                format!("steps subscribe params: {error}"),
-            )
-        })?;
+    crate::step_feed::decode_subscribe(params)?;
     Err((
         "invalid_request".into(),
         format!("{OP_STEPS_SUBSCRIBE} is a subscription and is served only as a stream"),
@@ -1384,7 +1259,7 @@ fn op_steps_subscribe(params: Value) -> OpResult {
 // The serving handler owns the held request; unary dispatch can only validate
 // parameters and explain that a stream is required, as for the step watch.
 fn op_runs_subscribe(params: Value) -> OpResult {
-    crate::runs_feed::Request::parse(params)?;
+    crate::runs_feed::Request::decode(params)?;
     Err((
         "invalid_request".into(),
         format!("{OP_RUNS_SUBSCRIBE} is a subscription and is served only as a stream"),
@@ -1437,12 +1312,7 @@ pub fn watermark_get(
     principal: Option<&Principal>,
     params: Value,
 ) -> OpResult {
-    let _: WatermarkRequest = serde_json::from_value(params).map_err(|error| {
-        (
-            "invalid_params".into(),
-            format!("watermark params: {error}"),
-        )
-    })?;
+    decode::watermark(params)?;
     let desired = state.desired_config();
     let source = watermark_source(&desired, principal)?;
     read_value(state, |connection| {
@@ -2108,46 +1978,12 @@ mod tests {
     /// artifact set still matches, the manifest still publishes the operation
     /// as a write, and a refusal still comes back, just from the wrong code.
     ///
-    /// The discriminator is the literal each handler writes in front of its
-    /// own deserialization error. The probe is an unknown field rather than
-    /// empty params because every request type on this surface denies unknown
-    /// fields, so all refuse -- with empty params some reads
-    /// deserialize successfully and would have to be excused, and an excused
-    /// operation is an unrouted one.
+    /// The probe is an unknown field, which every request type on this surface
+    /// denies. A handler must answer it with the refusal of its own decode
+    /// step. No two of those refusals are the same, so a name bound to another
+    /// operation's handler gives the wrong one.
     #[test]
     fn every_operation_name_reaches_its_own_handler() {
-        // Each operation is paired with the marker its own handler writes.
-        const ROUTES: [(&str, &str); 34] = HANDLER_MARKERS;
-
-        // The markers only discriminate while none of them is a prefix of
-        // another: three of these begin with the word "subscription", and if
-        // one marker ever became a prefix of a second, a swap between exactly
-        // those two would satisfy the routing check below and still reach the
-        // wrong handler. Identical markers fail here for the same reason.
-        for (name, marker) in ROUTES {
-            for (other_name, other_marker) in ROUTES {
-                assert!(
-                    name == other_name || !other_name.starts_with(name),
-                    "{name} prefixes {other_name}"
-                );
-                assert!(
-                    name == other_name || !other_marker.starts_with(marker),
-                    "{name}'s marker is a prefix of {other_name}'s, so a swap \
-                     between them would pass unnoticed"
-                );
-            }
-        }
-
-        // And the table covers the surface rather than a subset of it: an
-        // operation missing from ROUTES is an operation whose routing nothing
-        // checks.
-        for name in PUBLIC_OPERATION_NAMES {
-            assert!(
-                is_budget_operation(name) || ROUTES.iter().any(|(routed, _)| *routed == name),
-                "{name} is served but no expected handler is named for it"
-            );
-        }
-
         let state = test_state();
         let hold_only = json!({"hold_id":"example"});
         // A verdict naming a hold still needs a request id; a release doesn't.
@@ -2159,20 +1995,32 @@ mod tests {
             dispatch(&state, OP_BUDGET_RELEASE, hold_only),
             Ok(json!({"released": false}))
         );
-        for (name, marker) in ROUTES {
-            let probe = if name == OP_EVENT_INGEST {
-                json!({"bad": true})
-            } else {
-                json!({"astrocyte_probe": true})
-            };
-            let (code, message) = dispatch(&state, name, probe)
+        let probe = json!({"astrocyte_probe": true});
+        // A share is decoded only on the route of another computer.
+        assert_eq!(
+            dispatch(&state, OP_SHARE_READ, probe.clone()),
+            Err((
+                "not_permitted".into(),
+                "Share reads require a computer peer".into()
+            ))
+        );
+        let mut refusals = std::collections::BTreeMap::new();
+        for name in PUBLIC_OPERATION_NAMES {
+            // A budget refusal names only the member at fault, so these three
+            // are told apart above instead.
+            if name == OP_SHARE_READ || is_budget_operation(name) {
+                continue;
+            }
+            let refusal = decode_step(name, probe.clone())
                 .expect_err("an unknown field is refused by every request type on this surface");
-            assert_eq!(code, decode_refusal_code(name), "{name}");
-            assert!(
-                message.starts_with(marker),
-                "{name} was answered by a handler that reported {message:?}, \
-                 which is not {marker:?}"
+            assert_eq!(
+                dispatch(&state, name, probe.clone()),
+                Err(refusal.clone()),
+                "{name}"
             );
+            if let Some(other) = refusals.insert(refusal, name) {
+                panic!("{name} and {other} refuse in the same words, so a swap between them would pass unnoticed");
+            }
         }
         let rows = state
             .with_conn(|conn| {
@@ -2185,64 +2033,47 @@ mod tests {
         assert_eq!(rows, 0, "malformed dispatches must not store events");
     }
 
-    /// Each operation is paired with the literal its handler prefixes to a
-    /// request-decoding error. A refusal with code `malformed` and a message
-    /// starting with that literal came from the decoder; any other answer
-    /// means the decoder accepted the params.
-    const HANDLER_MARKERS: [(&str, &str); 34] = [
-        (OP_LIMITS_STATUS, "limits status params: "),
-        (OP_ALLOWANCE_LEFT, "allowance left params: "),
-        (OP_LIMITS_MEDIA_CHECK, "media check params: "),
-        (OP_LIMITS_EVENTS, "limits events params: "),
-        (OP_LIMITS_SUBSCRIBE, "limits subscribe params: "),
-        (OP_REPORT, "report params: "),
-        (OP_SHARE_READ, "Share reads require a computer peer"),
-        (OP_EVENT_INGEST, "event params: "),
-        (OP_CORRECTION_INGEST, "correction params: "),
-        (OP_CHARGEABILITY_SETTLE, "settlement params: "),
-        (OP_STATEMENT_IMPORT, "statement params: "),
-        (OP_SUBSCRIPTION_SET, "subscription params: "),
-        (OP_SUBSCRIPTION_CLOSE, "subscription close params: "),
-        (OP_SUBSCRIPTION_REPORT, "subscription report params: "),
-        (OP_WORKCLASS_REPORT, "workclass report params: "),
-        (OP_LEDGER_COVERAGE, "coverage params: "),
-        (OP_CHARGE_EXPLAIN, "charge params: "),
-        (OP_RECONCILE, "reconcile params: "),
-        (OP_EVENT_REPRICE, "reprice params: "),
-        (OP_BASIS_CORRECT, "basis correction params: "),
-        (OP_MULTIPLIER_REPORT, "multiplier report params: "),
-        (OP_MULTIPLIER_PACE, "multiplier pace params: "),
-        (OP_MULTIPLIER_RECOMPUTE, "multiplier recompute params: "),
-        (OP_CACHE_SESSIONS, "cache sessions params: "),
-        (OP_CACHE_STEPS, "cache steps params: "),
-        (OP_RUNS_LIST, "runs list v2 params: "),
-        (OP_RUNS_ROWS, "runs rows params: "),
-        (OP_RUNS_DETAIL, "runs detail v2 params: "),
-        (OP_RUNS_SUBSCRIBE, "runs subscribe params: "),
-        (OP_QUOTA_HISTORY, "quota history params: "),
-        (OP_STEPS_SUBSCRIBE, "steps subscribe params: "),
-        (OP_STEPS_READ, "steps read params: "),
-        (OP_SPEED_READ, "speed read params: "),
-        (OP_WATERMARK_GET, "watermark params: "),
-    ];
-
-    /// The code the default request decoder uses for a malformed payload.
-    fn decode_refusal_code(name: &str) -> &'static str {
-        if name == OP_WATERMARK_GET {
-            "invalid_params"
-        } else if [
-            OP_RUNS_LIST,
-            OP_RUNS_ROWS,
-            OP_RUNS_DETAIL,
-            OP_RUNS_SUBSCRIBE,
-        ]
-        .contains(&name)
-        {
-            "invalid_request"
-        } else if name == OP_SHARE_READ {
-            "not_permitted"
-        } else {
-            "malformed"
+    /// Runs the decode step of the operation's handler and keeps its refusal.
+    fn decode_step(name: &str, params: Value) -> Result<(), decode::Refusal> {
+        use crate::{runs_feed, speed, spend_limits_feed, step_feed};
+        match name {
+            OP_VERDICT => decode::verdict(&params).map(drop),
+            OP_BUDGET_RELEASE => decode::budget_release(params).map(drop),
+            OP_BUDGET_WITHDRAW => decode::budget_withdraw(params).map(drop),
+            OP_LIMITS_STATUS => spend_limits_feed::decode_status(params).map(drop),
+            OP_ALLOWANCE_LEFT => spend_limits_feed::decode_allowance_left(params).map(drop),
+            OP_LIMITS_MEDIA_CHECK => decode::media_check(params).map(drop),
+            OP_LIMITS_EVENTS => spend_limits_feed::decode_events(params).map(drop),
+            OP_LIMITS_SUBSCRIBE => spend_limits_feed::decode_subscribe(params).map(drop),
+            OP_REPORT => decode::report(params).map(drop),
+            OP_EVENT_INGEST => decode::event_ingest(params).map(drop),
+            OP_CORRECTION_INGEST => decode::correction_ingest(params).map(drop),
+            OP_CHARGEABILITY_SETTLE => decode::chargeability_settle(params).map(drop),
+            OP_STATEMENT_IMPORT => decode::statement_import(params).map(drop),
+            OP_SUBSCRIPTION_SET => decode::subscription_set(params).map(drop),
+            OP_SUBSCRIPTION_CLOSE => decode::subscription_close(params).map(drop),
+            OP_SUBSCRIPTION_REPORT => decode::subscription_report(params).map(drop),
+            OP_WORKCLASS_REPORT => decode::workclass_report(params).map(drop),
+            OP_LEDGER_COVERAGE => decode::ledger_coverage(params).map(drop),
+            OP_CHARGE_EXPLAIN => decode::charge_explain(params).map(drop),
+            OP_RECONCILE => decode::reconcile(params).map(drop),
+            OP_EVENT_REPRICE => decode::event_reprice(params).map(drop),
+            OP_BASIS_CORRECT => decode::basis_correct(params).map(drop),
+            OP_MULTIPLIER_REPORT => decode::multiplier_report(params).map(drop),
+            OP_MULTIPLIER_PACE => decode::multiplier_pace(params).map(drop),
+            OP_MULTIPLIER_RECOMPUTE => decode::multiplier_recompute(params).map(drop),
+            OP_CACHE_SESSIONS => decode::cache_sessions(params).map(drop),
+            OP_CACHE_STEPS => decode::cache_steps(params).map(drop),
+            OP_RUNS_LIST => decode::runs_list(params).map(drop),
+            OP_RUNS_ROWS => decode::runs_rows(params).map(drop),
+            OP_RUNS_DETAIL => decode::runs_detail(params).map(drop),
+            OP_RUNS_SUBSCRIBE => runs_feed::Request::decode(params).map(drop),
+            OP_QUOTA_HISTORY => decode::quota_history(params).map(drop),
+            OP_STEPS_SUBSCRIBE => step_feed::decode_subscribe(params).map(drop),
+            OP_STEPS_READ => step_feed::decode_read(params).map(drop),
+            OP_SPEED_READ => speed::decode_read(params).map(drop),
+            OP_WATERMARK_GET => decode::watermark(params).map(drop),
+            other => panic!("{other} has no decode step"),
         }
     }
 
@@ -2558,9 +2389,9 @@ mod tests {
         ]
     }
 
-    /// Checks `value` against the subset of JSON Schema the operation schemas
-    /// use. Any other keyword panics rather than being skipped, so a schema can
-    /// never pass here only because this checker ignored part of it.
+    /// Checks `value` against a schema. It covers only the schema words and
+    /// patterns the operations use, and an unknown word or pattern is an error,
+    /// so a schema can never pass here because this checker ignored part of it.
     pub(super) fn schema_accepts(schema: &Value, value: &Value) -> Result<(), String> {
         let schema = schema.as_object().expect("a schema is an object");
         for keyword in schema.keys() {
@@ -2656,9 +2487,20 @@ mod tests {
         }
         if let Some(text) = value.as_str() {
             if let Some(pattern) = schema.get("pattern") {
-                assert_eq!(pattern, "^[!-~]+(?![\\s\\S])", "unsupported schema pattern");
-                if text.is_empty() || !text.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
-                    return Err(format!("{value} is not printable ASCII"));
+                match pattern.as_str() {
+                    Some("^[!-~]+(?![\\s\\S])") => {
+                        if text.is_empty()
+                            || !text.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+                        {
+                            return Err(format!("{value} is not printable ASCII"));
+                        }
+                    }
+                    Some(NOT_BLANK) => {
+                        if text.chars().all(char::is_whitespace) {
+                            return Err(format!("{value} is blank"));
+                        }
+                    }
+                    _ => panic!("the schema checker does not understand the pattern {pattern}"),
                 }
             }
             let length = u64::try_from(text.chars().count()).unwrap();
@@ -2722,28 +2564,7 @@ mod tests {
         ] {
             let request = json!({"grouping":[],"grain":"day","timezone":"UTC","where":filter});
             assert!(schema_accepts(&schema, &request).is_err(), "{request}");
-            assert!(serde_json::from_value::<ReportRequest>(request).is_err());
-        }
-    }
-
-    /// Dispatches `params` and reports whether the operation's request decoder
-    /// refused them. A refusal for any other reason (an unknown event, a
-    /// missing statement file) means the decoder accepted them.
-    fn decoder_refuses(state: &SharedState, name: &str, params: &Value) -> Option<String> {
-        if is_budget_operation(name) {
-            return dispatch(state, name, params.clone())
-                .err()
-                .filter(|(code, _)| code == MALFORMED)
-                .map(|(_, field)| field);
-        }
-        let marker = HANDLER_MARKERS
-            .iter()
-            .find(|(routed, _)| *routed == name)
-            .map(|(_, marker)| *marker)
-            .unwrap_or_else(|| panic!("{name} has no handler marker"));
-        match dispatch(state, name, params.clone()) {
-            Err((_, message)) if message.starts_with(marker) => Some(message),
-            _ => None,
+            assert!(decode_step(OP_REPORT, request).is_err());
         }
     }
 
@@ -2778,16 +2599,62 @@ mod tests {
     }
 
     #[test]
+    fn run_key_schema_and_decoder_agree_on_blank_text() {
+        let job = json!({"computer":"box","kind":"job","id":{"job_kind":"seat","id":"attempt"}});
+        let broca = json!({"computer":"box","kind":"run","id":{"runner":"broca","run_id":"run"}});
+        let turn =
+            json!({"computer":"box","kind":"run","id":{"runner":"thalamus","turn_id":"turn"}});
+        let members = [
+            (&job, "/computer"),
+            (&job, "/id/id"),
+            (&broca, "/computer"),
+            (&broca, "/id/run_id"),
+            (&turn, "/id/turn_id"),
+        ];
+        // The next-line character is blank and the byte-order mark is not,
+        // which is where `\s` in a JSON Schema pattern says otherwise.
+        for (text, accepted) in [
+            ("", false),
+            (" ", false),
+            ("\t\r\n", false),
+            ("\u{85}\u{a0}\u{3000}", false),
+            ("run", true),
+            (" run ", true),
+            ("\u{feff}", true),
+        ] {
+            for (key, member) in members {
+                let mut key = key.clone();
+                *key.pointer_mut(member).unwrap() = json!(text);
+                for (name, params) in [
+                    (OP_RUNS_DETAIL, json!({"v":2,"key":key})),
+                    (
+                        OP_RUNS_ROWS,
+                        json!({"v":2,"keys":[key],"from_ms":0,"to_ms":1}),
+                    ),
+                ] {
+                    let schema = operation_params_schema(name);
+                    assert_eq!(
+                        schema_accepts(&schema, &params).is_ok(),
+                        accepted,
+                        "{name} schema {params}"
+                    );
+                    assert_eq!(
+                        decode_step(name, params.clone()).is_ok(),
+                        accepted,
+                        "{name} decoder {params}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn allowance_left_schema_and_decoder_agree_on_credential_count() {
-        let state = test_state();
         let schema = operation_params_schema(OP_ALLOWANCE_LEFT);
         for (len, accepted) in [(0, false), (1, true), (64, true), (65, false)] {
             let params = json!({"credentials": vec!["example-key"; len]});
             assert_eq!(schema_accepts(&schema, &params).is_ok(), accepted);
-            assert_eq!(
-                decoder_refuses(&state, OP_ALLOWANCE_LEFT, &params).is_none(),
-                accepted
-            );
+            assert_eq!(decode_step(OP_ALLOWANCE_LEFT, params).is_ok(), accepted);
         }
     }
 
@@ -2809,7 +2676,6 @@ mod tests {
         assert_eq!(sampled, served, "every served operation needs samples");
         assert_eq!(samples.len(), served.len(), "one sample set per operation");
 
-        let state = test_state();
         for SchemaSamples {
             name,
             valid,
@@ -2826,7 +2692,7 @@ mod tests {
             assert_eq!(schema["additionalProperties"], false, "{name}");
 
             for params in valid {
-                if let Some(message) = decoder_refuses(&state, name, params) {
+                if let Err((_, message)) = decode_step(name, params.clone()) {
                     panic!("{name}: the decoder refused a valid sample {params}: {message}");
                 }
                 if let Err(error) = schema_accepts(schema, params) {
@@ -2835,7 +2701,7 @@ mod tests {
             }
 
             assert!(
-                decoder_refuses(&state, name, refused).is_some(),
+                decode_step(name, refused.clone()).is_err(),
                 "{name}: the decoder accepted the malformed sample {refused}"
             );
             assert!(
@@ -2863,7 +2729,7 @@ mod tests {
                 without.remove(*member);
                 let without = Value::Object(without);
                 assert!(
-                    decoder_refuses(&state, name, &without).is_some(),
+                    decode_step(name, without.clone()).is_err(),
                     "{name}: the decoder accepted params without required {member}"
                 );
                 assert!(

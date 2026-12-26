@@ -13,6 +13,7 @@ use subc_client_rs::HandlerOutcome;
 use tokio::sync::watch;
 
 use crate::{
+    ops::decode::{require_runs_v2, typed, Refusal},
     state::SharedState,
     step_feed::{NoticeSink, MAX_FEED_SUBSCRIPTIONS},
 };
@@ -106,14 +107,9 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    pub(crate) fn parse(params: Value) -> Result<Self, (String, String)> {
-        crate::ops::require_runs_v2(&params, "runs subscribe params")?;
-        serde_json::from_value(params).map_err(|error| {
-            (
-                "malformed".into(),
-                format!("runs subscribe params: {error}"),
-            )
-        })
+    pub(crate) fn decode(params: Value) -> Result<Self, Refusal> {
+        require_runs_v2(&params, "runs subscribe params")?;
+        typed(params, "runs subscribe")
     }
 }
 
@@ -130,7 +126,7 @@ pub async fn subscribe(
     sink: &dyn NoticeSink,
     mut stopping: watch::Receiver<bool>,
 ) -> HandlerOutcome {
-    if let Err((code, message)) = Request::parse(params) {
+    if let Err((code, message)) = Request::decode(params) {
         return refusal(&code, message);
     }
     if *stopping.borrow() {

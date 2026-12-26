@@ -2,7 +2,10 @@
 //! params before the public request decoders run, because those decoders refuse
 //! unknown members.
 
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+
+use super::decode::Refusal;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Computers {
@@ -10,11 +13,31 @@ pub(crate) enum Computers {
     Fleet,
 }
 
-pub(crate) fn take(
-    params: &mut Value,
+/// A decoded read that can cover this computer or the whole fleet.
+pub(crate) struct ComputersRead<T> {
+    pub(crate) computers: Computers,
+    pub(crate) request: T,
+    /// The params `request` was decoded from. A fleet read sends their members
+    /// on to the other computers.
+    pub(crate) params: Value,
+}
+
+pub(super) fn decode<T: DeserializeOwned>(
+    mut params: Value,
     code: &str,
     method_params: &str,
-) -> Result<Computers, (String, String)> {
+) -> Result<ComputersRead<T>, Refusal> {
+    let computers = take(&mut params, code, method_params)?;
+    let request = T::deserialize(&params)
+        .map_err(|error| (code.into(), format!("{method_params}: {error}")))?;
+    Ok(ComputersRead {
+        computers,
+        request,
+        params,
+    })
+}
+
+fn take(params: &mut Value, code: &str, method_params: &str) -> Result<Computers, Refusal> {
     match params
         .as_object_mut()
         .and_then(|object| object.remove("computers"))

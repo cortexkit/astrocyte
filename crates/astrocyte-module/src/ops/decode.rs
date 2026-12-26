@@ -1,0 +1,207 @@
+//! The typed decode step of each served operation. A handler reads its params
+//! only through the function named after its operation, so the test that
+//! compares a published schema with its decoder calls exactly what the handler
+//! runs. Operations whose request type lives with their feed (spend limits,
+//! steps, speed and the Runs watch) have this step in that module.
+//!
+//! A decode step refuses what the request's shape forbids. Checks that need
+//! more than the request itself, or that the schema doesn't state, belong to
+//! the handler.
+
+use astrocyte_core::{
+    cache_diagnostics::{CacheSessionsRequest, CacheStepsRequest},
+    execution::read::{DetailRequest, ListRequest, RowsRequest},
+    ingest::{
+        AdjustmentRecordRequest, BasisCorrectRequest, EventRecordRequest, EventSettleRequest,
+    },
+    multiplier::{MultiplierPaceRequest, MultiplierRecomputeRequest, MultiplierReportRequest},
+    pricing::RepriceRequest,
+    quota_history::QuotaHistoryRequest,
+    reconcile::ReconcileRequest,
+    report::{
+        ChargeExplainRequest, LedgerCoverageRequest, ReportRequest, SubscriptionReportRequest,
+        WorkClassReportRequest,
+    },
+    statement_import::StatementImportRequest,
+    subscription::{CloseSubscriptionRequest, SetSubscriptionRequest},
+};
+use cortexkit_role_budget::{
+    decode_verdict_ask, ReleaseRequest, VerdictAsk, WithdrawRequest, MALFORMED,
+};
+use cortexkit_role_llm_runner::watermark::WatermarkRequest;
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::Value;
+
+use super::computers_member::{self, ComputersRead};
+
+/// A refusal's code and message.
+pub(crate) type Refusal = (String, String);
+
+/// Decodes params whose refusal is `malformed`, which is every operation's but
+/// the ones a contract gives another code.
+pub(crate) fn typed<T: DeserializeOwned>(params: Value, label: &str) -> Result<T, Refusal> {
+    typed_as(params, "malformed", label)
+}
+
+fn typed_as<T: DeserializeOwned>(params: Value, code: &str, label: &str) -> Result<T, Refusal> {
+    serde_json::from_value(params)
+        .map_err(|error| (code.into(), format!("{label} params: {error}")))
+}
+
+pub(super) fn verdict(params: &Value) -> Result<VerdictAsk, Refusal> {
+    decode_verdict_ask(params).map_err(|error| (error.code.to_owned(), error.field))
+}
+
+pub(super) fn budget_release(params: Value) -> Result<ReleaseRequest, Refusal> {
+    budget_handle(params, "hold_id")
+}
+
+pub(super) fn budget_withdraw(params: Value) -> Result<WithdrawRequest, Refusal> {
+    let request: WithdrawRequest = budget_handle(params, "request_id")?;
+    request
+        .validate()
+        .map_err(|error| (error.code.to_owned(), error.field))?;
+    Ok(request)
+}
+
+/// Decodes a budget request with `member` alone. A budget refusal's message is
+/// the name of the member at fault.
+fn budget_handle<T: DeserializeOwned>(params: Value, member: &str) -> Result<T, Refusal> {
+    let malformed = |field: &str| (MALFORMED.into(), field.to_owned());
+    let members = params.as_object().ok_or_else(|| malformed("params"))?;
+    if let Some(field) = members.keys().find(|field| *field != member) {
+        return Err(malformed(field));
+    }
+    serde_json::from_value(params).map_err(|_| malformed(member))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MediaCheckRequest {
+    pub(super) agent_id: String,
+    pub(super) project_id: Option<String>,
+}
+
+pub(super) fn media_check(params: Value) -> Result<MediaCheckRequest, Refusal> {
+    typed(params, "media check")
+}
+
+pub(super) fn report(params: Value) -> Result<ComputersRead<ReportRequest>, Refusal> {
+    computers_member::decode(params, "malformed", "report params")
+}
+
+pub(super) fn event_ingest(params: Value) -> Result<EventRecordRequest, Refusal> {
+    typed(params, "event")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CorrectionIngestRequest {
+    pub(super) correction_id: String,
+    #[serde(flatten)]
+    pub(super) adjustment: AdjustmentRecordRequest,
+}
+
+pub(super) fn correction_ingest(params: Value) -> Result<CorrectionIngestRequest, Refusal> {
+    typed(params, "correction")
+}
+
+pub(super) fn chargeability_settle(params: Value) -> Result<EventSettleRequest, Refusal> {
+    typed(params, "settlement")
+}
+
+pub(super) fn statement_import(params: Value) -> Result<StatementImportRequest, Refusal> {
+    typed(params, "statement")
+}
+
+pub(super) fn subscription_set(params: Value) -> Result<SetSubscriptionRequest, Refusal> {
+    typed(params, "subscription")
+}
+
+pub(super) fn subscription_close(params: Value) -> Result<CloseSubscriptionRequest, Refusal> {
+    typed(params, "subscription close")
+}
+
+pub(super) fn subscription_report(params: Value) -> Result<SubscriptionReportRequest, Refusal> {
+    typed(params, "subscription report")
+}
+
+pub(super) fn workclass_report(params: Value) -> Result<WorkClassReportRequest, Refusal> {
+    typed(params, "workclass report")
+}
+
+pub(super) fn ledger_coverage(params: Value) -> Result<LedgerCoverageRequest, Refusal> {
+    typed(params, "coverage")
+}
+
+pub(super) fn charge_explain(params: Value) -> Result<ChargeExplainRequest, Refusal> {
+    typed(params, "charge")
+}
+
+pub(super) fn reconcile(params: Value) -> Result<ReconcileRequest, Refusal> {
+    typed(params, "reconcile")
+}
+
+pub(super) fn event_reprice(params: Value) -> Result<RepriceRequest, Refusal> {
+    typed(params, "reprice")
+}
+
+pub(super) fn basis_correct(params: Value) -> Result<BasisCorrectRequest, Refusal> {
+    typed(params, "basis correction")
+}
+
+pub(super) fn multiplier_report(params: Value) -> Result<MultiplierReportRequest, Refusal> {
+    typed(params, "multiplier report")
+}
+
+pub(super) fn multiplier_pace(params: Value) -> Result<MultiplierPaceRequest, Refusal> {
+    typed(params, "multiplier pace")
+}
+
+pub(super) fn multiplier_recompute(params: Value) -> Result<MultiplierRecomputeRequest, Refusal> {
+    typed(params, "multiplier recompute")
+}
+
+pub(super) fn cache_sessions(params: Value) -> Result<CacheSessionsRequest, Refusal> {
+    typed(params, "cache sessions")
+}
+
+pub(super) fn cache_steps(params: Value) -> Result<CacheStepsRequest, Refusal> {
+    typed(params, "cache steps")
+}
+
+pub(super) fn quota_history(params: Value) -> Result<ComputersRead<QuotaHistoryRequest>, Refusal> {
+    computers_member::decode(params, "malformed", "quota history params")
+}
+
+/// Runs list, detail and watch requests must select version 2. Another version,
+/// or none, is refused before the rest of the request is read, because its
+/// members have a different meaning there.
+pub(crate) fn require_runs_v2(params: &Value, method_params: &str) -> Result<(), Refusal> {
+    if params.get("v").and_then(Value::as_u64) == Some(2) {
+        Ok(())
+    } else {
+        Err((
+            "invalid_request".into(),
+            format!("{method_params}: only v: 2 is served"),
+        ))
+    }
+}
+
+pub(super) fn runs_list(params: Value) -> Result<ComputersRead<ListRequest>, Refusal> {
+    require_runs_v2(&params, "runs list v2 params")?;
+    computers_member::decode(params, "invalid_request", "runs list v2 params")
+}
+
+pub(super) fn runs_rows(params: Value) -> Result<RowsRequest, Refusal> {
+    typed_as(params, "invalid_request", "runs rows")
+}
+
+pub(super) fn runs_detail(params: Value) -> Result<ComputersRead<DetailRequest>, Refusal> {
+    require_runs_v2(&params, "runs detail v2 params")?;
+    computers_member::decode(params, "invalid_request", "runs detail v2 params")
+}
+
+pub(super) fn watermark(params: Value) -> Result<WatermarkRequest, Refusal> {
+    typed_as(params, "invalid_params", "watermark")
+}

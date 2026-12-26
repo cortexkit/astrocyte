@@ -28,6 +28,7 @@ use astrocyte_core::step_feed::RunnerStep;
 use rusqlite::Connection;
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 
+use crate::ops::decode::{typed, Refusal};
 use crate::state::SharedState;
 
 /// The windows served, shortest first.
@@ -67,7 +68,7 @@ const LAST_HOUR_SQL: &str = "SELECT f.harness,f.step_ref,f.source,f.row_json,e.f
 /// The `usage.speed.read` params: none.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SpeedReadRequest {}
+pub(crate) struct SpeedReadRequest {}
 
 #[derive(Debug, PartialEq, Serialize)]
 struct SpeedReply {
@@ -804,18 +805,17 @@ impl Step {
     }
 }
 
+pub(crate) fn decode_read(params: serde_json::Value) -> Result<SpeedReadRequest, Refusal> {
+    typed(params, "speed read")
+}
+
 /// Serve one `usage.speed.read`. The caller has already checked the route's
 /// principal.
 pub(crate) fn read(
     state: &SharedState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, (String, String)> {
-    let SpeedReadRequest {} = serde_json::from_value(params).map_err(|error| {
-        (
-            "malformed".to_string(),
-            format!("speed read params: {error}"),
-        )
-    })?;
+    let SpeedReadRequest {} = decode_read(params)?;
     Ok(serde_json::json!(state.speed().reply()))
 }
 
