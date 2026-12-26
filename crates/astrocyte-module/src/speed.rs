@@ -60,6 +60,12 @@ const OPENCODE: &str = "opencode";
 /// feed. How far they are read says nothing about missing steps.
 const SOURCES_WITHOUT_STEPS: [&str; 3] = ["broca", "colliculus", "goose"];
 
+/// The sources that have not finished a read begun after `?1`, or left known
+/// records behind in it. `pending_unknown` doesn't count: it stays set for hours
+/// while a large history is read again, and says nothing about new steps.
+const BEHIND_SQL: &str = "SELECT source_key FROM source_runtime
+     WHERE last_success_ms IS NULL OR last_success_ms<?1 OR pending_known>0";
+
 const LAST_HOUR_SQL: &str = "SELECT f.harness,f.step_ref,f.source,f.row_json,e.facts_json
      FROM step_feed f
      LEFT JOIN step_evidence e ON e.harness=f.harness AND e.step_ref=f.step_ref
@@ -708,15 +714,15 @@ impl Speed {
                 _ => return Ok(()),
             }
         };
-        let mut statement = conn.prepare_cached(crate::refresher::STALE_SOURCES_SQL)?;
-        let mut stale = statement.query([attached])?;
-        while let Some(source) = stale.next()? {
+        let mut statement = conn.prepare_cached(BEHIND_SQL)?;
+        let mut behind = statement.query([attached])?;
+        while let Some(source) = behind.next()? {
             if !SOURCES_WITHOUT_STEPS.contains(&source.get_ref(0)?.as_str()?) {
                 return Ok(());
             }
         }
         // A source has a row only once it was found, so before the first read
-        // no source is stale either.
+        // no source is behind either.
         let any_read: bool = conn
             .prepare_cached(
                 "SELECT EXISTS (SELECT 1 FROM source_runtime WHERE last_success_ms>=?1)",

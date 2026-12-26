@@ -356,7 +356,7 @@ fn speed_covers_the_time_before_attaching_once_the_readers_caught_up() {
     record(&state, "codex", "missed", NOW - 30_000, Some(4_000));
     assert_eq!(totals(&read(&state), HOUR), (0, 0));
 
-    let succeed = |source: Option<(&str, i64)>| {
+    let write = |pending: (i64, i64), source: Option<(&str, i64)>| {
         state
             .ordered_write(|tx| {
                 tx.execute("DELETE FROM source_runtime WHERE source_key NOT IN ('pi','codex','colliculus')", [])
@@ -367,15 +367,25 @@ fn speed_covers_the_time_before_attaching_once_the_readers_caught_up() {
                 if let Some((key, at)) = source {
                     mark_current_in_tx(tx, key, key, at)?;
                 }
+                tx.execute(
+                    "UPDATE source_runtime SET pending_known=?1,pending_unknown=?2 WHERE source_key='codex'",
+                    [pending.0, pending.1],
+                )
+                .map_err(|error| error.to_string())?;
                 Ok(((), true))
             })
             .unwrap();
         covered(&read(&state))
     };
+    let succeed = |source| write((0, 0), source);
     assert_eq!(succeed(None), [10_000; 3]);
     assert_eq!(succeed(Some(("pi", NOW + 1_000))), [10_000; 3]);
     assert_eq!(succeed(Some(("codex", NOW - 1))), [10_000; 3]);
-    assert_eq!(succeed(Some(("codex", NOW + 2_000))), WINDOWS_MS);
+    // Records that Codex is known to have, and that weren't read yet, can be
+    // new steps. An old history that is being read again holds none.
+    let codex = Some(("codex", NOW + 2_000));
+    assert_eq!(write((1, 1), codex), [10_000; 3]);
+    assert_eq!(write((0, 1), codex), WINDOWS_MS);
     let reply = read(&state);
     assert_eq!(totals(&reply, MINUTE), (1, 4_000));
     assert_eq!(totals(&read_at(&state, NOW + 30_000), MINUTE), (0, 0));
