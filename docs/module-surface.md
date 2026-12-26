@@ -1675,8 +1675,8 @@ The names and wire types are the `watermark` module of
   Health timestamps and waiting queues do not determine this value. See the
   [payer contract](thalamus-payer-records-contract.md) §4.
 - Refusal `not_a_read_source`: the caller is not in that table (a local app's
-  `Direct` principal, any other module), or its source is excluded in
-  `harness_ingest` (named in `exclude`, or `enabled: false`).
+  `Direct` principal, any other module), or `harness_ingest.exclude` names its
+  source.
 
 Tests: `watermark_get_answers_thalamus_harness_as_the_crate_vectors_pin`,
 `watermark_get_refuses_every_caller_astrocyte_does_not_read`,
