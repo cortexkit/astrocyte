@@ -299,6 +299,8 @@ fn budget_second_admission_a_cache_refresh_uses_its_own_hold() {
     for time in ["occurred_at_ms", "pricing_at_ms"] {
         fact[time] = json!(NOW);
     }
+    // The Credential Vault says who pays for this key. Here is none.
+    fact["charge_basis"] = json!("metered_api");
     let events = record(&state, &[fact], NOW);
     assert_eq!(linked_holds(&state), vec![Some(refresh.to_owned())]);
 
