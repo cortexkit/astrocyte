@@ -231,6 +231,15 @@ mod tests {
                     assert_eq!(event.measurements[0].quantity_exponent, Some(expected.1));
                 }
                 "r-local" => assert!(mapped.unwrap().is_none()),
+                "r-incomplete-failed" | "r-incomplete-cancelled" => {
+                    let (event, media) = mapped.unwrap().unwrap();
+                    assert_eq!(event.producer_ref, record.record_id);
+                    assert_eq!(event.run_ref.as_deref(), Some("job-1"));
+                    assert_eq!(event.terminal_status.as_deref(), value["status"].as_str());
+                    assert!(event.measurements.is_empty());
+                    assert!(media.facts.incomplete);
+                    assert_eq!(media.facts.failure.as_ref(), value.get("failure"));
+                }
                 "r-request-derived" => {
                     let (event, _) = mapped.unwrap().unwrap();
                     assert_eq!(event.measurements.len(), 1);
@@ -267,7 +276,9 @@ mod tests {
             let reason = map_record(&record).unwrap_err();
             assert!(reason.contains("invalid media record"), "{reason}");
             assert!(reason.contains("invalid_usage_record"), "{reason}");
-            assert!(reason.contains("quantity"), "{reason}");
+            let field = case["field"].as_str().unwrap();
+            assert!(matches!(field, "quantity" | "incomplete"));
+            assert!(reason.contains(field), "{reason}");
         }
         for (quantity, expected) in [
             ("90", (90, 0)),

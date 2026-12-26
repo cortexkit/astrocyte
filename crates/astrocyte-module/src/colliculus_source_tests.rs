@@ -893,14 +893,23 @@ fn media_usage_vectors_drain_with_invalid_and_unrepresentable_evidence() {
         .collect();
     let peer = Peer::start(fixed_page(entries));
     tick(&state, &peer.source());
-    assert_eq!(cursor(&state).as_deref(), Some("13"));
-    assert_eq!(count(&state, "usage_event"), 6);
+    assert_eq!(cursor(&state).as_deref(), Some("18"));
+    assert_eq!(count(&state, "usage_event"), 8);
     assert_eq!(count(&state, "measurement"), 5);
+    state.with_conn(|conn| {
+        let marked: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM usage_event WHERE producer_ref IN ('r-incomplete-failed','r-incomplete-cancelled')
+             AND json_extract(media_facts,'$.incomplete')=1",
+            [], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        assert_eq!(marked, 2);
+        Ok(())
+    }).unwrap();
     assert_eq!(
         coverage(&state).skipped_local_by_source.get(SOURCE_KEY),
         Some(&1)
     );
-    assert_eq!(coverage(&state).set_aside_by_source[SOURCE_KEY].records, 6);
+    assert_eq!(coverage(&state).set_aside_by_source[SOURCE_KEY].records, 9);
     let evidence = state
         .with_conn(|conn| {
             let mut statement = conn
@@ -919,11 +928,12 @@ fn media_usage_vectors_drain_with_invalid_and_unrepresentable_evidence() {
         .unwrap();
     // Every refused vector is caught by the contract's own record check, so
     // none reaches astrocyte's representability guard.
-    assert_eq!(evidence.len(), 6);
-    for (entry, seq) in evidence.iter().zip(8..=13) {
+    assert_eq!(evidence.len(), 9);
+    for (entry, seq) in evidence.iter().zip(10..=18) {
         assert_eq!(entry.0, format!("usage.read/seq/{seq}"));
         assert!(entry.1.contains("invalid_usage_record"), "{entry:?}");
-        assert!(entry.1.contains("quantity"), "{entry:?}");
+        let field = if seq <= 15 { "quantity" } else { "incomplete" };
+        assert!(entry.1.contains(field), "{entry:?}");
     }
     let quantities = state.with_conn(|conn| {
         let mut statement = conn.prepare("SELECT producer_ref,quantity_units,quantity_exponent FROM usage_event JOIN measurement USING(event_key) WHERE producer_ref IN ('r-coefficient-edge','r-fraction-edge','r-whole-edge') ORDER BY producer_ref").map_err(|error| error.to_string())?;
@@ -938,7 +948,7 @@ fn media_usage_vectors_drain_with_invalid_and_unrepresentable_evidence() {
             ("r-whole-edge".into(), i64::MAX, 0),
         ]
     );
-    assert_eq!(peer.calls("usage.ack")[0]["params"]["through_seq"], 13);
+    assert_eq!(peer.calls("usage.ack")[0]["params"]["through_seq"], 18);
     assert_eq!(state.producer_degraded_reason(SOURCE_KEY), None);
 }
 
