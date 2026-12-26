@@ -118,3 +118,44 @@ fn allowance_fleet_report_ignores_synced_usage_for_other_months_and_units() {
         assert_eq!(remote_entry(&report)["included"], false);
     }
 }
+
+/// A report first asks every computer what it used of the allowances, and then
+/// for its figures. The caller goes away during the first round.
+#[test]
+fn a_cancelled_allowance_report_never_asks_for_the_figures() {
+    let local = state(LOCAL);
+    seed(&local, true);
+    let gone = Arc::new(AtomicBool::new(false));
+    let leaving = Arc::clone(&gone);
+    let daemon = Daemon::start(move |target, request| {
+        let leaving = Arc::clone(&leaving);
+        async move {
+            if open(&request) {
+                return Reply::Invalid;
+            }
+            if target == "callosum" {
+                return roster(vec![computer(OWNER, "owner", json!("Peer"), true, true)]);
+            }
+            leaving.store(true, Ordering::SeqCst);
+            Reply::Refusal("internal", "store is busy")
+        }
+    });
+    daemon.install(&local);
+    let report = for_caller(&gone, || {
+        ops::dispatch_with_clock(
+            &local,
+            ops::OP_REPORT,
+            json!({"grain":"day","timezone":"UTC","grouping":["model"],"from_ms":AT,"to_ms":AT+1,
+                "computers":"fleet"}),
+            || NOW,
+        )
+    });
+    assert_eq!(report.unwrap_err(), crate::abandoned_read::refusal());
+    let parts: Vec<_> = daemon
+        .requests()
+        .iter()
+        .filter(|(target, _)| target != "callosum")
+        .map(|(_, request)| request["params"]["part"].clone())
+        .collect();
+    assert_eq!(parts, ["allowance_usage"]);
+}

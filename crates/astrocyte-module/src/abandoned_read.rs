@@ -30,6 +30,15 @@ pub(crate) fn caller_gone() -> Option<CallerGone> {
     CALLER_GONE.try_with(Arc::clone).ok()
 }
 
+/// Refuses to go on with a served read whose caller is gone. Work outside a
+/// served read always goes on.
+pub(crate) fn check() -> Result<(), (String, String)> {
+    if caller_gone().is_some_and(|gone| gone()) {
+        return Err(refusal());
+    }
+    Ok(())
+}
+
 /// What a stopped read answers. The serve helper gives a request cancelled
 /// before its handler starts the same answer.
 pub(crate) fn refusal() -> (String, String) {

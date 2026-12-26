@@ -54,7 +54,8 @@ see [operations](operations.md).
 - A read whose caller stops waiting is stopped too, and gives its read
   connection back. The caller's cancellation, the end of its route or an
   unannounced end of the daemon connection interrupts the running SQLite
-  statement, or the wait for a free read connection. A caller that cancelled
+  statement, or the wait for a free read connection. A fleet read asks no
+  further computer then. A caller that cancelled
   and still listens gets `cancelled`. Ledger writes and budget operations are
   never stopped this way. A caller that stops waiting without cancelling or
   closing its route is not noticed, because a request carries no deadline.

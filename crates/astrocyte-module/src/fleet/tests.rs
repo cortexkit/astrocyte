@@ -4,7 +4,7 @@ use std::{
 };
 #[cfg(test)]
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -167,6 +167,20 @@ fn open(request: &Value) -> bool {
 #[cfg(test)]
 fn run(state: &SharedState, method: &str, params: Value) -> ops::OpResult {
     ops::dispatch_with_clock(state, method, params, || 500)
+}
+
+/// Runs a served read for a caller that is gone once `gone` is set.
+#[cfg(test)]
+fn for_caller<T>(gone: &Arc<AtomicBool>, read: impl FnOnce() -> T) -> T {
+    use futures_util::FutureExt;
+    let gone = Arc::clone(gone);
+    // A fleet read opens a runtime of its own, so it can't run inside another.
+    crate::abandoned_read::stop_reads_when(
+        move || gone.load(Ordering::SeqCst),
+        async move { read() },
+    )
+    .now_or_never()
+    .expect("a dispatch never waits for another task")
 }
 
 #[cfg(test)]
@@ -560,6 +574,49 @@ fn fleet_detail_reads_only_the_owner_and_uses_roster_for_the_other_entries() {
         ("invalid_request".into(), "owner rejected the cursor".into())
     );
     assert_eq!(daemon.requests().len(), 4);
+}
+
+/// The caller goes away while Connected Devices or the owner is being asked. The
+/// owner's failure to answer then isn't what the read ends with, and nobody is
+/// asked after the caller has left.
+#[test]
+fn a_cancelled_fleet_read_asks_no_further_computer_and_ends_as_cancelled() {
+    for (cancelled_at, asked) in [("callosum", 1), ("fed:owner:astrocyte", 2)] {
+        for (method, params) in [
+            (ops::OP_RUNS_DETAIL, detail(OWNER, "run")),
+            (ops::OP_QUOTA_HISTORY, quota()),
+        ] {
+            let gone = Arc::new(AtomicBool::new(false));
+            let leaving = Arc::clone(&gone);
+            let daemon = Daemon::start(move |target, request| {
+                let leaving = Arc::clone(&leaving);
+                async move {
+                    if open(&request) {
+                        return Reply::Invalid;
+                    }
+                    if target == cancelled_at {
+                        leaving.store(true, Ordering::SeqCst);
+                    }
+                    if target == "callosum" {
+                        return roster(vec![computer(OWNER, "owner", Value::Null, true, true)]);
+                    }
+                    Reply::Refusal("internal", "store is busy")
+                }
+            });
+            let local = state(LOCAL);
+            daemon.install(&local);
+            assert_eq!(
+                for_caller(&gone, || run(&local, method, params)).unwrap_err(),
+                crate::abandoned_read::refusal(),
+                "{method} cancelled at {cancelled_at}"
+            );
+            assert_eq!(
+                daemon.requests().len(),
+                asked,
+                "{method} cancelled at {cancelled_at}"
+            );
+        }
+    }
 }
 
 #[test]

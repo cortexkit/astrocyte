@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::Arc,
 };
 
@@ -22,6 +23,7 @@ use super::{
     roster::Roster,
 };
 use crate::{
+    abandoned_read,
     ops::{
         computers_member::ComputersRead,
         map_report_error, map_runs_error,
@@ -94,6 +96,17 @@ fn unavailable() -> Refusal {
     )
 }
 
+/// One round of questions to other computers. It is not begun for a caller that
+/// is gone. If the caller goes away meanwhile, the read ends as cancelled,
+/// whatever the round brought: a missing answer then says nothing about the
+/// computer that was asked.
+fn round<T>(runtime: &tokio::runtime::Runtime, questions: impl Future<Output = T>) -> Result<T> {
+    abandoned_read::check()?;
+    let answers = runtime.block_on(questions);
+    abandoned_read::check()?;
+    Ok(answers)
+}
+
 struct Session {
     access: PeerAccess,
     local: String,
@@ -112,7 +125,7 @@ impl Session {
             .enable_all()
             .build()
             .map_err(|_| unavailable())?;
-        let Discovery::Roster(roster) = runtime.block_on(client.discover(&access)) else {
+        let Discovery::Roster(roster) = round(&runtime, client.discover(&access))? else {
             return Err(unavailable());
         };
         Ok(Self {
@@ -126,13 +139,16 @@ impl Session {
     fn fetch<T: DeserializeOwned>(
         &self,
         jobs: impl IntoIterator<Item = (String, Value)>,
-    ) -> BTreeMap<String, RemoteReply<T>> {
+    ) -> Result<BTreeMap<String, RemoteReply<T>>> {
         let jobs = jobs
             .into_iter()
             .map(|(id, params)| (id, vec![params]))
             .collect();
-        self.runtime
-            .block_on(client::fetch(&self.access, &self.roster, jobs))
+        let replies = round(
+            &self.runtime,
+            client::fetch(&self.access, &self.roster, jobs),
+        )?;
+        Ok(replies
             .into_iter()
             .map(|(id, reply)| {
                 (
@@ -142,10 +158,13 @@ impl Session {
                     }),
                 )
             })
-            .collect()
+            .collect())
     }
 
-    fn all<T: DeserializeOwned>(&self, share: Value) -> (Vec<Computer>, BTreeMap<String, T>) {
+    fn all<T: DeserializeOwned>(
+        &self,
+        share: Value,
+    ) -> Result<(Vec<Computer>, BTreeMap<String, T>)> {
         self.all_except(share, BTreeMap::new())
     }
 
@@ -153,13 +172,13 @@ impl Session {
         &self,
         share: Value,
         mut rejected: BTreeMap<String, Failure>,
-    ) -> (Vec<Computer>, BTreeMap<String, T>) {
+    ) -> Result<(Vec<Computer>, BTreeMap<String, T>)> {
         let mut remotes = self.fetch(
             self.roster
                 .others(&self.local)
                 .filter(|id| !rejected.contains_key(*id))
                 .map(|id| (id.into(), share.clone())),
-        );
+        )?;
         let mut parts = BTreeMap::new();
         let entries = self
             .roster
@@ -176,7 +195,7 @@ impl Session {
                 }
             })
             .collect();
-        (entries, parts)
+        Ok((entries, parts))
     }
 
     fn report(
@@ -206,10 +225,11 @@ impl Session {
                 .others(&self.local)
                 .map(|id| (id.into(), queries.clone()))
                 .collect();
-            for (id, reply) in
-                self.runtime
-                    .block_on(client::fetch::<UsagePart>(&self.access, &self.roster, jobs))
-            {
+            let replies = round(
+                &self.runtime,
+                client::fetch::<UsagePart>(&self.access, &self.roster, jobs),
+            )?;
+            for (id, reply) in replies {
                 match reply.and_then(|parts| {
                     plan.peer_usage(parts)
                         .ok_or_else(|| Failure::Invalid("invalid allowance usage".into()))
@@ -242,7 +262,7 @@ impl Session {
         if let Some(part) = billing.part() {
             share["allowance"] = json!(part);
         }
-        let (entries, mut parts) = self.all_except(share, rejected);
+        let (entries, mut parts) = self.all_except(share, rejected)?;
         // Read only after every outbound call has completed. The callee can
         // take its own reader even while it is asking this computer for a share.
         let local = state.with_read_op(|conn| {
@@ -265,7 +285,7 @@ impl Session {
     }
 
     fn quota(&self, state: &SharedState, request: &QuotaHistoryRequest, share: Value) -> OpResult {
-        let (entries, mut parts) = self.all::<QuotaPart>(share);
+        let (entries, mut parts) = self.all::<QuotaPart>(share)?;
         let local = state.with_read_op(|conn| {
             quota_part(conn, request).map_err(|error| (error.code().into(), error.message()))
         })?;
@@ -316,7 +336,7 @@ impl Session {
             })
             .collect::<Result<Vec<_>>>()?;
         let remotes = self
-            .fetch::<RunsPart>(jobs)
+            .fetch::<RunsPart>(jobs)?
             .into_iter()
             .map(|(id, reply)| {
                 let reply = reply
@@ -351,7 +371,9 @@ impl Session {
                     "not_found",
                 )));
             }
-            let result = self.fetch::<Detail>([(owner.clone(), share)]).remove(owner);
+            let result = self
+                .fetch::<Detail>([(owner.clone(), share)])?
+                .remove(owner);
             match result {
                 Some(Ok(detail)) if detail.v == 2 && detail.row.key == request.key => {
                     value(detail)?
