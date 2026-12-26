@@ -19,8 +19,7 @@ use std::collections::BTreeMap;
 #[cfg(any(test, feature = "test-support"))]
 use std::ffi::OsString;
 #[cfg(any(test, feature = "test-support"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use std::sync::Mutex;
