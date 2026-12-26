@@ -16,7 +16,7 @@
 //! client reloads per-session history with `usage.cache.steps`.
 
 use cortexkit_usage_steps::Cause;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -181,7 +181,7 @@ macro_rules! read_sql {
             )
             SELECT page.feed_cursor,page.row_json,e.runner,e.facts_json,t.value,s.value,
                 (SELECT cause FROM step_cause WHERE harness=page.harness AND step_ref=page.step_ref
-                    ORDER BY cause_key DESC LIMIT 1)
+                    ORDER BY cause_key DESC LIMIT 1),page.harness,page.step_ref
             FROM page
             LEFT JOIN step_evidence e ON e.harness=page.harness AND e.step_ref=page.step_ref
                 AND e.recorded_at_ms>=?5
@@ -1151,7 +1151,19 @@ pub fn read(
         }
         let cursor = joined.get(0)?;
         let body: String = joined.get(1)?;
-        let mut row = decode_read_row(conn, cursor, &body)?;
+        let mut row = decode_read_row(cursor, &body)?;
+        // The feed schema does not enforce that the body names the joined step.
+        for (key, column) in [("harness", 7), ("step_ref", 8)] {
+            let body_key = row.get(key).and_then(Value::as_str).map(str::as_bytes);
+            if !matches!(joined.get_ref(column)?, ValueRef::Text(stored) if body_key == Some(stored))
+            {
+                return Err(read_body_error(serde::de::Error::custom(
+                    "feed row identity does not match its stored keys",
+                ))
+                .into());
+            }
+        }
+        apply_read_file_fields(conn, &mut row)?;
         // The evidence row's runner is not served, but it still has to decode as text.
         let _: Option<String> = joined.get(2)?;
         if let Some(facts) = joined.get::<_, Option<String>>(3)? {
@@ -1169,27 +1181,28 @@ pub fn read(
     })
 }
 
-fn decode_read_row(
-    conn: &Connection,
-    cursor: i64,
-    body: &str,
-) -> rusqlite::Result<Map<String, Value>> {
-    let bad_body = |error| {
-        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error))
-    };
-    let mut row: Map<String, Value> = serde_json::from_str(body).map_err(bad_body)?;
+fn read_body_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error))
+}
+
+fn decode_read_row(cursor: i64, body: &str) -> rusqlite::Result<Map<String, Value>> {
+    let mut row: Map<String, Value> = serde_json::from_str(body).map_err(read_body_error)?;
     row.insert("cursor".into(), Value::from(encode_cursor(cursor)));
-    let invalid_identity = || bad_body(serde::de::Error::custom("feed row has no string identity"));
-    let harness = row
-        .get("harness")
-        .and_then(Value::as_str)
-        .ok_or_else(invalid_identity)?;
-    if row.get("step_ref").and_then(Value::as_str).is_none() {
-        return Err(invalid_identity());
-    }
+    Ok(row)
+}
+
+fn apply_read_file_fields(conn: &Connection, row: &mut Map<String, Value>) -> rusqlite::Result<()> {
+    let source = row.get("source").and_then(Value::as_str).ok_or_else(|| {
+        read_body_error(serde::de::Error::custom("feed row has no string source"))
+    })?;
     // For file steps, the recorded call supplies the run ID and service tiers.
-    if row["source"] == FeedSource::File.wire_name() && cache::CACHE_HARNESSES.contains(&harness) {
-        let recorded = recorded_for_file(conn, &row)?;
+    if source == FeedSource::File.wire_name()
+        && row
+            .get("harness")
+            .and_then(Value::as_str)
+            .is_some_and(|harness| cache::CACHE_HARNESSES.contains(&harness))
+    {
+        let recorded = recorded_for_file(conn, row)?;
         for (name, value) in [
             ("run_id", recorded.run_id),
             ("service_tier_applied", recorded.service_tier_applied),
@@ -1201,7 +1214,7 @@ fn decode_read_row(
             }
         }
     }
-    Ok(row)
+    Ok(())
 }
 
 fn set_read_cause(row: &mut Map<String, Value>, cause: Option<Cause>) {

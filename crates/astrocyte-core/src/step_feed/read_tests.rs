@@ -134,7 +134,8 @@ fn legacy_page(conn: &Connection, request: &FeedReadRequest) -> rusqlite::Result
     let rows = selected
         .into_iter()
         .map(|(cursor, body)| {
-            let mut row = decode_read_row(conn, cursor, &body)?;
+            let mut row = decode_read_row(cursor, &body)?;
+            apply_read_file_fields(conn, &mut row)?;
             evidence::hydrate(conn, &mut row, NOW)?;
             row.remove("cause");
             if let Some(cause) = evidence::cause(
@@ -337,6 +338,79 @@ fn step_feed_read_rejects_bad_visible_rows_but_not_bad_lookahead() {
             }
         }
     }
+}
+
+fn insert_bad_body_after_good_row(conn: &Connection, body: Value) {
+    add_row(conn, "pi", "chosen", "good", FeedSource::Runner, NOW);
+    conn.execute(
+        "INSERT INTO step_feed(harness,step_ref,source,session,committed_at_ms,row_json)
+         VALUES ('pi','stored','runner','chosen',?1,?2)",
+        params![NOW, body.to_string()],
+    )
+    .unwrap();
+}
+
+fn assert_rejects_bad_body_when_visible(conn: &Connection, message: &str) {
+    for filtered in [false, true] {
+        let mut request = request(1, filtered);
+        let page = read(conn, NOW, request.clone()).unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0]["step_ref"], "good");
+        assert_eq!(page.next.as_deref(), Some("c1"));
+        request.after = page.next;
+        let error = read(conn, NOW, request).unwrap_err();
+        let FeedError::Store(rusqlite::Error::FromSqlConversionFailure(1, _, body_error)) = error
+        else {
+            panic!("expected a row body error, got {error:?}");
+        };
+        assert_eq!(body_error.to_string(), message);
+    }
+}
+
+#[test]
+fn step_feed_read_rejects_invalid_body_identity_before_attaching_evidence() {
+    for (harness, step_ref) in [("opencode", "stored"), ("pi", "different")] {
+        let conn = conn();
+        insert_bad_body_after_good_row(
+            &conn,
+            json!({
+                "harness": harness, "step_ref": step_ref, "session": "chosen", "source": "runner",
+                "occurred_at_ms": NOW, "provider": "anthropic", "model": "synthetic",
+                "input": 10, "output": 3, "prompt": 10, "verdict": "cold_start"
+            }),
+        );
+        for (harness, step_ref, account) in [
+            ("pi", "stored", "stored-account"),
+            (harness, step_ref, "body-account"),
+        ] {
+            evidence::save(
+                &conn,
+                NOW,
+                harness,
+                step_ref,
+                "runner",
+                &Evidence {
+                    account_ref: Some(account.into()),
+                    ..Evidence::default()
+                },
+            )
+            .unwrap();
+        }
+        assert_rejects_bad_body_when_visible(
+            &conn,
+            "feed row identity does not match its stored keys",
+        );
+    }
+}
+
+#[test]
+fn step_feed_read_rejects_invalid_body_without_source() {
+    let conn = conn();
+    insert_bad_body_after_good_row(
+        &conn,
+        json!({"harness": "pi", "step_ref": "stored", "session": "chosen", "occurred_at_ms": NOW}),
+    );
+    assert_rejects_bad_body_when_visible(&conn, "feed row has no string source");
 }
 
 #[test]
