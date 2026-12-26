@@ -61,7 +61,6 @@ pub(crate) fn both_spellings(values: &[Option<String>]) -> Vec<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest, RecordDisposition};
     use crate::test_support::conn;
     use rusqlite::{params, Connection};

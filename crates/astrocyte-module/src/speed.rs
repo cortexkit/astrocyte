@@ -413,14 +413,12 @@ impl Memory {
     /// taken over whole or not at all: from a record always, even where it lacks
     /// a count, and from an event only while the step has no record.
     fn learn(&mut self, step: &mut Step, facts: &Facts<'_>, outranks: bool) {
-        let pick = |new: Option<u64>, old: Reported| {
-            if outranks {
-                Reported::from(new).or(old)
-            } else {
-                old.or(new.into())
-            }
+        let output = Reported::from(facts.output);
+        step.output = if outranks {
+            output.or(step.output)
+        } else {
+            step.output.or(output)
         };
-        step.output = pick(facts.output, step.output);
         let event_counts = !step.recorded
             && facts.prompt.is_reported()
             && (outranks || !step.prompt.is_reported());

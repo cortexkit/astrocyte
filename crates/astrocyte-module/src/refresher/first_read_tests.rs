@@ -396,14 +396,14 @@ impl Backlog {
         self.behind.store(read + taken < all, Ordering::SeqCst);
         self.clock.advance(taken);
         self.pulls.lock().unwrap().push((lane, limit, start, taken));
-        let at = |ordinal| SourceCursor {
-            lineage: "instance:1".into(),
-            ordinal: i64::try_from(ordinal).unwrap(),
-        };
+        let at = |ordinal| i64::try_from(ordinal).unwrap();
         Ok(ExportPage {
             broca_facts: Vec::new(),
             set_aside: Vec::new(),
-            cursor: at(read + taken),
+            cursor: SourceCursor {
+                lineage: "instance:1".into(),
+                ordinal: at(read + taken),
+            },
             high_water: at(all),
             pending_known: 0,
             pending_unknown: read + taken < all,
