@@ -513,3 +513,90 @@ fn the_step_after_a_response_of_several_turns_is_no_false_alarm() {
     read_again(&state, &home);
     assert_eq!(verdicts(&state), after);
 }
+
+/// `/branch`, `/fork` and `--fork-session` write the lines of a chat again under
+/// the session of the new one. Whichever file is read first keeps the calls, also
+/// those inside a response, and the other one is no fault of the source.
+#[test]
+fn a_branched_chat_repeats_no_call_and_leaves_the_source_healthy() {
+    for [first, second] in [["chat", "branch"], ["branch", "chat"]] {
+        let home = TempDir::new().unwrap();
+        let lines = |session: &str| {
+            [
+                line(session, "req_1", 0, &usage(5, 10, 60_000, [0, 3_000])),
+                line(session, "req_2", 1, &advised()),
+            ]
+        };
+        write(&home, "1.jsonl", &lines(first));
+        let state = test_state();
+        assert_eq!(read_again(&state, &home).rows_recorded, 3);
+        let recorded = rows(&state, EVENTS);
+        let quantities = rows(&state, QUANTITIES);
+
+        let mut branched = lines(second).to_vec();
+        branched.push(line(second, "req_3", 2, &usage(1, 40, 76_767, [1_500, 0])));
+        write(&home, "2.jsonl", &branched);
+        let outcome = read_again(&state, &home);
+        assert_eq!(
+            (
+                outcome.rows_recorded,
+                outcome.exact_redeliveries,
+                outcome.copies_skipped
+            ),
+            (1, 3, 3)
+        );
+        let events = rows(&state, EVENTS);
+        assert_eq!(events[..3], recorded);
+        assert_eq!(
+            (&events[3][0], &events[3][1]),
+            (&json!("req_3"), &json!(second))
+        );
+        assert_eq!(rows(&state, QUANTITIES)[..quantities.len()], quantities);
+    }
+}
+
+/// A branch can hold a response that an earlier version recorded by its first
+/// turn's split from the original chat. That is still the same call.
+#[test]
+fn a_copy_of_a_response_recorded_before_is_skipped() {
+    let home = TempDir::new().unwrap();
+    write(&home, "2.jsonl", &[line("branch", "req_1", 0, &advised())]);
+    let state = test_state();
+    record_as_before(&state, "req_1", 0, &advised_as_before());
+    let outcome = read_again(&state, &home);
+    assert_eq!((outcome.rows_recorded, outcome.copies_skipped), (1, 1));
+}
+
+/// Only the session may differ. Another count, project, time or model under a
+/// request id that is already recorded is a contradiction, as it always was.
+#[test]
+fn a_call_that_differs_in_more_than_its_session_is_no_copy() {
+    let original = line("chat", "req_1", 0, &usage(5, 10, 60_000, [0, 3_000]));
+    for (member, value) in [
+        ("/message/usage/output_tokens", json!(11)),
+        ("/cwd", json!("/work/other")),
+        ("/timestamp", json!("2096-10-02T07:06:41.000Z")),
+        ("/message/model", json!("claude-sonnet-5")),
+        ("/message/stop_reason", json!("tool_use")),
+    ] {
+        let home = TempDir::new().unwrap();
+        let mut copy: Value = serde_json::from_str(&original).unwrap();
+        copy["sessionId"] = json!("branch");
+        *copy.pointer_mut(member).unwrap() = value;
+        write(&home, "1.jsonl", std::slice::from_ref(&original));
+        write(&home, "2.jsonl", &[format!("{copy}\n")]);
+        let state = test_state();
+        run_iteration_with_claude_code(&state, &[], &ClaudeCodeSource::at(home.path()), &STOP);
+        assert_eq!(rows(&state, EVENTS).len(), 1, "{member}");
+        assert_eq!(
+            rows(
+                &state,
+                "SELECT json_array(producer_ref) FROM rejected_delivery"
+            ),
+            [json!(["req_1"])],
+            "{member}"
+        );
+        let reason = state.producer_degraded_reason("claude-code").unwrap();
+        assert!(reason.contains("1 Claude Code deliveries"), "{reason}");
+    }
+}

@@ -22,6 +22,7 @@ use astrocyte_readers::sessions::claudecode::{
 use astrocyte_readers::sessions::jsonl_resume::PartLimit;
 use rusqlite::params;
 
+use crate::refresher::forked_copies::log_skipped;
 use crate::refresher::harness_drain::read_batches::{
     read_in_batches, with_cache, BatchReader, FilePart, ReadPass, StagedFiles,
 };
@@ -59,6 +60,8 @@ pub(crate) struct ClaudeCodeDrainOutcome {
     /// Calls not recorded because a `thalamus` event already carries their
     /// request id: the gateway already recorded the same call.
     pub thalamus_skips: usize,
+    /// Calls of a branched chat that are already recorded from the other chat.
+    pub copies_skipped: usize,
     pub rows_recorded: usize,
     pub exact_redeliveries: usize,
     pub quarantined_redeliveries: usize,
@@ -904,6 +907,7 @@ fn record_requests_with_coverage(
             .map_or(requests, |resolved| resolved.ready.as_slice());
         let mut dispositions = Vec::with_capacity(requests.len());
         let mut thalamus_skips = 0usize;
+        let mut copies_skipped = 0usize;
         let mut quarantined_refs = BTreeSet::new();
         for request in requests {
             if stop_requested() {
@@ -943,6 +947,14 @@ fn record_requests_with_coverage(
                     dispositions.push(astrocyte_core::ingest::RecordDisposition::ExactRedelivery);
                     continue;
                 }
+            } else if astrocyte_core::ingest::copies_recorded_event(tx, request)
+                .map_err(|error| format!("look for a copied Claude Code call: {error:?}"))?
+            {
+                // Branching a chat (`/branch`, `/fork`, `--fork-session`) writes
+                // its lines again under a new session, with the same request ids.
+                // Whichever chat is read first keeps the call.
+                copies_skipped += 1;
+                continue;
             }
             super::thalamus_payer_source::link_part_to_run(tx, request)?;
             let result = state
@@ -966,7 +978,7 @@ fn record_requests_with_coverage(
         Ok((
             (
                 dispositions,
-                thalamus_skips,
+                (thalamus_skips, copies_skipped),
                 newly_seen,
                 quarantined_refs,
                 resolution,
@@ -974,12 +986,15 @@ fn record_requests_with_coverage(
             mark,
         ))
     });
-    let (dispositions, thalamus_skips, newly_seen, quarantined_refs, resolution) = match committed {
+    let (dispositions, skips, newly_seen, quarantined_refs, resolution) = match committed {
         Ok(committed) => committed,
         Err(_) if stopped => return Err(SourceDrainError::Stopped),
         Err(reason) => return Err(SourceDrainError::Failed(reason)),
     };
+    let (thalamus_skips, copies_skipped) = skips;
     outcome.thalamus_skips += thalamus_skips;
+    outcome.copies_skipped += copies_skipped;
+    log_skipped(source_key, copies_skipped);
     let tally = crate::refresher::harness_drain::RecordTally::from_dispositions(dispositions);
     crate::refresher::harness_drain::note_committed(
         state,

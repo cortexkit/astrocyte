@@ -1175,6 +1175,36 @@ pub fn restates_recorded_event(
         .is_some_and(|(_, _, stored)| stored.restated_by(request, None)))
 }
 
+/// Whether the delivery is a recorded event in every respect but its session,
+/// which is another one: a chat that was branched repeats its calls. Costs one
+/// seek for a call that is new or recorded under its own session.
+pub fn copies_recorded_event(
+    tx: &Transaction<'_>,
+    request: &EventRecordRequest,
+) -> Result<bool, IngestError> {
+    let recorded: Option<String> = tx
+        .prepare_cached(
+            "SELECT session FROM usage_event
+             WHERE producer=?1 AND producer_lineage IS ?2 AND producer_ref=?3 AND session<>?4",
+        )?
+        .query_row(
+            params![
+                request.producer,
+                request.producer_lineage,
+                request.producer_ref,
+                request.session
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(session) = recorded else {
+        return Ok(false);
+    };
+    let mut original = request.clone();
+    original.session = Some(session);
+    restates_recorded_event(tx, &original)
+}
+
 /// For calls first recorded by a reader that already stores credential and
 /// charge-basis provenance and separates reasoning from output, require those
 /// fields and the measurements to match exactly.

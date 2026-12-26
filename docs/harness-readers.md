@@ -800,6 +800,19 @@ Rules that affect what is recorded:
   `an_unknown_shape_costs_the_response_nothing`,
   `a_response_recorded_before_only_gains_the_calls_inside_it`,
   `steps_do_not_depend_on_calls_beside_the_chat`.
+- Branching a Claude Code chat (`/branch`, `/fork`, `--fork-session`) writes its
+  lines again in a new file, with their `requestId`, counts and times but another
+  session. The request id alone identifies a call, so nothing is counted twice. If
+  a call is already recorded under another session and everything else is equal,
+  it is such a copy. The reader skips it, the drain log says how many were
+  skipped, and health is unaffected. The chat that is read first keeps the call;
+  the other one's is then the copy, even if that chat is the original. The same
+  goes for the calls inside a response. A call that differs in anything else
+  contradicts the recorded one and is quarantined. In the folders that
+  thalamus-harness declares, a call that is recorded at all is skipped. Tests:
+  `a_branched_chat_repeats_no_call_and_leaves_the_source_healthy`,
+  `a_copy_of_a_response_recorded_before_is_skipped`,
+  `a_call_that_differs_in_more_than_its_session_is_no_copy`.
 - Forking an OpenCode session writes its earlier messages again under a new
   session, with new ids but the same times and token counts. One provider
   response is one call, whichever copy is read first, so before recording a call

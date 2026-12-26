@@ -1590,5 +1590,6 @@ event that is already recorded stays refused, since nothing would queue them. Te
 `migration_110_accepts_an_identity_after_the_link_until_its_event_is_recorded`.
 
 The new column `step_detail.message_entries` is empty for every call recorded
-before. A start that reads the transcript again adds the row for a response that
-needs one. Test: `migration_110_leaves_step_details_as_they_were`.
+before. A start that reads the user's own transcripts again adds the row for a
+response that needs one. A response recorded from a folder that thalamus-harness
+declares never gets it later, because the reader skips a recorded call there. Test: `migration_110_leaves_step_details_as_they_were`.

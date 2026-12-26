@@ -9,6 +9,10 @@
 //!
 //! A copy that is already recorded is never skipped here. It goes on to the
 //! ordinary redelivery check, which accepts it unchanged.
+//!
+//! A branched Claude Code chat needs none of this. Its copies keep the request
+//! id, which is the call's identity, so they meet the recorded call itself: see
+//! `ingest::copies_recorded_event`.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
