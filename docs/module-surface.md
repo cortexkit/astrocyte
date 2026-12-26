@@ -2606,9 +2606,11 @@ write succeeds, or after reading an unchanged file that already exists. Network
 work runs independently of the writer, outside every store transaction. A bus
 failure neither rolls back a commit nor changes module health. A fixed warning
 is logged once per failure streak, without peer error text, credentials or
-values. The next change or credential session republishes the current desired
-state. These publications are hints and mirrors, not a replacement for the
-ledger or a new source of billing facts.
+values. A failed publication is sent again after a delay or with the next change.
+A bucket that already holds the current desired state is not opened again until
+that state changes, or until the bus connection or credential session is new.
+These publications are hints and mirrors, not a replacement for the ledger or a
+new source of billing facts.
 
 ### Live step hint
 

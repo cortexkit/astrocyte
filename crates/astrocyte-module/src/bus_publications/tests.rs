@@ -62,15 +62,8 @@ impl TestBus {
         }
         let read_marks = stores.pop().unwrap();
         let multiplier = stores.pop().unwrap();
-        let (control, writer, account) = (
-            state.bus_publications().clone(),
-            connection.clone(),
-            names.clone(),
-        );
-        let publisher = control.clone();
-        let task = tokio::spawn(async move {
-            publisher.follow(&writer, &account).await;
-        });
+        let control = state.bus_publications().clone();
+        let task = Self::publish(&control, &connection, &names);
         let bus = Self {
             server,
             names,
@@ -82,6 +75,34 @@ impl TestBus {
         };
         bus.after(0).await;
         Some(bus)
+    }
+
+    fn publish(
+        control: &Control,
+        connection: &NatsConnection,
+        names: &AccountNames,
+    ) -> tokio::task::JoinHandle<()> {
+        let (publisher, writer, account) = (control.clone(), connection.clone(), names.clone());
+        tokio::spawn(async move {
+            publisher.follow(&writer, &account).await;
+        })
+    }
+
+    /// End the publisher's session and begin another, as when the credential is
+    /// renewed.
+    async fn renew_session(&mut self) {
+        self.task.abort();
+        assert!((&mut self.task).await.unwrap_err().is_cancelled());
+        self.task = Self::publish(&self.control, &self.connection, &self.names);
+    }
+
+    /// The mirrors whose buckets were opened since the last look, without
+    /// repeats: a slow computer can make the publisher try one more than once.
+    fn take_bucket_opens(&self) -> Vec<String> {
+        let mut opened = std::mem::take(&mut *self.control.bucket_opens.lock().unwrap());
+        opened.sort_unstable();
+        opened.dedup();
+        opened
     }
 
     pub(crate) fn attempts(&self) -> u64 {
@@ -339,6 +360,127 @@ async fn bus_publications_steps_follow_commit_and_coalesce_to_newest_cursor() {
     assert_eq!(hint.payload.as_ref(), br#"{"cursor":"c3"}"#);
     assert_eq!(state.step_feed().through(), Some(3));
     assert!(hints.next().now_or_never().is_none());
+    bus.finish().await;
+}
+
+#[tokio::test]
+async fn bus_publications_step_hint_opens_no_bucket_of_an_applied_mirror() {
+    let state = test_state();
+    let Some(bus) = TestBus::start(&state).await else {
+        return;
+    };
+    let latest =
+        json!({"quota_provider":"codex", "plan":"synthetic", "pool_id":"primary", "multiplier":3});
+    let before = bus.attempts();
+    state
+        .bus_publications()
+        .multiplier(std::slice::from_ref(&latest));
+    state
+        .bus_publications()
+        .acknowledgements("fixture", [("session", 1)]);
+    store_watermarks(&state, 123, false).unwrap();
+    bus.after(before).await;
+    assert_eq!(bus.take_bucket_opens(), ["multiplier", "read-marks"]);
+
+    let subject = bus
+        .names
+        .live_subject("astrocyte", "steps_committed", 1)
+        .unwrap();
+    let mut hints = bus.connection.subscribe(&subject).await.unwrap();
+    let before = bus.attempts();
+    record_steps_for_test(&state, "pi", &[TestStep::now("session", "s:1")], false).unwrap();
+    bus.after(before).await;
+    let hint = tokio::time::timeout(Duration::from_secs(5), hints.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hint.payload.as_ref(), br#"{"cursor":"c1"}"#);
+    let opened = bus.take_bucket_opens();
+    assert!(
+        opened.is_empty(),
+        "a step hint must not open the bucket of a mirror that did not change: {opened:?}"
+    );
+
+    // A stale key shows that an equal snapshot still reads the whole bucket.
+    let stale = multiplier_key("codex", "synthetic", "gone");
+    bus.multiplier
+        .put(&stale, b"{}".to_vec().into())
+        .await
+        .unwrap();
+    let before = bus.attempts();
+    state
+        .bus_publications()
+        .multiplier(std::slice::from_ref(&latest));
+    bus.after(before).await;
+    assert!(bus.multiplier.get(&stale).await.unwrap().is_none());
+    assert_eq!(
+        bus.take_bucket_opens(),
+        ["multiplier"],
+        "a multiplier snapshot must leave the read-marks bucket alone"
+    );
+    bus.finish().await;
+}
+
+#[tokio::test]
+async fn bus_publications_failed_mark_stays_owed_and_a_new_session_owes_everything() {
+    let state = test_state();
+    let Some(mut bus) = TestBus::start(&state).await else {
+        return;
+    };
+    let mark = |session: &str| {
+        format!(
+            "thalamus.ack.{}.{}",
+            key_component("fixture"),
+            key_component(session)
+        )
+    };
+    let through = |entry: Option<async_nats::jetstream::kv::Entry>| {
+        entry.map(|entry| {
+            serde_json::from_slice::<Value>(&entry.value).unwrap()["through_ms"].clone()
+        })
+    };
+    let before = bus.attempts();
+    state
+        .bus_publications()
+        .acknowledgements("fixture", [("kept", 1), ("removed", 1)]);
+    store_watermarks(&state, 123, false).unwrap();
+    bus.after(before).await;
+
+    bus.control.fail_next_put.store(true, Ordering::Relaxed);
+    let before = bus.attempts();
+    state
+        .bus_publications()
+        .acknowledgements("fixture", [("kept", 2)]);
+    bus.after_attempt(before).await;
+    assert!(
+        !bus.control.fail_next_put.load(Ordering::Relaxed),
+        "test must reach the injected failed put"
+    );
+    assert!(
+        bus.read_marks.get(mark("removed")).await.unwrap().is_none(),
+        "the removed session is revoked before the put that fails"
+    );
+    // The hint's own pass repairs the mark, although only the cursor is new.
+    let before = bus.attempts();
+    record_steps_for_test(&state, "pi", &[TestStep::now("session", "s:1")], false).unwrap();
+    bus.after(before).await;
+    assert_eq!(
+        through(bus.read_marks.entry(mark("kept")).await.unwrap()),
+        Some(json!(2))
+    );
+
+    bus.read_marks
+        .put(mark("kept"), b"{}".to_vec().into())
+        .await
+        .unwrap();
+    let before = bus.attempts();
+    bus.renew_session().await;
+    bus.after(before).await;
+    assert_eq!(
+        through(bus.read_marks.entry(mark("kept")).await.unwrap()),
+        Some(json!(2)),
+        "a new session applies the mirrors again without a new change"
+    );
     bus.finish().await;
 }
 

@@ -15,14 +15,65 @@ use crate::state::SharedState;
 
 type Values = BTreeMap<String, Vec<u8>>;
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Desired {
     #[cfg(test)]
     generation: u64,
     steps: Option<String>,
     multiplier: Option<Arc<Values>>,
+    /// How often `multiplier` was staged. An equal snapshot counts too, because
+    /// each committed one makes the publisher read the bucket again.
+    multiplier_staged: u64,
     watermark: Option<Option<Vec<u8>>>,
     acknowledgements: BTreeMap<String, Values>,
+    /// How often `watermark` or `acknowledgements` changed.
+    read_marks_staged: u64,
+}
+
+/// What one pass still has to send, copied so that no lock is held during
+/// network work. A mirror comes with the count of the staged state it holds.
+struct Owed {
+    #[cfg(test)]
+    generation: u64,
+    steps: Option<String>,
+    multiplier: Option<(u64, Arc<Values>)>,
+    /// The values, and the key prefixes under which no other key may stay.
+    read_marks: Option<(u64, Values, Vec<String>)>,
+}
+
+impl Desired {
+    /// Copies only what is newer than what this connection already carries, so
+    /// a step hint does not copy every acknowledgement.
+    fn owed(&self, sent_cursor: Option<&String>, multiplier: &Mirror, read_marks: &Mirror) -> Owed {
+        Owed {
+            #[cfg(test)]
+            generation: self.generation,
+            steps: self
+                .steps
+                .as_ref()
+                .filter(|cursor| Some(*cursor) != sent_cursor)
+                .cloned(),
+            multiplier: self
+                .multiplier
+                .as_ref()
+                .filter(|_| multiplier.applied != self.multiplier_staged)
+                .map(|values| (self.multiplier_staged, Arc::clone(values))),
+            read_marks: (read_marks.applied != self.read_marks_staged).then(|| {
+                let mut values = Values::new();
+                let mut prefixes: Vec<_> = self.acknowledgements.keys().cloned().collect();
+                if let Some(watermark) = &self.watermark {
+                    if let Some(value) = watermark {
+                        values.insert("thalamus.watermark".into(), value.clone());
+                    }
+                    prefixes.push("thalamus.watermark".into());
+                }
+                for ack in self.acknowledgements.values() {
+                    values.extend(ack.iter().map(|(key, value)| (key.clone(), value.clone())));
+                }
+                (self.read_marks_staged, values, prefixes)
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -43,6 +94,9 @@ pub(crate) struct Control {
     published_generation: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     fail_next_put: Arc<std::sync::atomic::AtomicBool>,
+    /// The buckets opened so far, by name and in order.
+    #[cfg(test)]
+    bucket_opens: Arc<Mutex<Vec<String>>>,
 }
 
 /// Encode every component, including valid ASCII ones, to avoid escape collisions
@@ -116,6 +170,7 @@ impl Control {
             .collect();
         self.update(|desired| {
             desired.multiplier = Some(Arc::new(values));
+            desired.multiplier_staged += 1;
             true
         });
     }
@@ -128,6 +183,7 @@ impl Control {
                 return false;
             }
             desired.watermark = Some(value);
+            desired.read_marks_staged += 1;
             true
         });
     }
@@ -155,6 +211,7 @@ impl Control {
                 return false;
             }
             desired.acknowledgements.insert(prefix, values);
+            desired.read_marks_staged += 1;
             true
         });
     }
@@ -162,53 +219,50 @@ impl Control {
     /// Share the existing credential/session. One future serializes all sends and
     /// snapshots again after each wake: commits during a send overwrite its successor.
     pub(crate) async fn follow(&self, connection: &NatsConnection, names: &AccountNames) {
-        let mut multiplier = Mirror {
+        let mirror = || Mirror {
             warnings: self.warnings.clone(),
             #[cfg(test)]
             fail_next_put: self.fail_next_put.clone(),
-            ..Mirror::default()
-        };
-        let mut read_marks = Mirror {
-            warnings: self.warnings.clone(),
             #[cfg(test)]
-            fail_next_put: self.fail_next_put.clone(),
+            bucket_opens: self.bucket_opens.clone(),
             ..Mirror::default()
         };
-        let mut sent_cursor = None;
-        let mut multiplier_snapshot = None;
+        let mut multiplier = mirror();
+        let mut read_marks = mirror();
+        let mut link = connection.connection_state();
+        let mut sent_cursor: Option<String> = None;
         let mut retry = Duration::from_secs(5);
         loop {
             // A change already included in this snapshot must not consume the
             // retry delay after a failure. Later changes still wake the follower.
             let _ = self.changed.notified().now_or_never();
             let changed = self.changed.notified();
+            // The client reconnects by itself, and the server it then reaches
+            // may no longer hold what was put into the buckets before.
+            if link.has_changed().unwrap_or(true) {
+                link.mark_unchanged();
+                multiplier.forget();
+                read_marks.forget();
+            }
             let mut failed = false;
-            let desired = self
-                .desired
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            if desired.steps != sent_cursor {
-                if let Some(cursor) = &desired.steps {
-                    let result = publish_steps(connection, names, cursor).await;
-                    failed |= result.is_err();
-                    log_streak(&self.warnings, result.is_err(), "step hint");
-                    if result.is_ok() {
-                        sent_cursor = desired.steps;
-                    }
+            let owed = self.desired.lock().unwrap_or_else(|p| p.into_inner()).owed(
+                sent_cursor.as_ref(),
+                &multiplier,
+                &read_marks,
+            );
+            if let Some(cursor) = owed.steps {
+                let result = publish_steps(connection, names, &cursor).await;
+                failed |= result.is_err();
+                log_streak(&self.warnings, result.is_err(), "step hint");
+                if result.is_ok() {
+                    sent_cursor = Some(cursor);
                 }
             }
-            if let Some(values) = desired.multiplier {
-                if !multiplier_snapshot
-                    .as_ref()
-                    .is_some_and(|previous| Arc::ptr_eq(previous, &values))
-                {
-                    // Reload the bucket on each committed snapshot so stale keys
-                    // are removed even if the report's rows did not change.
-                    multiplier.values = None;
-                    multiplier_snapshot = Some(values.clone());
-                }
-                failed |= !multiplier
+            if let Some((staged, values)) = owed.multiplier {
+                // Reload the bucket on each committed snapshot so stale keys
+                // are removed even if the report's rows did not change.
+                multiplier.forget();
+                let applied = multiplier
                     .apply(
                         connection,
                         names,
@@ -218,21 +272,13 @@ impl Control {
                         declared_value_cap("multiplier"),
                     )
                     .await;
+                if applied {
+                    multiplier.applied = staged;
+                }
+                failed |= !applied;
             }
-            let mut values = Values::new();
-            let watermark_known = desired.watermark.is_some();
-            if let Some(Some(watermark)) = desired.watermark {
-                values.insert("thalamus.watermark".into(), watermark);
-            }
-            for ack in desired.acknowledgements.values() {
-                values.extend(ack.clone());
-            }
-            let mut prefixes: Vec<_> = desired.acknowledgements.keys().cloned().collect();
-            if watermark_known {
-                prefixes.push("thalamus.watermark".into());
-            }
-            if !values.is_empty() || !prefixes.is_empty() {
-                failed |= !read_marks
+            if let Some((staged, values, prefixes)) = owed.read_marks {
+                let applied = read_marks
                     .apply(
                         connection,
                         names,
@@ -242,14 +288,18 @@ impl Control {
                         declared_value_cap("read-marks"),
                     )
                     .await;
+                if applied {
+                    read_marks.applied = staged;
+                }
+                failed |= !applied;
             }
             #[cfg(test)]
             {
                 self.processed_generation
-                    .store(desired.generation, std::sync::atomic::Ordering::Release);
+                    .store(owed.generation, std::sync::atomic::Ordering::Release);
                 if !failed {
                     self.published_generation
-                        .store(desired.generation, std::sync::atomic::Ordering::Release);
+                        .store(owed.generation, std::sync::atomic::Ordering::Release);
                 }
                 self.attempts
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -330,15 +380,27 @@ async fn publish_steps(
 
 #[derive(Default)]
 struct Mirror {
+    /// The staged state the bucket is known to hold in full, by its count in
+    /// `Desired`. 0 stands for none, and also for a mirror never staged.
+    applied: u64,
     values: Option<Values>,
     warnings: Arc<Mutex<Warnings>>,
     #[cfg(test)]
     fail_next_put: Arc<std::sync::atomic::AtomicBool>,
+    /// The buckets opened so far, by name and in order.
+    #[cfg(test)]
+    bucket_opens: Arc<Mutex<Vec<String>>>,
     #[cfg(test)]
     key_read_delay: Duration,
 }
 
 impl Mirror {
+    /// Read the bucket's own contents again before the next comparison.
+    fn forget(&mut self) {
+        self.applied = 0;
+        self.values = None;
+    }
+
     async fn apply(
         &mut self,
         connection: &NatsConnection,
@@ -371,7 +433,7 @@ impl Mirror {
             .await
             .is_err();
         if failed {
-            self.values = None;
+            self.forget();
         }
         log_streak(&self.warnings, failed, bucket);
         !failed
@@ -389,6 +451,8 @@ impl Mirror {
         if client.connection_state() != async_nats::connection::State::Connected {
             return Err(());
         }
+        #[cfg(test)]
+        self.bucket_opens.lock().unwrap().push(bucket.to_owned());
         let bucket = names
             .module_bucket_name("astrocyte", bucket)
             .map_err(|_| ())?;
