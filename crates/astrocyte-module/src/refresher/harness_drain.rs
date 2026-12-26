@@ -42,6 +42,19 @@ pub(crate) fn warn_set_aside(source: &str, newly_seen: &[super::SetAsideRecord])
     }
 }
 
+/// The evidence for usage that a reader saw in `path` and could not turn into a
+/// call.
+pub(crate) fn dropped_usage(
+    path: &Path,
+    dropped: Vec<DroppedUsage>,
+) -> impl Iterator<Item = super::SetAsideRecord> + '_ {
+    dropped.into_iter().map(move |usage| super::SetAsideRecord {
+        locator: format!("{path:?}:{}", usage.place),
+        reason: usage.reason.to_owned(),
+        spending_missing: true,
+    })
+}
+
 /// Quote a producer string for a stored reason without letting its size or
 /// control characters make that reason unbounded or multiline.
 pub(crate) fn bounded_producer_string(value: &str) -> String {
@@ -83,6 +96,59 @@ pub(crate) fn assert_set_aside(state: &crate::state::SharedState, source: &str, 
         assert_eq!(coverage.set_aside_by_source[source].newest_last_seen_ms, Some(last));
         Ok(())
     }).unwrap();
+}
+
+/// Appends `dropped`, lines whose usage the source can't turn into a call, to
+/// `file` and lets the quick read take them. Checks that each `place` is evidence
+/// of missing spending, and that later reads add no second one: the full read,
+/// which finds nothing new, and the read from the beginning after a start.
+#[cfg(test)]
+pub(crate) fn assert_dropped_usage_is_kept(
+    new_source: &dyn Fn() -> Box<dyn HarnessSource>,
+    file: &Path,
+    dropped: &str,
+    places: &[String],
+) {
+    use std::io::Write;
+    let state = crate::state::test_state();
+    let stop = AtomicBool::new(false);
+    let source = new_source();
+    let key = source.source_key();
+    let kept = || {
+        state
+            .with_conn(|conn| {
+                let mut statement = conn
+                    .prepare("SELECT locator FROM set_aside_record WHERE source_key=?1")
+                    .map_err(|error| error.to_string())?;
+                let places = statement
+                    .query_map([key], |row| row.get::<_, String>(0))
+                    .map_err(|error| error.to_string())?
+                    .map(|locator| {
+                        let locator = locator.unwrap();
+                        locator.rsplit_once(".jsonl\":").unwrap().1.to_owned()
+                    })
+                    .collect::<std::collections::BTreeSet<_>>();
+                Ok(places)
+            })
+            .unwrap()
+    };
+    assert_eq!(source.drain_for_health(&state, 100, &stop), Ok(None));
+    assert!(kept().is_empty(), "an ordinary history: {:?}", kept());
+
+    let mut append = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    append.write_all(dropped.as_bytes()).unwrap();
+    source.drain_fast(&state, 101, &stop).unwrap();
+    let expected = places.iter().cloned().collect();
+    let missing = u64::try_from(places.len()).unwrap();
+    for (read, at) in [("quick", 0), ("full", 102), ("after a start", 103)] {
+        if at == 102 {
+            assert_eq!(source.drain_for_health(&state, at, &stop), Ok(None));
+        } else if at == 103 {
+            new_source().drain_for_health(&state, at, &stop).unwrap();
+        }
+        assert_eq!(kept(), expected, "{read}");
+        assert_eq!(state.set_aside_watch().counted(key).0, missing, "{read}");
+    }
 }
 
 /// `request` as an earlier version recorded it, with the cache write as one total.
@@ -252,6 +318,7 @@ use astrocyte_core::ingest::{
 };
 use astrocyte_readers::sessions::jsonl_resume::{PartLimit, PrefixCheck};
 use astrocyte_readers::sessions::roles::DerivedRole;
+use astrocyte_readers::sessions::DroppedUsage;
 use rusqlite::params;
 
 use super::forked_copies::{log_skipped, CopyRule};
@@ -1323,6 +1390,8 @@ pub(crate) struct JsonlRead<P, C, Call> {
     pub hashed_bytes: u64,
     pub counts: C,
     pub calls: Vec<Call>,
+    /// Usage that the parser counted but could not turn into a call.
+    pub dropped: Vec<DroppedUsage>,
     pub resume: Option<P>,
     /// The read stopped at its part limit.
     pub more: bool,
@@ -1464,6 +1533,7 @@ impl<P, C: Clone + Default, Call> BatchReader for JsonlFiles<'_, P, C, Call> {
         if let Some(point) = parsed.resume {
             batch.files.next.resume.insert(path.to_path_buf(), point);
         }
+        batch.evidence.extend(dropped_usage(path, parsed.dropped));
         for call in parsed.calls {
             let reference = (self.reference)(&call).to_owned();
             match (self.map)(call) {
@@ -1687,6 +1757,7 @@ mod tests {
                 }
                 Ok(JsonlRead {
                     calls: vec!["usable"],
+                    dropped: Vec::new(),
                     counts: (),
                     hashed_bytes: 0,
                     resumed: false,

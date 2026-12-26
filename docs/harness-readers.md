@@ -516,6 +516,29 @@ rows (source key, locator, reason), committed together with the good events
 and the resume position; Gemini CLI does the same for calls with a quantity
 that cannot be stored. `spend.ledger.coverage` reports them.
 
+Usage that a reader sees but can't turn into a call is such a row too, with its
+place in the file. So the warning about missing spending counts it, whether the
+quick or the full read found it, and reading the same bytes again adds no second
+row. It covers:
+
+- Codex: a running total that went down without a reset, a token count without the
+  running total or the response's own usage, and usage without a thread, or without
+  a turn and a position. The place is the line. If the file also has a request record
+  of the response, that record is the call and no spending is missing. A total that is
+  only sent again counts once, and a fork's copy of its parent's lines isn't
+  reported, because the parent's file has them.
+- Gemini CLI and Kimi CLI: a message that comes again with other usage, named by its
+  id, and usage without an id, named by its byte offset (by its position in a JSON
+  document).
+
+Tests: `usage_that_is_no_call_is_evidence_with_its_line`,
+`a_response_with_a_request_record_is_not_missing`,
+`a_forks_copy_of_unread_usage_is_not_reported_again`,
+`usage_that_is_no_call_is_evidence_with_its_place`,
+`usage_that_codex_reports_in_a_new_form_is_evidence_whichever_read_finds_it`,
+`usage_that_gemini_reports_in_a_new_form_is_evidence_whichever_read_finds_it`,
+`usage_that_kimi_reports_in_a_new_form_is_evidence_whichever_read_finds_it`.
+
 ## 2. Sources
 
 The source key is normally the `producer` stored on every event and the key used by
@@ -926,8 +949,8 @@ Rules that affect what is recorded:
   token quantities remain unknown.
 - When a Codex request exceeds the context window, Codex replaces its running
   total with zero counters. That record is a new baseline and no call. Calls
-  after it are recorded as usual. A total that only goes down is still counted
-  as `regressed_totals`, degrades health and is not ingested.
+  after it are recorded as usual. A total that only goes down is no call. It is
+  set aside, and the full read that finds it degrades health.
   Earlier versions dropped every call after a reset until the new total passed
   the old one, and numbered the calls from there on `<turn id>:1`, `<turn id>:2`
   and so on. Those calls keep exactly those references, so re-reading them is an

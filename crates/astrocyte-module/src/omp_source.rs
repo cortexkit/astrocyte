@@ -171,6 +171,7 @@ impl OmpSource {
                     hashed_bytes: parse.hashed_bytes,
                     counts: parse.counts,
                     calls: parse.calls,
+                    dropped: Vec::new(),
                     resume: parse.resume,
                     more: parse.more,
                 })

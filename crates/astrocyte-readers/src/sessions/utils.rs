@@ -36,6 +36,12 @@ pub(super) fn json_decodes() -> usize {
     JSON_DECODES.with(std::cell::Cell::get)
 }
 
+/// The place of a message that the file reports again with other usage. Named by
+/// the message, because the changed copy can itself come more than once.
+pub(super) fn changed_copy(message_id: &str) -> String {
+    format!("message:{message_id:?}:changed copy")
+}
+
 /// Read one line into `buf`, stripping the line terminator and a leading BOM.
 fn read_line_payload<R: BufRead>(
     reader: &mut R,

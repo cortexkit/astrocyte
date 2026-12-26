@@ -29,6 +29,7 @@ use astrocyte_readers::sessions::gemini::{
     GeminiDocument, GeminiParseCounts, GeminiResumePoint,
 };
 use astrocyte_readers::sessions::jsonl_resume::PartLimit;
+use astrocyte_readers::sessions::DroppedUsage;
 
 use crate::harness_paths::{session_folders, OtherFolders, SessionFolders};
 #[cfg(test)]
@@ -38,9 +39,9 @@ use crate::refresher::harness_drain::read_batches::{
     StagedFiles,
 };
 use crate::refresher::harness_drain::{
-    derived_measurement, health_reason, present_root_in_lane, record_requests_and_progress,
-    session_files, verbatim_measurement, Coverage, DrainMode, FileStat, HarnessSource, ResumeCache,
-    SourceRoot as GeminiRoot, WindowSchedule,
+    derived_measurement, dropped_usage, health_reason, present_root_in_lane,
+    record_requests_and_progress, session_files, verbatim_measurement, Coverage, DrainMode,
+    FileStat, HarnessSource, ResumeCache, SourceRoot as GeminiRoot, WindowSchedule,
 };
 use crate::refresher::{SetAsideRecord, SourceDrainError};
 use crate::state::SharedState;
@@ -346,7 +347,14 @@ impl GeminiFiles<'_> {
             staged.next.resume.insert(path.to_path_buf(), point);
         }
         let read = FilePart::of(parse.more);
-        Ok(Some(((parse.calls, parse.counts), read)))
+        Ok(Some((
+            DocumentCalls {
+                calls: parse.calls,
+                dropped: parse.dropped,
+                counts: parse.counts,
+            },
+            read,
+        )))
     }
 }
 
@@ -382,9 +390,15 @@ impl BatchReader for GeminiFiles<'_> {
         } else {
             None
         };
-        let Some(((calls, counts), read)) = read else {
+        let Some((found, read)) = read else {
             return Ok(FilePart::Finished);
         };
+        let DocumentCalls {
+            calls,
+            dropped,
+            counts,
+        } = found;
+        batch.evidence.extend(dropped_usage(path, dropped));
         outcome.counts.add(&counts);
         if counts.skipped_lines > 0 {
             *outcome
@@ -480,7 +494,12 @@ fn session_in_name(path: &Path) -> Option<String> {
     Some(session_start(session))
 }
 
-type DocumentCalls = (Vec<GeminiCall>, GeminiParseCounts);
+/// What a decoded recording, or a part of one, holds.
+struct DocumentCalls {
+    calls: Vec<GeminiCall>,
+    dropped: Vec<DroppedUsage>,
+    counts: GeminiParseCounts,
+}
 
 const FULL_PREFIX_VERIFY_INTERVAL_MS: i64 = 60 * 60 * 1000;
 
@@ -531,7 +550,12 @@ fn read_document(
         sha256: document.sha256,
         verified_ms: recorded_at_ms,
     };
-    Some((mark, Some((parse.calls, parse.counts))))
+    let found = DocumentCalls {
+        calls: parse.calls,
+        dropped: parse.dropped,
+        counts: parse.counts,
+    };
+    Some((mark, Some(found)))
 }
 
 impl HarnessSource for GeminiSource {
@@ -824,6 +848,24 @@ mod tests {
     }
 
     #[test]
+    fn usage_that_gemini_reports_in_a_new_form_is_evidence_whichever_read_finds_it() {
+        let temp = TempDir::new().unwrap();
+        let history = recording(&[message("a", [10, 2, 0, 0, 0])]);
+        let path = write_file(temp.path(), LINES, &history);
+        let changed = message("a", [11, 2, 0, 0, 0]) + "\n";
+        let unnamed = message("b", [12, 2, 0, 0, 0]).replace(r#""id":"b","#, "") + "\n";
+        crate::refresher::harness_drain::assert_dropped_usage_is_kept(
+            &|| Box::new(GeminiSource::at(temp.path())),
+            &path,
+            &(changed.clone() + &unnamed),
+            &[
+                r#"message:"a":changed copy"#.into(),
+                format!("byte:{}", history.len() + changed.len()),
+            ],
+        );
+    }
+
+    #[test]
     fn oversized_gemini_call_keeps_other_calls_and_commits_the_file_cache() {
         let temp = TempDir::new().unwrap();
         let oversized = u64::try_from(i64::MAX).unwrap() + 1;
@@ -943,10 +985,10 @@ mod tests {
         );
         let mut outcome = GeminiDrainOutcome::default();
         let (mut mark, calls) = read_document(&path, None, 0, &mut outcome).unwrap();
-        assert_eq!(calls.unwrap().0.len(), 1);
+        assert_eq!(calls.unwrap().calls.len(), 1);
         mark.inode = None;
         let (_, calls) = read_document(&path, Some(&mark), 1, &mut outcome).unwrap();
-        assert_eq!(calls.unwrap().0.len(), 1);
+        assert_eq!(calls.unwrap().calls.len(), 1);
         assert_eq!(outcome.documents_parsed, 2);
         assert_eq!(outcome.documents_unchanged, 0);
     }

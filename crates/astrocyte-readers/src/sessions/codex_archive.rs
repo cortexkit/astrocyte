@@ -79,6 +79,7 @@ fn read_archive(
                         &mut state,
                         &mut result.counts,
                         &mut result.calls,
+                        &mut result.set_aside,
                     );
                 }
                 if result.counts.skipped_lines > skipped {

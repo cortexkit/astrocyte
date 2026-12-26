@@ -45,7 +45,8 @@ use super::jsonl_resume::{
     read_appended_lines, JsonlResumePoint, PartLimit, PrefixCheck, ReadOptions,
 };
 use super::roles::DerivedRole;
-use super::utils::parse_json_line;
+use super::utils::{changed_copy, parse_json_line};
+use super::DroppedUsage;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -199,14 +200,27 @@ fn timestamp_ms(value: Option<&serde_json::Value>) -> Result<Option<i64>, ()> {
     }
 }
 
+/// What a read has found so far.
+#[derive(Debug, Default)]
+struct Found {
+    counts: KimiParseCounts,
+    calls: Vec<KimiCall>,
+    dropped: Vec<DroppedUsage>,
+}
+
 fn parse_line(
     payload: &[u8],
+    offset: u64,
     session_id: &str,
     buffer: &mut Vec<u8>,
     state: &mut KimiParseState,
-    counts: &mut KimiParseCounts,
-    calls: &mut Vec<KimiCall>,
+    found: &mut Found,
 ) {
+    let Found {
+        counts,
+        calls,
+        dropped,
+    } = found;
     let Ok(text) = std::str::from_utf8(payload) else {
         counts.skipped_lines += 1;
         return;
@@ -242,6 +256,10 @@ fn parse_line(
     };
     let Some(message_id) = status.message_id.filter(|id| !id.is_empty()) else {
         counts.updates_without_message_id += 1;
+        dropped.push(DroppedUsage {
+            place: format!("byte:{offset}"),
+            reason: "Kimi CLI usage has no message id",
+        });
         return;
     };
     // ASTROCYTE DIVERGENCE: upstream keeps whichever copy of a `message_id`
@@ -254,6 +272,10 @@ fn parse_line(
         }
         Some(_) => {
             counts.conflicting_updates += 1;
+            dropped.push(DroppedUsage {
+                place: changed_copy(&message_id),
+                reason: "Kimi CLI reported this response again with other usage",
+            });
             return;
         }
         None => {}
@@ -293,6 +315,7 @@ pub struct KimiResumableParse {
     pub io_error: Option<String>,
     /// Calls read by this call, in file order.
     pub calls: Vec<KimiCall>,
+    pub dropped: Vec<DroppedUsage>,
     /// True when the previous point's prefix verified and parsing started at
     /// its offset; false for a full read from the start.
     pub resumed: bool,
@@ -350,8 +373,7 @@ pub fn try_parse_kimi_wire_resumable(
     part: PartLimit,
 ) -> std::io::Result<KimiResumableParse> {
     let session_id = session_id_of(path);
-    let mut counts = KimiParseCounts::default();
-    let mut calls = Vec::new();
+    let mut found = Found::default();
     let mut buffer = Vec::with_capacity(4096);
     let collected = std::cell::Cell::new(0);
     let read = read_appended_lines(
@@ -359,30 +381,24 @@ pub fn try_parse_kimi_wire_resumable(
         previous.map(|point| point.0),
         ReadOptions::live(check, stop, part, &collected),
         KimiParseState::default,
-        |state, _, payload, _| {
-            counts.lines += 1;
+        |state, offset, payload, _| {
+            found.counts.lines += 1;
             if let Some(payload) = payload {
-                parse_line(
-                    payload,
-                    &session_id,
-                    &mut buffer,
-                    state,
-                    &mut counts,
-                    &mut calls,
-                );
+                parse_line(payload, offset, &session_id, &mut buffer, state, &mut found);
             } else {
-                counts.skipped_lines += 1;
+                found.counts.skipped_lines += 1;
             }
-            collected.set(calls.len());
+            collected.set(found.calls.len() + found.dropped.len());
         },
     )?;
     Ok(KimiResumableParse {
         io_error: None,
-        calls,
+        calls: found.calls,
+        dropped: found.dropped,
         resumed: read.resumed,
         resume: Some(KimiResumePoint(read.cursor.with_state(read.state))),
         hashed_bytes: read.hashed_bytes,
-        counts,
+        counts: found.counts,
         more: read.more,
     })
 }

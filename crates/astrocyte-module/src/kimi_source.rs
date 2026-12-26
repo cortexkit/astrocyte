@@ -238,6 +238,7 @@ impl KimiSource {
                             ..KimiCounts::default()
                         },
                         calls: parse.records.into_iter().map(KimiLine::Code).collect(),
+                        dropped: Vec::new(),
                         resume: Some(KimiPoint::Code(parse.resume)),
                         more: parse.more,
                     });
@@ -255,6 +256,7 @@ impl KimiSource {
                         ..KimiCounts::default()
                     },
                     calls: parse.calls.into_iter().map(KimiLine::Cli).collect(),
+                    dropped: parse.dropped,
                     resume: parse.resume.map(KimiPoint::Cli),
                     more: parse.more,
                 })
@@ -554,6 +556,25 @@ mod tests {
         assert!(
             state.producer_degraded_reason("kimi").is_some(),
             "Kimi dropped usage without degrading"
+        );
+    }
+
+    #[test]
+    fn usage_that_kimi_reports_in_a_new_form_is_evidence_whichever_read_finds_it() {
+        let temp = TempDir::new().unwrap();
+        let history = status("a", [1, 2, 0, 0]);
+        let path = write_file(temp.path(), WIRE, &history);
+        let changed = status("a", [3, 2, 0, 0]);
+        let unnamed = status("b", [4, 2, 0, 0]).replace(r#""message_id": "b""#, r#""id": "b""#);
+        assert!(!unnamed.contains("message_id"));
+        crate::refresher::harness_drain::assert_dropped_usage_is_kept(
+            &|| Box::new(KimiSource::at(temp.path())),
+            &path,
+            &(changed.clone() + &unnamed),
+            &[
+                r#"message:"a":changed copy"#.into(),
+                format!("byte:{}", history.len() + changed.len()),
+            ],
         );
     }
 

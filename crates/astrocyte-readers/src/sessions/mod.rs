@@ -27,6 +27,14 @@ pub(crate) mod utils;
 
 use crate::TokenBreakdown;
 
+/// Usage that a reader saw in a file and did not turn into a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedUsage {
+    /// Where in the file it is. A later read of the same bytes says the same.
+    pub place: String,
+    pub reason: &'static str,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CostSource {

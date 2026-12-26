@@ -384,7 +384,7 @@ pub struct CodexParseCounts {
     /// recorded by the parent's own file and not emitted again here.
     pub fork_replays_skipped: u64,
     /// `token_count` records whose running total went backwards. Not
-    /// ingested; none measured.
+    /// ingested; none measured. A re-send of such a total is a repeat.
     pub regressed_totals: u64,
     /// `token_count` records that reset the running total to zero counters
     /// after the context window filled. Not responses.
@@ -544,6 +544,9 @@ struct CodexParseState {
     previous_total: Option<CodexTokenUsage>,
     /// The running total as it stood ignoring every reset; see [`TotalStep`].
     unreset_total: Option<CodexTokenUsage>,
+    /// The total of the latest [`TotalStep::Regressed`] record since the last
+    /// response, to tell a re-send of it.
+    regressed_total: Option<CodexTokenUsage>,
     responses_in_turn: std::sync::Arc<std::sync::Mutex<TurnHistory>>,
     pending: Option<PendingRequest>,
     confirmations: VecDeque<(Option<String>, ResponseUsage)>,
@@ -616,7 +619,10 @@ impl CodexParseState {
         };
         if advances(&self.unreset_total) {
             TotalStep::Response { past_reset: false }
-        } else if self.previous_total.as_ref() == Some(total) {
+        } else if [&self.previous_total, &self.regressed_total]
+            .iter()
+            .any(|seen| seen.as_ref() == Some(total))
+        {
             TotalStep::Repeat
         } else if total.counters_are_zero() {
             TotalStep::Reset
@@ -626,7 +632,50 @@ impl CodexParseState {
             TotalStep::Regressed
         }
     }
+
+    /// Whether this file also wrote a request record for the response of a
+    /// `token_count` that can't be read. That record becomes a call by itself, so
+    /// the response is not missing. Without the response's own usage, the request
+    /// still unconfirmed in this turn is the one it reports.
+    fn has_request_record(
+        &self,
+        last: Option<&CodexTokenUsage>,
+        response_id: Option<&str>,
+    ) -> bool {
+        let pending = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.call.turn_id == self.current_turn);
+        let Some(last) = last else {
+            return pending.is_some();
+        };
+        pending.is_some_and(|pending| same_response(&pending.response, last, response_id))
+            || self.settled.iter().any(|(turn, response)| {
+                *turn == self.current_turn && same_response(response, last, response_id)
+            })
+    }
+
+    /// Evidence for the current line, whose usage does not become a call. None in
+    /// a fork's copy of its parent's history: the parent's file has that line too.
+    fn drop_usage(
+        &self,
+        reason: &str,
+        recorded_otherwise: bool,
+        set_aside: &mut Vec<CodexSetAside>,
+    ) {
+        let copied = (self.thread.as_ref())
+            .and_then(|thread| thread.copied_turn(self.current_turn.as_deref()));
+        if copied != Some(true) {
+            set_aside.push(CodexSetAside {
+                spending_missing: !recorded_otherwise,
+                ..CodexSetAside::unread(self.lines, reason)
+            });
+        }
+    }
 }
+
+const UNIDENTIFIABLE: &str =
+    "Codex usage has no thread, or neither a turn nor a position that identifies the response";
 
 #[derive(Debug, Default)]
 struct TurnHistory {
@@ -785,6 +834,7 @@ fn parse_line(
     state: &mut CodexParseState,
     counts: &mut CodexParseCounts,
     calls: &mut Vec<CodexCall>,
+    set_aside: &mut Vec<CodexSetAside>,
 ) {
     let Ok(text) = std::str::from_utf8(payload) else {
         counts.skipped_lines += 1;
@@ -839,8 +889,13 @@ fn parse_line(
         settle_pending(state, counts, calls);
     }
     let mut suppress_token_count = false;
+    let mut has_request_record = false;
     let response_id = payload.response_id.as_deref().filter(|id| !id.is_empty());
     if entry.entry_type == "event_msg" && payload.payload_type.as_deref() == Some("token_count") {
+        // Before the request is settled or confirmed below.
+        has_request_record = payload.info.as_ref().is_some_and(|info| {
+            state.has_request_record(info.last_token_usage.as_ref(), response_id)
+        });
         let accepted_last = payload.info.as_ref().and_then(|info| {
             let total = info.total_token_usage.as_ref()?;
             let last = info.last_token_usage.as_ref()?;
@@ -889,6 +944,7 @@ fn parse_line(
         ("token_usage_record", _) => {
             let Some(thread) = state.thread.as_ref() else {
                 counts.records_unidentifiable += 1;
+                state.drop_usage(UNIDENTIFIABLE, false, set_aside);
                 return;
             };
             if payload
@@ -919,6 +975,7 @@ fn parse_line(
                 .or_else(|| entry.ordinal.map(|ordinal| format!("ordinal:{ordinal}")));
             let Some(request_id) = request_id else {
                 counts.records_unidentifiable += 1;
+                state.drop_usage(UNIDENTIFIABLE, false, set_aside);
                 return;
             };
             let requested_mode = state.requested_mode(thread, turn.as_deref());
@@ -1011,6 +1068,11 @@ fn parse_line(
             let context_limit = info.model_context_window;
             let (Some(total), Some(last)) = (info.total_token_usage, info.last_token_usage) else {
                 counts.records_without_usage_pair += 1;
+                state.drop_usage(
+                    "Codex token count lacks the running total or the response's own usage",
+                    has_request_record,
+                    set_aside,
+                );
                 return;
             };
             let past_reset = match state.total_step(&total) {
@@ -1025,6 +1087,12 @@ fn parse_line(
                 }
                 TotalStep::Regressed => {
                     counts.regressed_totals += 1;
+                    state.drop_usage(
+                        "Codex running total went down without a reset",
+                        has_request_record,
+                        set_aside,
+                    );
+                    state.regressed_total = Some(total);
                     return;
                 }
                 TotalStep::Response { past_reset } => past_reset,
@@ -1040,6 +1108,7 @@ fn parse_line(
                 state.unreset_total = Some(total.clone());
             }
             state.previous_total = Some(total);
+            state.regressed_total = None;
             state.turn_answered = true;
             counts.usage_records += 1;
             // Counted before the replay check so a fork's copy of a parent
@@ -1070,6 +1139,7 @@ fn parse_line(
             }
             let Some(thread) = &state.thread else {
                 counts.records_unidentifiable += 1;
+                state.drop_usage(UNIDENTIFIABLE, false, set_aside);
                 return;
             };
             // A copied turn keeps the same turn id and response position, hence
@@ -1086,6 +1156,7 @@ fn parse_line(
                 (None, Some(ordinal)) => format!("{}:ordinal:{ordinal}", thread.thread_id),
                 (None, None) => {
                     counts.records_unidentifiable += 1;
+                    state.drop_usage(UNIDENTIFIABLE, false, set_aside);
                     return;
                 }
             };
@@ -1290,7 +1361,14 @@ pub fn parse_codex_file_with_stop(
                 collected.set(calls.len() + set_aside.len());
                 return;
             };
-            parse_line(payload, &mut buffer, state, &mut counts, &mut calls);
+            parse_line(
+                payload,
+                &mut buffer,
+                state,
+                &mut counts,
+                &mut calls,
+                &mut set_aside,
+            );
             if counts.skipped_lines > skipped {
                 set_aside.push(CodexSetAside::unread(
                     state.lines,
@@ -1588,6 +1666,11 @@ mod tests {
                 full.calls,
                 "split at byte {split}"
             );
+            assert_eq!(
+                [first.set_aside, rest.set_aside].concat(),
+                full.set_aside,
+                "split at byte {split}"
+            );
         }
     }
 
@@ -1808,6 +1891,7 @@ mod tests {
             ),
             (1, 1, 0, 0)
         );
+        assert_eq!(parse.set_aside, []);
         assert_every_resume_equals_a_full_read(&text);
     }
 
@@ -1910,7 +1994,101 @@ mod tests {
             (parse.counts.regressed_totals, parse.counts.total_resets),
             (3, 0)
         );
+        assert_eq!(missing_lines(&parse), [5, 6, 7]);
         assert_every_resume_equals_a_full_read(&text);
+    }
+
+    /// The lines whose usage is missing from the calls.
+    fn missing_lines(parse: &CodexResumableParse) -> Vec<u64> {
+        assert!(parse.set_aside.iter().all(|entry| entry.spending_missing));
+        parse.set_aside.iter().map(|entry| entry.line).collect()
+    }
+
+    fn without_last_usage(ordinal: u64, total: [u64; 5]) -> String {
+        let total = usage_block(total);
+        format!(
+            r#"{{"ordinal":{ordinal},"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{total}}}}}}}"#
+        ) + "\n"
+    }
+
+    #[test]
+    fn usage_that_is_no_call_is_evidence_with_its_line() {
+        let first = [100, 0, 0, 10, 0];
+        let lower = [50, 0, 0, 5, 0];
+        let text = [
+            head(),
+            token_count(3, first, first),
+            without_last_usage(4, [110, 0, 0, 11, 0]),
+            token_count(5, lower, lower),
+            // The same lower total again, as with a rate limit update.
+            token_count(6, lower, lower),
+        ]
+        .concat();
+        let (_dir, path) = file_with(&text);
+        assert_eq!(missing_lines(&parse(&path, None)), [5, 6]);
+        assert_every_resume_equals_a_full_read(&text);
+
+        // Neither a thread, nor in a thread anything to tell the response by.
+        let unnamed = token_count(3, first, first).replace(r#""ordinal":3,"#, "");
+        for (text, line) in [
+            (task_started(1, TURN) + &token_count(3, first, first), 2),
+            (session_meta(THREAD, THREAD, None) + &unnamed, 2),
+        ] {
+            let (_dir, path) = file_with(&text);
+            assert_eq!(missing_lines(&parse(&path, None)), [line]);
+        }
+    }
+
+    /// The parent's file holds the same line, and reports it.
+    #[test]
+    fn a_forks_copy_of_unread_usage_is_not_reported_again() {
+        const CHILD: &str = "019f48b9-cb62-7b40-9bb3-db9ad8062d69";
+        let first = [100, 0, 0, 10, 0];
+        let text = [
+            session_meta(CHILD, THREAD, Some(THREAD)),
+            task_started(1, TURN),
+            token_count(2, first, first),
+            token_count(3, [50, 0, 0, 5, 0], [50, 0, 0, 5, 0]),
+            without_last_usage(4, [60, 0, 0, 6, 0]),
+        ]
+        .concat();
+        let (_dir, path) = file_with(&text);
+        let parse = parse(&path, None);
+        assert_eq!(parse.counts.usage_not_ingested(), 2);
+        assert_eq!(parse.set_aside, []);
+    }
+
+    /// The request record is the call, so the unreadable count beside it leaves
+    /// no spending out.
+    #[test]
+    fn a_response_with_a_request_record_is_not_missing() {
+        let small = [50, 0, 0, 5, 0];
+        let request = format!(
+            "{{\"type\":\"token_usage_record\",\"payload\":{{\"thread_id\":\"{THREAD}\",\"turn_id\":\"{TURN}\",\"response_id\":\"a\",\"usage\":{}}}}}\n",
+            usage_block(small)
+        );
+        let first = [100, 0, 0, 10, 0];
+        for unreadable in [
+            token_count(4, small, small),
+            without_last_usage(4, [150, 0, 0, 15, 0]),
+        ] {
+            let text = [
+                head(),
+                token_count(3, first, first),
+                request.clone(),
+                unreadable,
+                task_started(5, "next"),
+            ]
+            .concat();
+            let (_dir, path) = file_with(&text);
+            let parse = parse(&path, None);
+            assert_eq!(
+                refs(&parse.calls),
+                [format!("{TURN}:1"), format!("{THREAD}:request:response:a")]
+            );
+            assert_eq!(parse.set_aside.len(), 1);
+            assert!(!parse.set_aside[0].spending_missing);
+        }
     }
 
     #[test]

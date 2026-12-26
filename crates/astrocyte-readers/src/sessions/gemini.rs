@@ -49,7 +49,8 @@ use super::jsonl_resume::{
     read_appended_lines, JsonlResumePoint, PartLimit, PrefixCheck, ReadOptions,
 };
 use super::roles::DerivedRole;
-use super::utils::{parse_json_line, parse_rfc3339_millis, short_digest};
+use super::utils::{changed_copy, parse_json_line, parse_rfc3339_millis, short_digest};
+use super::DroppedUsage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -213,13 +214,19 @@ pub(crate) struct GeminiParseState {
 }
 
 impl GeminiParseState {
-    /// Read one message value; emits a call for a new token message.
+    /// Read one message value; emits a call for a new token message. `place`
+    /// says where the message is, for one that can't be identified.
     fn observe(
         &mut self,
         value: &serde_json::Value,
-        counts: &mut GeminiParseCounts,
-        calls: &mut Vec<GeminiCall>,
+        place: impl FnOnce() -> String,
+        found: &mut Found,
     ) {
+        let Found {
+            counts,
+            calls,
+            dropped,
+        } = found;
         let Some(tokens_value) = value.get("tokens") else {
             return;
         };
@@ -238,6 +245,10 @@ impl GeminiParseState {
             message.id.filter(|id| !id.is_empty()),
         ) else {
             counts.messages_unidentifiable += 1;
+            dropped.push(DroppedUsage {
+                place: place(),
+                reason: "Gemini CLI usage has no session or message id",
+            });
             return;
         };
         let content = (message.model, message.timestamp, tokens);
@@ -253,6 +264,12 @@ impl GeminiParseState {
             // nobody measured, so it is counted and the first copy stands.
             Some(_) => {
                 counts.conflicting_messages += 1;
+                // Gemini CLI writes a message again when something else about it
+                // changes, so the same changed counts can come more than once.
+                dropped.push(DroppedUsage {
+                    place: changed_copy(&message_id),
+                    reason: "Gemini CLI wrote this message again with other usage",
+                });
                 return;
             }
             None => {}
@@ -273,6 +290,14 @@ impl GeminiParseState {
         });
         self.seen.insert(id, digest);
     }
+}
+
+/// What a read has found so far.
+#[derive(Debug, Default)]
+struct Found {
+    counts: GeminiParseCounts,
+    calls: Vec<GeminiCall>,
+    dropped: Vec<DroppedUsage>,
 }
 
 /// Whether `path` is a chat recording: a `.json` or `.jsonl` file named
@@ -335,6 +360,7 @@ pub fn recording_session(path: &Path) -> Option<String> {
 pub struct GeminiDocumentParse {
     /// Every call in the document, in document order.
     pub calls: Vec<GeminiCall>,
+    pub dropped: Vec<DroppedUsage>,
     /// SHA-256 of the bytes parsed, for telling a later rewrite apart.
     pub sha256: [u8; 32],
     /// Bytes read and hashed: the whole document.
@@ -408,21 +434,25 @@ fn parse_document(document: &GeminiDocument) -> GeminiDocumentParse {
         session_id: session.session_id.filter(|id| !id.is_empty()),
         ..GeminiParseState::default()
     };
-    for message in session.messages.iter().flatten() {
-        state.observe(message, &mut parse.counts, &mut parse.calls);
+    let mut found = Found::default();
+    for (index, message) in session.messages.iter().flatten().enumerate() {
+        state.observe(message, || format!("messages[{index}]"), &mut found);
     }
+    parse.counts.add(&found.counts);
+    parse.calls = found.calls;
+    parse.dropped = found.dropped;
     parse
 }
 
 fn parse_jsonl_line(
     payload: &[u8],
+    offset: u64,
     buffer: &mut Vec<u8>,
     state: &mut GeminiParseState,
-    counts: &mut GeminiParseCounts,
-    calls: &mut Vec<GeminiCall>,
+    found: &mut Found,
 ) {
     let Ok(text) = std::str::from_utf8(payload) else {
-        counts.skipped_lines += 1;
+        found.counts.skipped_lines += 1;
         return;
     };
     let trimmed = text.trim();
@@ -430,20 +460,22 @@ fn parse_jsonl_line(
         return;
     }
     let Some(value) = parse_json_line::<serde_json::Value>(trimmed, buffer) else {
-        counts.skipped_lines += 1;
+        found.counts.skipped_lines += 1;
         return;
     };
     if let Some(update) = value.get("$set") {
         // An update of the conversation's fields. A replaced message list
         // is read like appended messages: copies of messages already read
         // are repeats.
-        for message in update
+        for (index, message) in update
             .get("messages")
             .and_then(|messages| messages.as_array())
             .into_iter()
             .flatten()
+            .enumerate()
         {
-            state.observe(message, counts, calls);
+            let place = || format!("byte:{offset}:messages[{index}]");
+            state.observe(message, place, found);
         }
         return;
     }
@@ -454,7 +486,7 @@ fn parse_jsonl_line(
             return;
         }
     }
-    state.observe(&value, counts, calls);
+    state.observe(&value, || format!("byte:{offset}"), found);
 }
 
 /// Where a previous [`parse_gemini_jsonl_resumable`] stopped.
@@ -475,6 +507,7 @@ pub struct GeminiResumableParse {
     pub io_error: Option<String>,
     /// Calls read by this call, in file order.
     pub calls: Vec<GeminiCall>,
+    pub dropped: Vec<DroppedUsage>,
     /// True when the previous point's prefix verified and parsing started at
     /// its offset; false for a full read from the start.
     pub resumed: bool,
@@ -518,8 +551,7 @@ pub fn try_parse_gemini_jsonl_resumable(
     stop: &std::sync::atomic::AtomicBool,
     part: PartLimit,
 ) -> std::io::Result<GeminiResumableParse> {
-    let mut counts = GeminiParseCounts::default();
-    let mut calls = Vec::new();
+    let mut found = Found::default();
     let mut buffer = Vec::with_capacity(4096);
     let collected = std::cell::Cell::new(0);
     let read = read_appended_lines(
@@ -527,23 +559,24 @@ pub fn try_parse_gemini_jsonl_resumable(
         previous.map(|point| point.0),
         ReadOptions::live(check, stop, part, &collected),
         GeminiParseState::default,
-        |state, _, payload, _| {
-            counts.lines += 1;
+        |state, offset, payload, _| {
+            found.counts.lines += 1;
             if let Some(payload) = payload {
-                parse_jsonl_line(payload, &mut buffer, state, &mut counts, &mut calls);
+                parse_jsonl_line(payload, offset, &mut buffer, state, &mut found);
             } else {
-                counts.skipped_lines += 1;
+                found.counts.skipped_lines += 1;
             }
-            collected.set(calls.len());
+            collected.set(found.calls.len() + found.dropped.len());
         },
     )?;
     Ok(GeminiResumableParse {
         io_error: None,
-        calls,
+        calls: found.calls,
+        dropped: found.dropped,
         resumed: read.resumed,
         resume: Some(GeminiResumePoint(read.cursor.with_state(read.state))),
         hashed_bytes: read.hashed_bytes,
-        counts,
+        counts: found.counts,
         more: read.more,
     })
 }
@@ -755,6 +788,43 @@ mod tests {
         let parse = parse_gemini_json_document(&path).unwrap();
         assert_eq!(parse.calls.len(), 1);
         assert_eq!(parse.counts.conflicting_messages, 1);
+    }
+
+    #[test]
+    fn usage_that_is_no_call_is_evidence_with_its_place() {
+        let changed = r#"message:"m":changed copy"#;
+        let first = message("m", &tokens([10, 3, 0, 0, 0]));
+        let other = message("m", &tokens([11, 3, 0, 0, 0]));
+        let unnamed = first.replace(r#""id":"m","#, "");
+        let messages = [first.clone(), other.clone(), other, unnamed];
+        let places = |dropped: &[DroppedUsage]| {
+            dropped
+                .iter()
+                .map(|usage| usage.place.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let (_dir, path) = file_with("session-a.json", &document(&messages));
+        let parse = parse_gemini_json_document(&path).unwrap();
+        // The document starts with the person's own message.
+        assert_eq!(places(&parse.dropped), [changed, changed, "messages[4]"]);
+
+        let header = format!(r#"{{"sessionId":"{SESSION}"}}"#) + "\n";
+        let text = header + &messages.join("\n") + "\n";
+        let unnamed_at = text.rfind(&messages[3]).unwrap();
+        let update = format!(r#"{{"$set":{{"messages":[{first},{}]}}}}"#, messages[3]);
+        let update_at = text.len();
+        let (_dir, path) = file_with("session-b.jsonl", &(text + &update + "\n"));
+        let parse = parse_gemini_jsonl_resumable(&path, None, PrefixCheck::Window);
+        assert_eq!(
+            places(&parse.dropped),
+            [
+                changed.to_owned(),
+                changed.to_owned(),
+                format!("byte:{unnamed_at}"),
+                format!("byte:{update_at}:messages[1]"),
+            ]
+        );
     }
 
     #[test]

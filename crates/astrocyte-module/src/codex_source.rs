@@ -1781,6 +1781,22 @@ mod tests {
     }
 
     #[test]
+    fn usage_that_codex_reports_in_a_new_form_is_evidence_whichever_read_finds_it() {
+        let temp = TempDir::new().unwrap();
+        let history = parent_rollout();
+        let path = write_file(temp.path(), "sessions/a.jsonl", &history);
+        let line = history.lines().count() + 1;
+        let lower = [1, 0, 0, 1, 0];
+        let one_figure = token_count(91, lower, lower).replace("last_token_usage", "last_usage");
+        crate::refresher::harness_drain::assert_dropped_usage_is_kept(
+            &|| Box::new(CodexSource::at(temp.path())),
+            &path,
+            &(token_count(90, lower, lower) + &one_figure),
+            &[format!("line:{line}"), format!("line:{}", line + 1)],
+        );
+    }
+
+    #[test]
     fn history_scaling_codex_fast_cycles_share_untouched_file_points() {
         let temp = TempDir::new().unwrap();
         let contents = |id: &str| {
