@@ -484,7 +484,9 @@ fn budget_fleet_record_keeps_configured_scopes_and_nonzero_default_alfonsos() {
             {"scope":"overall", "day":amounts(0, 2, 0), "month":amounts(0, 2, 0)},
             {"scope":"alfonso", "id":"example-agent", "day":amounts(0, 2, 0), "month":amounts(0, 2, 0)},
             {"scope":"alfonso", "id":"example-override"}, {"scope":"project", "id":"configured"},
+            {"scope":"project", "id":"example-project", "day":amounts(0, 2, 0), "month":amounts(0, 2, 0)},
             {"scope":"sign_in", "id":"configured"},
+            {"scope":"sign_in", "id":"example-sign-in", "day":amounts(0, 2, 0), "month":amounts(0, 2, 0)},
         ])
     );
     let peer = test_state();
@@ -496,6 +498,104 @@ fn budget_fleet_record_keeps_configured_scopes_and_nonzero_default_alfonsos() {
         status(&state, NOW)["project"]["example-project"]["day"]["held_nanos"],
         2 * DOLLAR
     );
+}
+
+/// The laptop has a limit for a project and the desktop has none, or doesn't have it
+/// yet. What the desktop spends on the project still counts on the laptop.
+#[test]
+fn budget_fleet_limit_set_on_one_computer_counts_what_another_spent_on_it() {
+    for scope in ["alfonso", "project", "sign_in"] {
+        let id = match scope {
+            "alfonso" => "example-agent",
+            "project" => "example-project",
+            _ => "example-sign-in",
+        };
+        let desktop = test_state();
+        desktop.identify_budget_computer(Some(MachineId::parse(PEER).unwrap()));
+        limits(&desktop, json!({"overall":{"day_usd":1000}}));
+        desktop.reconcile_budget_at(NOW, zone("UTC"));
+        hold(&verdict(&desktop, scoped_request("desktop", 15), NOW));
+        let bytes = desktop.fleet_totals_record(NOW, None).unwrap().unwrap();
+
+        let laptop = tracked_state();
+        limits(&laptop, json!({(scope):{(id):{"month_usd":20}}}));
+        hold(&verdict(&laptop, scoped_request("laptop", 4), NOW));
+        assert!(laptop
+            .receive_fleet_totals(&MachineId::parse(PEER).unwrap(), &bytes, NOW)
+            .unwrap());
+        let refused = verdict(&laptop, scoped_request("over", 2), NOW);
+        assert_eq!(refused["decision"], "refuse", "{scope}: {refused}");
+        assert_eq!(refused["limit"]["spent_nanos"], 19 * DOLLAR, "{scope}");
+        assert_eq!(
+            status(&laptop, NOW)[scope][id]["month"]["by_computer"][PEER],
+            amounts(0, 15, 0),
+            "{scope}"
+        );
+    }
+}
+
+/// A record takes 64 KiB. This computer stays synced when not everything fits, and
+/// what it leaves out is what matters least to a limit.
+#[test]
+fn budget_fleet_full_record_leaves_out_the_smallest_scopes_without_a_limit() {
+    use astrocyte_core::budget_totals::PricedSpend;
+
+    let state = tracked_state();
+    limits(
+        &state,
+        json!({"overall":{"day_usd":10}, "when_unreachable":"stop",
+            "project":{"limited":{"month_usd":10}}}),
+    );
+    let project = |number: i128| format!("project-{number:04}-{}", "x".repeat(40));
+    {
+        let mut published = state.0.budget.published.write().unwrap();
+        let totals = Arc::make_mut(published.totals.as_mut().unwrap());
+        // The order of the names is the reverse of the order of the amounts.
+        for number in 0..1000 {
+            let spend = PricedSpend {
+                day_nanos: 0,
+                month_nanos: i128::from(DOLLAR) * (1000 - number),
+            };
+            totals.scopes.insert(Scope::Project(project(number)), spend);
+        }
+        let little = PricedSpend {
+            day_nanos: 0,
+            month_nanos: 1,
+        };
+        totals
+            .scopes
+            .insert(Scope::Project("limited".into()), little);
+    }
+
+    let (_listening, problems) = crate::test_support::listen_to_problems();
+    let bytes = state.fleet_totals_record(NOW, None).unwrap().unwrap();
+    assert!(bytes.len() < 64 * 1024);
+    assert!(bytes.len() > 62 * 1024, "{} bytes", bytes.len());
+    let record: Value = serde_json::from_slice(&bytes).unwrap();
+    let sent: Vec<_> = record["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["scope"] == "project")
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    let largest = sent.len() - 1;
+    let mut expected = vec!["limited".to_owned()];
+    expected.extend((0..i128::try_from(largest).unwrap()).map(project));
+    assert_eq!(sent, expected);
+
+    // A record is made every second, and the log says it once.
+    state.fleet_totals_record(NOW + 1, None).unwrap().unwrap();
+    let logged = std::mem::take(&mut *problems.lock().unwrap());
+    let left_out = format!("left_out: {}", 1000 - largest);
+    assert!(
+        matches!(&logged[..], [line] if line.contains("leave out") && line.contains(&left_out)),
+        "{left_out}: {logged:?}"
+    );
+
+    state.note_fleet_totals_published(NOW, NOW, None);
+    state.note_fleet_totals_read(NOW);
+    hold(&verdict(&state, request("still-synced", 1), NOW));
 }
 
 /// Adds a member that this version doesn't know to every object in `value`.

@@ -58,6 +58,8 @@ fn samples(include_peer: bool) -> BTreeMap<&'static str, Value> {
             .fleet_totals_record(NOW, Some("Workshop Desk".into()))
             .unwrap()
             .unwrap();
+        // The peer of these samples is on an older version.
+        let record = super::super::verdict::fleet::vectors::without_unlimited_scopes(record);
         receive(&state, &serde_json::from_slice(&record).unwrap(), NOW);
     }
     placement(&state, "example-placement", WORKSPACE, NOW);

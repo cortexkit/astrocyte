@@ -45,6 +45,7 @@ pub(super) struct FleetTotals {
     read_at_ms: Option<i64>,
     oversize: bool,
     reported_missing_id: bool,
+    reported_left_out: bool,
 }
 
 struct Received {
@@ -746,17 +747,36 @@ impl SharedState {
             reservations: &reservations,
             periods: totals.periods,
         };
-        Record::build(computer, name, now, zone, &settings, &local, media)
-            .map(|mut record| {
-                record.allowance_usage = usage;
-                record.replaces = replaces;
-                record
-            })
-            .map(Some)
-            .map_err(|error| match error {
-                EncodeError::Invalid(reason) => reason,
-                EncodeError::Oversize => unreachable!("size is checked when encoding"),
-            })
+        let build = || {
+            let mut record = Record::build(computer, name, now, zone, &settings, &local, media)?;
+            record.allowance_usage = usage;
+            record.replaces = replaces;
+            let left_out = record.add_unlimited_scopes(&local)?;
+            Ok((record, left_out))
+        };
+        let (record, left_out) = build().map_err(|error| match error {
+            EncodeError::Invalid(reason) => reason,
+            EncodeError::Oversize => unreachable!("size is checked when encoding"),
+        })?;
+        if left_out > 0 {
+            self.report_left_out_scopes(left_out);
+        }
+        Ok(Some(record))
+    }
+
+    fn report_left_out_scopes(&self, left_out: usize) {
+        let mut published = self
+            .0
+            .budget
+            .published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !std::mem::replace(&mut published.fleet.reported_left_out, true) {
+            tracing::warn!(
+                left_out,
+                "Spend totals for other computers leave out the smallest scopes without a limit"
+            );
+        }
     }
 
     fn encode_fleet_totals(&self, record: &Record) -> Result<Option<Vec<u8>>, String> {

@@ -28,7 +28,27 @@ pub(super) fn take_differs(status: &mut Value) -> Vec<Option<Value>> {
         .collect()
 }
 
+/// The scenario of [`zone_samples`] as it is pinned up to `budget-fleet-v1.3` and
+/// `budget-media-v1.7`, from Trackers of that time.
 pub(in crate::state::budget::tests) fn shared_zone_samples() -> (Value, Value, Vec<u8>) {
+    use super::super::verdict::fleet::vectors::{without_settings, without_unlimited_scopes};
+
+    let (mut shared, mut mismatch, own_record) = zone_samples(without_unlimited_scopes);
+    let zones = json!([{"what":"time_zone", "here":"Europe/Madrid", "there":"America/New_York"}]);
+    assert_eq!(take_differs(&mut shared), [None, Some(json!([]))]);
+    assert_eq!(
+        take_differs(&mut mismatch),
+        [None, Some(json!([])), Some(zones)]
+    );
+    (shared, mismatch, without_settings(own_record))
+}
+
+/// Two computers in one time zone and a third in another: the status with two of
+/// them, the status with all three, and the first one's record. `sent` turns the
+/// record that a computer makes into the one that the others read.
+pub(in crate::state::budget::tests) fn zone_samples(
+    sent: fn(Vec<u8>) -> Vec<u8>,
+) -> (Value, Value, Vec<u8>) {
     let make = |id, zone, name: &str, spend| {
         let state = computer(id);
         settings(
@@ -45,7 +65,7 @@ pub(in crate::state::budget::tests) fn shared_zone_samples() -> (Value, Value, V
             .fleet_totals_record(NOW, Some(name.into()))
             .unwrap()
             .unwrap();
-        (state, record)
+        (state, sent(record))
     };
     let (own, own_record) = make(OWN, "Europe/Madrid", "Studio Desk", 2);
     let (_, peer) = make(PEER, "Europe/Madrid", "Workshop Desk", 3);
@@ -54,9 +74,9 @@ pub(in crate::state::budget::tests) fn shared_zone_samples() -> (Value, Value, V
     own.note_fleet_totals_published(NOW, NOW, Some("Studio Desk".into()));
     receive(&own, &serde_json::from_slice(&peer).unwrap(), NOW);
     own.note_fleet_totals_read(NOW);
-    let mut shared = status(&own, NOW);
+    let shared = status(&own, NOW);
     receive(&own, &serde_json::from_slice(&other).unwrap(), NOW + 1);
-    let mut mismatch = status(&own, NOW + 1);
+    let mismatch = status(&own, NOW + 1);
     let computers = mismatch["computers"].as_array().unwrap();
     assert_eq!(computers.len(), 3);
     assert_eq!(computers[2]["time_zone"], "America/New_York");
@@ -69,13 +89,6 @@ pub(in crate::state::budget::tests) fn shared_zone_samples() -> (Value, Value, V
     assert!(mismatch["overall"]["day"]["by_computer"]
         .get(OTHER)
         .is_none());
-    let zones = json!([{"what":"time_zone", "here":"Europe/Madrid", "there":"America/New_York"}]);
-    assert_eq!(take_differs(&mut shared), [None, Some(json!([]))]);
-    assert_eq!(
-        take_differs(&mut mismatch),
-        [None, Some(json!([])), Some(zones)]
-    );
-    let own_record = super::super::verdict::fleet::vectors::without_settings(own_record);
     (shared, mismatch, own_record)
 }
 

@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use astrocyte_core::{allowance, budget_totals::Scope};
@@ -12,6 +13,8 @@ use crate::state::budget::{BudgetPeriods, BudgetTimezone};
 
 const VERSION: u8 = 1;
 const SIZE_LIMIT: usize = 64 * 1024;
+/// Room kept for the computer's name, which is only known when the record is sent.
+const NAME_ROOM: usize = 1024;
 
 /// One computer's spend totals on the hub. A person's computers are updated at
 /// different times, so a record can come from a newer Spending Tracker. Members
@@ -187,19 +190,26 @@ mod scope_rows {
         Newer,
     }
 
+    fn row<'a>((scope, amounts): (&'a Scope, &'a PeriodSpend)) -> Row<'a> {
+        let (scope, id) = match scope {
+            Scope::Overall => (ScopeName::Overall, None),
+            Scope::Alfonso(id) => (ScopeName::Alfonso, Some(id.as_str())),
+            Scope::Project(id) => (ScopeName::Project, Some(id.as_str())),
+            Scope::SignIn(id) => (ScopeName::SignIn, Some(id.as_str())),
+        };
+        Row { scope, id, amounts }
+    }
+
     pub(super) fn serialize<S: Serializer>(
         scopes: &BTreeMap<Scope, PeriodSpend>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(scopes.iter().map(|(scope, amounts)| {
-            let (scope, id) = match scope {
-                Scope::Overall => (ScopeName::Overall, None),
-                Scope::Alfonso(id) => (ScopeName::Alfonso, Some(id.as_str())),
-                Scope::Project(id) => (ScopeName::Project, Some(id.as_str())),
-                Scope::SignIn(id) => (ScopeName::SignIn, Some(id.as_str())),
-            };
-            Row { scope, id, amounts }
-        }))
+        serializer.collect_seq(scopes.iter().map(row))
+    }
+
+    /// What one more scope adds to the encoded record, with its comma.
+    pub(super) fn added_size(scope: &Scope, amounts: &PeriodSpend) -> Result<usize, EncodeError> {
+        super::encoded(&row((scope, amounts))).map(|bytes| bytes.len() + 1)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
@@ -243,7 +253,19 @@ pub(super) enum EncodeError {
     Invalid(String),
 }
 
+fn encoded(value: &impl Serialize) -> Result<Vec<u8>, EncodeError> {
+    serde_json::to_vec(value).map_err(|error| EncodeError::Invalid(error.to_string()))
+}
+
+fn record_spend(spend: &LocalSpend<'_>, scope: Scope) -> Result<(Scope, PeriodSpend), EncodeError> {
+    let day = spend.day(&scope).as_record_spend()?;
+    let month = spend.month(&scope).as_record_spend()?;
+    Ok((scope, PeriodSpend { day, month }))
+}
+
 impl Record {
+    /// The record without the scopes that have spend but no limit here, which
+    /// [`Self::add_unlimited_scopes`] adds.
     pub(super) fn build(
         computer: MachineId,
         name: Option<String>,
@@ -268,12 +290,8 @@ impl Record {
         }
         let scopes = scopes
             .into_iter()
-            .map(|scope| {
-                let day = spend.day(&scope).as_record_spend()?;
-                let month = spend.month(&scope).as_record_spend()?;
-                Ok((scope, PeriodSpend { day, month }))
-            })
-            .collect::<Result<_, EncodeError>>()?;
+            .map(|scope| record_spend(spend, scope))
+            .collect::<Result<_, _>>()?;
         let record = Self {
             v: VERSION,
             computer,
@@ -295,6 +313,40 @@ impl Record {
         Ok(record)
     }
 
+    /// Add every other scope with spend this month: another computer can have a limit
+    /// for it that this one doesn't have. If they don't all fit, the ones with the
+    /// least spend stay out. Returns how many did. A record that is too large without
+    /// them is left as it is, and encoding refuses it.
+    pub(super) fn add_unlimited_scopes(
+        &mut self,
+        spend: &LocalSpend<'_>,
+    ) -> Result<usize, EncodeError> {
+        let size = encoded(self)?.len();
+        if size >= SIZE_LIMIT {
+            return Ok(0);
+        }
+        let mut room = (SIZE_LIMIT - 1).saturating_sub(size + NAME_ROOM);
+        let mut others = spend
+            .scopes()
+            .filter(|scope| !self.scopes.contains_key(scope))
+            .filter(|scope| spend.month(scope) != super::WideSpend::default())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|scope| record_spend(spend, scope.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        others.sort_by_key(|(_, amounts)| Reverse(amounts.month.map(Spend::counted)));
+        let mut left = others.len();
+        for (scope, amounts) in others {
+            let Some(rest) = room.checked_sub(scope_rows::added_size(&scope, &amounts)?) else {
+                break;
+            };
+            room = rest;
+            left -= 1;
+            self.scopes.insert(scope, amounts);
+        }
+        Ok(left)
+    }
+
     pub(super) fn same_totals(&self, other: &Self) -> bool {
         self.v == other.v
             && self.computer == other.computer
@@ -310,8 +362,7 @@ impl Record {
     }
 
     pub(super) fn encode(&self) -> Result<Vec<u8>, EncodeError> {
-        let bytes =
-            serde_json::to_vec(self).map_err(|error| EncodeError::Invalid(error.to_string()))?;
+        let bytes = encoded(self)?;
         if bytes.len() >= SIZE_LIMIT {
             return Err(EncodeError::Oversize);
         }

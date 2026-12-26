@@ -11,7 +11,7 @@ const DOLLAR: u64 = 1_000_000_000;
 mod fleet;
 mod sign_in;
 mod vectors;
-pub(super) use fleet::shared_zone_samples;
+pub(super) use fleet::{shared_zone_samples, zone_samples};
 
 fn settings(state: &SharedState, limits: Value) {
     crate::managed_settings::apply(state, json!({"spend_limits": limits})).unwrap();

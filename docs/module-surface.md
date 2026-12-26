@@ -2069,6 +2069,14 @@ computers whose period started at the same moment as the local one. The names
 of the time zones aren't compared, because Madrid and Paris share their
 midnight and some zones have two names. A different limits
 fingerprint does not exclude spend; each computer enforces its own settings.
+Each computer publishes its spend for every scope that has a limit there, and for
+every other scope with priced, held or estimated spend this month, because another
+computer can have a limit for it. A record is smaller than 64 KiB. If the other
+scopes don't all fit, the ones with the least spend this month stay out. The
+computer stays synced and logs one warning with their number. Only a record that
+is too large without them isn't published. Tests:
+`budget_fleet_limit_set_on_one_computer_counts_what_another_spent_on_it`,
+`budget_fleet_full_record_leaves_out_the_smallest_scopes_without_a_limit`.
 The last known totals survive a restart and a hub change. Loading saved totals
 does not count as having synced with the hub.
 When a ledger moves, its record can include `replaces`, a list of up to eight
@@ -2541,7 +2549,8 @@ empty or null.
 Synthetic frame bodies for these operations and the pushed report are in
 `crates/astrocyte-module/test-vectors/budget-owner-v1.5/`. Current fleet status
 and verdict examples are in `crates/astrocyte-module/test-vectors/budget-fleet-v1.3/`,
-and those for `differs` in `budget-fleet-v1.4/`.
+and those for `differs` in `budget-fleet-v1.4/`. The scopes without a limit that
+other computers spent on are in `budget-fleet-v1.5/`.
 Media card and status examples are in `crates/astrocyte-module/test-vectors/budget-media-v1.7/`.
 Status examples with `unknown_payer` are in
 `crates/astrocyte-module/test-vectors/budget-unknown-payer-v1/`.

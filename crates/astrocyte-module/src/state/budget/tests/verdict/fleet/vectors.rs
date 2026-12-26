@@ -20,6 +20,15 @@ pub(in crate::state::budget::tests) fn without_settings(record: Vec<u8>) -> Vec<
     [&text[..start], &text[end..]].concat().into_bytes()
 }
 
+/// A totals record as an older Tracker sends it: with a project, a sign-in or a Fonso
+/// only if it has a limit there. In the scenarios that use this, none has.
+pub(in crate::state::budget::tests) fn without_unlimited_scopes(record: Vec<u8>) -> Vec<u8> {
+    let text = String::from_utf8(record).unwrap();
+    let start = text.find(",{\"scope\":").unwrap();
+    let end = text.find("],\"media\":").unwrap();
+    [&text[..start], &text[end..]].concat().into_bytes()
+}
+
 fn original_scenarios() -> Vec<(&'static str, Vec<u8>)> {
     let (state, _) = fixture();
     state.identify_budget_computer(Some(MachineId::parse(OWN).unwrap()));
@@ -197,4 +206,30 @@ fn budget_fleet_vectors_match_real_dispatch_and_sha256sums() {
     live.insert("status-zone-mismatch.reply.json", reply_bytes(mismatch));
     live.insert("totals-media-record.json", media_record);
     check_exact_set(&sample_dir("budget-fleet-v1.3"), &live);
+}
+
+/// The computers send the project and the Fonso without a limit, too.
+#[test]
+fn budget_fleet_scope_vectors_match_real_dispatch_and_sha256sums() {
+    let (shared, mismatch, record) =
+        super::super::super::media_rules::zone_samples(|record| record);
+    for reply in [&shared, &mismatch] {
+        for (scope, id) in [("alfonso", "example-agent"), ("project", "example-project")] {
+            assert_eq!(
+                reply[scope][id]["day"]["by_computer"][PEER],
+                amounts(0, 3, 0)
+            );
+        }
+    }
+    let live = BTreeMap::from([
+        ("status-shared-zone.reply.json", reply_bytes(shared)),
+        ("status-zone-mismatch.reply.json", reply_bytes(mismatch)),
+        ("totals-media-record.json", record),
+    ]);
+    let dir = sample_dir("budget-fleet-v1.5");
+    if let Some(output) = std::env::var_os("ASTROCYTE_WRITE_FLEET_VECTORS") {
+        write_exact_set(&dir, Path::new(&output), &live);
+    } else {
+        check_exact_set(&dir, &live);
+    }
 }
