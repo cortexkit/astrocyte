@@ -1035,10 +1035,12 @@ Rules that affect what is recorded:
   cursor between two reads, for example while Spending Tracker is stopped, isn't
   noticed: the facts it added up to the cursor are never read, and the log doesn't
   say so. A position can name another fact than before. An unreadable fact at a position that is already
-  taken in `set_aside_record` gets a row under its position and fact ID. Tests:
+  taken in `set_aside_record` gets a row under its position and fact ID. The reason
+  always names the fact, so it tells two facts at one position apart. Tests:
   `a_restored_older_copy_of_the_same_store_is_read_from_its_first_fact`,
   `a_quick_read_sees_an_older_copy_before_it_grows_past_the_cursor`,
   `an_unreadable_fact_at_a_position_used_before_is_not_lost`,
+  `two_facts_at_one_position_with_one_reason_are_told_apart`,
   `a_position_that_names_another_fact_after_a_restore_records_it_once`.
 
 ## 4. Token roles

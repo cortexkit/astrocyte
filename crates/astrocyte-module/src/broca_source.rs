@@ -547,6 +547,15 @@ pub(crate) fn locator(path: &Path, lineage: &str, export_seq: i64) -> String {
 /// Comes between a fact's position and its ID in the longer form of a locator.
 const FACT_ID_MARK: &str = ":fact:";
 
+/// A reason that names its fact, so that two facts at one position never share one.
+fn naming(fact_id: &str, reason: String) -> String {
+    if reason.contains(fact_id) {
+        reason
+    } else {
+        format!("fact {fact_id}: {reason}")
+    }
+}
+
 /// Shorten the locators of unreadable facts to their positions, unless a position
 /// already names another fact. That happens after an older copy of the store was
 /// put back. The other fact's row would swallow this one: health would not count
@@ -570,9 +579,10 @@ pub(crate) fn name_unreadable_facts_in_tx(
         let reason: Option<String> = earlier
             .query_row([BROCA_SOURCE_KEY, position], |row| row.get(0))
             .optional()?;
-        // A reason names its fact, except when a column has the wrong type.
-        let names_another =
-            reason.is_some_and(|reason| reason != record.reason && !reason.contains(fact_id));
+        // An earlier version could store the same reason without the fact's ID.
+        let names_another = reason.is_some_and(|reason| {
+            !reason.contains(fact_id) && naming(fact_id, reason) != record.reason
+        });
         if !names_another {
             record.locator = position.to_owned();
         }
@@ -599,11 +609,12 @@ fn page_from_snapshot(snapshot: Snapshot, path: &Path) -> Result<ExportPage, Pul
         let fact_id = row.fact_id.clone().ok();
         match row.decode() {
             Ok(fact) => broca_facts.push((export_seq, fact)),
-            Err(reason) => {
+            Err(mut reason) => {
                 let mut locator = locator(path, &snapshot.lineage, export_seq);
                 if let Some(fact_id) = fact_id {
                     locator += FACT_ID_MARK;
                     locator += &fact_id;
+                    reason = naming(&fact_id, reason);
                 }
                 set_aside.push(crate::refresher::SetAsideRecord {
                     locator,
@@ -1191,6 +1202,68 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(source(&path).reread_page(&state, 300).unwrap(), 1);
         assert_eq!(count(&state, "usage_event"), 1);
+    }
+
+    /// The decoder's own reason is the same for both facts. A row that an earlier
+    /// version wrote without the ID still stands for the fact when it is read again.
+    #[test]
+    fn two_facts_at_one_position_with_one_reason_are_told_apart() {
+        let unreadable = |fact_id: &str| {
+            let attempt = include_str!("../test-vectors/broca-fact-owners-v1/agent-attempt.json");
+            let mut attempt: Value = serde_json::from_str(attempt).unwrap();
+            attempt["fact_id"] = fact_id.into();
+            attempt["usage_by_model"] = serde_json::json!([]);
+            attempt.to_string()
+        };
+        const REASON: &str = "empty usage_by_model";
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("run-index.db");
+        let position = locator(&path, "instance-a:1", 1);
+        create_store(&path, "instance-a", 1);
+        add_segment(&path, 1, "one", &unreadable("one"));
+        add_fact(&path, 2, "f2");
+        let state = test_state();
+        drain_once(&state, &source(&path), BROCA_SOURCE_KEY, PAGE_LIMIT, 100).unwrap();
+        let one = (position.clone(), format!("fact one: {REASON}"));
+        assert_eq!(set_aside_rows(&state), [one.clone()]);
+
+        let earlier_version = test_state();
+        earlier_version
+            .ordered_write(|tx| {
+                let record = crate::refresher::SetAsideRecord {
+                    locator: position.clone(),
+                    reason: REASON.into(),
+                    spending_missing: true,
+                };
+                crate::refresher::harness_drain::record_set_aside_in_tx(
+                    tx,
+                    BROCA_SOURCE_KEY,
+                    &[record],
+                    1,
+                )?;
+                Ok(((), true))
+            })
+            .unwrap();
+        let reader = source(&path);
+        drain_once(&earlier_version, &reader, BROCA_SOURCE_KEY, PAGE_LIMIT, 100).unwrap();
+        assert_eq!(
+            set_aside_rows(&earlier_version),
+            [(position.clone(), REASON.to_string())]
+        );
+        let counted = earlier_version.set_aside_watch().counted(BROCA_SOURCE_KEY);
+        assert_eq!(counted, (0, 1));
+
+        // An older copy is put back and writes another unreadable fact.
+        std::fs::remove_file(&path).unwrap();
+        create_store(&path, "instance-a", 1);
+        add_segment(&path, 1, "two", &unreadable("two"));
+        drain_once(&state, &source(&path), BROCA_SOURCE_KEY, PAGE_LIMIT, 200).unwrap();
+        let two = (
+            format!("{position}:fact:two"),
+            format!("fact two: {REASON}"),
+        );
+        assert_eq!(set_aside_rows(&state), [one, two]);
+        assert_eq!(state.set_aside_watch().counted(BROCA_SOURCE_KEY), (2, 1));
     }
 
     /// A fact found under the position of a lost one is recorded once, whichever
