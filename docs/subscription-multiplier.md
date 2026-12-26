@@ -449,27 +449,19 @@ Legacy observations without those inputs report null stability diagnostics.
 
 For pools that can be measured, every tracked source must have
 `last_success_ms` at or after the interval end and no backlog that could affect
-the interval. A known backlog always counts. During an OpenCode 2 maintenance
-sweep, an interval is covered only if it ended by the start of the last
-completed sweep and the reader can account for newer rows with the sweep or
-the rowid tail that reads appends. The tail cannot move the cutoff past that
-start because it cannot rule out changes to older rows. Once a tail has read
-through the largest rowid without skipping any rowids after the last completed
-sweep's verified mark, and has rechecked rows that were in flight or changed
-during the sweep, it can publish that sweep's start. If any calls are still
-open, it limits the cutoff to one millisecond before the earliest open call's
-creation time, or withholds it if an open call has no valid creation time.
+the interval. A known backlog always counts. An OpenCode store covers everything up
+to the start of a read that ended at its newest row. If calls are still in flight, it
+covers the time up to one millisecond before the earliest of them began, or nothing
+if one of them has no valid creation time.
 OpenCode preserves the payload's `time.created` when completing an assistant
 call, and Astrocyte uses that time for its usage, so an open call that started
 after the interval does not hold the day. An in-day open call can still hold
-it. A tail that skips rowids between itself and the verified mark cannot
-publish coverage, and an unfinished sweep does not advance it. A first read
-of a store, and a replay after one of its saved rowid anchors moved, do not
-inherit the cutoff of a sweep before them.
+it. A read that stops before the newest row covers nothing, and neither does a call
+that waits for its payer record.
 For declared stores, this backlog is tracked separately from the settlement
-watermark. The next sweep picks up in-place changes made to old rows between
-sweeps, but automatic repair does not revisit a day recorded without a source
-backlog.
+watermark. If the [second look](harness-readers.md#reading-an-opencode-store-once)
+finds a call later, automatic repair does not revisit a day that was recorded
+without a source backlog.
 Without a recorded coverage cutoff, unknown backlog still counts. While a source
 is stale or still draining, the
 daily stage retries until two hours after the later of the interval end and

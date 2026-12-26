@@ -211,131 +211,110 @@ A full tick reads one page per SQLite store. A new store with a million calls
 needs hundreds of pages, so while a source knows of history it has not read once
 (`HarnessSource::has_unread_history`), the loop also drains it between ticks, one
 page at a time, through the same drain path as a tick (`refresher/first_read.rs`).
-An OpenCode 2 full pass continues in the same way until it ends.
 After each piece it rests at least as long as the piece took, so reading uses at
 most half of one core, and the fast lane and quota events keep their turn. Sources
 with unread history take turns. A source whose drain failed waits for the next
 full tick. When nothing is unread, the loop only checks flags in memory. A piece is meant
-to last two seconds at most: OpenCode 1 reads 2,000 rows per page instead of
-10,000 while history is unread, and BROCA 2,000 facts per piece. The fast lane,
+to last two seconds at most: an OpenCode page ends after 2,000 rows, 32 MiB of
+message data or 500 ms, and BROCA pulls 2,000 facts per piece. The fast lane,
 described below, doesn't pull from BROCA while facts are unread: both read on from
 one cursor, so it would only take the rest between two pieces. Otherwise it pulls
 at most 2,000 facts. Test:
 `the_fast_lane_leaves_a_producers_backlog_to_the_catch_up`. Pricing takes
 turns with the sources while its last pass ended at a limit, one second at a time.
 
-OpenCode 1's `message` table has no index on its update times, so an ordinary page
-walks the table to find its rows. One walk finds everything the page needs: the
-oldest message, the newest update, the page's end and its rows. Only a cursor of
-another store, or a creation time that is no whole number, takes a second one. A
-full pass that needs several pages walks the table only at its start and end. Its
-first page lists the update time and rowid of every row still to
-come, 16 bytes each, and the next pages look their rows up by rowid
-(`opencode_row_list.rs`). The list stays in memory until the pass ends. A page from
-it covers the same rows as an ordinary page from the same durable cursor, so
-restarts, held cursors and equal update times work the same way.
+### Reading an OpenCode store once
 
-A listed row that was deleted or changed since is skipped. OpenCode stores the
-current time with every change, so an ordinary page reads the changed row after the
-list. Three things could break that rule:
+OpenCode 1 keeps its messages in the table `message`, OpenCode 2 in
+`session_message`. Both are read by the same code: `opencode_rows.rs` reads,
+`refresher/opencode_follow.rs` decides what is due and records it. The generations
+differ only in which rows hold a call and in how a row becomes one.
 
-- A writer can commit a time from before it waited for its write lock. The list
-  therefore leaves out rows updated within the last minute.
-- A `VACUUM` or a rebuilt table can give rows other rowids. Both change SQLite's
-  schema version, which drops the list.
-- A copied-in session can carry old times. New rows inside the listed range drop
-  the list.
+OpenCode writes a message once and changes it in place afterwards, which keeps its
+row number (SQLite's rowid). New rows get higher numbers. So a store is read
+forward by row number, and every row is read once. The reader saves how far it came
+in `opencode_position` (see the [data model](data-model.md)), in the transaction
+that records the calls of a page. The first read begins at row 0, a start goes on
+from the saved position, and nothing makes the reader go through an old store again
+just because time has passed.
 
-The list is also dropped if the first message changed, if the file was replaced or
-shrank, or if a listed row has a new update time that still lies inside the listed
-range. The next page is then an ordinary one, which makes a new list. Only an ordinary page can end the pass, and only ordinary pages
-collect rows without a usable update time. One gap remains, as in every reader
-with an update-time cursor: if the clock is set back during the pass, a change to
-a row that was already read can go unseen until the row changes again.
-Tests:
-`the_first_page_walks_the_table_once`,
-`a_walked_page_equals_one_from_separate_queries`,
-`a_page_in_the_middle_costs_the_same_in_a_table_of_any_size`,
-`a_store_the_list_no_longer_describes_is_read_from_the_table`,
-`v1_oracle_list_and_table_scans_record_the_same_calls`.
+One read does this, all from one snapshot of the store:
 
-For OpenCode 1, routine re-reads do not count as unread: once a pass has reached
-the newest row in this process, later full passes run one page per tick. Every
-unfinished OpenCode 2 pass (a sweep) is drained between ticks, also one that only
-repeats known history. Its pages are short, so a large store needs hundreds, and
-at one page per tick a pass would take hours. While calls are in flight, the
-subscription multiplier completes a UTC day only once a pass that started after
-midnight has ended, and it waits two hours at most.
-Tests: `an_unfinished_sweep_and_a_tail_that_is_behind_read_on_between_ticks`,
-`a_restart_in_the_middle_of_a_first_read_finishes_the_history_once`.
+1. **Is it the same store?** The position holds *anchors*: the row numbers and
+   message IDs of the last 16 rows read, and about 20 older ones at growing
+   distances. If the newest anchor's message is still in its place, reading goes on
+   from the position. If the message is gone, the newest rows were deleted, and
+   SQLite may have given their numbers to new rows. The next older anchor is tried,
+   and everything after the first one that fits is read again. If an anchor's
+   message has another row number, the table was renumbered, and if no anchor fits,
+   it is another store. Both are read from the first row. The file itself says
+   nothing here: a store that was copied to another disk goes on, and an older
+   backup is read from where it ends. A full tick looks at all anchors, the fast lane
+   stops at the first that fits.
+2. **New rows**, in pages. The message data is read only for rows that hold a call.
+   A call that isn't final yet is kept as *open*, with its message ID.
+3. **Open calls** are looked up by message ID. In their first hour every read does
+   it, until they are a day old every full tick, and then one full tick an hour until
+   they are seven days old. After that they are dropped. At most 4,096 are kept; if
+   there are more, the oldest go first.
+4. **The second look.** Once a day the rows are read again that the last look has
+   not covered, so every row gets one second look, one to two days after the first.
+   It finds a row that became a call only after it was read. If a call was recorded
+   by this look alone, a warning in the log gives their number and the first message
+   ID, because it can also mean that the reader has a fault. After a first read the
+   look covers its last 2,000 rows, which can have changed while it ran.
 
-Both OpenCode readers decide with one rule when the next full pass is due
-(`refresher/full_pass_schedule.rs`). Without an index on the update times, a pass
-walks the whole message table: gigabytes on a store that has been used for months.
-The tails record new and completed calls without it, so the pass is a safety net,
-and its interval follows its cost. The reader adds up the time that a pass spent
-reading, without the rests between its pages. The next one is due after 200 times
-that, and after at least an hour. A pass that reads for 18 seconds or less stays
-hourly; one that reads for three minutes runs again after ten hours. A pass is
-also due when the UTC day has changed since the last one began, so no store waits
-longer than a day and the multiplier's day still completes. The interval is kept
-in memory only, so a pass is due at every start.
+A recorded call is final. When its row is read again, nothing is written.
 
-A start doesn't read a store that nobody has written to since the last complete pass
-(`refresher/store_picture.rs`). When a pass over the user's own store begins, the
-reader notes the identity, size and modification time of the database file and of
-its write-ahead log. If the pass ends with nothing left to read or in flight, the
-note is saved with its cursor. A start that finds the same files counts the pass as
-done without opening the store: the source gets a new success time, and OpenCode 2
-also a new multiplier cutoff. From then on the tails read as after any other pass.
-On Windows a store with a log is always read, since the time of a file that
-OpenCode still has open need not be current there.
-An ordinary pass runs if any of this is unknown or different, if a file changed less
-than two seconds before the read or carries a time in the future, if the source was
-left with work pending or another cursor, or if the clock was set back. OpenCode 1
-checks the same again each time a pass is due, until one has read the store in this
-process. Declared stores always get their pass, because their watermark depends on it.
-Tests: `a_start_does_not_read_a_store_that_nobody_wrote_to`,
-`a_start_reads_a_store_that_may_have_changed`,
-`a_pass_that_leaves_something_open_leaves_no_picture`,
-`a_picture_shows_the_log_unless_it_is_empty`,
-`a_picture_of_a_linked_store_shows_its_log`,
-`a_store_with_a_time_in_the_future_has_no_picture`.
+The position is saved with every page that records something, with each page of
+several, and otherwise after 2,000 rows or ten minutes, and at a graceful stop. After
+a crash a few rows are read again and come back as the calls that are recorded
+already. When a source is switched off, or its store is on a disk that isn't there,
+its health row is removed, but the position stays.
 
-A costly store still gets its pass after an hour while the last one left
-something that only the next one settles. In OpenCode 2 that is:
+When a new version reads something from old rows that it didn't read before, it
+raises `reader_version` in `opencode_position.rs`. Every store with that layout is
+then read once more. No other update does that.
 
-- calls in flight that were dropped to bound memory;
-- a shrink of the table that the tail could not verify;
-- a listed row that was gone from its rowid, or replaced there, when the pass came
-  to read it. A row whose update time moved forward changed in place, and the tail
-  looks it up by message ID instead;
-- a pass that ended without proving which rowids it covers, or a tail that starts
-  above them.
+What this can't see: a row that is changed after its second look, a call that ends
+after more than seven days, and a row that was deleted before it was read and then
+comes back, with a restored backup, among rows that were read.
 
-In OpenCode 1 it is the first pass after a tail started below the newest rows
-without knowing which older calls were in flight, and the day after open rows were
-dropped to bound memory.
+Tests: `a_store_is_read_once_and_a_start_goes_on_where_it_was`,
+`only_what_changed_its_place_is_read_again`,
+`new_calls_with_the_rowids_of_deleted_ones_are_read`,
+`a_copied_store_is_not_read_again_and_a_restored_one_from_its_end`,
+`an_open_call_is_looked_up_less_often_the_older_it_gets`,
+`the_second_look_finds_what_the_first_read_missed_and_says_so`,
+`every_row_gets_one_second_look_within_two_days`,
+`a_source_without_its_health_row_still_knows_what_it_read`,
+`a_position_of_an_older_reader_version_starts_over`,
+`the_position_is_saved_with_the_calls_and_seldom_without_them`,
+`an_opencode_store_is_read_on_between_ticks_until_nothing_is_left`,
+`a_restart_in_the_middle_of_a_first_read_finishes_the_history_once`. Two tests
+run random histories with deletions, restored backups, renumbered tables and
+restarts: `v1_oracle_the_follower_records_what_the_store_holds` and
+`v2_oracle_user_store_random_interleavings`.
 
-In both, a pass that ends while a call waits for its payer record can't store its
-cursor. That alone is not settled sooner, since coverage and the read watermark
-don't depend on the stored cursor; a start only reads more rows again. After two
-days without a stored cursor, passes are hourly until one stores it.
+**What the subscription multiplier may count on.** A read that ends at the newest row
+covers everything up to its start. If calls are in flight, it covers the time up to
+one millisecond before the earliest of them began, and nothing if one of them has no
+start time. A read that stops before the newest row covers nothing, since an unread
+row can carry any earlier time. The source's `pending_unknown` and
+`multiplier_covered_through_ms` say this after each full tick. The fast lane takes
+a promise back at once when it meets an earlier call. After a start nothing is
+covered until all open calls were looked up. Module health doesn't read
+`pending_unknown`. Tests:
+`coverage_ends_before_a_running_call_and_at_nothing_while_rows_are_unread`,
+`a_running_call_without_a_start_time_leaves_no_coverage`,
+`v2_day_waits_for_a_call_open_across_the_interval_end`,
+`multiplier_day_waits_for_a_declared_call_and_its_payer`.
 
-Two kinds of change leave no trace that a tail could follow, and wait for the
-next scheduled pass: a row that becomes an assistant message only after the tail
-read it, and a call that finishes after more than 24 hours without a change.
-Tests: `the_interval_follows_what_the_last_pass_spent_reading`,
-`a_costly_pass_waits_until_the_day_changes_while_the_tail_records_calls`,
-`a_long_interval_does_not_delay_the_multipliers_day`,
-`an_owed_pass_stays_hourly_whatever_the_last_one_cost`,
-`a_cursor_held_for_two_days_keeps_the_pass_hourly_until_it_is_stored`,
-`a_row_lost_during_a_pass_keeps_the_next_one_hourly`,
-`a_costly_full_pass_runs_less_often_once_nothing_is_owed`.
+### The fast lane
 
 Between full ticks, the refresher's single writer runs a fast lane every two
-seconds (`FAST_LANE_INTERVAL`). It reads OpenCode 1 and 2 rowid tails and BROCA's
-`export_facts` tail. Pi, Oh My Pi, Claude Code, Codex,
+seconds (`FAST_LANE_INTERVAL`). It reads new rows and young open calls of the user's
+OpenCode stores, and BROCA's `export_facts` tail. Pi, Oh My Pi, Claude Code, Codex,
 Kimi and Gemini JSONL readers retain a hot set from full ticks: files modified
 within the last five minutes, plus newly discovered files. A file that keeps
 growing stays hot. Fast cycles walk no directories and check each hot path with
@@ -354,16 +333,10 @@ work, audits and retention keep their existing schedules.
 
 A fast read uses the same event mapping, identities and commit ordering as a full
 drain, so later full reads deduplicate it normally. BROCA advances its durable
-fact cursor with new facts; each OpenCode reader retains its own in-memory rowid cursor.
-After startup or a detected store replacement, OpenCode waits for the first full tick to
-compare the file identity with the one stored alongside its cursor. If only the
-device number or volume serial changed, the full pass keeps its position only
-if the cursor's message still exists and any saved message IDs for OpenCode 2's
-oldest row to recheck and last row covered by a sweep still match at their saved
-rowids in the page's read snapshot; a different inode or file index starts the
-read over.
-An idle fast cycle commits nothing, including when
-OpenCode's initial tail seed returns only exact redeliveries. Fast reads never
+fact cursor with new facts. An OpenCode reader waits for the first full tick, which
+finds the store. After that it first asks SQLite whether another program has written
+to the store (`PRAGMA data_version`), and reads nothing if not, unless an open call
+has just been quiet for an hour. An idle fast cycle commits nothing. Fast reads never
 advance `last_success_ms` or clear degraded health for transcript sources. Committed events refresh the
 recent-steps memory through the normal post-commit path. Both lanes run on the
 same refresher thread and use the same stop signal.
@@ -389,121 +362,8 @@ Full ticks discover OpenCode 2 by its `session_v2` marker. When the marker is
 absent, the fast lane uses that cached result and makes no v2 query or connection
 attempt. A newly added marker waits for the next full tick. Once discovered,
 v2-only completed rows reach `usage.cache.steps` on the next fast interval without
-moving the durable cursor or changing full-drain health. Both generations obey
+changing the source's last success. Both generations obey
 the `opencode` ingestion configuration key.
-
-OpenCode 2 full reads commit an open-row floor alongside the timestamp cursor,
-in `source_runtime` or the declared store's `declared_store_cursor` row. The
-floor normally points at the oldest tracked open call, or at the latest row
-when none is open. If catch-up crosses snapshots, the floor also retains rows
-that could have become assistant replies after their catch-up window was read:
-those updated less than an hour before the sweep began, or since.
-A partial scan below the cursor keeps the previous floor. The sweep
-pages through assistant rows below the timestamp cursor at
-or above that floor, including completed rows. This picks up calls that finish
-behind the cursor between pages or across a restart; the ledger skips calls it
-has already recorded. The floor carries the message ID at that rowid. A
-pre-upgrade floor that still resolves gains an ID without replay. At the start
-and on each continuation, the reader checks the floor and verified mark by
-rowid. If a slot is empty or now holds a different message, an indexed lookup
-checks the original ID. If the ID moved, the reader drops its cached rowids
-and restarts a bounded replay of older assistant rows. If the ID was deleted,
-the cursor and mark still cover the surviving rows; the sweep continues and
-saves the next floor. Renumbering that moves neither surviving anchor cannot
-be detected this way.
-
-If the first message was deleted, a sweep keeps its timestamp cursor and
-continues with the new first message as its lineage only when the file identity
-is unchanged and its saved message anchors still resolve at their rowids.
-Otherwise, a different first message resets the cursor rather than assuming a
-restored store has already been read.
-
-The sweep lists current keys and malformed timestamps together in bounded
-rowid windows, seeking past gaps rather than scanning the unindexed timestamp
-range for each payload page. An unchanged timestamp cursor needs no second
-catch-up walk: changes at or above it remain visible on the next sweep. A sweep
-can list several windows per drain, both for current keys and for catch-up,
-even before it has a verified mark. It stops starting windows once the drain
-has spent about three million SQLite bytecode steps (SQLite's own count of
-executed instructions) and still observes the payload page limit. With a mark,
-windows beyond it keep the tighter bound. A sweep that starts from a verified
-mark also starts no further window or page once its read transaction is 500 ms
-old. While a transaction is open, SQLite can't reset OpenCode's write-ahead log,
-and the steps say little about the time that slow pages take. The first window
-always runs, and a window in progress is finished. A sweep without a mark reads
-history for the first time and has no time limit. Test:
-`only_a_repeated_pass_ends_its_pages_by_time`. The assistant scan below the
-timestamp cursor still takes only one window per drain without a verified
-mark or a floor at the largest rowid.
-
-The verified sweep mark is stored with the cursor (schema 80, see the
-[data model](data-model.md)). When a sweep completes, the mark becomes the
-highest row at or below the rowid high water that sweep started with: every
-rowid up to it was listed by a completed sweep. The next sweep, including the
-first one after a restart, uses the mark to recognize already-listed windows.
-A row that a sweep sees change after listing it, such as an assistant row
-that OpenCode updates when its call
-ends, does not withdraw the mark: the reader looks that row up again by rowid,
-like a call still in flight, and the next sweep lists it by its update time. A
-stored mark survives deletion of its anchor. A move of the mark or open-row
-floor invalidates both because other rowids may also have changed. A
-store upgraded from an earlier schema has no mark until its first completed
-sweep. Until then, a floor at the largest rowid still shows that the previous
-sweep left no unread rowids.
-
-The tail reads newly appended rows. A new tail starts no higher than the
-verified mark, and still at most 2,000 rows below the largest rowid, so it
-never skips a rowid between the last completed sweep's listing and the rows it
-reads. Without a mark, as during the first sweep after an upgrade, it starts
-2,000 rows below the largest rowid, and its reads do not count as coverage for
-the multiplier until a sweep completes.
-
-SQLite may reuse a rowid when the newest session is deleted. Before advancing,
-the tail checks the message ID at its last-read rowid. It treats the boundary
-as changed if it finds a different ID or if the slot is empty and the top is
-at or above it. The tail resumes from the highest recent boundary or sweep
-mark that still matches. If the top shrank and no anchor matches or shows reuse,
-the source stays pending and the next full pass reads those rows if they are
-still present.
-When a rewind starts a replay, its target is the lower of the previous tail
-boundary and the top in that snapshot. Later polls lower the target if the top
-falls below it. The detection poll reads one forward page that can cross the
-target; later replay polls cap the forward page at the target until they reach
-it. Each replay poll also reads a second page in the same snapshot: the newest
-rows in descending rowid order, starting at the current top rather than the
-target.
-SQLite assigns new rowids above the current top even when it has just shrunk.
-After the forward scan reaches its target, the replay ends only when the
-forward page joins the newest page without leaving an unread gap. If a gap
-remains, the tail keeps coverage pending and walks forward toward the current
-top, still reading both pages on each replay poll. The ledger skips calls it has
-already recorded. When more than one page is appended and then deleted before
-the forward scan reaches those rows, calls outside the newest page can still
-be missed. A row created and deleted between polls is never seen by the tail,
-whether or not a replay is active.
-
-A change to the first message can mean the oldest session was deleted or the
-store was replaced. The tail poll records the completed calls it read because
-the ledger identifies them by message ID, not by rowid or store lineage. It
-does not advance the tail position or its anchors, and it keeps coverage pending
-for a full pass. In a declared store, saving those calls early does not stand
-in for the read to the end that a newly done session or folder needs before it
-can be acknowledged.
-
-The full page that completes a sweep sets `pending_unknown` when rows still
-need a recheck, including calls still in flight and rows above the sweep's
-listing that the tail has not read. A tail read also records what the
-multiplier gate needs, because only a full page moves the durable cursor. It
-keeps the flag set while calls are still in flight, a sweep is running or left
-its own pending flag set, or the tail has not covered every rowid from the
-mark through the largest rowid. Once the tail has covered that range and
-rechecked the tracked calls, it can publish a cutoff no later than the last
-completed sweep's start and strictly before the earliest open call's usage
-time. It withholds the cutoff if any open call has no valid creation time.
-After a restart the reader starts with a sweep before it can establish a cutoff,
-unless the store is unchanged since the last complete one.
-Module health does not read `pending_unknown`. A declared store reports the
-same coverage to its source's pass, independently of settlement.
 
 Codex `.jsonl.zst` archives are immutable snapshots, not appendable streams.
 After a complete read, matching metadata skips decompression, including after
@@ -731,8 +591,8 @@ Rules that affect what is recorded:
   Two kinds of OpenCode's own calls have no row and stay uncounted: titles, and a
   summary written ahead in the background that OpenCode then discards. Their
   tokens reach only the chat's running totals.
-  A store that was read before compactions were recorded keeps its cursor, so
-  older ones are found only as far as a full pass still looks at them. Tests:
+  A store that was read before compactions were recorded keeps its position, so
+  older ones stay unread. Tests:
   `finished_compactions_are_recorded_once_under_their_own_model`,
   `a_running_compaction_is_recorded_when_it_ends`,
   `an_ended_compaction_without_tokens_is_not_looked_at_again`,
@@ -749,30 +609,14 @@ Rules that affect what is recorded:
   `v2_migrated_copy_with_v1_owner_produces_no_event_or_quarantine`,
   `v2_migrated_copy_after_v1_deletion_keeps_ledger_bytes`,
   `v2_interrupted_completion_is_ignored_with_a_counted_skip`.
-- OpenCode 2 uses a cheap rowid tail and bounded point lookups for pending rows.
-  Only the periodic full pass advances its own durable update-time cursor. Full
-  passes run on startup, while backlogged, after detected replacement, and when
-  the schedule described above says that one is due; they also revisit calls below the cursor from the open-row floor
-  because aging alone does not update an incomplete row, and a completion can
-  still leave its update time below the cursor. Rowid windows also bound the
-  scan for malformed timestamps and the catch-up scan that finds rows that
-  moved into an already-read timestamp range or became assistant rows. A large
-  sweep reports the highest timestamp seen so far while listing keys; coverage
-  remains pending and normal freshness still follows successful reads. The
-  cursor stays at an inclusive replay boundary until those pages are read. If
-  a catch-up point lookup can't find a listed key, the pass leaves coverage
-  pending and saves the cursor at or before that key's listed update time,
-  below the high water.
-  The next full pass can find the moved row because update times only move
-  forward. Evicted pending rows wait for a full pass.
+- Both generations are read once, forward by row number, as described
+  [above](#reading-an-opencode-store-once).
   A call without tokens that has been quiet for an hour, such as a step whose
   tool runs for hours, has nothing to record yet. It stops counting as in flight,
-  so an aborted answer doesn't hold up the multiplier's day, but full ticks look
-  it up by message ID until it is 24 hours old. If it changes, it is a call in
-  flight again. The list is kept in memory, bounded like the calls in flight, and
-  the first pass after a start fills it again. Tests:
-  `a_full_tick_records_a_call_that_finishes_after_hours_of_silence`,
-  `a_sleeping_call_is_forgotten_after_a_day_or_with_its_row`.
+  so an aborted answer doesn't hold up the multiplier's day, but it stays an open
+  call and is recorded when it ends. Tests:
+  `a_call_that_ends_after_hours_of_silence_is_recorded`,
+  `an_old_calls_end_is_not_lost_between_the_lanes`.
   Idle tail SQLite
   virtual-machine work is
   independent of message history; schema probes contribute a fixed cost for a
@@ -1077,46 +921,40 @@ Rules that affect what is recorded:
   Roots-file decoding and path resolution use `declared_roots.rs`, but only
   OpenCode sessions accept runner-head paths.
   A missing roots file means no sessions: there is no
-  runtime row and no folder cursor. An unknown `version` reads nothing and
+  runtime row. An unknown `version` reads nothing and
   degrades the source. An unreadable or malformed file, including one that
   names a folder twice, keeps the last good entry list and degrades the source.
 - Each folder's `opencode.db` is read with the OpenCode 1 and OpenCode 2
   readers described above and under the same event rules, so a call keeps
   producer `opencode` and OpenCode's message id. The folders are read on full
-  refresher ticks and, while one holds unread history or an unfinished OpenCode 2
-  pass, between them, but never in the fast lane; each reader
-  chooses between tail reads and full passes by the same rules as for the
-  user's store. While an OpenCode 2 pass repeats known history, each of its pages
-  follows a tail read, so new calls don't wait for its end (test:
-  `a_declared_store_records_new_calls_while_a_pass_repeats_its_history`). Only
+  refresher ticks and, while one holds unread rows, between them, but never in the
+  fast lane. Only
   `work_class` differs: it is the entry's `owner_principal`, verbatim, in
-  place of the agent name. Each folder and layout keeps its own durable cursor
-  in `declared_store_cursor`, while the whole source shares one
+  place of the agent name. Each folder and layout keeps its own row in
+  `opencode_position`, while the whole source shares one
   `source_runtime` row, `opencode-thalamus`. A store without OpenCode 1's
   `message` table is read with the OpenCode 2 reader alone. In an `active`
   folder an OpenCode 2 call with tokens but no completion waits for the quiet
   hour. In a `done` folder no further write can come, so such a call is
-  recorded on the next read, and that read is a full pass from each durable
-  cursor, which also finds anything the tail reads could not see (a session of a
-  shared store is read alone, as described below). OpenCode 1
+  recorded on the next read, and every row of the folder is read once more, which
+  also finds a row that became a call only after it was read (a session of a shared
+  store is read alone, as described below). OpenCode 1
   rows hold real token counts only once `finish` is written, so their rule is
   the same in both states. Tests:
   `declared_calls_keep_the_user_store_identity_and_carry_the_owner`,
   `an_unfinished_call_is_recorded_at_once_in_a_done_folder_and_waits_in_an_active_one`,
-  `a_folder_seen_done_gets_a_full_pass_before_it_releases_the_watermark`.
+  `a_folder_seen_done_is_looked_through_before_it_releases_the_watermark`.
 - A `kind: "shared"` entry declares one of THALAMUS's shared OpenCode 2 stores:
   `<H>/opencode2-server/data/opencode` or `<H>/opencode2-worker-server/data/opencode`.
   These paths must match exactly after symlinks are resolved. Both can appear
-  in the same roots file, once each. Each store keeps its own cursor and
-  open-row floor. Its `sessions` items supply owner and state only for rows
+  in the same roots file, once each. Each store keeps its own position. Its `sessions` items supply owner and state only for rows
   read from that store; unlisted sessions still read with no work class and
   the active-session quiet window. A session item may declare
   `imported_through_seq`, the copy's highest `session_message.seq` when it was
   made. Only assistant rows above that boundary are eligible for billing;
-  sequence gaps do not change the comparison. Full and tail reads count rows
-  at or below it in `skipped_imported`, on the reader page and OpenCode 2 drain
-  outcome, before decoding their data or retaining open rows. These skips do
-  not hold the cursor, open-row floor or watermark. The field is optional and
+  sequence gaps do not change the comparison. Rows at or below it are counted in
+  `skipped_imported` before their data is decoded, and none of them is kept as an
+  open call. They don't hold the watermark. The field is optional and
   does not affect folder entries or the plain `opencode-v2` source. A wrong
   type makes the roots file unreadable under its existing last-good-list
   rule. Astrocyte must support the field and be live before THALAMUS writes
@@ -1140,31 +978,29 @@ Rules that affect what is recorded:
   A shared session that becomes `done` is read alone: all its rows, in the order
   of `seq`, through OpenCode's unique index on `(session_id, seq)`. Nothing in them
   changes any more, so reading them to the end once is enough, however large the
-  store is. One page of this follows the ordinary read of each drain. It ends
-  after 2,000 rows, 32 MiB of message data or 500 ms, and the next one goes on
-  from there between ticks. Sessions that end meanwhile wait their turn, and until
-  none is left the watermark stays where it was. These reads record calls by the
-  same rules as a full pass. They move neither the cursor, the mark nor the tail,
-  and they don't start a pass, hasten one or start a running one over.
+  store is. After a start this is done for every session that is listed as `done`,
+  since nobody knows what ended before it. One page of this follows the ordinary
+  read of each drain, with the same limits, and the next one goes on from there
+  between ticks. Sessions that end meanwhile wait their turn, and until none is left
+  the watermark stays where it was. These reads record calls by the same rules as any
+  other and don't move the position.
 
-  A full pass has to do this instead for a `done` folder, a store with both
-  OpenCode layouts and a store without that index. The same goes for the first
-  read after a start, since nobody knows what ended before it, for a store that
-  was replaced by one at another path, and for sessions that still have to be read
-  when the clock is set back. The pass begins at once and can take
-  many ticks in a large store. What needs a pass and ends meanwhile doesn't start
-  it over but shares the next one. Until that one has ended, the watermark stays at
-  the start of the earlier pass, minus 60 seconds, since it covers nothing done later.
+  Where that isn't possible, all rows of the store are looked at once more instead:
+  for a `done` folder, for a store with both OpenCode layouts, for one without that
+  index, and for a store that was replaced by one at another path. The look begins at
+  once and can take many ticks in a large store. What ends meanwhile doesn't start it
+  over but shares the next one. Until that one has ended, the watermark stays at the
+  start of the earlier look, minus 60 seconds, since it covers nothing done later.
   A read with an old list, because the roots file can't be used, covers nothing.
-  Of a store with both OpenCode layouts, a part that has reached its high water is
-  not read again while the other part goes on. If the clock is set back during a
-  pass, the pass starts over. A
+  Of a store with both OpenCode layouts, a part that was looked through is not read
+  again while the other part goes on. If the clock is set back during a look, the
+  look starts over. A
   store that cannot be resolved, opened or queried for any other reason, such
   as a corrupt file, holds the watermark back and degrades the source until it
   reads; the other stores are still read. A store whose
   `opencode.db` is gone, including one erased during the pass, is skipped
-  without degrading. Its cursor is deleted when the folder itself is erased or
-  is no longer declared. When two entries name different paths that resolve to
+  without degrading. Its position is deleted when the folder is no longer declared,
+  not before, since its disk may only be away for a while. When two entries name different paths that resolve to
   one folder, the folder is read once, for the first entry; the second entry is
   skipped, the source is degraded and the watermark is held, because the
   folder's owner is ambiguous. A record that is set aside as
@@ -1172,12 +1008,14 @@ Rules that affect what is recorded:
   reads nothing, removes the runtime row and leaves the watermark as it was.
   Tests: `an_ended_session_costs_the_same_in_a_store_of_any_size`,
   `a_session_that_ends_while_another_is_read_waits_and_each_row_is_read_once`,
-  `a_session_that_ends_during_a_scheduled_pass_does_not_start_it_over`,
-  `an_ended_session_still_takes_a_full_pass_where_reading_it_alone_proves_nothing`,
-  `ended_sessions_are_recorded_like_in_a_full_pass`,
-  `sessions_that_end_during_a_pass_share_the_next_one`,
+  `a_session_that_ends_during_the_second_look_does_not_start_it_over`,
+  `all_ended_sessions_are_read_alone_after_a_start`,
+  `an_ended_session_takes_a_look_over_the_store_where_reading_it_alone_proves_nothing`,
+  `ended_sessions_are_recorded_like_in_a_look_over_the_store`,
+  `sessions_that_end_during_a_look_share_the_next_one`,
   `a_session_that_ends_while_the_roots_file_is_unusable_is_not_released_unread`,
-  `a_finished_opencode_1_part_is_not_read_again_for_the_same_pass`,
+  `a_finished_opencode_1_part_is_not_read_again_for_the_same_look`,
+  `a_folder_that_comes_back_is_not_read_again`,
   `an_unreadable_folder_holds_the_watermark_and_degrades_but_others_read`,
   `erasing_a_folder_between_ticks_neither_blocks_nor_degrades`,
   `two_entries_resolving_to_one_folder_read_it_once_and_hold_the_watermark`,
@@ -1649,15 +1487,17 @@ unknown immediately, and a warning says how many. Tests:
 `only_a_payer_store_that_was_never_there_counts_as_read_when_it_is_missing`,
 `payer_wait_queue_bound_records_overflow_unknown_and_says_how_many`.
 
-While a call waits, the reader's durable position, its deletion acknowledgements
-and the session source's watermark don't move past it, and the source counts as
-having something left to read. So the multiplier's day waits too.
+While a call waits, the reader's deletion acknowledgements and the session source's
+watermark don't move past it, and the source counts as having something left to
+read. So the multiplier's day waits too. A file reader's durable position waits as
+well. An OpenCode reader reads on and saves the waiting calls as open ones, so a
+restart looks them up again. Test:
+`opencode_payer_join_wait_survives_a_restart_and_holds_the_watermark_not_health`.
 
 Only committed records remove waits. Pi keeps its parsed waits beside its
 process-local resume state; restarting re-reads the files and stable event
-identity prevents duplicates. The OpenCode 2 source keeps queued calls when
-it reopens a database that was replaced. Declared-session readers hold deletion
-acknowledgements and durable cursor progress past waiting calls. Successful
+identity prevents duplicates. The OpenCode readers keep queued calls when the
+database is replaced. Successful
 full drains still refresh source health while calls wait. Timeout and overflow
 calls record unknown without a payer and count in coverage; waits do not degrade
 health. A call with a session ID absent from the mirror can also wait,

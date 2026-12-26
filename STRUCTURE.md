@@ -66,12 +66,13 @@ A library shared by two binaries: `main.rs` (`ck-astrocyte`) and the tool
 - `ops/decode.rs`: typed request decoding.
 - `state.rs`: shared state, write ordering and health. `set_aside_watch.rs` counts
   unread records. `state/budget/fleet/persist.rs` loads and saves peer totals.
-- `config.rs`: closed configuration decoding and `INGEST_SOURCES`.
+- `config.rs`: closed config decoding and `INGEST_SOURCES`.
 - `refresher.rs` runs full ticks and quick reads between them. File sources
   share `refresher/harness_drain.rs`.
 - Harness sources, one per source key: `claude_code_source.rs`, `codex_source.rs`,
   `opencode_source.rs`, `opencode_v2_source.rs`, `pi_source.rs`,
   `gemini_source.rs`, `goose_source.rs`, `omp_source.rs`, `kimi_source.rs`.
+  All OpenCode stores share `refresher/opencode_follow.rs`.
   `jsonl_schedule.rs` schedules quiet-file tail checks.
   `refresher/file_history.rs` saves metadata to skip unchanged files.
 - Declared folders: `declared_roots.rs` (roots, containment and atomic acks),
@@ -83,22 +84,22 @@ A library shared by two binaries: `main.rs` (`ck-astrocyte`) and the tool
   `thalamus_payer_join.rs` holds the transcript payer wait queues.
 - `fusiform_client.rs`, `qta_client.rs`, `peer_exchange.rs`: the fusiform and
   insula clients and their shared framing. `capacity_map.rs` maps quota answers.
-- `quota_events.rs`, `quota_bus_client.rs`: the bus reader for insula's quota
-  events, with polling failover, and its attested ckbus calls. `runner_steps.rs`
+- `quota_events.rs`, `quota_bus_client.rs`: insula's quota events over the
+  bus, with polling failover. `runner_steps.rs`
   admits live runner step events into the step feed.
 - `vault_source.rs` reads vault metadata and watch notices outside recording
   transactions, then applies plan changes on full ticks.
 - `recent_steps.rs`: recent steps in memory. `speed.rs`: output speed.
 - `step_feed.rs` serves the step feed. `run_events.rs`, `run_status.rs` and
-  `runs_feed.rs` handle Runs v2 lifecycle intake, status and watches.
-- `test_support.rs`: fixtures under `test-support`. `build.rs` stamps the source
-  revision and lockfile digest into the binary.
+  `runs_feed.rs`: Runs v2 intake, status and watches.
+- `test_support.rs`: fixtures. `build.rs` stamps the source revision and lockfile
+  digest into the binary.
 
 ## `crates/astrocyte-readers/src`
 
 - `sessions/`: one parser per harness: `claudecode.rs`, `codex.rs` (with
   `codex_archive.rs` for compressed rollouts), `opencode.rs`, `opencode_v2.rs`,
-  `opencode_schema.rs`, `pi.rs`, `gemini.rs`, `goose.rs`, `omp.rs`, `kimi.rs`,
+  `opencode_rows.rs`, `opencode_schema.rs`, `pi.rs`, `gemini.rs`, `goose.rs`, `omp.rs`, `kimi.rs`,
   `kimi_code.rs`.
 - Shared reader parts: `sessions/jsonl_resume.rs` (resumable JSONL reads),
   `sessions/sqlite_read.rs` (read-only snapshot opens), `sessions/roles.rs`

@@ -35,7 +35,6 @@ of one.
 | `spend_limit_event` | Each row records the first refusal or pending decision for a scope, period and limit value, with a durable cursor. | derived; prunable |
 | `budget_hour_saved` | What the [spend limits](#spend-limit-totals) keep in memory for an hour with paid calls, as JSON, with the revisions of the hour it was read at (migration 110). | derived; saved every ten minutes and at a graceful stop, deleted by trigger when a link or an owner stamp of the hour's calls changes |
 | `budget_hour_saved_for` | The format, time zone with the version of its rules, and allowance units that every row of `budget_hour_saved` was computed for. | one row; replaced together with all saved hours |
-| `opencode_store_picture` | Identity, size and modification time of an OpenCode store's file and of its write-ahead log when the last complete full pass over it began, with the cursor that pass stored and the ID at the smallest rowid, one row for each of the `opencode` and `opencode-v2` sources (migration 110). A start that finds the same files [doesn't read the store](harness-readers.md). | derived; replaced by a complete pass that left nothing open, deleted with the source's `source_runtime` row |
 | `harness_file` | Size, modification time, file identity and reader version for a chat file read to a settled end. A matching row lets a start skip the file's contents. | derived; saved with the file's calls or later, removed when the file is gone from its folder. It stays while the source is switched off or its folder is away. |
 | `goose_position` | The store path, saved request and session positions with their anchor records, and session IDs to check again. | derived; replaced after a successful read. It stays while the source is switched off or its store is away. |
 | `fleet_spend_record` | The last saved totals record per peer, with its receipt time. This is a copy, not evidence. | upsert on a refresher tick; delete when it no longer counts |
@@ -85,7 +84,7 @@ of one.
 | `match_attempt` | Each row records a statement-line match attempt and the amounts captured for that attempt. | insert only |
 | `statement_import` | Each row records CSV import provenance and its content digest for idempotency. | insert only |
 | `desired_config` | The row records the committed desired-configuration generation. | one row |
-| `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and whether anything is left to read. A full tick writes the rows of the sources that had nothing new in one transaction; `thalamus-payer` writes its own at once, because the transcripts read after it depend on it. OpenCode stores the device and inode (volume serial and file index on Windows) in `file_identity` on full-pass commits. | upsert |
+| `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and whether anything is left to read. A full tick writes the rows of the sources that had nothing new in one transaction; `thalamus-payer` writes its own at once, because the transcripts read after it depend on it. For OpenCode the cursor is the last row read, and the lineage its message ID. | upsert |
 | `media_feed_cursor` | The row records colliculus's committed unsigned feed sequence, last seen feed id, skipped-local count and `pending_ack` flag for an identified feed. | upsert with each page or feed reset; clear the flag after acknowledgment |
 | `media_entry_held` | Position in the current media feed of each entry that could not be read, as 20 digits, and since when. The acknowledgement stops before the oldest one for at most 30 days (migration 110). | insert with the page; delete when a later start reads the entry, when the acknowledgement passes it, or when the feed starts again |
 | `thalamus_payer_cursor` | The row records the payer store incarnation, committed sequence and the separate progress of the run-link backfill. | upsert with each mirror page |
@@ -96,7 +95,7 @@ of one.
 | `thalamus_payer_first_seen` | Each row preserves when a transcript call first waited for its payer when its reported time was absent or in the future. | insert once per event |
 | `thalamus_payer_coverage` | Each row identifies one payer coverage exception, so replay cannot count it twice. | insert once per kind and identity |
 | `set_aside_record` | Each row records an unreadable producer record by source and locator, including its reason and observation times. | upsert |
-| `declared_store_cursor` | Each row records the durable read position of one store that another module declared, per source and on-disk layout. In either cursor table, when only the device or volume component of `file_identity` changes, OpenCode keeps its position only if the cursor's message still exists and any saved message IDs for the oldest row to recheck and last row covered by a sweep still match at their saved rowids. | upsert; deleted when the store is no longer declared |
+| `opencode_position` | How far each OpenCode store was read, one row per source, store and layout: the last row read, anchors that show whether it is still the same store, the calls that aren't final yet, and what the [second look](harness-readers.md#reading-an-opencode-store-once) covers next (migration 111). | upsert as a whole, with the calls that a page records; deleted when a declared store is no longer declared |
 | `read_watermark` | Each row records a reader source's read watermark, the time before which everything in its declared stores is recorded. | upsert by each complete pass; delete at a start, and when the clock was set back behind it |
 | `capacity_runtime` | The row records whether the capacity axis is disabled, configured but unavailable, or active. Quota events that bring no new reading move its times at most once in 30 seconds. | upsert |
 | `capacity_window` | Each row records a provider account's latest QTA quota window. | upsert |
@@ -486,28 +485,29 @@ Tests: `rewrite_recorded_replacement_keeps_evidence_and_cause`,
 `rewrite_previous_step_is_scoped_to_runner_even_with_shared_host_session`,
 `rewrite_late_step_recomputes_its_successor`.
 
-`declared_store_cursor` and `read_watermark` (schema 30) serve harness stores
-that another module declares, which today are the private OpenCode data
-folders of the sessions thalamus-harness runs (see the
-[contract](thalamus-opencode-sessions-contract.md)). Such a source has one
-`source_runtime` row for all its stores, so each store keeps its own durable
-cursor in `declared_store_cursor`, keyed by source key, the store's canonical
-folder path and its layout (`opencode-1` or `opencode-2`). The `lineage`,
-`consumed_ordinal` and `high_water_ordinal` columns mean what they mean in
-`source_runtime`. A cursor row is written in the same transaction as the
-events its page recorded, and it is deleted once its folder is erased or is
-no longer declared, because a new session always gets a new folder.
+`opencode_position` (schema 111) holds the place of the reader in each OpenCode
+store. The user's own store has the source key `opencode` or `opencode-v2` and an
+empty `store_path`. The private data folders of the sessions that thalamus-harness
+runs (see the [contract](thalamus-opencode-sessions-contract.md)) share the key
+`opencode-thalamus` and have their canonical folder path there. `layout` is
+`opencode-1` or `opencode-2`.
 
-Schema 80 adds `sweep_mark_rowid` and `sweep_mark_id` to both
-`source_runtime` and `declared_store_cursor`. They hold the OpenCode 2
-reader's verified sweep mark: every rowid at or below `sweep_mark_rowid` was
-listed by a completed maintenance sweep, and `sweep_mark_id` is the message
-stored at that rowid. The reader trusts the mark only while the same message
-still has that rowid, which rejects a store whose rowids were renumbered. The
-mark is written with the cursor of each full page. Rows that existed before
-schema 80 have no mark until their next completed sweep sets it; the upgrade
-replays nothing. Other sources leave both columns empty. Test:
-`schema_v80_adds_an_empty_sweep_mark_and_keeps_cursors`.
+- `read_rowid`: every row up to this row number was read.
+- `anchors`: some of the rows that were read, as `[[row number, message ID], …]`,
+  oldest first. They show whether the store still has the numbering it was read in.
+- `open`: calls that were read and aren't recorded yet, as
+  `{message ID: [row number, first seen]}`. They still run, or they wait for their
+  payer record.
+- `look_from`, `look_through`, `looked_at_ms`: the rows after the first through the
+  second are read once more, a day after the time. The time is null until the store
+  was read to its end once.
+- `reader_version`: a position that an older version of the reader wrote keeps only
+  its open calls.
+
+The row is written as a whole in the transaction that records a page. It doesn't
+depend on the source's `source_runtime` row, which is removed when the source is
+switched off or its store is away. A declared folder's row is deleted once the folder
+is no longer declared, because a new session always gets a new folder.
 
 `read_watermark` holds one row per reader source. `watermark_ms` is the
 start of the source's latest complete pass over every declared store minus 60
@@ -1703,8 +1703,7 @@ not evidence of calls or charges. They do not change recorded spend.
 Migration 110 adds the empty tables `budget_hour_saved` and `budget_hour_saved_for`
 and the triggers that delete a saved hour when a link or an owner stamp of its calls
 changes. See [spend-limit totals](#spend-limit-totals). It adds the empty table
-`opencode_store_picture`, so the first start after it still reads each OpenCode store,
-and the empty table `media_entry_held`. It
+`media_entry_held`. It
 also drops `summary_run_cell`, which nothing has read since version 0.1.0. It changes
 no recorded call, quantity or charge. The first start after it still reads every
 paid call. Test:
@@ -1743,3 +1742,17 @@ Migration 110 also clears `rate_model.catalog_version` for the names that apps g
 to a subscription's sign-in, such as `openai-codex`. "No price" was stored for them
 as the catalog's current answer, and the vendor's prices stand for them now. Test:
 `migration_110_asks_again_for_the_prices_of_sign_in_names`.
+
+## Schema 111: read each OpenCode store once
+
+Migration 111 adds the table `opencode_position` and fills it from what
+was saved before. OpenCode 2 had a mark, up to which every row was read, and the row of
+its oldest open call. It goes on from the mark, or from just before that call if it is
+lower, with the marked row as its only anchor. OpenCode 1 had only a time, which names
+no row, so its stores are read once more. So are OpenCode 2 stores without a mark. The
+calls in them are recorded already and come back unchanged.
+
+It then drops the tables `opencode_store_picture` and `declared_store_cursor`, and from
+`source_runtime` the columns `open_row_floor`, `open_row_floor_id`, `sweep_mark_rowid`,
+`sweep_mark_id` and `file_identity`. It changes no recorded call, quantity or charge.
+Test: `migration_111_keeps_the_place_in_each_opencode_2_store`.
