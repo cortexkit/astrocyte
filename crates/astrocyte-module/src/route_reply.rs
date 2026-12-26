@@ -1,7 +1,7 @@
 //! The request/reply adapter between Astrocyte operations and the serve helper.
 
 use crate::ops;
-use serde::{de::IgnoredAny, Deserialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::json;
 use subc_client_rs::HandlerOutcome;
 use subc_protocol::ErrorBody;
@@ -10,7 +10,7 @@ const BODY_LIMIT: usize = subc_protocol::MAX_DELIVERED_FRAME_LEN - subc_protocol
 
 pub fn from_dispatch(method: &str, outcome: ops::OpResult) -> HandlerOutcome {
     match outcome {
-        Ok(result) => match serde_json::to_vec(&json!({ "result": result })) {
+        Ok(result) => match encode(&result) {
             Ok(body) => HandlerOutcome::Response(body),
             Err(error) => {
                 tracing::error!(target: "astrocyte", method, %error,
@@ -28,6 +28,16 @@ pub fn from_dispatch(method: &str, outcome: ops::OpResult) -> HandlerOutcome {
         }
         Err((code, message)) => HandlerOutcome::Error { code, message },
     }
+}
+
+/// The body of a successful reply. It borrows `result`: `json!` would copy the
+/// whole reply into a second tree first.
+fn encode(result: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Reply<'a, T: Serialize> {
+        result: &'a T,
+    }
+    serde_json::to_vec(&Reply { result })
 }
 
 pub fn budget_malformed(field: &str) -> HandlerOutcome {
@@ -132,6 +142,25 @@ mod tests {
             detail,
             json!({"reply_bytes": body.len(), "limit_bytes": limit, "rows": 2})
         );
+    }
+
+    /// Serializes as the name of the serializer that it is given.
+    struct NamesItsSerializer;
+
+    impl Serialize for NamesItsSerializer {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(std::any::type_name::<S>())
+        }
+    }
+
+    /// `json!` would turn the result into a second tree, with serde_json's
+    /// serializer for values, before anything is written.
+    #[test]
+    fn a_reply_is_written_from_the_result_without_a_copy_of_it() {
+        let body = String::from_utf8(encode(&NamesItsSerializer).unwrap()).unwrap();
+        assert!(body.starts_with(r#"{"result":"#), "{body}");
+        assert!(body.contains("serde_json::ser::Serializer"), "{body}");
+        assert!(!body.contains("value::ser"), "{body}");
     }
 
     #[test]
