@@ -226,7 +226,7 @@ fn budget_saved_hours_are_read_again_for_each_reason_and_saved_anew() {
         ),
         (
             "other rules of the same zone",
-            &|| run("UPDATE budget_hour_saved_for SET zone='UTC 2000a'"),
+            &|| run("UPDATE budget_hour_saved_for SET zone='UTC'"),
             zone,
             &units,
             PAID_HOURS,
