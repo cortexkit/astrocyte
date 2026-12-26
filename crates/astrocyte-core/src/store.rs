@@ -880,6 +880,74 @@ mod tests {
     include!("store/v114_tests.rs");
 
     #[test]
+    fn app_rules_match_the_frozen_unmanaged_migrations() {
+        use crate::app_rules::{unmanaged_producers_sql, UNMANAGED_PRODUCERS};
+
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_connection(&conn).unwrap();
+        let (before, v89) = migration_parts(89);
+        for migration in before.iter().chain(std::iter::once(v89)) {
+            conn.execute_batch(migration.statements).unwrap();
+        }
+        let unmanaged = conn
+            .prepare(
+                "SELECT name FROM execution_local_id WHERE kind='unmanaged' ORDER BY local_id DESC",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(unmanaged, UNMANAGED_PRODUCERS);
+
+        let (_, v114) = migration_parts(114);
+        let (_, predicate) = v114.statements.split_once("p.value IN (").unwrap();
+        assert_eq!(
+            predicate.split_once(')').unwrap().0,
+            unmanaged_producers_sql!()
+        );
+    }
+
+    #[test]
+    fn app_rules_match_both_frozen_step_span_producer_lists() {
+        use crate::app_rules::{live_cache_producers_sql, App, CacheScope};
+
+        let mut producers = App::ALL
+            .iter()
+            .filter_map(|app| {
+                let rules = app.rules();
+                rules
+                    .cache
+                    .filter(|cache| {
+                        cache.scope == CacheScope::LiveAndHistory
+                            && cache.served_as == rules.producer
+                    })
+                    .map(|_| rules.producer)
+            })
+            .collect::<Vec<_>>();
+        producers.sort_unstable();
+        let (_, v115) = migration_parts(115);
+        let (_, step_span) = v115.statements.split_once("INSERT INTO step_span").unwrap();
+        let (backfill, trigger) = step_span
+            .split_once("CREATE TRIGGER step_span_insert")
+            .unwrap();
+        for (sql, marker) in [
+            (backfill, "AND producer IN "),
+            (trigger, "AND NEW.producer IN "),
+        ] {
+            let (_, predicate) = sql.split_once(marker).unwrap();
+            let (names, _) = predicate.split_once(')').unwrap();
+            let names = names.strip_prefix('(').unwrap();
+            let list = names
+                .split(',')
+                .map(|name| name.strip_prefix('\'').unwrap().strip_suffix('\'').unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(list, producers);
+            assert_eq!(format!("({names})"), live_cache_producers_sql!());
+        }
+    }
+
+    #[test]
     fn vm_counter_measures_transaction_before_connection_closes() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE example (value INTEGER)")

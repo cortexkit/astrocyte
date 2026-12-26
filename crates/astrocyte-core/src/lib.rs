@@ -5,6 +5,7 @@
 //! serving are built on top of these producer-neutral records.
 
 pub mod allowance;
+pub mod app_rules;
 pub mod attempt_usage;
 pub mod attribution;
 pub mod broca;

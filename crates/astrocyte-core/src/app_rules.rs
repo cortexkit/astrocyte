@@ -1,0 +1,935 @@
+//! App and reader policies. Producer, saved, payer, chat, and settings names
+//! have separate roles, even when some apps use the same spelling for them.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lineage {
+    None,
+    Session,
+    PayerSession,
+    Mapper,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PayerMain {
+    Transcript,
+    Rowless,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PayerRules {
+    pub name: &'static str,
+    pub main: PayerMain,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChatReference {
+    Thalamus(&'static str),
+    ModelRunner(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CacheScope {
+    LiveAndHistory,
+    HistoryOnly,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CacheRules {
+    pub served_as: &'static str,
+    pub scope: CacheScope,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StepPolicy {
+    All,
+    ExcludeSideCalls(&'static [&'static str]),
+    None,
+    PayerMain,
+    WholeAttempts,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AppRules {
+    pub producer: &'static str,
+    pub lineage: Lineage,
+    pub payer: Option<PayerRules>,
+    pub(crate) saved_alias: Option<&'static str>,
+    pub(crate) unmanaged: bool,
+    pub(crate) chat: Option<ChatReference>,
+    pub(crate) cache: Option<CacheRules>,
+    pub(crate) steps: StepPolicy,
+}
+
+macro_rules! alias {
+    (none) => {
+        None
+    };
+    ($name:literal) => {
+        Some($name)
+    };
+}
+
+macro_rules! cache {
+    (none) => {
+        None
+    };
+    (($scope:ident, $name:literal)) => {
+        Some(CacheRules {
+            served_as: $name,
+            scope: CacheScope::$scope,
+        })
+    };
+}
+
+macro_rules! step_policy {
+    (ExcludeSideCalls [$($glob:literal),+]) => { StepPolicy::ExcludeSideCalls(&[$($glob),+]) };
+    ($rule:ident []) => { StepPolicy::$rule };
+}
+
+// Flatten eligible producers in table order, with a saved alias immediately
+// after its producer. Emit both forms from the same sequence of literals.
+macro_rules! unmanaged_names {
+    ([$($out:literal,)*]; false $producer:literal $alias:tt; $($rest:tt)*) => {
+        unmanaged_names!([$($out,)*]; $($rest)*);
+    };
+    ([$($out:literal,)*]; true $producer:literal none; $($rest:tt)*) => {
+        unmanaged_names!([$($out,)* $producer,]; $($rest)*);
+    };
+    ([$($out:literal,)*]; true $producer:literal $alias:literal; $($rest:tt)*) => {
+        unmanaged_names!([$($out,)* $producer, $alias,]; $($rest)*);
+    };
+    ([$first:literal, $($rest:literal,)*];) => {
+        #[allow(dead_code)]
+        pub(crate) const UNMANAGED_PRODUCERS: [&str; 1 $(+ { let _ = $rest; 1 })*] =
+            [$first, $($rest),*];
+
+        #[cfg_attr(not(test), allow(unused_macros))]
+        macro_rules! unmanaged_producers_sql {
+            () => { concat!("'", $first, "'" $(, ",'", $rest, "'")*) };
+        }
+        #[allow(unused_imports)]
+        pub(crate) use unmanaged_producers_sql;
+    };
+}
+
+macro_rules! cache_name_literal {
+    (($scope:ident, $name:literal)) => {
+        $name
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use cache_name_literal;
+
+macro_rules! define_apps {
+    ($d:tt; $(
+        $app:ident {
+            producer: $producer:literal,
+            saved_alias: $alias:tt,
+            lineage: $lineage:ident,
+            unmanaged: $unmanaged:tt,
+            chat: $chat:expr,
+            payer: $payer:expr,
+            cache: $cache:tt,
+            steps: $steps:ident [$($glob:literal),*],
+        }
+    )+) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum App { $($app),+ }
+
+        impl App {
+            pub const ALL: &'static [Self] = &[$(Self::$app),+];
+
+            pub const fn rules(self) -> &'static AppRules {
+                match self {
+                    $(Self::$app => &AppRules {
+                        producer: $producer,
+                        saved_alias: alias!($alias),
+                        lineage: Lineage::$lineage,
+                        unmanaged: $unmanaged,
+                        chat: $chat,
+                        payer: $payer,
+                        cache: cache!($cache),
+                        steps: step_policy!($steps [$($glob),*]),
+                    }),+
+                }
+            }
+        }
+
+        unmanaged_names!([]; $($unmanaged $producer $alias;)+);
+
+        macro_rules! app_sql {
+            $(
+                (producer $app) => { $producer };
+                (cache_name $app) => { $crate::app_rules::cache_name_literal!($cache) };
+                (side_arms $app, $d event:literal) => {
+                    concat!("" $(,
+                        " OR +", $d event, ".producer='", $producer,
+                        "' AND +", $d event, ".producer_ref GLOB '", $glob, "'"
+                    )*)
+                };
+            )+
+        }
+        #[allow(unused_imports)]
+        pub(crate) use app_sql;
+    };
+}
+
+define_apps! {
+    $;
+    ClaudeCode {
+        producer: "claude-code",
+        saved_alias: none,
+        lineage: None,
+        unmanaged: true,
+        chat: Some(ChatReference::Thalamus("claude-code")),
+        payer: Some(PayerRules { name: "claude-code", main: PayerMain::Transcript }),
+        cache: (LiveAndHistory, "claude-code"),
+        steps: ExcludeSideCalls ["*:advisor:*", "*:compaction:*"],
+    }
+    Codex {
+        producer: "codex",
+        saved_alias: none,
+        lineage: Session,
+        unmanaged: true,
+        chat: None,
+        payer: None,
+        cache: (LiveAndHistory, "codex"),
+        steps: All [],
+    }
+    OpenCode {
+        producer: "opencode",
+        saved_alias: "opencode-v2",
+        lineage: None,
+        unmanaged: true,
+        chat: Some(ChatReference::Thalamus("opencode2")),
+        payer: Some(PayerRules { name: "opencode", main: PayerMain::Transcript }),
+        cache: (LiveAndHistory, "opencode"),
+        steps: ExcludeSideCalls ["compaction:*"],
+    }
+    Pi {
+        producer: "pi",
+        saved_alias: none,
+        lineage: None,
+        unmanaged: true,
+        chat: Some(ChatReference::Thalamus("pi")),
+        payer: Some(PayerRules { name: "pi", main: PayerMain::Transcript }),
+        cache: (LiveAndHistory, "pi"),
+        steps: ExcludeSideCalls ["pi:operation:*"],
+    }
+    Gemini {
+        producer: "gemini",
+        saved_alias: none,
+        lineage: Session,
+        unmanaged: true,
+        chat: None,
+        payer: None,
+        cache: (LiveAndHistory, "gemini"),
+        steps: All [],
+    }
+    Goose {
+        producer: "goose",
+        saved_alias: none,
+        lineage: Session,
+        unmanaged: true,
+        chat: None,
+        payer: None,
+        cache: none,
+        steps: None [],
+    }
+    OhMyPi {
+        producer: "omp",
+        saved_alias: none,
+        lineage: Session,
+        unmanaged: true,
+        chat: None,
+        payer: None,
+        cache: (LiveAndHistory, "omp"),
+        steps: ExcludeSideCalls ["omp:operation:*"],
+    }
+    Kimi {
+        producer: "kimi",
+        saved_alias: none,
+        lineage: Session,
+        unmanaged: true,
+        chat: None,
+        payer: None,
+        cache: (LiveAndHistory, "kimi"),
+        steps: ExcludeSideCalls ["kimi:operation:*"],
+    }
+    Antigravity {
+        producer: "thalamus-harness",
+        saved_alias: none,
+        lineage: PayerSession,
+        unmanaged: false,
+        chat: Some(ChatReference::Thalamus("antigravity")),
+        payer: Some(PayerRules { name: "antigravity", main: PayerMain::Rowless }),
+        cache: (LiveAndHistory, "antigravity"),
+        steps: PayerMain [],
+    }
+    ModelRunner {
+        producer: "broca",
+        saved_alias: none,
+        lineage: Mapper,
+        unmanaged: false,
+        chat: Some(ChatReference::ModelRunner("broca")),
+        payer: None,
+        cache: (HistoryOnly, "broca"),
+        steps: WholeAttempts [],
+    }
+}
+
+impl App {
+    pub fn from_payer_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|app| app.rules().payer.is_some_and(|payer| payer.name == name))
+    }
+
+    /// Resolve a recorded producer, not a settings key, payer name or saved alias.
+    /// The payer kind must come from the record at the event's exact reference.
+    #[allow(dead_code)]
+    pub(crate) fn from_recorded_call(
+        producer: &str,
+        harness: Option<&str>,
+        payer_kind: Option<&str>,
+    ) -> Option<Self> {
+        Self::ALL.iter().copied().find(|app| {
+            let rules = app.rules();
+            rules.producer == producer
+                && (rules.steps != StepPolicy::PayerMain
+                    || rules.payer.is_some_and(|payer| {
+                        harness == Some(payer.name) && payer_kind == Some("main")
+                    }))
+        })
+    }
+}
+
+// The payer harness is live, but its name is not a producer. Keep it out of
+// the producer IN list: payer steps need the harness and the joined payer row.
+macro_rules! live_cache_order {
+    ($payer:ident; $first:ident $(, $rest:ident)*) => {
+        #[allow(dead_code)]
+        pub(crate) const LIVE_CACHE_HARNESSES: [&str; 2 $(+ { let _ = App::$rest; 1 })*] = [
+            app_sql!(cache_name $payer), app_sql!(cache_name $first), $(app_sql!(cache_name $rest)),*
+        ];
+
+        #[cfg_attr(not(test), allow(unused_macros))]
+        macro_rules! live_cache_producers_sql {
+            () => {
+                concat!("('", $crate::app_rules::app_sql!(producer $first), "'"
+                    $(, ",'", $crate::app_rules::app_sql!(producer $rest), "'")*, ")")
+            };
+        }
+        #[allow(unused_imports)]
+        pub(crate) use live_cache_producers_sql;
+    };
+}
+
+live_cache_order!(Antigravity; ClaudeCode, Codex, Gemini, Kimi, OhMyPi, OpenCode, Pi);
+
+#[allow(dead_code)]
+pub(crate) const HISTORY_ONLY_CACHE_HARNESSES: [&str; 1] = [app_sql!(cache_name ModelRunner)];
+
+#[cfg_attr(not(test), allow(unused_macros))]
+macro_rules! side_call_sql {
+    ($event:literal) => {
+        concat!(
+            "(0",
+            $crate::app_rules::app_sql!(side_arms OpenCode, $event),
+            $crate::app_rules::app_sql!(side_arms Pi, $event),
+            $crate::app_rules::app_sql!(side_arms OhMyPi, $event),
+            $crate::app_rules::app_sql!(side_arms Kimi, $event),
+            $crate::app_rules::app_sql!(side_arms ClaudeCode, $event),
+            ")"
+        )
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use side_call_sql;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IngestSetting {
+    Own { stopped_when_disabled: bool },
+    Shared(Source),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyPolicy {
+    None,
+    RecordedReference,
+    DeclaredEventId,
+    DeclaredFirstPayload,
+    CreationTime,
+    DeclaredCutoff,
+    RankedFork,
+    ResponseId,
+    MessageId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceRules {
+    pub key: &'static str,
+    pub app: Option<App>,
+    pub setting: IngestSetting,
+    pub label: Option<&'static str>,
+    pub copies: CopyPolicy,
+}
+
+macro_rules! define_sources {
+    ($(
+        $source:ident => $key:literal {
+            app: $app:expr,
+            setting: $setting:expr,
+            label: $label:expr,
+            copies: $copies:ident,
+        }
+    )+) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum Source { $($source),+ }
+
+        impl Source {
+            pub const ALL: &'static [Self] = &[$(Self::$source),+];
+
+            pub const fn rules(self) -> &'static SourceRules {
+                match self {
+                    $(Self::$source => &SourceRules {
+                        key: $key,
+                        app: $app,
+                        setting: $setting,
+                        label: $label,
+                        copies: CopyPolicy::$copies,
+                    }),+
+                }
+            }
+
+            pub fn from_key(key: &str) -> Option<Self> {
+                match key {
+                    $($key => Some(Self::$source),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_sources! {
+    ClaudeCode => "claude-code" {
+        app: Some(App::ClaudeCode),
+        setting: IngestSetting::Own { stopped_when_disabled: true },
+        label: Some("Claude Code"),
+        copies: RecordedReference,
+    }
+    ClaudeCodeThalamus => "claude-code-thalamus" {
+        app: Some(App::ClaudeCode),
+        setting: IngestSetting::Own { stopped_when_disabled: false },
+        label: Some("Claude Code in Third-Party Harnesses"),
+        copies: DeclaredEventId,
+    }
+    PiThalamus => "pi-thalamus" {
+        app: Some(App::Pi),
+        setting: IngestSetting::Own { stopped_when_disabled: false },
+        label: Some("Pi in Third-Party Harnesses"),
+        copies: DeclaredFirstPayload,
+    }
+    Codex => "codex" {
+        app: Some(App::Codex),
+        setting: IngestSetting::Own { stopped_when_disabled: true },
+        label: Some("Codex"),
+        copies: None,
+    }
+    OpenCode => "opencode" {
+        app: Some(App::OpenCode),
+        setting: IngestSetting::Own { stopped_when_disabled: true },
+        label: Some("OpenCode"),
+        copies: CreationTime,
+    }
+    OpenCodeThalamus => "opencode-thalamus" {
+        app: Some(App::OpenCode),
+        setting: IngestSetting::Own { stopped_when_disabled: false },
+        label: Some("OpenCode in Third-Party Harnesses"),
+        copies: DeclaredCutoff,
+    }
+    ThalamusPayer => "thalamus-payer" {
+        app: None,
+        setting: IngestSetting::Own { stopped_when_disabled: false },
+        label: Some("Third-Party Harnesses"),
+        copies: None,
+    }
+    Pi => "pi" {
+        app: Some(App::Pi),
+        setting: IngestSetting::Own { stopped_when_disabled: true },
+        label: Some("Pi"),
+        copies: RankedFork,
+    }
+    Gemini => "gemini" {
+        app: Some(App::Gemini),
+        setting: IngestSetting::Own { stopped_when_disabled: true },
+        label: Some("Gemini CLI"),
+        copies: None,
+    }
+    Goose => "goose" {
+        app: Some(App::Goose),
+        setting: IngestSetting::Own { stopped_when_disabled: true },
+        label: Some("Goose"),
+        copies: None,
+    }
+    OhMyPi => "omp" {
+        app: Some(App::OhMyPi),
+        setting: IngestSetting::Own { stopped_when_disabled: true },
+        label: Some("Oh My Pi"),
+        copies: ResponseId,
+    }
+    Kimi => "kimi" {
+        app: Some(App::Kimi),
+        setting: IngestSetting::Own { stopped_when_disabled: true },
+        label: Some("Kimi"),
+        copies: MessageId,
+    }
+    ModelRunner => "broca" {
+        app: Some(App::ModelRunner),
+        setting: IngestSetting::Own { stopped_when_disabled: false },
+        label: Some("Model Runner"),
+        copies: None,
+    }
+    Colliculus => "colliculus" {
+        app: None,
+        setting: IngestSetting::Own { stopped_when_disabled: false },
+        label: Some("Voice and Media"),
+        copies: None,
+    }
+    OpenCodeV2 => "opencode-v2" {
+        app: Some(App::OpenCode),
+        setting: IngestSetting::Shared(Source::OpenCode),
+        label: Some("OpenCode 2"),
+        copies: CreationTime,
+    }
+}
+
+impl Source {
+    pub const fn setting_source(self) -> Self {
+        match self.rules().setting {
+            IngestSetting::Own { .. } => self,
+            IngestSetting::Shared(source) => source.setting_source(),
+        }
+    }
+
+    pub const fn stopped_when_disabled(self) -> bool {
+        match self.rules().setting {
+            IngestSetting::Own {
+                stopped_when_disabled,
+            } => stopped_when_disabled,
+            IngestSetting::Shared(source) => source.stopped_when_disabled(),
+        }
+    }
+}
+
+/// A key absent from the source table is still its own ingest key.
+pub fn ingest_key(key: &str) -> &str {
+    Source::from_key(key).map_or(key, |source| source.setting_source().rules().key)
+}
+
+pub fn display_name(key: &str) -> &str {
+    Source::from_key(key)
+        .and_then(|source| source.rules().label)
+        .unwrap_or(key)
+}
+
+const fn setting_keys<const N: usize>(local_only: bool) -> [&'static str; N] {
+    let mut keys = [""; N];
+    let mut count = 0;
+    let mut index = 0;
+    while index < Source::ALL.len() {
+        let rules = Source::ALL[index].rules();
+        if let IngestSetting::Own {
+            stopped_when_disabled,
+        } = rules.setting
+        {
+            if !local_only || stopped_when_disabled {
+                keys[count] = rules.key;
+                count += 1;
+            }
+        }
+        index += 1;
+    }
+    assert!(count == N);
+    keys
+}
+
+pub const INGEST_SOURCES: [&str; 14] = setting_keys(false);
+pub const APP_SOURCES: [&str; 8] = setting_keys(true);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_rules_pin_producer_lineage_and_unmanaged_names() {
+        use App::*;
+        let expected = [
+            (ClaudeCode, "claude-code", None, Lineage::None, true),
+            (Codex, "codex", None, Lineage::Session, true),
+            (
+                OpenCode,
+                "opencode",
+                Some("opencode-v2"),
+                Lineage::None,
+                true,
+            ),
+            (Pi, "pi", None, Lineage::None, true),
+            (Gemini, "gemini", None, Lineage::Session, true),
+            (Goose, "goose", None, Lineage::Session, true),
+            (OhMyPi, "omp", None, Lineage::Session, true),
+            (Kimi, "kimi", None, Lineage::Session, true),
+            (
+                Antigravity,
+                "thalamus-harness",
+                None,
+                Lineage::PayerSession,
+                false,
+            ),
+            (ModelRunner, "broca", None, Lineage::Mapper, false),
+        ];
+        assert_eq!(App::ALL, expected.map(|row| row.0));
+        for (app, producer, alias, lineage, unmanaged) in expected {
+            let rules = app.rules();
+            assert_eq!(rules.producer, producer, "{app:?}");
+            assert_eq!(rules.saved_alias, alias, "{app:?}");
+            assert_eq!(rules.lineage, lineage, "{app:?}");
+            assert_eq!(rules.unmanaged, unmanaged, "{app:?}");
+            assert_eq!(
+                App::from_recorded_call(producer, None, None),
+                (app != Antigravity).then_some(app),
+            );
+        }
+        assert_eq!(
+            UNMANAGED_PRODUCERS,
+            [
+                "claude-code",
+                "codex",
+                "opencode",
+                "opencode-v2",
+                "pi",
+                "gemini",
+                "goose",
+                "omp",
+                "kimi",
+            ]
+        );
+        assert_eq!(
+            unmanaged_producers_sql!(),
+            "'claude-code','codex','opencode','opencode-v2','pi','gemini','goose','omp','kimi'",
+        );
+    }
+
+    #[test]
+    fn app_rules_keep_chat_payer_and_producer_roles_separate() {
+        use App::*;
+        use ChatReference::Thalamus;
+
+        let chat = |app: &App| app.rules().chat.map(|reference| (*app, reference));
+        assert!(App::ALL.iter().filter_map(chat).eq([
+            (ClaudeCode, Thalamus("claude-code")),
+            (OpenCode, Thalamus("opencode2")),
+            (Pi, Thalamus("pi")),
+            (Antigravity, Thalamus("antigravity")),
+            (ModelRunner, ChatReference::ModelRunner("broca")),
+        ]));
+
+        let payer = |app: &App| {
+            app.rules()
+                .payer
+                .map(|payer| (*app, payer.name, payer.main))
+        };
+        let payer_apps = [
+            (ClaudeCode, "claude-code", PayerMain::Transcript),
+            (OpenCode, "opencode", PayerMain::Transcript),
+            (Pi, "pi", PayerMain::Transcript),
+            (Antigravity, "antigravity", PayerMain::Rowless),
+        ];
+        assert!(App::ALL.iter().filter_map(payer).eq(payer_apps));
+        for (app, name, _) in payer_apps {
+            assert_eq!(App::from_payer_name(name), Some(app));
+        }
+        for wrong_role in [
+            "opencode-v2",
+            "opencode2",
+            "broca",
+            "goose",
+            "thalamus-harness",
+            "unknown",
+        ] {
+            assert_eq!(App::from_payer_name(wrong_role), None, "{wrong_role}");
+        }
+
+        for producer in [
+            "thalamus-harness",
+            "antigravity",
+            "opencode-v2",
+            "opencode2",
+            "unknown",
+        ] {
+            for harness in [
+                None,
+                Some("antigravity"),
+                Some("pi"),
+                Some("claude-code"),
+                Some("opencode"),
+            ] {
+                for kind in [None, Some("main"), Some("title"), Some("compaction_hook")] {
+                    let expected = (producer == "thalamus-harness"
+                        && harness == Some("antigravity")
+                        && kind == Some("main"))
+                    .then_some(Antigravity);
+                    assert_eq!(App::from_recorded_call(producer, harness, kind), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn app_rules_pin_cache_names_step_policies_and_sql_order() {
+        use App::*;
+        use CacheScope::*;
+        use StepPolicy::{All, ExcludeSideCalls, PayerMain, WholeAttempts};
+
+        let expected = [
+            (
+                ClaudeCode,
+                Some(("claude-code", LiveAndHistory)),
+                ExcludeSideCalls(&["*:advisor:*", "*:compaction:*"]),
+            ),
+            (Codex, Some(("codex", LiveAndHistory)), All),
+            (
+                OpenCode,
+                Some(("opencode", LiveAndHistory)),
+                ExcludeSideCalls(&["compaction:*"]),
+            ),
+            (
+                Pi,
+                Some(("pi", LiveAndHistory)),
+                ExcludeSideCalls(&["pi:operation:*"]),
+            ),
+            (Gemini, Some(("gemini", LiveAndHistory)), All),
+            (Goose, None, StepPolicy::None),
+            (
+                OhMyPi,
+                Some(("omp", LiveAndHistory)),
+                ExcludeSideCalls(&["omp:operation:*"]),
+            ),
+            (
+                Kimi,
+                Some(("kimi", LiveAndHistory)),
+                ExcludeSideCalls(&["kimi:operation:*"]),
+            ),
+            (
+                Antigravity,
+                Some(("antigravity", LiveAndHistory)),
+                PayerMain,
+            ),
+            (ModelRunner, Some(("broca", HistoryOnly)), WholeAttempts),
+        ];
+        assert_eq!(App::ALL, expected.map(|row| row.0));
+        for (app, cache, steps) in expected {
+            let rules = app.rules();
+            assert_eq!(
+                rules.cache.map(|rules| (rules.served_as, rules.scope)),
+                cache,
+                "{app:?}"
+            );
+            assert_eq!(rules.steps, steps, "{app:?}");
+        }
+        assert_eq!(
+            LIVE_CACHE_HARNESSES,
+            [
+                "antigravity",
+                "claude-code",
+                "codex",
+                "gemini",
+                "kimi",
+                "omp",
+                "opencode",
+                "pi",
+            ]
+        );
+        assert_eq!(HISTORY_ONLY_CACHE_HARNESSES, ["broca"]);
+        assert_eq!(
+            live_cache_producers_sql!(),
+            "('claude-code','codex','gemini','kimi','omp','opencode','pi')"
+        );
+        assert_eq!(
+            side_call_sql!("e"),
+            concat!(
+                "(0 OR +e.producer='opencode' AND +e.producer_ref GLOB 'compaction:*'",
+                " OR +e.producer='pi' AND +e.producer_ref GLOB 'pi:operation:*'",
+                " OR +e.producer='omp' AND +e.producer_ref GLOB 'omp:operation:*'",
+                " OR +e.producer='kimi' AND +e.producer_ref GLOB 'kimi:operation:*'",
+                " OR +e.producer='claude-code' AND +e.producer_ref GLOB '*:advisor:*'",
+                " OR +e.producer='claude-code' AND +e.producer_ref GLOB '*:compaction:*')",
+            )
+        );
+    }
+
+    #[test]
+    fn app_rules_pin_source_keys_owners_settings_labels_and_copy_policies() {
+        use CopyPolicy as Copy;
+        use Source::*;
+
+        let expected = [
+            (
+                ClaudeCode,
+                "claude-code",
+                Some(App::ClaudeCode),
+                true,
+                "Claude Code",
+                Copy::RecordedReference,
+            ),
+            (
+                ClaudeCodeThalamus,
+                "claude-code-thalamus",
+                Some(App::ClaudeCode),
+                false,
+                "Claude Code in Third-Party Harnesses",
+                Copy::DeclaredEventId,
+            ),
+            (
+                PiThalamus,
+                "pi-thalamus",
+                Some(App::Pi),
+                false,
+                "Pi in Third-Party Harnesses",
+                Copy::DeclaredFirstPayload,
+            ),
+            (Codex, "codex", Some(App::Codex), true, "Codex", Copy::None),
+            (
+                OpenCode,
+                "opencode",
+                Some(App::OpenCode),
+                true,
+                "OpenCode",
+                Copy::CreationTime,
+            ),
+            (
+                OpenCodeThalamus,
+                "opencode-thalamus",
+                Some(App::OpenCode),
+                false,
+                "OpenCode in Third-Party Harnesses",
+                Copy::DeclaredCutoff,
+            ),
+            (
+                ThalamusPayer,
+                "thalamus-payer",
+                None,
+                false,
+                "Third-Party Harnesses",
+                Copy::None,
+            ),
+            (Pi, "pi", Some(App::Pi), true, "Pi", Copy::RankedFork),
+            (
+                Gemini,
+                "gemini",
+                Some(App::Gemini),
+                true,
+                "Gemini CLI",
+                Copy::None,
+            ),
+            (Goose, "goose", Some(App::Goose), true, "Goose", Copy::None),
+            (
+                OhMyPi,
+                "omp",
+                Some(App::OhMyPi),
+                true,
+                "Oh My Pi",
+                Copy::ResponseId,
+            ),
+            (Kimi, "kimi", Some(App::Kimi), true, "Kimi", Copy::MessageId),
+            (
+                ModelRunner,
+                "broca",
+                Some(App::ModelRunner),
+                false,
+                "Model Runner",
+                Copy::None,
+            ),
+            (
+                Colliculus,
+                "colliculus",
+                None,
+                false,
+                "Voice and Media",
+                Copy::None,
+            ),
+            (
+                OpenCodeV2,
+                "opencode-v2",
+                Some(App::OpenCode),
+                true,
+                "OpenCode 2",
+                Copy::CreationTime,
+            ),
+        ];
+        assert_eq!(Source::ALL, expected.map(|row| row.0));
+        for (source, key, app, stopped, label, copies) in expected {
+            let (setting, governing_key) = if source == OpenCodeV2 {
+                (IngestSetting::Shared(OpenCode), "opencode")
+            } else {
+                (
+                    IngestSetting::Own {
+                        stopped_when_disabled: stopped,
+                    },
+                    key,
+                )
+            };
+            assert_eq!(Source::from_key(key), Some(source));
+            assert_eq!(
+                *source.rules(),
+                SourceRules {
+                    key,
+                    app,
+                    setting,
+                    label: Some(label),
+                    copies
+                }
+            );
+            assert_eq!(source.stopped_when_disabled(), stopped, "{key}");
+            assert_eq!(ingest_key(key), governing_key);
+            assert_eq!(display_name(key), label);
+        }
+        assert_eq!(
+            INGEST_SOURCES,
+            expected[..14]
+                .iter()
+                .map(|row| row.1)
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        assert_eq!(
+            APP_SOURCES,
+            [
+                "claude-code",
+                "codex",
+                "opencode",
+                "pi",
+                "gemini",
+                "goose",
+                "omp",
+                "kimi"
+            ]
+        );
+        for key in [
+            "opencode2",
+            "antigravity",
+            "thalamus-harness",
+            "unknown-reader",
+        ] {
+            assert_eq!(Source::from_key(key), None);
+            assert_eq!(ingest_key(key), key);
+            assert_eq!(display_name(key), key);
+            assert!(!APP_SOURCES.contains(&key));
+            assert!(!INGEST_SOURCES.contains(&key));
+        }
+    }
+}
