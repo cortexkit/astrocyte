@@ -60,6 +60,12 @@ class GateChecks(unittest.TestCase):
                 self.assertIn("docs/module-surface.md: operation list differs", output)
                 self.assertIn("budget.verdict", output)
 
+            invented = "a_test_that_nobody_ever_wrote"
+            surface.write_text(f"{original}\nTest: `{invented}`.\n")
+            status, output = check()
+            self.assertEqual(status, 1, output)
+            self.assertIn(f"docs/module-surface.md: `{invented}` is not in the source", output)
+
     def test_wrong_yaml_version_is_refused(self):
         output = io.StringIO()
         with patch.object(train.yaml, "__version__", "0.0"), contextlib.redirect_stderr(output):

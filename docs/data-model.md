@@ -982,7 +982,7 @@ wrapped or capped. There is one rounding site, `round_nano_num` in
 `crates/astrocyte-core/src/money.rs`, which rounds half to even. No
 floating-point value touches money. Tests: `round_half_even_midpoints`,
 `round_negative_midpoints_are_even_too`,
-`signed_consumption_is_checked_after_refunds_cancel_large_heads`.
+`overflow_is_error_never_wrap`.
 
 `priced_charge` amounts and rates are never negative (trigger
 `priced_charge_nonnegative`); signed movement lives in `adjustment`. An

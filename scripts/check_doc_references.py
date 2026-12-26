@@ -22,6 +22,9 @@ operation, would pass an existence check:
 
 The highest migration version must also appear as "version N".
 
+The other files in docs/ name the tests that prove what they say. Such a name must
+still exist in the source: a removed test would leave a claim that nothing checks.
+
 Usage: scripts/check_doc_references.py [FILE.md ...]
 Defaults to ARCHITECTURE.md and STRUCTURE.md, and always checks the canonical
 table and operation inventories. Exits 1 on any miss.
@@ -53,6 +56,14 @@ def tracked_paths():
 def source_text():
     out = subprocess.check_output(["git", "ls-files", "*.rs", "*Cargo.toml"], cwd=ROOT, text=True)
     return "\n".join((ROOT / p).read_text() for p in out.split())
+
+
+def lost_test_names(text, source):
+    """Test names in a document that the source no longer has. A lowercase name of
+    25 characters or more is one; the shorter ones are fields, tables and codes of
+    other programs as well."""
+    words = set(re.findall(r"\w+", source))
+    return sorted(set(re.findall(r"`([a-z0-9_]{25,})`", text)) - words)
 
 
 def migrations():
@@ -216,6 +227,10 @@ def main(argv):
                 f"{name}: operation list differs from PUBLIC_OPERATION_NAMES; "
                 f"missing {sorted(operations - listed)}, extra {sorted(listed - operations)}"
             )
+
+    for path in sorted((ROOT / "docs").glob("*.md")):
+        for name in lost_test_names(path.read_text(), source):
+            misses.append(f"docs/{path.name}: `{name}` is not in the source")
 
     overview_bytes = sum(len((ROOT / n).read_bytes()) for n in OVERVIEW_FILES)
     if overview_bytes > MAX_OVERVIEW_BYTES:

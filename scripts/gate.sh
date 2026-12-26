@@ -44,6 +44,10 @@ if [ ! -x "$doctor_manifest_tool" ]; then
   exit 1
 fi
 "$doctor_manifest_tool" --crate crates/astrocyte-module --check
+step "tests of these checks and of the train scripts"
+"$gate_python" scripts/test_ci_checks.py
+bash scripts/test-cortexkit-layout.sh
+bash scripts/test-train-push-lock-drift.sh
 step "Release binary check fixtures"
 python3 scripts/release/test_glibc_floor.py
 python3 scripts/release/test_windows_crt.py

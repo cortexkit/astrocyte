@@ -116,7 +116,7 @@ Test: `every_operation_name_reaches_its_own_handler`.
 
 | Operation | Kind | Request fields (required unless marked `?`) |
 |---|---|---|
- | `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?` |
+| `budget.verdict` | admission | `request_id`, `kind`, `est_cost_nanos?`, `max_cost_nanos?`, `agent_id?`, `project_id?`, `credential_id?`, `decision_id?`, `hold_id?`, `media?`, `card?` |
 | `budget.release` | admission | `hold_id` |
 | `budget.withdraw` | admission | `request_id` |
  | `spend.limits.status` | read | none |
@@ -1622,9 +1622,8 @@ Tests: `a_notice_is_sent_only_after_its_steps_commit`,
 `a_verdict_changed_by_a_late_earlier_step_is_sent_again`,
 `a_read_from_beyond_the_window_is_refused_cursor_expired`,
 `the_feed_is_refused_to_simulators_computers_and_other_modules`,
-`a_subscriber_that_falls_behind_its_queue_ends_lagged`,
+`a_lagged_subscriber_releases_its_slot_while_the_sink_is_blocked`,
 `a_drain_ends_every_step_subscription_before_goodbye`,
-`two_subscribers_both_receive_a_notice`,
 `each_runners_event_is_served_as_a_runner_row`,
 `a_file_row_for_the_step_supersedes_the_runner_row`,
 `a_runner_event_after_the_file_row_leaves_the_file_row_newest`,

@@ -112,6 +112,12 @@ jobs:
           python3 scripts/check-file-sizes.py --self-test
           python3 scripts/check-file-sizes.py
 
+      - name: Tests of these checks and of the train scripts
+        run: |
+          "$RUNNER_TEMP/astrocyte-python/bin/python" scripts/test_ci_checks.py
+          bash scripts/test-cortexkit-layout.sh
+          bash scripts/test-train-push-lock-drift.sh
+
       - name: Release binary check fixtures
         run: |
           python3 scripts/release/test_glibc_floor.py
