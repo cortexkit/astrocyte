@@ -799,7 +799,7 @@ Rules that affect what is recorded:
   `an_unreadable_call_inside_a_response_is_set_aside_with_its_place`,
   `an_unknown_shape_costs_the_response_nothing`,
   `a_response_recorded_before_only_gains_the_calls_inside_it`,
-  `steps_do_not_depend_on_the_chats_calls_that_are_no_steps`.
+  `steps_do_not_depend_on_calls_beside_the_chat`.
 - Forking an OpenCode session writes its earlier messages again under a new
   session, with new ids but the same times and token counts. One provider
   response is one call, whichever copy is read first, so before recording a call
@@ -931,7 +931,8 @@ Rules that affect what is recorded:
   chat had lost its cache. The cache reads, the step feed, the speed figures and
   every count of steps therefore leave it out. The producer reference tells it
   apart: `compaction:*` for OpenCode 2, `pi:operation:*` for Pi,
-  `omp:operation:*` for Oh My Pi and `kimi:operation:*` for Kimi Code. The list is in
+  `omp:operation:*` for Oh My Pi, `kimi:operation:*` for Kimi Code, and
+  `*:advisor:*` and `*:compaction:*` for the calls inside a Claude Code response. The list is in
   `astrocyte-core/src/side_calls.rs`. Earlier versions showed Pi's operations as
   steps. A Pi `cache_warm` entry has never counted as a use of the cache when the
   cause of a rewrite is looked for, because its transcript doesn't say when the
@@ -1237,7 +1238,7 @@ names the harness field it came from, and `kind` is `billed`. Test:
 
 | Source key | `input` | `cache_read` | `cache_write` | `output` | `reasoning` |
 |---|---|---|---|---|---|
-| `claude-code` | `input_tokens` | `cache_read_input_tokens` | 5-minute and 1-hour writes as units `token_cache_5m` and `token_cache_1h`; unsplit `cache_creation_input_tokens` as `token` | `output_tokens` | not reported |
+| `claude-code` | `input_tokens` | `cache_read_input_tokens` | 5-minute and 1-hour writes as units `token_cache_5m` and `token_cache_1h`; unsplit `cache_creation_input_tokens` as `token`; see below for a response of several turns | `output_tokens` | not reported |
 | `codex` | `input_tokens - cached_input_tokens - cache_write_input_tokens`; an absent write takes nothing out | `cached_input_tokens` | `cache_write_input_tokens` | `output_tokens - reasoning_output_tokens` | `reasoning_output_tokens` |
 | `opencode` | `input` | `cacheRead` | `cacheWrite` | `output` (excludes reasoning) | `reasoning` |
 | `pi` | `input` | `cacheRead` | `cacheWrite`; with a `cacheWrite1h` above zero and at most as large, that part as `token_cache_1h` and the rest as `token_cache_5m` | `output - reasoning`; a record with reasoning above output is set aside | `reasoning` |
@@ -1247,6 +1248,19 @@ names the harness field it came from, and `kind` is `billed`. Test:
 | `omp` | `input`; underivable beside a non-zero `cacheWrite` the total does not place | `cacheRead` | `cacheWrite`; divided like Pi's by `cttl.ephemeral1h` | `output - reasoningTokens`, or gross `output` when `reasoningTokens` is absent | `reasoningTokens` |
 | `kimi`, Kimi CLI | `input_other`; underivable beside a non-zero `input_cache_creation` | `input_cache_read` | `input_cache_creation` | `output`, including reasoning | not reported |
 | `kimi`, Kimi Code | `inputOther`, which its source says excludes both cache counts | `inputCacheRead` | `inputCacheCreation` | `output`, including reasoning | not reported |
+
+If the model asks for advice and then goes on, a Claude Code response has several
+`message` entries in `usage.iterations`. Its total of cache writes adds them up,
+but its split by lifetime is the first one's. The reader then adds up the splits
+of the entries, provided that they give exactly the total, and the two
+measurements name `usage.iterations` in their source. Otherwise the response's own
+split counts, as for every other response. Version 0.1.0 always stored that split,
+or the total without a lifetime. Reading such a call again is an exact
+redelivery, and its row stays as it is. Tests:
+`cache_writes_of_every_turn_keep_their_lifetime`,
+`a_response_recorded_before_only_gains_the_calls_inside_it`,
+`a_total_recorded_before_without_a_lifetime_is_the_same_call`,
+`only_a_grown_split_from_the_parts_restates_the_first_turns_split`.
 
 Tests: `disjoint_roles_subtract_cached_input_and_reasoning_output`,
 `cached_and_written_tokens_are_both_subtracted_from_the_input`,

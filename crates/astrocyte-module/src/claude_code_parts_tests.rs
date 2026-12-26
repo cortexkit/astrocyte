@@ -339,3 +339,92 @@ fn an_unreadable_call_inside_a_response_is_set_aside_with_its_place() {
     assert_eq!(places.len(), 1, "both stand in one line: {places:?}");
     assert!(places[0][0].as_str().unwrap().ends_with(":line:2"));
 }
+
+/// The unit, source and tokens of each cache write of a call.
+fn cache_writes(state: &SharedState, id: &str) -> Vec<Value> {
+    let mut writes = rows(state, QUANTITIES);
+    writes.retain(|row| row[0] == id && row[1] == "cache_write");
+    writes
+        .into_iter()
+        .map(|row| json!([row[2], row[3], row[4]]))
+        .collect()
+}
+
+const HOUR_OF_RESPONSE: &str = "usage.cache_creation.ephemeral_1h_input_tokens";
+const SHORT_OF_RESPONSE: &str = "usage.cache_creation.ephemeral_5m_input_tokens";
+const HOUR_OF_TURNS: &str = "usage.iterations.cache_creation.ephemeral_1h_input_tokens";
+const SHORT_OF_TURNS: &str = "usage.iterations.cache_creation.ephemeral_5m_input_tokens";
+
+/// The response's own split leaves out what the model wrote after the advice.
+#[test]
+fn cache_writes_of_every_turn_keep_their_lifetime() {
+    let home = TempDir::new().unwrap();
+    // The turns don't add up to the total, so nothing says what is missing.
+    let mut short = advised();
+    short["iterations"][2]["cache_creation"]["ephemeral_5m_input_tokens"] = json!(1_180);
+    // Measured records have a zero total beside a split.
+    let mut zero = advised();
+    zero["cache_creation_input_tokens"] = json!(0);
+    // One turn alone is the response.
+    let mut single = advised();
+    single["iterations"].as_array_mut().unwrap().truncate(2);
+    write(
+        &home,
+        "chat.jsonl",
+        &[
+            line("chat", "req_1", 0, &advised()),
+            line("chat", "req_2", 1, &short),
+            line("chat", "req_3", 2, &zero),
+            line("chat", "req_4", 3, &single),
+        ],
+    );
+    let state = test_state();
+    read_again(&state, &home);
+    assert_eq!(
+        cache_writes(&state, "req_1"),
+        [
+            json!(["token_cache_1h", HOUR_OF_TURNS, 11_142]),
+            json!(["token_cache_5m", SHORT_OF_TURNS, 1_181]),
+        ]
+    );
+    for id in ["req_2", "req_3", "req_4"] {
+        assert_eq!(
+            cache_writes(&state, id),
+            [
+                json!(["token_cache_1h", HOUR_OF_RESPONSE, 11_142]),
+                json!(["token_cache_5m", SHORT_OF_RESPONSE, 0]),
+            ],
+            "{id}"
+        );
+    }
+}
+
+/// If the first turn wrote nothing, the earlier version stored the total without
+/// a lifetime. That is the same call too.
+#[test]
+fn a_total_recorded_before_without_a_lifetime_is_the_same_call() {
+    let home = TempDir::new().unwrap();
+    let mut used = advised();
+    used["cache_creation_input_tokens"] = json!(1_181);
+    used["cache_creation"]["ephemeral_1h_input_tokens"] = json!(0);
+    used["iterations"][0] = entry("message", None, usage(2, 300, 63_253, [0, 0]));
+    write(&home, "chat.jsonl", &[line("chat", "req_1", 0, &used)]);
+    let state = test_state();
+    let mut before = advised_as_before();
+    before.as_array_mut().unwrap().truncate(3);
+    let total = measured(
+        "cache_write",
+        "token",
+        "usage.cache_creation_input_tokens",
+        1_181,
+    );
+    before.as_array_mut().unwrap().push(total);
+    record_as_before(&state, "req_1", 0, &before);
+
+    let outcome = read_again(&state, &home);
+    assert_eq!((outcome.rows_recorded, outcome.exact_redeliveries), (1, 1));
+    assert_eq!(
+        cache_writes(&state, "req_1"),
+        [json!(["token", "usage.cache_creation_input_tokens", 1_181])]
+    );
+}

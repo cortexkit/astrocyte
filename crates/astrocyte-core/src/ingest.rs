@@ -18,6 +18,7 @@ use crate::fact::{event_id, ChargeBasis};
 use crate::project_root;
 
 mod budget_stamp;
+mod claude_cache_split;
 mod earlier_forms;
 pub use budget_stamp::EventOwner;
 pub use earlier_forms::{
@@ -431,6 +432,10 @@ impl EventPayload {
     /// restated by the same output re-sent with reasoning subtracted, which is
     /// how the current wire mapping represents it. See
     /// [`restates_inclusive_output`] for the exact conditions.
+    ///
+    /// Likewise, the cache writes of a Claude Code response that were stored by
+    /// its first turn's split are restated by those of all its turns. See
+    /// [`claude_cache_split`].
     fn restated_by(
         &self,
         incoming: &EventRecordRequest,
@@ -469,18 +474,25 @@ impl EventPayload {
         {
             return false;
         }
-        let mut measurements = incoming.measurements.iter().collect::<Vec<_>>();
+        let same_writes = claude_cache_split::restates_first_turns_split(
+            &self.measurements,
+            &incoming.measurements,
+        );
+        let compared =
+            |measurement: &&MeasurementInput| !same_writes || measurement.role != "cache_write";
+        let stored = self.measurements.iter().filter(compared);
+        let mut measurements = incoming
+            .measurements
+            .iter()
+            .filter(compared)
+            .collect::<Vec<_>>();
         measurements
             .sort_by(|left, right| (&left.role, &left.unit).cmp(&(&right.role, &right.unit)));
         let restated_output = restates_inclusive_output(&self.measurements, &incoming.measurements);
-        (self.measurements.len() == measurements.len()
-            && self
-                .measurements
-                .iter()
-                .zip(&measurements)
-                .all(|(stored, incoming)| {
-                    stored == *incoming || (stored.role == "output" && restated_output.is_some())
-                }))
+        (stored.clone().count() == measurements.len()
+            && stored.zip(&measurements).all(|(stored, incoming)| {
+                stored == *incoming || (stored.role == "output" && restated_output.is_some())
+            }))
             || earlier_forms::restated(&incoming.producer, &self.measurements, &measurements)
     }
 

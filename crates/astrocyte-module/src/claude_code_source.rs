@@ -715,6 +715,11 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
     } else {
         "usage"
     };
+    let writes = if usage.split_from_turns {
+        "usage.iterations"
+    } else {
+        field
+    };
     let measurements = [
         ("input", "token", "input_tokens", usage.input),
         ("output", "token", "output_tokens", usage.output),
@@ -748,6 +753,7 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
     ]
     .into_iter()
     .filter_map(|(role, unit, source, quantity)| {
+        let field = if role == "cache_write" { writes } else { field };
         quantity.map(|quantity| (role, unit, format!("{field}.{source}"), quantity))
     })
     .map(|(role, unit, source, quantity)| {

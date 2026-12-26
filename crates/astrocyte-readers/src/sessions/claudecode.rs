@@ -170,6 +170,10 @@ struct EntryTypeProbe {
 /// positive, keep the flat count rather than lose those reported tokens.
 /// As with a record without a split, store it in `cache_write_unsplit`:
 /// attributing it to 5m or 1h would be a guess.
+///
+/// If the model took several turns in the response, the flat count adds them all
+/// up, but the split is the first turn's. Then the splits of the turns in
+/// `usage.iterations` count, provided that they add up to the flat count.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaudeCallUsage {
     pub input: Option<u64>,
@@ -178,25 +182,32 @@ pub struct ClaudeCallUsage {
     pub cache_write_5m: Option<u64>,
     pub cache_write_1h: Option<u64>,
     pub cache_write_unsplit: Option<u64>,
+    /// The split was added up from the turns in `usage.iterations`.
+    pub split_from_turns: bool,
 }
 
 impl ClaudeCallUsage {
-    fn from_usage(usage: &ClaudeUsage) -> Self {
+    fn from_usage(usage: &ClaudeUsage, parts: &ResponseParts) -> Self {
         let flat = usage.cache_creation_input_tokens;
-        let (cache_write_5m, cache_write_1h, cache_write_unsplit) = match &usage.cache_creation {
-            Some(split)
-                if split.ephemeral_5m_input_tokens.unwrap_or_default() > 0
-                    || split.ephemeral_1h_input_tokens.unwrap_or_default() > 0
-                    || flat.unwrap_or_default() == 0 =>
-            {
-                (
-                    split.ephemeral_5m_input_tokens,
-                    split.ephemeral_1h_input_tokens,
-                    None,
-                )
-            }
-            _ => (None, None, flat),
-        };
+        let turns = parts.cache_writes_of_turns().filter(|[short, long]| {
+            flat.is_some_and(|flat| flat > 0) && short.checked_add(*long) == flat
+        });
+        let (cache_write_5m, cache_write_1h, cache_write_unsplit) =
+            match (turns, &usage.cache_creation) {
+                (Some([short, long]), _) => (Some(short), Some(long), None),
+                (None, Some(split))
+                    if split.ephemeral_5m_input_tokens.unwrap_or_default() > 0
+                        || split.ephemeral_1h_input_tokens.unwrap_or_default() > 0
+                        || flat.unwrap_or_default() == 0 =>
+                {
+                    (
+                        split.ephemeral_5m_input_tokens,
+                        split.ephemeral_1h_input_tokens,
+                        None,
+                    )
+                }
+                _ => (None, None, flat),
+            };
         Self {
             input: usage.input_tokens,
             output: usage.output_tokens,
@@ -204,6 +215,7 @@ impl ClaudeCallUsage {
             cache_write_5m,
             cache_write_1h,
             cache_write_unsplit,
+            split_from_turns: turns.is_some(),
         }
     }
 
@@ -253,6 +265,7 @@ impl ClaudeCallUsage {
         grew |= field(&mut self.cache_write_5m, later.cache_write_5m)?;
         grew |= field(&mut self.cache_write_1h, later.cache_write_1h)?;
         grew |= field(&mut self.cache_write_unsplit, later.cache_write_unsplit)?;
+        self.split_from_turns |= later.split_from_turns;
         Ok(grew)
     }
 }
@@ -1027,7 +1040,8 @@ fn parse_line(
     // local notice whose counters are all zero or absent, so a record like
     // that is still counted and not ingested. A `requestId` that is absent,
     // null or empty counts as missing.
-    let usage_counts = ClaudeCallUsage::from_usage(usage);
+    let parts = ResponseParts::read(&usage.iterations);
+    let usage_counts = ClaudeCallUsage::from_usage(usage, &parts);
     let request_id = entry.request_id.filter(|id| !id.is_empty());
     let key = match (&request_id, &message.id) {
         (Some(request_id), _) => request_id.clone(),
@@ -1044,7 +1058,6 @@ fn parse_line(
         }
     };
     counts.usage_records += 1;
-    let parts = ResponseParts::read(&usage.iterations);
     counts.unknown_parts += parts.unknown;
     let record = UsageRecord {
         key,
@@ -2153,6 +2166,7 @@ mod tests {
                 cache_write_5m: Some(0),
                 cache_write_1h: Some(354),
                 cache_write_unsplit: None,
+                split_from_turns: false,
             }
         );
         assert_eq!(call.records, 1, "the replay copy is not folded in");

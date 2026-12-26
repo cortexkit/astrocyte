@@ -43,6 +43,7 @@ pub(super) struct FinishedCall {
     stop_reason: u8,
     /// Index into `words`, or `NO_WORD`.
     speed: u8,
+    split_from_turns: bool,
 }
 
 const COUNTERS: usize = 6;
@@ -78,6 +79,8 @@ fn usage_counters(usage: &ClaudeCallUsage) -> [Option<u64>; COUNTERS] {
         cache_write_5m,
         cache_write_1h,
         cache_write_unsplit,
+        // No count: `FinishedCall` has a field for it.
+        split_from_turns: _,
     } = usage;
     [
         *input,
@@ -165,6 +168,7 @@ impl FinishedCalls {
             present,
             stop_reason: self.word_index(stop_reason.as_deref())?,
             speed: self.word_index(speed.as_deref())?,
+            split_from_turns: usage.split_from_turns,
         })
     }
 
@@ -228,6 +232,7 @@ impl FinishedCalls {
                     cache_write_5m: counter(3),
                     cache_write_1h: counter(4),
                     cache_write_unsplit: counter(5),
+                    split_from_turns: row.split_from_turns,
                 },
                 speed: self.word(row.speed),
                 records: row.records,
@@ -290,6 +295,7 @@ mod tests {
                     input: Some(0),
                     output: Some(u64::from(u32::MAX)),
                     cache_write_1h: Some(5),
+                    split_from_turns: true,
                     ..ClaudeCallUsage::default()
                 },
                 speed: Some("fast".into()),

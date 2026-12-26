@@ -54,9 +54,31 @@ pub(super) struct ResponseParts {
     /// Entries of a type this version doesn't know. Nothing says whether the
     /// response's own counts include them.
     pub(super) unknown: u64,
+    /// How many turns the response's own model took.
+    turns: usize,
+    /// The cache writes of all turns together, for five minutes and for an hour.
+    /// `None` if one of them can't be read.
+    turn_writes: Option<[u64; 2]>,
+}
+
+/// The cache writes of one turn, for five minutes and for an hour.
+fn turn_writes(turn: &Value) -> Option<[u64; 2]> {
+    let split = ClaudeUsage::deserialize(turn).ok()?.cache_creation;
+    Some(split.map_or([0, 0], |split| {
+        [
+            split.ephemeral_5m_input_tokens.unwrap_or(0),
+            split.ephemeral_1h_input_tokens.unwrap_or(0),
+        ]
+    }))
 }
 
 impl ResponseParts {
+    /// The cache writes of a response in which the model took several turns, for
+    /// five minutes and for an hour. The response's own split is the first turn's.
+    pub(super) fn cache_writes_of_turns(&self) -> Option<[u64; 2]> {
+        self.turn_writes.filter(|_| self.turns > 1)
+    }
+
     /// Read `usage.iterations`; null if the response has none.
     pub(super) fn read(iterations: &Value) -> Self {
         let mut parts = Self::default();
@@ -70,7 +92,18 @@ impl ResponseParts {
         };
         for entry in entries {
             let kind = match entry.get("type").and_then(Value::as_str) {
-                Some("message") => continue,
+                Some("message") => {
+                    let turn = turn_writes(entry);
+                    parts.turn_writes = if parts.turns == 0 {
+                        turn
+                    } else {
+                        parts.turn_writes.zip(turn).and_then(|(sum, turn)| {
+                            Some([sum[0].checked_add(turn[0])?, sum[1].checked_add(turn[1])?])
+                        })
+                    };
+                    parts.turns += 1;
+                    continue;
+                }
                 Some("advisor_message") => PartKind::Advisor,
                 Some("compaction") => PartKind::Compaction,
                 _ => {
@@ -89,7 +122,7 @@ impl ResponseParts {
                     .map(str::to_owned),
                 usage: ClaudeUsage::deserialize(entry)
                     .ok()
-                    .map(|usage| ClaudeCallUsage::from_usage(&usage)),
+                    .map(|usage| ClaudeCallUsage::from_usage(&usage, &Self::default())),
             });
         }
         parts
