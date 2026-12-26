@@ -148,7 +148,7 @@ pub struct ExportPage {
     pub cursor: SourceCursor,
     /// The producer's newest position when it served this page.
     pub high_water: SourceCursor,
-    pub events: Vec<EventRecordRequest>,
+    /// The page's facts, each with its position in the producer's sequence.
     pub(crate) broca_facts: Vec<(i64, broca_source::BrocaFact)>,
     pub set_aside: Vec<SetAsideRecord>,
     /// This is a producer-provided exact count, not a sequence-number
@@ -1518,7 +1518,6 @@ mod tests {
                 set_aside: Vec::new(),
                 cursor: cursor.clone(),
                 high_water: cursor,
-                events: Vec::new(),
                 pending_known: 0,
                 pending_unknown: false,
             })
@@ -1973,7 +1972,6 @@ mod loop_tests {
                     lineage: "live:1".into(),
                     ordinal: 9,
                 },
-                events: Vec::new(),
                 pending_known: 0,
                 pending_unknown: false,
             })
@@ -2168,7 +2166,7 @@ mod loop_tests {
             ) -> Result<ExportPage, PullError> {
                 self.0.store(3, Ordering::Relaxed);
                 let mut page = PricingSource.pull(since, limit)?;
-                page.events.clear();
+                page.broca_facts.clear();
                 page.cursor.ordinal = 6;
                 page.high_water.ordinal = 6;
                 Ok(page)
@@ -2398,7 +2396,7 @@ mod loop_tests {
             )
             .unwrap();
             Ok(ExportPage {
-                broca_facts: Vec::new(),
+                broca_facts: vec![broca_source::sequenced_call(7, event)],
                 set_aside: Vec::new(),
                 cursor: SourceCursor {
                     lineage: "pricing:1".into(),
@@ -2408,7 +2406,6 @@ mod loop_tests {
                     lineage: "pricing:1".into(),
                     ordinal: 7,
                 },
-                events: vec![event],
                 pending_known: 0,
                 pending_unknown: false,
             })

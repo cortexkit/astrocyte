@@ -59,10 +59,7 @@ pub(super) fn drain_once_in_lane(
     };
     validate_page(&page)?;
     source.refuse_regression(current.as_ref(), &page)?;
-    if !mode.has_work(
-        page.events.len() + page.broca_facts.len(),
-        page.set_aside.len(),
-    ) {
+    if !mode.has_work(page.broca_facts.len(), page.set_aside.len()) {
         return Ok(DrainOutcome::default());
     }
     let cursor = &page.cursor;
@@ -83,22 +80,6 @@ pub(super) fn drain_once_in_lane(
             // it in the same transaction as the cursor it records.
             harness_drain::ensure_runtime_row_in_tx(tx, &source_key)
                 .map_err(|error| format!("initialize source runtime: {error}"))?;
-            let mut events_recorded = 0;
-            let mut quarantined_redeliveries = 0;
-            let mut newly_recorded = 0;
-            for event in &page.events {
-                let disposition = record_read_call(
-                    state,
-                    tx,
-                    event,
-                    now_ms,
-                    source_key == broca_source::BROCA_SOURCE_KEY,
-                )?;
-                quarantined_redeliveries +=
-                    usize::from(disposition == RecordDisposition::QuarantinedRedelivery);
-                newly_recorded += usize::from(disposition == RecordDisposition::Recorded);
-                events_recorded += 1;
-            }
             let mut set_aside = page.set_aside;
             let recorded = record_broca_facts(
                 state,
@@ -114,9 +95,6 @@ pub(super) fn drain_once_in_lane(
                 &mut set_aside,
                 now_ms,
             )?;
-            events_recorded += recorded.events;
-            quarantined_redeliveries += recorded.quarantined;
-            newly_recorded += recorded.new_calls;
             let newly_seen =
                 harness_drain::record_set_aside_in_tx(tx, &source_key, &set_aside, now_ms)?;
             let mark: harness_drain::Mark = {
@@ -159,13 +137,13 @@ pub(super) fn drain_once_in_lane(
             Ok((
                 (
                     DrainOutcome {
-                        events_recorded,
-                        quarantined_redeliveries,
+                        events_recorded: recorded.events,
+                        quarantined_redeliveries: recorded.quarantined,
                         consumed_ordinal: Some(cursor.ordinal),
                         high_water_ordinal: Some(persisted_high_water_ordinal),
                     },
                     newly_seen,
-                    newly_recorded,
+                    recorded.new_calls,
                 ),
                 mark,
             ))
@@ -251,7 +229,7 @@ pub(crate) fn record_broca_facts(
                     });
                     false
                 } else {
-                    let disposition = record_read_call(state, tx, event, now_ms, true)?;
+                    let disposition = record_read_call(state, tx, event, now_ms)?;
                     let quarantined = disposition == RecordDisposition::QuarantinedRedelivery;
                     recorded.new_calls += usize::from(disposition == RecordDisposition::Recorded);
                     recorded.quarantined += usize::from(quarantined);
@@ -283,18 +261,15 @@ fn record_read_call(
     tx: &Transaction<'_>,
     event: &EventRecordRequest,
     now_ms: i64,
-    model_runner: bool,
 ) -> Result<RecordDisposition, String> {
     // Re-reading a local store is not a producer redelivery and does not write
     // redelivery_log. A conflicting payload is still quarantined.
     let outcome = state
         .record_credential_event_in_tx(tx, event, now_ms, DeliveryPath::Read)
         .map_err(|error| format!("record producer event: {error:?}"))?;
-    if model_runner {
-        state
-            .link_budget_event(tx, &outcome, hold_request(event), now_ms)
-            .map_err(|error| format!("link Model Runner event to budget hold: {error}"))?;
-    }
+    state
+        .link_budget_event(tx, &outcome, hold_request(event), now_ms)
+        .map_err(|error| format!("link Model Runner event to budget hold: {error}"))?;
     Ok(outcome.disposition)
 }
 
@@ -671,7 +646,6 @@ mod tests {
                     lineage: "instance-a:3".into(),
                     ordinal: 8,
                 },
-                events: Vec::new(),
                 pending_known: 1,
                 pending_unknown: false,
             })
@@ -784,11 +758,10 @@ mod tests {
                 ordinal: self.seq,
             };
             Ok(ExportPage {
-                broca_facts: Vec::new(),
+                broca_facts: vec![broca_source::sequenced_call(self.seq, event)],
                 set_aside: Vec::new(),
                 cursor: cursor.clone(),
                 high_water: cursor,
-                events: vec![event],
                 pending_known: 0,
                 pending_unknown: false,
             })
@@ -870,7 +843,7 @@ mod tests {
             )
             .unwrap();
             Ok(ExportPage {
-                broca_facts: Vec::new(),
+                broca_facts: vec![broca_source::sequenced_call(507, event)],
                 set_aside: Vec::new(),
                 cursor: SourceCursor {
                     lineage: "inst:2".into(),
@@ -880,7 +853,6 @@ mod tests {
                     lineage: self.high_water_lineage.into(),
                     ordinal: 506,
                 },
-                events: vec![event],
                 pending_known: 0,
                 pending_unknown: true,
             })
@@ -1121,11 +1093,10 @@ mod harness_ingest_tests {
                 ordinal: 7,
             };
             Ok(ExportPage {
-                broca_facts: Vec::new(),
+                broca_facts: vec![broca_source::sequenced_call(7, event)],
                 set_aside: Vec::new(),
                 cursor: position.clone(),
                 high_water: position,
-                events: vec![event],
                 pending_known: 0,
                 pending_unknown: false,
             })

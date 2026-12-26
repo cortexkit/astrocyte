@@ -8,8 +8,10 @@ fn bounded_page(cursor: i64, events: Vec<EventRecordRequest>, pending: bool) -> 
             lineage: "fake-opencode:1".into(),
             ordinal: 2,
         },
-        events,
-        broca_facts: Vec::new(),
+        broca_facts: events
+            .into_iter()
+            .map(|event| broca_source::sequenced_call(cursor, event))
+            .collect(),
         set_aside: Vec::new(),
         pending_known: 0,
         pending_unknown: pending,

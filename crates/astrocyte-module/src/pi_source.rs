@@ -3830,11 +3830,10 @@ INSERT INTO payer_meta VALUES('schema_version','1'),('incarnation','pi-fixture')
                 ordinal: 7,
             };
             Ok(ExportPage {
-                broca_facts: Vec::new(),
+                broca_facts: vec![crate::refresher::broca_source::sequenced_call(7, event)],
                 set_aside: Vec::new(),
                 cursor: cursor.clone(),
                 high_water: cursor,
-                events: vec![event],
                 pending_known: 0,
                 pending_unknown: false,
             })

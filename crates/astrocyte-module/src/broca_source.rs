@@ -437,6 +437,14 @@ impl BrocaFact {
     }
 }
 
+/// One call as the fact at `export_seq`, naming no agent, run or flow, for the
+/// pages test producers serve.
+#[cfg(test)]
+pub(crate) fn sequenced_call(export_seq: i64, event: EventRecordRequest) -> (i64, BrocaFact) {
+    let fact = BrocaFact::Event(event, CallKind::Segment, ScopeStamp::default());
+    (export_seq, fact)
+}
+
 /// Decode one row by the `kind` its fact carries.
 ///
 /// A segment with no `kind` is a session fact and is decoded exactly as the
@@ -572,7 +580,6 @@ fn page_from_snapshot(snapshot: Snapshot, path: &Path) -> Result<ExportPage, Pul
     // `refuse_broca_regression` to refuse.
     let high_water = snapshot.high_water.max(consumed);
     Ok(ExportPage {
-        events: Vec::new(),
         broca_facts,
         set_aside,
         cursor: SourceCursor {

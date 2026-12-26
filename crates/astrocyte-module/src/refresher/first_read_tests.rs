@@ -339,7 +339,6 @@ impl SourceClient for PagedProducer {
             set_aside: Vec::new(),
             cursor: at(100 - i64::try_from(left).unwrap()),
             high_water: at(100),
-            events: Vec::new(),
             pending_known: 0,
             pending_unknown: left > 0,
         })

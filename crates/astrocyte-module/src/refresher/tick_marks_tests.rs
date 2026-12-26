@@ -141,7 +141,6 @@ impl SourceClient for QuietBroca {
             set_aside: Vec::new(),
             cursor: position.clone(),
             high_water: position,
-            events: Vec::new(),
             pending_known: 0,
             pending_unknown: false,
         })

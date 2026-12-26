@@ -349,7 +349,10 @@ pub(crate) mod tests {
     impl SourceClient for OneEvent {
         fn pull(&self, _since: Option<SourceCursor>, _limit: u32) -> Result<ExportPage, PullError> {
             Ok(ExportPage {
-                broca_facts: Vec::new(),
+                broca_facts: vec![crate::refresher::broca_source::sequenced_call(
+                    1,
+                    self.0.clone(),
+                )],
                 set_aside: Vec::new(),
                 cursor: SourceCursor {
                     lineage: "fusiform-loop-test:1".into(),
@@ -359,7 +362,6 @@ pub(crate) mod tests {
                     lineage: "fusiform-loop-test:1".into(),
                     ordinal: 1,
                 },
-                events: vec![self.0.clone()],
                 pending_known: 0,
                 pending_unknown: false,
             })
