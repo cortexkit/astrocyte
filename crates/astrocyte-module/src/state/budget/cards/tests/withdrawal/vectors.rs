@@ -41,7 +41,10 @@ async fn budget_card_wait_v1_served_vectors() {
     params["agent_id"] = json!("example-agent");
     params["credential_id"] = json!("example-sign-in");
     let pending = ask(&state, &params, NOW);
-    file(&state, &peer).await;
+    // The published card is one from before cards saved a balance.
+    remove_saved_balance(&state, pending_id(&pending));
+    tick(&state, &peer, NOW).await;
+    assert!(state.flush_budget_mirror().unwrap());
 
     let mut filing = peer.0.lock().unwrap().filings[0].clone();
     assert_eq!(filing["requester_ref"], pending_id(&pending));

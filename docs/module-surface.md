@@ -2505,14 +2505,34 @@ The scope is display data; it does not grant permission. The `prompt` and
 
 - An ordinary card has `scope.spend_kind: "limit"`, `limit` (the scope of
   the crossed limit), `agent_id` when known, and `project_id` or `credential_id`
-  for project or sign-in limits, respectively. When the request has no estimate,
-  the prompt says "The price of this request isn't known." and a `Price` fact
-  reads `Not known`, in place of the amount it needs. The card names every limit
-  that the request passes. The first sentence of the prompt, `scope.limit` and the
-  first two facts are about the first one. Each further limit adds a sentence such
-  as "It also passes your $500.00 monthly limit." and a fact such as
-  `Overall monthly limit`: `$500.00 limit, $498.20 spent`. Test:
-  `budget_card_names_every_limit_that_the_request_passes`.
+  for project or sign-in limits, respectively. Its title is `Spending limit`,
+  because a request can pass a limit that still has room. The card names every
+  limit that the request passes. The first sentence of the prompt, `scope.limit`
+  and the first four facts are about the first one.
+  - The first sentence says what is left, as in "Your $5.00 daily limit has $2.20
+    left after reservations.", or "Your $5.00 daily limit is used up." The other
+    scopes read "This sign-in's", "This project's" and "This Fonso's". What is left
+    is the limit less everything counted: paid, reserved and estimated spend on all
+    computers.
+  - The next sentence is "This request could cost $4.00." or "The price of this
+    request isn't known." When a step brings back the reservation of an ended hold,
+    or first names a sign-in, it can add more than its own estimate. Then the card
+    adds "Including the earlier reservation, this would add $8.00 to the total."
+  - Each further limit adds a sentence of the first form.
+  - The facts are the limit, `Paid today` or `Paid this month`, `Reserved` (open
+    holds), `Estimated, price pending` (ended holds whose reported call has no
+    price yet), and `Estimated request cost`, or `Price` with `Not known`. Only
+    `Paid` is money that was spent. Each further limit has one fact, such as
+    `Overall monthly limit`: `$500.00 limit, $498.20 counted, $1.80 left`.
+
+  These amounts are saved with the card when its request is checked and don't change
+  afterwards. A card that replaces another one shows its own check. A card saved
+  before the Spending Tracker kept the split has the title `Spending limit reached`
+  and its earlier text, also when it is sent again. The verdict's `limit` is
+  unchanged and has no `held_nanos`. See the
+  [served examples](../crates/astrocyte-module/test-vectors/spend-card-balance-v1/README.md).
+  Tests: `budget_card_names_every_limit_that_the_request_passes`,
+  `budget_card_sends_the_same_body_after_a_restart_and_more_spending`.
 - A media card has `scope.spend_kind: "media"`, no top-level `limit`, and
   `request_id` plus the available owner IDs. `scope.workspace_id` is present
   for any reason when the request's project placement resolved a workspace at

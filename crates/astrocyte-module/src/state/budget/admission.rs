@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use astrocyte_core::budget_holds::{
-    store::{BudgetCard, CardContext},
+    store::{BudgetCard, CardBalance, CardContext, CardFilingRequest},
     AllowanceGrant, Hold, HoldOwner, Increment, Lapsed, RequestTerms, ReservationAmounts,
     ReservedSpend,
 };
@@ -430,8 +430,11 @@ impl Published {
             );
             Ok(reply)
         };
-        let crossed = match projection {
-            Ok(crossed) => crossed,
+        let Crossings {
+            limits: crossed,
+            balance,
+        } = match projection {
+            Ok(crossings) => crossings,
             Err(limit) => return record(&mut self.ledger, Verdict::Refuse { limit: *limit }),
         };
         if let Some(limit) = crossed.first().cloned() {
@@ -456,11 +459,13 @@ impl Published {
                 });
                 let mut card =
                     cards::new_card(&request, &owner, placement, key, &limit, capabilities, now);
-                if let Some(filing_request) = filing_request {
-                    card.filing_request = Some(filing_request);
-                } else {
-                    cards::record_filing_request(&mut card, &request, spender_module);
-                }
+                let filing_request = filing_request
+                    .unwrap_or_else(|| cards::filing_request(&request, spender_module));
+                // A card that replaces another one shows the amounts of its own check.
+                card.filing_request = Some(CardFilingRequest {
+                    balance,
+                    ..filing_request
+                });
                 card.further_limits = crossed[1..].iter().map(|limit| json!(limit)).collect();
                 card.media_context = terms.map(|terms| CardContext {
                     terms,
@@ -562,10 +567,13 @@ impl Published {
                     .ok()?;
                 let local =
                     limit.reservation(reservations.get(&limit.scope).copied().unwrap_or_default());
-                let (_, remote) =
+                let remote =
                     self.fleet
                         .counted_parts(&limit.scope, limit.wire_period(), periods, now);
-                local.held_nanos.checked_add(remote).and_then(wire_amount)
+                local
+                    .held_nanos
+                    .checked_add(remote.held_nanos)
+                    .and_then(wire_amount)
             });
         Ok(Verdict::Refuse {
             limit: limit.wire_with_held(periods, spent, held),
@@ -636,9 +644,9 @@ impl Published {
         old_sign_ins: &BTreeSet<&str>,
         request: &Ask,
         now: i64,
-    ) -> Result<Vec<SpendLimit>, Box<SpendLimit>> {
+    ) -> Result<Crossings, Box<SpendLimit>> {
         let Some(first) = limits.first() else {
-            return Ok(Vec::new());
+            return Ok(Crossings::default());
         };
         let match_key = existing.map_or(request.request_id.as_str(), Hold::request_id);
         let matched = if existing.is_none() && (request.covers_run() || request.replaces_lapsed) {
@@ -674,7 +682,7 @@ impl Published {
         };
 
         let mut first_spent = None;
-        let mut crossed = Vec::new();
+        let mut crossed = Crossings::default();
         for limit in limits {
             let key = &limit.scope;
             let before = limit.reservation(reservations.get(key).copied().unwrap_or_default());
@@ -692,10 +700,12 @@ impl Published {
                 _ => limit.reservation(own_before),
             };
             let projection = project_spend(priced, before, own, own_after);
-            let (remote, remote_held) =
-                self.fleet
-                    .counted_parts(key, limit.wire_period(), totals.periods, now);
-            let fleet_amount = |local: i128| local.checked_add(remote).and_then(wire_amount);
+            let remote = self
+                .fleet
+                .counted_parts(key, limit.wire_period(), totals.periods, now);
+            let add = |local: i128, remote| local.checked_add(remote).and_then(wire_amount);
+            let remote_counted = remote.counted();
+            let fleet_amount = |local| add(local, remote_counted);
             let spent_wire = projection.before_nanos.and_then(fleet_amount);
             let first_spent = *first_spent.get_or_insert(spent_wire.unwrap_or(MAX_NANOS));
             let after = projection.after_nanos.and_then(fleet_amount);
@@ -707,11 +717,21 @@ impl Published {
             let crosses =
                 after > limit.nanos || (request.estimate.is_none() && spent >= limit.nanos);
             if crosses {
-                let held = before
-                    .held_nanos
-                    .checked_add(remote_held)
-                    .and_then(wire_amount);
-                crossed.push(limit.wire_with_held(periods, spent, held));
+                let held = add(before.held_nanos, remote.held_nanos);
+                if crossed.limits.is_empty() {
+                    let increase = after
+                        .checked_sub(spent)
+                        .filter(|&nanos| nanos > request.estimate.unwrap_or_default());
+                    crossed.balance = card_balance(
+                        add(priced, remote.priced_nanos),
+                        held,
+                        add(before.estimated_nanos, remote.estimated_nanos),
+                        increase,
+                    );
+                }
+                crossed
+                    .limits
+                    .push(limit.wire_with_held(periods, spent, held));
             }
         }
         Ok(crossed)
@@ -753,6 +773,29 @@ impl Published {
             }
         }
     }
+}
+
+/// The limits that a request crosses, and what the first one's counted total is made
+/// of. A card shows that split for the first limit only.
+#[derive(Default)]
+struct Crossings {
+    limits: Vec<SpendLimit>,
+    balance: Option<CardBalance>,
+}
+
+fn card_balance(
+    paid: Option<u64>,
+    held: Option<u64>,
+    estimated: Option<u64>,
+    increase: Option<u64>,
+) -> Option<CardBalance> {
+    let saved = |nanos: Option<u64>| i64::try_from(nanos?).ok();
+    Some(CardBalance {
+        paid_nanos: saved(paid)?,
+        held_nanos: saved(held)?,
+        estimated_nanos: saved(estimated)?,
+        increase_nanos: saved(increase),
+    })
 }
 
 fn granted(hold: &Hold) -> Verdict {

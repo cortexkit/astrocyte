@@ -437,7 +437,7 @@ impl FleetTotals {
         periods: BudgetPeriods,
         now: i64,
     ) -> i128 {
-        self.counted_parts(key, period, periods, now).0
+        self.counted_parts(key, period, periods, now).counted()
     }
 
     pub(super) fn counted_parts(
@@ -446,14 +446,13 @@ impl FleetTotals {
         period: Period,
         periods: BudgetPeriods,
         now: i64,
-    ) -> (i128, i128) {
+    ) -> WideSpend {
         self.contributions(key, &period, periods, now).fold(
-            (0, 0),
-            |(counted, held), (_, spend)| {
-                (
-                    counted + spend.counted(),
-                    held + i128::from(spend.held_nanos),
-                )
+            WideSpend::default(),
+            |total, (_, spend)| WideSpend {
+                priced_nanos: total.priced_nanos + i128::from(spend.priced_nanos),
+                held_nanos: total.held_nanos + i128::from(spend.held_nanos),
+                estimated_nanos: total.estimated_nanos + i128::from(spend.estimated_nanos),
             },
         )
     }
@@ -554,6 +553,10 @@ pub(super) struct WideSpend {
 }
 
 impl WideSpend {
+    pub(super) fn counted(&self) -> i128 {
+        self.priced_nanos + self.held_nanos + self.estimated_nanos
+    }
+
     pub(super) fn as_status(&self) -> Spend {
         Spend {
             priced_nanos: wire_amount(self.priced_nanos).unwrap_or(MAX_NANOS),

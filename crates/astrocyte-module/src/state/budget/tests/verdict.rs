@@ -2,6 +2,7 @@ use super::*;
 
 mod aft_spend_samples;
 mod broca_samples;
+mod card_balance;
 mod events;
 pub(super) mod fleet;
 mod mc_spend_samples;

@@ -182,13 +182,15 @@ async fn budget_unpriced_card_says_the_price_is_unknown_and_approval_reserves_no
     let filed = cards::filing(&card).unwrap();
     assert_eq!(
         filed["prompt"],
-        "Your $5.00 daily limit is reached. The price of this request isn't known. Allow it once?"
+        "Your $5.00 daily limit is used up. The price of this request isn't known. Allow it once?"
     );
     assert_eq!(
         filed["facts"],
         json!([
             {"label":"Daily limit", "value":"$5.00"},
-            {"label":"Spent today", "value":"$5.00"},
+            {"label":"Paid today", "value":"$5.00"},
+            {"label":"Reserved", "value":"$0.00"},
+            {"label":"Estimated, price pending", "value":"$0.00"},
             {"label":"Price", "value":"Not known"}
         ])
     );

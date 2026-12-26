@@ -130,7 +130,7 @@ async fn budget_unpriced_extension_at_the_limit_keeps_the_hold_until_card_approv
     });
     assert_eq!(card.hold_id.as_deref(), Some(id));
     assert_eq!(
-        cards::filing(&card).unwrap()["facts"][2],
+        cards::filing(&card).unwrap()["facts"][4],
         json!({"label":"Price", "value":"Not known"})
     );
     assert_eq!(

@@ -17,23 +17,6 @@ async fn approved(state: &SharedState, id: &str) -> String {
     card
 }
 
-fn change_saved(state: &SharedState, card: &str, change: &str) {
-    while state.flush_budget_mirror().unwrap() {}
-    state
-        .ordered_write(|tx| {
-            let changed = tx
-                .execute(
-                    &format!("UPDATE budget_card SET media_context={change} WHERE card_id=?1"),
-                    [card],
-                )
-                .map_err(|error| error.to_string())?;
-            assert_eq!(changed, 1);
-            Ok(((), true))
-        })
-        .unwrap();
-    state.reload_budget().unwrap();
-}
-
 #[test]
 fn budget_card_names_every_limit_that_the_request_passes() {
     let state = test_state();
@@ -60,13 +43,44 @@ fn budget_card_names_every_limit_that_the_request_passes() {
         .with_budget_ledger(|ledger, _, _| filing(&ledger.cards()[pending_id(&reply)]).unwrap());
     assert_eq!(
         body["prompt"],
+        "This sign-in's $1.00 daily limit has $1.00 left after reservations. \
+         This request could cost $2.00. \
+         This Fonso's $1.00 monthly limit has $1.00 left after reservations. \
+         This project's $1.00 daily limit has $1.00 left after reservations. \
+         Your $1.00 monthly limit is used up. Allow it once?"
+    );
+    assert_eq!(
+        body["facts"],
+        json!([
+            {"label": "Daily limit", "value": "$1.00"},
+            {"label": "Paid today", "value": "$0.00"},
+            {"label": "Reserved", "value": "$0.00"},
+            {"label": "Estimated, price pending", "value": "$0.00"},
+            {"label": "Estimated request cost", "value": "$2.00"},
+            {"label": "Fonso monthly limit", "value": "$1.00 limit, $0.00 counted, $1.00 left"},
+            {"label": "Project daily limit", "value": "$1.00 limit, $0.00 counted, $1.00 left"},
+            {"label": "Overall monthly limit", "value": "$1.00 limit, $1.00 counted, $0.00 left"},
+        ])
+    );
+    assert_eq!(
+        body["scope"],
+        json!({"spend_kind": "limit", "limit": "sign_in", "agent_id": "sage",
+            "credential_id": "original"})
+    );
+
+    // The same card saved before balances were keeps the text it was filed with.
+    remove_saved_balance(&state, pending_id(&reply));
+    let earlier = state
+        .with_budget_ledger(|ledger, _, _| filing(&ledger.cards()[pending_id(&reply)]).unwrap());
+    assert_eq!(
+        earlier["prompt"],
         "This sign-in reached its $1.00 daily limit. This needs about $2.00 more. \
          It also passes this Fonso's $1.00 monthly limit. \
          It also passes this project's $1.00 daily limit. \
          It also passes your $1.00 monthly limit. Allow it once?"
     );
     assert_eq!(
-        body["facts"],
+        earlier["facts"],
         json!([
             {"label": "Daily limit", "value": "$1.00"},
             {"label": "Spent today", "value": "$0.00"},
@@ -75,11 +89,6 @@ fn budget_card_names_every_limit_that_the_request_passes() {
             {"label": "Project daily limit", "value": "$1.00 limit, $0.00 spent"},
             {"label": "Overall monthly limit", "value": "$1.00 limit, $1.00 spent"},
         ])
-    );
-    assert_eq!(
-        body["scope"],
-        json!({"spend_kind": "limit", "limit": "sign_in", "agent_id": "sage",
-            "credential_id": "original"})
     );
 }
 

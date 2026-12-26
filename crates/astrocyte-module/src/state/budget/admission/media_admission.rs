@@ -183,7 +183,7 @@ impl Published {
                 .collect(),
         };
         let reply = card_reply(&card, &context)?;
-        cards::record_filing_request(&mut card, &request, spender);
+        card.filing_request = Some(cards::filing_request(&request, spender));
         cards::finish_media_draft(&mut card, context);
         if let Some(outgrown) = outgrown {
             self.ledger.abandon_card(outgrown, now);
@@ -350,9 +350,9 @@ impl Published {
         let current = totals.periods;
         let limit = match self.crossings(totals, limits, None, &BTreeSet::new(), request, now) {
             Ok(crossed) if settings.at_limit == AtLimit::Card => {
-                return ControlFlow::Continue(crossed);
+                return ControlFlow::Continue(crossed.limits);
             }
-            Ok(crossed) => match crossed.into_iter().next() {
+            Ok(crossed) => match crossed.limits.into_iter().next() {
                 Some(limit) => limit,
                 None => return ControlFlow::Continue(Vec::new()),
             },

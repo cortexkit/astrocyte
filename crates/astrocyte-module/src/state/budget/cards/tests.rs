@@ -7,6 +7,7 @@ use crate::state::{leased_test_state, test_state};
 use astrocyte_core::budget_holds::{store, RequestTerms};
 
 mod approval_vectors;
+mod balance;
 mod card_never;
 mod named_limits;
 mod run_estimate;
@@ -97,6 +98,48 @@ pub(in crate::state::budget) fn capabilities_with_presence(presence: bool) -> Ca
         presence,
         ..Capabilities::default()
     }
+}
+
+pub(in crate::state::budget) fn full_capabilities() -> Capabilities {
+    Capabilities {
+        presence: true,
+        no_answer: true,
+    }
+}
+
+/// File the waiting cards and return the bodies that Approvals got.
+pub(in crate::state::budget) async fn filed(state: &SharedState, now: i64) -> Vec<Value> {
+    let peer = Fake::default();
+    while state.flush_budget_mirror().unwrap() {}
+    tick(state, &peer, now).await;
+    let rows = peer.0.into_inner().unwrap();
+    rows.filings
+}
+
+/// Make a saved card one from before cards saved a balance.
+fn remove_saved_balance(state: &SharedState, card: &str) {
+    change_saved(
+        state,
+        card,
+        "json_remove(media_context,'$.filing_request.balance')",
+    );
+}
+
+fn change_saved(state: &SharedState, card: &str, change: &str) {
+    while state.flush_budget_mirror().unwrap() {}
+    state
+        .ordered_write(|tx| {
+            let changed = tx
+                .execute(
+                    &format!("UPDATE budget_card SET media_context={change} WHERE card_id=?1"),
+                    [card],
+                )
+                .map_err(|error| error.to_string())?;
+            assert_eq!(changed, 1);
+            Ok(((), true))
+        })
+        .unwrap();
+    state.reload_budget().unwrap();
 }
 
 async fn answer_once(state: &SharedState, id: &str, now: i64, choice: &str, verified: bool) {
@@ -436,7 +479,7 @@ async fn budget_card_persists_before_filing_and_recovers_after_restart_before_se
         assert_eq!(rows.filings.len(), 1);
         assert_eq!(rows.filings[0]["dedup_key"], id);
         assert_eq!(rows.filings[0]["scope"]["agent_id"], "sage");
-        assert_eq!(rows.filings[0]["facts"][2]["value"], "$2.00");
+        assert_eq!(rows.filings[0]["facts"][4]["value"], "$2.00");
     }
     peer.answer(id, "answered", Some(ALLOW), true);
     let late = FIRST_OF_MONTH + FORTY_MINUTES;
@@ -885,7 +928,8 @@ async fn budget_card_denial_does_not_latch_across_a_mode_or_period_change() {
 #[test]
 fn budget_card_consent_requests_match_pinned_vectors() {
     // Build the exact Cingulate `consent.request` envelope through the
-    // production card builder, so a change to the card text fails the test.
+    // production card builder, so a change to the text of these earlier cards
+    // fails the test: Approvals may still have one and must get the same body.
     // Both cards use the synthetic Fonso `alfa`, project `project` and
     // request `run-1`; the random card id is replaced with `example-card`
     // so the pinned files stay deterministic.
@@ -911,6 +955,8 @@ fn budget_card_consent_requests_match_pinned_vectors() {
         });
         let reply = verdict(&state, params, FIRST_OF_MONTH);
         let card_id = pending_id(&reply);
+        // The published cards are ones from before cards saved a balance.
+        remove_saved_balance(&state, card_id);
         let mut body =
             state.with_budget_ledger(|ledger, _, _| filing(&ledger.cards()[card_id]).unwrap());
         for key in ["args_digest", "dedup_key", "requester_ref"] {
@@ -997,9 +1043,9 @@ fn budget_card_consent_requests_match_pinned_vectors() {
 }
 
 #[test]
-fn budget_card_words_name_the_reached_limit_per_scope() {
+fn budget_card_words_name_the_crossed_limit_per_scope() {
     // The prompt is all the phone shows in its approval list, so each scope
-    // must say which limit was reached and how much more the spend needs.
+    // must say which limit it is, how much is left and what the request could cost.
     // The apps draw facts as plain text, so facts stay in words and the ids
     // the apps turn into names travel in `scope`.
     fn card_text(
@@ -1065,14 +1111,16 @@ fn budget_card_words_name_the_reached_limit_per_scope() {
     );
     assert_eq!(
         prompt,
-        "This Fonso reached its $1.00 monthly limit. This needs about $2.00 more. Allow it once?"
+        "This Fonso's $1.00 monthly limit has $1.00 left after reservations. This request could cost $2.00. Allow it once?"
     );
     assert_eq!(
         facts,
         pairs(&[
             ("Monthly limit", "$1.00"),
-            ("Spent this month", "$0.00"),
-            ("This needs about", "$2.00"),
+            ("Paid this month", "$0.00"),
+            ("Reserved", "$0.00"),
+            ("Estimated, price pending", "$0.00"),
+            ("Estimated request cost", "$2.00"),
         ])
     );
 
@@ -1086,14 +1134,16 @@ fn budget_card_words_name_the_reached_limit_per_scope() {
     );
     assert_eq!(
         prompt,
-        "This project reached its $1.00 daily limit. This needs about $2.00 more. Allow it once?"
+        "This project's $1.00 daily limit has $1.00 left after reservations. This request could cost $2.00. Allow it once?"
     );
     assert_eq!(
         facts,
         pairs(&[
             ("Daily limit", "$1.00"),
-            ("Spent today", "$0.00"),
-            ("This needs about", "$2.00"),
+            ("Paid today", "$0.00"),
+            ("Reserved", "$0.00"),
+            ("Estimated, price pending", "$0.00"),
+            ("Estimated request cost", "$2.00"),
         ])
     );
 
@@ -1107,14 +1157,16 @@ fn budget_card_words_name_the_reached_limit_per_scope() {
     );
     assert_eq!(
         prompt,
-        "This sign-in reached its $1.00 monthly limit. This needs about $2.00 more. Allow it once?"
+        "This sign-in's $1.00 monthly limit has $1.00 left after reservations. This request could cost $2.00. Allow it once?"
     );
     assert_eq!(
         facts,
         pairs(&[
             ("Monthly limit", "$1.00"),
-            ("Spent this month", "$0.00"),
-            ("This needs about", "$2.00"),
+            ("Paid this month", "$0.00"),
+            ("Reserved", "$0.00"),
+            ("Estimated, price pending", "$0.00"),
+            ("Estimated request cost", "$2.00"),
         ])
     );
 
@@ -1126,14 +1178,16 @@ fn budget_card_words_name_the_reached_limit_per_scope() {
     );
     assert_eq!(
         prompt,
-        "Your $1.00 daily limit is reached. This needs about $2.00 more. Allow it once?"
+        "Your $1.00 daily limit has $1.00 left after reservations. This request could cost $2.00. Allow it once?"
     );
     assert_eq!(
         facts,
         pairs(&[
             ("Daily limit", "$1.00"),
-            ("Spent today", "$0.00"),
-            ("This needs about", "$2.00"),
+            ("Paid today", "$0.00"),
+            ("Reserved", "$0.00"),
+            ("Estimated, price pending", "$0.00"),
+            ("Estimated request cost", "$2.00"),
         ])
     );
 }

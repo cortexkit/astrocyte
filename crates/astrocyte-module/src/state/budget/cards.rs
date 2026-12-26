@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use astrocyte_core::budget_holds::store::{
-    BudgetCard, CardContext, CardFilingRequest, CardWaitWording, LimitKey,
+    BudgetCard, CardBalance, CardContext, CardFilingRequest, CardWaitWording, LimitKey,
 };
 use astrocyte_core::budget_holds::{HoldOwner, MediaDetails};
 use cortexkit_role_budget::{SpendLimit, Verdict};
@@ -19,6 +19,7 @@ use super::{admission::Ask, mirror::limit_key, now_ms, BudgetPeriods, SharedStat
 use crate::config::AtLimit;
 use crate::peer_exchange::{self, PeerAccess};
 
+mod text;
 mod withdrawal;
 
 #[derive(Default)]
@@ -151,9 +152,9 @@ pub(super) fn draft(
     }
 }
 
-pub(super) fn record_filing_request(card: &mut BudgetCard, request: &Ask, spender: &str) {
+pub(super) fn filing_request(request: &Ask, spender: &str) -> CardFilingRequest {
     use cortexkit_role_budget::Kind;
-    card.filing_request = Some(CardFilingRequest {
+    CardFilingRequest {
         spender_module: spender.into(),
         // Only searches wait on their card and resume today. A connector
         // spender doesn't, so its card must not promise that it runs later.
@@ -161,7 +162,8 @@ pub(super) fn record_filing_request(card: &mut BudgetCard, request: &Ask, spende
             Kind::Search => Some(CardWaitWording::SearchV1),
             _ => None,
         },
-    });
+        balance: None,
+    }
 }
 
 pub(super) fn pending(card: &BudgetCard, mut limit: SpendLimit) -> Verdict {
@@ -239,25 +241,13 @@ fn period_adjective(period: &str) -> &'static str {
 pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     let media = super::media::saved_card_media(card)?;
     // The phone's approval list and its notification show only the prompt, so
-    // the prompt itself says which limit was reached and how much more the
-    // spend needs, or that its price isn't known. The tracker knows ids, not display names, and the apps
-    // draw facts as plain text, so the sentence and the facts stay in words
-    // and the ids go in `scope`, which Cingulate serves to the apps unchanged
-    // for them to turn into names. `scope` is display data only: Cingulate
-    // grants nothing from it, and the card's subject stays this module.
-    let limit = usd(card.limit.limit_nanos);
-    let estimate = card.estimate().map(usd);
-    let adjective = period_adjective(&card.limit.period_kind);
-    let (limit_label, spent_label) = match adjective {
-        "daily" => ("Daily limit", "Spent today"),
-        _ => ("Monthly limit", "Spent this month"),
-    };
-    let reached = match card.limit.scope.as_str() {
-        "overall" => format!("Your {limit} {adjective} limit is reached."),
-        "sign_in" => format!("This sign-in reached its {limit} {adjective} limit."),
-        "project" => format!("This project reached its {limit} {adjective} limit."),
-        _ => format!("This Fonso reached its {limit} {adjective} limit."),
-    };
+    // the prompt itself names the limits that the request would pass and says what
+    // the request could cost, or that its price isn't known. The tracker knows ids,
+    // not display names, and the apps draw facts as plain text, so the sentence and
+    // the facts stay in words and the ids go in `scope`, which Cingulate serves to
+    // the apps unchanged for them to turn into names. `scope` is display data only:
+    // Cingulate grants nothing from it, and the card's subject stays this module.
+    let text = text::card_text(card)?;
     let mut scope = if media.is_some() {
         json!({"spend_kind": "media"})
     } else {
@@ -270,44 +260,6 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         "project" => scope["project_id"] = json!(card.limit.scope_id),
         "sign_in" => scope["credential_id"] = json!(card.limit.scope_id),
         _ => {}
-    }
-    let (need, need_fact) = match &estimate {
-        Some(more) => (
-            format!("This needs about {more} more."),
-            json!({"label": "This needs about", "value": more}),
-        ),
-        None => (
-            "The price of this request isn't known.".to_owned(),
-            json!({"label": "Price", "value": "Not known"}),
-        ),
-    };
-    let mut facts = vec![
-        json!({"label": limit_label, "value": limit}),
-        json!({"label": spent_label, "value": usd(card.counted_nanos)}),
-        need_fact,
-    ];
-    let mut also = String::new();
-    for limit in &card.further_limits {
-        let amount = |member| {
-            super::media::saved_limit_amount(limit, member)
-                .map(usd)
-                .ok_or("Saved budget card has a limit without its amounts.")
-        };
-        let (limit_amount, spent) = (amount("limit_nanos")?, amount("spent_nanos")?);
-        let adjective = period_adjective(limit["period"].as_str().unwrap_or_default());
-        let (whose, scope) = match limit["scope"].as_str() {
-            Some("overall") => ("your", "Overall"),
-            Some("sign_in") => ("this sign-in's", "Sign-in"),
-            Some("project") => ("this project's", "Project"),
-            _ => ("this Fonso's", "Fonso"),
-        };
-        also.push_str(&format!(
-            " It also passes {whose} {limit_amount} {adjective} limit."
-        ));
-        facts.push(json!({
-            "label": format!("{scope} {adjective} limit"),
-            "value": format!("{limit_amount} limit, {spent} spent"),
-        }));
     }
     let action = card
         .filing_request
@@ -322,10 +274,10 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
     );
     let mut params = json!({
         "kind": "consent",
-        "title": "Spending limit reached",
-        "prompt": format!("{reached} {need}{also} {question}"),
+        "title": text.title,
+        "prompt": format!("{} {question}", text.sentences),
         "target": {"kind": "spend", "label": "Spending Tracker"},
-        "facts": facts,
+        "facts": text.facts,
         "scope": scope,
         "args_digest": card.card_id,
         "dedup_key": card.card_id,
@@ -345,7 +297,7 @@ pub(super) fn filing(card: &BudgetCard) -> Result<Value, &'static str> {
         params["require_presence"] = json!(true);
     }
     if card.explain_no_answer {
-        params["no_answer"] = json!(if estimate.is_some() {
+        params["no_answer"] = json!(if card.estimate().is_some() {
             "The spend stays blocked while it exceeds the limit."
         } else {
             "The spend stays blocked while the limit is reached."

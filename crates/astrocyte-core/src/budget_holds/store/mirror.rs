@@ -69,6 +69,36 @@ pub struct CardFilingRequest {
     pub spender_module: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wording: Option<CardWaitWording>,
+    /// Absent on Fonso media cards and on cards saved before this field existed.
+    /// Those keep their earlier text, because Approvals must get the same body
+    /// whenever a card is sent again under its ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<CardBalance>,
+}
+
+/// What `BudgetCard::counted_nanos` was made of when the card's request was checked,
+/// on every computer together. The card shows these saved amounts, never newer ones.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct CardBalance {
+    pub paid_nanos: i64,
+    /// Reserved by open holds.
+    pub held_nanos: i64,
+    /// Still counted for ended holds whose reported call has no price yet.
+    pub estimated_nanos: i64,
+    /// How much the request adds to the counted total. Saved only when that is more
+    /// than the request's own estimate, because it brings an earlier reservation back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub increase_nanos: Option<i64>,
+}
+
+impl CardBalance {
+    /// Whether the amounts are possible and make up `counted_nanos`.
+    pub fn accounts_for(&self, counted_nanos: i64) -> bool {
+        let parts = [self.paid_nanos, self.held_nanos, self.estimated_nanos];
+        parts.iter().all(|nanos| *nanos >= 0)
+            && parts.into_iter().map(i128::from).sum::<i128>() == i128::from(counted_nanos)
+            && self.increase_nanos.is_none_or(|nanos| nanos >= 0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]

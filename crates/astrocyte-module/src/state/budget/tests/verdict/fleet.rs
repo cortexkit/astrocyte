@@ -8,8 +8,8 @@ mod retained;
 mod unreadable;
 pub(in crate::state::budget::tests) mod vectors;
 
-const OWN: &str = "00000000000000000000000000000001";
-const PEER: &str = "00000000000000000000000000000002";
+pub(super) const OWN: &str = "00000000000000000000000000000001";
+pub(super) const PEER: &str = "00000000000000000000000000000002";
 const OTHER: &str = "00000000000000000000000000000003";
 const DOLLAR: u64 = 1_000_000_000;
 const SIX_MINUTES: i64 = 360_000;
@@ -32,7 +32,7 @@ fn settings_fingerprint(state: &SharedState) -> String {
         .fingerprint()
 }
 
-fn record(computer: &str, written_at_ms: i64, scopes: Vec<Value>) -> Value {
+pub(super) fn record(computer: &str, written_at_ms: i64, scopes: Vec<Value>) -> Value {
     let periods = BudgetPeriods::at(written_at_ms, zone("UTC").zone()).unwrap();
     json!({
         "v":1, "computer":computer, "written_at_ms":written_at_ms, "time_zone":"UTC",
@@ -45,7 +45,11 @@ fn amounts(priced: u64, held: u64, estimated: u64) -> Value {
     json!({"priced_nanos":priced*DOLLAR,"held_nanos":held*DOLLAR,"estimated_nanos":estimated*DOLLAR})
 }
 
-fn receive(state: &SharedState, record: &Value, received_at_ms: i64) -> Result<bool, String> {
+pub(super) fn receive(
+    state: &SharedState,
+    record: &Value,
+    received_at_ms: i64,
+) -> Result<bool, String> {
     let key = MachineId::parse(record["computer"].as_str().unwrap()).unwrap();
     state.receive_fleet_totals(&key, &serde_json::to_vec(record).unwrap(), received_at_ms)
 }

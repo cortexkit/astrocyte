@@ -41,6 +41,11 @@ pub(super) fn saved_card_media(
         || card
             .held_nanos
             .is_some_and(|held| u64::try_from(card.counted_nanos).is_ok_and(|spent| held > spent))
+        || card
+            .filing_request
+            .as_ref()
+            .and_then(|request| request.balance)
+            .is_some_and(|balance| !balance.accounts_for(card.counted_nanos))
     {
         return Err("Saved budget card has an invalid amount.");
     }

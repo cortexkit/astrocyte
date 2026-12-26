@@ -64,7 +64,7 @@ async fn budget_card_wait_reasks_keep_the_open_card_without_writes_or_peer_calls
     let rows = peer.0.lock().unwrap();
     assert_eq!(rows.calls, before);
     assert_eq!(rows.filings.len(), 1);
-    assert_eq!(rows.filings[0]["prompt"], "Your $1.00 daily limit is reached. This needs about $2.00 more. Allow once runs this search. If the agent has stopped waiting, it runs when the agent resumes it.");
+    assert_eq!(rows.filings[0]["prompt"], "Your $1.00 daily limit has $1.00 left after reservations. This request could cost $2.00. Allow once runs this search. If the agent has stopped waiting, it runs when the agent resumes it.");
 }
 
 #[tokio::test]
@@ -197,7 +197,7 @@ async fn budget_card_wait_search_wording_is_pinned_before_filing() {
     assert_eq!(ask(&state, &params, NOW + 2_000), pending);
     tick(&state, &peer, NOW + 2_000).await;
     let rows = peer.0.lock().unwrap();
-    assert_eq!(rows.filings[0]["prompt"], "Your $1.00 daily limit is reached. This needs about $2.00 more. Allow once runs this search. If the agent has stopped waiting, it runs when the agent resumes it.");
+    assert_eq!(rows.filings[0]["prompt"], "Your $1.00 daily limit has $1.00 left after reservations. This request could cost $2.00. Allow once runs this search. If the agent has stopped waiting, it runs when the agent resumes it.");
 }
 
 /// No connector spender waits on its card, so a connector card makes no
@@ -214,7 +214,7 @@ async fn budget_card_wait_connector_card_keeps_the_plain_question() {
     let rows = peer.0.lock().unwrap();
     assert_eq!(
         rows.filings[0]["prompt"],
-        "Your $1.00 daily limit is reached. This needs about $2.00 more. Allow it once?"
+        "Your $1.00 daily limit has $1.00 left after reservations. This request could cost $2.00. Allow it once?"
     );
 }
 
