@@ -38,7 +38,8 @@ fn read_sample(name: &str, part: &str) -> Value {
 }
 
 fn reply_shape(name: &str, mut reply: Value) -> Value {
-    // Keep every field and the limit scope and period, but discard owner-specific values.
+    crate::state::budget::legacy_verdict(&mut reply);
+    // In the captured shape, discard owner-specific values, keeping scope and period.
     for path in ["/hold_id", "/card_id"] {
         if let Some(value) = reply.pointer_mut(path) {
             assert!(

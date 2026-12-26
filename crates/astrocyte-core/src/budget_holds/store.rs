@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 use rusqlite::{params, Connection, Transaction};
 
-use super::{checked_add, Hold, HoldIndex, HoldOwner, Increment, MatchedByRequest, RequestTerms};
+use super::{
+    checked_add, Hold, HoldIndex, HoldOwner, Increment, MatchedByRequest, MatchedSpend,
+    RequestTerms,
+};
 use crate::allowance::{BilledFraction, Billing};
 use crate::budget_periods::BudgetPeriods;
 use crate::report::reported_quantity_sql;
@@ -320,7 +323,30 @@ pub fn read_billed_matched(
     conn: &Connection,
     billing: Option<&Billing<'_>>,
 ) -> Result<MatchedByRequest, String> {
+    read_matched_window(conn, billing, None)
+}
+
+/// Recheck only the links of a run whose match key had calls before placement.
+pub(crate) fn read_billed_matched_for_run(
+    conn: &Connection,
+    billing: Option<&Billing<'_>>,
+    request: &str,
+    placed_at_ms: i64,
+) -> Result<Option<MatchedSpend>, String> {
+    Ok(read_matched_window(conn, billing, Some((request, placed_at_ms)))?.remove(request))
+}
+
+fn read_matched_window(
+    conn: &Connection,
+    billing: Option<&Billing<'_>>,
+    run: Option<(&str, i64)>,
+) -> Result<MatchedByRequest, String> {
     let unresolved = unresolved_sql();
+    let window = if run.is_some() {
+        "AND l.request_id=?1 AND COALESCE(e.occurred_at_ms,e.recorded_at_ms)>=?2"
+    } else {
+        ""
+    };
     // Starting from links avoids a ledger-wide scan. An inner measurement join
     // skips calls without priceable measurements: they are already resolved at zero.
     let mut statement = conn.prepare_cached(&format!(
@@ -332,10 +358,13 @@ pub fn read_billed_matched(
              CROSS JOIN usage_event e ON e.event_key=l.event_id
              CROSS JOIN measurement m ON m.event_key=e.event_key
              LEFT JOIN priced_charge c ON {CURRENT_HEAD}
-             WHERE e.charge_basis='metered_api' AND {PRICEABLE_MEASUREMENT}",
+              WHERE e.charge_basis='metered_api' AND {PRICEABLE_MEASUREMENT} {window}",
         )).map_err(|error| error.to_string())?;
+    let (id, placed_at_ms) = run.unwrap_or_default();
+    let args: [&dyn rusqlite::ToSql; 2] = [&id, &placed_at_ms];
+    let args: &[&dyn rusqlite::ToSql] = if run.is_some() { &args } else { &[] };
     let rows = statement
-        .query_map([], |row| {
+        .query_map(args, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,

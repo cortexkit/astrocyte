@@ -193,6 +193,7 @@ async fn budget_card_never_replays_the_budget_v1_contract() {
     // The contract's reset time is made up. Here it is the next midnight.
     let day_ms = 86_400_000;
     expected["limit"]["resets_at_ms"] = json!((NOW / day_ms + 1) * day_ms);
+    expected["limit"]["held_nanos"] = json!(199_000_000);
     let subc_client_rs::HandlerOutcome::Response(body) = crate::route_reply::from_dispatch(
         OP_VERDICT,
         budget_verdict_for_module_with_clock(&state, &params, SPENDER, || NOW + 1),

@@ -351,7 +351,7 @@ impl Published {
                 Some(limit) => limit,
                 None => return ControlFlow::Continue(Vec::new()),
             },
-            Err(limit) => limit,
+            Err(limit) => *limit,
         };
         let refusal = Verdict::Refuse { limit };
         ControlFlow::Break(
@@ -424,10 +424,12 @@ fn card_reply(card: &BudgetCard, context: &CardContext) -> VerdictResult {
         .crossed_ordinary
         .first()
         .ok_or_else(|| internal("Saved budget card has no limit.".into()))?;
-    let limit: SpendLimit = serde_json::from_value(limit.clone()).map_err(invalid)?;
+    let mut limit: SpendLimit = serde_json::from_value(limit.clone()).map_err(invalid)?;
     Ok(if pending {
         Verdict::Pending { limit, card_id }
     } else {
+        // The saved split was for the pending request, not the current holds.
+        limit.held_nanos = None;
         Verdict::Refuse { limit }
     })
 }

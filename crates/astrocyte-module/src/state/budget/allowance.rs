@@ -349,6 +349,7 @@ impl Published {
         &self,
         credential: Option<&str>,
         estimated: u64,
+        hold_id: Option<&str>,
         now: i64,
     ) -> (u64, Option<AllowanceGrant>) {
         let Some((id, key, periods)) = credential.and_then(|id| {
@@ -364,13 +365,26 @@ impl Published {
             .ledger
             .holds
             .allowance_held(id, unit, month_start_ms, &key.linked, now);
+        let overlap = hold_id
+            .and_then(|id| self.ledger.holds.by_hold_id(id))
+            .map_or(0, |hold| {
+                let matched = self
+                    .matched
+                    .get(hold.request_id())
+                    .copied()
+                    .unwrap_or_default();
+                hold.run_allowance_headroom(id, unit, month_start_ms, &key.linked, matched, now)
+            });
+        let available = key.left().saturating_sub(held).max(0);
         let (billed, free_quantity) = key
             .price
-            .reserve(key.left().saturating_sub(held), estimated);
+            .reserve(available.saturating_add(overlap), estimated);
+        let reused_quantity = free_quantity.min(overlap);
         let grant = (free_quantity > 0).then(|| AllowanceGrant {
             unit: unit.clone(),
             month_start_ms,
-            free_quantity,
+            free_quantity: free_quantity - reused_quantity,
+            reused_quantity,
             original_estimate: estimated,
         });
         (billed, grant)

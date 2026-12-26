@@ -36,6 +36,7 @@ pub struct BudgetCard {
     pub further_limits: Vec<serde_json::Value>,
     pub estimated_nanos: i64,
     pub counted_nanos: i64,
+    pub held_nanos: Option<u64>,
     pub agent_id: Option<String>,
     pub project_id: Option<String>,
     pub credential_id: Option<String>,
@@ -46,6 +47,7 @@ pub struct BudgetCard {
     pub require_presence: bool,
     pub explain_no_answer: bool,
     pub elicitation_id: Option<String>,
+    pub card_expires_at_ms: Option<u64>,
     pub media_context: Option<CardContext>,
     pub filing_request: Option<CardFilingRequest>,
 }
@@ -93,14 +95,20 @@ struct SavedCardRef<'a> {
     filing_request: Option<&'a CardFilingRequest>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     further_limits: &'a [serde_json::Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held_nanos: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card_expires_at_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedOrdinaryCard {
-    filing_request: CardFilingRequest,
+    filing_request: Option<CardFilingRequest>,
     #[serde(default)]
     further_limits: Vec<serde_json::Value>,
+    held_nanos: Option<u64>,
+    card_expires_at_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +120,8 @@ enum SavedCard {
         filing_request: Option<CardFilingRequest>,
         #[serde(default)]
         further_limits: Vec<serde_json::Value>,
+        held_nanos: Option<u64>,
+        card_expires_at_ms: Option<u64>,
     },
     Ordinary(SavedOrdinaryCard),
 }
@@ -135,6 +145,8 @@ pub fn save_card(tx: &Transaction<'_>, card: &BudgetCard) -> rusqlite::Result<()
         media: card.media_context.as_ref(),
         filing_request: card.filing_request.as_ref(),
         further_limits: &card.further_limits,
+        held_nanos: card.held_nanos,
+        card_expires_at_ms: card.card_expires_at_ms,
     };
     tx.prepare_cached(
         "INSERT INTO budget_card(card_id,request_id,hold_request_id,scope,scope_id,period_kind,
@@ -143,14 +155,17 @@ pub fn save_card(tx: &Transaction<'_>, card: &BudgetCard) -> rusqlite::Result<()
              elicitation_id,media_context) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
              ?17,?18,?19,?20,?21,?22)
          ON CONFLICT(card_id) DO UPDATE SET sent_state=excluded.sent_state,state=excluded.state,
-            answered_at_ms=excluded.answered_at_ms,elicitation_id=excluded.elicitation_id",
+             answered_at_ms=excluded.answered_at_ms,elicitation_id=excluded.elicitation_id,
+             media_context=excluded.media_context",
     )?.execute(params![
         card.card_id, card.request_id, card.hold_request_id, card.limit.scope, card.limit.scope_id,
         card.limit.period_kind, card.limit.period_start_ms, card.limit.limit_nanos,
         card.estimated_nanos, card.agent_id, card.project_id, card.credential_id, card.created_at_ms,
         card.sent_state, card.state, card.answered_at_ms, card.hold_id, card.counted_nanos,
          card.require_presence, card.explain_no_answer, card.elicitation_id,
-          encode((details.media.is_some() || details.filing_request.is_some()).then_some(&details))?,
+          encode((details.media.is_some() || details.filing_request.is_some()
+              || !details.further_limits.is_empty() || details.held_nanos.is_some()
+              || details.card_expires_at_ms.is_some()).then_some(&details))?,
     ])?;
     Ok(())
 }
@@ -163,17 +178,30 @@ pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
          FROM budget_card",
     )?;
     let rows = statement.query_map([], |row| {
-        let (media_context, filing_request, further_limits) = match decode(row, 21)? {
-            Some(SavedCard::Media {
-                media,
-                filing_request,
-                further_limits,
-            }) => (Some(*media), filing_request, further_limits),
-            Some(SavedCard::Ordinary(details)) => {
-                (None, Some(details.filing_request), details.further_limits)
-            }
-            None => (None, None, Vec::new()),
-        };
+        let (media_context, filing_request, further_limits, held_nanos, card_expires_at_ms) =
+            match decode(row, 21)? {
+                Some(SavedCard::Media {
+                    media,
+                    filing_request,
+                    further_limits,
+                    held_nanos,
+                    card_expires_at_ms,
+                }) => (
+                    Some(*media),
+                    filing_request,
+                    further_limits,
+                    held_nanos,
+                    card_expires_at_ms,
+                ),
+                Some(SavedCard::Ordinary(details)) => (
+                    None,
+                    details.filing_request,
+                    details.further_limits,
+                    details.held_nanos,
+                    details.card_expires_at_ms,
+                ),
+                None => (None, None, Vec::new(), None, None),
+            };
         Ok(BudgetCard {
             card_id: row.get(0)?,
             request_id: row.get(1)?,
@@ -190,9 +218,11 @@ pub fn load_cards(conn: &Connection) -> rusqlite::Result<Vec<BudgetCard>> {
             answered_at_ms: row.get(15)?,
             hold_id: row.get(16)?,
             counted_nanos: row.get(17)?,
+            held_nanos,
             require_presence: row.get(18)?,
             explain_no_answer: row.get(19)?,
             elicitation_id: row.get(20)?,
+            card_expires_at_ms,
             media_context,
             filing_request,
         })

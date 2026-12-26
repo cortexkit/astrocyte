@@ -289,6 +289,7 @@ fn budget_fleet_verdict_sums_each_scope_and_period_across_computers() {
             assert_eq!(reply["limit"]["scope"], scope);
             assert_eq!(reply["limit"]["period"], period);
             assert_eq!(reply["limit"]["spent_nanos"], 10 * DOLLAR);
+            assert_eq!(reply["limit"]["held_nanos"], 4 * DOLLAR);
             let status = status(&state, NOW);
             let row = id.map_or(&status[scope], |id| &status[scope][id]);
             assert_eq!(row[period]["priced_nanos"], 5 * DOLLAR);
@@ -361,8 +362,10 @@ fn budget_fleet_reservations_of_a_sleeping_computer_end_after_thirty_minutes() {
     let refused = verdict(&state, request("before", 2), ended - 1);
     assert_eq!(refused["decision"], "refuse");
     assert_eq!(refused["limit"]["spent_nanos"], 9 * DOLLAR);
+    assert_eq!(refused["limit"]["held_nanos"], 6 * DOLLAR);
     let refused = verdict(&state, request("after", 8), ended);
     assert_eq!(refused["limit"]["spent_nanos"], 3 * DOLLAR);
+    assert_eq!(refused["limit"]["held_nanos"], 0);
     // Under `stop`, the refusal without current totals names the same sum.
     limits(
         &state,
@@ -371,6 +374,7 @@ fn budget_fleet_reservations_of_a_sleeping_computer_end_after_thirty_minutes() {
     let unsynced = verdict(&state, request("unsynced", 1), ended);
     assert_eq!(unsynced["limit"]["reason"], "totals_unsynced");
     assert_eq!(unsynced["limit"]["spent_nanos"], 3 * DOLLAR);
+    assert!(unsynced["limit"].get("held_nanos").is_none());
 
     limits(&state, json!({"overall":{"day_usd":10}}));
     hold(&verdict(&state, request("fits", 7), ended));

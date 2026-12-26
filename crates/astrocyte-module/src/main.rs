@@ -1699,6 +1699,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 cortexkit_role_budget::BUDGET_CARD_WAIT_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_UNPRICED_CAPABILITY.to_string(),
                 cortexkit_role_budget::BUDGET_UNPRICED_EXTEND_CAPABILITY.to_string(),
+                cortexkit_role_budget::BUDGET_RUN_ESTIMATE_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.to_string(),
@@ -4134,6 +4135,7 @@ mod tests {
                 "budget-card-wait/v1",
                 "budget-unpriced/v1",
                 "budget-unpriced-extend/v1",
+                "budget-run-estimate/v1",
                 "bind-no-project/v1",
                 "flow-scopes/v1",
                 "scope-federated/v1"

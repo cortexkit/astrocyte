@@ -2138,7 +2138,8 @@ exceed the frame limit refuses `reply_too_large`.
 ### Spend limits
 
 Astrocyte advertises `budget/v1`, `budget-media/v1`, `budget-card-wait/v1`,
-`budget-unpriced/v1` and `budget-unpriced-extend/v1`. Limits count current USD charges for
+`budget-unpriced/v1`, `budget-unpriced-extend/v1` and `budget-run-estimate/v1`.
+Limits count current USD charges for
 `metered_api` calls and counted reservations. Subscription-included calls do not
 count. Periods follow `spend_limits.time_zone` or, when unset, the computer's
 system time zone, including daylight saving.
@@ -2194,20 +2195,34 @@ correlation), and `hold_id` (extend an existing hold under a new `request_id`).
 When present, `max_cost_nanos` must be at least `est_cost_nanos`; the maximum
 becomes the amount checked and reserved.
 
+A spender can mark a placement `"est_covers":"run"` when its estimate and
+maximum cover the whole run. The same placement must keep that marker on retries,
+including after release, expiry or restart. The marker is invalid without an
+estimate, with `hold_id` or with `media`; an unrecognized value is also invalid.
+These errors are `malformed` with `detail.field: "est_covers"`. Each step extends
+the hold under a new `request_id`, without the marker. Without the capability,
+routing sends a first-step estimate instead. For example, a routing placement
+can send `{"request_id":"example-run","kind":"model","est_cost_nanos":8000000000,"est_covers":"run"}`;
+its first step sends its own estimate with the returned `hold_id`.
+
 - `{"decision":"allow"}` permits spend without a reservation. When a hold
   is placed or extended, the reply includes `hold_id` and `hold_expires_at_ms`.
 - `{"decision":"refuse","limit":…}` means do not spend. The `limit` is
   the first crossed limit, with `scope` (`sign_in`, `alfonso`, `project` or
   `overall`), `id` (omitted for overall), `period` (`day` or `month`),
   `limit_nanos`, the amount already counted in `spent_nanos`, and `resets_at_ms`.
+  `held_nanos`, when known, is the part of `spent_nanos` reserved by open holds
+  before the request, locally and on peers. Expired estimates are counted spend,
+  not held spend. When the totals cannot be checked, Astrocyte omits `held_nanos`.
   Limits are checked in that scope order (sign-ins in credential ID order),
   day before month within each scope.
 - `{"decision":"pending","limit":…, "card_id":…}` means do not spend yet.
   It requires `at_limit` set to `card` and Cingulate's
   `card-requester-astrocyte/v1`; without that capability Astrocyte refuses
   and reports degraded health. Retry with the same `request_id` for the card
-  outcome. If approved, a positive-estimate retry grants the original terms,
-  not any new amount. The approval passes every limit that the card named, with
+  outcome. If approved, a retry grants the original terms, not any new amount.
+  A pending repeat reports the original paired `spent_nanos` and `held_nanos`;
+  cards saved before the split omit `held_nanos`. The approval passes every limit that the card named, with
   the same amount and for the same day or month. If other spending has reached
   another limit since, the request is asked about again: `pending` with a new
   `card_id`, whose card names that limit, too. `limit` stays one limit, the first
@@ -2305,6 +2320,11 @@ Approvals ID, repeat with the same `request_id` no more than once every two
 seconds while waiting. Link to the person's card using `approval.elicitation_id`,
 not `card_id`, and don't send a link until `approval` is present. See the
 [served examples](../crates/astrocyte-module/test-vectors/budget-approval-v1/README.md).
+When `consent.get` reports a pending card's actual expiry, Astrocyte includes it
+as `card_expires_at_ms` in subsequent `pending` and `ask` replies. This deadline
+survives a restart and does not change on repeat. It is absent when unknown and
+on answered verdicts. The clock does not settle a card: the next verdict uses
+Approvals' state, and an expired unanswered card refuses or declines the request.
 
 For `kind: "media"`, optional `media` describes what is being made:
 `kind` (`image`, `video`, `speech`, `transcription` or `music`), `use`
@@ -2350,9 +2370,10 @@ A granted placement or extension replays the same hold and its current expiry
 and adds nothing, even if the limit has since been removed. Once the hold has expired
 without matched usage, the request is [checked again](#requests-without-an-estimate). A refusal or an
 allow without a hold is checked again on retry. A pending retry on the same
-challenge uses the same card. A card denial, dismissal or timeout refuses that
+challenge uses the same card. A card denial or dismissal refuses that
 challenge without a new card until the limit value, mode or period changes; a
-retry that fits can still be allowed. Before the first totals for the current
+new estimate that fits can still be allowed. An unanswered card reported expired
+by Approvals refuses its repeat. Before the first totals for the current
 period are available, a limited request with a positive estimate refuses
 without recording a card or event.
 
@@ -2379,12 +2400,14 @@ time of the last exchange. Tests:
 `budget_fleet_unreadable_record_counts_for_a_month_across_restarts`. Without the hub, local totals remain available; only `stop` degrades
 health for an unsynced fleet connection.
 
-A zero estimate without a positive maximum always allows ordinary and stack
-requests and never creates a card or crossing event,
-even over a limit or before the first reconciliation. It replays an existing
-grant or, if a limit applies, places or reopens a hold with a zero increment.
-If no limit applies, it allows without a hold. Later paid extensions still
-have to pass the limit check.
+A zero estimate without a positive maximum can look up an already granted hold.
+A marked placement must still supply its marker. A lookup never bypasses a
+pending or answered card and never replaces an approved estimate with zero.
+With no card or prior grant to look up, a zero estimate can place or reopen an
+ordinary or stack hold even over a limit or before the first reconciliation.
+If reopening a whole-run hold would restore a reservation, the limits are
+checked. If no limit applies, a zero estimate allows without a hold. Later paid
+extensions still have to pass the limit check.
 
 `budget.release` takes `hold_id` and returns `{"released":true}` for a known
 hold or `{"released":false}` otherwise. It abandons its open cards.
@@ -2405,6 +2428,14 @@ grant and all later ones. So an estimate that was too high goes with its step an
 doesn't add up over a long run. The reservation is never more than all granted
 estimates minus current matched priced spend, and never below zero. Test:
 `a_priced_call_ends_the_reservation_of_the_steps_up_to_it`.
+
+For `est_covers: "run"`, the hold instead reserves the greater of the billed
+placement estimate minus matched priced spend since placement, and the sum of
+the unpriced steps' billed estimates. The placement is not a step; both amounts
+are nonnegative. Older bills still count as spend, but do not use up a fresh
+placement's reservation. A step can use free units already reserved by its run
+for the same sign-in and allowance month; the same units are not reserved twice
+or made available to other holds. Reopening does not restore expired free units.
 
 A closed hold counts as estimated spend only while a matched metered call is
 unresolved and its budget period has not ended. An expiry without a report adds no

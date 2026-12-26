@@ -34,7 +34,12 @@ pub(super) fn saved_card_media(
     card: &BudgetCard,
 ) -> Result<Option<(&CardContext, &MediaDetails)>, &'static str> {
     let valid_amount = |amount| u64::try_from(amount).is_ok_and(|amount| amount <= MAX_NANOS);
-    if !valid_amount(card.estimated_nanos) || !valid_amount(card.counted_nanos) {
+    if !valid_amount(card.estimated_nanos)
+        || !valid_amount(card.counted_nanos)
+        || card
+            .held_nanos
+            .is_some_and(|held| u64::try_from(card.counted_nanos).is_ok_and(|spent| held > spent))
+    {
         return Err("Saved budget card has an invalid amount.");
     }
     let damaged = |limits: &[Value], members: [&str; 2]| {
@@ -60,7 +65,13 @@ pub(super) fn saved_card_media(
         }
         None => terms.media.is_none() && terms.max_cost_nanos.is_none(),
     };
-    if !valid_cost {
+    if !valid_cost
+        || terms.est_covers.is_some()
+            && (!terms.covers_run()
+                || terms.is_unpriced()
+                || terms.media.is_some()
+                || card.hold_id.is_some())
+    {
         return Err("Saved budget card has an invalid request cost.");
     }
     if [&context.crossed_media, &context.crossed_ordinary]
@@ -85,8 +96,10 @@ pub(super) fn saved_card_media(
 }
 
 pub(super) fn request_terms(request: &Ask) -> Option<RequestTerms> {
-    let keep =
-        request.media.is_some() || request.max_cost_nanos.is_some() || request.estimate.is_none();
+    let keep = request.media.is_some()
+        || request.max_cost_nanos.is_some()
+        || request.estimate.is_none()
+        || request.est_covers.is_some();
     keep.then(|| RequestTerms {
         media: request.media.as_ref().map(|media| MediaDetails {
             kind: media.kind.as_str().to_owned(),
@@ -98,7 +111,20 @@ pub(super) fn request_terms(request: &Ask) -> Option<RequestTerms> {
         est_cost_nanos: request.estimate,
         max_cost_nanos: request.max_cost_nanos,
         workspace_id: None,
+        est_covers: request
+            .est_covers
+            .as_ref()
+            .map(|value| value.as_str().to_owned()),
     })
+}
+
+pub(super) fn changed_coverage(
+    stored: Option<&RequestTerms>,
+    retry: Option<&RequestTerms>,
+) -> bool {
+    let stored = stored.and_then(|terms| terms.est_covers.as_deref());
+    let retry = retry.and_then(|terms| terms.est_covers.as_deref());
+    stored != retry
 }
 
 /// A pre-media grant has no recorded media or maximum. Only media-aware retries

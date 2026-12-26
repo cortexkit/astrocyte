@@ -103,7 +103,10 @@ async fn budget_card_wait_v1_served_vectors() {
         let contents = std::fs::read(dir.join(name)).unwrap();
         writeln!(hashes, "{:x}  {name}", Sha256::digest(contents)).unwrap();
     }
-    for (name, sample) in samples {
+    for (name, mut sample) in samples {
+        if let Some(result) = sample.pointer_mut("/reply/result") {
+            crate::state::budget::legacy_verdict(result);
+        }
         let mut bytes = serde_json::to_vec_pretty(&sample).unwrap();
         bytes.push(b'\n');
         writeln!(hashes, "{:x}  {name}", Sha256::digest(&bytes)).unwrap();

@@ -320,7 +320,9 @@ fn check_vectors(
         } else {
             value
         };
-        let mut bytes = serde_json::to_vec_pretty(value).unwrap();
+        let mut value = value.clone();
+        crate::state::budget::legacy_verdict(&mut value);
+        let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
         bytes.push(b'\n');
         writeln!(hashes, "{:x}  {name}", Sha256::digest(&bytes)).unwrap();
         check_or_export(name, &bytes);
@@ -329,8 +331,8 @@ fn check_vectors(
 }
 
 // The v1.1 pins predate the explicit empty `media` member on the no-rule
-// status reply (replacement set: budget-media-v1.2). The v1.1 files stay
-// byte-identical, so this drops only that member before comparing.
+// status reply (replacement set: budget-media-v1.2). The files also predate
+// separate held amounts in verdicts. Compare the original reply shape.
 fn check_vectors_without_empty_media(dir: &std::path::Path, samples: &BTreeMap<&str, Value>) {
     let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
     for line in sums.lines() {
@@ -348,6 +350,7 @@ fn check_vectors_without_empty_media(dir: &std::path::Path, samples: &BTreeMap<&
         if live.get("media") == Some(&json!([])) {
             live.as_object_mut().unwrap().remove("media");
         }
+        crate::state::budget::legacy_verdict(&mut live);
         assert_eq!(live, pinned, "{name}");
     }
 }

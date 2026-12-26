@@ -437,9 +437,25 @@ impl FleetTotals {
         periods: BudgetPeriods,
         now: i64,
     ) -> i128 {
-        self.contributions(key, &period, periods, now)
-            .map(|(_, spend)| spend.counted())
-            .sum()
+        self.counted_parts(key, period, periods, now).0
+    }
+
+    pub(super) fn counted_parts(
+        &self,
+        key: &Scope,
+        period: Period,
+        periods: BudgetPeriods,
+        now: i64,
+    ) -> (i128, i128) {
+        self.contributions(key, &period, periods, now).fold(
+            (0, 0),
+            |(counted, held), (_, spend)| {
+                (
+                    counted + spend.counted(),
+                    held + i128::from(spend.held_nanos),
+                )
+            },
+        )
     }
 
     pub(super) fn media_contributions<'a>(

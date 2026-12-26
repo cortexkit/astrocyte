@@ -9,6 +9,7 @@ use astrocyte_core::budget_holds::{store, RequestTerms};
 mod approval_vectors;
 mod card_never;
 mod named_limits;
+mod run_estimate;
 mod withdrawal;
 
 const FIRST_OF_MONTH: i64 = 1_767_225_600_000;
@@ -200,6 +201,7 @@ fn media_approval_context(rule_id: Option<&str>, rule: Option<Value>) -> CardCon
             est_cost_nanos: Some(0),
             max_cost_nanos: None,
             workspace_id: None,
+            est_covers: None,
         },
         rule_id: rule_id.map(str::to_owned),
         rule,

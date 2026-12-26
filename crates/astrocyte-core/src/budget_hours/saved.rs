@@ -13,13 +13,13 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    hour_revisions, intern, sql, ChargeKey, Entry, Hour, HourUsage, HourlySpend, LinkedCall,
-    MatchedKey, MatchedSpend, PricePoint, RecentPrice, Revisions, REVISIONS,
+    hour_revisions, intern, sql, ChargeKey, Entry, Hour, HourMatch, HourUsage, HourlySpend,
+    LinkedCall, MatchedKey, MatchedSpend, PricePoint, RecentPrice, Revisions, REVISIONS,
 };
 
 /// The version of what an hour holds. Raise it with every change after which the
 /// same calls give an hour other contents: another query, another rule for the
-/// owner, the price or the usage, or another shape of [`Body`]. A start would
+/// owner, the price or the usage, or an incompatible shape of [`Body`]. A start would
 /// otherwise count hours that the earlier version computed, until the first
 /// comparison with the whole ledger finds them.
 pub(super) const FORMAT: i64 = 1;
@@ -77,6 +77,8 @@ struct Matched<T> {
     priced_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unresolved_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_at_ms: Option<i64>,
 }
 
 /// A local date, written as `2026-03-20`.
@@ -137,15 +139,16 @@ fn encode(entry: &Entry) -> Result<String, String> {
         matched: entry
             .matched
             .iter()
-            .map(|(key, spend)| Matched {
+            .map(|(key, matched)| Matched {
                 request: &*key.request,
                 billed: key
                     .billed
                     .as_ref()
                     .map(|(payer, date)| (&**payer, Day(*date))),
-                nanos: spend.priced_nanos,
-                priced_ms: spend.newest_priced_ms,
-                unresolved_ms: spend.earliest_unresolved_ms,
+                nanos: matched.spend.priced_nanos,
+                priced_ms: matched.spend.newest_priced_ms,
+                unresolved_ms: matched.spend.earliest_unresolved_ms,
+                first_at_ms: matched.first_at_ms,
             })
             .collect(),
         unresolved: entry
@@ -229,7 +232,13 @@ fn decode(
                 newest_priced_ms: matched.priced_ms,
                 earliest_unresolved_ms: matched.unresolved_ms,
             };
-            (key, spend)
+            (
+                key,
+                HourMatch {
+                    spend,
+                    first_at_ms: matched.first_at_ms,
+                },
+            )
         })
         .collect();
     Some(Entry {

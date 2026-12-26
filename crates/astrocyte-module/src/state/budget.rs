@@ -516,6 +516,13 @@ impl SharedState {
         let zone = zone_override
             .or(configured)
             .unwrap_or_else(BudgetTimezone::system);
+        let run_placements: BTreeMap<_, _> = self.with_budget_ledger(|ledger, _, _| {
+            ledger
+                .holds
+                .run_placements()
+                .map(|(id, at)| (id.to_owned(), at))
+                .collect()
+        });
         let result = BudgetPeriods::at(now, zone.zone())
             .ok_or_else(|| "could not resolve the current day and month".to_string())
             .and_then(|periods| {
@@ -541,7 +548,9 @@ impl SharedState {
                     let keys = allowances.fractions();
                     let billing = billing(&keys, periods, zone);
                     let charges = store::read_billed_media_charges(conn, billing.as_ref())?;
-                    Ok((spend, allowances, media::Prices::from(charges)))
+                    let run_matches =
+                        hours.run_match_overrides(conn, billing.as_ref(), &run_placements)?;
+                    Ok((spend, allowances, media::Prices::from(charges), run_matches))
                 })
             });
         // A live edit can arrive during the store read. Do not publish periods from the old setting.
@@ -559,10 +568,23 @@ impl SharedState {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = result.and_then(|(mut spend, allowances, prices)| {
+        let result = result.and_then(|(mut spend, allowances, prices, mut run_matches)| {
             let LedgerSpend {
                 totals, matched, ..
             } = &mut spend;
+            for (id, placed_at_ms) in published.ledger.holds.run_placements() {
+                if run_placements.get(id) != Some(&placed_at_ms) {
+                    // This placement was not part of the read. Do not spend its
+                    // reservation on old calls while waiting for the next snapshot.
+                    matched.remove(id);
+                } else if let Some(window) = run_matches.remove(id) {
+                    if let Some(window) = window {
+                        matched.insert(id.to_owned(), window);
+                    } else {
+                        matched.remove(id);
+                    }
+                }
+            }
             totals.reservations =
                 published
                     .ledger
@@ -859,3 +881,16 @@ impl Drop for BudgetWorker<'_> {
 
 #[cfg(test)]
 mod tests;
+
+/// Compare against fixtures from before verdicts separated held and counted spend.
+#[cfg(test)]
+fn legacy_verdict(reply: &mut serde_json::Value) {
+    if let Some(limit) = reply
+        .get_mut("limit")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if let Some(held) = limit.remove("held_nanos") {
+            assert!(held.as_u64().unwrap() <= limit["spent_nanos"].as_u64().unwrap());
+        }
+    }
+}

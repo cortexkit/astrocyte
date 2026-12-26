@@ -30,7 +30,7 @@ use crate::allowance::{
 };
 use crate::attribution::Resolver;
 use crate::budget_holds::store::{
-    unresolved_sql, CURRENT_HEAD, PRICEABLE_MEASUREMENT, SETTLES_STEP,
+    read_billed_matched_for_run, unresolved_sql, CURRENT_HEAD, PRICEABLE_MEASUREMENT, SETTLES_STEP,
 };
 use crate::budget_holds::{MatchedByRequest, MatchedSpend};
 use crate::budget_periods::BudgetPeriods;
@@ -152,6 +152,13 @@ struct MatchedKey {
     billed: Option<(Arc<str>, NaiveDate)>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HourMatch {
+    spend: MatchedSpend,
+    /// Old saved hours did not record the first linked call's time.
+    first_at_ms: Option<i64>,
+}
+
 /// What one priced call adds to a key's recent price. Calls stay separate
 /// because the 30-day window starts and ends within an hour.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -171,7 +178,7 @@ struct HourUsage {
 struct Building {
     charges: BTreeMap<ChargeKey, i128>,
     usage: BTreeMap<Arc<str>, HourUsage>,
-    matched: BTreeMap<MatchedKey, MatchedSpend>,
+    matched: BTreeMap<MatchedKey, HourMatch>,
     unresolved: BTreeMap<NaiveDate, i64>,
 }
 
@@ -184,7 +191,7 @@ struct Entry {
     paid: bool,
     charges: Box<[(ChargeKey, i128)]>,
     usage: Box<[(Arc<str>, HourUsage)]>,
-    matched: Box<[(MatchedKey, MatchedSpend)]>,
+    matched: Box<[(MatchedKey, HourMatch)]>,
     /// Dated metered calls without a budget link that have an unresolved
     /// measurement, by local date. In a zone with a half-hour offset a month
     /// starts inside a UTC hour, so one number per hour would not do.
@@ -467,6 +474,7 @@ impl HourlySpend {
         let mut requests = HashMap::<&str, MatchedSpend>::new();
         let mut discounted = BTreeMap::<(&str, &str, NaiveDate), (i128, BilledFraction)>::new();
         for (key, matched) in self.hours.values().flat_map(|entry| &entry.matched) {
+            let matched = matched.spend;
             let spend = requests.entry(&key.request).or_default();
             spend.newest_priced_ms = spend.newest_priced_ms.max(matched.newest_priced_ms);
             spend.earliest_unresolved_ms = spend
@@ -500,6 +508,40 @@ impl HourlySpend {
             .into_iter()
             .map(|(request, spend)| (request.to_owned(), spend))
             .collect())
+    }
+
+    /// The cached sums already have the right window unless a match key was
+    /// used before the current grant. Only affected keys need an indexed lookup.
+    pub fn run_match_overrides(
+        &self,
+        conn: &Connection,
+        billing: Option<&Billing<'_>>,
+        placements: &BTreeMap<String, i64>,
+    ) -> Result<BTreeMap<String, Option<MatchedSpend>>, String> {
+        if placements.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut affected = BTreeMap::new();
+        for (hour, entry) in &self.hours {
+            for (key, matched) in &entry.matched {
+                let Some(&placed_at_ms) = placements.get(&*key.request) else {
+                    continue;
+                };
+                let first = matched
+                    .first_at_ms
+                    .or_else(|| hour.is_dated().then(|| hour.start_ms()));
+                if first.is_none_or(|first| first < placed_at_ms) {
+                    affected.insert(&*key.request, placed_at_ms);
+                }
+            }
+        }
+        affected
+            .into_iter()
+            .map(|(request, at)| {
+                let matched = read_billed_matched_for_run(conn, billing, request, at)?;
+                Ok((request.to_owned(), matched))
+            })
+            .collect()
     }
 
     /// The result of `budget_holds::store::count_unresolved_unmatched` at the
@@ -775,7 +817,13 @@ impl CallReader<'_> {
                 request: request.clone(),
                 billed: call.payer.clone().zip(call.date),
             };
-            let spend = hour.matched.entry(key).or_default();
+            let matched = hour.matched.entry(key).or_default();
+            matched.first_at_ms = Some(
+                matched
+                    .first_at_ms
+                    .map_or(call.at_ms, |at| at.min(call.at_ms)),
+            );
+            let spend = &mut matched.spend;
             if let Some(nanos) = nanos {
                 spend.priced_nanos = budget_totals::add(spend.priced_nanos, nanos)?;
                 if sql(row.get::<_, bool>(22))? {

@@ -270,6 +270,7 @@ fn operation_params_schema(name: &str) -> Value {
                     "output": {"type": "string", "minLength": 1, "maxLength": 200},
                 })),
                 "card": {"enum": ["never"]},
+                "est_covers": {"enum": ["run"]},
             }),
         ),
         OP_BUDGET_RELEASE => closed_object(&["hold_id"], json!({"hold_id": string})),

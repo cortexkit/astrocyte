@@ -33,7 +33,14 @@ pub struct AllowanceGrant {
     pub unit: String,
     pub month_start_ms: i64,
     pub free_quantity: i128,
+    /// Units already reserved by this run's placement, not a second reservation.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reused_quantity: i128,
     pub original_estimate: u64,
+}
+
+fn is_zero(quantity: &i128) -> bool {
+    *quantity == 0
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -60,6 +67,8 @@ pub struct RequestTerms {
     pub est_cost_nanos: Option<u64>,
     pub max_cost_nanos: Option<u64>,
     pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_covers: Option<String>,
 }
 
 impl RequestTerms {
@@ -71,6 +80,10 @@ impl RequestTerms {
 
     pub fn is_unpriced(&self) -> bool {
         self.est_cost_nanos.is_none()
+    }
+
+    pub fn covers_run(&self) -> bool {
+        self.est_covers.as_deref() == Some("run")
     }
 }
 
@@ -121,6 +134,10 @@ impl Hold {
 
     pub fn placement_terms(&self) -> Option<&RequestTerms> {
         self.terms(self.request_id())
+    }
+
+    pub fn covers_run(&self) -> bool {
+        self.placement_terms().is_some_and(RequestTerms::covers_run)
     }
 
     fn has_unpriced_request(&self) -> bool {
@@ -186,14 +203,27 @@ impl Hold {
     /// second part, for a call that is reported late.
     ///
     /// Without the first part, an estimate that was too high would stay reserved
-    /// until the run ends: the one for a whole task with which routing places a
-    /// worker's hold, or those of a long chat whose prompt comes from the cache.
+    /// until the run ends, such as those of a long chat whose prompt comes from
+    /// the cache. A marked placement instead reserves a run-wide floor, not a step.
     pub fn reservation_after(
         &self,
         matched: MatchedSpend,
         increment_nanos: i128,
     ) -> Result<i128, String> {
         let settled_before = self.settled_before_ms(matched);
+        if self.covers_run() {
+            let placement = i128::from(self.increments[&self.request_id].estimated_nanos);
+            let open_steps = self
+                .increments
+                .values()
+                .filter(|step| {
+                    step.request_id != self.request_id && step.granted_at_ms >= settled_before
+                })
+                .try_fold(increment_nanos, |open, step| {
+                    checked_add(open, i128::from(step.estimated_nanos))
+                })?;
+            return Ok(matched.reservation_for(placement)?.max(open_steps));
+        }
         let mut all = checked_add(increment_nanos, i128::from(self.lapsed_nanos))?;
         let mut open = increment_nanos;
         for increment in self.increments.values() {
@@ -216,6 +246,7 @@ impl Hold {
         let waiting = matched.earliest_unresolved_ms.map_or(i64::MAX, |call| {
             self.increments
                 .values()
+                .filter(|increment| !self.covers_run() || increment.request_id != self.request_id)
                 .map(|increment| increment.granted_at_ms)
                 .filter(|granted| *granted <= call)
                 .max()
@@ -263,6 +294,64 @@ impl Hold {
             held = held.saturating_sub(call.quantity).max(0);
         }
         grants.fold(held, |held, (_, free)| held.saturating_add(free))
+    }
+
+    /// Placement credit not yet used by calls or claimed by unresolved steps.
+    pub fn run_allowance_headroom(
+        &self,
+        id: &str,
+        unit: &str,
+        month_start_ms: i64,
+        linked: &LinkedUsage,
+        matched: MatchedSpend,
+        now: i64,
+    ) -> i128 {
+        if !self.covers_run() || !self.is_open(now) || self.is_released() {
+            return 0;
+        }
+        let epoch = self.allowance_epoch.unwrap_or_default();
+        let eligible = |request: &str, held: &HeldAllowanceGrant| {
+            held.epoch == epoch
+                && held.grant.unit == unit
+                && held.grant.month_start_ms == month_start_ms
+                && self.increments[request].credential_id.as_deref() == Some(id)
+        };
+        let Some(placement) = self
+            .allowance_grants
+            .get(&self.request_id)
+            .filter(|held| eligible(&self.request_id, held))
+        else {
+            return 0;
+        };
+        let settled_before = self.settled_before_ms(matched);
+        let mut shares: Vec<_> = self
+            .allowance_grants
+            .iter()
+            .filter_map(|(request, held)| {
+                let at = self.increments[request].granted_at_ms;
+                (at >= settled_before && held.grant.reused_quantity > 0 && eligible(request, held))
+                    .then_some((at, held.grant.reused_quantity))
+            })
+            .collect();
+        shares.sort_unstable();
+        let mut shares = shares.into_iter().peekable();
+        let mut claimed = 0_i128;
+        let mut remaining = placement.grant.free_quantity;
+        for call in linked.get(&self.request_id).into_iter().flatten() {
+            if call.at_ms < self.placed_at_ms {
+                continue;
+            }
+            while let Some((_, share)) = shares.next_if(|(at_ms, _)| *at_ms <= call.at_ms) {
+                claimed = claimed.saturating_add(share);
+            }
+            // A measured call can use an existing share, but not one from a
+            // later step. Subtract the part already used only once.
+            let used = remaining.min(call.quantity.max(0));
+            claimed = claimed.saturating_sub(used).max(0);
+            remaining -= used;
+        }
+        let claimed = shares.fold(claimed, |total, (_, share)| total.saturating_add(share));
+        remaining.saturating_sub(claimed).max(0)
     }
 
     pub fn counted(
@@ -370,6 +459,13 @@ impl HoldIndex {
 
     pub fn by_increment(&self, request_id: &str) -> Option<&Hold> {
         self.by_request(self.by_increment.get(request_id)?)
+    }
+
+    pub fn run_placements(&self) -> impl Iterator<Item = (&str, i64)> {
+        self.holds
+            .values()
+            .filter(|hold| hold.covers_run())
+            .map(|hold| (hold.request_id(), hold.placed_at_ms()))
     }
 
     /// Forget a placement that its spender gave back unspent, so that the same

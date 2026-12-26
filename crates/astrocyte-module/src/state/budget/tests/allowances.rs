@@ -413,9 +413,10 @@ fn budget_allowance_vectors_from_dispatch() {
         "credit must not change recorded charges"
     );
     let over_params = cost("past-allowance");
-    let over = read(&state, OP_VERDICT, over_params.clone(), now);
+    let mut over = read(&state, OP_VERDICT, over_params.clone(), now);
     assert_eq!(over["decision"], "refuse");
     assert_eq!(over["limit"]["spent_nanos"], NANOS);
+    crate::state::budget::legacy_verdict(&mut over);
     assert!(status["status_revision"].is_u64());
     status["status_revision"] = json!(now);
     wire_sample(
@@ -559,6 +560,96 @@ fn allowance_reopened_hold_does_not_restore_released_or_expired_free_portions() 
         renewal["hold_id"] = json!(old_hold);
         assert_eq!(read(&state, OP_VERDICT, renewal, now)["hold_id"], old_hold);
     }
+}
+
+#[test]
+fn budget_run_estimate_allowance_reuses_placement_credit_without_reserving_it_twice() {
+    let state = test_state();
+    let now = date(12);
+    let switched = "apikey:tavily:second";
+    state.0.desired.write().unwrap().config.spend_limits = serde_json::from_value(json!({
+        "time_zone": "UTC", "sign_in": {(KEY):{"month_usd":0}, (switched):{"month_usd":0}},
+        "at_limit":"refuse"
+    }))
+    .unwrap();
+    state.replace_vault_answers(BTreeMap::from([
+        (KEY.into(), answer("101", "request", "tavily", now)),
+        (switched.into(), answer("4", "request", "tavily", now)),
+    ]));
+    seed_call(&state, KEY, date(11), 1, NANOS);
+    seed_call(&state, switched, date(11), 1, NANOS);
+    state.reconcile_budget_at(now, zone("UTC"));
+    let ask = |id, key, dollars, hold_id: Option<&str>, at| {
+        let mut params = json!({"request_id": id, "kind": "model", "credential_id": key,
+            "est_cost_nanos": dollars * NANOS});
+        if let Some(hold_id) = hold_id {
+            params["hold_id"] = json!(hold_id);
+        } else if id == "run" {
+            params["est_covers"] = json!("run");
+        }
+        read(&state, OP_VERDICT, params, at)
+    };
+    let held = |key, at| {
+        state.with_budget_ledger(|ledger, totals, _| {
+            ledger.holds.allowance_held(
+                key,
+                "request",
+                totals.unwrap().periods.month.start_ms,
+                &Default::default(),
+                at,
+            ) / UNIT_SCALE
+        })
+    };
+    let placed = ask("run", KEY, 80, None, now);
+    assert_eq!(placed["decision"], "allow");
+    let original = placed["hold_id"].as_str().unwrap();
+    assert_eq!(held(KEY, now), 80);
+    assert_eq!(
+        ask("half-a", KEY, 50, Some(original), now + 1)["decision"],
+        "allow"
+    );
+    assert_eq!(held(KEY, now + 1), 80);
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    assert_eq!(
+        ask("half-b", KEY, 50, Some(original), now + 2)["decision"],
+        "allow"
+    );
+    assert_eq!(held(KEY, now + 2), 100);
+    assert_eq!(
+        ask("third", KEY, 1, Some(original), now + 3)["decision"],
+        "refuse"
+    );
+    assert_eq!(ask("other", KEY, 1, None, now + 3)["decision"], "refuse");
+    assert_eq!(
+        ask("wrong-key", switched, 4, Some(original), now + 4)["decision"],
+        "refuse"
+    );
+    assert_eq!(
+        ask("move-key", switched, 3, Some(original), now + 5)["decision"],
+        "allow"
+    );
+    assert_eq!(held(switched, now + 5), 3);
+    assert_eq!(held(KEY, now + 5), 100);
+
+    let expired = now + 31 * 60_000;
+    assert_eq!(
+        ask("intervening", KEY, 80, None, expired)["decision"],
+        "allow"
+    );
+    assert_eq!(
+        ask("expired", KEY, 21, Some(original), expired)["decision"],
+        "refuse"
+    );
+    assert_eq!(
+        ask("reopen", KEY, 10, Some(original), expired)["decision"],
+        "allow"
+    );
+    assert_eq!(
+        ask("new-epoch", KEY, 11, Some(original), expired + 1)["decision"],
+        "refuse"
+    );
+    assert_eq!(held(KEY, expired + 1), 90);
 }
 
 #[test]

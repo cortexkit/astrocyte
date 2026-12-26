@@ -93,14 +93,16 @@ pub(super) fn new_card(
     capabilities: Capabilities,
     now: i64,
 ) -> BudgetCard {
-    draft(
+    let mut card = draft(
         request,
         owner,
         placement,
         (key, limit.spent_nanos),
         capabilities,
         now,
-    )
+    );
+    card.held_nanos = limit.held_nanos;
+    card
 }
 
 pub(super) fn draft(
@@ -132,6 +134,7 @@ pub(super) fn draft(
             .expect("budget wire amounts fit in i64"),
         // The limit verdict's counted spend is bounded by the same budget/v1 wire maximum.
         counted_nanos: i64::try_from(counted).expect("budget wire amounts fit in i64"),
+        held_nanos: None,
         agent_id: owner.agent_id.clone(),
         project_id: owner.project_id.clone(),
         credential_id: request.credential_id.clone(),
@@ -142,6 +145,7 @@ pub(super) fn draft(
         require_presence: capabilities.presence,
         explain_no_answer: capabilities.no_answer,
         elicitation_id: None,
+        card_expires_at_ms: None,
         media_context: None,
         filing_request: None,
     }
@@ -164,6 +168,7 @@ pub(super) fn pending(card: &BudgetCard, mut limit: SpendLimit) -> Verdict {
     if let Ok(counted) = u64::try_from(card.counted_nanos) {
         limit.spent_nanos = counted;
     }
+    limit.held_nanos = card.held_nanos;
     Verdict::Pending {
         card_id: card.card_id.clone(),
         limit,
@@ -475,6 +480,12 @@ fn media_scope(context: &CardContext, media: &MediaDetails) -> Value {
             allowance
         })
         .collect();
+    let mut limits = context.crossed_ordinary.clone();
+    for limit in &mut limits {
+        if let Some(limit) = limit.as_object_mut() {
+            limit.remove("held_nanos");
+        }
+    }
     let mut scope = json!({
         "kind": media.kind,
         "use": media.usage,
@@ -485,7 +496,7 @@ fn media_scope(context: &CardContext, media: &MediaDetails) -> Value {
         "est_cost_nanos": context.terms.est_cost_nanos,
         "currency": "USD",
         "allowances": allowances,
-        "limits": context.crossed_ordinary,
+        "limits": limits,
     });
     if let Some(maximum) = context.terms.max_cost_nanos {
         scope["max_cost_nanos"] = json!(maximum);
@@ -521,13 +532,17 @@ struct ConsentRecord {
     requester_ref: Option<String>,
     answered_choice_id: Option<String>,
     presence: Option<String>,
+    expires_at_ms: Option<u64>,
 }
 
 impl ConsentRecord {
+    fn is_for(&self, card: &BudgetCard) -> bool {
+        self.requester_ref.as_deref() == Some(&card.card_id)
+            && self.kind.as_deref() == Some("consent")
+    }
+
     fn outcome(&self, card: &BudgetCard) -> Option<&'static str> {
-        if self.requester_ref.as_deref() != Some(&card.card_id)
-            || self.kind.as_deref() != Some("consent")
-        {
+        if !self.is_for(card) {
             return None;
         }
         match self.state.as_str() {
@@ -807,6 +822,11 @@ impl SharedState {
                     Ok(record) if record.elicitation_id == *id => {
                         if let Some(outcome) = record.outcome(&card) {
                             settle(&mut updated, outcome, now);
+                        } else if record.is_for(&card) && record.state == "pending" {
+                            // Approvals owns the deadline. Once it is known for
+                            // this card, a later poll cannot move it.
+                            updated.card_expires_at_ms =
+                                updated.card_expires_at_ms.or(record.expires_at_ms);
                         }
                     }
                     Err(Unavailable::MissingCard) => settle(&mut updated, "timed_out", now),

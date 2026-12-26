@@ -51,7 +51,9 @@ fn sample_request(name: &str, method: &str, params: &Value) {
 }
 
 fn sample_reply(name: &str, value: &Value) {
-    wire_sample(&format!("{name}.reply"), &json!({"result":value}));
+    let mut legacy = value.clone();
+    crate::state::budget::legacy_verdict(&mut legacy);
+    wire_sample(&format!("{name}.reply"), &json!({"result":legacy}));
 }
 
 fn sample_hold(name: &str, reply: &Value, id: &str) {

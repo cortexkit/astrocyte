@@ -7,6 +7,7 @@ pub(super) mod fleet;
 mod mc_spend_samples;
 mod plexus_samples;
 mod routing_samples;
+mod run_estimate;
 mod samples;
 mod second_admission;
 mod unpriced;
@@ -174,7 +175,7 @@ fn budget_zero_estimate_can_open_before_reconciliation_but_a_paid_step_still_ref
 }
 
 #[test]
-fn budget_zero_estimate_retry_does_not_grant_the_pending_paid_terms() {
+fn budget_zero_estimate_lookup_does_not_bypass_a_pending_card() {
     let state = test_state();
     limits(&state, json!({"overall":{"day_usd":0},"at_limit":"card"}));
     state.0.budget.published.write().unwrap().card_capabilities =
@@ -183,15 +184,16 @@ fn budget_zero_estimate_retry_does_not_grant_the_pending_paid_terms() {
 
     let pending = verdict(&state, request("run", 1), NOW);
     assert_eq!(pending["decision"], "pending");
-    hold(&verdict(&state, request("run", 0), NOW + 1));
+    assert_eq!(verdict(&state, request("run", 0), NOW + 1), pending);
     let status = dispatch_with_clock(&state, "spend.limits.status", json!({}), || NOW + 1).unwrap();
     assert_eq!(status["overall"]["day"]["held_nanos"], 0);
     state.with_budget_ledger(|ledger, _, _| {
         assert_eq!(ledger.events().len(), 1);
         assert_eq!(ledger.cards().len(), 1);
+        assert!(ledger.holds.by_increment("run").is_none());
         assert_eq!(
             ledger.cards()[pending["card_id"].as_str().unwrap()].state,
-            "abandoned"
+            "pending"
         );
     });
 }

@@ -652,6 +652,7 @@ fn free_units_held_shrink_by_linked_usage_since_the_hold_last_opened() {
                 unit: "request".into(),
                 month_start_ms: 0,
                 free_quantity,
+                reused_quantity: 0,
                 original_estimate: 0,
             },
         );
@@ -713,6 +714,7 @@ fn a_call_uses_only_the_free_units_granted_before_it() {
                 unit: "request".into(),
                 month_start_ms: 0,
                 free_quantity,
+                reused_quantity: 0,
                 original_estimate: 0,
             },
         );
@@ -737,6 +739,59 @@ fn a_call_uses_only_the_free_units_granted_before_it() {
             holds.allowance_held("key", "request", 0, &linked, 400),
             expected,
             "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn budget_run_estimate_allowance_only_uses_a_step_share_after_it_was_granted() {
+    use crate::allowance::LinkedCall;
+
+    let mut holds = HoldIndex::default();
+    let increment = |request: &str, at| Increment {
+        request_id: request.into(),
+        estimated_nanos: 0,
+        credential_id: Some("key".into()),
+        granted_at_ms: at,
+    };
+    holds
+        .place("hold".into(), HoldOwner::default(), increment("run", 100))
+        .unwrap();
+    holds.set_terms(
+        "run",
+        RequestTerms {
+            media: None,
+            est_cost_nanos: Some(80),
+            max_cost_nanos: None,
+            workspace_id: None,
+            est_covers: Some("run".into()),
+        },
+    );
+    holds.extend("hold", increment("later-step", 200)).unwrap();
+    for (request, free_quantity, reused_quantity) in [("run", 80, 0), ("later-step", 0, 30)] {
+        holds.set_allowance_grant(
+            request,
+            AllowanceGrant {
+                unit: "request".into(),
+                month_start_ms: 0,
+                free_quantity,
+                reused_quantity,
+                original_estimate: 0,
+            },
+        );
+    }
+    let hold = holds.by_request("run").unwrap();
+    for (at_ms, expected) in [(99, 50), (150, 30), (200, 50)] {
+        let linked = LinkedUsage::from([(
+            "run".into(),
+            vec![LinkedCall {
+                at_ms,
+                quantity: 20,
+            }],
+        )]);
+        assert_eq!(
+            hold.run_allowance_headroom("key", "request", 0, &linked, MatchedSpend::default(), 300),
+            expected
         );
     }
 }
