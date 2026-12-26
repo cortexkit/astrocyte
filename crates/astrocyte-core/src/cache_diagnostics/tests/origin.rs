@@ -6,6 +6,58 @@ fn outside(mut step: Step) -> Step {
 }
 
 #[test]
+fn mixed_origin_feed_uses_the_same_cache_baseline_as_history() {
+    use crate::step_feed::{append_changes, read, FeedReadRequest};
+    let mut conn = conn();
+    let at = 100_000;
+    let harness = "opencode";
+    let session = "mixed";
+    let small = counts(Some(100), Some(0), None);
+    let big = counts(Some(100), Some(50_000), None);
+    for next in [
+        step(harness, session, 1, Some(at), small),
+        outside(step(harness, session, 2, Some(at + 1), big)),
+        step(harness, session, 3, Some(at + 2), small),
+        outside(step(harness, session, 4, Some(at + 3), small)),
+        step(harness, session, 5, Some(at + 4), big),
+    ] {
+        record(&mut conn, &[next]);
+        append_changes(&conn, at + 10, &[]).unwrap();
+        for origin in [StepOrigin::Cortexkit, StepOrigin::Unmanaged] {
+            let q = StepsQuery {
+                origin,
+                ..query(harness, session, 10, None)
+            };
+            let steps = steps_from_store(&conn, &q).unwrap().steps;
+            let feed = read(
+                &conn,
+                at + 10,
+                FeedReadRequest {
+                    origin,
+                    after: None,
+                    limit: None,
+                    harness: None,
+                    session: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(feed.rows.len(), steps.len());
+            for step in steps {
+                let item = feed
+                    .rows
+                    .iter()
+                    .find(|r| r["step_ref"] == step.step_ref)
+                    .unwrap();
+                let expected = serde_json::to_value(step).unwrap();
+                for key in ["verdict", "retention", "prompt_dropped"] {
+                    assert_eq!(item[key], expected[key], "{origin:?}: {key}, {item}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn origin_filters_the_chat_before_paging_and_summary() {
     for harness in ["opencode", "codex"] {
         let mut conn = conn();

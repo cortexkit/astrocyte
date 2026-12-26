@@ -687,6 +687,15 @@ macro_rules! baseline_sql {
 /// the run sums. The first positive read of a chat can be that of a call beside
 /// it, and is treated the same way.
 macro_rules! reads_cache_sql {
+    ($steps:ident through, all) => {
+        reads_cache_sql!($steps through)
+    };
+    (producer through, $origin:ident) => {
+        reads_cache_sql!(file " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3", file_origin_sql!($origin, "v"))
+    };
+    (side_calls through, $origin:ident) => {
+        reads_cache_sql!(file " AND c.first_positive_cursor<=?3", " AND r.cursor<=?3", file_origin_sql!($origin, "v"), " AND NOT ", side_call_sql!("v"))
+    };
     (producer) => {
         "SELECT EXISTS (SELECT 1 FROM cache_read_session
      WHERE producer=?2 AND session=?1 AND first_positive_cursor IS NOT NULL)"
@@ -860,13 +869,13 @@ macro_rules! session_sql {
                 "SELECT MAX(e.occurred_at_ms) FROM usage_event e",
                 " JOIN cache_step_sequence s ON s.event_key=e.event_key",
                 " WHERE e.session=?1 AND ",
-                step_of_sql!($steps),
+                session_step_sql!($steps, $origin),
                 " AND e.occurred_at_ms IS NOT NULL AND (e.occurred_at_ms,s.cursor)<(?3,?4)"
             ),
             baseline: baseline_sql!($steps, $origin, ""),
             prompted_baseline: baseline_sql!($steps, $origin, has_prompt!("r.event_key")),
             reads_cache: $reads_cache,
-            read_cache_through: reads_cache_sql!($steps through),
+            read_cache_through: reads_cache_sql!($steps through, $origin),
             undated: concat!(
                 "SELECT COUNT(*) FROM usage_event e WHERE e.session=?1 AND ",
                 session_step_sql!($steps, $origin),
@@ -877,7 +886,7 @@ macro_rules! session_sql {
                 "SELECT ",
                 step_columns!($steps),
                 " WHERE e.session=?1 AND ",
-                step_of_sql!($steps),
+                session_step_sql!($steps, $origin),
                 " AND e.occurred_at_ms>=?3 ORDER BY e.occurred_at_ms, e.event_key"
             ),
             summary: concat!(
@@ -1149,9 +1158,14 @@ pub fn load_cortexkit_session(
     session: &str,
     limit: usize,
 ) -> rusqlite::Result<SessionSteps> {
-    let sql = origin_session_sql(producer, StepOrigin::Cortexkit)
-        .expect("every harness has CortexKit SQL");
-    load_steps_before(conn, sql, producer, session, limit, NEWEST)
+    load_steps_before(
+        conn,
+        managed_session_sql(producer),
+        producer,
+        session,
+        limit,
+        NEWEST,
+    )
 }
 
 /// The steps before `(time, event key)`. The other facts are those of the
@@ -1281,16 +1295,20 @@ pub fn unrecorded_step(
     // producer's events sum several steps (BROCA records a run segment, Goose
     // may record a chat's total), so they are no baseline for a single step: such a
     // session is judged from its announced steps alone.
-    let ledger_has_steps = CACHE_HARNESSES.contains(&producer);
-    let recorded_latest: Option<i64> = if ledger_has_steps {
-        conn.prepare_cached(session_sql(producer).latest_before)?
+    // Bus announcements always come from CortexKit. A standalone step in
+    // the same chat cannot supply the previous prompt or first cache read.
+    let recorded = CACHE_HARNESSES
+        .contains(&producer)
+        .then(|| managed_session_sql(producer));
+    let recorded_latest: Option<i64> = if let Some(sql) = recorded {
+        conn.prepare_cached(sql.latest_before)?
             .query_row(params![session, producer, at, i64::MAX], |row| row.get(0))?
     } else {
         None
     };
-    let recorded_baseline = match recorded_latest {
-        Some(_) => baseline_before(conn, session_sql(producer), producer, session, at, i64::MAX)?,
-        None => None,
+    let recorded_baseline = match (recorded, recorded_latest) {
+        (Some(sql), Some(_)) => baseline_before(conn, sql, producer, session, at, i64::MAX)?,
+        _ => None,
     };
     let earlier: Vec<&UnrecordedStep> = unrecorded
         .iter()
@@ -1324,7 +1342,8 @@ pub fn unrecorded_step(
         || unrecorded
             .iter()
             .any(|step| step.counts.cache_read.is_some_and(|read| read > 0))
-        || (ledger_has_steps && session_reads_cache(conn, producer, session)?);
+        || (recorded.is_some()
+            && session_reads_cache(conn, producer, session, StepOrigin::Cortexkit)?);
     let query = StepsQuery {
         producer: producer.to_string(),
         session: session.to_string(),
@@ -1337,14 +1356,21 @@ pub fn unrecorded_step(
     Ok(steps.pop().expect("one step in, one step out"))
 }
 
-/// Whether any dated step of the session read a positive number of cached
-/// tokens.
+fn managed_session_sql(producer: &str) -> &'static SessionSql {
+    origin_session_sql(producer, StepOrigin::Cortexkit).expect("every harness has CortexKit SQL")
+}
+
+/// Whether any dated step of this origin read a positive number of cached tokens.
 pub(crate) fn session_reads_cache(
     conn: &Connection,
     producer: &str,
     session: &str,
+    origin: StepOrigin,
 ) -> rusqlite::Result<bool> {
-    reads_cache(conn, session_sql(producer), producer, session)
+    let Some(sql) = origin_session_sql(producer, origin) else {
+        return Ok(false);
+    };
+    reads_cache(conn, sql, producer, session)
 }
 
 fn reads_cache(
@@ -1528,7 +1554,7 @@ pub(crate) fn late_detail_batch(conn: &Connection) -> rusqlite::Result<(Option<i
 }
 
 /// Whether the step was recorded under a runner, or by a standalone harness.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StepOrigin {
     #[default]
@@ -1834,11 +1860,10 @@ pub struct ChangedSession {
     /// The harness the session's steps are served under.
     pub producer: String,
     pub session: String,
+    pub origin: StepOrigin,
     pub earliest_ms: i64,
 }
 
-/// `(producer, session, occurred_at_ms)` of every dated step whose cache
-/// cursor is in `(?1, ?2]`.
 /// Dated steps whose cache cursor is in `(?1, ?2]`.
 ///
 /// `CROSS JOIN` makes SQLite drive from the cursor range, a short rowid range
@@ -1846,14 +1871,14 @@ pub struct ChangedSession {
 /// `usage_event`'s producer index and probed each event's cursor, reading the
 /// whole ledger (about 1.3 s per call on a 2.3M-event store).
 const DATED_STEPS_BETWEEN_SQL: &str = concat!(
-    "SELECT e.producer,e.session,e.occurred_at_ms FROM cache_step_sequence s",
+    "SELECT e.producer,e.session,e.occurred_at_ms,e.runner IS NOT NULL FROM cache_step_sequence s",
     " CROSS JOIN usage_event e ON e.event_key=s.event_key",
     " WHERE s.cursor>?1 AND s.cursor<=?2 AND e.session IS NOT NULL",
     " AND e.occurred_at_ms IS NOT NULL AND ",
     any_step_sql!()
 );
 const DATED_STEP_BY_KEY_SQL: &str = concat!(
-    "SELECT e.producer,e.session,e.occurred_at_ms FROM usage_event e WHERE e.event_key=?1",
+    "SELECT e.producer,e.session,e.occurred_at_ms,e.runner IS NOT NULL FROM usage_event e WHERE e.event_key=?1",
     " AND e.session IS NOT NULL AND e.occurred_at_ms IS NOT NULL AND ",
     any_step_sql!()
 );
@@ -1871,47 +1896,51 @@ const UNFED_PAYER_SESSIONS_SQL: &str = concat!(
 
 /// The sessions with a dated step whose cache cursor is in `(after,
 /// through]`, plus the sessions of the events in `late_keys` (events that
-/// gained a `step_detail` row after they were recorded), each once with its
-/// earliest changed time.
+/// gained a `step_detail` row after they were recorded), once per origin with
+/// its earliest changed time. Recompute only the part that changed.
 pub fn changed_sessions(
     conn: &Connection,
     after: i64,
     through: i64,
     late_keys: &[i64],
 ) -> rusqlite::Result<Vec<ChangedSession>> {
-    let mut earliest = std::collections::BTreeMap::<(String, String), i64>::new();
-    let mut note = |producer: String, session: String, at: i64| {
+    let mut earliest = std::collections::BTreeMap::new();
+    let mut note = |row: &Row<'_>| -> rusqlite::Result<()> {
+        let producer: String = row.get(0)?;
+        let session: String = row.get(1)?;
+        let at: i64 = row.get(2)?;
+        let origin = if producer == PAYER_PRODUCER || row.get::<_, bool>(3)? {
+            StepOrigin::Cortexkit
+        } else {
+            StepOrigin::Unmanaged
+        };
         earliest
-            .entry((served_harness(producer), session))
-            .and_modify(|earliest| *earliest = (*earliest).min(at))
+            .entry((served_harness(producer), session, origin))
+            .and_modify(|earliest: &mut i64| *earliest = (*earliest).min(at))
             .or_insert(at);
+        Ok(())
     };
     if through > after {
         let mut statement = conn.prepare_cached(DATED_STEPS_BETWEEN_SQL)?;
-        let rows = statement.query_map(params![after, through], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-        for row in rows {
-            let (producer, session, at) = row?;
-            note(producer, session, at);
+        let mut rows = statement.query(params![after, through])?;
+        while let Some(row) = rows.next()? {
+            note(row)?;
         }
     }
     let mut statement = conn.prepare_cached(DATED_STEP_BY_KEY_SQL)?;
     for key in late_keys {
-        if let Some((producer, session, at)) = statement
-            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .optional()?
-        {
-            note(producer, session, at);
-        }
+        statement.query_row([key], &mut note).optional()?;
     }
     Ok(earliest
         .into_iter()
-        .map(|((producer, session), earliest_ms)| ChangedSession {
-            producer,
-            session,
-            earliest_ms,
-        })
+        .map(
+            |((producer, session, origin), earliest_ms)| ChangedSession {
+                producer,
+                session,
+                origin,
+                earliest_ms,
+            },
+        )
         .collect())
 }
 
@@ -1935,9 +1964,13 @@ pub fn session_read_cache_through(
     conn: &Connection,
     producer: &str,
     session: &str,
+    origin: StepOrigin,
     through: i64,
 ) -> rusqlite::Result<bool> {
-    conn.prepare_cached(session_sql(producer).read_cache_through)?
+    let Some(sql) = origin_session_sql(producer, origin) else {
+        return Ok(false);
+    };
+    conn.prepare_cached(sql.read_cache_through)?
         .query_row(params![session, producer, through], |row| row.get(0))
 }
 
@@ -1948,10 +1981,13 @@ pub(crate) fn visit_session_steps_since(
     conn: &Connection,
     producer: &str,
     session: &str,
+    origin: StepOrigin,
     since_ms: i64,
     mut visit: impl FnMut(CacheStep) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
-    let sql = session_sql(producer);
+    let Some(sql) = origin_session_sql(producer, origin) else {
+        return Ok(());
+    };
     let mut statement = conn.prepare_cached(sql.since)?;
     let mut rows = statement.query_map(params![session, producer, since_ms], sql.row)?;
     let Some(first) = rows.next().transpose()? else {
@@ -1959,13 +1995,13 @@ pub(crate) fn visit_session_steps_since(
     };
     let mut lead = lead_before(
         conn,
-        session_sql(producer),
+        sql,
         producer,
         session,
         first.occurred_at_ms,
         first.cursor,
     )?;
-    let reads_cache = session_reads_cache(conn, producer, session)?;
+    let reads_cache = reads_cache(conn, sql, producer, session)?;
     let model = CacheModel::of(producer);
     for row in std::iter::once(Ok(first)).chain(rows) {
         #[cfg(test)]
@@ -3253,7 +3289,7 @@ mod tests {
         }
         for since in [0, 1_950, 3_250] {
             let mut steps = Vec::new();
-            visit_session_steps_since(conn, harness, CHAT, since, |step| {
+            visit_session_steps_since(conn, harness, CHAT, StepOrigin::Cortexkit, since, |step| {
                 steps.push(step);
                 Ok(())
             })
@@ -3447,7 +3483,10 @@ mod tests {
             assert_eq!(changed[0].session, CHAT);
         }
         for harness in [harness, ANTIGRAVITY] {
-            assert!(!session_reads_cache(&mixed, harness, "summary-only").unwrap());
+            assert!(
+                !session_reads_cache(&mixed, harness, "summary-only", StepOrigin::Cortexkit)
+                    .unwrap()
+            );
         }
     }
 
@@ -4203,10 +4242,17 @@ mod tests {
                 FIXTURE_NOW_MS,
             ] {
                 let mut steps = Vec::new();
-                visit_session_steps_since(conn, producer, session, since, |step| {
-                    steps.push(step);
-                    Ok(())
-                })
+                visit_session_steps_since(
+                    conn,
+                    producer,
+                    session,
+                    StepOrigin::Cortexkit,
+                    since,
+                    |step| {
+                        steps.push(step);
+                        Ok(())
+                    },
+                )
                 .unwrap();
                 out.push(json(&steps));
             }
@@ -4234,7 +4280,14 @@ mod tests {
                 }
             }
             for through in [0, 50, 200, 400, i64::MAX] {
-                let read = session_read_cache_through(conn, producer, session, through).unwrap();
+                let read = session_read_cache_through(
+                    conn,
+                    producer,
+                    session,
+                    StepOrigin::Cortexkit,
+                    through,
+                )
+                .unwrap();
                 out.push(format!("{producer}/{session} through {through}: {read}"));
             }
         }

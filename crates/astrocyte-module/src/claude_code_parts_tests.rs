@@ -162,10 +162,8 @@ fn advised_as_before() -> Value {
 /// The references of the steps that the cache page and the feed serve, which
 /// must be the same.
 fn served_steps(state: &SharedState) -> Vec<Value> {
-    let request = json!({"harness": "claude-code", "session": "chat"});
-    let mut history = request.clone();
-    history["origin"] = json!("unmanaged");
-    let steps = dispatch(state, OP_CACHE_STEPS, history).unwrap();
+    let request = json!({"harness":"claude-code","session":"chat","origin":"unmanaged"});
+    let steps = dispatch(state, OP_CACHE_STEPS, request.clone()).unwrap();
     let steps = steps["steps"].as_array().unwrap().clone();
     let feed = crate::step_feed::read(state, request)
         .unwrap_or_else(|_| panic!("the feed read was refused"))
@@ -432,10 +430,8 @@ fn a_total_recorded_before_without_a_lifetime_is_the_same_call() {
 /// as must the number of lost caches in the list of chats.
 fn verdicts(state: &SharedState) -> Vec<Value> {
     let steps = served_steps(state);
-    let request = json!({"harness": "claude-code", "session": "chat"});
-    let mut history = request.clone();
-    history["origin"] = json!("unmanaged");
-    let query = serde_json::from_value::<cache::CacheStepsRequest>(history)
+    let request = json!({"harness":"claude-code","session":"chat","origin":"unmanaged"});
+    let query = serde_json::from_value::<cache::CacheStepsRequest>(request.clone())
         .unwrap()
         .validate()
         .unwrap();

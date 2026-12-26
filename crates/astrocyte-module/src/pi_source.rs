@@ -2056,7 +2056,7 @@ mod tests {
             Ok(())
         }).unwrap();
         // They are paid like a reply, but they are no steps of the chat.
-        let chat = serde_json::json!({"harness":"pi","session":"session"});
+        let chat = serde_json::json!({"harness":"pi","session":"session","origin":"unmanaged"});
         let page = cache_steps(&state, chat);
         assert_eq!(page["steps"].as_array().unwrap().len(), 1, "{page}");
         assert_eq!(page["steps"][0]["step_ref"], "pi:response:assistant");

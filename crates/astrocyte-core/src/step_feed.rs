@@ -20,7 +20,7 @@ use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::cache_diagnostics::{self as cache, CacheStep};
+use crate::cache_diagnostics::{self as cache, CacheStep, StepOrigin};
 use crate::rewrite_evidence::{self as evidence, Evidence};
 use crate::step_tier;
 use crate::step_turn::{self, Recorded};
@@ -126,15 +126,6 @@ pub enum RunnerAppend {
     Superseded,
     /// The step happened before the feed window.
     OutsideWindow,
-}
-
-/// Selects CortexKit steps or steps recorded outside CortexKit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum StepOrigin {
-    #[default]
-    Cortexkit,
-    Unmanaged,
 }
 
 /// `usage.steps.read` params.
@@ -534,7 +525,7 @@ pub fn append_runner_step(
             .iter()
             .any(|row| row.counts.cache_read.is_some_and(|read| read > 0))
         && (!cache::CACHE_HARNESSES.contains(&harness)
-            || !cache::session_reads_cache(conn, harness, session)?);
+            || !cache::session_reads_cache(conn, harness, session, StepOrigin::Cortexkit)?);
     let mut served =
         cache::unrecorded_step(conn, harness, session, step.step.clone(), &unrecorded)?;
     served.estimated = step.estimates().map(|(name, _)| name.to_owned()).collect();
@@ -919,15 +910,17 @@ pub fn append_changes(
         // can change the verdict of every earlier step: recompute the whole
         // window. Otherwise only the changed steps and the ones after them
         // can change.
-        let flipped = !cache::session_read_cache_through(conn, producer, session, caught_up)?
-            && cache::session_reads_cache(conn, producer, session)?;
+        let origin = changed.origin;
+        let flipped = cache::CacheModel::of(producer) == cache::CacheModel::Explicit
+            && !cache::session_read_cache_through(conn, producer, session, origin, caught_up)?
+            && cache::session_reads_cache(conn, producer, session, origin)?;
         let since = if flipped {
             window_start
         } else {
             changed.earliest_ms.max(window_start)
         };
-        appended += append_session(conn, now_ms, producer, session, since)?;
-        if flipped && cache::CacheModel::of(producer) == cache::CacheModel::Explicit {
+        appended += append_session(conn, now_ms, producer, session, origin, since)?;
+        if flipped && origin == StepOrigin::Cortexkit {
             // File rows above already replaced any matching runner rows. Rejudge
             // the retained runner-only steps that just gained session cache evidence.
             appended += refresh_unknown_runner_steps(conn, now_ms, producer, session, i64::MAX)?;
@@ -961,7 +954,14 @@ pub fn append_unserved_steps(conn: &Connection, now_ms: i64) -> rusqlite::Result
     let window_start = now_ms.saturating_sub(FEED_WINDOW_MS);
     let mut appended = 0;
     for (harness, session) in cache::sessions_missing_from_feed(conn, window_start)? {
-        appended += append_session(conn, now_ms, harness, &session, window_start)?;
+        appended += append_session(
+            conn,
+            now_ms,
+            harness,
+            &session,
+            StepOrigin::Cortexkit,
+            window_start,
+        )?;
     }
     Ok(appended)
 }
@@ -973,11 +973,12 @@ fn append_session(
     now_ms: i64,
     harness: &str,
     session: &str,
+    origin: StepOrigin,
     since_ms: i64,
 ) -> rusqlite::Result<usize> {
     let to_sql = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     let mut appended = 0;
-    cache::visit_session_steps_since(conn, harness, session, since_ms, |mut step| {
+    cache::visit_session_steps_since(conn, harness, session, origin, since_ms, |mut step| {
         let message_id: Option<String> = conn
             .prepare_cached(MESSAGE_ID_SQL)?
             .query_row([step.cursor], |row| row.get(0))?;

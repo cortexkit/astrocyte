@@ -576,10 +576,8 @@ mod compactions {
         }
         assert_eq!(count(&state, "usage_event"), 3);
 
-        let request = json!({"harness": "opencode", "session": "chat"});
-        let mut history = request.clone();
-        history["origin"] = json!("unmanaged");
-        let query = serde_json::from_value::<cache::CacheStepsRequest>(history.clone())
+        let request = json!({"harness":"opencode","session":"chat","origin":"unmanaged"});
+        let query = serde_json::from_value::<cache::CacheStepsRequest>(request.clone())
             .unwrap()
             .validate()
             .unwrap();
@@ -590,7 +588,7 @@ mod compactions {
                     .map_err(|error| ("internal".into(), format!("{error:?}")))
             })
             .unwrap();
-        let served = dispatch(&state, OP_CACHE_STEPS, history).unwrap();
+        let served = dispatch(&state, OP_CACHE_STEPS, request.clone()).unwrap();
         assert_eq!(served, serde_json::to_value(stored).unwrap());
         let HandlerOutcome::Response(feed) = crate::step_feed::read_outcome(&state, request) else {
             panic!("the feed read was refused");

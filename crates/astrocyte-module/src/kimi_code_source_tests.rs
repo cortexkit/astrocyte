@@ -472,10 +472,8 @@ fn a_kimi_code_call_outside_a_turn_is_no_step_of_the_chat() {
         [json!(format!("kimi:operation:main:{}:1", AT + 1_000))]
     );
 
-    let request = json!({"harness": "kimi", "session": "chat"});
-    let mut history = request.clone();
-    history["origin"] = json!("unmanaged");
-    let query = serde_json::from_value::<cache::CacheStepsRequest>(history.clone())
+    let request = json!({"harness":"kimi","session":"chat","origin":"unmanaged"});
+    let query = serde_json::from_value::<cache::CacheStepsRequest>(request.clone())
         .unwrap()
         .validate()
         .unwrap();
@@ -486,7 +484,7 @@ fn a_kimi_code_call_outside_a_turn_is_no_step_of_the_chat() {
         })
         .unwrap();
     assert!(state.recent_steps_answer(&query).is_none());
-    let served = dispatch(&state, OP_CACHE_STEPS, history).unwrap();
+    let served = dispatch(&state, OP_CACHE_STEPS, request.clone()).unwrap();
     assert_eq!(served, serde_json::to_value(stored).unwrap());
     let HandlerOutcome::Response(feed) = crate::step_feed::read_outcome(&state, request) else {
         panic!("the feed read was refused");

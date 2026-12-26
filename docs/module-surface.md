@@ -1040,6 +1040,8 @@ Omit `session` to list Pi chats with `usage.cache.sessions`. Keep the same origi
 when paging. To switch, start a new read without a cursor. An app can run both
 inside and outside CortexKit: a file alone does not tell which one it was.
 An unknown origin or a null value is refused as `malformed`.
+An earlier step counts toward the next step's verdict only within the same
+origin. For a chat that has both, see the [step examples](../crates/astrocyte-module/test-vectors/usage-step-origin-v1/README.md).
 
 The two `usage.cache` operations show how much of each chat's prompt the model
 reused from its cache and flag steps where that amount dropped unexpectedly.

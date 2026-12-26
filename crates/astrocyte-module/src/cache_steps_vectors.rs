@@ -21,6 +21,9 @@ mod store;
 #[path = "cache_steps_vectors/history.rs"]
 mod history;
 
+#[path = "cache_steps_vectors/origin.rs"]
+mod origin;
+
 use store::{CODEX, DAY_MS, OMP};
 
 const OP: &str = crate::ops::OP_CACHE_STEPS;
@@ -320,9 +323,9 @@ fn received() -> Vec<(&'static str, Vec<u8>)> {
         .collect()
 }
 
-/// A published request frame carries the one request member that no reply's
-/// params show. Serving its params returns the streaming session's second and
-/// third steps, row for row as `reply-streaming.json` holds them.
+/// `request-after-cursor.json` predates origin selection. On its own it must no
+/// longer find this standalone chat. With unmanaged selected it must still
+/// produce exactly the same two steps past the cursor.
 #[test]
 fn the_after_cursor_request_serves_the_steps_past_its_cursor() {
     let state = frozen_state();
@@ -340,6 +343,9 @@ fn the_after_cursor_request_serves_the_steps_past_its_cursor() {
         "{AFTER_CURSOR} is not a request frame"
     );
     let params = frames[AFTER_CURSOR]["params"].clone();
+    let hidden = crate::ops::dispatch(&state, OP, params.clone()).unwrap();
+    assert_eq!(hidden["steps"], json!([]));
+    assert_eq!(hidden["earlier_steps"], false);
     let cursor = params[AFTER_CURSOR_MEMBER]
         .as_i64()
         .expect("the published after_cursor request must carry an after_cursor");

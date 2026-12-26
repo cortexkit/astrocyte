@@ -602,10 +602,8 @@ mod tests {
         ]);
         assert_eq!(call, expected.to_string());
 
-        let chat = serde_json::json!({"harness":"omp","session":SESSION});
-        let mut history = chat.clone();
-        history["origin"] = serde_json::json!("unmanaged");
-        let page = crate::ops::dispatch(&state, crate::ops::OP_CACHE_STEPS, history).unwrap();
+        let chat = serde_json::json!({"harness":"omp","session":SESSION,"origin":"unmanaged"});
+        let page = crate::ops::dispatch(&state, crate::ops::OP_CACHE_STEPS, chat.clone()).unwrap();
         let shown: Vec<_> = page["steps"].as_array().unwrap().iter().collect();
         assert_eq!(shown.len(), 1, "{page}");
         assert_eq!(shown[0]["step_ref"], "a1");
