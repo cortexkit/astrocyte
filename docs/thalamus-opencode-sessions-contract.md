@@ -234,7 +234,9 @@ a request with any member is refused `invalid_params`:
   whose `done_at_ms` is at or before this watermark has been recorded.
 - The `thalamus-payer` watermark is the start of its most recent complete
   payer pass, minus 60 seconds. It advances only after all pages commit.
-  The two source watermarks are stored separately and survive restarts.
+  The two source watermarks are stored separately. When astrocyte starts, both
+  are `null` until its first complete passes, usually within a minute: the clock
+  can have been wrong while it was stopped.
 - A watermark goes back, or becomes `null`, only after the computer's clock was
   set back. While the pass that stored it lies ahead of the clock, the source
   has no watermark, because a session that ends now gets a `done_at_ms` that the

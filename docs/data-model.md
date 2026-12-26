@@ -90,7 +90,7 @@ of one.
 | `thalamus_payer_coverage` | Each row identifies one payer coverage exception, so replay cannot count it twice. | insert once per kind and identity |
 | `set_aside_record` | Each row records an unreadable producer record by source and locator, including its reason and observation times. | upsert |
 | `declared_store_cursor` | Each row records the durable read position of one store that another module declared, per source and on-disk layout. In either cursor table, when only the device or volume component of `file_identity` changes, OpenCode keeps its position only if the cursor's message still exists and any saved message IDs for the oldest row to recheck and last row covered by a sweep still match at their saved rowids. | upsert; deleted when the store is no longer declared |
-| `read_watermark` | Each row records a reader source's read watermark, the time before which everything in its declared stores is recorded. | upsert by each complete pass; delete when the clock was set back behind it |
+| `read_watermark` | Each row records a reader source's read watermark, the time before which everything in its declared stores is recorded. | upsert by each complete pass; delete at a start, and when the clock was set back behind it |
 | `capacity_runtime` | The row records whether the capacity axis is disabled, configured but unavailable, or active. Quota events that bring no new reading move its times at most once in 30 seconds. | upsert |
 | `capacity_window` | Each row records a provider account's latest QTA quota window. | upsert |
 | `capacity_observation` | Each row records the latest capacity observation for an identity. | upsert |
@@ -505,16 +505,18 @@ replays nothing. Other sources leave both columns empty. Test:
 start of the source's latest complete pass over every declared store minus 60
 seconds, and `updated_at_ms` is that start. Both are written only in the
 transaction that records the pass, after every store's own transaction has
-committed. Each complete pass replaces them, so a restart keeps the watermark
-and a pass after the clock was set back lowers it. While `updated_at_ms` lies
+committed. Each complete pass replaces them, so a pass after the clock was set
+back lowers the watermark. A start deletes both rows, because the clock can have
+gone back and forth while astrocyte was stopped, which nothing shows afterwards. While `updated_at_ms` lies
 ahead of the clock the source counts as having no watermark, because new logs
 can carry times that the row already covers. A full refresher tick deletes such
 a row, so it can't come back when the clock has caught up. No row means no
-complete pass yet, or none since the clock was set back. Excluding the
+complete pass since the start, or since the clock was set back. Excluding the
 source in `harness_ingest`, or the roots file disappearing, leaves the row
 unchanged. Tests: `the_watermark_is_set_only_after_the_pass_commits`,
 `a_complete_pass_after_the_clock_was_set_back_replaces_the_watermark`,
 `a_full_tick_deletes_marks_ahead_of_the_clock`,
+`a_start_serves_no_mark_before_a_new_complete_pass`,
 `the_watermark_is_none_before_the_first_complete_pass`.
 
 ## Event identity
@@ -888,7 +890,8 @@ rates, and a sum above one is refused whole with `rate_tiered`. An event with an
 unknown prompt on a tiered model is refused the same way. When a call needs a
 tier and the reply holds a rate for the model that astrocyte can't read, also one
 of a mode the call doesn't use, nothing is recorded and the call stays queued, as
-below the threshold when its own rate can't be read. A call that is also
+below the threshold when its own rate can't be read. A threshold that can't be
+read keeps every call of the model queued. A call that is also
 inside a price window needs a rate that names both the tier and the window;
 without one it is `no_rate`. Calls refused before the ledger chose tiers keep their
 refusal until an operator reprices them with `spend.event.reprice`. Tests:
@@ -897,6 +900,7 @@ refusal until an operator reprices them with `spend.event.reprice`. Tests:
 `a_summed_event_is_charged_only_when_no_request_can_be_above_the_threshold`,
 `a_tier_inside_a_price_window_needs_a_rate_for_both`,
 `an_unreadable_rate_keeps_a_call_above_the_threshold_queued`,
+`a_withheld_tier_that_cannot_be_read_keeps_the_call_queued`,
 `an_old_tier_refusal_is_superseded_by_a_reprice_exactly_once`.
 A served `rate.cache_write` billed as `rate.input` uses the selected input rate
 for plain writes unless an applicable cache-write variant states its own verdict.

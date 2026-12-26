@@ -1367,26 +1367,20 @@ fn resolve_catalog_snapshot(
     //
     // Tier refusals leave `catalog_entry` NULL. That column holds
     // only what the catalog sent, as on a priced row; an object built here
-    // (the model key with the tier thresholds or the unreadable tier key)
-    // would read as the catalog's payload when it is this module's summary
-    // of it. The row keeps `rate_tiered`, `catalog_source` and
+    // (the model key with the tier thresholds) would read as the catalog's
+    // payload when it is this module's summary of it. The row keeps `rate_tiered`, `catalog_source` and
     // `resolved_at_ms`, and the catalog serves its history, so asking it for
     // the event's provider and model at `resolved_at_ms` returns the exact
     // `.above_context.<threshold>` facts that decided the refusal.
     //
-    // CatalogClient rejects malformed rate keys before constructing a snapshot.
-    // Keep the fallback for an internally constructed snapshot: an unreadable
-    // threshold must not silently select the base rate.
-    let Ok(thresholds) =
-        tier_thresholds(snapshot.facts.keys().chain(snapshot.withheld_facts.keys()))
-    else {
-        return Ok(unpriced_all(
-            plan,
-            UnpricedReason::RateTiered,
-            Some(snapshot.source.clone()),
-            Some(snapshot.resolved_at_ms),
-            None,
-        ));
+    // An unreadable threshold must neither select the base rate nor refuse the
+    // call for good: a later version may read it. CatalogClient checks the keys
+    // of served facts, but not those of withheld ones.
+    let mut keys = snapshot.facts.keys().chain(snapshot.withheld_facts.keys());
+    let Ok(thresholds) = tier_thresholds(keys.clone()) else {
+        let key = keys.find(|key| tier_thresholds([*key]).is_err());
+        let unreadable = UnreadableRate::Key(key.cloned().unwrap_or_default());
+        return Err(unreadable_rate_error(snapshot, unreadable).into());
     };
     // The call's prompt and the model's rates, when the prompt crosses a threshold.
     let mut crossed = None;
@@ -4702,49 +4696,6 @@ mod tests {
             "tier-entry",
             vec![measurement("input", Some(300_000))],
         );
-        assert_eq!(
-            tier_rows(&conn, &event_id),
-            vec![(
-                Some("rate_tiered".to_string()),
-                None,
-                Some("models.dev".to_string()),
-                Some(700),
-                None,
-            )]
-        );
-    }
-
-    /// The catalog client rejects an unreadable tier key while decoding, so
-    /// pricing's own refusal of one is reached here with a snapshot built
-    /// directly; that refusal must also store no catalog entry.
-    #[test]
-    fn unreadable_tier_refusal_stores_no_catalog_entry_and_keeps_source_and_instant() {
-        let mut conn = conn();
-        let event_id = record(
-            &mut conn,
-            "tier-unreadable-entry",
-            ChargeBasis::MeteredApi,
-            Some(700),
-            vec![measurement("input", Some(1_000))],
-        );
-        let plan = read_reprice(&conn, &event_id).unwrap();
-        let snapshot = CatalogSnapshot {
-            alias_target: None,
-            source: "models.dev".into(),
-            resolved_at_ms: 700,
-            model_key: "provider/model".into(),
-            facts: BTreeMap::from([
-                ("rate.input".into(), rate(1_000_000_000)),
-                ("rate.input.above_context.200k".into(), rate(2_000_000_000)),
-            ]),
-            withheld_facts: BTreeMap::new(),
-            uncertain_facts: BTreeMap::new(),
-            fact_overrides: BTreeMap::new(),
-        };
-        let resolved = resolve_catalog_snapshot(&plan, &snapshot, &WindowAt::Unscheduled).unwrap();
-        let tx = conn.transaction().unwrap();
-        commit_reprice_in_tx(&tx, &plan, &resolved, 1_000, PricingOrigin::PricingPass).unwrap();
-        tx.commit().unwrap();
         assert_eq!(
             tier_rows(&conn, &event_id),
             vec![(

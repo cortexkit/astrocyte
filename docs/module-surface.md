@@ -54,8 +54,8 @@ see [operations](operations.md).
 - A read whose caller stops waiting is stopped too, and gives its read
   connection back. The caller's cancellation, the end of its route or an
   unannounced end of the daemon connection interrupts the running SQLite
-  statement, or the wait for a free read connection. A fleet read asks no
-  further computer then. A caller that cancelled
+  statement, or the wait for a free read connection. A fleet read starts
+  no further round of questions then. A caller that cancelled
   and still listens gets `cancelled`. Ledger writes and budget operations are
   never stopped this way. A caller that stops waiting without cancelling or
   closing its route is not noticed, because a request carries no deadline.
@@ -1521,7 +1521,7 @@ Synthetic samples are in `crates/astrocyte-module/test-vectors/usage-speed-v1/`.
   earliest changed step onward, and appends every row that differs from the
   newest row stored for its `harness` and `step_ref`. The rows and the steps
   commit together, and subscribers are told only once they have. If the append
-  fails, the steps are recorded all the same and the next commit, whatever it
+  fails, the steps are recorded all the same and the next ledger commit, whatever it
   writes, appends the missing rows. A cursor is `c` followed by the row's feed position.
 - A payer link recorded after its file row reached the feed can change the
   row's `run_id`. Astrocyte commits the link and a revision for the same
@@ -1624,7 +1624,8 @@ The names and wire types are the `watermark` module of
 - Reply `{"watermark_ms": <u64>}`, the minimum of the stored `opencode-thalamus`
   and `thalamus-payer` pass watermarks, read in one snapshot on the
   read-only connection; `{"watermark_ms": null}` (present, not omitted)
-  until both sources have committed a complete read pass. The value goes back, or
+  until both sources have committed a complete read pass since the module
+  started. While it runs, the value goes back, or
   becomes null, only after the computer's clock was set back: a source whose last
   complete pass lies ahead of the clock has no watermark until its next one, and
   a full refresher tick deletes the stored row. Each payer pass uses

@@ -48,36 +48,48 @@ pub(crate) fn current(
         .map_err(|error| format!("read {source_key} read watermark: {error}"))
 }
 
+/// Delete all marks when Astrocyte starts. While it was stopped, the clock can
+/// have been wrong and corrected again. A log written meanwhile then carries a
+/// time that a kept mark covers, although nobody has read it, and nothing shows
+/// it. The first complete pass, seconds later, stores new marks.
+pub(super) fn drop_at_start(state: &SharedState) -> Result<(), String> {
+    drop_stored_after(state, i64::MIN).map(drop)
+}
+
 /// Delete the marks stored ahead of the clock. Otherwise such a mark would come
 /// back once the clock has caught up, still without covering what was written in
 /// between.
 pub(super) fn drop_ahead_of_clock(state: &SharedState, now_ms: i64) -> Result<(), String> {
-    let ahead = state.with_conn(|connection| {
+    let dropped = drop_stored_after(state, now_ms)?;
+    if dropped > 0 {
+        tracing::info!(
+            dropped,
+            "This computer's clock was set back; read watermarks wait for a new complete pass"
+        );
+    }
+    Ok(())
+}
+
+/// Delete the marks of passes later than `at_ms`. Writes only if there are any.
+fn drop_stored_after(state: &SharedState, at_ms: i64) -> Result<usize, String> {
+    let found = state.with_conn(|connection| {
         connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM read_watermark WHERE updated_at_ms>?1)",
-                [now_ms],
+                [at_ms],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(|error| format!("look for read watermarks ahead of the clock: {error}"))
+            .map_err(|error| format!("look for outdated read watermarks: {error}"))
     })?;
-    if !ahead {
-        return Ok(());
+    if !found {
+        return Ok(0);
     }
-    let dropped = state.ordered_write(|tx| {
+    state.ordered_write(|tx| {
         let dropped = tx
-            .execute(
-                "DELETE FROM read_watermark WHERE updated_at_ms>?1",
-                [now_ms],
-            )
-            .map_err(|error| format!("delete read watermarks ahead of the clock: {error}"))?;
+            .execute("DELETE FROM read_watermark WHERE updated_at_ms>?1", [at_ms])
+            .map_err(|error| format!("delete outdated read watermarks: {error}"))?;
         Ok((dropped, dropped > 0))
-    })?;
-    tracing::info!(
-        dropped,
-        "This computer's clock was set back; read watermarks wait for a new complete pass"
-    );
-    Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -103,6 +115,34 @@ mod tests {
         state
             .with_conn(|connection| current(connection, key, i64::MAX))
             .unwrap()
+    }
+
+    /// Also a mark that 0.1.0 left: it kept the later of two marks beside the
+    /// time of the newer pass, so the mark alone doesn't look wrong.
+    #[test]
+    fn a_start_serves_no_mark_before_a_new_complete_pass() {
+        let state = test_state();
+        let now = current_time_ms();
+        for (watermark, read_at) in [(now - 90_000, now - 30_000), (now, now - 3_600_000)] {
+            state
+                .ordered_write(|tx| {
+                    for key in KEYS {
+                        store_in_tx(tx, key, watermark, read_at)?;
+                    }
+                    Ok(((), true))
+                })
+                .unwrap();
+
+            crate::hydrate_startup(&state);
+
+            for key in KEYS {
+                assert_eq!(stored(&state, key), None, "{key}");
+            }
+            assert_eq!(
+                state.bus_publications().staged_watermark_for_test(),
+                Some(json!({"watermark_ms": null}))
+            );
+        }
     }
 
     #[test]

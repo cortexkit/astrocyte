@@ -208,6 +208,45 @@ fn an_unreadable_rate_keeps_a_call_above_the_threshold_queued() {
     }
 }
 
+/// A withheld fact can carry a tier key that only a newer version can read. The
+/// call waits for that version instead of getting a final refusal, below the
+/// known threshold and above it.
+#[test]
+fn a_withheld_tier_that_cannot_be_read_keeps_the_call_queued() {
+    const FUTURE: &str = "rate.input.above_context.future";
+    for prompt in [ASTRA_THRESHOLD, ASTRA_THRESHOLD + 1] {
+        let mut conn = conn();
+        let fake = reply_for(ASTRA, astra());
+        fake.response.lock().unwrap().withheld = vec![WithheldFactWire {
+            model: format!("{}/{}", ASTRA.0, ASTRA.1),
+            fact_key: FUTURE.into(),
+            corrections: vec![],
+        }];
+        let call = astra_call("opencode", prompt);
+        let event_id = record_event(&mut conn, &call, 900).unwrap().event_id;
+        let pass = PricingOrigin::PricingPass;
+        let refused = reprice_event(&mut conn, &event_id, &client(fake), 1_000, pass);
+        assert!(
+            matches!(
+                &refused,
+                Err(PricingError::Catalog(CatalogClientError::UnrecognizedRateFact {
+                    fact_key, ..
+                })) if fact_key == FUTURE
+            ),
+            "{prompt}: {refused:?}"
+        );
+        let state: (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM pricing_pending),
+                        (SELECT count(*) FROM priced_charge)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (1, 0), "{prompt}");
+    }
+}
+
 /// The size of an event that sums up several requests says nothing about one of
 /// them. The list value uses base rates for it and counts the tokens apart; the
 /// ledger records money only where the base rate is certain.

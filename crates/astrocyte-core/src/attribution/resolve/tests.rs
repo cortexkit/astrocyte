@@ -339,8 +339,10 @@ fn ledger(conn: &Connection, names: &[String]) {
         hour += 1;
         conn.execute("INSERT INTO usage_event(event_id,producer,producer_ref,runner,harness,session,run_ref,flow_ref,occurred_at_ms,charge_basis,recorded_at_ms) VALUES(?1,'fixture',?1,?2,'opencode',?3,?4,?5,?6,'metered_api',1)",params![format!("call-{hour}"),runner,session,run,flow,hour*3_600_000_i64]).unwrap();
     };
+    // The ledger stores only the canonical runner names; facts and aliases also
+    // use other spellings.
     for name in names {
-        for runner in RUNNERS {
+        for runner in ["thalamus", "broca"] {
             call(runner, Some(name), None, None);
         }
     }
