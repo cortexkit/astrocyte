@@ -1722,6 +1722,65 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_line_keeps_its_event_when_a_later_call_reuses_the_reference() {
+        let mut conn = conn();
+        seed_event(
+            &conn,
+            "event-a",
+            "producer-a",
+            "corr",
+            Some("JPY"),
+            1_000_000_000,
+        );
+        let first =
+            import_statement(&mut conn, &request(), &standard_line("corr"), None, 300).unwrap();
+        assert_eq!(first.matching.settled_lines, 1);
+        seed_event(
+            &conn,
+            "event-b",
+            "producer-b",
+            "corr",
+            Some("JPY"),
+            1_000_000_000,
+        );
+
+        for (time, imports) in [(301, 2), (302, 3)] {
+            let repeated =
+                import_statement(&mut conn, &request(), &standard_line("corr"), None, time)
+                    .unwrap();
+            // One transition and one adjustment, both of the first import.
+            assert_eq!(
+                statement_state(&conn),
+                (1, 1, imports, imports, 1, 1),
+                "import {imports}"
+            );
+            assert_eq!(repeated.matching.already_settled_lines, 1);
+            assert_eq!(
+                line_outcome(&conn),
+                ("already-settled".into(), Some("event-a".into()))
+            );
+            let report = crate::reconcile::run_reconciliation(
+                &conn,
+                &crate::reconcile::ReconcileRequest {
+                    statement_id: first.statement_id.clone(),
+                },
+            )
+            .unwrap();
+            assert_eq!(report.lines[0].event_id.as_deref(), Some("event-a"));
+            assert_eq!(report.lines[0].ledger_amount_nanos, Some(1_000_000_000));
+            assert_eq!(report.lines[0].difference_nanos, Some(1_000_000_000));
+        }
+        let settled: String = conn
+            .query_row(
+                "SELECT event_id FROM usage_event JOIN chargeability_transition USING(event_key)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(settled, "event-a");
+    }
+
+    #[test]
     fn correlation_is_scoped_to_import_provider_and_account_without_effect() {
         let mut conn = conn();
         conn.execute(

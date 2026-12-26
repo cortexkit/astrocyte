@@ -44,11 +44,15 @@ Tests: `correction_retry_moves_money_only_once`,
    The first eligible line settles the event, and later lines remain
    `already-settled`; their vendor amounts are not combined into a new
    settlement.
-4. A uniquely correlated event in a different currency is
+4. A line that has settled an event stays with that event. Every later import
+   of the line reports `already-settled` with its first snapshot, also when
+   another call with the same reference arrives afterwards. It never settles a
+   second event.
+5. A uniquely correlated event in a different currency is
    `currency_mismatch`, including an event already settled before import.
    Reconciliation shows its actual ledger currency and does not subtract it
    from the vendor amount.
-5. A target with no currency is `unpriced_target`, also without a difference
+6. A target with no currency is `unpriced_target`, also without a difference
    amount. An initially unpriced line can settle on a later re-import after
    the event is priced.
 
@@ -61,4 +65,5 @@ Tests: `same_content_reimport_preserves_once_per_event_ledger_attribution`,
 `only_already_settled_correlations_record_already_settled_without_resettling`,
 `settled_currency_mismatch_never_reports_a_cross_currency_difference`,
 `currency_mismatch_and_unpriced_target_report_absent_differences`,
-`same_content_reimport_reconciles_unpriced_target_after_pricing`.
+`same_content_reimport_reconciles_unpriced_target_after_pricing`,
+`a_settled_line_keeps_its_event_when_a_later_call_reuses_the_reference`.

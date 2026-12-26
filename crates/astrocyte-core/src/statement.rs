@@ -396,6 +396,19 @@ impl StatementMatching<'_> {
         vendor_amount: i64,
         attribution: &LedgerAttribution,
     ) -> Result<MatchDecision, StatementError> {
+        // One vendor line pays for one call. After it has settled an event, a
+        // later call with the same reference must not be settled by it again.
+        if let Some(event_id) = attribution.settled_event(&line.statement_line_id) {
+            return Ok(MatchDecision {
+                outcome: MatchOutcome::AlreadySettled,
+                event_id: Some(event_id.to_owned()),
+                ledger_amount_nanos: Some(attribution.amount(
+                    tx,
+                    &line.statement_line_id,
+                    event_id,
+                )?),
+            });
+        }
         let candidates: Vec<&CorrelatedEvent> =
             correlated.iter().filter(|event| event.unresolved).collect();
         Ok(if correlated.is_empty() {
@@ -594,6 +607,8 @@ fn current_ledger_amount(tx: &Transaction<'_>, event_id: &str) -> Result<i64, St
 #[derive(Default)]
 struct LedgerAttribution {
     events: BTreeMap<String, BTreeMap<String, AttributionSnapshot>>,
+    /// The event each line settled first, by statement line id.
+    settled: BTreeMap<String, String>,
 }
 
 struct AttributionSnapshot {
@@ -609,25 +624,40 @@ impl LedgerAttribution {
     fn load(tx: &Transaction<'_>, statement_id: &str) -> Result<Self, StatementError> {
         let mut stmt = tx.prepare_cached(
             "SELECT event.event_id,attempt.statement_line_id,attempt.attempted_at_ms,
-                    attempt.attempt_id,attempt.ledger_amount_nanos
+                    attempt.attempt_id,attempt.ledger_amount_nanos,attempt.outcome='settled'
              FROM match_attempt AS attempt
              JOIN usage_event AS event USING(event_key)
              JOIN statement_line AS line USING(statement_line_id)
              WHERE line.statement_id=?1 AND attempt.event_key IS NOT NULL
-               AND attempt.outcome IN ('settled','already-settled')",
+               AND attempt.outcome IN ('settled','already-settled')
+             ORDER BY attempt.rowid",
         )?;
         let mut attribution = Self::default();
         let mut rows = stmt.query([statement_id])?;
         while let Some(row) = rows.next()? {
+            let event_id = row.get::<_, String>(0)?;
+            let line_id = row.get::<_, String>(1)?;
             attribution.record(
-                &row.get::<_, String>(0)?,
-                &row.get::<_, String>(1)?,
+                &event_id,
+                &line_id,
                 row.get(2)?,
                 &row.get::<_, String>(3)?,
                 row.get(4)?,
             );
+            // Rows arrive in the order they were written, so the first
+            // settlement stays even if the clock moved back since.
+            if row.get::<_, bool>(5)? {
+                attribution.settled.entry(line_id).or_insert(event_id);
+            }
         }
         Ok(attribution)
+    }
+
+    /// The event this line settled in an earlier reconciliation. A line is
+    /// decided once in each reconciliation, so settlements made during the
+    /// current one don't need to be added.
+    fn settled_event(&self, line_id: &str) -> Option<&str> {
+        self.settled.get(line_id).map(String::as_str)
     }
 
     fn record(
