@@ -1431,6 +1431,7 @@ mod tests {
                 service_tier_models: Vec::new(),
                 charge_basis: Vec::new(),
                 plan_charge_basis: Vec::new(),
+                credit_billing: Vec::new(),
             };
             prepare_reconciliation(&tx, &plans, &BTreeMap::new(), &prices, 500)
                 .unwrap()

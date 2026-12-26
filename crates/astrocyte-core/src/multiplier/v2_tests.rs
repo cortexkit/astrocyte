@@ -54,6 +54,7 @@ fn plan_price_at_review(currency: &str, period: &str, at_ms: i64) -> PlanPriceUs
         service_tier_models: vec![],
         charge_basis: vec![],
         plan_charge_basis: vec![],
+        credit_billing: vec![],
     };
     let mut used = test_plan_price("acct", "openai/plus", None);
     fusiform_price(&served, "openai/plus", at_ms, &mut used);

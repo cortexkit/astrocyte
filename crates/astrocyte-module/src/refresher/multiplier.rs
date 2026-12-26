@@ -2423,6 +2423,7 @@ mod multiplier_stage_tests {
                 service_tier_models: Vec::new(),
                 charge_basis: Vec::new(),
                 plan_charge_basis: Vec::new(),
+                credit_billing: Vec::new(),
             })
         }
     }

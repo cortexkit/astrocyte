@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::{
-    sort_and_validate, ChargeBasisFacts, VaultAllowance, VaultAnswer, VaultBasis, VaultBasisSource,
-    MAX_CATALOG_FACTS,
+    sort_and_validate, sort_and_validate_credit_billing, ChargeBasisFacts, VaultAllowance,
+    VaultAnswer, VaultBasis, VaultBasisSource, MAX_CATALOG_FACTS,
 };
 use crate::fact::ChargeBasis;
 
@@ -131,13 +131,19 @@ impl ChargeBasisFacts {
             .flat_map(|group| group.values())
             .map(Vec::len)
             .sum::<usize>();
-        if entries > MAX_CATALOG_FACTS {
+        if entries.saturating_add(facts.credit_billing.as_ref().map_or(0, Vec::len))
+            > MAX_CATALOG_FACTS
+        {
             return Err("too many stored charge-basis facts".into());
         }
         sort_and_validate(&mut facts.pairs)
             .map_err(|()| "invalid stored charge-basis pair timeline")?;
         sort_and_validate(&mut facts.plans)
             .map_err(|()| "invalid stored charge-basis plan timeline")?;
+        if let Some(entries) = &mut facts.credit_billing {
+            sort_and_validate_credit_billing(entries)
+                .map_err(|()| "invalid stored credit billing timeline")?;
+        }
         Ok(Some((rates_version, facts)))
     }
 
