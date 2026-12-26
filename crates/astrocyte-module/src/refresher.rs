@@ -146,8 +146,8 @@ pub struct SourceCursor {
 pub struct ExportPage {
     /// The producer position this page's facts run up to and the drain commits.
     pub cursor: SourceCursor,
-    /// The producer's newest position when it served this page.
-    pub high_water: SourceCursor,
+    /// The producer's newest position in the same lineage when it served this page.
+    pub high_water: i64,
     /// The page's facts, each with its position in the producer's sequence.
     pub(crate) broca_facts: Vec<(i64, broca_source::BrocaFact)>,
     pub set_aside: Vec<SetAsideRecord>,
@@ -156,6 +156,16 @@ pub struct ExportPage {
     /// enumerate all pending records.
     pub pending_known: i64,
     pub pending_unknown: bool,
+}
+
+impl ExportPage {
+    /// The producer's newest position, to compare with a cursor read before.
+    pub(crate) fn newest(&self) -> SourceCursor {
+        SourceCursor {
+            lineage: self.cursor.lineage.clone(),
+            ordinal: self.high_water,
+        }
+    }
 }
 
 /// Evidence locators are independent of event identity: unreadable records never
@@ -1500,8 +1510,8 @@ mod tests {
             Ok(ExportPage {
                 broca_facts: Vec::new(),
                 set_aside: Vec::new(),
-                cursor: cursor.clone(),
-                high_water: cursor,
+                high_water: cursor.ordinal,
+                cursor,
                 pending_known: 0,
                 pending_unknown: false,
             })
@@ -1952,10 +1962,7 @@ mod loop_tests {
                     lineage: "live:1".into(),
                     ordinal: 9,
                 },
-                high_water: SourceCursor {
-                    lineage: "live:1".into(),
-                    ordinal: 9,
-                },
+                high_water: 9,
                 pending_known: 0,
                 pending_unknown: false,
             })
@@ -2152,7 +2159,7 @@ mod loop_tests {
                 let mut page = PricingSource.pull(since, limit)?;
                 page.broca_facts.clear();
                 page.cursor.ordinal = 6;
-                page.high_water.ordinal = 6;
+                page.high_water = 6;
                 Ok(page)
             }
 
@@ -2386,10 +2393,7 @@ mod loop_tests {
                     lineage: "pricing:1".into(),
                     ordinal: 7,
                 },
-                high_water: SourceCursor {
-                    lineage: "pricing:1".into(),
-                    ordinal: 7,
-                },
+                high_water: 7,
                 pending_known: 0,
                 pending_unknown: false,
             })

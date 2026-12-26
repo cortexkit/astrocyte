@@ -3560,8 +3560,8 @@ mod tests {
             Ok(ExportPage {
                 broca_facts: vec![crate::refresher::broca_source::sequenced_call(7, event)],
                 set_aside: Vec::new(),
-                cursor: cursor.clone(),
-                high_water: cursor,
+                high_water: cursor.ordinal,
+                cursor,
                 pending_known: 0,
                 pending_unknown: false,
             })

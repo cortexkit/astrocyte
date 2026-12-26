@@ -62,18 +62,10 @@ pub(super) fn drain_once_in_lane(
         return Ok(DrainOutcome::default());
     }
     let cursor = &page.cursor;
-    let high_water = &page.high_water;
+    let high_water = page.high_water;
     let left_behind = current
         .as_ref()
-        .filter(|read| broca_source::is_behind(high_water, read));
-    // The schema stores one lineage for both ordinals. If the producer already
-    // reports a later lineage but this page consumed only the old one, retain a
-    // same-lineage high water and keep lag unknown until a new-lineage event lands.
-    let persisted_high_water_ordinal = if high_water.lineage == cursor.lineage {
-        high_water.ordinal
-    } else {
-        cursor.ordinal
-    };
+        .filter(|read| broca_source::is_behind(&page.newest(), read));
     let source_key = source_key.to_owned();
     let (outcome, newly_seen, newly_recorded) = mode
         .write(state, &source_key, |tx| {
@@ -116,7 +108,7 @@ pub(super) fn drain_once_in_lane(
                                 key,
                                 cursor.lineage,
                                 cursor.ordinal,
-                                persisted_high_water_ordinal,
+                                high_water,
                                 now_ms,
                                 known,
                                 i64::from(unknown),
@@ -144,7 +136,7 @@ pub(super) fn drain_once_in_lane(
                         events_recorded: recorded.events,
                         quarantined_redeliveries: recorded.quarantined,
                         consumed_ordinal: Some(cursor.ordinal),
-                        high_water_ordinal: Some(persisted_high_water_ordinal),
+                        high_water_ordinal: Some(high_water),
                     },
                     newly_seen,
                     recorded.new_calls,
@@ -159,7 +151,7 @@ pub(super) fn drain_once_in_lane(
             target: "drain",
             source = %source_key,
             read_through = %format_args!("{}:{}", read.lineage, read.ordinal),
-            newest = %format_args!("{}:{}", high_water.lineage, high_water.ordinal),
+            newest = %format_args!("{}:{high_water}", cursor.lineage),
             "an older copy of the store was put back; reading it again from its first fact"
         );
     }
@@ -313,30 +305,24 @@ fn validate_page(page: &ExportPage) -> Result<(), PullError> {
     if page.pending_known < 0
         || page.cursor.lineage.is_empty()
         || page.cursor.ordinal < 0
-        || page.high_water.lineage.is_empty()
-        || page.high_water.ordinal < 0
+        || page.high_water < 0
     {
         return Err(PullError::InvalidResponse(
             "source identity and cursors must be nonnegative and ordered".into(),
         ));
     }
-    if !page.pending_unknown && page.pending_known == 0 && page.cursor != page.high_water {
+    if !page.pending_unknown && page.pending_known == 0 && page.cursor.ordinal != page.high_water {
         return Err(PullError::InvalidResponse(
             "a complete observation with lag must report known pending records".into(),
         ));
     }
-    // Within one lineage the producer cannot have consumed past its own
-    // newest position. Across lineages the two ordinals count different
-    // sequences and are not compared; `drain_once` then keeps the consumed
-    // ordinal as the high water. The store's CHECK refuses the same-lineage
-    // case too, but only as a failed write; this names the producer's page as
-    // the cause before anything is recorded from it.
-    if page.cursor.lineage == page.high_water.lineage
-        && page.cursor.ordinal > page.high_water.ordinal
-    {
+    // The producer cannot have consumed past its own newest position. The store's
+    // CHECK refuses that too, but only as a failed write; this names the
+    // producer's page as the cause before anything is recorded from it.
+    if page.cursor.ordinal > page.high_water {
         return Err(PullError::InvalidResponse(format!(
             "consumed ordinal {} is past high water {} in lineage {}",
-            page.cursor.ordinal, page.high_water.ordinal, page.cursor.lineage
+            page.cursor.ordinal, page.high_water, page.cursor.lineage
         )));
     }
     Ok(())
@@ -632,10 +618,7 @@ mod tests {
                     lineage: "instance-a:3".into(),
                     ordinal: 7,
                 },
-                high_water: SourceCursor {
-                    lineage: "instance-a:3".into(),
-                    ordinal: 8,
-                },
+                high_water: 8,
                 pending_known: 1,
                 pending_unknown: false,
             })
@@ -747,8 +730,8 @@ mod tests {
             Ok(ExportPage {
                 broca_facts: vec![broca_source::sequenced_call(self.seq, event)],
                 set_aside: Vec::new(),
-                cursor: cursor.clone(),
-                high_water: cursor,
+                high_water: cursor.ordinal,
+                cursor,
                 pending_known: 0,
                 pending_unknown: false,
             })
@@ -789,9 +772,7 @@ mod tests {
     /// a custom source can offer this: the BROCA client raises high water to
     /// at least what it consumed. The page carries a real event so the
     /// assertion is about non-application, not about an empty page.
-    struct ConsumedPastHighWater {
-        high_water_lineage: &'static str,
-    }
+    struct ConsumedPastHighWater;
 
     impl SourceClient for ConsumedPastHighWater {
         fn pull(&self, _since: Option<SourceCursor>, _limit: u32) -> Result<ExportPage, PullError> {
@@ -806,10 +787,7 @@ mod tests {
                     lineage: "inst:2".into(),
                     ordinal: 507,
                 },
-                high_water: SourceCursor {
-                    lineage: self.high_water_lineage.into(),
-                    ordinal: 506,
-                },
+                high_water: 506,
                 pending_known: 0,
                 pending_unknown: true,
             })
@@ -820,37 +798,13 @@ mod tests {
     fn a_page_consumed_past_its_own_high_water_is_refused_and_nothing_is_written() {
         let state = test_state();
         seed_cursor(&state, "inst", 2, 500);
-        let result = drain_once(
-            &state,
-            &ConsumedPastHighWater {
-                high_water_lineage: "inst:2",
-            },
-            "broca",
-            20,
-            99,
-        );
+        let result = drain_once(&state, &ConsumedPastHighWater, "broca", 20, 99);
         assert!(
             matches!(&result, Err(PullError::InvalidResponse(message))
                 if message.contains("consumed ordinal 507 is past high water 506")),
             "{result:?}"
         );
         assert_eq!(stored_state(&state), ("inst:2".into(), 500, 50, 0));
-    }
-
-    /// Ordinals of different lineages count different sequences, so a higher
-    /// consumed ordinal than another lineage's high water is not an ordering
-    /// fault, and an equal one in the same lineage is the caught-up page.
-    #[test]
-    fn consumed_and_high_water_are_compared_only_within_one_lineage() {
-        let page = ConsumedPastHighWater {
-            high_water_lineage: "inst:3",
-        }
-        .pull(None, 20)
-        .unwrap();
-        assert_eq!(validate_page(&page), Ok(()));
-        let mut caught_up = page;
-        caught_up.high_water = caught_up.cursor.clone();
-        assert_eq!(validate_page(&caught_up), Ok(()));
     }
 
     /// The cursor follows the store that is there now, also back: to a lower
@@ -1043,8 +997,8 @@ mod harness_ingest_tests {
             Ok(ExportPage {
                 broca_facts: vec![broca_source::sequenced_call(7, event)],
                 set_aside: Vec::new(),
-                cursor: position.clone(),
-                high_water: position,
+                high_water: position.ordinal,
+                cursor: position,
                 pending_known: 0,
                 pending_unknown: false,
             })

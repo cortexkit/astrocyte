@@ -358,10 +358,7 @@ pub(crate) mod tests {
                     lineage: "fusiform-loop-test:1".into(),
                     ordinal: 1,
                 },
-                high_water: SourceCursor {
-                    lineage: "fusiform-loop-test:1".into(),
-                    ordinal: 1,
-                },
+                high_water: 1,
                 pending_known: 0,
                 pending_unknown: false,
             })

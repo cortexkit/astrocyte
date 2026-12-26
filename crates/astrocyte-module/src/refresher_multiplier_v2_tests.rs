@@ -4,10 +4,7 @@ fn bounded_page(cursor: i64, events: Vec<EventRecordRequest>, pending: bool) -> 
             lineage: "fake-opencode:1".into(),
             ordinal: cursor,
         },
-        high_water: SourceCursor {
-            lineage: "fake-opencode:1".into(),
-            ordinal: 2,
-        },
+        high_water: 2,
         broca_facts: events
             .into_iter()
             .map(|event| broca_source::sequenced_call(cursor, event))

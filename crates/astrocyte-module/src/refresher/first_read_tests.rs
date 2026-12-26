@@ -330,15 +330,14 @@ impl SourceClient for PagedProducer {
         self.limits.lock().unwrap().push(limit);
         let left = self.pages.load(Ordering::SeqCst).saturating_sub(1);
         self.pages.store(left, Ordering::SeqCst);
-        let at = |ordinal| SourceCursor {
-            lineage: "instance:1".into(),
-            ordinal,
-        };
         Ok(ExportPage {
             broca_facts: Vec::new(),
             set_aside: Vec::new(),
-            cursor: at(100 - i64::try_from(left).unwrap()),
-            high_water: at(100),
+            cursor: SourceCursor {
+                lineage: "instance:1".into(),
+                ordinal: 100 - i64::try_from(left).unwrap(),
+            },
+            high_water: 100,
             pending_known: 0,
             pending_unknown: left > 0,
         })

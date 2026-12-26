@@ -230,7 +230,7 @@ impl BrocaSource {
         // among them.
         cache.behind = result
             .as_ref()
-            .is_ok_and(|page: &ExportPage| page.cursor != page.high_water);
+            .is_ok_and(|page: &ExportPage| page.cursor.ordinal != page.high_water);
         result
     }
 }
@@ -622,13 +622,10 @@ fn page_from_snapshot(snapshot: Snapshot, path: &Path) -> Result<ExportPage, Pul
         broca_facts,
         set_aside,
         cursor: SourceCursor {
-            lineage: snapshot.lineage.clone(),
+            lineage: snapshot.lineage,
             ordinal: consumed,
         },
-        high_water: SourceCursor {
-            lineage: snapshot.lineage,
-            ordinal: high_water,
-        },
+        high_water,
         // `export_seq` has gaps, so the number of facts left is not the
         // difference of the two positions; the lag is reported as unknown.
         pending_known: 0,

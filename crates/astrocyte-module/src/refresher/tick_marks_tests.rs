@@ -139,8 +139,8 @@ impl SourceClient for QuietBroca {
         Ok(ExportPage {
             broca_facts: Vec::new(),
             set_aside: Vec::new(),
-            cursor: position.clone(),
-            high_water: position,
+            high_water: position.ordinal,
+            cursor: position,
             pending_known: 0,
             pending_unknown: false,
         })

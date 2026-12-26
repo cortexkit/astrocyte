@@ -48,7 +48,7 @@ impl BrocaSource {
             }),
             limit,
         )?;
-        if page.cursor.lineage != target.lineage || is_behind(&page.high_water, &target) {
+        if page.cursor.lineage != target.lineage || is_behind(&page.newest(), &target) {
             // The file changed between the normal drain and this read. Wait
             // until the reader commits a cursor in the store that is there now.
             return Ok(0);
