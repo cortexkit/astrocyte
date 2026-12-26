@@ -48,12 +48,13 @@ pub(crate) fn settings_at(
     conn: &Connection,
     month: &str,
 ) -> rusqlite::Result<BTreeMap<String, Setting>> {
+    // The newest entry is the one written last, as `append_history` takes it. The
+    // month and the time of an entry come from a clock that can be set back.
     let mut stmt = conn.prepare_cached(
         "SELECT h.amount,h.unit,h.credential_id FROM vault_allowance_history h
          WHERE h.amount IS NOT NULL AND h.rowid=(
-             SELECT old.rowid FROM vault_allowance_history old
+             SELECT MAX(old.rowid) FROM vault_allowance_history old
              WHERE old.credential_id=h.credential_id AND old.effective_month<=?1
-             ORDER BY old.effective_month DESC,old.recorded_at_ms DESC,old.rowid DESC LIMIT 1
          )",
     )?;
     let mut rows = stmt.query([month])?;
@@ -79,6 +80,8 @@ fn setting(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Setting>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::charge_basis::{replace_vault_answers, VaultAllowance, VaultBasis};
+    use crate::fact::ChargeBasis;
 
     #[test]
     fn allowance_history_keeps_old_months_and_prefers_the_last_listing_in_a_month() {
@@ -105,6 +108,46 @@ mod tests {
                     .map(|s| (s.amount.as_str(), s.unit.as_str())),
                 expected
             );
+        }
+    }
+
+    /// The clock was set back before the allowance was removed, within a month
+    /// and across the end of one. The entry written last counts.
+    #[test]
+    fn an_allowance_removed_after_the_clock_was_set_back_stays_removed() {
+        for (month, at_ms) in [("2025-03", 400), ("2025-02", 400)] {
+            let mut conn = crate::test_support::conn();
+            let mut answer = VaultAnswer {
+                decision: VaultBasis {
+                    basis: ChargeBasis::MeteredApi,
+                    source: None,
+                },
+                allowance: Some(VaultAllowance {
+                    setting: Setting {
+                        amount: "10".into(),
+                        unit: "request".into(),
+                    },
+                    provider: None,
+                    first_seen_month: "2025-03".into(),
+                }),
+                retired: false,
+            };
+            let mut list = |answer: &VaultAnswer, month: &str, at_ms: i64| {
+                let answers = BTreeMap::from([("key".to_string(), answer.clone())]);
+                let tx = conn.transaction().unwrap();
+                replace_vault_answers(&tx, &answers, month, at_ms).unwrap();
+                tx.commit().unwrap();
+            };
+            list(&answer, "2025-03", 500);
+            answer.allowance = None;
+            list(&answer, month, at_ms);
+            let entries: i64 = conn
+                .query_row("SELECT COUNT(*) FROM vault_allowance_history", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(entries, 2);
+            assert_eq!(settings_at(&conn, "2025-03").unwrap(), BTreeMap::new());
         }
     }
 }
