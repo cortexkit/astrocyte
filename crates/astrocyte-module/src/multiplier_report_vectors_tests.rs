@@ -18,12 +18,25 @@ use std::{
 
 const DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/test-vectors/spend-multiplier-report-v3"
+    "/test-vectors/spend-multiplier-report-v4"
 );
-const V2_DIR: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/test-vectors/spend-multiplier-report-v2"
-);
+/// The sets published before, and the checksums of their manifests.
+const PUBLISHED: [(&str, &str); 2] = [
+    (
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test-vectors/spend-multiplier-report-v2"
+        ),
+        "d7c7cba095cfe8da67352de2e9c8cad60383542f6888faf7039e32386373114c",
+    ),
+    (
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test-vectors/spend-multiplier-report-v3"
+        ),
+        "fd436b568b71f0e42006a628537cf8b9acdfb0f3ee6241dd473337445a0271b6",
+    ),
+];
 const REPLACED_LIMIT_DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/test-vectors/spend-multiplier-replaced-limit-v1"
@@ -265,16 +278,18 @@ fn pin_or_export_in(pinned: &str, name: &str, bytes: &[u8], export_to: Option<&P
 }
 
 #[test]
-fn multiplier_report_vectors_keep_published_v2_checksums() {
-    let manifest = std::fs::read_to_string(format!("{V2_DIR}/SHA256SUMS")).unwrap();
-    assert_eq!(
-        format!("{:x}", Sha256::digest(manifest.as_bytes())),
-        "d7c7cba095cfe8da67352de2e9c8cad60383542f6888faf7039e32386373114c"
-    );
-    for line in manifest.lines() {
-        let (hash, name) = line.split_once("  ").unwrap();
-        let bytes = std::fs::read(format!("{V2_DIR}/{name}")).unwrap();
-        assert_eq!(format!("{:x}", Sha256::digest(bytes)), hash, "{name}");
+fn multiplier_report_vectors_keep_the_published_checksums() {
+    for (dir, checksum) in PUBLISHED {
+        let manifest = std::fs::read_to_string(format!("{dir}/SHA256SUMS")).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(manifest.as_bytes())),
+            checksum
+        );
+        for line in manifest.lines() {
+            let (hash, name) = line.split_once("  ").unwrap();
+            let bytes = std::fs::read(format!("{dir}/{name}")).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(bytes)), hash, "{dir}/{name}");
+        }
     }
 }
 

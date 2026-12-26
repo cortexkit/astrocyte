@@ -78,6 +78,10 @@ impl MultiplierHoursRequest {
 pub struct MultiplierHoursReply {
     pub caught_up_at_ms: i64,
     pub slices: Vec<MultiplierSlice>,
+    /// Whether the slices include the calls that name nobody. A Tracker that
+    /// doesn't look for them yet leaves this out.
+    #[serde(default)]
+    pub nameless_included: bool,
 }
 
 impl MultiplierHoursReply {
@@ -306,6 +310,7 @@ pub fn read_multiplier_hours(
         },
     )?;
     Ok(MultiplierHoursReply {
+        nameless_included: true,
         caught_up_at_ms,
         slices: slices
             .into_iter()

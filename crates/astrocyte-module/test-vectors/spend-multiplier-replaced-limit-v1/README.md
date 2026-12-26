@@ -13,7 +13,8 @@ some days of readings before it has a value of its own. Until then its row in
 
 `last_eligible.pool_id` is there only while the value belongs to another pool.
 Once the new limit has an eligible day of its own, `last_eligible` describes
-that day and the member is gone.
+that day and the member is gone. `outside_hours` is described in
+`spend-multiplier-report-v4`.
 
 The data is synthetic; no figure says anything about a real plan. The files come
 from the real report and a real NATS server. To write them again:

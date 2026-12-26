@@ -59,7 +59,7 @@ Copies of a call in forked, resumed or moved sessions count once.
 
 - A limit counts prices as published. Discounts, credits and taxes on your invoice are not known to it, except a monthly free amount you set yourself.
 - **Limits cover what CortexKit and its Fonsos spend.** Claude Code, Codex and other apps that you start yourself don't ask before they spend, and their session files don't say which key or subscription paid. Analytics shows these calls with their list price, but they count neither as money spent nor toward a limit.
-- If you use the same subscription outside CortexKit as well, its worth is shown too low: the quota that those calls used is counted, but not their value.
+- If you use the same subscription outside CortexKit as well, the hours in which you did so are left out when its worth is measured. If too few hours are left, no figure is shown.
 - Two computers can each let a request through in the seconds before their totals reach each other.
 - If you moved an app's folder with a variable such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, the Spending Tracker finds it only if the CortexKit service knows the variable, too. A line in `.zshrc` or `.bashrc` doesn't reach the service.
 - An app that runs inside WSL writes its session files there. Install CortexKit in WSL to see its calls.

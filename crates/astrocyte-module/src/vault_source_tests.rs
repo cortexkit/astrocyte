@@ -177,6 +177,115 @@ fn vault_plan_with_an_older_start_replaces_the_running_one_from_when_it_was_seen
     assert!(report(&state).get("reconciliation_refusals").is_none());
 }
 
+/// The running plan can end before the new one can start: the catalog doesn't
+/// answer, or the vault knows the account before its tier. No day is lost.
+#[test]
+fn vault_plan_with_an_older_start_goes_on_where_the_old_one_ended() {
+    for tier_comes_later in [false, true] {
+        let state = test_state();
+        ingest(&state, 100);
+        let prices = Prices(vec![("pro_200", 20_000), ("plus", 2_000)]);
+        let mut stage = stage();
+        stage.apply(&state, vec![snapshot("pro_200", 200)], Some(&prices), 300);
+        let company = |tier: Option<&str>, now| {
+            let mut reply = listing(&["openai"], tier, tier.map(|_| now));
+            let row = &mut reply["result"]["credentials"][0];
+            row["account_id"] = json!("company");
+            if tier.is_some() {
+                row["plan_tier_since_ms"] = json!(50);
+            }
+            vec![decode_listing(reply, now)]
+        };
+        let later = 500 + NO_PRICES_RETRY_MS;
+        if tier_comes_later {
+            stage.apply(&state, company(None, 500), Some(&prices), 500);
+            stage.apply(&state, company(Some("plus"), later), Some(&prices), later);
+        } else {
+            stage.apply(&state, company(Some("plus"), 500), None, 500);
+            stage.apply(&state, vec![], Some(&prices), later);
+        }
+        let expected: Vec<LedgerRow> = vec![
+            (
+                "openai/pro_200".into(),
+                100,
+                Some(500),
+                20_000,
+                Some("vault".into()),
+            ),
+            ("openai/plus".into(), 500, None, 2_000, Some("vault".into())),
+        ];
+        assert_eq!(rows(&state), expected, "{tier_comes_later}");
+    }
+}
+
+/// A person signs in again under another name, with another tier. The first
+/// sign-in had the fee until then, so the second one starts there.
+#[test]
+fn vault_plan_of_a_second_sign_in_starts_where_the_first_ones_ended() {
+    let state = test_state();
+    ingest(&state, 100);
+    let prices = Prices(vec![("pro_200", 20_000), ("plus", 2_000)]);
+    let mut stage = stage();
+    stage.apply(&state, vec![snapshot("pro_200", 200)], Some(&prices), 300);
+    let mut both = listing(&["openai"], Some("pro_200"), Some(200));
+    let mut second = listing(&["openai"], Some("plus"), Some(400));
+    second["result"]["credentials"][0]["id"] = json!("oauth:second");
+    let second = second["result"]["credentials"][0].take();
+    let credentials = &mut both["result"]["credentials"];
+    credentials.as_array_mut().unwrap().push(second);
+    stage.apply(&state, vec![decode_listing(both, 500)], None, 500);
+    stage.apply(&state, vec![], Some(&prices), 500 + NO_PRICES_RETRY_MS);
+    let expected: Vec<LedgerRow> = vec![
+        (
+            "openai/pro_200".into(),
+            100,
+            Some(400),
+            20_000,
+            Some("vault".into()),
+        ),
+        ("openai/plus".into(), 400, None, 2_000, Some("vault".into())),
+    ];
+    assert_eq!(rows(&state), expected);
+}
+
+/// A plan recorded by hand took over for some months. When it ends, the vault's
+/// plan goes on.
+#[test]
+fn vault_plan_goes_on_after_a_hand_recorded_one_ended() {
+    let state = test_state();
+    ingest(&state, 100);
+    let prices = Prices(vec![("pro_200", 20_000)]);
+    let mut stage = stage();
+    stage.apply(&state, vec![snapshot("pro_200", 200)], Some(&prices), 300);
+    ops::dispatch(&state,ops::OP_SUBSCRIPTION_SET,json!({"provider":"openai","account_ref":"acct","plan_name":"hand",
+        "recurring_cost_minor":123,"currency":"USD","amount_exponent":2,"period":"month","effective_from":400})).unwrap();
+    ops::dispatch(
+        &state,
+        ops::OP_SUBSCRIPTION_CLOSE,
+        json!({"provider":"openai","account_ref":"acct","effective_to":600}),
+    )
+    .unwrap();
+    stage.apply(&state, vec![], Some(&prices), 700 + DAY_MS);
+    let expected: Vec<LedgerRow> = vec![
+        (
+            "openai/pro_200".into(),
+            100,
+            Some(400),
+            20_000,
+            Some("vault".into()),
+        ),
+        ("hand".into(), 400, Some(600), 123, None),
+        (
+            "openai/pro_200".into(),
+            600,
+            None,
+            20_000,
+            Some("vault".into()),
+        ),
+    ];
+    assert_eq!(rows(&state), expected);
+}
+
 #[test]
 fn vault_since_invalid_values_fall_back_and_are_reported_without_hiding_plans() {
     let state = test_state();

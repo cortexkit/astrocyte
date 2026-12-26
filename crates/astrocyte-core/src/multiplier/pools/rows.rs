@@ -54,6 +54,11 @@ pub fn compute_fleet_pool_observations(
     let end = capture.readings.interval_end_ms;
     let day = utc_day(end)?;
     let nameless = capture.nameless_calls(remote);
+    // Another computer with an older Tracker can't say whether it had such calls.
+    let nameless_known = remote
+        .iter()
+        .filter(|reply| !reply.is_pending(end))
+        .all(|reply| reply.nameless_included);
     let remote = map_remote_slices(&capture.readings, remote);
     let mut rows = Vec::with_capacity(pools.len());
     for pool in pools {
@@ -136,6 +141,7 @@ pub fn compute_fleet_pool_observations(
                 "a measured pool must have known coverage".into(),
             ));
         }
+        row.outside_hours = row.outside_hours.filter(|_| nameless_known);
         // Added after the measurement: an account that is left out for this
         // reason doesn't make the others' figures incomplete.
         row.accounts_excluded.extend(

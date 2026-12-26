@@ -14,7 +14,7 @@ use astrocyte_core::{
 /// priced here too, so this shares a tick with the pricing pass.
 pub(super) const TICK_BUDGET: Duration = Duration::from_secs(2);
 const COMMIT_GROUP: usize = 100;
-const REASON: &str = "decided after catalog withdrawal";
+const REASON: &str = "decided once the Model Catalog could be used";
 
 /// The last waiting call reached. Resuming after it keeps calls that cannot
 /// be resolved yet from holding back the calls behind them.

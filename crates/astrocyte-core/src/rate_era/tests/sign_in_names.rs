@@ -12,11 +12,17 @@ fn card(dollars: i64) -> Value {
 }
 
 /// Both ways to read rates give such a call the vendor's price, also when the name
-/// ends in a reasoning level, and say whose price it is.
+/// ends in a reasoning level or a mode, and say whose price it is.
 #[test]
 fn a_call_under_a_sign_in_name_gets_the_vendors_price() {
     let catalog = TimelineCatalog::client(&[
-        ("openai/m-1", card(2)),
+        (
+            "openai/m-1",
+            json!({
+                "rate.input": [priced_era(0, None, 2 * DOLLAR)],
+                "rate.input.mode.fast": [priced_era(0, None, 6 * DOLLAR)],
+            }),
+        ),
         ("google/m-2", card(3)),
         ("google/antigravity-m-2", card(4)),
         ("kimi-for-coding/search", card(5)),
@@ -26,6 +32,7 @@ fn a_call_under_a_sign_in_name_gets_the_vendors_price() {
     for (provider, model) in [
         ("openai-codex", "m-1"),
         ("openai-codex", "m-1-high"),
+        ("openai-codex", "m-1-fast"),
         ("openai-codex", "unlisted"),
         ("google-antigravity", "m-2"),
         ("kimi-for-coding", "search"),
@@ -50,6 +57,7 @@ fn a_call_under_a_sign_in_name_gets_the_vendors_price() {
     for (provider, model, dollars, priced_as) in [
         ("openai-codex", "m-1", 2, Some(("openai", "m-1"))),
         ("openai-codex", "m-1-high", 2, Some(("openai", "m-1"))),
+        ("openai-codex", "m-1-fast", 6, Some(("openai", "m-1"))),
         ("openai-codex", "unlisted", 0, None),
         (
             "google-antigravity",

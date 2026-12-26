@@ -449,11 +449,12 @@ fn reconcile_key(
             return Ok(());
         }
     }
-    let has_history: bool = conn
+    let (has_history, ended_ms): (bool, Option<i64>) = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM credential_subscription WHERE provider=?1 AND credential_ref=?2)",
+            "SELECT COUNT(*)>0,MAX(effective_to_ms) FROM credential_subscription
+             WHERE provider=?1 AND credential_ref=?2",
             params![provider, key],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|error| error.to_string())?;
     // A confirmed seed carries no start of its own (its effective time is the
@@ -466,9 +467,22 @@ fn reconcile_key(
     // after another account signed in under the same id, whose plan is older. The
     // running plan can't end before it started, so the change then counts from
     // when we first saw it. Otherwise the old fee would go on for good.
+    //
+    // An earlier look can have ended the old plan without opening this one,
+    // because its price or its tier wasn't known yet. Then it goes on from that
+    // end, or from the end of a hand-recorded plan that took over in between.
     let starts_ms = match &open {
         Some(open) if plan.effective_from_ms <= open.effective_from => plan.observed_at_ms,
-        _ => plan.effective_from_ms,
+        Some(_) => plan.effective_from_ms,
+        None => {
+            let hand_ended_ms =
+                subscription::last_hand_plan_end(conn, provider, key, plan.account_id.as_deref())
+                    .map_err(|error| error.to_string())?;
+            [ended_ms, hand_ended_ms]
+                .into_iter()
+                .flatten()
+                .fold(plan.effective_from_ms, i64::max)
+        }
     };
     if open.is_some() {
         changes.push(LedgerChange::Close(
@@ -494,13 +508,51 @@ fn reconcile_key(
         );
         return Ok(());
     };
-    let from = if has_history { starts_ms } else { first_call };
+    let from = if has_history {
+        starts_ms
+    } else {
+        // Another sign-in of the same account can have had the plan until now.
+        let taken_until = other_sign_in_ended(conn, provider, key, plan, seat)
+            .map_err(|error| error.to_string())?;
+        first_call.max(taken_until.unwrap_or(first_call))
+    };
     changes.push(LedgerChange::Set(
         ledger,
         price.set_request(provider, key, plan.plan_key.clone().unwrap(), from),
         plan.account_id.clone(),
     ));
     Ok(())
+}
+
+/// When the last plan of another sign-in of this account ended, or of this person
+/// in a shared account. Its days have their fee.
+fn other_sign_in_ended(
+    conn: &Connection,
+    provider: &str,
+    key: &str,
+    plan: &VaultPlan,
+    seat: Option<&[&str]>,
+) -> rusqlite::Result<Option<i64>> {
+    let mut ended = conn.prepare_cached(
+        "SELECT p.credential_ref,MAX(p.effective_to_ms) FROM credential_subscription p
+         WHERE p.provider=?1 AND p.operator=?2 AND p.credential_ref<>?3
+           AND p.effective_to_ms IS NOT NULL
+           AND EXISTS(SELECT 1 FROM vault_plan_history h
+               WHERE h.credential_id=p.credential_ref AND h.account_id=?4 AND h.source<>'config')
+         GROUP BY p.credential_ref",
+    )?;
+    let rows = ended.query_map(
+        params![provider, VAULT_OPERATOR, key, plan.account_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    let mut last = None;
+    for row in rows {
+        let (sign_in, end) = row?;
+        if seat.is_none_or(|sign_ins| sign_ins.contains(&sign_in.as_str())) {
+            last = last.max(Some(end));
+        }
+    }
+    Ok(last)
 }
 
 /// What a call must name to be the first one of a plan: the same as in

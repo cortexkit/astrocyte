@@ -332,6 +332,14 @@ fn fleet_multiplier_nameless_call_on_another_computer_takes_the_hour() {
 
     let short = reply(&remote, &day, END - 1);
     assert_eq!(compute(&day, &rates, &served, &identity, &[short]), alone);
+
+    // A computer with an older Tracker leaves such calls out and doesn't say so.
+    let mut older = serde_json::to_value(reply(&fixture(), &day, END)).unwrap();
+    older.as_object_mut().unwrap().remove("nameless_included");
+    let older = serde_json::from_value(older).unwrap();
+    let unknown = compute(&day, &rates, &served, &identity, &[older]);
+    assert_eq!(unknown[0].outside_hours, None);
+    assert_eq!(unknown[0].api_nanos, alone[0].api_nanos);
 }
 
 /// Discovery never asks the catalog about an empty model name, so neither the

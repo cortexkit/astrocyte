@@ -582,6 +582,9 @@ fn resolved_model(
     let mut current = (provider.to_string(), model.to_string());
     let mut visited = BTreeSet::new();
     let mut requested_mode = None;
+    // A sign-in's name stands for the vendor's, so that step isn't a change of name.
+    let first_steps =
+        1 + usize::from(crate::sign_in_names::catalog_model(provider, model).is_some());
     loop {
         if !visited.insert(current.clone()) {
             return Err(catalog_error("cyclic model reference"));
@@ -605,7 +608,7 @@ fn resolved_model(
                     .optional()?;
                 // A mode belongs only to the recorded name, not to the rest of
                 // a name after its reasoning level is removed.
-                if requested_mode.is_some() && visited.len() > 1 {
+                if requested_mode.is_some() && visited.len() > first_steps {
                     return Ok(Some((BTreeMap::new(), None, None)));
                 }
                 current = (provider, model);

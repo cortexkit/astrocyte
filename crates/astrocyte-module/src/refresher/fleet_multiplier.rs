@@ -403,6 +403,7 @@ fn join_days(days: &[&MultiplierHoursReply]) -> MultiplierHoursReply {
             .expect("a provider interval covers at least one day")
             .caught_up_at_ms,
         slices,
+        nameless_included: days.iter().all(|day| day.nameless_included),
     }
 }
 

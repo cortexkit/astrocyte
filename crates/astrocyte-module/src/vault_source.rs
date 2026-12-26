@@ -1,5 +1,5 @@
 //! List-only vault access. Network work belongs to a separate reader, never
-//! startup or the ledger writer; the full refresher tick applies its snapshots.
+//! startup or the ledger writer; the refresher applies its snapshots.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

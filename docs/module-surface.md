@@ -871,7 +871,7 @@ dropping a successful computer.
   some days. If its `pool_scope` is `all`, `last_eligible` then holds the newest
   eligible `all` head of a pool of the same plan that is no longer in `latest`,
   and an additional `pool_id` names that pool. A row without `outside_hours` whose
-  interval ended after 2026-12-29T00:00Z is never taken, because it can read far too
+  interval ended at or after 2026-12-29T00:00Z is never taken, because it can read far too
   low.
   `series` shows unsuperseded, unretired rows with `interval_end_ms` in
   `[from_ms, to_ms)`. Historical rows appear there only for keys without pool
@@ -2047,7 +2047,9 @@ monotonic clock. For multiplier slices the callee resolves its own dated rates
 at `snapshot_at_ms`; rates are not sent in the request. Calls of an unknown
 payer that name neither an account nor a sign-in get one slice per hour or cut,
 provider and model, with null `account` and `payer`, the state `dirty` and empty
-figures. It is never `pending`. The asker takes the hour from every login of that
+figures. It is never `pending`. `nameless_included: true` in the reply says that
+such calls were looked for. If one counted reply lacks it, the asker's rows omit
+`outside_hours`. The asker takes the hour from every login of that
 provider; an older version finds no login for the slice and ignores it. The provider
 and the model are as recorded, and the asker translates them. A `multiplier_hours`
 interval longer than 25 hours is `malformed` with the message "multiplier hours

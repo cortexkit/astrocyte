@@ -292,3 +292,26 @@ pub(crate) fn hand_plan_for_credential(
     let aliases = SqlPlanLookup::new(conn).identities(HAND_ALIASES, [credential, account])?;
     latest_hand_plan(aliases.iter().map(String::as_str), active)
 }
+
+/// When the last hand plan ended that [`hand_plan_for_credential`] would find.
+pub(crate) fn last_hand_plan_end(
+    conn: &Connection,
+    provider: &str,
+    credential: &str,
+    account: Option<&str>,
+) -> rusqlite::Result<Option<i64>> {
+    let Some(account) = account.filter(|account| !account.is_empty()) else {
+        return Ok(None);
+    };
+    let mut accounts = SqlPlanLookup::new(conn).identities(HAND_ALIASES, [credential, account])?;
+    accounts.push(account.to_owned());
+    let mut end = conn.prepare_cached(
+        "SELECT MAX(effective_to_ms) FROM account_subscription
+         WHERE provider=?1 AND account_ref=?2 AND operator IS NULL",
+    )?;
+    let mut last = None;
+    for account in accounts {
+        last = last.max(end.query_row(params![provider, account], |row| row.get(0))?);
+    }
+    Ok(last)
+}

@@ -895,6 +895,8 @@ fn run_loop_full_with_clock(
         state.check_catalog_trust();
         vault.tick(&state, multiplier.plan_prices.as_deref(), current_time_ms());
         state.refresh_allowance_catalog();
+        // Reading the prices can have taken seconds, and the sources come next.
+        vault.between_ticks(&state, multiplier.plan_prices.as_deref(), current_time_ms());
         let failed = run_tick(
             &state,
             &producers,
@@ -919,7 +921,7 @@ fn run_loop_full_with_clock(
         #[cfg(test)]
         state.note_interval_wait_for_test();
         while !stop.load(Ordering::Relaxed) && elapsed() < full_due {
-            // Before the fast lane, which records calls.
+            // Here and below: before what records calls.
             vault.between_ticks(&state, multiplier.plan_prices.as_deref(), current_time_ms());
             fast_lane_if_due(
                 &state,
@@ -934,6 +936,7 @@ fn run_loop_full_with_clock(
             catalog_trust_wake_tick(&state);
             catalog_wake_tick(&state, &mut pending_catalog, &mut multiplier, &stop, false);
             attribution_source::drain_all(&state, &stop, false);
+            vault.between_ticks(&state, multiplier.plan_prices.as_deref(), current_time_ms());
             for source in &file_sources.harnesses {
                 if source.source_key() == colliculus_source::SOURCE_KEY
                     && state
@@ -962,6 +965,7 @@ fn run_loop_full_with_clock(
             if elapsed() < full_due {
                 // The work above can take seconds, and so can a piece. Give
                 // the fast lane its turn between the two.
+                vault.between_ticks(&state, multiplier.plan_prices.as_deref(), current_time_ms());
                 fast_lane_if_due(
                     &state,
                     &producers,

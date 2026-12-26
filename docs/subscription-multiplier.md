@@ -286,14 +286,16 @@ the pool's logins. It counts in `unpriced_share`.
 - A call that names an account or a sign-in without a plan, and a call marked
   `metered_api`, take no hour.
 - The quota belongs to the account, so such a call on another computer takes the
-  hour too. That computer sends a slice without an account, a payer or figures.
+  hour too. That computer sends a slice without an account, a payer or figures. An
+  older Tracker there leaves such calls out, and then the row has no
+  `outside_hours`.
 - There is no threshold. If too few clean hours are left, the row is ineligible with
   `insufficient_clean_hours`: a missing figure is better than a wrong one.
 - `fee_multiplier` doesn't change, because it never claimed to know all use.
 
 `outside_hours` counts the login-hours that would have been clean without this rule.
 An eligible row without it was measured before the rule. `last_eligible` skips such a
-row if its interval ended after 2026-12-29T00:00Z. An older one can't be a customer's:
+row if its interval ended at or after 2026-12-29T00:00Z. An older one can't be a customer's:
 the first public version came out on 26 December, and a row needs three active days.
 
 Each row measures one **(quota provider, plan, pool)**. Its numerator and
@@ -325,6 +327,13 @@ time. If the vault states a start at or before that of the open interval, the
 change counts from the listing that first showed it, because an interval can't end
 before it began. Test:
 `vault_plan_with_an_older_start_replaces_the_running_one_from_when_it_was_seen`.
+If the old interval has ended before the new one could open, because its price or
+its tier wasn't known yet, the new one starts at that end, or at the end of a
+hand-recorded plan that took over in between. The first interval of another sign-in
+of the same account starts no earlier than the end of the last one's. Tests:
+`vault_plan_with_an_older_start_goes_on_where_the_old_one_ended`,
+`vault_plan_goes_on_after_a_hand_recorded_one_ended`,
+`vault_plan_of_a_second_sign_in_starts_where_the_first_ones_ended`.
 A hand-recorded plan is never closed or changed. Missing prices create
 no new ledger plan and remain visible, with raw provider/tier and account IDs,
 in `spend.subscription.report`; a later price is picked up by the hourly retry.

@@ -10,7 +10,8 @@ use crate::pricing::{self, PricingError, RepriceOutcome, RepricePlan, ResolvedRe
 mod matching;
 use matching::SqlPlanLookup;
 pub(crate) use matching::{
-    hand_plan_for_credential, match_plan, vault_fee_is_shadowed, MatchPlan, PlanMatch,
+    hand_plan_for_credential, last_hand_plan_end, match_plan, vault_fee_is_shadowed, MatchPlan,
+    PlanMatch,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

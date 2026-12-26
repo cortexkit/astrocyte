@@ -1102,7 +1102,7 @@ fn v2_a_limit_that_replaces_another_keeps_its_last_eligible_value() {
 fn v2_last_eligible_skips_late_rows_without_outside_hours() {
     const FROM: i64 = 1_798_502_400_000;
     assert_eq!(utc_day(FROM).unwrap(), "2026-12-29");
-    for (days, outside_hours, kept) in [(0, None, true), (1, None, false), (1, Some(0), true)] {
+    for (days, outside_hours, kept) in [(-1, None, true), (0, None, false), (0, Some(0), true)] {
         let mut conn = conn();
         let mut eligible = eligible_plan_observation(&conn);
         eligible.pool_scope = Some(PoolScope::All);
