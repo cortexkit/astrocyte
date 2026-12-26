@@ -97,15 +97,15 @@ fn budget_unpriced_hold_reserves_nothing_and_stays_unpriced_after_a_restart() {
     assert_eq!(verdict(&state, unpriced("lookup"), NOW + 1), granted);
     for estimate in [0, 1, DOLLAR] {
         assert_eq!(
-            refusal(&state, with_estimate("lookup", estimate)),
-            malformed("est_cost_nanos")
+            verdict(&state, with_estimate("lookup", estimate), NOW + 1),
+            granted
         );
     }
     let mut media = with_estimate("lookup", 1);
     media["kind"] = json!("media");
     media["media"] = json!({"kind":"speech", "use":"stack", "provider":"example-provider",
         "model":"example-model", "output":"one greeting"});
-    assert_eq!(refusal(&state, media), malformed("est_cost_nanos"));
+    assert_eq!(refusal(&state, media), malformed("media"));
     state.with_budget_ledger(|ledger, _, _| {
         let hold = ledger.holds.by_hold_id(&hold_id).unwrap();
         assert_eq!(hold.original_estimate("lookup"), None);
@@ -173,8 +173,8 @@ async fn budget_unpriced_card_says_the_price_is_unknown_and_approval_reserves_no
     state.reload_budget().unwrap();
     assert_eq!(verdict(&state, unpriced("lookup"), NOW + 1), pending);
     assert_eq!(
-        refusal(&state, with_estimate("lookup", DOLLAR)),
-        malformed("est_cost_nanos")
+        verdict(&state, with_estimate("lookup", DOLLAR), NOW + 1),
+        pending
     );
 
     let mut card = state.with_budget_ledger(|ledger, _, _| ledger.cards()[&card_id].clone());
@@ -198,14 +198,14 @@ async fn budget_unpriced_card_says_the_price_is_unknown_and_approval_reserves_no
     );
 
     cards::tests::approve_once(&state, &card_id, NOW + 2).await;
-    let granted = verdict(&state, unpriced("lookup"), NOW + 3);
+    let granted = verdict(&state, with_estimate("lookup", DOLLAR), NOW + 3);
     hold(&granted);
     assert_counts(&status(&state, NOW + 3), 5 * DOLLAR);
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();
     assert_eq!(
-        refusal(&state, with_estimate("lookup", DOLLAR)),
-        malformed("est_cost_nanos")
+        verdict(&state, with_estimate("lookup", DOLLAR), NOW + 4),
+        granted
     );
     assert_eq!(verdict(&state, unpriced("lookup"), NOW + 4), granted);
 }

@@ -57,13 +57,6 @@ impl Ask {
     fn covers_run(&self) -> bool {
         self.est_covers == Some(EstCovers::Run)
     }
-
-    fn zero_placement_probe(&self) -> bool {
-        self.estimate == Some(0)
-            && self.hold_id.is_none()
-            && self.media.is_none()
-            && self.max_cost_nanos.is_none()
-    }
 }
 
 impl TryFrom<VerdictAsk> for Ask {
@@ -144,13 +137,6 @@ impl SharedState {
         {
             return Err(malformed("hold_id"));
         }
-        // A placement keeps the same whole-run marker even when its old hold
-        // no longer reserves anything and the amount will be checked afresh.
-        if let Some(hold) = published.ledger.holds.by_increment(&request.request_id) {
-            if media::changed_coverage(hold.terms(&request.request_id), terms.as_ref()) {
-                return Err(malformed("est_covers"));
-            }
-        }
         // A spender that gave its hold back without spending asks again when its
         // plan changed, perhaps for another sign-in. The old hold is over, so
         // returning it would let the request pass unchecked. For two minutes it
@@ -160,7 +146,6 @@ impl SharedState {
             published.ledger.holds.forget_released(&request.request_id);
         }
         let lapsed = published.take_lapsed(&mut request, now);
-        request.replaces_lapsed = lapsed.is_some() && request.hold_id.is_none();
         let reply = published.answer(settings, request, terms, spender_module, now);
         if let Some(lapsed) = lapsed {
             if let Some(placement) = published.ledger.holds.settle_lapsed(lapsed) {
@@ -186,15 +171,6 @@ impl SharedState {
     }
 }
 
-// A step can start with either kind of estimate, but must keep that choice on retry.
-fn check_step_estimate(stored: Option<u64>, retry: Option<u64>) -> Result<(), (String, String)> {
-    if stored.is_some() == retry.is_some() {
-        Ok(())
-    } else {
-        Err(malformed("est_cost_nanos"))
-    }
-}
-
 impl Published {
     /// A hold ends by itself after half an hour without a grant. It reserves nothing
     /// then, and other spending can have used its room. So if no call was matched to
@@ -210,13 +186,15 @@ impl Published {
         let placement = hold.request_id() == request.request_id;
         // A late bill may match an older grant while its replacement is still
         // on a card. Keep attributing the bill, but do not replay the old grant.
-        if self.matched.contains_key(hold.request_id()) && !(fresh_card && placement) {
+        let superseded = fresh_card && placement;
+        if self.matched.contains_key(hold.request_id()) && !superseded {
             return None;
         }
         // A step that has lost its hold's ID still belongs to that hold.
         let step_of = (!placement).then(|| hold.hold_id().to_owned());
-        let lapsed = holds.take_lapsed(&request.request_id, now)?;
+        let lapsed = holds.take_lapsed(&request.request_id, now, superseded)?;
         request.hold_id = request.hold_id.take().or(step_of);
+        request.replaces_lapsed = placement && (superseded || request.hold_id.is_none());
         Some(lapsed)
     }
 
@@ -230,52 +208,40 @@ impl Published {
         now: i64,
     ) -> Result<VerdictReply, (String, String)> {
         if let Some(hold) = self.ledger.holds.by_increment(&request.request_id) {
-            let estimate = hold.original_estimate(&request.request_id);
-            if request.hold_id.is_some() || hold.request_id() != request.request_id {
-                check_step_estimate(estimate, request.estimate)?;
-            }
-            let probe = hold.covers_run()
-                && hold.request_id() == request.request_id
-                && request.zero_placement_probe();
-            if let Some(field) = media::differing_terms(
-                hold.terms(&request.request_id),
-                terms.as_ref(),
-                estimate,
-                request.estimate,
-            )
-            .filter(|_| !probe)
+            if let Some(field) =
+                media::differing_media_terms(hold.terms(&request.request_id), terms.as_ref())
             {
                 return Err(malformed(field));
             }
-            let placement = hold.request_id() == request.request_id;
             let named = request
                 .credential_id
                 .take_if(|id| !hold.sign_ins().contains(id.as_str()));
-            if let (Kind::Media, true, Some(credential_id)) = (request.kind, placement, named) {
-                return self
-                    .name_media_sign_in(settings, request, credential_id, spender_module, now)
-                    .map(VerdictReply::new)
-                    .map_err(internal);
+            if let (Kind::Media, Some(credential_id)) = (request.kind, named) {
+                if !hold
+                    .terms(&request.request_id)
+                    .is_some_and(RequestTerms::is_media)
+                {
+                    return Err(malformed("kind"));
+                }
+                if hold.request_id() == request.request_id {
+                    return self
+                        .name_media_sign_in(settings, request, credential_id, spender_module, now)
+                        .map(VerdictReply::new)
+                        .map_err(internal);
+                }
             }
             return Ok(VerdictReply::new(granted(hold)));
         }
         if let Some(card) = self.ledger.active_card(&request.request_id) {
             media::saved_card_media(card).map_err(|error| internal(error.into()))?;
-            let estimate = card.estimate().and_then(|nanos| u64::try_from(nanos).ok());
-            if request.hold_id.is_some() || card.hold_id.is_some() {
-                check_step_estimate(estimate, request.estimate)?;
-            }
             let saved = card.media_context.as_ref().map(|context| &context.terms);
-            if media::changed_coverage(saved, terms.as_ref()) {
-                return Err(malformed("est_covers"));
-            }
-            let probe =
-                card.hold_id.is_none() && request.covers_run() && request.zero_placement_probe();
-            if let Some(field) =
-                media::differing_terms(saved, terms.as_ref(), estimate, request.estimate)
-                    .filter(|_| !probe)
-            {
+            if let Some(field) = media::differing_media_terms(saved, terms.as_ref()) {
                 return Err(malformed(field));
+            }
+            if media_admission::named_beside_card(&request, card).is_some()
+                && !saved.is_some_and(RequestTerms::is_media)
+            {
+                return Err(malformed("kind"));
             }
         }
         if let Some(maximum) = terms.as_ref().and_then(|terms| terms.max_cost_nanos) {
@@ -319,19 +285,23 @@ impl Published {
     ) -> Result<Verdict, String> {
         let mut active = self.ledger.active_card(&request.request_id).cloned();
         if let Some(card) = &active {
-            if card.state == "timed_out"
-                || (request.estimate == Some(0) && card.state != "approved")
+            if matches!(card.state.as_str(), "pending" | "timed_out")
+                || (cards::refused(&card.state) && self.same_challenge(card, settings, now))
             {
                 return self.replay_blocked_card(card, &request, settings, now);
             }
         }
         if settings.at_limit != AtLimit::Card {
             self.card_unavailable = false;
+        }
+        if active
+            .as_ref()
+            .is_some_and(|card| cards::refused(&card.state))
+        {
             if let Some(card) = active.take() {
                 self.ledger.abandon_card(card, now);
             }
         }
-        let retry_estimate = request.estimate;
         let mut named = None;
         let existing = if let Some(card) = &active {
             named = media_admission::named_beside_card(&request, card);
@@ -344,12 +314,16 @@ impl Published {
                 .map(u64::try_from)
                 .transpose()
                 .map_err(|error| error.to_string())?;
-            // The card's terms are the ones reviewed. A retry that no longer
-            // knows the price must not turn a priced approval into an unpriced one.
+            // Reserve the first request's amount and coverage, not the terms
+            // supplied when the spender asks for the approval's result.
             terms = card
                 .media_context
                 .as_ref()
                 .map(|context| context.terms.clone());
+            request.est_covers = terms
+                .as_ref()
+                .filter(|terms| terms.covers_run())
+                .map(|_| EstCovers::Run);
             self.ledger.holds.by_request(&card.hold_request_id)
         } else {
             request
@@ -377,10 +351,11 @@ impl Published {
                         .get(id)
                         .is_some_and(|limits| !limits.is_empty())
             };
-            if named
-                .as_ref()
-                .or(request.credential_id.as_ref())
-                .is_some_and(needs_hold)
+            if active.is_some()
+                || named
+                    .as_ref()
+                    .or(request.credential_id.as_ref())
+                    .is_some_and(needs_hold)
             {
                 let hold_id = existing.map(|hold| hold.hold_id().to_owned());
                 return self.grant_with_named_key(
@@ -457,73 +432,40 @@ impl Published {
             let key = limit_key(&limit, periods);
             // Other spending can have reached a limit that an approved card said
             // nothing about. The request is then asked about again.
-            let matching = active.as_ref().filter(|card| {
-                if card.state == "approved" {
-                    cards::names_limits(card, &crossed, periods)
-                } else {
-                    card.limit == key
-                }
-            });
-            if settings.at_limit != AtLimit::Card {
-                return record(&mut self.ledger, Verdict::Refuse { limit });
-            }
-            // After a denial, a cheaper increment that now fits needs no exception.
-            let fits = matching.is_some_and(|card| cards::refused(&card.state))
-                && retry_estimate
-                    .zip(request.estimate)
-                    .is_some_and(|(retry, carded)| retry < carded)
-                && {
-                    let mut cheaper = request.clone();
-                    cheaper.estimate = retry_estimate;
-                    self.crossings(totals, &limits, existing, &old_sign_ins, &cheaper, now)
-                        .is_ok_and(|limits| limits.is_empty())
-                };
-            if fits {
-                request.estimate = retry_estimate;
-            } else {
-                if matching.is_none() {
-                    if let Some(card) = active.take() {
-                        self.ledger.abandon_card(card, now);
-                    }
+            let approved = active
+                .as_ref()
+                .is_some_and(|card| cards::names_limits(card, &crossed, periods));
+            if !approved {
+                if settings.at_limit != AtLimit::Card || request.card == Some(CardPolicy::Never) {
+                    return record(&mut self.ledger, Verdict::Refuse { limit });
                 }
                 let Some(capabilities) = self.card_capabilities else {
                     self.card_unavailable = true;
                     return record(&mut self.ledger, Verdict::Refuse { limit });
                 };
-                match &active {
-                    Some(card) if card.state == "approved" => {}
-                    _ if request.card == Some(CardPolicy::Never) => {
-                        return record(&mut self.ledger, Verdict::Refuse { limit });
-                    }
-                    Some(card) if card.state == "pending" => {
-                        return record(&mut self.ledger, cards::pending(card, limit));
-                    }
-                    Some(_) => return record(&mut self.ledger, Verdict::Refuse { limit }),
-                    None => {
-                        let mut card = cards::new_card(
-                            &request,
-                            &owner,
-                            placement,
-                            key,
-                            &limit,
-                            capabilities,
-                            now,
-                        );
-                        cards::record_filing_request(&mut card, &request, spender_module);
-                        card.further_limits =
-                            crossed[1..].iter().map(|limit| json!(limit)).collect();
-                        card.media_context = terms.map(|terms| CardContext {
-                            terms,
-                            rule_id: None,
-                            rule: None,
-                            crossed_media: Vec::new(),
-                            crossed_ordinary: Vec::new(),
-                        });
-                        let reply = cards::pending(&card, limit);
-                        self.ledger.stage_card(card, now);
-                        return record(&mut self.ledger, reply);
-                    }
+                let filing_request = active.take().and_then(|card| {
+                    let filing_request = card.filing_request.clone();
+                    self.ledger.abandon_card(card, now);
+                    filing_request
+                });
+                let mut card =
+                    cards::new_card(&request, &owner, placement, key, &limit, capabilities, now);
+                if let Some(filing_request) = filing_request {
+                    card.filing_request = Some(filing_request);
+                } else {
+                    cards::record_filing_request(&mut card, &request, spender_module);
                 }
+                card.further_limits = crossed[1..].iter().map(|limit| json!(limit)).collect();
+                card.media_context = terms.map(|terms| CardContext {
+                    terms,
+                    rule_id: None,
+                    rule: None,
+                    crossed_media: Vec::new(),
+                    crossed_ordinary: Vec::new(),
+                });
+                let reply = cards::pending(&card, limit);
+                self.ledger.stage_card(card, now);
+                return record(&mut self.ledger, reply);
             }
         }
         self.grant_with_named_key(
@@ -537,6 +479,27 @@ impl Published {
             spender_module,
             now,
         )
+    }
+
+    fn same_challenge(&self, card: &BudgetCard, settings: &SpendLimits, now: i64) -> bool {
+        let Some(periods) = BudgetPeriods::at(now, self.zone.zone()) else {
+            return true;
+        };
+        let owner = HoldOwner {
+            agent_id: card.agent_id.clone(),
+            project_id: card.project_id.clone(),
+            credential_id: card.credential_id.clone(),
+        };
+        let mut sign_ins = self
+            .ledger
+            .holds
+            .by_request(&card.hold_request_id)
+            .map_or_else(BTreeSet::new, Hold::sign_ins);
+        sign_ins.extend(card.credential_id.as_deref());
+        settings.at_limit == AtLimit::Card
+            && configured_limits(settings, &owner, sign_ins)
+                .iter()
+                .any(|limit| limit_key(&limit.wire(Some(periods), 0), periods) == card.limit)
     }
 
     fn replay_blocked_card(
@@ -562,9 +525,14 @@ impl Published {
             },
             nanos: u64::try_from(key.limit_nanos).map_err(|error| error.to_string())?,
         };
-        if card.state == "pending" && request.card != Some(CardPolicy::Never) {
+        if card.state == "pending" {
             let periods = BudgetPeriods::at(key.period_start_ms, self.zone.zone());
-            return Ok(cards::pending(card, limit.wire(periods, 0)));
+            return Ok(match cards::pending(card, limit.wire(periods, 0)) {
+                Verdict::Pending { limit, .. } if request.card == Some(CardPolicy::Never) => {
+                    Verdict::Refuse { limit }
+                }
+                pending => pending,
+            });
         }
         let periods = BudgetPeriods::at(now, self.zone.zone());
         let spent = periods.map_or(0, |periods| {

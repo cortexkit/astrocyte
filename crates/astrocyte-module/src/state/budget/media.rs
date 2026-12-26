@@ -4,7 +4,9 @@ use astrocyte_core::budget_holds::{
     store::{BudgetCard, CardContext, MediaCharge},
     HoldOwner, MediaDetails, RequestTerms,
 };
-use cortexkit_role_budget::{Covers, MediaPeriod, MediaRule as WireRule, MediaScope, MAX_NANOS};
+use cortexkit_role_budget::{
+    Covers, Kind, MediaPeriod, MediaRule as WireRule, MediaScope, MAX_NANOS,
+};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -96,7 +98,7 @@ pub(super) fn saved_card_media(
 }
 
 pub(super) fn request_terms(request: &Ask) -> Option<RequestTerms> {
-    let keep = request.media.is_some()
+    let keep = request.kind == Kind::Media
         || request.max_cost_nanos.is_some()
         || request.estimate.is_none()
         || request.est_covers.is_some();
@@ -115,39 +117,26 @@ pub(super) fn request_terms(request: &Ask) -> Option<RequestTerms> {
             .est_covers
             .as_ref()
             .map(|value| value.as_str().to_owned()),
+        stack_media: request.kind == Kind::Media && request.media.is_none(),
     })
 }
 
-pub(super) fn changed_coverage(
+/// A media card approves the facts it showed. An ordinary repeat only looks
+/// up the first request and may no longer know what that request proposed.
+pub(super) fn differing_media_terms(
     stored: Option<&RequestTerms>,
     retry: Option<&RequestTerms>,
-) -> bool {
-    let stored = stored.and_then(|terms| terms.est_covers.as_deref());
-    let retry = retry.and_then(|terms| terms.est_covers.as_deref());
-    stored != retry
-}
-
-/// A pre-media grant has no recorded media or maximum. Only media-aware retries
-/// pin the estimate; other senders retain the ordinary hold retry semantics.
-/// So an ordinary spender that has since lost the price gets its hold back, but
-/// a request first asked without a price can't gain one.
-pub(super) fn differing_terms(
-    stored: Option<&RequestTerms>,
-    retry: Option<&RequestTerms>,
-    stored_estimate: Option<u64>,
-    retry_estimate: Option<u64>,
 ) -> Option<&'static str> {
-    if stored.is_none() && (retry.is_none() || retry_estimate.is_none()) {
+    let stored_media = stored.and_then(|terms| terms.media.as_ref());
+    let retry_media = retry.and_then(|terms| terms.media.as_ref());
+    if stored_media.is_none() && retry_media.is_none() {
         return None;
     }
-    if stored.is_some_and(RequestTerms::is_unpriced) && retry_estimate.is_some() {
-        return Some("est_cost_nanos");
-    }
-    if stored.and_then(|terms| terms.media.as_ref()) != retry.and_then(|terms| terms.media.as_ref())
-    {
+    if stored_media != retry_media {
         return Some("media");
     }
-    if stored.map_or(stored_estimate, |terms| terms.est_cost_nanos) != retry_estimate {
+    if stored.and_then(|terms| terms.est_cost_nanos) != retry.and_then(|terms| terms.est_cost_nanos)
+    {
         return Some("est_cost_nanos");
     }
     if stored.and_then(|terms| terms.max_cost_nanos) != retry.and_then(|terms| terms.max_cost_nanos)

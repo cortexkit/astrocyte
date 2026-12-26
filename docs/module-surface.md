@@ -2196,8 +2196,8 @@ When present, `max_cost_nanos` must be at least `est_cost_nanos`; the maximum
 becomes the amount checked and reserved.
 
 A spender can mark a placement `"est_covers":"run"` when its estimate and
-maximum cover the whole run. The same placement must keep that marker on retries,
-including after release, expiry or restart. The marker is invalid without an
+maximum cover the whole run. The first request's marker stands while its hold
+or card is open, or once a call has matched the hold. The marker is invalid without an
 estimate, with `hold_id` or with `media`; an unrecognized value is also invalid.
 These errors are `malformed` with `detail.field: "est_covers"`. Each step extends
 the hold under a new `request_id`, without the marker. Without the capability,
@@ -2222,8 +2222,9 @@ its first step sends its own estimate with the returned `hold_id`.
   and reports degraded health. Retry with the same `request_id` for the card
   outcome. If approved, a retry grants the original terms, not any new amount.
   A pending repeat reports the original paired `spent_nanos` and `held_nanos`;
-  cards saved before the split omit `held_nanos`. The approval passes every limit that the card named, with
-  the same amount and for the same day or month. If other spending has reached
+  older cards that did not record `held_nanos` omit it. The approval passes every
+  limit that the card named, with the same amount and for the same day or month.
+  If other spending has reached
   another limit since, the request is asked about again: `pending` with a new
   `card_id`, whose card names that limit, too. `limit` stays one limit, the first
   crossed one. Test:
@@ -2268,8 +2269,8 @@ zero:
 - `max_cost_nanos` or `media` beside a missing estimate, and a `null`
   estimate, are refused `malformed` with the member in `detail.field`.
 - After `budget.release`, if no usage was recorded for the hold, asking again with
-  the same `request_id` is checked fresh, with the sign-in and estimate it names
-  then. An `allow` places a new hold with a new `hold_id`.
+  the same `request_id` is checked fresh, with the sign-in, estimate, maximum and
+  `est_covers` it names then. An `allow` places a new hold with a new `hold_id`.
 - The same holds once the hold has expired (30 minutes after its last grant), if no
   usage was matched to it: other spending can have used its room since. A step that is
   asked again is checked and granted under the hold of its run, whose `hold_id` stays;
@@ -2280,10 +2281,11 @@ zero:
   has expired. Tests: `budget_verdict_judges_a_request_afresh_after_its_hold_expired`,
   `budget_verdict_judges_a_step_afresh_after_its_hold_expired`,
   `budget_verdict_a_late_call_of_an_expired_hold_leaves_the_fresh_one_alone`.
-- Otherwise, asking again with the same `request_id` returns the same hold or open
-  card. Once a hold or an active card exists, adding an estimate is refused
-  `malformed` with `detail.field` `est_cost_nanos`, also after a restart. After a
-  `refuse` or an `allow` without a hold, the request is checked fresh.
+- Otherwise, a valid repeat of the same `request_id` returns its hold or card
+  state, also after a restart. The first estimate (including no estimate),
+  maximum, coverage and sign-in stay. This also applies to a granted extension:
+  the hold keeps its current expiry and nothing is added. A refusal without a
+  card or an `allow` without a hold is checked fresh.
 - A provider of media with several sign-ins can ask before one is chosen and
   repeat the question with its `credential_id` before it sends anything. If the
   hold of a `media` placement doesn't have this sign-in yet, only the limits of the
@@ -2297,19 +2299,19 @@ zero:
   first named with the retry after an approval, or is another one than the card had:
   the approval doesn't pass the limits of that sign-in. If one refuses, no hold is
   placed and the card stays approved, so a retry can name a sign-in that has room. For
-  other kinds a repeat never changes the hold's sign-in. Tests:
+  other kinds a repeat never changes the hold's sign-in. This exception includes
+  `kind: "media"` without a `media` member, but the original request also has to
+  be identified as media. If it was ordinary or an older hold that did not record
+  its kind, a media repeat naming a different sign-in is `malformed` (`kind`).
+  Tests:
   `media_key_named_after_the_first_question_is_held_to_its_limits`,
   `media_key_named_after_the_approval_is_held_to_its_limits`,
   `media_only_a_run_that_names_another_key_keeps_its_hold`.
-- A repeat of a granted extension returns the open hold with its current
-  expiry and adds nothing. An extension that first carried an estimate can't
-  drop it on a repeat of a grant or an active card. The refusal is `malformed`
-  with `detail.field` `est_cost_nanos`. For a placement, an ordinary spender
-  that has since lost the price may still omit it on a repeat of a grant or
-  card. A request that named a maximum cost or media details must repeat them.
 
 See the served examples for [placements](../crates/astrocyte-module/test-vectors/budget-unpriced-v1/README.md)
 and [extensions](../crates/astrocyte-module/test-vectors/budget-unpriced-extend-v1/README.md).
+The older malformed examples for an estimate added on a repeat show the former
+rule; a granted hold or open card now replays the original request's terms.
 
 `card_id` is the Spending Tracker's own ID and stays the same while the card
 is open. The Tracker files the card with Approvals after replying. A `pending`,
@@ -2332,8 +2334,10 @@ For `kind: "media"`, optional `media` describes what is being made:
 values), and `output` (1–200 Unicode scalar values on one line). `alfonso`
 requires `agent_id` and forbids `hold_id`; no request can extend a Fonso
 media hold. Stack use, including media requests without `media`, ignores media
-rules. Retries of a media request must keep the original media and both costs;
-a changed member is refused as `malformed`, naming that member.
+rules. When either request carries media details, a repeat must keep the
+original `media`, estimate and maximum; a changed member is `malformed`, naming
+that member. Without media details the first estimate and maximum still stand,
+including when the stack names a sign-in later.
 
 For Fonso media, an ordinary refusal always wins. Otherwise a matching media
 ask rule, no matching rule, or a crossed media allowance returns `ask` with
@@ -2369,11 +2373,10 @@ card; the spender must not proceed without a verdict. Budget examples are in
 A granted placement or extension replays the same hold and its current expiry
 and adds nothing, even if the limit has since been removed. Once the hold has expired
 without matched usage, the request is [checked again](#requests-without-an-estimate). A refusal or an
-allow without a hold is checked again on retry. A pending retry on the same
-challenge uses the same card. A card denial or dismissal refuses that
-challenge without a new card until the limit value, mode or period changes; a
-new estimate that fits can still be allowed. An unanswered card reported expired
-by Approvals refuses its repeat. Before the first totals for the current
+allow without a hold is checked again on retry. A pending retry uses the same
+card while it remains open. A denial, dismissal or expiry refuses repeat
+requests while the terminal card remains active. A cheaper proposal can use a
+new request ID. Before the first totals for the current
 period are available, a limited request with a positive estimate refuses
 without recording a card or event.
 
@@ -2400,9 +2403,10 @@ time of the last exchange. Tests:
 `budget_fleet_unreadable_record_counts_for_a_month_across_restarts`. Without the hub, local totals remain available; only `stop` degrades
 health for an unsynced fleet connection.
 
-A zero estimate without a positive maximum can look up an already granted hold.
-A marked placement must still supply its marker. A lookup never bypasses a
-pending or answered card and never replaces an approved estimate with zero.
+A spender that lost its terms can look up an already granted ordinary hold
+by `request_id` with `est_cost_nanos: 0`, without the old sign-in or marker.
+A lookup never bypasses a pending or answered card and never replaces an
+approved estimate with zero.
 With no card or prior grant to look up, a zero estimate can place or reopen an
 ordinary or stack hold even over a limit or before the first reconciliation.
 If reopening a whole-run hold would restore a reservation, the limits are
@@ -2413,7 +2417,7 @@ extensions still have to pass the limit check.
 hold or `{"released":false}` otherwise. It abandons its open cards.
 
 A card that stops mattering without an answer is also withdrawn from Cingulate
-with `consent.withdraw`: its limit was raised or no longer asks, its day or month
+with `consent.withdraw`: its limit no longer asks, its day or month
 ended, or its hold was released. If Cingulate can't be reached, that is tried
 again every two seconds, also after a restart, until the card has expired there.
 Test: `budget_card_that_no_longer_matters_is_taken_back`.

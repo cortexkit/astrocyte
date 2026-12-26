@@ -84,7 +84,7 @@ fn budget_run_estimate_bills_only_current_placement_and_uses_unpriced_step_floor
 }
 
 #[test]
-fn budget_run_estimate_refuses_invalid_or_changed_coverage_after_reload_and_release() {
+fn budget_run_estimate_validates_shape_and_keeps_first_hold_terms_after_reload() {
     let state = test_state();
     limits(&state, json!({"overall":{"day_usd":10}}));
     state.reconcile_budget_at(NOW, zone("UTC"));
@@ -130,35 +130,49 @@ fn budget_run_estimate_refuses_invalid_or_changed_coverage_after_reload_and_rele
         })
         .unwrap();
     state.reload_budget().unwrap();
-    malformed(run("legacy", 1), NOW + 1);
+    let mut originally_unmarked = run("legacy", 9);
+    originally_unmarked["max_cost_nanos"] = json!(10_000_000_000_u64);
+    assert_eq!(served(&state, &originally_unmarked, NOW + 1), ordinary);
     assert_eq!(served(&state, &legacy, NOW + 1), ordinary);
 
     let mut params = run("synthetic-run", 2);
     params["max_cost_nanos"] = json!(4_000_000_000_u64);
     let placed = served(&state, &params, NOW + 2);
     assert_eq!(spent_today(&state, NOW + 2), [0, 5, 0]);
-    let id = hold(&placed);
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();
-    assert_eq!(served(&state, &run("synthetic-run", 0), NOW + 2), placed);
-    malformed(request("synthetic-run", 2), NOW + 2 + HOLD_TIME);
-    dispatch_with_clock(&state, OP_BUDGET_RELEASE, json!({"hold_id":id}), || NOW + 3).unwrap();
-    malformed(request("synthetic-run", 2), NOW + 4);
-    let renewed = served(&state, &params, NOW + 4);
-    assert_ne!(id, hold(&renewed));
+    assert_eq!(
+        served(&state, &request("synthetic-run", 0), NOW + 3),
+        placed
+    );
+    let mut changed = request("synthetic-run", 7);
+    changed["max_cost_nanos"] = json!(8_000_000_000_u64);
+    assert_eq!(served(&state, &changed, NOW + 4), placed);
     assert_eq!(spent_today(&state, NOW + 4), [0, 5, 0]);
+    state.with_budget_ledger(|ledger, _, _| {
+        let hold = ledger.holds.by_request("synthetic-run").unwrap();
+        let saved = hold.placement_terms().unwrap();
+        assert!(saved.covers_run());
+        assert_eq!(saved.est_cost_nanos, Some(2_000_000_000));
+        assert_eq!(saved.max_cost_nanos, Some(4_000_000_000));
+    });
+    assert!(!state.flush_budget_mirror().unwrap());
 }
 
 #[test]
 fn budget_run_estimate_fresh_placement_uses_new_zero_positive_and_sign_in_terms() {
-    for (released, next_dollars) in [(true, 0), (true, 3), (false, 0), (false, 3)] {
+    for (released, next_dollars) in [(true, 0_u64), (true, 3), (false, 0), (false, 3)] {
         let state = test_state();
         limits(
             &state,
             json!({"sign_in":{"old":{"day_usd":10},"new":{"day_usd":3}}}),
         );
         state.reconcile_budget_at(NOW, zone("UTC"));
-        let mut original = run("synthetic-run", 8);
+        let mut original = if next_dollars == 0 {
+            run("synthetic-run", 8)
+        } else {
+            request("synthetic-run", 8)
+        };
         original["credential_id"] = json!("old");
         let old = served(&state, &original, NOW);
         if released {
@@ -171,7 +185,15 @@ fn budget_run_estimate_fresh_placement_uses_new_zero_positive_and_sign_in_terms(
             .unwrap();
             assert_eq!(reply["released"], true);
         }
-        let mut fresh = run("synthetic-run", next_dollars);
+        assert!(state.flush_budget_mirror().unwrap());
+        state.reload_budget().unwrap();
+        let mut fresh = if next_dollars == 0 {
+            request("synthetic-run", 0)
+        } else {
+            let mut marked = run("synthetic-run", 2);
+            marked["max_cost_nanos"] = json!(3_000_000_000_u64);
+            marked
+        };
         fresh["credential_id"] = json!("new");
         let now = NOW + if released { 2 } else { HOLD_TIME };
         let grant = served(&state, &fresh, now);
@@ -182,7 +204,52 @@ fn budget_run_estimate_fresh_placement_uses_new_zero_positive_and_sign_in_terms(
             status["sign_in"]["new"]["day"]["held_nanos"],
             next_dollars * 1_000_000_000
         );
+        state.with_budget_ledger(|ledger, _, _| {
+            let hold = ledger.holds.by_request("synthetic-run").unwrap();
+            assert_eq!(hold.covers_run(), next_dollars != 0);
+            assert_eq!(hold.owner().credential_id.as_deref(), Some("new"));
+        });
     }
+}
+
+#[test]
+fn budget_same_key_and_unnamed_repeats_keep_a_granted_step_and_matched_hold() {
+    let state = test_state();
+    limits(
+        &state,
+        json!({"sign_in":{"payer":{"day_usd":10},"other-payer":{"day_usd":1}}}),
+    );
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let mut initial = run("run", 4);
+    initial["credential_id"] = json!("payer");
+    let placed = served(&state, &initial, NOW);
+    let mut step = extension("step", 2, hold(&placed));
+    step["credential_id"] = json!("payer");
+    let extended = served(&state, &step, NOW + 1);
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    step["est_cost_nanos"] = json!(50_000_000_000_u64);
+    step["max_cost_nanos"] = json!(55_000_000_000_u64);
+    assert_eq!(served(&state, &step, NOW + 2), extended);
+    assert_eq!(served(&state, &run("step", 9), NOW + 3), extended);
+    step["credential_id"] = json!("other-payer");
+    assert_eq!(served(&state, &step, NOW + 3), extended);
+    let mut renamed = request("run", 9);
+    renamed["credential_id"] = json!("other-payer");
+    assert_eq!(served(&state, &renamed, NOW + 3), extended);
+    assert_eq!(served(&state, &request("run", 0), NOW + 3), extended);
+    assert!(!state.flush_budget_mirror().unwrap());
+
+    report_call(&state, "run", NOW + 4, Some(2), NOW + 4);
+    let expired = NOW + 1 + HOLD_TIME;
+    assert_eq!(served(&state, &request("run", 0), expired), extended);
+    assert_eq!(served(&state, &run("step", 9), expired), extended);
+    state.with_budget_ledger(|ledger, _, _| {
+        let hold = ledger.holds.by_request("run").unwrap();
+        assert_eq!(hold.original_estimate("step"), Some(2_000_000_000));
+        assert_eq!(hold.original_estimate("run"), Some(4_000_000_000));
+        assert_eq!(hold.sign_ins(), std::collections::BTreeSet::from(["payer"]));
+    });
 }
 
 #[tokio::test]
@@ -226,4 +293,38 @@ async fn budget_run_estimate_replacement_card_wins_over_the_expired_grant_with_a
             });
         }
     }
+}
+
+#[tokio::test]
+async fn budget_replacement_card_wins_over_a_released_grant_during_pricing_grace() {
+    let state = test_state();
+    limits(&state, json!({"overall":{"day_usd":20}, "at_limit":"card"}));
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    state.publish_card_capabilities(Some(cards::Capabilities::default()));
+    let params = run("run", 7);
+    let released = served(&state, &params, NOW);
+    hold(&served(&state, &request("other", 5), NOW + 1));
+    let release = dispatch_with_clock(
+        &state,
+        OP_BUDGET_RELEASE,
+        json!({"hold_id": hold(&released)}),
+        || NOW + 2,
+    )
+    .unwrap();
+    assert_eq!(release["released"], true);
+    assert!(state.flush_budget_mirror().unwrap());
+
+    limits(&state, json!({"overall":{"day_usd":10}, "at_limit":"card"}));
+    let pending = served(&state, &params, NOW + 3);
+    assert_eq!(pending["decision"], "pending");
+    let card = pending["card_id"].as_str().unwrap();
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    report_call(&state, "run", NOW + 1, Some(1), NOW + 4);
+    assert_eq!(served(&state, &request("run", 0), NOW + 5), pending);
+
+    cards::tests::approve_once(&state, card, NOW + 6).await;
+    let grant = served(&state, &request("run", 0), NOW + 7);
+    assert_ne!(hold(&grant), hold(&released));
+    assert_eq!(spent_today(&state, NOW + 7), [1, 12, 0]);
 }

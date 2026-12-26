@@ -71,7 +71,7 @@ async fn budget_run_estimate_card_deadline_and_paired_amounts_replay_after_resta
 }
 
 #[tokio::test]
-async fn budget_run_estimate_card_zero_probe_requires_answer_and_grants_reviewed_amount() {
+async fn budget_run_estimate_card_repeat_grants_the_first_amount_and_marker() {
     for marked in [false, true] {
         for approved in [false, true] {
             let state = test_state();
@@ -80,15 +80,23 @@ async fn budget_run_estimate_card_zero_probe_requires_answer_and_grants_reviewed
             prepare(&state, 5, 50);
             let mut positive = request("run", 8, None);
             let mut zero = request("run", 0, None);
+            positive["credential_id"] = json!("reviewed-payer");
+            let mut changed = request("run", 3, None);
+            changed["credential_id"] = json!("other-payer");
+            changed["max_cost_nanos"] = json!(4 * ONE_DOLLAR);
             if marked {
                 positive["est_covers"] = json!("run");
                 positive["max_cost_nanos"] = json!(9 * ONE_DOLLAR);
+            } else {
                 zero["est_covers"] = json!("run");
+                changed["est_covers"] = json!("run");
             }
             let pending = served(&state, &positive, now);
             let id = pending_id(&pending);
             assert_eq!(served(&state, &zero, now + 1), pending);
             flush_and_file(&state, &peer, now + 2).await;
+            state.reload_budget().unwrap();
+            assert_eq!(served(&state, &changed, now + 2)["card_id"], id);
             peer.answer(
                 id,
                 "answered",
@@ -98,7 +106,7 @@ async fn budget_run_estimate_card_zero_probe_requires_answer_and_grants_reviewed
             tick(&state, &peer, now + 3).await;
             assert!(state.flush_budget_mirror().unwrap());
             state.reload_budget().unwrap();
-            let answered = served(&state, &zero, now + 4);
+            let answered = served(&state, &changed, now + 4);
             assert!(answered.get("card_expires_at_ms").is_none());
             assert_eq!(
                 answered["decision"],
@@ -112,6 +120,21 @@ async fn budget_run_estimate_card_zero_probe_requires_answer_and_grants_reviewed
                 };
                 let held = ledger.holds.by_request("run");
                 assert_eq!(held.is_some(), approved);
+                if let Some(held) = held {
+                    assert_eq!(held.covers_run(), marked);
+                    assert_eq!(
+                        held.original_estimate("run"),
+                        Some(u64::try_from(expected).unwrap() * ONE_DOLLAR)
+                    );
+                    assert_eq!(
+                        held.owner().credential_id.as_deref(),
+                        Some("reviewed-payer")
+                    );
+                    assert_eq!(
+                        held.sign_ins(),
+                        std::collections::BTreeSet::from(["reviewed-payer"])
+                    );
+                }
                 assert_eq!(
                     held.map_or(0, |hold| hold.reservation(Default::default()).unwrap()),
                     expected * i128::from(ONE_DOLLAR)

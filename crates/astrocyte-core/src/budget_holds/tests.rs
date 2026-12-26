@@ -765,6 +765,7 @@ fn budget_run_estimate_allowance_only_uses_a_step_share_after_it_was_granted() {
             max_cost_nanos: None,
             workspace_id: None,
             est_covers: Some("run".into()),
+            stack_media: false,
         },
     );
     holds.extend("hold", increment("later-step", 200)).unwrap();

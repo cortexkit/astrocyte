@@ -90,6 +90,61 @@ fn media_key_named_later_counts_the_most_that_the_order_can_cost() {
     assert_eq!(refused["limit"]["spent_nanos"], 0);
 }
 
+#[test]
+fn media_stack_without_facts_names_a_key_at_the_original_amount_after_reload() {
+    let state = limited_keys("card");
+    let order =
+        |id, estimate| json!({"request_id": id, "kind": "media", "est_cost_nanos": estimate});
+    let expensive = verdict(&state, order("expensive", 2 * DOLLAR), NOW);
+    let fits = verdict(&state, order("fits", DOLLAR), NOW);
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+
+    let refused = verdict(&state, with_key(order("expensive", 0), FIRST_KEY), NOW);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["id"], FIRST_KEY);
+    assert_eq!(verdict(&state, order("expensive", 0), NOW), expensive);
+    assert_eq!(held(&state, FIRST_KEY), 0);
+    assert_eq!(
+        verdict(&state, with_key(order("fits", 9 * DOLLAR), SECOND_KEY), NOW),
+        fits
+    );
+    assert_eq!(held(&state, SECOND_KEY), DOLLAR);
+    assert_eq!(overall_held(&state, NOW), 3 * DOLLAR);
+    state.with_budget_ledger(|ledger, _, _| assert!(ledger.cards().is_empty()));
+}
+
+#[test]
+fn media_cannot_name_a_key_on_an_ordinary_or_unidentified_old_hold() {
+    let state = limited_keys("card");
+    let made = |kind, id| json!({"request_id": id, "kind": kind, "est_cost_nanos": 2 * DOLLAR});
+    let ordinary = verdict(&state, made("model", "ordinary"), NOW);
+    let unknown = verdict(&state, made("media", "legacy"), NOW);
+    assert!(state.flush_budget_mirror().unwrap());
+    state
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE budget_increment SET request_terms=NULL WHERE request_id='legacy'",
+                [],
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    state.reload_budget().unwrap();
+
+    for (id, placed) in [("ordinary", ordinary), ("legacy", unknown)] {
+        let changed = with_key(made("media", id), FIRST_KEY);
+        let error =
+            crate::ops::budget_verdict_for_module_with_clock(&state, &changed, "example", || NOW)
+                .unwrap_err();
+        assert_eq!(error, ("malformed".to_owned(), "kind".to_owned()));
+        let zero = json!({"request_id": id, "kind": "model", "est_cost_nanos": 0});
+        assert_eq!(verdict(&state, zero, NOW), placed);
+    }
+    assert_eq!(held(&state, FIRST_KEY), 0);
+    assert!(!state.flush_budget_mirror().unwrap());
+}
+
 /// Only media asks before its key is chosen. A run looks for its hold with the key
 /// it began with, also after it moved to another one, and must find it.
 #[test]
@@ -122,7 +177,7 @@ fn hold_and_card(state: &SharedState, id: &str, card: &str) -> (bool, String) {
 /// among them.
 #[tokio::test]
 async fn media_key_named_after_the_approval_is_held_to_its_limits() {
-    for usage in ["alfonso", "stack"] {
+    for usage in ["alfonso", "stack", "without-facts"] {
         for first in [None, Some(FIRST_KEY)] {
             for second_is_full in [true, false] {
                 let case = format!("{usage}, first {first:?}, second full: {second_is_full}");
@@ -140,11 +195,19 @@ async fn media_key_named_after_the_approval_is_held_to_its_limits() {
                         "est_cost_nanos":DOLLAR, "credential_id":SECOND_KEY});
                     assert_eq!(verdict(&state, other, NOW)["decision"], "allow");
                 }
-                let order = request("order", usage, 2 * DOLLAR);
+                let mut order = request("order", "stack", 2 * DOLLAR);
+                if usage == "without-facts" {
+                    order.as_object_mut().unwrap().remove("media");
+                } else {
+                    order["media"]["use"] = json!(usage);
+                }
                 let question = first.map_or(order.clone(), |key| with_key(order.clone(), key));
                 let asked = verdict(&state, question, NOW);
                 let card = asked["card_id"].as_str().unwrap().to_owned();
                 cards::tests::approve_once(&state, &card, NOW).await;
+                if usage == "without-facts" {
+                    order["est_cost_nanos"] = json!(0);
+                }
 
                 let answer = verdict(&state, with_key(order.clone(), SECOND_KEY), NOW);
                 if !second_is_full {

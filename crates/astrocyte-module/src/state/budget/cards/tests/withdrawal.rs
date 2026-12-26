@@ -392,14 +392,14 @@ fn peer_state(peer: &Fake, card: &str) -> Value {
     peer.0.lock().unwrap().records[card]["state"].clone()
 }
 
-/// Four ways in which a card stops mattering without an answer. Approvals must not
+/// Ways in which a card stops mattering without an answer. Approvals must not
 /// go on showing it, also when it can't be reached at that moment or the program
 /// starts again in between.
 #[tokio::test]
 async fn budget_card_that_no_longer_matters_is_taken_back() {
     let day = 24 * 60 * 60 * 1_000;
     let noon = NOW + day / 2;
-    for reason in ["raised", "refuse", "released", "midnight"] {
+    for reason in ["refuse", "released", "midnight"] {
         let temp = tempfile::tempdir().unwrap();
         let state = leased_test_state(&temp);
         prepare(&state, 5, 100);
@@ -414,19 +414,10 @@ async fn budget_card_that_no_longer_matters_is_taken_back() {
 
         let mut now = noon + 60_000;
         match reason {
-            "raised" => {
-                limits(&state, 50, 100);
-                assert_eq!(verdict(&state, step, now)["decision"], "allow");
-            }
             "refuse" => {
-                state
-                    .0
-                    .desired
-                    .write()
-                    .unwrap()
-                    .config
-                    .spend_limits
-                    .at_limit = AtLimit::Refuse;
+                let mut config = state.desired_config();
+                config.spend_limits.at_limit = AtLimit::Refuse;
+                state.publish_desired(config, state.desired_generation());
                 assert_eq!(verdict(&state, step, now)["decision"], "refuse");
             }
             "released" => assert!(state.budget_release(hold, now)),
@@ -469,11 +460,7 @@ async fn budget_card_that_was_answered_or_expired_is_not_taken_back() {
     let pending = verdict(&state, request("old", 2, None), NOW);
     let card = pending_id(&pending).to_owned();
     file(&state, &peer).await;
-    limits(&state, 50, 100);
-    assert_eq!(
-        verdict(&state, request("old", 2, None), NOW)["decision"],
-        "allow"
-    );
+    state.disable_budget_cards(NOW);
     assert_eq!(
         state.cards_to_take_back(NOW + CARD_LIFETIME_MS - 1).len(),
         1

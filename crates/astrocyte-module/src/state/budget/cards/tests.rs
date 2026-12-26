@@ -202,6 +202,7 @@ fn media_approval_context(rule_id: Option<&str>, rule: Option<Value>) -> CardCon
             max_cost_nanos: None,
             workspace_id: None,
             est_covers: None,
+            stack_media: false,
         },
         rule_id: rule_id.map(str::to_owned),
         rule,
@@ -536,13 +537,14 @@ async fn budget_card_denial_dismissal_expiry_and_missing_presence_refuse_after_r
         let refused = verdict(&state, request(id, 2, None), now);
         assert_eq!(refused["decision"], "refuse");
         assert!(refused.get("approval").is_none());
+        assert_eq!(verdict(&state, request(id, 1, None), now), refused);
         state.with_budget_ledger(|ledger, _, _| {
             assert_eq!(ledger.cards()[card].state, stored_status);
             assert!(ledger.holds.by_increment(id).is_none());
         });
     }
     assert_eq!(peer.0.lock().unwrap().filings.len(), 4);
-    let fits = verdict(&state, request("denial", 1, None), now);
+    let fits = verdict(&state, request("distinct-request", 1, None), now);
     assert_eq!(fits["decision"], "allow");
     assert!(fits["hold_id"].is_string());
 }
@@ -550,7 +552,7 @@ async fn budget_card_denial_dismissal_expiry_and_missing_presence_refuse_after_r
 #[tokio::test]
 async fn budget_card_challenge_changes_and_release_ignore_late_answers() {
     let state = test_state();
-    prepare(&state, 1, 1);
+    prepare(&state, 1, 10);
     let peer = Fake::default();
     let now = FIRST_OF_MONTH;
     let placement = verdict(&state, request("run", 1, None), now);
@@ -563,12 +565,17 @@ async fn budget_card_challenge_changes_and_release_ignore_late_answers() {
     tick(&state, &peer, now).await;
 
     limits(&state, 10, 1);
+    let mut originally_filed = first.clone();
+    originally_filed["approval"] = json!({"elicitation_id":"el_1"});
+    assert_eq!(verdict(&state, increment.clone(), now), originally_filed);
+    assert!(state.flush_budget_mirror().unwrap());
+    peer.answer(day, "answered", Some(ALLOW), true);
+    tick(&state, &peer, now).await;
     let second = verdict(&state, increment.clone(), now);
     assert_eq!(second["limit"]["period"], "month");
     assert!(second.get("approval").is_none());
     let month = pending_id(&second);
     assert_ne!(day, month);
-    peer.answer(day, "answered", Some(ALLOW), true);
     assert!(state.flush_budget_mirror().unwrap());
     tick(&state, &peer, now).await;
     assert!(state.flush_budget_mirror().unwrap());
@@ -615,10 +622,10 @@ async fn budget_card_challenge_changes_and_release_ignore_late_answers() {
     assert_eq!(granted["hold_expires_at_ms"], late + 30 * 60_000);
 }
 
-#[test]
-fn budget_limit_events_keep_both_day_and_month_cards_on_the_first() {
+#[tokio::test]
+async fn budget_limit_events_keep_both_day_and_month_cards_after_rechecking_approval() {
     let state = test_state();
-    prepare(&state, 1, 1);
+    prepare(&state, 1, 10);
     let request = request("run", 2, None);
     let day = verdict(&state, request.clone(), FIRST_OF_MONTH);
     assert_eq!(day["limit"]["period"], "day");
@@ -628,6 +635,8 @@ fn budget_limit_events_keep_both_day_and_month_cards_on_the_first() {
     );
 
     limits(&state, 10, 1);
+    assert_eq!(verdict(&state, request.clone(), FIRST_OF_MONTH), day);
+    approve_once(&state, pending_id(&day), FIRST_OF_MONTH).await;
     let month = verdict(&state, request.clone(), FIRST_OF_MONTH);
     assert_eq!(month["limit"]["period"], "month");
     assert_ne!(pending_id(&day), pending_id(&month));
@@ -868,6 +877,7 @@ async fn budget_card_denial_does_not_latch_across_a_mode_or_period_change() {
         tomorrow,
         super::super::BudgetTimezone::Local("UTC".parse().unwrap()),
     );
+    tick(&state, &peer, tomorrow).await;
     let third = verdict(&state, params, tomorrow);
     assert_ne!(pending_id(&second), pending_id(&third));
 }

@@ -81,47 +81,38 @@ async fn budget_card_never_leaves_a_filed_open_card_untouched() {
 }
 
 #[tokio::test]
-async fn budget_card_never_retires_a_stale_card_without_replacing_it() {
+async fn budget_card_never_replays_the_open_card_limit_after_settings_change() {
     let state = test_state();
     prepare(&state, 1, 10);
     let params = embedding("example-embedding", 3 * ONE_DOLLAR);
     let mut waiting = params.clone();
     waiting.as_object_mut().unwrap().remove("card");
     let pending = ask(&state, &waiting, NOW);
-    let stale = pending_id(&pending);
+    let original = pending_id(&pending);
 
     limits(&state, 2, 10);
     let refusal = ask(&state, &params, NOW + 1);
     assert_eq!(refusal["decision"], "refuse");
-    assert_eq!(refusal["limit"]["limit_nanos"], 2 * ONE_DOLLAR);
+    assert_eq!(refusal["limit"], pending["limit"]);
     assert!(refusal.get("card_id").is_none());
     assert!(refusal.get("hold_id").is_none());
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();
     state.with_budget_ledger(|ledger, _, _| {
         assert_eq!(ledger.cards().len(), 1);
-        assert_eq!(ledger.cards()[stale].state, "abandoned");
-        assert!(ledger.active_card("example-embedding").is_none());
+        assert_eq!(ledger.cards()[original].state, "pending");
+        assert_eq!(
+            ledger.active_card("example-embedding").unwrap().card_id,
+            original
+        );
     });
-    let peer = Fake::default();
-    tick(&state, &peer, NOW + 1).await;
-    assert!(peer.0.lock().unwrap().calls.is_empty());
 }
 
 #[test]
-fn budget_card_never_keeps_ordinary_card_cleanup_when_a_retry_allows_or_refuses() {
-    for (settings, decision, has_hold) in [
-        (json!({"at_limit":"card"}), "allow", false),
-        (
-            json!({"overall":{"day_usd":3},"at_limit":"card"}),
-            "allow",
-            true,
-        ),
-        (
-            json!({"overall":{"day_usd":1},"at_limit":"refuse"}),
-            "refuse",
-            false,
-        ),
+fn budget_card_never_leaves_pending_terms_intact_after_a_limit_is_raised_or_removed() {
+    for settings in [
+        json!({"at_limit":"card"}),
+        json!({"overall":{"day_usd":3},"at_limit":"card"}),
     ] {
         let state = test_state();
         prepare(&state, 1, 10);
@@ -134,17 +125,17 @@ fn budget_card_never_keeps_ordinary_card_cleanup_when_a_retry_allows_or_refuses(
         state.0.desired.write().unwrap().config.spend_limits =
             serde_json::from_value(settings).unwrap();
         let reply = ask(&state, &params, NOW + 1);
-        assert_eq!(reply["decision"], decision);
-        assert_eq!(reply.get("hold_id").is_some(), has_hold);
+        assert_eq!(
+            reply,
+            json!({"decision":"refuse", "limit":pending["limit"]})
+        );
+        assert_eq!(ask(&state, &waiting, NOW + 2), pending);
         assert!(state.flush_budget_mirror().unwrap());
         state.reload_budget().unwrap();
         state.with_budget_ledger(|ledger, _, _| {
             assert_eq!(ledger.cards().len(), 1);
-            assert_eq!(ledger.cards()[id].state, "abandoned");
-            assert_eq!(
-                ledger.holds.by_increment("example-embedding").is_some(),
-                has_hold
-            );
+            assert_eq!(ledger.cards()[id].state, "pending");
+            assert!(ledger.holds.by_increment("example-embedding").is_none());
         });
     }
 }

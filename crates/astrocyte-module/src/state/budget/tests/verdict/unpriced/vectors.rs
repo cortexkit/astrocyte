@@ -38,8 +38,6 @@ fn named(mut sample: Value, member: &str, id: &str) -> Value {
 }
 
 fn malformed_samples(state: &SharedState) -> Vec<(&'static str, Value)> {
-    let mut added = unpriced("example-lookup");
-    added["est_cost_nanos"] = json!(1_200_000);
     let member = |name: &str, value: Value| {
         let mut params = unpriced("example-invalid");
         params[name] = value;
@@ -52,7 +50,6 @@ fn malformed_samples(state: &SharedState) -> Vec<(&'static str, Value)> {
     );
     media["kind"] = json!("media");
     [
-        ("malformed-added-estimate.json", added, "est_cost_nanos"),
         (
             "malformed-null-estimate.json",
             member("est_cost_nanos", Value::Null),
@@ -82,6 +79,8 @@ fn budget_unpriced_v1_served_vectors() {
     let allow = exchange(&state, &lookup, NOW);
     let repeat = exchange(&state, &lookup, NOW + 1);
     assert_eq!(repeat, allow);
+    let added = exchange(&state, &with_estimate("example-lookup", 1_200_000), NOW + 2);
+    assert_eq!(added["reply"], allow["reply"]);
     let malformed = malformed_samples(&state);
 
     assert!(state.flush_budget_mirror().unwrap());
@@ -126,7 +125,7 @@ fn budget_unpriced_v1_served_vectors() {
         SET,
         "ASTROCYTE_WRITE_BUDGET_UNPRICED_VECTORS",
         samples,
-        &["malformed-hold-id.json"],
+        &["malformed-hold-id.json", "malformed-added-estimate.json"],
     );
 }
 
@@ -153,7 +152,7 @@ fn budget_unpriced_extend_v1_served_vectors() {
         &step("example-run:step-1", hold(&placed), Some(DOLLAR)),
         NOW + 2,
     );
-    assert_eq!(added["reply"]["detail"]["field"], "est_cost_nanos");
+    assert_eq!(added["reply"], extended["reply"]);
     assert!(mixed.flush_budget_mirror().unwrap());
     mixed.reset_budget_watch_clock_for_test();
     let status = json!({
@@ -189,10 +188,9 @@ fn budget_unpriced_extend_v1_served_vectors() {
             ("priced-step.json", named_step(priced)),
             ("repeat.json", named_step(repeat)),
             ("refuse-at-limit.json", named_step(refuse)),
-            ("malformed-added-estimate.json", named_step(added)),
             ("status-mixed-expired.json", status),
         ]),
-        &[],
+        &["malformed-added-estimate.json"],
     );
 }
 

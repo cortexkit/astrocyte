@@ -69,6 +69,8 @@ pub struct RequestTerms {
     pub workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub est_covers: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stack_media: bool,
 }
 
 impl RequestTerms {
@@ -84,6 +86,10 @@ impl RequestTerms {
 
     pub fn covers_run(&self) -> bool {
         self.est_covers.as_deref() == Some("run")
+    }
+
+    pub fn is_media(&self) -> bool {
+        self.stack_media || self.media.is_some()
     }
 }
 
@@ -477,12 +483,11 @@ impl HoldIndex {
         }
     }
 
-    /// Take the grant of `request_id` out of its hold if that has expired, so that the
-    /// same question can be judged again. Pass the result to [`Self::settle_lapsed`]
-    /// after the verdict.
-    pub fn take_lapsed(&mut self, request_id: &str, now: i64) -> Option<Lapsed> {
+    /// Take the grant out of an expired hold or a released hold superseded by a
+    /// new card. Pass the result to [`Self::settle_lapsed`] after the verdict.
+    pub fn take_lapsed(&mut self, request_id: &str, now: i64, superseded: bool) -> Option<Lapsed> {
         let hold = self.by_increment(request_id)?;
-        if hold.is_open(now) {
+        if hold.is_open(now) && !(superseded && hold.is_released()) {
             return None;
         }
         let lapsed = Lapsed {

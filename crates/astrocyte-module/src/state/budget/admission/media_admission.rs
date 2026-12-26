@@ -220,7 +220,12 @@ impl Published {
             .by_request(&request.request_id)
             .ok_or("the repeated media request has no hold")?;
         let owner = hold.owner().clone();
-        request.estimate = hold.original_estimate(&request.request_id);
+        let terms = hold.placement_terms();
+        request.estimate = terms.map_or_else(
+            || hold.original_estimate(&request.request_id),
+            |terms| terms.max_cost_nanos.or(terms.est_cost_nanos),
+        );
+        request.hold_id = None;
         request.credential_id = Some(credential_id.clone());
         if let Some(refusal) =
             self.media_key_refusal(settings, &request, &credential_id, &owner, spender, now)?

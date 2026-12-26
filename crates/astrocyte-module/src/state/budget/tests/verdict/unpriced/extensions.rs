@@ -47,13 +47,10 @@ fn budget_unpriced_extension_preserves_the_reservation_and_refreshes_expiry() {
         assert_eq!(verdict(&state, unknown, NOW + 3), extended);
         assert_eq!(verdict(&state, priced, NOW + 4), extended);
         assert_eq!(
-            refusal(&state, step("unknown", id, Some(0))),
-            malformed("est_cost_nanos")
+            verdict(&state, step("unknown", id, Some(0)), NOW + 5),
+            extended
         );
-        assert_eq!(
-            refusal(&state, step("priced", id, None)),
-            malformed("est_cost_nanos")
-        );
+        assert_eq!(verdict(&state, step("priced", id, None), NOW + 6), extended);
         assert!(!state.flush_budget_mirror().unwrap());
     }
 }
@@ -137,14 +134,14 @@ async fn budget_unpriced_extension_at_the_limit_keeps_the_hold_until_card_approv
         json!({"label":"Price", "value":"Not known"})
     );
     assert_eq!(
-        refusal(&state, step("step", id, Some(DOLLAR))),
-        malformed("est_cost_nanos")
+        verdict(&state, step("step", id, Some(DOLLAR)), NOW + 3),
+        pending
     );
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();
     assert_eq!(verdict(&state, unknown.clone(), NOW + 3), pending);
     cards::tests::approve_once(&state, card_id, NOW + 4).await;
-    let approved = verdict(&state, unknown, NOW + 5);
+    let approved = verdict(&state, step("step", id, Some(DOLLAR)), NOW + 5);
     assert_eq!(hold(&approved), id);
     assert_eq!(approved["hold_expires_at_ms"], NOW + 5 + IDLE);
     assert_eq!(day(&state, NOW + 5)["held_nanos"], 5 * DOLLAR);
