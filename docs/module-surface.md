@@ -2394,7 +2394,10 @@ settled first still stands. See the [served examples](../crates/astrocyte-module
 
 For Model Runner, the run ID is the placement's `request_id`. When a run asked for
 a second admission, its usage facts name the `request_id` of that placement in
-`admission_id`, and only this one matches. Astrocyte matches
+`admission_id`, and only this one matches. A batch or decision call (`system_one`)
+without `admission_id` counts at its price but matches no hold: it runs beside the
+run's step, whose reservation must stay. Test: `budget_second_admission_a_decision_beside_the_step_leaves_its_reservation`.
+Astrocyte matches
 Voice and Media usage and `spend.event.ingest` only by the explicit
 `budget_request_id` of the initial verdict, not an extension ID or a media job,
 call or stream ID. Astrocyte records the ID and any matching hold link in the

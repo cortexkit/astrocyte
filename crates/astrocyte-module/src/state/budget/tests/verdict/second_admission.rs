@@ -112,7 +112,30 @@ fn budget_second_admission_every_billed_fact_uses_the_hold_it_names() {
 fn budget_second_admission_a_fact_that_names_none_uses_the_hold_of_its_run() {
     let (state, _) = admitted_twice();
     record(&state, &facts(), NOW);
-    assert_eq!(linked_holds(&state), vec![Some(RUN.to_owned()); 3]);
+    let of_run = Some(RUN.to_owned());
+    // The last fact is a batch call, which runs beside the run's steps.
+    assert_eq!(linked_holds(&state), vec![of_run.clone(), of_run, None]);
+}
+
+/// A decision model runs beside its run's step. Its price counts, but the step still
+/// needs what it reserved. With a hold of its own, the price ends that one.
+#[test]
+fn budget_second_admission_a_decision_beside_the_step_leaves_its_reservation() {
+    for (named, held) in [(None, 5 * DOLLAR), (Some(AGAIN), 2 * DOLLAR)] {
+        let (state, _) = admitted_twice();
+        let mut decision = facts().pop().unwrap();
+        if let Some(named) = named {
+            decision["admission_id"] = json!(named);
+        }
+        let events = record(&state, &[decision], NOW);
+        price_amount(&state, &events[0], DOLLAR);
+        state.reconcile_budget_at(NOW, zone("UTC"));
+        let status =
+            dispatch_with_clock(&state, crate::ops::OP_LIMITS_STATUS, json!({}), || NOW).unwrap();
+        let day = &status["overall"]["day"];
+        assert_eq!(day["priced_nanos"], DOLLAR, "{named:?}");
+        assert_eq!(day["held_nanos"], held, "{named:?}");
+    }
 }
 
 /// With no limit in force at the second question, it got no hold. The first hold

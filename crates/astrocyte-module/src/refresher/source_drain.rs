@@ -2,7 +2,7 @@
 
 use super::*;
 use astrocyte_core::{
-    broca,
+    broca::{self, CallKind},
     ingest::{DeliveryPath, RecordDisposition},
 };
 
@@ -190,7 +190,8 @@ pub(crate) fn record_broca_facts(
                         now_ms,
                         DeliveryPath::Read,
                     )?;
-                    state.link_budget_event(tx, &outcome, hold_request(event), now_ms)?;
+                    let request = hold_request(event, CallKind::ModelAttempt);
+                    state.link_budget_event(tx, &outcome, request, now_ms)?;
                     recorded.new_calls +=
                         usize::from(outcome.disposition == RecordDisposition::Recorded);
                     Ok(outcome)
@@ -224,7 +225,7 @@ pub(crate) fn record_broca_facts(
                 }
                 accepted
             }
-            broca_source::BrocaFact::Event(event, _, _) => {
+            broca_source::BrocaFact::Event(event, kind, _) => {
                 if broca::segment_has_attempts(tx, &event.producer_ref)
                     .map_err(|error| format!("look up BROCA segment's shares: {error}"))?
                 {
@@ -235,7 +236,7 @@ pub(crate) fn record_broca_facts(
                     });
                     false
                 } else {
-                    let disposition = record_read_call(state, tx, event, now_ms)?;
+                    let disposition = record_read_call(state, tx, event, *kind, now_ms)?;
                     let quarantined = disposition == RecordDisposition::QuarantinedRedelivery;
                     recorded.new_calls += usize::from(disposition == RecordDisposition::Recorded);
                     recorded.quarantined += usize::from(quarantined);
@@ -255,17 +256,24 @@ pub(crate) fn record_broca_facts(
 
 /// The request ID that placed the spending hold of a Model Runner call. That is the
 /// run ID, unless the run asked again and got a second hold: then the fact names it.
-fn hold_request(event: &EventRecordRequest) -> Option<&str> {
-    event
-        .budget_request_id
-        .as_deref()
-        .or(event.run_ref.as_deref())
+///
+/// A batch or decision call that names no hold has none. It runs beside its run's
+/// step, so its price must not end what the step reserved.
+fn hold_request(event: &EventRecordRequest, kind: CallKind) -> Option<&str> {
+    let of_run = || {
+        event
+            .run_ref
+            .as_deref()
+            .filter(|_| kind != CallKind::SystemOne)
+    };
+    event.budget_request_id.as_deref().or_else(of_run)
 }
 
 fn record_read_call(
     state: &SharedState,
     tx: &Transaction<'_>,
     event: &EventRecordRequest,
+    kind: CallKind,
     now_ms: i64,
 ) -> Result<RecordDisposition, String> {
     // Re-reading a local store is not a producer redelivery and does not write
@@ -274,7 +282,7 @@ fn record_read_call(
         .record_credential_event_in_tx(tx, event, now_ms, DeliveryPath::Read)
         .map_err(|error| format!("record producer event: {error:?}"))?;
     state
-        .link_budget_event(tx, &outcome, hold_request(event), now_ms)
+        .link_budget_event(tx, &outcome, hold_request(event, kind), now_ms)
         .map_err(|error| format!("link Model Runner event to budget hold: {error}"))?;
     Ok(outcome.disposition)
 }
