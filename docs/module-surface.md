@@ -1670,7 +1670,9 @@ Each reply is the response frame's `result`, read from one SQLite snapshot.
 List, rows, detail and subscribe requests carry `v: 2`. A list, detail or
 subscribe request without `v`, or with any other version, is refused
 `invalid_request` with a message that names `v: 2`. Version 1 listed sessions,
-runs and flows separately and is no longer served. Test:
+runs and flows separately and is no longer served. Its published samples are no
+longer in the current tree; they remain under the Git tags `usage-runs-v1` and
+`usage-runs-subscribe-v1`. Test:
 `runs_requests_without_version_two_are_refused_naming_it`.
 
 The list has one row per execution: a job with its member runs, or one standalone
