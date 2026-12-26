@@ -280,6 +280,44 @@ fn a_store_is_read_once_and_a_start_goes_on_where_it_was() {
     }
 }
 
+/// A rebuild can move an earlier message without moving the newest one.
+/// A quick read must not consume the change notice and leave the full tick blind.
+#[test]
+fn a_fast_read_sees_renumbering_below_an_unchanged_top() {
+    for layout in BOTH {
+        let world = World::new(layout);
+        // The main file's metadata must not change and force a reopen at the
+        // next full tick: that would hide the lost data-version notice.
+        world
+            .store
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")
+            .unwrap();
+        world.users("old", 3, START);
+        let reader = world.reader();
+        world.full(&reader, START);
+        world.sql("DELETE FROM t WHERE rowid=1");
+        world.sql("UPDATE t SET rowid=1 WHERE rowid=2");
+        world.call("new", START + 1);
+        world.sql("UPDATE t SET rowid=2 WHERE id='new'");
+        world.fast(&reader, START + 2);
+        world.full(&reader, START + 3);
+        assert_eq!(world.recorded(), ["new"], "{layout:?}");
+    }
+}
+
+#[test]
+fn an_idle_store_does_not_keep_a_second_look_in_the_future() {
+    for layout in BOTH {
+        let world = World::new(layout);
+        world.users("old", 3, START);
+        let reader = world.reader();
+        world.full(&reader, START);
+        let back = START - 100 * DAY_MS;
+        world.full(&reader, back);
+        assert_eq!(probe(&reader).look.2, Some(back), "{layout:?}");
+    }
+}
+
 /// What each change to the store makes the reader read again. The numbers are the
 /// calls that came back.
 #[test]

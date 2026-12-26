@@ -249,8 +249,8 @@ One read does this, all from one snapshot of the store:
    message has another row number, the table was renumbered, and if no anchor fits,
    it is another store. Both are read from the first row. The file itself says
    nothing here: a store that was copied to another disk goes on, and an older
-   backup is read from where it ends. A full tick looks at all anchors, the fast lane
-   stops at the first that fits.
+   backup is read from where it ends. The first read of each SQLite data version
+   checks all anchors, even when it runs between full ticks.
 2. **New rows**, in pages. The message data is read only for rows that hold a call.
    A call that isn't final yet is kept as *open*, with its message ID.
 3. **Open calls** are looked up by message ID. In their first hour every read does

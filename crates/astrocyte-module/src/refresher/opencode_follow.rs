@@ -674,7 +674,6 @@ impl Follower {
             None if mode.is_full() => position.look_due(now),
             None => None,
         };
-        let reopened = cache.reader.is_none();
         let reader = match &cache.reader {
             Some(reader) => reader,
             None => cache.reader.insert(StoreReader::open(path, self.layout)?),
@@ -692,6 +691,9 @@ impl Follower {
             && view.looked_up
             && !view.unread
             && look.is_none()
+            // Advance clamps the schedule after a clock change, even if the
+            // database has not changed since the clock was set back.
+            && position.looked_at_ms.is_none_or(|at| at <= now)
             && view.quiet_flights(now).next().is_none()
             && !open.iter().any(|(id, _)| cache.not_looked_up.contains(*id))
         {
@@ -708,8 +710,9 @@ impl Follower {
                 open: &open,
                 look,
                 limits: page_limits(),
-                // After an error the path may name another store.
-                check_store: mode.is_full() || reopened,
+                // A quick read can be the only read of this data version. A
+                // rebuild can leave the newest anchor at its old row number.
+                check_store: mode.is_full() || !known_version,
             },
             now,
             stop,
