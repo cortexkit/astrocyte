@@ -2009,6 +2009,7 @@ mod tests {
         let healthy = health_metrics(&Health {
             status: SpendHealth::Ok,
             degraded_reason: None,
+            summary: None,
             capacity_runtime: Value::Null,
             spend_last_attempt_ms: Some(1),
             multiplier_plan_refusal: Some("plan.prices refused".into()),
@@ -2031,6 +2032,7 @@ mod tests {
         let degraded = health_metrics(&Health {
             status: SpendHealth::Degraded,
             degraded_reason: Some("ingest_freshness_unavailable".into()),
+            summary: None,
             capacity_runtime: Value::Null,
             spend_last_attempt_ms: None,
             multiplier_plan_refusal: None,
