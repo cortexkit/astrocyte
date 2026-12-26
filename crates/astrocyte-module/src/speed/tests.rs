@@ -356,7 +356,9 @@ fn speed_covers_the_time_before_attaching_once_the_readers_caught_up() {
     record(&state, "codex", "missed", NOW - 30_000, Some(4_000));
     assert_eq!(totals(&read(&state), HOUR), (0, 0));
 
-    let write = |pending: (i64, i64), source: Option<(&str, i64)>| {
+    // `progress` is Codex's `pending_known`, `pending_unknown`, consumed
+    // position and newest known position.
+    let write = |progress: Option<[i64; 4]>, source: Option<(&str, i64)>| {
         state
             .ordered_write(|tx| {
                 tx.execute("DELETE FROM source_runtime WHERE source_key NOT IN ('pi','codex','colliculus')", [])
@@ -367,25 +369,30 @@ fn speed_covers_the_time_before_attaching_once_the_readers_caught_up() {
                 if let Some((key, at)) = source {
                     mark_current_in_tx(tx, key, key, at)?;
                 }
-                tx.execute(
-                    "UPDATE source_runtime SET pending_known=?1,pending_unknown=?2 WHERE source_key='codex'",
-                    [pending.0, pending.1],
-                )
-                .map_err(|error| error.to_string())?;
+                if let Some(progress) = progress {
+                    tx.execute(
+                        "UPDATE source_runtime SET lineage='lineage',pending_known=?1,
+                           pending_unknown=?2,consumed_ordinal=?3,high_water_ordinal=?4
+                         WHERE source_key='codex'",
+                        progress,
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
                 Ok(((), true))
             })
             .unwrap();
         covered(&read(&state))
     };
-    let succeed = |source| write((0, 0), source);
+    let succeed = |source| write(None, source);
     assert_eq!(succeed(None), [10_000; 3]);
     assert_eq!(succeed(Some(("pi", NOW + 1_000))), [10_000; 3]);
     assert_eq!(succeed(Some(("codex", NOW - 1))), [10_000; 3]);
-    // Records that Codex is known to have, and that weren't read yet, can be
-    // new steps. An old history that is being read again holds none.
+    // Records that are known and weren't read yet can be new steps.
     let codex = Some(("codex", NOW + 2_000));
-    assert_eq!(write((1, 1), codex), [10_000; 3]);
-    assert_eq!(write((0, 1), codex), WINDOWS_MS);
+    assert_eq!(write(Some([1, 1, 4, 5]), codex), [10_000; 3]);
+    // While OpenCode 2 reads a large history again, its row looks like this
+    // for hours. The new steps are read meanwhile.
+    assert_eq!(write(Some([0, 1, 0, 1_000_000]), codex), WINDOWS_MS);
     let reply = read(&state);
     assert_eq!(totals(&reply, MINUTE), (1, 4_000));
     assert_eq!(totals(&read_at(&state, NOW + 30_000), MINUTE), (0, 0));

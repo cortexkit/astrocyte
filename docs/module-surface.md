@@ -1466,7 +1466,8 @@ An app may ask every few seconds.
   covered time starts when Astrocyte attached to the runners' events. The time
   before that is covered too, as far back as the hour loaded at the start,
   once every source that records harness steps has finished a read begun after
-  the attachment. If more than 200,000 steps fall into an hour, the oldest are
+  the attachment. After a long stop, the first minutes can still be filling in
+  although they count as covered. If more than 200,000 steps fall into an hour, the oldest are
   dropped and `covered_ms` shrinks accordingly.
 - One gap is not visible in `covered_ms`: a Model Runner step that ended while
   Astrocyte was not attached. No harness file holds it, so it is missing.

@@ -62,7 +62,10 @@ const SOURCES_WITHOUT_STEPS: [&str; 3] = ["broca", "colliculus", "goose"];
 
 /// The sources that have not finished a read begun after `?1`, or left known
 /// records behind in it. `pending_unknown` doesn't count: it stays set for hours
-/// while a large history is read again, and says nothing about new steps.
+/// while a large history is read again, and says nothing about new steps, which
+/// are read meanwhile. `consumed_ordinal` isn't compared with
+/// `high_water_ordinal` either, because during such a read it stays far behind
+/// until the last page.
 const BEHIND_SQL: &str = "SELECT source_key FROM source_runtime
      WHERE last_success_ms IS NULL OR last_success_ms<?1 OR pending_known>0";
 
