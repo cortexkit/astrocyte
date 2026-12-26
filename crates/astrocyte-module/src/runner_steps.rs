@@ -150,6 +150,8 @@ pub(crate) fn feed_step(event: StepFinished) -> Option<RunnerStep> {
                 .context_limit
                 .and_then(|limit| i64::try_from(limit).ok()),
             request_body_len: event.request_body_bytes,
+            // An announcement doesn't say how many turns its counts add up.
+            several_turns: false,
         },
         cache_write_5m: answering(event.cache_write_5m_tokens, |attempt| {
             attempt.cache_write_5m_tokens

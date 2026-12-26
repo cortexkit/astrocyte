@@ -214,3 +214,46 @@ fn migration_110_accepts_an_identity_after_the_link_until_its_event_is_recorded(
     .unwrap();
     assert_eq!((count(TURNS), count(QUEUED)), (1, 11));
 }
+
+#[test]
+fn migration_110_leaves_step_details_as_they_were() {
+    let (_directory, store) = migration_store();
+    let (before, _) = migration_parts(110);
+    store.migrate("astrocyte", before).unwrap();
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO usage_event(event_key,event_id,producer,producer_ref,recorded_at_ms,charge_basis)
+                   VALUES(1,'one','pi','one',1,'unknown'),(2,'two','claude-code','two',1,'unknown'),
+                         (3,'three','claude-code','three',1,'unknown');
+                 INSERT INTO step_detail(event_key,finish,context_limit) VALUES(1,'stop',200000);",
+            )
+        })
+        .unwrap();
+    store.migrate("astrocyte", &MIGRATIONS[..=before.len()]).unwrap();
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO step_detail(event_key,finish,message_entries) VALUES(2,'end_turn',2)",
+                [],
+            )?;
+            let single = conn.execute(
+                "INSERT INTO step_detail(event_key,finish,message_entries) VALUES(3,'end_turn',1)",
+                [],
+            );
+            assert!(single.is_err(), "one turn is not worth a row");
+            let rows: Vec<(i64, String, Option<i64>, Option<i64>)> = conn
+                .prepare("SELECT event_key,finish,context_limit,message_entries FROM step_detail ORDER BY 1")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                rows,
+                [
+                    (1, "stop".to_owned(), Some(200_000), None),
+                    (2, "end_turn".to_owned(), None, Some(2))
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
+}

@@ -287,6 +287,7 @@ impl FeedRow {
                 input: self.input,
                 cache_read: self.cache_read,
                 cache_write: self.cache_write,
+                several_turns: false,
             }),
             provider: self.provider.as_deref(),
             model: self.model.as_deref(),

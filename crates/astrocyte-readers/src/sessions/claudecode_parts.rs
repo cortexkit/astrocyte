@@ -55,7 +55,7 @@ pub(super) struct ResponseParts {
     /// response's own counts include them.
     pub(super) unknown: u64,
     /// How many turns the response's own model took.
-    turns: usize,
+    pub(super) turns: u16,
     /// The cache writes of all turns together, for five minutes and for an hour.
     /// `None` if one of them can't be read.
     turn_writes: Option<[u64; 2]>,
@@ -101,7 +101,7 @@ impl ResponseParts {
                             Some([sum[0].checked_add(turn[0])?, sum[1].checked_add(turn[1])?])
                         })
                     };
-                    parts.turns += 1;
+                    parts.turns = parts.turns.saturating_add(1);
                     continue;
                 }
                 Some("advisor_message") => PartKind::Advisor,

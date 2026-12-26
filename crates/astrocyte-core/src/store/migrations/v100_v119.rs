@@ -500,4 +500,8 @@ CREATE TRIGGER thalamus_payer_call_identity_before_link BEFORE INSERT ON thalamu
     WHEN EXISTS (SELECT 1 FROM thalamus_payer_run_link WHERE attempt_id=NEW.attempt_id)
         AND EXISTS (SELECT 1 FROM usage_event WHERE event_id=NEW.event_id)
     BEGIN SELECT RAISE(ABORT,'thalamus_payer_call_identity is append-only'); END;
+
+-- How many turns the model took in one response, if more than one. The recorded
+-- counts add them up, so the cache page can't compare the next step with them.
+ALTER TABLE step_detail ADD COLUMN message_entries INTEGER CHECK(message_entries>1);
 "#;

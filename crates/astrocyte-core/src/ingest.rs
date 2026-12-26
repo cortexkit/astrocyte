@@ -217,6 +217,10 @@ pub struct StepDetail {
     /// The mode the reply says the call was served in. It decides over
     /// `requested_mode`, also when it is `standard`.
     pub served_mode: Option<String>,
+    /// How many turns the model took in this response, if more than one: their
+    /// counts are added up in the event. Stored only beside `finish` or
+    /// `context_limit`, since a `step_detail` row needs one of the two.
+    pub message_entries: Option<u32>,
 }
 
 impl StepDetail {
@@ -1447,10 +1451,15 @@ fn record_step_detail(
     }
     let written = execute_cached(
         tx,
-        "INSERT INTO step_detail (event_key,finish,context_limit)
-         SELECT event_key,?2,?3 FROM usage_event e WHERE event_id=?1
+        "INSERT INTO step_detail (event_key,finish,context_limit,message_entries)
+         SELECT event_key,?2,?3,?4 FROM usage_event e WHERE event_id=?1
            AND NOT EXISTS (SELECT 1 FROM step_detail d WHERE d.event_key=e.event_key)",
-        params![event_id, detail.finish, detail.context_limit],
+        params![
+            event_id,
+            detail.finish,
+            detail.context_limit,
+            detail.message_entries
+        ],
     )?;
     Ok(written == 1)
 }

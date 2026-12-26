@@ -31,6 +31,7 @@ fn live_step(step_ref: &str, at: i64) -> RunnerStep {
             finish: None,
             context_limit: None,
             request_body_len: None,
+            several_turns: false,
         },
         cache_write_5m: None,
         cache_write_1h: None,

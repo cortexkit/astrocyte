@@ -218,6 +218,11 @@ pub struct StepCounts {
     pub input: Option<u64>,
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
+    /// The counts add up several turns that the model took in one response, as
+    /// a Claude Code response does when the model asked for advice in between.
+    /// Each turn read the same prefix, so the sums say what was billed but not
+    /// how much the cache holds.
+    pub several_turns: bool,
 }
 
 impl StepCounts {
@@ -316,6 +321,9 @@ fn derive_step(
     step: &StepCounts,
 ) -> Derived {
     let prompt = step.prompt();
+    // The sums of a step of several turns are no size of the cache or of the
+    // prompt, so they can't tell whether the next step lost some of either.
+    let measured = lead.baseline.filter(|previous| !previous.several_turns);
     let (verdict, retention) = match step.cache_read {
         None => (Verdict::Unknown, None),
         Some(_) if model == CacheModel::Explicit && !session_reads_cache => {
@@ -339,6 +347,8 @@ fn derive_step(
                         // No cache was established on the previous step, so a
                         // low read now is not a loss.
                         (Verdict::Stable, None)
+                    } else if measured.is_none() && read > 0 {
+                        (Verdict::Stable, None)
                     } else {
                         // What the previous step added to the cacheable prefix:
                         // its cache write when it reported one, otherwise its
@@ -354,9 +364,18 @@ fn derive_step(
             },
         },
     };
+    // A step of several turns counts what it read from the cache once for each
+    // turn, so it can seem to have kept more than there was.
+    let retention = retention.map(|kept| {
+        if step.several_turns {
+            kept.min(1.0)
+        } else {
+            kept
+        }
+    });
     // An empty prompt is a failed or cancelled request, not a smaller prompt.
     let prompt_dropped = prompt > 0
-        && lead.baseline.is_some_and(|previous| {
+        && measured.is_some_and(|previous| {
             previous
                 .prompt()
                 .checked_sub(prompt)
@@ -412,6 +431,8 @@ pub struct StepRow {
     pub finish: Option<String>,
     pub context_limit: Option<i64>,
     pub request_body_len: Option<u64>,
+    /// See [`StepCounts::several_turns`].
+    pub several_turns: bool,
 }
 
 impl StepRow {
@@ -420,6 +441,7 @@ impl StepRow {
             input: self.input,
             cache_read: self.cache_read,
             cache_write: self.cache_write,
+            several_turns: self.several_turns,
         }
     }
 }
@@ -469,6 +491,13 @@ macro_rules! token_count {
     };
 }
 
+/// Whether the detail row `d` says that the step added up several turns.
+macro_rules! several_turns_sql {
+    () => {
+        "COALESCE(d.message_entries>1,0)"
+    };
+}
+
 /// The columns [`step_row`] reads, from `usage_event e` left-joined to
 /// `step_detail d`.
 ///
@@ -485,7 +514,7 @@ macro_rules! step_columns {
             " WHEN a.outcome='cancelled' THEN 'cancelled'",
             " WHEN a.content_received THEN 'cut' ELSE 'failed' END,NULL,",
             step_columns!(counts),
-            ",NULL,(SELECT m.source FROM measurement m WHERE m.event_key=e.event_key",
+            ",NULL,0,(SELECT m.source FROM measurement m WHERE m.event_key=e.event_key",
             " AND m.role='output' AND m.unit='token')",
             " FROM usage_event e CROSS JOIN broca_attempt_detail a ON a.event_key=e.event_key",
             " CROSS JOIN cache_step_sequence s ON s.event_key=e.event_key"
@@ -509,7 +538,9 @@ macro_rules! step_columns {
             "s.cursor,e.producer_ref,e.occurred_at_ms,e.provider,e.model,",
             "COALESCE(d.finish,e.terminal_status),d.context_limit,",
             step_columns!(counts),
-            ",NULL FROM usage_event e LEFT JOIN step_detail d ON d.event_key=e.event_key",
+            ",NULL,",
+            several_turns_sql!(),
+            " FROM usage_event e LEFT JOIN step_detail d ON d.event_key=e.event_key",
             " JOIN cache_step_sequence s ON s.event_key=e.event_key"
         )
     };
@@ -738,7 +769,7 @@ struct SessionSql {
     /// The dated steps at or after `?3`, oldest first.
     since: &'static str,
     /// The same steps with only what the session summary needs: the cache
-    /// counts and the context limit.
+    /// counts, whether they add up several turns, and the context limit.
     summary: &'static str,
     /// The newest project root at or after `?3`.
     project_root: &'static str,
@@ -802,6 +833,8 @@ macro_rules! session_sql {
                 token_count!("cache_read"),
                 ",",
                 token_count!("cache_write"),
+                ",",
+                several_turns_sql!(),
                 " FROM usage_event e LEFT JOIN step_detail d ON d.event_key=e.event_key",
                 " JOIN cache_step_sequence s ON s.event_key=e.event_key",
                 " WHERE e.session=?1 AND ",
@@ -937,6 +970,7 @@ fn step_parts(row: &Row<'_>, at: usize) -> rusqlite::Result<(Option<i64>, StepRo
             output: count(row, at + 10)?,
             reasoning: count(row, at + 11)?,
             request_body_len: count(row, at + 12)?,
+            several_turns: row.get(at + 13)?,
         },
     ))
 }
@@ -954,7 +988,7 @@ fn step_row(row: &Row<'_>) -> rusqlite::Result<StepRow> {
 /// contradiction was already found when they were recorded.
 fn attempt_row(row: &Row<'_>) -> rusqlite::Result<StepRow> {
     let mut step = step_row(row)?;
-    let source: Option<String> = row.get(13)?;
+    let source: Option<String> = row.get(14)?;
     let units = |count: Option<u64>| count.and_then(|count| i64::try_from(count).ok());
     if let (Some(source), Some(output)) = (source, units(step.output)) {
         step.output = match effective_output(
@@ -1929,6 +1963,7 @@ fn session_summary(
             input: count(row, 3)?,
             cache_read: count(row, 4)?,
             cache_write: count(row, 5)?,
+            several_turns: row.get(6)?,
         };
         let verdict = derive_step(model, reads_cache, &lead, &counts).verdict;
         if matches!(verdict, Verdict::Bust | Verdict::FullBust) {
@@ -2067,6 +2102,7 @@ mod tests {
             input,
             cache_read: read,
             cache_write: write,
+            several_turns: false,
         }
     }
 
@@ -2203,6 +2239,46 @@ mod tests {
         );
     }
 
+    /// The counts of a step of several turns add up what each turn read, so the
+    /// next step is not measured against them, neither its cache nor its prompt.
+    #[test]
+    fn a_step_of_several_turns_is_no_measure_for_the_next_one() {
+        use Verdict::*;
+        let turns = |input, read, write| StepCounts {
+            several_turns: true,
+            ..counts(Some(input), Some(read), Some(write))
+        };
+        let advised = turns(3, 140_030, 11_142);
+        let next = counts(Some(1), Some(76_767), Some(1_500));
+        assert_eq!(after(advised, next), (Stable, None, false));
+        // The same counts from one turn are a loss.
+        let single = StepCounts {
+            several_turns: false,
+            ..advised
+        };
+        assert_eq!(after(single, next), (Bust, r("0.5078"), true));
+        assert_eq!(
+            after(advised, counts(Some(90_000), Some(0), None)),
+            (FullBust, r("0.0000"), false)
+        );
+        // It read nothing itself, so there was no cache to lose.
+        assert_eq!(
+            after(turns(3, 0, 11_142), counts(Some(1), Some(0), None)),
+            (Stable, None, false)
+        );
+        // It is measured itself, but can't have kept more than all of the cache.
+        let warm = counts(Some(0), Some(60_000), Some(3_000));
+        assert_eq!(after(warm, advised), (Stable, r("1.0000"), false));
+        assert_eq!(
+            after(warm, turns(0, 50_400, 0)),
+            (Warning, r("0.8000"), false)
+        );
+        // Only the step right after it is spared.
+        let steps = [warm, advised, next, counts(Some(0), Some(39_134), None)];
+        let verdicts = run(CacheModel::Explicit, true, &steps);
+        assert_eq!(verdicts[3], (Bust, r("0.5000"), true));
+    }
+
     /// A drop is a prompt at least 15,000 tokens smaller than the previous
     /// cache-reporting step's, whatever the step's own verdict.
     #[test]
@@ -2298,6 +2374,7 @@ mod tests {
                 finish: None,
                 context_limit: None,
                 request_body_len: None,
+                several_turns: false,
             };
             let live = unrecorded_step(&conn, "pi", session, announced, &[]).unwrap();
             assert_eq!(live.verdict, Bust, "{session}");
@@ -2935,6 +3012,7 @@ mod tests {
             finish: None,
             context_limit: None,
             request_body_len: None,
+            several_turns: false,
         };
         let live = unrecorded_step(conn, harness, CHAT, announced, &[]).unwrap();
         reads.push(uncursored(vec![live]));
@@ -3854,6 +3932,7 @@ mod tests {
                         finish: None,
                         context_limit: None,
                         request_body_len: None,
+                        several_turns: false,
                     };
                     out.push(json(
                         &unrecorded_step(conn, producer, session, row, &[]).unwrap(),

@@ -52,7 +52,7 @@ of one.
 | `broca_segment_mismatch` | Each row preserves a differing segment and attempt quantity (including whether each side reported it), the role and unit, and the check time. When the attempt sum exceeds the integer range, `over_range` is set and the sum is NULL. | insert only, once per segment, role and unit |
 | `broca_segment_recheck` | Queues already-checked segments whose attempt shares have changed. | derived queue |
 | `broca_segment_current_mismatch` | Lists the segments still differing at their most recent comparison. The original differences remain in `broca_segment_mismatch`. | derived |
-| `step_detail` | Each row records the finish reason or context window a harness reader saw for one event, for cache diagnostics. | insert only, once per event |
+| `step_detail` | Each row records the finish reason or context window a harness reader saw for one event, for cache diagnostics. `message_entries` says how many turns a Claude Code response had, if more than one. | insert only, once per event |
 | `event_requested_mode` | The non-standard mode of a transcript-backed call: the served one for Claude Code, otherwise the requested one. Migration 101 leaves historical calls unchanged. | insert only with a new call |
 | `step_detail_late` | Each row queues detail for a previously recorded event using an increasing ID that is not reused when the queue empties. | insert; delete completed entries in the transaction that appends to the feed and advances `step_feed_state.late_detail_high_water` |
 | `step_message` | Each row records the host's own message id for a newly recorded event, for joining live feed rows within their harness and session. Old events are not backfilled. | insert only, once per event |
@@ -346,7 +346,10 @@ every event it recorded earlier look contradicted. A row is written in the
 transaction that records its event, only when a field is present. An exact
 re-read may add the row an older event lacks; it never changes a row, and
 the table is never part of the redelivery comparison. Claude Code and Oh My Pi
-keep their stop reason in `usage_event.terminal_status`. Schema 27 also adds
+keep their stop reason in `usage_event.terminal_status`. For a Claude Code response
+of several turns, migration 110's `message_entries` holds their number. Such a row
+repeats the stop reason in `finish`, because a row needs that or a context window.
+Schema 27 also adds
 the index `usage_event_session_time` on `(session, occurred_at_ms)` for the
 cache-diagnostics reads. Tests: `step_detail_refuses_update_and_delete`,
 `a_redelivery_adds_missing_step_detail_but_never_changes_it`.
@@ -1585,3 +1588,7 @@ lets `thalamus_payer_call_identity` accept a row after the link while its event 
 not recorded. Recording the event then queues its run and its hour. A row for an
 event that is already recorded stays refused, since nothing would queue them. Test:
 `migration_110_accepts_an_identity_after_the_link_until_its_event_is_recorded`.
+
+The new column `step_detail.message_entries` is empty for every call recorded
+before. A start that reads the transcript again adds the row for a response that
+needs one. Test: `migration_110_leaves_step_details_as_they_were`.

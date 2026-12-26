@@ -35,6 +35,8 @@ const REASONING: usize = 4;
 /// Bit of `StepRecord::present` saying `context_limit` was stored.
 const CONTEXT_LIMIT_BIT: u8 = 1 << 5;
 const REQUEST_BODY_BIT: u8 = 1 << 6;
+/// Bit of `StepRecord::present` saying that the counts add up several turns.
+const SEVERAL_TURNS_BIT: u8 = 1 << 7;
 
 /// One step, compactly: the five token counts, the time and cursor, the
 /// context limit, small ids for provider, model and finish, and the host's
@@ -68,7 +70,12 @@ impl StepRecord {
             input: self.count(INPUT),
             cache_read: self.count(CACHE_READ),
             cache_write: self.count(CACHE_WRITE),
+            several_turns: self.several_turns(),
         }
+    }
+
+    fn several_turns(&self) -> bool {
+        self.present & SEVERAL_TURNS_BIT != 0
     }
 
     fn body_len(&self) -> Option<u64> {
@@ -366,6 +373,7 @@ impl RecentSteps {
             context_limit: (record.present & CONTEXT_LIMIT_BIT != 0)
                 .then_some(record.context_limit),
             request_body_len: record.body_len(),
+            several_turns: record.several_turns(),
         }
     }
 
@@ -406,6 +414,9 @@ fn encode(names: &mut Names, row: &StepRow) -> Option<StepRecord> {
     }
     if row.request_body_len.is_some() {
         present |= REQUEST_BODY_BIT;
+    }
+    if row.several_turns {
+        present |= SEVERAL_TURNS_BIT;
     }
     Some(StepRecord {
         counts,

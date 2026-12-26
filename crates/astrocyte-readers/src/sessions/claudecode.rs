@@ -313,6 +313,9 @@ pub struct ClaudeCodeCall {
     /// got one and was ingested after its file went quiet.
     pub stop_reason: Option<String>,
     pub usage: ClaudeCallUsage,
+    /// How many turns the response's model took: more than one if it went on
+    /// after it had asked for advice. `usage` adds them up. 0 if not stated.
+    pub turns: u16,
     /// The speed Anthropic says it served the call at, `standard` included, or
     /// `None` if no record of the call states one.
     pub speed: Option<String>,
@@ -577,6 +580,7 @@ impl ClaudeParseState {
                         completed_at_ms: record.stop_reason.as_ref().and(record.timestamp_ms),
                         stop_reason: record.stop_reason,
                         usage: record.usage,
+                        turns: record.turns,
                         speed: record.speed,
                         records: 1,
                     },
@@ -709,6 +713,8 @@ fn merge_record(call: &mut ClaudeCodeCall, record: &UsageRecord) -> Result<bool,
     }
     let mut changed = call.usage.merge_later(&record.usage)?;
     merge_speed(&mut call.speed, &record.speed);
+    // Like the speed, no change of its own: another turn adds to the counts.
+    call.turns = call.turns.max(record.turns);
     if call.stop_reason.is_none() && record.stop_reason.is_some() {
         call.completed_at_ms = record.timestamp_ms;
     }
@@ -750,6 +756,8 @@ struct UsageRecord {
     timestamp_ms: Option<i64>,
     stop_reason: Option<String>,
     usage: ClaudeCallUsage,
+    /// See [`ClaudeCodeCall::turns`].
+    turns: u16,
     speed: Option<String>,
     /// The four flat counters (`input_tokens`, `output_tokens`,
     /// `cache_read_input_tokens`, `cache_creation_input_tokens`) are all
@@ -1070,6 +1078,7 @@ fn parse_line(
         timestamp_ms: parse_rfc3339_millis(entry.timestamp.as_deref()),
         stop_reason: message.stop_reason,
         usage: usage_counts,
+        turns: parts.turns,
         speed: usage.speed.clone().filter(|speed| !speed.is_empty()),
         flat_counters_zero: [
             usage.input_tokens,
@@ -1103,6 +1112,7 @@ fn parse_line(
             // Says that the response is complete, and with it this call.
             stop_reason: record.stop_reason.clone(),
             usage,
+            turns: 0,
             speed: None,
             flat_counters_zero: record.flat_counters_zero,
         });

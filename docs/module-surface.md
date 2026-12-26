@@ -1084,8 +1084,8 @@ Each step has these fields:
 - `prompt`, which is input plus cache read plus cache write. It is 0 for a
   request that failed or was cancelled before any count was reported.
 - `retention`, `verdict` and `prompt_dropped`. `retention` is served
-  unrounded and unclamped: a non-negative number that may exceed 1 when a step
-  reads more cache than expected.
+  unrounded: a non-negative number that may exceed 1 when a step reads more cache
+  than expected, except for a response of several turns (see below).
 - `cause`, omitted when there is no stored explanation. This is the feed's
   persisted rewrite cause, looked up by `(harness, step_ref)`, not a guess
   computed from ledger rows. The cause is kept forever, including after its
@@ -1119,6 +1119,12 @@ Context dashboard's:
   which includes the cache write if Codex reports one, as it does for calls paid
   with an API key. When `prompt` is zero, the verdict is `unknown`. Test:
   `implicit_cache_verdicts_count_written_tokens_as_not_read`.
+- A Claude Code response in which the model asked for advice and then went on has
+  several turns, and its counts add them up, the shared prompt once for each. They
+  stay as billed, but they are no measure for the next step: that one is `stable`
+  with no `retention`, and its `prompt_dropped` is false. If it reads nothing
+  although the response read something, it is `full_bust` as usual. The response
+  itself is compared with the step before it, and its `retention` is at most 1.
 - A cache read of zero is `full_bust`. Otherwise, a `retention` of at least
   0.95 is `stable`, at least 0.80 is `warning`, and anything lower is `bust`.
 - `prompt_dropped` is true when `prompt` is at least 15,000 tokens smaller than
@@ -1132,7 +1138,9 @@ from memory. Any other request is answered from the store, including every reque
 before the steps are loaded, with `before_cursor` or for `broca`. Both build the
 reply the same way. Tests: `drained_pi_steps_are_served_alike_from_memory_and_store`,
 `store_steps_are_the_same_whatever_the_window`,
-`prefix_cache_verdicts_cover_every_band_and_edge`.
+`prefix_cache_verdicts_cover_every_band_and_edge`,
+`a_step_of_several_turns_is_no_measure_for_the_next_one`,
+`the_step_after_a_response_of_several_turns_is_no_false_alarm`.
 
 The memory window is distinct from storage retention. Recorded steps are kept
 indefinitely, Model Runner's attempts included.
@@ -1583,6 +1591,9 @@ Synthetic samples are in `crates/astrocyte-module/test-vectors/usage-speed-v1/`.
   (`cause: "round"`) leaves the counters unchanged. A runner's first positive
   cache read in a session can append corrected verdicts for earlier retained
   runner rows.
+  An event doesn't say how many turns its counts add up, so a runner row that
+  follows another runner row can show a `bust` that didn't happen, until the file
+  row replaces the first one.
   `cache_write_5m` and `cache_write_1h` are sent only on runner rows.
   `output` includes `reasoning` unless the event says reasoning is outside it.
 - When the feed's newest row for the identity is a file row, astrocyte drops

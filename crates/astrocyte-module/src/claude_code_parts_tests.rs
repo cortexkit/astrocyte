@@ -5,6 +5,7 @@ use super::*;
 use crate::ops::{dispatch, OP_CACHE_SESSIONS, OP_CACHE_STEPS};
 use crate::refresher::run_iteration_with_claude_code;
 use crate::state::test_state;
+use astrocyte_core::cache_diagnostics as cache;
 use astrocyte_core::ingest::{record_event_in_tx, DeliveryPath, RecordDisposition};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -137,30 +138,25 @@ fn measured(role: &str, unit: &str, source: &str, quantity: u64) -> Value {
         "quantity_units": quantity, "quantity_exponent": 0})
 }
 
-/// What version 0.1.0 stored for [`advised`].
-fn advised_as_before() -> Value {
+/// What version 0.1.0 stored for a response with these counts.
+fn as_before(input: u64, output: u64, read: u64, writes: [u64; 2]) -> Value {
     json!([
-        measured("input", "token", "usage.input_tokens", 3),
-        measured("output", "token", "usage.output_tokens", 900),
-        measured(
-            "cache_read",
-            "token",
-            "usage.cache_read_input_tokens",
-            140_030
-        ),
+        measured("input", "token", "usage.input_tokens", input),
+        measured("output", "token", "usage.output_tokens", output),
+        measured("cache_read", "token", "usage.cache_read_input_tokens", read),
         measured(
             "cache_write",
             "token_cache_5m",
-            "usage.cache_creation.ephemeral_5m_input_tokens",
-            0
+            SHORT_OF_RESPONSE,
+            writes[0]
         ),
-        measured(
-            "cache_write",
-            "token_cache_1h",
-            "usage.cache_creation.ephemeral_1h_input_tokens",
-            11_142
-        ),
+        measured("cache_write", "token_cache_1h", HOUR_OF_RESPONSE, writes[1]),
     ])
+}
+
+/// What version 0.1.0 stored for [`advised`].
+fn advised_as_before() -> Value {
+    as_before(3, 900, 140_030, [0, 11_142])
 }
 
 /// The references of the steps that the cache page and the feed serve, which
@@ -427,4 +423,93 @@ fn a_total_recorded_before_without_a_lifetime_is_the_same_call() {
         cache_writes(&state, "req_1"),
         [json!(["token", "usage.cache_creation_input_tokens", 1_181])]
     );
+}
+
+/// The verdict of each step of the chat, its retention and whether its prompt
+/// dropped. The page from memory, the page from the store and the feed must
+/// agree, and so must the number of lost caches in the list of chats.
+fn verdicts(state: &SharedState) -> Vec<Value> {
+    let steps = served_steps(state);
+    let request = json!({"harness": "claude-code", "session": "chat"});
+    let query = serde_json::from_value::<cache::CacheStepsRequest>(request.clone())
+        .unwrap()
+        .validate()
+        .unwrap();
+    assert!(state.recent_steps_answer(&query).is_some());
+    let stored = state
+        .with_read_op(|conn| {
+            cache::steps_from_store(conn, &query)
+                .map_err(|error| ("internal".into(), format!("{error:?}")))
+        })
+        .unwrap();
+    assert_eq!(json!(steps), json!(stored.steps));
+    let verdict = |row: &Value| {
+        json!([
+            row["step_ref"],
+            row["verdict"],
+            row["retention"],
+            row["prompt_dropped"]
+        ])
+    };
+    let mut fed = crate::step_feed::read(state, request)
+        .unwrap_or_else(|_| panic!("the feed read was refused"))
+        .rows;
+    fed.sort_by_key(|row| row["occurred_at_ms"].as_i64());
+    let verdicts = steps.iter().map(verdict).collect::<Vec<_>>();
+    assert_eq!(fed.iter().map(verdict).collect::<Vec<_>>(), verdicts);
+    let request = json!({"since_ms": START, "harness": "claude-code"});
+    let sessions = dispatch(state, OP_CACHE_SESSIONS, request).unwrap();
+    let lost = steps.iter().filter(|step| {
+        let verdict = step["verdict"].as_str().unwrap();
+        ["bust", "full_bust"].contains(&verdict)
+    });
+    assert_eq!(sessions["sessions"][0]["busts"], lost.count());
+    verdicts
+}
+
+/// The model read the same prefix twice in the second response, so its counts
+/// are no measure for the third. Nothing was lost.
+#[test]
+fn the_step_after_a_response_of_several_turns_is_no_false_alarm() {
+    let after = [
+        json!(["req_1", "cold_start", null, false]),
+        json!(["req_2", "stable", 1.0, false]),
+        json!(["req_3", "stable", null, false]),
+        // A cache that was there and is gone stays a loss.
+        json!(["req_4", "stable", 1.0, false]),
+        json!(["req_5", "full_bust", 0.0, false]),
+    ];
+    let home = TempDir::new().unwrap();
+    write(
+        &home,
+        "chat.jsonl",
+        &[
+            line("chat", "req_1", 0, &usage(5, 10, 60_000, [0, 3_000])),
+            line("chat", "req_2", 1, &advised()),
+            line("chat", "req_3", 2, &usage(1, 40, 76_767, [1_500, 0])),
+            line("chat", "req_4", 3, &advised()),
+            line("chat", "req_5", 4, &usage(80_000, 40, 0, [0, 0])),
+        ],
+    );
+    let state = test_state();
+    state.rebuild_recent_steps();
+    read_again(&state, &home);
+    assert_eq!(verdicts(&state), after);
+
+    // Calls that an earlier version recorded learn it when a start reads the
+    // file again. Until then they are compared as they were.
+    let state = test_state();
+    state.rebuild_recent_steps();
+    record_as_before(&state, "req_1", 0, &as_before(5, 10, 60_000, [0, 3_000]));
+    record_as_before(&state, "req_2", 1, &advised_as_before());
+    record_as_before(&state, "req_3", 2, &as_before(1, 40, 76_767, [1_500, 0]));
+    record_as_before(&state, "req_4", 3, &advised_as_before());
+    record_as_before(&state, "req_5", 4, &as_before(80_000, 40, 0, [0, 0]));
+    let before = verdicts(&state);
+    assert_eq!(
+        (&before[2][1], &before[2][3]),
+        (&json!("bust"), &json!(true))
+    );
+    read_again(&state, &home);
+    assert_eq!(verdicts(&state), after);
 }

@@ -720,6 +720,7 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
     } else {
         field
     };
+    let message_entries = (call.turns > 1).then_some(u32::from(call.turns));
     let measurements = [
         ("input", "token", "input_tokens", usage.input),
         ("output", "token", "output_tokens", usage.output),
@@ -786,7 +787,7 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
         emitted_at_ms: None,
         // Claude Code's stop_reason verbatim; absent for an interrupted call. A
         // call inside a response has none: the reason is the response's own.
-        terminal_status: call.stop_reason.filter(|_| call.part_of.is_none()),
+        terminal_status: call.stop_reason.clone().filter(|_| call.part_of.is_none()),
         attempt_ordinal: None,
         // Absent for a call keyed by its message id: a message id is not a
         // request id. Absent for a call inside a response too: the response has
@@ -807,6 +808,10 @@ fn map_call(call: ClaudeCodeCall) -> Result<EventRecordRequest, String> {
         step_detail: astrocyte_core::ingest::StepDetail {
             message_id: call.message_id.filter(|id| !id.is_empty()),
             served_mode: call.speed,
+            // The number of turns is stored only beside the stop reason, which the
+            // pages take from here or from the event alike.
+            finish: call.stop_reason.filter(|_| message_entries.is_some()),
+            message_entries,
             ..Default::default()
         },
     })

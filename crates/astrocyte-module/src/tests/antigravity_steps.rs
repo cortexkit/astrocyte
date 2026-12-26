@@ -494,6 +494,7 @@ fn live(attempt: &str, at: i64, input: Option<u64>, cached: Option<u64>) -> Runn
             finish: None,
             context_limit: None,
             request_body_len: None,
+            several_turns: false,
         },
         cache_write_5m: None,
         cache_write_1h: None,

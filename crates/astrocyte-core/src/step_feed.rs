@@ -334,6 +334,9 @@ fn served_counts(row: &Value) -> cache::StepCounts {
         input: count("input"),
         cache_read: count("cache_read"),
         cache_write: count("cache_write"),
+        // Feed rows have no member for it. Only rows a runner announced are
+        // judged from the feed, and an announcement doesn't say it either.
+        several_turns: false,
     }
 }
 
@@ -673,6 +676,7 @@ fn refresh_runner_diagnostics(
         finish: None,
         context_limit: None,
         request_body_len: count("request_body_len"),
+        several_turns: false,
     };
     let unrecorded = runner_only_steps(
         conn,
@@ -1265,9 +1269,11 @@ mod tests {
                 conn.execute_batch(migration.statements).unwrap();
             };
             // Today's recorder reads the charge-basis decision of every repeated
-            // call. A later migration adds that table, so stand in for it here.
+            // call and writes how many turns a step had. Later migrations add
+            // that table and that column, so stand in for them here.
             conn.execute_batch(
-                "CREATE TABLE charge_basis_decision(event_key INTEGER PRIMARY KEY, producer_basis TEXT)",
+                "CREATE TABLE charge_basis_decision(event_key INTEGER PRIMARY KEY, producer_basis TEXT);
+                 ALTER TABLE step_detail ADD COLUMN message_entries INTEGER;",
             )
             .unwrap();
             let event = |name| {
@@ -1345,6 +1351,7 @@ mod tests {
                 finish: None,
                 context_limit: None,
                 request_body_len: Some(1000),
+                several_turns: false,
             },
             cache_write_5m: None,
             cache_write_1h: None,
