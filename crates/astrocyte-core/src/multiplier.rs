@@ -694,6 +694,26 @@ pub(crate) fn lookup_missing(lookup: &Result<CatalogLookup, CatalogClientError>)
 /// Every `rate.*` fact the catalog served for one model, decoded to a rate or
 /// to the reason it cannot price.
 pub(crate) fn rates_from_snapshot(snapshot: &CatalogSnapshot) -> ModelResolution {
+    decode_rates(snapshot).unwrap_or_else(|unreadable| ModelResolution::Unpriceable {
+        reason: match unreadable {
+            UnreadableRate::Key(_) => RATE_FACT_UNRECOGNIZED,
+            UnreadableRate::Value(_) => RATE_UNDECODABLE,
+        }
+        .into(),
+    })
+}
+
+/// The rate fact, by its key, that astrocyte cannot read. It says something
+/// about this version of astrocyte, not about the model's price.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UnreadableRate {
+    Key(String),
+    Value(String),
+}
+
+/// [`rates_from_snapshot`], with an unreadable fact kept apart from what the
+/// catalog says about the model.
+pub(crate) fn decode_rates(snapshot: &CatalogSnapshot) -> Result<ModelResolution, UnreadableRate> {
     let keys: BTreeSet<&String> = snapshot
         .facts
         .keys()
@@ -701,18 +721,16 @@ pub(crate) fn rates_from_snapshot(snapshot: &CatalogSnapshot) -> ModelResolution
         .filter(|key| key.starts_with(RATE_FACT_PREFIX))
         .collect();
     if keys.is_empty() {
-        return ModelResolution::Unpriceable {
+        return Ok(ModelResolution::Unpriceable {
             reason: "no_catalog_coverage".into(),
-        };
+        });
     }
     let reasoning_rule = snapshot.has_base_billing_rule("reasoning");
     let cache_write_rule = snapshot.has_base_billing_rule("cache_write");
     let mut rates = ModelRates::default();
     for key in keys {
         let Ok(parsed) = parse_rate_key(key) else {
-            return ModelResolution::Unpriceable {
-                reason: RATE_FACT_UNRECOGNIZED.into(),
-            };
+            return Err(UnreadableRate::Key(key.clone()));
         };
         // Subscription reference value counts only tokens. Unit prices
         // must neither replace token rates nor fail a day.
@@ -724,9 +742,7 @@ pub(crate) fn rates_from_snapshot(snapshot: &CatalogSnapshot) -> ModelResolution
         // value astrocyte cannot read means it cannot read what the catalog
         // says about this model.
         if matches!(&state, RateState::Unpriced { reason } if reason == RATE_UNDECODABLE) {
-            return ModelResolution::Unpriceable {
-                reason: RATE_UNDECODABLE.into(),
-            };
+            return Err(UnreadableRate::Value(key.clone()));
         }
         let role = parsed.role.to_string();
         let selectors = &parsed.selectors;
@@ -787,7 +803,7 @@ pub(crate) fn rates_from_snapshot(snapshot: &CatalogSnapshot) -> ModelResolution
             }
         }
     }
-    ModelResolution::Rates(rates)
+    Ok(ModelResolution::Rates(rates))
 }
 
 fn rate_state(snapshot: &CatalogSnapshot, key: &str) -> RateState {

@@ -2,6 +2,7 @@
 // the same rates as the list value, so a report shows one amount for both.
 
 use crate::catalog_client::CACHE_WRITE_TTLS;
+use crate::multiplier::rates_from_snapshot;
 use crate::valuation::{value_event, EventTokens};
 
 const ASTRA: (&str, &str) = ("openai", "gpt-6.3-astra");
@@ -137,6 +138,76 @@ fn a_prompt_above_the_threshold_is_charged_at_the_tier_and_names_its_key() {
     }
 }
 
+/// A rate that this version cannot read says nothing about the call. Above a
+/// threshold it must fail the read as it does below one, so that the call waits
+/// in the queue instead of getting a final refusal.
+#[test]
+fn an_unreadable_rate_keeps_a_call_above_the_threshold_queued() {
+    const TIER: &str = "rate.input.above_context.272000";
+    let mut per_unit = rate(16_000_000_000);
+    per_unit["per"] = json!(1_000);
+    let fails = |conn: &mut Connection, event_id: &str, served| {
+        let catalog = client(reply_for(ASTRA, served));
+        match reprice_event(conn, event_id, &catalog, 1_000, PricingOrigin::PricingPass) {
+            Err(PricingError::Catalog(error)) => error,
+            other => panic!("the read must fail: {other:?}"),
+        }
+    };
+    let queue = |conn: &Connection, event_id: &str| -> (i64, i64, i64) {
+        conn.query_row(
+            "SELECT pricing_generation,
+                    (SELECT count(*) FROM pricing_pending pending
+                     WHERE pending.event_key=event.event_key),
+                    (SELECT count(*) FROM priced_charge charge
+                     WHERE charge.event_key=event.event_key)
+             FROM usage_event event WHERE event_id=?1",
+            [event_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+    for (index, unreadable) in [
+        json!({"state": "future_variant"}),
+        json!({"state": "unpriced", "reason": "not_established"}),
+        json!({"state": "billed_as", "key": "rate.output"}),
+        per_unit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut conn = conn();
+        let small = astra_call("opencode", ASTRA_THRESHOLD);
+        let small = record_event(&mut conn, &small, 900).unwrap().event_id;
+        let mut served = astra();
+        served.insert("rate.input".into(), unreadable.clone());
+        let expected = fails(&mut conn, &small, served);
+        assert!(matches!(expected, CatalogClientError::InvalidRate { .. }));
+
+        let call = astra_call("opencode", ASTRA_THRESHOLD + 1);
+        let event_id = record_event(&mut conn, &call, 900).unwrap().event_id;
+        // The rate the call needs, and one of a mode it doesn't use.
+        for key in [TIER, "rate.input.mode.fast"] {
+            let mut served = astra();
+            served.insert(key.into(), unreadable.clone());
+            assert_eq!(
+                fails(&mut conn, &event_id, served),
+                expected,
+                "value {index} at {key}"
+            );
+            assert_eq!(queue(&conn, &event_id), (0, 1, 0), "value {index} at {key}");
+        }
+
+        let catalog = client(reply_for(ASTRA, astra()));
+        let pass = PricingOrigin::PricingPass;
+        reprice_event(&mut conn, &event_id, &catalog, 2_000, pass).unwrap();
+        assert_eq!(
+            window_rows(&conn, &event_id)[2],
+            priced_row("input", 32_016_000, TIER)
+        );
+        assert_eq!(queue(&conn, &event_id), (1, 0, 5));
+    }
+}
+
 /// The size of an event that sums up several requests says nothing about one of
 /// them. The list value uses base rates for it and counts the tokens apart; the
 /// ledger records money only where the base rate is certain.
@@ -153,6 +224,16 @@ fn a_summed_event_is_charged_only_when_no_request_can_be_above_the_threshold() {
 
         let above = astra_call(producer, ASTRA_THRESHOLD + 1);
         let event_id = price_tier_call(&mut conn, &above, reply_for(ASTRA, astra()));
+        assert_eq!(window_rows(&conn, &event_id), all_refused_as_tiered(&roles));
+        // No rate could price it, so one that cannot be read changes nothing.
+        let mut unreadable = astra();
+        unreadable.insert(
+            "rate.input.above_context.272000".into(),
+            json!({"state": "future_variant"}),
+        );
+        let mut call = above.clone();
+        call.producer_ref = "with-an-unreadable-rate".into();
+        let event_id = price_tier_call(&mut conn, &call, reply_for(ASTRA, unreadable));
         assert_eq!(window_rows(&conn, &event_id), all_refused_as_tiered(&roles));
         let (numerator, unvalued) = list_value(&above, &reply_for(ASTRA, astra()));
         assert!(numerator > 0 && unvalued.is_empty());

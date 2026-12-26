@@ -25,7 +25,7 @@ use crate::catalog_client::{
 use crate::fact::ChargeBasis;
 use crate::ingest::INCLUSIVE_OUTPUT_SOURCE;
 use crate::money::{round_nano_num, MoneyError, NUMERATOR_SCALE};
-use crate::multiplier::{rates_from_snapshot, ModelResolution};
+use crate::multiplier::{decode_rates, ModelResolution, UnreadableRate};
 use crate::valuation::{is_one_request, RateSelection, EVENT_ONE_REQUEST_SQL};
 
 mod time_window;
@@ -38,6 +38,10 @@ use time_window::{ActiveWindow, WindowAt};
 /// scale `money` uses to round stored amounts.
 const RATE_UNIT_EXPONENT: i32 = 6;
 const TOKEN_RATE_PER: u64 = 1_000_000;
+
+const INVALID_QUANTITY_RULE: &str =
+    "token rates must omit per; unit rates require a positive per and positive quantity rules";
+const BILLING_PLANE_RATE: &str = "billing-plane rate is unsupported on an ordinary catalog read";
 
 // Select the pricing mode from broca_attempt_detail (b) and event_requested_mode (r).
 // An unconfirmed discount cannot be counted on: price it at standard rates.
@@ -1319,6 +1323,38 @@ pub fn reconcile_pending_range_in_tx(
     )
 }
 
+/// The error for a rate fact that astrocyte cannot read, as a call that uses
+/// only that rate gets it. The call stays queued and is priced once the catalog
+/// can be read.
+fn unreadable_rate_error(
+    snapshot: &CatalogSnapshot,
+    unreadable: UnreadableRate,
+) -> CatalogClientError {
+    let entry = |key: &str| {
+        snapshot
+            .facts
+            .get(key)
+            .or_else(|| snapshot.withheld_facts.get(key))
+            .cloned()
+            .unwrap_or_default()
+    };
+    match unreadable {
+        UnreadableRate::Key(fact_key) => CatalogClientError::UnrecognizedRateFact {
+            entry: entry(&fact_key),
+            fact_key,
+        },
+        UnreadableRate::Value(fact_key) => {
+            let entry = entry(&fact_key);
+            let reason = match serde_json::from_value::<RateValue>(entry.clone()) {
+                Err(error) => error.to_string(),
+                Ok(RateValue::Priced { .. }) => INVALID_QUANTITY_RULE.into(),
+                Ok(_) => BILLING_PLANE_RATE.into(),
+            };
+            CatalogClientError::InvalidRate { reason, entry }
+        }
+    }
+}
+
 fn resolve_catalog_snapshot(
     plan: &RepricePlan,
     snapshot: &CatalogSnapshot,
@@ -1379,10 +1415,16 @@ fn resolve_catalog_snapshot(
                     .all_measurements
                     .iter()
                     .all(|measurement| measurement.price_selectors.is_empty());
-            if let (true, ModelResolution::Rates(rates)) =
-                (decidable, rates_from_snapshot(snapshot))
-            {
-                crossed = Some((prompt, rates));
+            if decidable {
+                match decode_rates(snapshot) {
+                    Ok(ModelResolution::Rates(rates)) => crossed = Some((prompt, rates)),
+                    Ok(ModelResolution::Unpriceable { .. }) => {}
+                    // A refusal is final until an operator reprices the call,
+                    // and this fault ends when the catalog can be read again.
+                    Err(unreadable) => {
+                        return Err(unreadable_rate_error(snapshot, unreadable).into())
+                    }
+                }
             }
         }
         // A sum below every threshold leaves no request above one, so the base
@@ -1865,9 +1907,10 @@ fn resolve_measurement(
             || matches!(minimum_quantity, MinimumQuantity::Minimum { quantity: 0 })
         {
             return Err(CatalogClientError::InvalidRate {
-                reason: "token rates must omit per; unit rates require a positive per and positive quantity rules".into(),
+                reason: INVALID_QUANTITY_RULE.into(),
                 entry: entry.clone(),
-            }.into());
+            }
+            .into());
         }
     }
     if let (Some(window), RateValue::Priced { amount, .. }) = (window, &rate) {
@@ -1889,7 +1932,7 @@ fn resolve_measurement(
         // Supported billing rules are resolved before selecting the rate.
         // No other billed-as entry can be interpreted as a charge.
         RateValue::BilledAs { .. } => Err(CatalogClientError::InvalidRate {
-            reason: "billing-plane rate is unsupported on an ordinary catalog read".into(),
+            reason: BILLING_PLANE_RATE.into(),
             entry: entry.clone(),
         }
         .into()),
@@ -2004,8 +2047,7 @@ fn resolve_measurement(
                 }
                 ProtocolUnpricedReason::NotEstablished => {
                     return Err(CatalogClientError::InvalidRate {
-                        reason: "billing-plane rate is unsupported on an ordinary catalog read"
-                            .into(),
+                        reason: BILLING_PLANE_RATE.into(),
                         entry: entry.clone(),
                     }
                     .into());

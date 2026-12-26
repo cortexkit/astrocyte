@@ -889,7 +889,10 @@ that tier is `no_rate`, and `billed_as` rules follow the tier. The charge's
 `rate.input.above_context.272000`. When an event can sum up several requests, its
 size says nothing about one of them: a sum below every threshold is priced at base
 rates, and a sum above one is refused whole with `rate_tiered`. An event with an
-unknown prompt on a tiered model is refused the same way. A call that is also
+unknown prompt on a tiered model is refused the same way. When a call needs a
+tier and the reply holds a rate for the model that astrocyte can't read, also one
+of a mode the call doesn't use, nothing is recorded and the call stays queued, as
+below the threshold when its own rate can't be read. A call that is also
 inside a price window needs a rate that names both the tier and the window;
 without one it is `no_rate`. Calls refused before the ledger chose tiers keep their
 refusal until an operator reprices them with `spend.event.reprice`. Tests:
@@ -897,6 +900,7 @@ refusal until an operator reprices them with `spend.event.reprice`. Tests:
 `a_prompt_above_the_threshold_is_charged_at_the_tier_and_names_its_key`,
 `a_summed_event_is_charged_only_when_no_request_can_be_above_the_threshold`,
 `a_tier_inside_a_price_window_needs_a_rate_for_both`,
+`an_unreadable_rate_keeps_a_call_above_the_threshold_queued`,
 `an_old_tier_refusal_is_superseded_by_a_reprice_exactly_once`.
 A served `rate.cache_write` billed as `rate.input` uses the selected input rate
 for plain writes unless an applicable cache-write variant states its own verdict.
