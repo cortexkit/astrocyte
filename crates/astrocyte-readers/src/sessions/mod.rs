@@ -82,29 +82,6 @@ impl UnifiedMessage {
         cost: f64,
         agent: Option<String>,
     ) -> Self {
-        Self::new_full(
-            client,
-            model_id,
-            provider_id,
-            session_id,
-            timestamp,
-            tokens,
-            cost,
-            agent,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn new_full(
-        client: impl Into<String>,
-        model_id: impl Into<String>,
-        provider_id: impl Into<String>,
-        session_id: impl Into<String>,
-        timestamp: i64,
-        tokens: TokenBreakdown,
-        cost: f64,
-        agent: Option<String>,
-    ) -> Self {
         Self {
             client: client.into(),
             model_id: model_id.into(),
@@ -171,11 +148,7 @@ pub fn normalize_workspace_key(raw: &str) -> Option<String> {
         normalized = normalized.trim_end_matches('/').to_string();
     }
 
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized)
-    }
+    Some(normalized)
 }
 
 fn has_windows_drive_prefix(key: &str) -> bool {
@@ -248,18 +221,6 @@ mod tests {
         assert_eq!(
             normalize_workspace_key("/Users/alice//repo/"),
             Some("/Users/alice/repo".to_string())
-        );
-    }
-
-    #[test]
-    fn test_normalize_workspace_key_preserves_unc_prefix() {
-        assert_eq!(
-            normalize_workspace_key(r"\\server\share\repo\"),
-            Some("//server/share/repo".to_string())
-        );
-        assert_eq!(
-            normalize_workspace_key("//server//share///repo/"),
-            Some("//server/share/repo".to_string())
         );
     }
 

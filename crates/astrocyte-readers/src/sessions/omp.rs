@@ -43,7 +43,7 @@ use super::jsonl_resume::{
 };
 use super::normalize_workspace_key;
 use super::roles::DerivedRole;
-use super::utils::parse_json_line_with_probe;
+use super::utils::{parse_json_line_with_probe, parse_rfc3339_millis};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -321,11 +321,7 @@ fn parse_line(
         provider: message.provider,
         stop_reason: message.stop_reason,
         project_root: state.project_root.clone(),
-        occurred_at_ms: entry
-            .timestamp
-            .as_deref()
-            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
-            .map(|timestamp| timestamp.timestamp_millis()),
+        occurred_at_ms: parse_rfc3339_millis(entry.timestamp.as_deref()),
         usage,
     });
 }

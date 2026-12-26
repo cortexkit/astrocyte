@@ -45,7 +45,7 @@ use super::jsonl_resume::{
     read_appended_lines, JsonlResumePoint, PartLimit, PrefixCheck, ReadOptions,
 };
 use super::roles::DerivedRole;
-use super::utils::{parse_json_line, short_digest};
+use super::utils::{parse_json_line, parse_rfc3339_millis, short_digest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -264,10 +264,7 @@ impl GeminiParseState {
             session_id,
             message_id,
             model: model.clone(),
-            occurred_at_ms: timestamp
-                .as_deref()
-                .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
-                .map(|timestamp| timestamp.timestamp_millis()),
+            occurred_at_ms: parse_rfc3339_millis(timestamp.as_deref()),
             usage,
         });
         self.seen.insert(id, digest);

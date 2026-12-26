@@ -8,18 +8,15 @@
 //! OMP builds write a `title` metadata record before the `session` header in
 //! newly-created session files; see `PRE_SESSION_METADATA_TYPES`.
 //!
-//! tokscale v4.17.0 shares this parser with Pi descendants that reuse the same
-//! record layout. This crate exposes only Pi; its Prime-compatible entry point
-//! exists only in tests so shared-parser coverage does not make Prime supported.
+//! tokscale v4.17.0 shares this parser with other tools that write the same
+//! record layout. This crate reads only Pi's own sessions with it.
 //!
 //! [`PI_FORMAT_PARSER_BASE_VERSION`] stays equal to tokscale's format version so
 //! parser changes remain comparable. Parser caching and daemon ingestion are not
 //! part of this reader crate.
 
 use super::jsonl_resume::PartLimit;
-use super::utils::{
-    for_each_json_line_with_bytes, hash_file_range, parse_json_line, JsonLineBytes,
-};
+use super::utils::{for_each_json_line, hash_file_range, parse_json_line, JsonLine};
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::file_identity::{inode_of, same_identity};
 use crate::provider_identity::inferred_provider_from_model;
@@ -49,127 +46,6 @@ pub struct PiSessionHeader {
     pub rlm_depth: Option<u32>,
 }
 
-impl PiSessionHeader {
-    pub(crate) fn has_invalid_lineage(&self) -> bool {
-        let is_rlm_child = self.rlm_depth.unwrap_or(0) > 0;
-        is_rlm_child
-            && self
-                .parent_session
-                .as_deref()
-                .is_none_or(|parent| parent.trim().is_empty() || has_replacement_character(parent))
-    }
-}
-
-fn damaged_key_may_name(key: &str, expected: &str) -> bool {
-    if !has_replacement_character(key) {
-        return false;
-    }
-
-    let pattern: Vec<char> = key.chars().collect();
-    let expected: Vec<char> = expected.chars().collect();
-    let mut matches = vec![vec![false; expected.len() + 1]; pattern.len() + 1];
-    matches[0][0] = true;
-    for pattern_index in 0..pattern.len() {
-        for expected_index in 0..=expected.len() {
-            if !matches[pattern_index][expected_index] {
-                continue;
-            }
-            if pattern[pattern_index] == char::REPLACEMENT_CHARACTER {
-                // A replacement in the middle may represent either damaged
-                // bytes that replaced key characters or an undecodable byte
-                // inserted between otherwise intact characters. At an edge it
-                // must consume at least one expected character, so complete
-                // known keys with a damaged extension prefix/suffix are not
-                // mistaken for the known key itself.
-                let minimum = if pattern_index > 0 && pattern_index + 1 < pattern.len() {
-                    expected_index
-                } else {
-                    expected_index + 1
-                };
-                for matched in matches[pattern_index + 1].iter_mut().skip(minimum) {
-                    *matched = true;
-                }
-            } else if expected_index < expected.len()
-                && pattern[pattern_index] == expected[expected_index]
-            {
-                matches[pattern_index + 1][expected_index + 1] = true;
-            }
-        }
-    }
-    matches[pattern.len()][expected.len()]
-}
-
-const PRIME_LINEAGE_HEADER_KEYS: &[&str] = &["parentSession", "rlmDepth"];
-
-/// Inspect every top-level JSON key after JSON string decoding and reject a
-/// replacement-bearing spelling that may be a damaged Prime lineage key.
-///
-/// Valid U+FFFD characters are not inherently damage: unrelated extension
-/// keys, including `rlmDepth�`, remain valid. Invalid UTF-8 is tracked
-/// separately because a replacement immediately beside a complete structural
-/// key may have replaced rather than extended that key.
-pub(crate) fn raw_json_has_damaged_lineage_header_key(raw: &[u8]) -> bool {
-    let mut index = 0usize;
-    let mut depth = 0usize;
-    while index < raw.len() {
-        match raw[index] {
-            b'{' | b'[' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-            }
-            b'"' => {
-                let quoted_start = index;
-                index += 1;
-                let mut escaped = false;
-                while index < raw.len() {
-                    let byte = raw[index];
-                    if escaped {
-                        escaped = false;
-                    } else if byte == b'\\' {
-                        escaped = true;
-                    } else if byte == b'"' {
-                        break;
-                    }
-                    index += 1;
-                }
-                if index >= raw.len() {
-                    return false;
-                }
-
-                let quoted = &raw[quoted_start..=index];
-                let key_bytes = &raw[quoted_start + 1..index];
-                let mut after = index + 1;
-                while after < raw.len() && raw[after].is_ascii_whitespace() {
-                    after += 1;
-                }
-                if depth == 1 && raw.get(after) == Some(&b':') {
-                    let key_had_invalid_utf8 = std::str::from_utf8(key_bytes).is_err();
-                    let lossy_quoted = String::from_utf8_lossy(quoted);
-                    if let Ok(decoded) = serde_json::from_str::<String>(&lossy_quoted) {
-                        let without_replacements: String = decoded
-                            .chars()
-                            .filter(|character| *character != char::REPLACEMENT_CHARACTER)
-                            .collect();
-                        if PRIME_LINEAGE_HEADER_KEYS.iter().any(|expected| {
-                            damaged_key_may_name(&decoded, expected)
-                                || (key_had_invalid_utf8 && without_replacements == *expected)
-                        }) {
-                            return true;
-                        }
-                    }
-                }
-                index += 1;
-            }
-            _ => index += 1,
-        }
-    }
-    false
-}
-
 /// Loose type-only probe for a JSONL line, used to identify pre-session
 /// metadata records without requiring their full schema.
 #[derive(Debug, Deserialize)]
@@ -183,17 +59,6 @@ struct PiEntryTypeProbe {
 /// `session` rather than discarding the whole file. Any other unrecognized
 /// type before `session` is still treated as a malformed file.
 pub(crate) const PRE_SESSION_METADATA_TYPES: &[&str] = &["title"];
-
-/// A lossy pre-header line is skippable only when it could not be parsed for
-/// its record type. A replacement-bearing line that parses as a real type is
-/// still treated as a foreign/malformed file, keeping both Prime scans aligned.
-pub(crate) fn has_replacement_character(value: &str) -> bool {
-    value.contains(char::REPLACEMENT_CHARACTER)
-}
-
-pub(crate) fn pre_header_line_is_skippable(trimmed: &str, parsed_type: Option<&str>) -> bool {
-    parsed_type.is_none() && has_replacement_character(trimmed)
-}
 
 /// Pi session entry (subsequent lines of JSONL)
 #[derive(Debug, Deserialize)]
@@ -212,20 +77,12 @@ pub struct PiSessionEntry {
     pub child_usage: Option<PiUsage>,
     #[serde(rename = "aggregateUsage")]
     pub aggregate_usage: Option<PiUsage>,
+    /// Collects every other key, as the upstream decoder does. The flattened map
+    /// also makes serde accept this record only as a JSON object. No production
+    /// code reads the collected values.
     #[serde(flatten)]
+    #[allow(dead_code)]
     extra_fields: BTreeMap<String, serde_json::Value>,
-}
-
-impl PiSessionEntry {
-    fn has_damaged_timestamp(&self) -> bool {
-        self.timestamp
-            .as_deref()
-            .is_some_and(has_replacement_character)
-            || self
-                .extra_fields
-                .keys()
-                .any(|key| damaged_key_may_name(key, "timestamp"))
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,16 +120,17 @@ pub struct PiUsage {
     pub cache_write: Option<u64>,
     pub total_tokens: Option<u64>,
     pub reasoning: Option<u64>,
+    /// See [`PiSessionEntry::extra_fields`].
     #[serde(flatten)]
+    #[allow(dead_code)]
     extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
-// Ingest rejects invalid UTF-8 and does not inspect unknown extension keys,
-// so these structs skip their values. The whole-file `parse_pi_file` retains
-// the upstream decode shape; Prime Agent's copied tests use its `extra_fields`
-// maps to recognize known keys damaged by invalid UTF-8. Converting these
-// structs to `PiSessionEntry` preserves all known fields, including fields
-// ingest ignores: a malformed known field still makes its message unreadable.
+// Ingest does not inspect unknown extension keys, so these structs skip their
+// values. The whole-file `parse_pi_file` retains the upstream decode shape,
+// which collects them. Converting these structs to `PiSessionEntry` preserves
+// all known fields, including fields ingest ignores: a malformed known field
+// still makes its message unreadable.
 //
 // A derived struct without `#[serde(flatten)]` also accepts a JSON array,
 // read positionally. The upstream structs' flattened maps make serde decode
@@ -407,14 +265,7 @@ impl PiUsage {
     fn to_breakdown(&self) -> PiNormalizedUsage {
         let (output, output_reasoning_conflicted) = match (self.output, self.reasoning) {
             (Some(source_output), Some(reasoning)) => match source_output.checked_sub(reasoning) {
-                Some(disjoint_output) => {
-                    assert_eq!(
-                        disjoint_output.checked_add(reasoning),
-                        Some(source_output),
-                        "Pi reasoning normalization must conserve source output"
-                    );
-                    (Some(disjoint_output), false)
-                }
+                Some(disjoint_output) => (Some(disjoint_output), false),
                 None => (None, true),
             },
             (output, None) => (output, false),
@@ -432,23 +283,6 @@ impl PiUsage {
             },
             output_reasoning_conflicted,
         }
-    }
-
-    pub(crate) fn has_damaged_key(&self) -> bool {
-        const TOKEN_COUNTER_KEYS: &[&str] = &[
-            "input",
-            "output",
-            "cacheRead",
-            "cacheWrite",
-            "totalTokens",
-            "reasoning",
-        ];
-
-        self.extra_fields.keys().any(|key| {
-            TOKEN_COUNTER_KEYS
-                .iter()
-                .any(|expected| damaged_key_may_name(key, expected))
-        })
     }
 }
 
@@ -500,121 +334,41 @@ fn pi_subagent_name(session_name: &str) -> Option<String> {
 /// cross-check in astrocyte-module's pi_source, compare against the resumable
 /// drain. Undated records are omitted, because `UnifiedMessage` requires a
 /// timestamp.
+///
+/// Every message carries a key that does not depend on its session. Pi's branch
+/// and fork create a new session file and copy earlier assistant records into
+/// it verbatim, so a key per session would count every copied record once per
+/// file.
 pub fn parse_pi_file(path: &Path) -> Vec<UnifiedMessage> {
-    parse_pi_format_file(path, "pi", "pi")
-}
-
-/// Parse a JSONL session file written in the Pi record format.
-///
-/// `client` is the tokscale client id stamped on every emitted message, and
-/// `fallback_provider` is used only when the message carries no provider and
-/// the model name is not recognizable.
-///
-/// Deduplication is cross-session (`PiParseOptions::standard_deduped`):
-/// Pi branch/fork creates a new session file and copies prior assistant
-/// records into it verbatim (#1306), so a per-session key would count every
-/// copied record once per file. The parser emits a session-independent key —
-/// `message.responseId` preferred, the entry id plus immutable event fields
-/// as fallback — and the Pi lane drops repeats during aggregation.
-pub(crate) fn parse_pi_format_file(
-    path: &Path,
-    client: &str,
-    fallback_provider: &'static str,
-) -> Vec<UnifiedMessage> {
-    let mut observer = NoopPiFormatObserver;
     // ASTROCYTE DIVERGENCE: an undated record is omitted here. This
     // tokscale-shaped API returns `UnifiedMessage`, whose timestamp is
     // required, and any number put there (a file mtime, the epoch) would be
     // an invented time. The ingest path, `parse_pi_file_resumable`, keeps the
     // record and the ledger stores it as an undated event.
-    parse_pi_format_file_inner(
-        path,
-        client,
-        fallback_provider,
-        Some(client),
-        PiParseOptions::standard_deduped(),
-        &mut observer,
-    )
-    .into_iter()
-    .filter(|record| record.occurred_at_ms.is_some())
-    .map(|record| record.message)
-    .collect()
+    parse_pi_records(path)
+        .into_iter()
+        .filter(|record| record.occurred_at_ms.is_some())
+        .map(|record| record.message)
+        .collect()
 }
 
-/// Receives already-decoded Pi records while the shared parser walks a file.
-///
-/// Prime Agent uses this hook to derive its fork/child accounting metadata in
-/// the same pass that emits messages. The emitted message is supplied only for
-/// an assistant record that passed the shared parser's validation.
-pub(crate) trait PiFormatObserver {
-    fn observe_header(&mut self, _header: &PiSessionHeader) {}
-
-    fn observe_entry(&mut self, _entry: &PiSessionEntry, _emitted: Option<&UnifiedMessage>) {}
-}
-
-struct NoopPiFormatObserver;
-
-impl PiFormatObserver for NoopPiFormatObserver {}
-
+/// Which decoder reads a session entry. Both accept the same records.
 #[derive(Clone, Copy)]
-struct PiParseOptions {
-    rlm_session_name_as_agent: bool,
-    lossy_line_reader: bool,
-    retain_extra_fields: bool,
+enum PiEntryDecode {
+    /// The upstream shape, which collects unknown keys.
+    WholeFile,
+    /// The shape that skips the values of unknown keys.
+    Ingest,
 }
 
-impl PiParseOptions {
-    /// Standard byte-strict parsing with cross-session deduplication: the
-    /// Pi/Senpi/Omp lanes, whose clients all fork sessions by copying prior
-    /// assistant records into a new file (#1306).
-    const fn standard_deduped() -> Self {
-        Self {
-            rlm_session_name_as_agent: false,
-            retain_extra_fields: true,
-            lossy_line_reader: false,
-        }
-    }
-}
-
-fn accepts_replacement_field(value: &str, lossy_line_reader: bool) -> bool {
-    !lossy_line_reader || !has_replacement_character(value)
-}
-
-fn damaged_cross_session_dedup_key(namespace: &str, raw_line: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    // Exact source bytes distinguish invalid UTF-8 sequences that lossy decode
-    // maps to the same U+FFFD while keeping copied fork records stable.
-    hasher.update(raw_line);
-    format!("{namespace}:damaged:{:x}", hasher.finalize())
-}
-
-fn damaged_session_placeholder(path: &Path) -> String {
-    let source_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut hasher = Sha256::new();
-    hasher.update(source_path.as_os_str().as_encoded_bytes());
-    format!("unknown:path:{:x}", hasher.finalize())
-}
-
-/// One record, one decision: does this entry become a [`UnifiedMessage`]?
-///
-/// Two walks read the same transcript. [`parse_pi_format_file_inner`] streams it
-/// and builds messages; Prime Agent's accounting walk replays already-parsed
-/// messages positionally against the same records
-/// (`sessions::prime_agent::analyze_prime_agent_accounting`). A record that only
-/// one of them counts shifts every later index in the other, which silently
-/// re-targets Prime's usage reconciliation. Both therefore ask this function
-/// rather than restating the rules, so neither can drift from the other.
+/// The parts of a session entry that make it a counted assistant message.
 struct PiEmittedRecord<'a> {
     message: &'a PiMessage,
     usage: &'a PiUsage,
     recorded_model: &'a str,
 }
 
-fn pi_emitted_record<'a>(
-    entry: &'a PiSessionEntry,
-    options: PiParseOptions,
-    is_rlm_subagent: bool,
-) -> Option<PiEmittedRecord<'a>> {
+fn pi_emitted_record(entry: &PiSessionEntry) -> Option<PiEmittedRecord<'_>> {
     if entry.entry_type != "message" {
         return None;
     }
@@ -624,52 +378,15 @@ fn pi_emitted_record<'a>(
         return None;
     }
 
-    // An RLM child's completion timestamp participates in matching its
-    // usage back to the parent attribution. Recovering a replacement-
-    // damaged value as "missing" would make that match impossible while
-    // still emitting the child, so the parent's aggregate and child would
-    // both be counted. Other Pi messages do not use this timestamp as a
-    // reconciliation join and remain recoverable.
-    if options.lossy_line_reader
-        && is_rlm_subagent
-        && (entry.has_damaged_timestamp()
-            || entry
-                .timestamp
-                .as_deref()
-                .is_some_and(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).is_err()))
-    {
-        return None;
-    }
-
-    let usage = message.usage.as_ref()?;
-    if options.lossy_line_reader && usage.has_damaged_key() {
-        return None;
-    }
-
-    let recorded_model = message.model.as_deref()?;
     Some(PiEmittedRecord {
         message,
-        usage,
-        recorded_model,
+        usage: message.usage.as_ref()?,
+        recorded_model: message.model.as_deref()?,
     })
 }
 
-fn parse_pi_format_file_inner(
-    path: &Path,
-    client: &str,
-    fallback_provider: &'static str,
-    dedup_namespace: Option<&str>,
-    options: PiParseOptions,
-    observer: &mut impl PiFormatObserver,
-) -> Vec<PiUsageRecord> {
-    let context = PiLineContext {
-        path,
-        client,
-        fallback_provider,
-        dedup_namespace,
-        options,
-    };
-
+/// Read a whole session file, undated records included.
+fn parse_pi_records(path: &Path) -> Vec<PiUsageRecord> {
     let mut records: Vec<PiUsageRecord> = Vec::with_capacity(64);
     let mut buffer = Vec::with_capacity(4096);
     let mut state = PiParseState::default();
@@ -677,12 +394,11 @@ fn parse_pi_format_file_inner(
     // record, so the sink stops the scan and nothing is returned.
     let mut malformed_transcript = false;
 
-    for_each_json_line_with_bytes(path, &mut |line| {
+    for_each_json_line(path, &mut |line| {
         let flow = parse_pi_line(
-            &context,
+            PiEntryDecode::WholeFile,
             &mut state,
             &mut buffer,
-            observer,
             &mut records,
             line,
         );
@@ -737,11 +453,7 @@ struct PiOperationEntry {
     usage: Option<MapOnly<IngestPiUsage>>,
 }
 
-fn pi_operation(
-    entry: PiOperationEntry,
-    state: &PiParseState,
-    namespace: &str,
-) -> Option<PiUsageRecord> {
+fn pi_operation(entry: PiOperationEntry, state: &PiParseState) -> Option<PiUsageRecord> {
     let usage = PiUsage::from(entry.usage?);
     let mut identity =
         cortexkit_usage_steps::PiEntry::new(entry.provider.as_deref().unwrap_or("pi"));
@@ -750,7 +462,7 @@ fn pi_operation(
     identity.is_operation = true;
     identity.model = entry.model.as_deref();
     pi_identity_usage(&mut identity, &usage);
-    let dedup_key = pi_step_ref_in_namespace(&identity, namespace)?;
+    let dedup_key = cortexkit_usage_steps::pi_step_ref(&identity)?;
     let normalized = usage.to_breakdown();
     let occurred_at_ms = super::utils::parse_rfc3339_millis(entry.timestamp.as_deref());
     let mut message = UnifiedMessage::new_with_agent(
@@ -788,33 +500,10 @@ fn pi_identity_usage(identity: &mut cortexkit_usage_steps::PiEntry<'_>, usage: &
     identity.reasoning = usage.reasoning;
 }
 
-fn pi_step_ref_in_namespace(
-    identity: &cortexkit_usage_steps::PiEntry<'_>,
-    namespace: &str,
-) -> Option<String> {
-    let key = cortexkit_usage_steps::pi_step_ref(identity)?;
-    if namespace == "pi" {
-        Some(key)
-    } else {
-        // Pi-format descendants keep their existing producer namespace.
-        Some(key.replacen("pi:", &format!("{namespace}:"), 1))
-    }
-}
-
-// ASTROCYTE DIVERGENCE: upstream keeps the per-line body inline in
-// `parse_pi_format_file_inner`. It is lifted into `parse_pi_line`, with the
-// context it reads and the state it carries between lines made explicit, so
-// the resumable reader below can stop at a byte offset and later continue
-// from exactly the parser state that offset had.
-
-/// Inputs that stay fixed for every line of one parse.
-struct PiLineContext<'a> {
-    path: &'a Path,
-    client: &'a str,
-    fallback_provider: &'static str,
-    dedup_namespace: Option<&'a str>,
-    options: PiParseOptions,
-}
+// ASTROCYTE DIVERGENCE: upstream keeps the per-line body inline in its
+// whole-file loop. It is lifted into `parse_pi_line`, with the state it carries
+// between lines made explicit, so the resumable reader below can stop at a byte
+// offset and later continue from exactly the parser state that offset had.
 
 /// What earlier lines of a transcript tell the parser about later ones: the
 /// session header and the most recent `session_info` name.
@@ -824,7 +513,6 @@ struct PiParseState {
     workspace_key: Option<String>,
     workspace_label: Option<String>,
     agent: Option<String>,
-    is_rlm_subagent: bool,
     #[cfg(test)]
     materialized_extension_bytes: usize,
 }
@@ -835,33 +523,24 @@ struct PiParseState {
 /// `Continue(Some(reason))` reports an unreadable or rejected record without
 /// stopping the scan. An intentionally ignored record has no skip reason.
 fn parse_pi_line(
-    context: &PiLineContext<'_>,
+    decode: PiEntryDecode,
     state: &mut PiParseState,
     buffer: &mut Vec<u8>,
-    observer: &mut impl PiFormatObserver,
     messages: &mut Vec<PiUsageRecord>,
-    line: JsonLineBytes<'_>,
+    line: JsonLine<'_>,
 ) -> ControlFlow<(), Option<&'static str>> {
     const UNREADABLE: ControlFlow<(), Option<&str>> =
         ControlFlow::Continue(Some("Pi record could not be decoded"));
-    let options = context.options;
-    // Pi, Senpi and Kimchi keep the byte-strict record skipping of
-    // `BufRead::lines()`: a record whose bytes are not valid UTF-8 is
-    // dropped rather than read through its replacement characters.
-    // Reading it lossily would make them emit messages they do not emit
-    // today, which is the opt-in `PiParseOptions::standard` defers.
-    if !options.lossy_line_reader && !line.valid_utf8 {
+    // A record whose bytes are not valid UTF-8 is skipped rather than read
+    // through its replacement characters, as upstream does for Pi.
+    if !line.valid_utf8 {
         return UNREADABLE;
     }
     let trimmed = line.trimmed;
 
     if state.session_id.is_none() {
-        let entry_type = match parse_json_line::<PiEntryTypeProbe>(trimmed, buffer) {
-            Some(probe) => probe.entry_type,
-            None if options.lossy_line_reader && pre_header_line_is_skippable(trimmed, None) => {
-                return UNREADABLE;
-            }
-            None => return ControlFlow::Break(()),
+        let Some(PiEntryTypeProbe { entry_type }) = parse_json_line(trimmed, buffer) else {
+            return ControlFlow::Break(());
         };
 
         if entry_type != "session" {
@@ -874,37 +553,20 @@ fn parse_pi_line(
         let Some(header) = parse_json_line::<PiSessionHeader>(trimmed, buffer) else {
             return ControlFlow::Break(());
         };
-        if options.lossy_line_reader
-            && (header.has_invalid_lineage() || raw_json_has_damaged_lineage_header_key(line.bytes))
-        {
-            return ControlFlow::Break(());
-        }
-
-        observer.observe_header(&header);
-        let clean_cwd = header
-            .cwd
-            .as_deref()
-            .filter(|cwd| accepts_replacement_field(cwd, options.lossy_line_reader));
-        state.session_id = Some(
-            if !accepts_replacement_field(&header.id, options.lossy_line_reader) {
-                damaged_session_placeholder(context.path)
-            } else {
-                header.id.clone()
-            },
-        );
-        state.workspace_key = clean_cwd.and_then(normalize_workspace_key);
+        state.session_id = Some(header.id);
+        state.workspace_key = header.cwd.as_deref().and_then(normalize_workspace_key);
         state.workspace_label = state
             .workspace_key
             .as_deref()
             .and_then(workspace_label_from_key);
-        state.is_rlm_subagent = header.rlm_depth.unwrap_or(0) > 0;
         return ControlFlow::Continue(None);
     }
 
-    let entry = if options.retain_extra_fields {
-        parse_json_line::<PiSessionEntry>(trimmed, buffer)
-    } else {
-        parse_json_line::<MapOnly<IngestPiEntry>>(trimmed, buffer).map(Into::into)
+    let entry = match decode {
+        PiEntryDecode::WholeFile => parse_json_line::<PiSessionEntry>(trimmed, buffer),
+        PiEntryDecode::Ingest => {
+            parse_json_line::<MapOnly<IngestPiEntry>>(trimmed, buffer).map(Into::into)
+        }
     };
     let Some(entry) = entry else {
         // ASTROCYTE DIVERGENCE: upstream drops an unreadable line without a
@@ -916,15 +578,12 @@ fn parse_pi_line(
         };
     };
 
-    // Only native Pi operations are covered here. Other clients sharing this
-    // format continue to account for assistant messages only. Decode operation
-    // fields separately so assistant records still need only one JSON pass.
-    if context.client == "pi"
-        && matches!(
-            entry.entry_type.as_str(),
-            "compaction" | "branch_summary" | "usage"
-        )
-    {
+    // Decode operation fields separately so assistant records still need only
+    // one JSON pass.
+    if matches!(
+        entry.entry_type.as_str(),
+        "compaction" | "branch_summary" | "usage"
+    ) {
         match parse_json_line::<MapOnly<PiOperationEntry>>(trimmed, buffer) {
             Some(MapOnly(operation)) => {
                 // Pi's guide has extensions write a `usage` entry for a run that
@@ -932,9 +591,7 @@ fn parse_pi_line(
                 // these entries only kind `cache_warm` counts: Pi's own requests
                 // that keep a provider's cache from expiring.
                 if entry.entry_type != "usage" || operation.kind.as_deref() == Some("cache_warm") {
-                    if let Some(record) =
-                        pi_operation(operation, state, context.dedup_namespace.unwrap_or("pi"))
-                    {
+                    if let Some(record) = pi_operation(operation, state) {
                         messages.push(record);
                     }
                 }
@@ -962,35 +619,17 @@ fn parse_pi_line(
     }
 
     if entry.entry_type == "session_info" {
-        state.agent = if options.rlm_session_name_as_agent && state.is_rlm_subagent {
-            entry
-                .name
-                .as_ref()
-                .filter(|name| {
-                    !name.trim().is_empty()
-                        && accepts_replacement_field(name, options.lossy_line_reader)
-                })
-                .cloned()
-        } else {
-            entry
-                .name
-                .as_deref()
-                .filter(|name| accepts_replacement_field(name, options.lossy_line_reader))
-                .and_then(pi_subagent_name)
-        };
-        observer.observe_entry(&entry, None);
+        state.agent = entry.name.as_deref().and_then(pi_subagent_name);
         return ControlFlow::Continue(None);
     }
 
     let Some(PiEmittedRecord {
         message,
         usage,
-        recorded_model,
-    }) = pi_emitted_record(&entry, options, state.is_rlm_subagent)
+        recorded_model: model,
+    }) = pi_emitted_record(&entry)
     else {
-        observer.observe_entry(&entry, None);
-        let missing_model = context.client == "pi"
-            && entry.entry_type == "message"
+        let missing_model = entry.entry_type == "message"
             && entry.message.as_ref().is_some_and(|message| {
                 message.role.as_deref() == Some("assistant")
                     && message
@@ -1016,26 +655,15 @@ fn parse_pi_line(
         );
     };
 
-    let model = if !accepts_replacement_field(recorded_model, options.lossy_line_reader) {
-        "unknown"
-    } else {
-        recorded_model
-    };
-
     // A missing/blank provider field is recoverable: infer it from the
     // model name (e.g. a Pi "gpt-5" message with no provider maps to
     // "openai"), falling back to "pi" only when inference can't
     // identify the model, rather than dropping a message that carries
     // valid tokens.
     let provider = match message.provider.as_deref() {
-        Some(provider)
-            if !provider.is_empty()
-                && accepts_replacement_field(provider, options.lossy_line_reader) =>
-        {
-            provider.to_string()
-        }
+        Some(provider) if !provider.is_empty() => provider.to_string(),
         _ => inferred_provider_from_model(model)
-            .unwrap_or(context.fallback_provider)
+            .unwrap_or("pi")
             .to_string(),
     };
 
@@ -1043,11 +671,7 @@ fn parse_pi_line(
     // `message.timestamp` is not deserialized, so when both are present the
     // entry's wins and when only the message's is present the record is
     // undated.
-    let recorded_timestamp = entry
-        .timestamp
-        .as_deref()
-        .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
-        .map(|timestamp| timestamp.timestamp_millis());
+    let recorded_timestamp = super::utils::parse_rfc3339_millis(entry.timestamp.as_deref());
     // ASTROCYTE DIVERGENCE: upstream substitutes the file's mtime for an
     // absent or unparseable timestamp. mtime is when the file was last
     // written, not when the call happened, and it moves on every append, so a
@@ -1059,7 +683,7 @@ fn parse_pi_line(
 
     let normalized_usage = usage.to_breakdown();
     let mut unified = UnifiedMessage::new_with_agent(
-        context.client,
+        "pi",
         model,
         provider.as_str(),
         state
@@ -1072,42 +696,18 @@ fn parse_pi_line(
         state.agent.clone(),
     );
     unified.output_reasoning_conflicted = normalized_usage.output_reasoning_conflicted;
-    if let Some(namespace) = context.dedup_namespace {
-        let mut identity = cortexkit_usage_steps::PiEntry::new(&provider);
-        identity.id = entry
-            .id
-            .as_deref()
-            .filter(|id| accepts_replacement_field(id, options.lossy_line_reader));
-        identity.timestamp = entry.timestamp.as_deref();
-        identity.is_assistant_message = true;
-        identity.response_id = message
-            .response_id
-            .as_deref()
-            .filter(|id| accepts_replacement_field(id, options.lossy_line_reader));
-        identity.model = Some(model);
-        pi_identity_usage(&mut identity, usage);
-        unified.dedup_key = pi_step_ref_in_namespace(&identity, namespace);
-        if unified.dedup_key.is_none() && options.lossy_line_reader {
-            let has_damaged_id = entry
-                .id
-                .as_deref()
-                .is_some_and(|id| !accepts_replacement_field(id, options.lossy_line_reader))
-                || message
-                    .response_id
-                    .as_deref()
-                    .is_some_and(|id| !accepts_replacement_field(id, options.lossy_line_reader));
-            if has_damaged_id {
-                unified.dedup_key = Some(damaged_cross_session_dedup_key(namespace, line.bytes));
-            }
-        }
-    }
+    let mut identity = cortexkit_usage_steps::PiEntry::new(&provider);
+    identity.id = entry.id.as_deref();
+    identity.timestamp = entry.timestamp.as_deref();
+    identity.is_assistant_message = true;
+    identity.response_id = message.response_id.as_deref();
+    identity.model = Some(model);
+    pi_identity_usage(&mut identity, usage);
+    unified.dedup_key = cortexkit_usage_steps::pi_step_ref(&identity);
     unified.set_workspace(state.workspace_key.clone(), state.workspace_label.clone());
-    observer.observe_entry(&entry, Some(&unified));
     messages.push(PiUsageRecord {
         source_offset: 0,
-        message_id: entry.id.clone().filter(|id| {
-            !id.is_empty() && accepts_replacement_field(id, options.lossy_line_reader)
-        }),
+        message_id: entry.id.clone().filter(|id| !id.is_empty()),
         message: unified,
         occurred_at_ms: recorded_timestamp,
         operation: None,
@@ -1395,17 +995,6 @@ pub fn parse_pi_file_part(
         }
     };
 
-    let context = PiLineContext {
-        path,
-        client: "pi",
-        fallback_provider: "pi",
-        dedup_namespace: Some("pi"),
-        options: PiParseOptions {
-            retain_extra_fields: false,
-            ..PiParseOptions::standard_deduped()
-        },
-    };
-    let mut observer = NoopPiFormatObserver;
     let mut messages = Vec::new();
     let mut buffer = Vec::with_capacity(4096);
     let mut reader = BufReader::new(file);
@@ -1459,13 +1048,11 @@ pub fn parse_pi_file_part(
                 let previous_len = messages.len();
                 let mut scratch = state.clone();
                 let _ = parse_pi_line(
-                    &context,
+                    PiEntryDecode::Ingest,
                     &mut scratch,
                     &mut buffer,
-                    &mut observer,
                     &mut messages,
-                    JsonLineBytes {
-                        bytes: payload,
+                    JsonLine {
                         trimmed,
                         valid_utf8: matches!(text, std::borrow::Cow::Borrowed(_)),
                     },
@@ -1480,13 +1067,11 @@ pub fn parse_pi_file_part(
         if !trimmed.is_empty() {
             let previous_len = messages.len();
             let flow = parse_pi_line(
-                &context,
+                PiEntryDecode::Ingest,
                 &mut state,
                 &mut buffer,
-                &mut observer,
                 &mut messages,
-                JsonLineBytes {
-                    bytes: payload,
+                JsonLine {
                     trimmed,
                     valid_utf8: matches!(text, std::borrow::Cow::Borrowed(_)),
                 },
@@ -1899,6 +1484,24 @@ mod tests {
         let messages = parse_pi_file(file.path());
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].tokens.total(), 28);
+
+        let resumable = parse_pi_file_resumable(file.path(), None, PiPrefixCheck::Full);
+        assert_eq!(
+            resumable
+                .messages
+                .iter()
+                .map(|record| record.message.clone())
+                .collect::<Vec<_>>(),
+            messages
+        );
+        let invalid_line_offset = "{\"type\":\"session\",\"id\":\"root\"}\n".len() as u64;
+        assert_eq!(
+            resumable.set_aside,
+            [(
+                invalid_line_offset,
+                "Pi record could not be decoded".to_string()
+            )]
+        );
     }
 
     #[test]

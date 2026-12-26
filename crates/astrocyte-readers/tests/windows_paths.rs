@@ -55,7 +55,12 @@ fn unc_and_drive_letter_spellings_normalize_as_recorded() {
         (r"\\server\share", "//server/share"),
         (r"\\server\share\", "//server/share"),
         (r"\\server/share\repo", "//server/share/repo"),
+        (r"\\server\share\repo\", "//server/share/repo"),
         ("//server//share//repo//", "//server/share/repo"),
+        ("//server//share///repo/", "//server/share/repo"),
+        ("/", "/"),
+        ("///", "//"),
+        (r"\\", "//"),
         (r"C:\", "C:/"),
         (r"c:\", "c:/"),
         (r"C:\Repo\", "C:/Repo"),
@@ -64,6 +69,7 @@ fn unc_and_drive_letter_spellings_normalize_as_recorded() {
     ] {
         assert_eq!(normalize_workspace_key(raw).as_deref(), Some(key), "{raw}");
     }
+    assert_eq!(normalize_workspace_key(" "), None);
     assert_ne!(
         normalize_workspace_key(r"C:\Repo"),
         normalize_workspace_key(r"c:\Repo")

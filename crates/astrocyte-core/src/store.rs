@@ -228,18 +228,6 @@ pub fn migrate_store(store: &SqliteStore) -> Result<MigrationOutcome, StoreError
         tracing::info!(target: "astrocyte", moved, "re-anchored vault subscription intervals on credentials");
     }
     let mut outcome = store.migrate("astrocyte", MIGRATIONS)?;
-    if outcome.applied > 0 && outcome.recorded == 94 {
-        let closed: i64 = store.with_conn(|conn| {
-            let closed = conn.query_row(
-                "SELECT closed FROM temp.vault_subscription_repair_count",
-                [],
-                |row| row.get(0),
-            )?;
-            conn.execute_batch("DROP TABLE temp.vault_subscription_repair_count")?;
-            Ok(closed)
-        })?;
-        tracing::info!(target: "astrocyte", closed, "closed duplicate vault subscription intervals shadowed by hand plans");
-    }
     outcome.applied += applied + reanchored.applied;
     Ok(outcome)
 }

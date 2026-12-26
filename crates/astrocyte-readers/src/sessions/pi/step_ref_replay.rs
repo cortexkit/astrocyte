@@ -22,7 +22,7 @@ fn legacy_step_ref(line: &str) -> Option<String> {
         message,
         usage,
         recorded_model: model,
-    } = pi_emitted_record(&entry, PiParseOptions::standard_deduped(), false)?;
+    } = pi_emitted_record(&entry)?;
     let provider = message
         .provider
         .as_deref()
@@ -86,15 +86,7 @@ fn replay_file(
     produced: &mut HashSet<String>,
     counts: &mut ReplayCounts,
 ) {
-    let context = PiLineContext {
-        path,
-        client: "pi",
-        fallback_provider: "pi",
-        dedup_namespace: Some("pi"),
-        options: PiParseOptions::standard_deduped(),
-    };
     let mut state = PiParseState::default();
-    let mut observer = NoopPiFormatObserver;
     let mut buffer = Vec::new();
     let mut bytes = Vec::new();
     let mut reader = BufReader::new(std::fs::File::open(path).unwrap());
@@ -130,13 +122,11 @@ fn replay_file(
         };
         messages.clear();
         let flow = parse_pi_line(
-            &context,
+            PiEntryDecode::WholeFile,
             &mut state,
             &mut buffer,
-            &mut observer,
             &mut messages,
-            JsonLineBytes {
-                bytes,
+            JsonLine {
                 trimmed,
                 valid_utf8: std::str::from_utf8(bytes).is_ok(),
             },
@@ -239,14 +229,7 @@ fn shared_pi_keys_keep_raw_usage_and_provider_resolution() {
     let mut file = tempfile::NamedTempFile::with_suffix(".jsonl").unwrap();
     file.write_all(source.as_bytes()).unwrap();
     file.flush().unwrap();
-    let records = parse_pi_format_file_inner(
-        file.path(),
-        "pi",
-        "pi",
-        Some("pi"),
-        PiParseOptions::standard_deduped(),
-        &mut NoopPiFormatObserver,
-    );
+    let records = parse_pi_records(file.path());
     let keys: Vec<_> = records
         .iter()
         .map(|record| record.message.dedup_key.as_deref())

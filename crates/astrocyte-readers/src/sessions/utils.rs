@@ -66,16 +66,15 @@ fn read_line_payload<R: BufRead>(
 }
 
 /// One JSONL line borrowed out of the driver's reusable buffer.
-pub(crate) struct JsonLineBytes<'a> {
-    pub(crate) bytes: &'a [u8],
+pub(crate) struct JsonLine<'a> {
     pub(crate) trimmed: &'a str,
     pub(crate) valid_utf8: bool,
 }
 
-/// Read line-delimited JSON, retaining exact bytes and UTF-8 validity.
-pub(crate) fn for_each_json_line_with_bytes(
+/// Read line-delimited JSON, saying of each line whether its bytes are UTF-8.
+pub(crate) fn for_each_json_line(
     path: &Path,
-    sink: &mut dyn FnMut(JsonLineBytes<'_>) -> ControlFlow<()>,
+    sink: &mut dyn FnMut(JsonLine<'_>) -> ControlFlow<()>,
 ) {
     let Ok(file) = std::fs::File::open(path) else {
         return;
@@ -86,14 +85,12 @@ pub(crate) fn for_each_json_line_with_bytes(
     let mut at_start = true;
 
     while let Some(start) = read_line_payload(&mut reader, &mut buf, &mut at_start) {
-        let bytes = &buf[start..];
-        let text = String::from_utf8_lossy(bytes);
+        let text = String::from_utf8_lossy(&buf[start..]);
         let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let line = JsonLineBytes {
-            bytes,
+        let line = JsonLine {
             trimmed,
             valid_utf8: matches!(text, Cow::Borrowed(_)),
         };
@@ -193,7 +190,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn for_each_json_line_with_bytes_preserves_distinct_invalid_sequences() {
+    fn for_each_json_line_trims_lines_and_marks_invalid_utf8() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("transcript.jsonl");
         std::fs::write(
@@ -203,34 +200,29 @@ mod tests {
         .unwrap();
 
         let mut lines = Vec::new();
-        for_each_json_line_with_bytes(&path, &mut |line| {
-            lines.push((
-                line.bytes.to_vec(),
-                line.trimmed.to_string(),
-                line.valid_utf8,
-            ));
+        for_each_json_line(&path, &mut |line| {
+            lines.push((line.trimmed.to_string(), line.valid_utf8));
             ControlFlow::Continue(())
         });
 
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].0, b" {\"clean\":1} ");
-        assert_eq!(lines[0].1, r#"{"clean":1}"#);
-        assert!(lines[0].2);
-        assert_eq!(lines[1].1, lines[2].1);
-        assert_eq!(lines[1].0, b"a\xff");
-        assert_eq!(lines[2].0, b"a\xfe");
-        assert!(!lines[1].2);
-        assert!(!lines[2].2);
+        assert_eq!(
+            lines,
+            [
+                (r#"{"clean":1}"#.to_string(), true),
+                ("a\u{fffd}".to_string(), false),
+                ("a\u{fffd}".to_string(), false),
+            ]
+        );
     }
 
     #[test]
-    fn for_each_json_line_with_bytes_stops_on_break() {
+    fn for_each_json_line_stops_on_break() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("transcript.jsonl");
         std::fs::write(&path, b"first\nsecond\nthird\n").unwrap();
 
         let mut seen = Vec::new();
-        for_each_json_line_with_bytes(&path, &mut |line| {
+        for_each_json_line(&path, &mut |line| {
             seen.push(line.trimmed.to_string());
             if line.trimmed == "second" {
                 return ControlFlow::Break(());
