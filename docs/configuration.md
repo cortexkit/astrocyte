@@ -76,8 +76,11 @@ fleet layer use the defaults shown below.
 "harness_ingest": { "enabled": true, "exclude": [] }
 ```
 
-Which sources the refresher drains. `enabled: false` turns every source off.
-Otherwise each source key in `exclude` is skipped. Valid keys are the
+Which sources the refresher drains. `enabled: false` turns off the histories that
+AI apps keep themselves: `claude-code`, `codex`, `opencode`, `pi`, `gemini`,
+`goose`, `omp` and `kimi`. CortexKit's own calls are still read, because spending
+limits count nothing without them. Otherwise each source key in `exclude` is
+skipped, and calls of a skipped source don't count toward limits. Valid keys are the
 `INGEST_SOURCES` list: `claude-code`, `claude-code-thalamus`, `codex`,
 `opencode`, `opencode-thalamus`, `pi`, `pi-thalamus`, `thalamus-payer`,
 `gemini`, `goose`, `omp`, `kimi`, `broca`, `colliculus`. A skipped source
@@ -164,7 +167,7 @@ when the local value is an empty map or list. A unit is one period for an
 overall or default Fonso amount, the entire `alfonso`, `project`, `sign_in`
 or `media` map or list, the time zone, or either limit policy individually.
 The declared settings schema is pinned in
-`crates/astrocyte-module/test-vectors/settings-declaration-v6/`.
+`crates/astrocyte-module/test-vectors/settings-declaration-v7/`.
 
 ## Served quota coverage and pricing
 

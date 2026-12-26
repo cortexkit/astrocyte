@@ -52,7 +52,7 @@ fn document(fleet_marks: bool) -> Value {
                     "enabled": {
                         "type": "boolean",
                         "title": "Read local app usage",
-                        "description": "Read usage from local AI apps to show spending from those apps in your spending history.",
+                        "description": "Read usage from local AI apps to show spending from those apps in your spending history. Calls that CortexKit makes are always read, because spending limits need them.",
                         "default": true,
                         "x-ck-apply": "live",
                         "x-ck-layers": ["user"]
@@ -60,7 +60,7 @@ fn document(fleet_marks: bool) -> Value {
                     "exclude": {
                         "type": "array",
                         "title": "Skip usage sources",
-                        "description": "Stop reading selected sources and remove their health rows. Usage already recorded stays in your spending history.",
+                        "description": "Stop reading selected sources. Usage already recorded stays in your spending history. Calls of a skipped source no longer count toward spending limits.",
                         "default": [],
                         "uniqueItems": true,
                         "x-ck-apply": "live",

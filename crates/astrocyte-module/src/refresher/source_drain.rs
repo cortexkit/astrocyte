@@ -1041,10 +1041,10 @@ mod harness_ingest_tests {
         assert!(runtime_keys(&state).contains(&"pi".to_string()));
     }
 
-    /// With ingestion off no producer drains -- no reader opens its store,
-    /// BROCA's included -- and every producer's runtime row is removed.
+    /// With ingestion off no app's store is opened, and the apps' runtime rows are
+    /// removed.
     #[test]
-    fn ingestion_off_drains_no_producer_and_removes_every_runtime_row() {
+    fn ingestion_off_drains_no_app_and_removes_their_runtime_rows() {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(test_state());
         let readers = readers_that_fail_if_read(&directory);
@@ -1072,8 +1072,9 @@ mod harness_ingest_tests {
 
         publish(&state, r#"{"enabled":false,"exclude":[]}"#);
         tick(&state, &readers, &producers);
-        assert_eq!(broca.pulls.load(Ordering::SeqCst), 1);
-        assert!(runtime_keys(&state).is_empty());
+        // Limits need Model Runner's calls, so the switch for the apps leaves them.
+        assert_eq!(broca.pulls.load(Ordering::SeqCst), 2);
+        assert_eq!(runtime_keys(&state), ["broca"]);
         for key in every_key {
             assert_eq!(state.producer_degraded_reason(&key), None, "{key}");
         }

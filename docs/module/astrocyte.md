@@ -84,7 +84,7 @@ Change them on the Budgets page and under **Settings → Spending Tracker** in t
 
 ### `/harness_ingest`
 
-**Local app usage.** `enabled` (default: `true`) turns reading the AI apps on or off, and `exclude` names single sources to skip, such as `goose`. What was recorded stays.
+**Local app usage.** `enabled` (default: `true`) turns reading the AI apps on or off, and `exclude` names single sources to skip, such as `goose`. What was recorded stays. CortexKit's own calls are read in any case, because your limits need them. Only a source that you name in `exclude` is left out completely, and then its calls don't count toward limits either.
 
 ### `/spend_limits`
 

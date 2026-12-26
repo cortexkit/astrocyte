@@ -24,6 +24,16 @@ fn restore_local_wording(value: &mut Value) {
     }
 }
 
+fn restore_ingest_wording(value: &mut Value) {
+    let ingest = &mut value["properties"]["harness_ingest"]["properties"];
+    ingest["enabled"]["description"] = json!(
+        "Read usage from local AI apps to show spending from those apps in your spending history."
+    );
+    ingest["exclude"]["description"] = json!(
+        "Stop reading selected sources and remove their health rows. Usage already recorded stays in your spending history."
+    );
+}
+
 fn restore_partner_wording(value: &mut Value) {
     let limits = &mut value["properties"]["spend_limits"]["properties"];
     limits["alfonso"]["title"] = json!("Alfonso overrides");
@@ -46,7 +56,9 @@ fn settings_declaration_vectors_match_served_schema() {
     );
     let mut marked = declaration.schema;
     assert!(marked["properties"].get("charge_basis").is_none());
-    let mut v5 = marked.clone();
+    let mut v6 = marked.clone();
+    restore_ingest_wording(&mut v6);
+    let mut v5 = v6.clone();
     // Older samples still declared the retired setting. Take that property
     // from the published schema instead of keeping a second builder for it.
     let published_v5: Value = serde_json::from_slice(include_bytes!(
@@ -95,9 +107,10 @@ fn settings_declaration_vectors_match_served_schema() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
     check_vectors(&root.join("settings-declaration-v4"), None, &mut previous);
     check_vectors(&root.join("settings-declaration-v5"), None, &mut v5);
+    check_vectors(&root.join("settings-declaration-v6"), None, &mut v6);
     let export = std::env::var_os("ASTROCYTE_WRITE_SETTINGS_VECTORS").map(PathBuf::from);
     check_vectors(
-        &root.join("settings-declaration-v6"),
+        &root.join("settings-declaration-v7"),
         export.as_deref(),
         &mut marked,
     );

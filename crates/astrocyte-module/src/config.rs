@@ -82,10 +82,23 @@ pub(crate) const INGEST_SOURCES: [&str; 14] = [
     "colliculus",
 ];
 
-/// Which producers the refresher drains. `enabled: false` turns every one
-/// off; otherwise each producer named in `exclude` is skipped. A skipped
-/// producer is not read at all, and its runtime row is removed so it never
-/// reads as stale.
+/// The histories that AI apps keep themselves, also when CortexKit isn't used.
+const APP_SOURCES: [&str; 8] = [
+    "claude-code",
+    "codex",
+    "opencode",
+    "pi",
+    "gemini",
+    "goose",
+    "omp",
+    "kimi",
+];
+
+/// Which producers the refresher drains. `enabled: false` turns the apps' own
+/// histories off. CortexKit's calls are still read then, because spending limits
+/// count nothing without them. Otherwise each producer named in `exclude` is
+/// skipped. A skipped producer is not read at all, and its runtime row is removed
+/// so it never reads as stale.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessIngest {
@@ -106,7 +119,8 @@ impl HarnessIngest {
 
     /// Whether the producer with this source key is drained.
     pub fn ingests(&self, source_key: &str) -> bool {
-        self.enabled && !self.exclude.iter().any(|excluded| excluded == source_key)
+        (self.enabled || !APP_SOURCES.contains(&source_key))
+            && !self.exclude.iter().any(|excluded| excluded == source_key)
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -595,9 +609,18 @@ mod tests {
         assert!(!ingest.ingests("broca"));
         assert!(ingest.ingests("codex"));
         let off = decode(&with_ingest(r#"{"enabled":false,"exclude":[]}"#)).unwrap();
-        for key in INGEST_SOURCES {
-            assert!(!off.config.harness_ingest.ingests(key), "{key}");
-        }
+        let read = INGEST_SOURCES
+            .into_iter()
+            .filter(|key| off.config.harness_ingest.ingests(key));
+        // Limits need the calls that CortexKit makes, whatever the apps do.
+        assert!(read.eq([
+            "claude-code-thalamus",
+            "pi-thalamus",
+            "opencode-thalamus",
+            "thalamus-payer",
+            "broca",
+            "colliculus",
+        ]));
     }
 
     /// A typo in `exclude` must not leave the producer it meant running.
