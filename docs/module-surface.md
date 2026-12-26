@@ -405,8 +405,7 @@ observation_id, supersedes, multiplier, fee_multiplier}]}`.
 | `arithmetic_out_of_range` | An exact computation overflowed. |
 
 Tests: `a_recompute_supersedes_the_day_and_the_report_serves_it`,
-`recompute_creates_a_missing_day_without_supersedes_and_refuses_unknown_provider`,
-`served_recompute_refuses_excluded_scope_without_calls_or_rows`.
+`recompute_creates_a_missing_day_without_supersedes_and_refuses_unknown_provider`.
 
 ## 4. Read operations
 
