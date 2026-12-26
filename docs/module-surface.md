@@ -2447,8 +2447,9 @@ in `stop` mode.
   stay at list price. `budget.verdict` tests the billed estimate and reserves
   the free units. The reservation shrinks by the units the hold's linked calls
   on that key use, never below zero, and ends when the hold is released or
-  expires. After a hold is reopened, only calls made since then shrink its new
-  reservation. Without a local price from the last 30
+  expires. A call uses only units that were reserved before it: the calls of an
+  earlier step, or those made before a hold was reopened, don't shrink what a
+  later step reserves. Without a local price from the last 30
   days, the estimate counts in full. Holds prevent two requests to the Spending
   Tracker on one computer from reserving the same free units; they do not reserve across
   computers. While computers are syncing usage, simultaneous draws can exceed

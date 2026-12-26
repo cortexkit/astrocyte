@@ -182,7 +182,7 @@ impl Hold {
 
     /// Free units granted to one key, less what the hold's calls have used of them.
     /// Those units are already in the key's usage, so holding them too would
-    /// count them twice.
+    /// count them twice. `calls` must be in time order.
     fn free_units_held(
         &self,
         id: &str,
@@ -190,28 +190,35 @@ impl Hold {
         month_start_ms: i64,
         calls: &[LinkedCall],
     ) -> i128 {
+        // Reopening a hold drops its earlier free units, so only the grants made
+        // since then count.
         let epoch = self.allowance_epoch.unwrap_or_default();
-        let mut granted = 0_i128;
-        let mut first_granted_at_ms = i64::MAX;
-        for (request, held) in &self.allowance_grants {
-            let grant = &held.grant;
-            let increment = &self.increments[request];
-            if held.epoch == epoch
-                && grant.unit == unit
-                && grant.month_start_ms == month_start_ms
-                && increment.credential_id.as_deref() == Some(id)
-            {
-                granted = granted.saturating_add(grant.free_quantity);
-                first_granted_at_ms = first_granted_at_ms.min(increment.granted_at_ms);
-            }
-        }
-        // Reopening a hold drops its earlier free units, so the calls that used
-        // them must not reduce the units granted since.
-        let used = calls
+        let mut grants: Vec<(i64, i128)> = self
+            .allowance_grants
             .iter()
-            .filter(|call| epoch == 0 || call.at_ms >= first_granted_at_ms)
-            .fold(0_i128, |sum, call| sum.saturating_add(call.quantity));
-        granted.saturating_sub(used).max(0)
+            .filter_map(|(request, held)| {
+                let grant = &held.grant;
+                let increment = &self.increments[request];
+                (held.epoch == epoch
+                    && grant.unit == unit
+                    && grant.month_start_ms == month_start_ms
+                    && increment.credential_id.as_deref() == Some(id))
+                .then_some((increment.granted_at_ms, grant.free_quantity))
+            })
+            .collect();
+        grants.sort_unstable();
+        // A call can only use units that were granted before it. Taking all calls
+        // from all grants would let an earlier step's calls use up the units
+        // reserved for a later one.
+        let mut grants = grants.into_iter().peekable();
+        let mut held = 0_i128;
+        for call in calls {
+            while let Some((_, free)) = grants.next_if(|(at_ms, _)| *at_ms <= call.at_ms) {
+                held = held.saturating_add(free);
+            }
+            held = held.saturating_sub(call.quantity).max(0);
+        }
+        grants.fold(held, |held, (_, free)| held.saturating_add(free))
     }
 
     pub fn counted(

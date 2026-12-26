@@ -640,3 +640,54 @@ fn free_units_held_shrink_by_linked_usage_since_the_hold_last_opened() {
         3
     );
 }
+
+#[test]
+fn a_call_uses_only_the_free_units_granted_before_it() {
+    use crate::allowance::LinkedCall;
+
+    let increment = |request: &str, at| Increment {
+        request_id: request.into(),
+        estimated_nanos: 0,
+        credential_id: Some("key".into()),
+        granted_at_ms: at,
+    };
+    let mut holds = HoldIndex::default();
+    holds
+        .place("hold".into(), HoldOwner::default(), increment("run", 100))
+        .unwrap();
+    // The placement had no estimate and so no free units.
+    for (request, at, free_quantity) in [("step-2", 200, 3), ("step-3", 300, 4)] {
+        holds.extend("hold", increment(request, at)).unwrap();
+        holds.set_allowance_grant(
+            request,
+            AllowanceGrant {
+                unit: "request".into(),
+                month_start_ms: 0,
+                free_quantity,
+                original_estimate: 0,
+            },
+        );
+    }
+    for (calls, expected) in [
+        (vec![], 7),
+        // Before the first grant.
+        (vec![(150, 9)], 7),
+        // At the time of a grant, the grant comes first.
+        (vec![(200, 2)], 5),
+        // Using more than was granted doesn't touch the next grant.
+        (vec![(250, 9)], 4),
+        (vec![(150, 9), (250, 1), (300, 5)], 1),
+        (vec![(250, 9), (350, 9)], 0),
+    ] {
+        let linked = calls
+            .iter()
+            .map(|&(at_ms, quantity)| LinkedCall { at_ms, quantity })
+            .collect();
+        let linked = LinkedUsage::from([("run".into(), linked)]);
+        assert_eq!(
+            holds.allowance_held("key", "request", 0, &linked, 400),
+            expected,
+            "{calls:?}"
+        );
+    }
+}

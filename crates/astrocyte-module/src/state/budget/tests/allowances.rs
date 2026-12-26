@@ -625,3 +625,63 @@ fn allowance_units_used_by_a_holds_calls_are_no_longer_reserved() {
         );
     }
 }
+
+/// The first step's calls ran before the second step reserved its free units, so
+/// they must not use up that reservation.
+#[test]
+fn allowance_units_reserved_for_a_later_step_survive_an_earlier_step_without_a_price() {
+    let state = state_with_limit();
+    let now = date(12);
+    state.replace_vault_answers(BTreeMap::from([(
+        KEY.into(),
+        answer("5", "request", "tavily", now),
+    )]));
+    state.reconcile_budget_at(now, zone("UTC"));
+    let mut without_price = cost("run");
+    without_price
+        .as_object_mut()
+        .unwrap()
+        .remove("est_cost_nanos");
+    let first = read(&state, OP_VERDICT, without_price, now);
+    assert_eq!(first["decision"], "allow");
+    seed_call(&state, KEY, now + 1, 2, 2 * NANOS);
+    link_newest_call(&state, "run", now + 1);
+    state.reconcile_budget_at(now + 2, zone("UTC"));
+    let left = read(
+        &state,
+        OP_ALLOWANCE_LEFT,
+        json!({"credentials":[KEY]}),
+        now + 2,
+    );
+    assert_eq!(left["keys"][0]["left"], "2");
+
+    let mut next = cost("run-step-2");
+    next["hold_id"] = first["hold_id"].clone();
+    assert_eq!(read(&state, OP_VERDICT, next, now + 3)["decision"], "allow");
+    // The step reserved the last two free units, so another run must pay $2
+    // against the $1 limit.
+    assert_eq!(
+        read(&state, OP_VERDICT, cost("other-run"), now + 4)["decision"],
+        "refuse"
+    );
+    assert!(state.flush_budget_mirror().unwrap());
+    state.reload_budget().unwrap();
+    assert_eq!(
+        read(&state, OP_VERDICT, cost("after-reload"), now + 5)["decision"],
+        "refuse"
+    );
+    // Only the reservation stood in the way: without it the two units are free.
+    assert_eq!(
+        read(
+            &state,
+            OP_BUDGET_RELEASE,
+            json!({"hold_id":first["hold_id"]}),
+            now + 6
+        )["released"],
+        true
+    );
+    assert_eq!(
+        read(&state, OP_VERDICT, cost("after-release"), now + 7)["decision"],
+        "allow"
+    );
+}
