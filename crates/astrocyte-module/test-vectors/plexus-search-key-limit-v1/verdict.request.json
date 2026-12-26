@@ -1,0 +1,1 @@
+{"method":"budget.verdict","params":{"agent_id":"example-alfonso","credential_id":"test:search-budget","est_cost_nanos":10000000,"kind":"search","project_id":"example-project","request_id":"plexus:ws:example-attempt"}}

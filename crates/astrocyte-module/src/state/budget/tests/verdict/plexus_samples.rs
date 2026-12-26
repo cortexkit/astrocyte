@@ -156,3 +156,53 @@ fn plexus_budget_verdict_refuses_or_opens_a_card_at_the_stamped_limit() {
         });
     }
 }
+
+/// Service Connections names the key that will pay for a search, so a limit for
+/// that key alone can stop it. The other limits here belong to other keys.
+#[test]
+fn plexus_search_question_is_held_to_the_limit_of_the_key_it_names() {
+    const SET: &str = "plexus-search-key-limit-v1";
+    for file in [
+        "verdict.request.json",
+        "01-broca-budget-verdict.request.json",
+    ] {
+        let search = read_sample(SET, file);
+        let key = search["params"]["credential_id"].as_str().unwrap();
+        let estimate = search["params"]["est_cost_nanos"].as_u64().unwrap();
+        assert_eq!(estimate, 10_000_000, "{file}: one cent");
+
+        let state = test_state();
+        limits(
+            &state,
+            json!({"sign_in":{(key):{"day_usd":0.01},"test:other-key":{"day_usd":0}}}),
+        );
+        state.reconcile_budget_at(NOW, zone("UTC"));
+        let allowed = send(&state, file, &search, NOW);
+        let placed = hold(&allowed).to_owned();
+        assert_eq!(send(&state, file, &search, NOW + 1), allowed, "{file}");
+        let status = dispatch_with_clock(&state, OP_LIMITS_STATUS, json!({}), || NOW).unwrap();
+        assert_eq!(
+            status["sign_in"][key]["day"]["held_nanos"], estimate,
+            "{file}"
+        );
+
+        // The first search holds the key's whole cent, so the next one doesn't fit.
+        let mut next = search.clone();
+        next["params"]["request_id"] = json!("plexus:ws:next-attempt");
+        let refused = send(&state, file, &next, NOW + 1);
+        assert_eq!(refused["decision"], "refuse", "{file}");
+        assert_eq!(refused["limit"]["scope"], "sign_in", "{file}");
+        assert_eq!(refused["limit"]["id"], key, "{file}");
+
+        // Without the key, as before, the same search would pass.
+        let mut unnamed = next.clone();
+        let terms = unnamed["params"].as_object_mut().unwrap();
+        terms.remove("credential_id");
+        let unchecked = send(&state, file, &unnamed, NOW + 1);
+        assert_eq!(unchecked["decision"], "allow", "{file}");
+        state.with_budget_ledger(|ledger, _, _| {
+            let hold = ledger.holds.by_hold_id(&placed).unwrap();
+            assert_eq!(hold.owner().credential_id.as_deref(), Some(key), "{file}");
+        });
+    }
+}

@@ -1,0 +1,209 @@
+//! The one sentence about a problem that people see in `ck health` and in the
+//! apps. The health `detail` is a note for operators and stays hidden there,
+//! so every reason for "degraded" needs a sentence here.
+//!
+//! Only the most important reason is said. `ck health astrocyte --verbose`
+//! shows them all.
+
+use crate::set_aside_watch::display_name;
+
+/// Every reason for "degraded", as health finds it.
+#[derive(Default)]
+pub(super) struct Reasons<'a> {
+    pub(super) records_unreadable: bool,
+    pub(super) settings_refused: bool,
+    pub(super) limits_failed: bool,
+    pub(super) stopped_without_peers: bool,
+    pub(super) approvals_missing: bool,
+    pub(super) unread: Vec<String>,
+    pub(super) failed_source: Option<&'a str>,
+    pub(super) time_zone_unknown: bool,
+    pub(super) late_sources: Vec<&'a str>,
+}
+
+impl Reasons<'_> {
+    /// Whether the module can't do its work. The others can come from a start
+    /// alone, or are true although everything else is served.
+    pub(super) fn fails_work(&self) -> bool {
+        self.records_unreadable || self.settings_refused || self.limits_failed
+    }
+}
+
+/// The sentence for the first reason that applies. What stops work or hides
+/// spending comes before what ends by itself.
+///
+/// The service drops a sentence that is longer than 200 characters, breaks the
+/// line, or has backticks other than around one `ck` command at its end.
+pub(super) fn sentence(reasons: &Reasons<'_>) -> Option<String> {
+    if reasons.records_unreadable {
+        Some("Spending Tracker can't read its own records. If this stays, run `ck doctor`".into())
+    } else if reasons.settings_refused {
+        Some(why(
+            "The new settings could not be used, so the earlier ones stay in force.",
+        ))
+    } else if reasons.limits_failed {
+        Some(why("Spending limits could not be brought up to date, so they may be checked with earlier totals."))
+    } else if reasons.stopped_without_peers {
+        Some("Paid work under a spending limit is stopped, because this computer can't reach your other computers. It goes on once it can.".into())
+    } else if reasons.approvals_missing {
+        Some("You can't be asked at a spending limit, because Approvals isn't available. Paid work over a limit is refused until it is.".into())
+    } else if !reasons.unread.is_empty() {
+        let names = named(reasons.unread.iter().map(String::as_str));
+        Some(format!("New records of {names} could not be read, so spending may be missing. Updating CortexKit usually fixes this."))
+    } else if let Some(source) = reasons.failed_source {
+        let name = display_name(source);
+        Some(why(&format!(
+            "Some new calls of {name} could not be recorded."
+        )))
+    } else if reasons.time_zone_unknown {
+        Some("The time zone of this computer is unknown, so the days and months of spending limits start at midnight UTC.".into())
+    } else if !reasons.late_sources.is_empty() {
+        let names = named(reasons.late_sources.iter().copied());
+        Some(format!(
+            "The newest calls of {names} are not in yet. They are added with the next read."
+        ))
+    } else {
+        None
+    }
+}
+
+fn why(sentence: &str) -> String {
+    format!("{sentence} To see why, run `ck health astrocyte --verbose`")
+}
+
+/// "Pi", "Pi and Codex", or "Pi and 3 others".
+fn named<'a>(mut keys: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let count = keys.len();
+    let first = display_name(keys.next().unwrap_or_default());
+    match (count, keys.next()) {
+        (2, Some(second)) => format!("{first} and {}", display_name(second)),
+        (3.., _) => format!("{first} and {} others", count - 1),
+        _ => first.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The service relays a sentence only by its rule for `summary`.
+    fn relayed(sentence: &str) -> bool {
+        let command = sentence.split_once('`').is_none_or(|(_, rest)| {
+            rest.starts_with("ck ") && rest.find('`') == Some(rest.len() - 1)
+        });
+        command
+            && sentence.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS
+            && !sentence.contains(['{', '['])
+            && !sentence.chars().any(char::is_control)
+    }
+
+    #[test]
+    fn every_reason_has_a_sentence_that_the_service_relays() {
+        let longest = "claude-code-thalamus";
+        let all = [
+            Reasons {
+                records_unreadable: true,
+                ..Reasons::default()
+            },
+            Reasons {
+                settings_refused: true,
+                ..Reasons::default()
+            },
+            Reasons {
+                limits_failed: true,
+                ..Reasons::default()
+            },
+            Reasons {
+                stopped_without_peers: true,
+                ..Reasons::default()
+            },
+            Reasons {
+                approvals_missing: true,
+                ..Reasons::default()
+            },
+            Reasons {
+                unread: vec![longest.into(), "opencode-thalamus".into()],
+                ..Reasons::default()
+            },
+            Reasons {
+                failed_source: Some(longest),
+                ..Reasons::default()
+            },
+            Reasons {
+                time_zone_unknown: true,
+                ..Reasons::default()
+            },
+            Reasons {
+                late_sources: vec![longest, "opencode-thalamus"],
+                ..Reasons::default()
+            },
+        ];
+        let sentences = all.map(|reasons| sentence(&reasons).unwrap());
+        for sentence in &sentences {
+            assert!(relayed(sentence), "{sentence}");
+        }
+        let distinct = sentences.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), sentences.len());
+        assert_eq!(sentence(&Reasons::default()), None);
+    }
+
+    #[test]
+    fn health_says_the_weightiest_problem() {
+        let state = crate::state::test_state();
+        let says = |start: &str| {
+            let summary = state.public_projection().health(10_000).summary.unwrap();
+            assert!(summary.starts_with(start), "{summary}");
+        };
+        says("The newest calls of Model Runner are not in yet.");
+        state.mark_producer_degraded("pi", "unreadable store".into());
+        says("Some new calls of Pi could not be recorded.");
+        state.mark_config_degraded("invalid settings".into());
+        says("The new settings could not be used");
+        *state.0.projection_degraded.write().unwrap() = Some("projection stale".into());
+        says("Spending Tracker can't read its own records.");
+    }
+
+    /// Without this, an update is taken back on a computer where the first read
+    /// of all histories takes longer than `ck upgrade` waits.
+    #[test]
+    fn a_start_does_not_degrade_health_until_its_time_is_up() {
+        let health = |state: &crate::state::SharedState| {
+            let health = state.public_projection().health(10_000);
+            (
+                health.status.as_str(),
+                health.summary.is_some(),
+                health.degraded_reason.is_some(),
+            )
+        };
+        let state = crate::state::test_state();
+        assert_eq!(health(&state), ("degraded", true, true));
+        state.begin_start(std::time::Duration::from_secs(3_600));
+        assert_eq!(health(&state), ("ok", true, true));
+        state.mark_producer_degraded("pi", "unreadable store".into());
+        assert_eq!(health(&state), ("ok", true, true));
+        state.mark_config_degraded("invalid settings".into());
+        assert_eq!(health(&state), ("degraded", true, true));
+
+        let state = crate::state::test_state();
+        state.begin_start(std::time::Duration::ZERO);
+        assert_eq!(health(&state), ("degraded", true, true));
+    }
+
+    #[test]
+    fn sources_are_named_as_people_know_them() {
+        let late = |keys: &[&'static str]| {
+            sentence(&Reasons {
+                late_sources: keys.to_vec(),
+                ..Reasons::default()
+            })
+            .unwrap()
+        };
+        assert!(late(&["pi"]).starts_with("The newest calls of Pi are"));
+        assert!(
+            late(&["pi", "claude-code"]).starts_with("The newest calls of Pi and Claude Code are")
+        );
+        assert!(
+            late(&["pi", "codex", "goose"]).starts_with("The newest calls of Pi and 2 others are")
+        );
+    }
+}
