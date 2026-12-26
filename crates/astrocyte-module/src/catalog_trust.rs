@@ -341,6 +341,10 @@ impl SharedState {
         }
         match waiting {
             Some(Waiting::Unreadable) => Some(DeferralCause::Unreadable),
+            // On a new computer nothing can say yet how a sign-in is paid. CortexKit's
+            // own modules leave that open, so without a later decision the first calls
+            // would have no price for good.
+            Some(Waiting::FirstReleasePending) => Some(DeferralCause::TrustChanged),
             _ => self
                 .charge_basis_facts_owed()
                 .then_some(DeferralCause::TrustChanged),
@@ -355,8 +359,8 @@ impl SharedState {
     /// its data, and taking up a new id is what empties the cache. So the
     /// facts are on their way, and a call recorded before they arrive waits for
     /// them. Both values are durable, so this holds across a restart. A store
-    /// that never held an id, or whose catalog has not verified its first
-    /// release, is an ordinary cold start.
+    /// that never held an id is an ordinary cold start. While the first release is
+    /// pending, [`Self::charge_basis_deferral`] waits without asking this.
     pub(crate) fn charge_basis_facts_owed(&self) -> bool {
         let held = self.catalog_trust().current().held.clone();
         held.id.is_some()

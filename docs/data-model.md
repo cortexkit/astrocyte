@@ -647,7 +647,10 @@ rule that judges copies read under an earlier id.
   a restart does not forget it. Only a verified state ends it, not a missing file
   or a reply from an older catalog.
 - **First release pending:** the copies are dropped and pricing waits. This is not
-  reported as a withdrawal.
+  reported as a withdrawal. Every new computer starts like this, for a few seconds
+  or until the catalog's server can be reached. Calls of that time are deferred with
+  the source `catalog_trust_changed`, unless the Vault has an answer. Test:
+  `calls_before_the_first_catalog_release_get_their_payer_and_price_after_it`.
 - **File missing:** `catalog.status` is asked. A reply with no `trust` comes from an
   older catalog, which works as it did before. If there is no reply, or the file
   can't be decoded, trust can't be checked: work waits as during a withdrawal, but

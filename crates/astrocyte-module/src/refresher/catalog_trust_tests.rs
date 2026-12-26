@@ -1130,6 +1130,51 @@ fn catalog_first_release_pending_drops_and_waits_without_claiming_a_withdrawal()
     );
 }
 
+/// Nothing can say how a sign-in is paid before the first release is there, except
+/// a person's own setting in the vault. The calls of that time are decided later.
+#[test]
+fn calls_before_the_first_catalog_release_get_their_payer_and_price_after_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let peer = Peer::new();
+    write_trust(&directory, bytes("first-release-pending-file.json"));
+    peer.answer_status("first-release-pending-status.json");
+    let mut tracker = Tracker::start(&directory, &peer);
+    tracker.tick();
+    assert_eq!(tracker.waiting(), Some(Waiting::FirstReleasePending));
+    let own = VaultBasis {
+        basis: ChargeBasis::MeteredApi,
+        source: Some(VaultBasisSource::Override),
+    };
+    let own_setting = [("apikey:anthropic:mine".to_owned(), own)];
+    tracker.state.replace_vault_charge_bases(own_setting.into());
+    tracker.call("metered", METERED);
+    tracker.call("covered", COVERED);
+    tracker.call("mine", "apikey:anthropic:mine");
+    tracker.tick();
+    for reference in ["metered", "covered"] {
+        tracker.assert_recorded(reference, "unknown", "catalog_trust_changed", &[]);
+    }
+    tracker.assert_recorded("mine", "metered_api", "vault:override", &[]);
+    assert_eq!(
+        tracker.coverage()["catalog_trust"]["deferred_basis_calls"],
+        2
+    );
+
+    recover(&directory, &peer);
+    for _ in 0..3 {
+        tracker.tick();
+    }
+    let (basis, _, charges) = tracker.recorded("metered");
+    assert_eq!(basis, "metered_api");
+    assert_eq!(charges.last().unwrap().1, Some(3_000_000_000));
+    assert_eq!(tracker.recorded("covered").0, "subscription_included");
+    assert_eq!(
+        tracker.recorded("mine").2.last().unwrap().1,
+        Some(3_000_000_000)
+    );
+    assert!(tracker.coverage().get("catalog_trust").is_none());
+}
+
 /// On a new computer both modules start together, and the Model Catalog needs
 /// a while to load its first release. Nothing is wrong then, so nothing in the
 /// log may say so.
