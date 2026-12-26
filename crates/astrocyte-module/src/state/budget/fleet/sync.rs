@@ -23,6 +23,7 @@ const PUT_SPACING: Duration = Duration::from_secs(1);
 // Leave time for the identity read, server acknowledgement and watch delivery
 // before the 60-second sync window closes on an otherwise idle computer.
 const HEARTBEAT: Duration = Duration::from_secs(55);
+const HEARTBEAT_MS: i64 = 55_000;
 const READ_BACKSTOP: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const NAME_TIMEOUT: Duration = Duration::from_millis(250);
@@ -229,7 +230,12 @@ impl Publisher {
             .last_attempt
             .is_some_and(|last| at.duration_since(last) < PUT_SPACING)
             || self.last_record.as_ref().is_some_and(|(last, prior)| {
-                at.duration_since(*last) < HEARTBEAT && record.same_totals(prior)
+                // The timer stands still while the computer sleeps, but the age
+                // of the record doesn't. Without the second look, this computer
+                // would count as cut off for most of a minute after waking up.
+                at.duration_since(*last) < HEARTBEAT
+                    && now().saturating_sub(prior.written_at_ms) < HEARTBEAT_MS
+                    && record.same_totals(prior)
             })
         {
             return Ok(());

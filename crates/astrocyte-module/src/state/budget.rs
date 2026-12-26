@@ -701,6 +701,7 @@ impl<'a> BudgetWorker<'a> {
         let mut unknown_payers_at = hourly_at;
         let mut save_at = hourly_at;
         let mut save_failing = false;
+        let mut new_day = NewDay::default();
         let mut save = |stopping| {
             let saved = state.save_budget_hours(now_ms(), stopping);
             if let Err(error) = &saved {
@@ -716,7 +717,8 @@ impl<'a> BudgetWorker<'a> {
             .wait(reconcile_at.min(flush_at).min(hourly_at))
         {
             let hourly = Instant::now() >= hourly_at;
-            if pending || hourly || Instant::now() >= reconcile_at {
+            let new_day = new_day.first_seen(state, now_ms());
+            if pending || hourly || new_day || Instant::now() >= reconcile_at {
                 state.reconcile_budget_inner(now_ms(), None, hourly);
                 reconcile_at = Instant::now() + next_reconcile_delay(state, interval, now_ms());
                 if hourly {
@@ -749,6 +751,25 @@ impl<'a> BudgetWorker<'a> {
         }
         // After the flush, which can remove old links.
         save(true);
+    }
+}
+
+/// Finds a day that began while the computer slept. The deadline for midnight is a
+/// timer, which stands still meanwhile, and until the new day is read every limited
+/// request is refused.
+#[derive(Default)]
+struct NewDay {
+    seen: bool,
+}
+
+impl NewDay {
+    /// Whether the totals are from an earlier day for the first time. A pass that
+    /// can't read the new day is repeated in the usual rhythm.
+    fn first_seen(&mut self, state: &SharedState, now: i64) -> bool {
+        let earlier = state
+            .budget_totals()
+            .is_some_and(|totals| totals.periods.day.resets_at_ms <= now);
+        !std::mem::replace(&mut self.seen, earlier) && earlier
     }
 }
 

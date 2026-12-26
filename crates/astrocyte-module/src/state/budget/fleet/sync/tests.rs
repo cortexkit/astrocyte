@@ -341,6 +341,40 @@ async fn budget_fleet_counts_what_a_computer_spends_after_its_clock_was_set_back
     }
 }
 
+/// While a computer sleeps, its timers stand still and the clock goes on. Once awake
+/// it writes its record at once instead of after the rest of the minute.
+#[tokio::test]
+async fn budget_fleet_publishes_at_once_after_the_computer_slept() {
+    let Some(server) = NatsServer::start_with_config(&server_config()) else {
+        return;
+    };
+    let all = provision_bucket(&server).await;
+    let first = nats(&server, FIRST).await;
+    let bucket = first.get_key_value(SPEND_TOTALS_BUCKET).await.unwrap();
+    let state = state(FIRST);
+    let mut writer = Publisher::default();
+    let start = Instant::now();
+    for (now, seconds, written) in [
+        (NOW, 0, NOW),
+        (NOW + 5_000, 5, NOW),
+        (NOW + 3_600_000, 6, NOW + 3_600_000),
+        (NOW + 3_605_000, 11, NOW + 3_600_000),
+    ] {
+        writer
+            .publish(
+                &state,
+                &bucket,
+                async { None },
+                || now,
+                || start + Duration::from_secs(seconds),
+            )
+            .await
+            .unwrap();
+        let record = all.get(FIRST).await.unwrap().unwrap();
+        assert_eq!(Record::decode(&record).unwrap().written_at_ms, written);
+    }
+}
+
 /// Without its own last record the publisher can't know which time is late
 /// enough, so it writes nothing and looks again the next time.
 #[tokio::test]

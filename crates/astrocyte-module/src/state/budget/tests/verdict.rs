@@ -447,6 +447,24 @@ fn budget_verdict_overflow_or_out_of_wire_range_names_the_first_set_limit() {
     }
 }
 
+/// The deadline for midnight stands still while the computer sleeps, so the budget
+/// thread looks at the clock as well each time it wakes.
+#[test]
+fn budget_verdict_reads_a_day_that_began_during_sleep_at_once() {
+    let state = test_state();
+    let mut new_day = NewDay::default();
+    assert!(!new_day.first_seen(&state, NOW), "no totals yet");
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let next_day = state.budget_totals().unwrap().periods.day.resets_at_ms;
+    assert!(!new_day.first_seen(&state, next_day - 1));
+    assert!(new_day.first_seen(&state, next_day));
+    // That pass failed: the usual rhythm repeats it.
+    assert!(!new_day.first_seen(&state, next_day + 1_000));
+    state.reconcile_budget_at(next_day, zone("UTC"));
+    assert!(!new_day.first_seen(&state, next_day + 2_000));
+    assert!(new_day.first_seen(&state, next_day + 86_400_000));
+}
+
 #[test]
 fn budget_verdict_at_rollover_refuses_without_side_effects_until_fresh_totals() {
     let state = test_state();
