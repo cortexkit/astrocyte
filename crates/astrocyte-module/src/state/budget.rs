@@ -640,6 +640,7 @@ impl SharedState {
             unresolved_unmatched: hours.unresolved_unmatched(periods)?,
         };
         if check {
+            let started = Instant::now();
             #[cfg(test)]
             self.0
                 .budget
@@ -666,6 +667,11 @@ impl SharedState {
                 );
                 spend = whole;
             }
+            let elapsed_ms = started.elapsed().as_millis();
+            tracing::info!(
+                elapsed_ms,
+                "checked the spend limit totals against the ledger"
+            );
         }
         Ok((spend, allowances))
     }
