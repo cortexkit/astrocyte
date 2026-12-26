@@ -286,6 +286,8 @@ its write-ahead log. If the pass ends with nothing left to read or in flight, th
 note is saved with its cursor. A start that finds the same files counts the pass as
 done without opening the store: the source gets a new success time, and OpenCode 2
 also a new multiplier cutoff. From then on the tails read as after any other pass.
+On Windows a store with a log is always read, since the time of a file that
+OpenCode still has open need not be current there.
 An ordinary pass runs if any of this is unknown or different, if a file changed less
 than two seconds before the read or carries a time in the future, if the source was
 left with work pending or another cursor, or if the clock was set back. OpenCode 1
@@ -294,7 +296,9 @@ process. Declared stores always get their pass, because their watermark depends 
 Tests: `a_start_does_not_read_a_store_that_nobody_wrote_to`,
 `a_start_reads_a_store_that_may_have_changed`,
 `a_pass_that_leaves_something_open_leaves_no_picture`,
-`a_picture_shows_the_log_unless_it_is_empty`.
+`a_picture_shows_the_log_unless_it_is_empty`,
+`a_picture_of_a_linked_store_shows_its_log`,
+`a_store_with_a_time_in_the_future_has_no_picture`.
 
 A costly store still gets its pass after an hour while the last one left
 something that only the next one settles. In OpenCode 2 that is:
@@ -979,6 +983,7 @@ Rules that affect what is recorded:
   many ticks in a large store. Sessions that end meanwhile don't start it over;
   they share the next pass. Until that one has ended, the watermark stays at the
   start of the earlier pass, minus 60 seconds, since it covers nothing done later.
+  A read with an old list, because the roots file can't be used, covers nothing.
   Of a store with both OpenCode layouts, a part that has reached its high water is
   not read again while the other part goes on. If the clock is set back during a
   pass, the pass starts over. A
@@ -994,6 +999,7 @@ Rules that affect what is recorded:
   evidence counts as read. Excluding `opencode-thalamus` in `harness_ingest`
   reads nothing, removes the runtime row and leaves the watermark as it was.
   Tests: `sessions_that_end_during_a_pass_share_the_next_one`,
+  `a_session_that_ends_while_the_roots_file_is_unusable_is_not_released_unread`,
   `a_finished_opencode_1_part_is_not_read_again_for_the_same_pass`,
   `an_unreadable_folder_holds_the_watermark_and_degrades_but_others_read`,
   `erasing_a_folder_between_ticks_neither_blocks_nor_degrades`,

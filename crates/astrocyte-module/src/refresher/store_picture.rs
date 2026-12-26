@@ -69,12 +69,19 @@ pub(crate) struct StorePicture {
 impl StorePicture {
     /// `None` if there is any doubt about what the files hold.
     pub(crate) fn take(database: &Path, now_ms: i64) -> Option<Self> {
-        let mut wal = OsString::from(database);
+        // If the path is a link, SQLite keeps the log beside the real file.
+        let database = std::fs::canonicalize(database).ok()?;
+        let mut wal = OsString::from(&database);
         wal.push("-wal");
         // The log first: a checkpoint in between then shows in the database.
         let wal = FilePicture::take(Path::new(&wal), now_ms).ok()?;
+        if cfg!(windows) && wal.is_some() {
+            // Windows promises a file's time only once whoever wrote it has
+            // closed it, and OpenCode keeps the log open while it runs.
+            return None;
+        }
         Some(Self {
-            database: FilePicture::take(database, now_ms).ok()??,
+            database: FilePicture::take(&database, now_ms).ok()??,
             wal,
         })
     }

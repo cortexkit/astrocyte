@@ -301,6 +301,10 @@ fn a_picture_shows_the_log_unless_it_is_empty() {
     assert_eq!(StorePicture::take(&database, START), Some(without.clone()));
     std::fs::write(&wal, "log").unwrap();
     set_modified_ms(&wal, WRITTEN);
+    if cfg!(windows) {
+        assert_eq!(StorePicture::take(&database, START), None, "a log is there");
+        return;
+    }
     let with = StorePicture::take(&database, START).unwrap();
     assert_ne!(with, without);
     assert_eq!(StorePicture::take(&database, START), Some(with.clone()));
@@ -313,4 +317,32 @@ fn a_picture_shows_the_log_unless_it_is_empty() {
         None,
         "the log was written a second ago"
     );
+}
+
+#[test]
+fn a_store_with_a_time_in_the_future_has_no_picture() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("opencode.db");
+    std::fs::write(&database, "database").unwrap();
+    set_modified_ms(&database, START + 1_000);
+    assert_eq!(StorePicture::take(&database, START), None);
+}
+
+/// SQLite follows a link to the database and keeps the log beside the real file.
+#[cfg(unix)]
+#[test]
+fn a_picture_of_a_linked_store_shows_its_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("real.db");
+    let link = temp.path().join("opencode.db");
+    std::fs::write(&database, "database").unwrap();
+    set_modified_ms(&database, WRITTEN);
+    std::os::unix::fs::symlink(&database, &link).unwrap();
+    let without = StorePicture::take(&link, START).unwrap();
+    let wal = temp.path().join("real.db-wal");
+    std::fs::write(&wal, "log").unwrap();
+    set_modified_ms(&wal, WRITTEN);
+    let with = StorePicture::take(&link, START).unwrap();
+    assert_ne!(with, without);
+    assert_eq!(Some(with), StorePicture::take(&database, START));
 }
