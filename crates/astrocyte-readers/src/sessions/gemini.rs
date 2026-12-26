@@ -393,21 +393,8 @@ impl GeminiDocument {
     /// Decodes every call. Each token message is emitted again on every decode; the
     /// ledger absorbs those exact redeliveries.
     pub fn parse(&self) -> GeminiDocumentParse {
-        #[cfg(any(test, feature = "test-support"))]
-        DOCUMENTS_DECODED.with(|decoded| decoded.set(decoded.get() + 1));
         parse_document(self)
     }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    static DOCUMENTS_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// JSON recordings this thread has decoded so far.
-#[cfg(any(test, feature = "test-support"))]
-pub fn documents_decoded() -> usize {
-    DOCUMENTS_DECODED.with(std::cell::Cell::get)
 }
 
 /// Reads and decodes a JSON chat recording. Returns `None` when the file cannot be

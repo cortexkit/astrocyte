@@ -23,7 +23,7 @@ use astrocyte_core::ingest::EventRecordRequest;
 use astrocyte_readers::file_identity::{inode_of, same_identity};
 use astrocyte_readers::provider_identity::inferred_provider_from_model;
 #[cfg(test)]
-use astrocyte_readers::sessions::gemini::{documents_decoded, parse_gemini_json_document};
+use astrocyte_readers::sessions::gemini::parse_gemini_json_document;
 use astrocyte_readers::sessions::gemini::{
     is_gemini_chat_recording, recording_session, try_parse_gemini_jsonl_resumable, GeminiCall,
     GeminiDocument, GeminiParseCounts, GeminiResumePoint,
