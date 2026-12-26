@@ -127,8 +127,8 @@ shared with Claude Code's acknowledgement, including atomic replacement and
 private Unix permissions. Existing timestamps survive ticks and restarts and
 cannot precede `done_at_ms`. Entries no longer eligible or declared are pruned.
 
-Full refresher ticks discover declarations and reuse Pi's per-file resume state,
-bounded tail checks and staggered daily full-prefix verification. An unchanged
+Full refresher ticks discover declarations and reuse Pi's per-file resume state
+and bounded tail checks. An unchanged
 file parses no old lines; an appended file parses only its new lines. The native
 header id stays with the cached resume point, so even deferred or empty reads
 still check declarations against it. Refused records remain blocked across
@@ -154,7 +154,7 @@ headers, ownership, transaction failure and retry, empty done folders, copied
 history, payer timeout, idle fast cycles, registration and config exclusion.
 Counter tests read 1,000 calls, then unchanged and one-line-appended files,
 asserting bounded hashed bytes and zero or append-only parsed bytes for active
-and done declarations. They also exercise the daily full check, cached-header
+and done declarations. They also exercise cached-header
 refusal, blocked resumed records and owner changes during payer waits.
 The synthetic session and roots fixture are pinned under
 `crates/astrocyte-module/tests/vectors/pi-thalamus/`. No personal data is used;
