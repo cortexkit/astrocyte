@@ -1,5 +1,6 @@
 //! Recorded quota readings, grouped into UTC buckets without estimating usage.
 
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::fleet_quota::{QuotaPart, ShareWindow};
@@ -133,6 +134,7 @@ pub fn quota_part(
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct HistoryRead {
     windows: Vec<(Window, i64)>,
     earliest_sample_ms: Option<i64>,
@@ -143,6 +145,20 @@ fn read_history(
     conn: &Connection,
     request: &QuotaHistoryRequest,
     with_data_through: bool,
+) -> Result<HistoryRead, HistoryError> {
+    read_history_with(conn, request, with_data_through, read_window)
+}
+
+fn read_history_with(
+    conn: &Connection,
+    request: &QuotaHistoryRequest,
+    with_data_through: bool,
+    read_series: impl Fn(
+        &Connection,
+        &Series,
+        (i64, i64),
+        i64,
+    ) -> rusqlite::Result<Option<(Window, i64)>>,
 ) -> Result<HistoryRead, HistoryError> {
     let (grain_ms, days) = match request.grain {
         Grain::Hour => (HOUR_MS, 31),
@@ -195,7 +211,7 @@ fn read_history(
                     newest = newest.max(newest_accepted(conn, &series, newest)?);
                 }
                 if intersects {
-                    if let Some(window) = read_window(conn, &series, (start, end), grain_ms)? {
+                    if let Some(window) = read_series(conn, &series, (start, end), grain_ms)? {
                         report.windows.push(window);
                     }
                 }
@@ -414,13 +430,12 @@ fn predecessor_sql(kind: SeriesKind) -> String {
     )
 }
 
-fn samples_sql(kind: SeriesKind) -> String {
+fn samples_sql(kind: SeriesKind, reset_column: &str) -> String {
     let (table, _) = kind.table_and_identity();
     format!(
-        "SELECT fetched_at_instant,COALESCE(raw_used_percent,used_percent),window_minutes,{}
+        "SELECT fetched_at_instant,COALESCE(raw_used_percent,used_percent),window_minutes,{reset_column}
          FROM {table} s WHERE {}
          AND fetched_at_instant BETWEEN ?5 AND ?6 ORDER BY fetched_at_instant",
-        reset_lookup_sql(kind),
         series_predicate(kind)
     )
 }
@@ -439,6 +454,10 @@ fn reset_lookup_sql(kind: SeriesKind) -> String {
         }
     )
 }
+
+const RESET_AT_SQL: &str = "SELECT (SELECT reset_ms FROM quota_reset_samples
+    WHERE provider=?1 AND identity=?2 AND pool_key=?3 AND person_id=?4
+      AND fetched_at_instant=?5 AND credential=?6)";
 
 /// The newest allowance period seen at `at`, among those first seen at `since`
 /// or later.
@@ -558,8 +577,59 @@ fn previous_accepted(
 fn read_window(
     conn: &Connection,
     series: &Series,
+    bounds: (i64, i64),
+    grain_ms: i64,
+) -> rusqlite::Result<Option<(Window, i64)>> {
+    let [provider, identity, pool, person] = series.key();
+    let credential = series.kind().credential();
+    let mut last_raw_reset: Option<(_, Vec<u8>, _)> = None;
+    let mut point_lookup = None;
+    read_window_with(conn, series, bounds, grain_ms, "resets_at", |row, at| {
+        // Compare the storage class and bytes so SQLite can still interpret
+        // malformed resets the same way, even if the text isn't UTF-8.
+        let raw = row.get_ref(3)?;
+        let numeric;
+        let bytes = match raw {
+            ValueRef::Null => {
+                last_raw_reset = None;
+                return Ok(None);
+            }
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes,
+            ValueRef::Integer(value) => {
+                numeric = value.to_ne_bytes();
+                &numeric
+            }
+            ValueRef::Real(value) => {
+                numeric = value.to_ne_bytes();
+                &numeric
+            }
+        };
+        let kind = raw.data_type();
+        if let Some((last_kind, last_bytes, reset)) = &last_raw_reset {
+            if kind == *last_kind && bytes == last_bytes.as_slice() {
+                return Ok(*reset);
+            }
+        }
+        let statement = match point_lookup {
+            Some(ref mut statement) => statement,
+            None => point_lookup.insert(conn.prepare_cached(RESET_AT_SQL)?),
+        };
+        let reset = statement.query_row(
+            params![provider, identity, pool, person, at, credential],
+            |r| r.get(0),
+        )?;
+        last_raw_reset = Some((kind, bytes.to_vec(), reset));
+        Ok(reset)
+    })
+}
+
+fn read_window_with(
+    conn: &Connection,
+    series: &Series,
     (start, end): (i64, i64),
     grain_ms: i64,
+    reset_column: &str,
+    mut reset_at: impl FnMut(&rusqlite::Row<'_>, i64) -> rusqlite::Result<Option<i64>>,
 ) -> rusqlite::Result<Option<(Window, i64)>> {
     // The latest reset time seen so far: the current allowance period's end.
     let mut horizon = None;
@@ -580,7 +650,7 @@ fn read_window(
     // `stretch_start` only looks before the range, so an interruption exactly at
     // its first instant has to be found here.
     let mut interrupted_at = series.other_form(conn, Seek::From(from))?;
-    let mut statement = conn.prepare_cached(&samples_sql(series.kind()))?;
+    let mut statement = conn.prepare_cached(&samples_sql(series.kind(), reset_column))?;
     let [provider, identity, pool, person] = series.key();
     let mut rows = statement.query(params![provider, identity, pool, person, from, end])?;
     let of = |kinds: &[SeriesKind], value: &String| {
@@ -604,7 +674,7 @@ fn read_window(
         let at_ms = at_ns.div_euclid(NANOS_PER_MS);
         let start_ms = at_ms.div_euclid(grain_ms) * grain_ms;
         let minutes: Option<i64> = row.get(2)?;
-        let reset = row.get(3)?;
+        let reset = reset_at(row, at_ns)?;
         let tolerance = minutes.map_or(RESET_TOLERANCE_MS, reset_tolerance_ms);
         if interrupted_at.is_some_and(|other| other < at_ns) {
             horizon = None;
@@ -664,6 +734,8 @@ fn read_window(
 
 #[cfg(test)]
 mod tests {
+    mod reset_scan;
+
     use super::*;
     use rusqlite::params;
     use serde_json::json;
@@ -1233,7 +1305,7 @@ mod tests {
             let (table, field) = kind(credential).table_and_identity();
             let index = format!("sqlite_autoindex_{table}_1");
             for (sql, expected) in [
-                (samples_sql(kind(credential)), format!("SEARCH s USING INDEX {index} (provider=? AND {field}=? AND pool_key=? AND fetched_at_instant>? AND fetched_at_instant<?)")),
+                (samples_sql(kind(credential), "resets_at"), format!("SEARCH s USING INDEX {index} (provider=? AND {field}=? AND pool_key=? AND fetched_at_instant>? AND fetched_at_instant<?)")),
                 (predecessor_sql(kind(credential)), format!("SEARCH {table} USING INDEX {index} (provider=? AND {field}=? AND pool_key=? AND fetched_at_instant<?)")),
                 (first_sample_sql(kind(credential)), format!("SEARCH {table} USING COVERING INDEX {index} (provider=? AND {field}=? AND pool_key=?)")),
                 (next_series_sql(kind(credential), NextSeries::Pool), format!("SEARCH {table} USING COVERING INDEX {index} (provider=? AND {field}=? AND pool_key>?)")),
