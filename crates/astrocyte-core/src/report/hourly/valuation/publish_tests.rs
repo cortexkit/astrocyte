@@ -797,9 +797,6 @@ fn replies(conn: &Connection) -> Value {
         };
         replies.push(serde_json::to_value(spend_report(conn, &request, NOW).unwrap()).unwrap());
     }
-    let request = serde_json::from_value(json!({"from_ms":0,"to_ms":DAY_MS,"limit":200})).unwrap();
-    let list = crate::runs::list(conn, &request).unwrap();
-    replies.push(serde_json::to_value(list).unwrap());
     let list = runs(conn, 0, DAY_MS, &json!({}), true);
     replies.push(json!({"rows":list["rows"],"totals":list["totals"]}));
     let mut replies = Value::Array(replies);

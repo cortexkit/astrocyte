@@ -216,7 +216,7 @@ fn response_body(reply: &Frame, method: &str) -> Value {
 async fn fleet_report_served_to_paired_app_routes() {
     let mut fleet = RelayedFleet::start("app", FederatedPeerClass::App).await;
     fleet.merged_report().await;
-    assert_runs_v1_refuses_fleet(&mut fleet.local, CHANNEL).await;
+    assert_fleet_runs_need_v2(&mut fleet.local, CHANNEL).await;
     fleet.finish().await;
 }
 
@@ -234,7 +234,7 @@ async fn analytics_phone_samples_match_served_handlers_and_sha256sums() {
         .unwrap()
         .remove("first_recorded_ms")
         .is_some_and(|date| date.is_i64()));
-    assert_runs_v1_refuses_fleet(&mut fleet.local, CHANNEL).await;
+    assert_fleet_runs_need_v2(&mut fleet.local, CHANNEL).await;
     let quota = fleet
         .query(
             ops::OP_QUOTA_HISTORY,

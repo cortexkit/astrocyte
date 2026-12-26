@@ -41,7 +41,9 @@ async fn runs_subscribe_commit_coalesces_and_idle_is_quiet() {
     let serving = {
         let state = state.clone();
         let sink = sink.clone();
-        tokio::spawn(async move { subscribe(&state, json!({}), sink.as_ref(), stopping).await })
+        tokio::spawn(
+            async move { subscribe(&state, json!({"v":2}), sink.as_ref(), stopping).await },
+        )
     };
     tokio::task::yield_now().await;
     assert!(
@@ -51,7 +53,7 @@ async fn runs_subscribe_commit_coalesces_and_idle_is_quiet() {
     record(&state, "1");
     tokio::task::yield_now().await;
     let first = notices.try_recv().expect("committed call must notify");
-    assert_eq!(first.as_object().unwrap().len(), 1);
+    assert_eq!(first.as_object().unwrap().len(), 2);
     record(&state, "2");
     record(&state, "3");
     tokio::task::yield_now().await;
@@ -76,7 +78,7 @@ async fn runs_subscribe_commit_coalesces_and_idle_is_quiet() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn runs_subscribe_v2_emits_execution_revision_after_lifecycle_commit() {
+async fn runs_subscribe_emits_execution_revision_after_lifecycle_commit() {
     use astrocyte_core::run_event::{record_run_event, Kind, RunEvent, Runner};
     let state = test_state();
     let (sent, mut notices) = mpsc::unbounded_channel();
@@ -87,7 +89,6 @@ async fn runs_subscribe_v2_emits_execution_revision_after_lifecycle_commit() {
     let (_stop, stopping) = watch::channel(false);
     let mut serving = std::pin::pin!(subscribe(&state, json!({"v":2}), sink.as_ref(), stopping));
     assert!(futures_util::poll!(&mut serving).is_pending());
-    let legacy = state.open_runs_watch(false).unwrap();
     let revision = state
         .ordered_write(|tx| {
             let event = RunEvent {
@@ -114,13 +115,12 @@ async fn runs_subscribe_v2_emits_execution_revision_after_lifecycle_commit() {
     assert!(futures_util::poll!(&mut serving).is_pending());
     let notice = notices
         .try_recv()
-        .expect("lifecycle-only revision must notify v2");
+        .expect("a lifecycle-only revision must notify");
     assert_eq!(
         notice,
         json!({"cursor":format!("runs2:0000000000000000:0000000000000000:0000000000000000:{revision:016x}"),"revision":revision})
     );
     assert!(revision > 0);
-    assert!(!legacy.has_changed().unwrap());
     sink.ended.notify_one();
     assert!(matches!(serving.await, HandlerOutcome::Error{code,..} if code == "cancelled"));
 }
@@ -150,7 +150,7 @@ fn runs_subscribe_watermark_uses_fixed_indexed_steps() {
 #[test]
 fn runs_subscribe_rollback_and_rebuild_markers() {
     let state = test_state();
-    let notices = state.open_runs_watch(false).unwrap();
+    let notices = state.open_runs_watch().unwrap();
     let initial = notices.borrow().clone();
     let failed = crate::step_feed::record_steps_for_test(
         &state,
@@ -168,7 +168,7 @@ fn runs_subscribe_rollback_and_rebuild_markers() {
 fn runs_subscribe_new_and_superseding_charge_heads_notify() {
     let state = test_state();
     record(&state, "priced");
-    let notices = state.open_runs_watch(false).unwrap();
+    let notices = state.open_runs_watch().unwrap();
     let initial = notices.borrow().clone();
     for generation in [1, 2] {
         state.ordered_write(|tx| {
@@ -177,57 +177,11 @@ fn runs_subscribe_new_and_superseding_charge_heads_notify() {
             Ok(((),true))
         }).unwrap();
         assert_ne!(*notices.borrow(), initial);
-        assert!(notices.borrow().cursor.ends_with(":0000000000000000"));
         assert!(notices
             .borrow()
             .cursor
-            .contains(&format!(":{generation:016x}:")));
+            .contains(&format!(":{generation:016x}:0000000000000000:")));
     }
     let (charges, heads): (i64,i64) = state.with_conn(|conn| conn.query_row("SELECT count(*),sum(NOT EXISTS(SELECT 1 FROM priced_charge newer WHERE newer.supersedes=c.charge_key)) FROM priced_charge c", [], |row| Ok((row.get(0)?,row.get(1)?))).map_err(|error| error.to_string())).unwrap();
     assert_eq!((charges, heads), (2, 1));
-}
-
-#[test]
-fn runs_subscribe_vectors() {
-    use sha2::{Digest, Sha256};
-    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/usage-runs-subscribe-v1");
-    for line in std::fs::read_to_string(directory.join("SHA256SUMS"))
-        .unwrap()
-        .lines()
-    {
-        let (hash, name) = line.split_once("  ").unwrap();
-        assert_eq!(
-            format!(
-                "{:x}",
-                Sha256::digest(std::fs::read(directory.join(name)).unwrap())
-            ),
-            hash
-        );
-    }
-    let load = |name| {
-        serde_json::from_slice::<Value>(&std::fs::read(directory.join(name)).unwrap()).unwrap()
-    };
-    let request = load("request.json");
-    assert_eq!(request["method"], crate::ops::OP_RUNS_SUBSCRIBE);
-    serde_json::from_value::<Request>(request["params"].clone()).unwrap();
-    let state = test_state();
-    let notices = state.open_runs_watch(false).unwrap();
-    record(&state, "vector");
-    let notice = serde_json::to_string(&*notices.borrow()).unwrap();
-    assert_eq!(
-        load("notice.json"),
-        serde_json::from_str::<Value>(&notice).unwrap()
-    );
-    assert_eq!(
-        notice,
-        r#"{"cursor":"runs1:0000000000000001:0000000000000000:0000000000000000"}"#
-    );
-    let (code, message) =
-        crate::step_feed::require_read_permission(crate::ops::OP_RUNS_SUBSCRIBE, false)
-            .unwrap_err();
-    assert_eq!(
-        load("not-permitted.json"),
-        json!({"error":{"code":code,"message":message}})
-    );
 }

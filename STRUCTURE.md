@@ -40,7 +40,7 @@ Internal records live in the ignored `.cortexkit/` folder, which tracks only
 - `report.rs`: the read model behind the spend reports, coverage and explain.
   `report/hourly.rs` builds, reads and audits the hourly summaries;
   `report/hourly/valuation/` holds list value, fees and deduced cost.
-- `runs.rs` serves v1 ledger keys; `execution.rs` owns the v2 projection and reads.
+- `runs.rs` reduces run totals per hour; `execution.rs` owns the Runs projection and reads.
 - `quota_history.rs`: recorded quota readings, bucketed.
 - `cache_diagnostics.rs`: harness steps per session and their cache verdicts.
 - `step_feed.rs`: the live step feed table, retention and paged read.

@@ -99,35 +99,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn runs_v1_still_rejects_the_computers_member_for_both_version_forms() {
-        let state = test_state();
-        for (method, params) in [
-            (ops::OP_RUNS_LIST, json!({"from_ms":0,"to_ms":300})),
-            (
-                ops::OP_RUNS_DETAIL,
-                json!({"key":{"kind":"session","harness":"pi","session":"fixture"}}),
-            ),
-        ] {
-            for computers in [json!("this"), json!("fleet"), Value::Null] {
-                let mut supplied = params.clone();
-                supplied["computers"] = computers;
-                let schema = ops::operation_params_schema(method);
-                assert!(ops::tests::schema_accepts(&schema, &supplied).is_err());
-                assert_eq!(
-                    ops::dispatch(&state, method, supplied.clone())
-                        .unwrap_err()
-                        .0,
-                    "malformed"
-                );
-                supplied["v"] = json!(1);
-                assert!(ops::tests::schema_accepts(&schema, &supplied).is_err());
-                assert_eq!(
-                    ops::dispatch(&state, method, supplied).unwrap_err().0,
-                    "malformed"
-                );
-            }
-        }
-    }
 }

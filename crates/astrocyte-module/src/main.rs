@@ -4318,15 +4318,10 @@ mod tests {
                     *channel,
                     corr + 2,
                     ops::OP_RUNS_LIST,
-                    json!({"from_ms":0,"to_ms":1}),
+                    json!({"v":2,"from_ms":0,"to_ms":1}),
                 ),
-                request_frame(
-                    *channel,
-                    corr + 3,
-                    ops::OP_RUNS_DETAIL,
-                    json!({"key":{"kind":"session","harness":"opencode","session":"ses_synthetic"}}),
-                ),
-                request_frame(*channel, corr + 4, ops::OP_RUNS_SUBSCRIBE, json!({})),
+                request_frame(*channel, corr + 3, ops::OP_RUNS_DETAIL, missing_run()),
+                request_frame(*channel, corr + 4, ops::OP_RUNS_SUBSCRIBE, json!({"v":2})),
                 request_frame(*channel, corr + 6, ops::OP_SPEED_READ, json!({})),
                 request_frame(
                     *channel,
@@ -4421,15 +4416,21 @@ mod tests {
         send(&mut stream, control_request(80, bind)).await;
         let ack = frame_for(&mut stream, 0, 80).await;
         assert_eq!(ack.header.ty, FrameType::Response, "route.bind refused");
+        state.identify_budget_computer(Some(COMPUTER.parse().unwrap()));
         send(
             &mut stream,
-            request_frame(8, 100, ops::OP_RUNS_LIST, json!({"from_ms":0,"to_ms":1})),
+            request_frame(
+                8,
+                100,
+                ops::OP_RUNS_LIST,
+                json!({"v":2,"from_ms":0,"to_ms":1}),
+            ),
         )
         .await;
         let reply = frame_for(&mut stream, 8, 100).await;
         assert_eq!(reply.header.ty, FrameType::Response);
         let value: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(value["result"]["totals"]["rows"], 0);
+        assert_eq!(value["result"]["totals"]["executions"], 0);
         drop(stream);
         let _ = served(serving, "serving did not end at EOF").await;
     }
@@ -4452,21 +4453,26 @@ mod tests {
             ),
         ] {
             bind_as(&mut stream, channel, u64::from(channel), principal, harness).await;
+            state.identify_budget_computer(Some(COMPUTER.parse().unwrap()));
             send(
                 &mut stream,
                 request_frame(
                     channel,
                     100,
                     ops::OP_RUNS_LIST,
-                    json!({"from_ms":0,"to_ms":1}),
+                    json!({"v":2,"from_ms":0,"to_ms":1}),
                 ),
             )
             .await;
             let reply = frame_for(&mut stream, channel, 100).await;
             assert_eq!(reply.header.ty, FrameType::Response);
             let value: Value = serde_json::from_slice(&reply.body).unwrap();
-            assert_eq!(value["result"]["totals"]["rows"], 0);
-            send(&mut stream,request_frame(channel,101,ops::OP_RUNS_DETAIL,json!({"key":{"kind":"session","harness":"opencode","session":"ses_missing_synthetic"}}))).await;
+            assert_eq!(value["result"]["totals"]["executions"], 0);
+            send(
+                &mut stream,
+                request_frame(channel, 101, ops::OP_RUNS_DETAIL, missing_run()),
+            )
+            .await;
             let reply = frame_for(&mut stream, channel, 101).await;
             let body: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
             assert_eq!(body.code, "not_found");
@@ -4495,7 +4501,7 @@ mod tests {
             bind_as(&mut stream, channel, u64::from(channel), principal, harness).await;
             send(
                 &mut stream,
-                request_frame(channel, 100, ops::OP_RUNS_SUBSCRIBE, json!({})),
+                request_frame(channel, 100, ops::OP_RUNS_SUBSCRIBE, json!({"v":2})),
             )
             .await;
         }
@@ -4522,7 +4528,7 @@ mod tests {
             assert_eq!(notice.header.ty, FrameType::StreamData);
             assert!(received.insert(notice.header.channel));
             let value: Value = serde_json::from_slice(&notice.body).unwrap();
-            assert_eq!(value.as_object().unwrap().len(), 1);
+            assert_eq!(value.as_object().unwrap().len(), 2);
             assert!(value["cursor"].is_string());
         }
         send(
@@ -4621,19 +4627,16 @@ mod tests {
                     .ty,
                 FrameType::Response
             );
+            state.identify_budget_computer(Some(COMPUTER.parse().unwrap()));
             for (corr, method, params) in [
-                (10, ops::OP_RUNS_LIST, json!({"from_ms": 0, "to_ms": 1})),
-                (
-                    11,
-                    ops::OP_RUNS_DETAIL,
-                    json!({"key":{"kind":"session","harness":"opencode","session":"ses_synthetic"}}),
-                ),
+                (10, ops::OP_RUNS_LIST, json!({"v":2,"from_ms":0,"to_ms":1})),
+                (11, ops::OP_RUNS_DETAIL, missing_run()),
             ] {
                 send(&mut stream, request_frame(channel, corr, method, params)).await;
                 let reply = frame_for(&mut stream, channel, corr).await;
                 if permitted {
                     if method == ops::OP_RUNS_LIST {
-                        assert_eq!(answer_of(&reply)["totals"]["rows"], 0);
+                        assert_eq!(answer_of(&reply)["totals"]["executions"], 0);
                     } else {
                         assert_eq!(refusal_code_of(&reply), "not_found");
                     }
@@ -4672,6 +4675,15 @@ mod tests {
         assert_eq!(page["next"], Value::Null);
         drop(stream);
         let _ = served(serving, "serving did not end at EOF").await;
+    }
+
+    /// The computer the Runs tests name, since the stand-in daemon's hello
+    /// names none. Set it after a bind: the hello was handled before that.
+    const COMPUTER: &str = "00000000000000000000000000000001";
+
+    /// Runs detail params for a run nothing was recorded for.
+    fn missing_run() -> Value {
+        json!({"v":2,"key":{"computer":COMPUTER,"kind":"run","id":{"runner":"broca","run_id":"missing"}}})
     }
 
     /// THALAMUS's principal as the daemon attests it at bind.

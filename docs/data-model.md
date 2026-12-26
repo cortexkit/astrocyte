@@ -130,7 +130,7 @@ of one.
 | `summary_quantity` | Each row holds exact quantities for a cell, role, unit and exponent, including covered population, observation counts and stated-quantity counts. | Rebuilds replace these rows. |
 | `summary_money` | Each row holds current-head or adjustment contributions in their actual currency, together with a presence count. | Rebuilds replace these rows. |
 | `summary_cost_frequency` | Each row counts an exact current-head value in the dated, complete, currency-known work-class sample. | Rebuilds replace these rows. |
-| `summary_run_cell` | Each row stores step counts, token totals and presence, and current-charge cost maps for one run key, provider and model, and hour. | The existing hourly rebuild and audit replace these rows. |
+| `summary_run_cell` | Each row stores step counts, token totals and presence, and current-charge cost maps for one run key, provider and model, and hour. No operation reads it. | The existing hourly rebuild and audit replace these rows. |
 | `summary_atom_hour` | Each row tracks the current and built revisions of an atom hour. | Ledger writes and payer links advance the revision; the atom pass records the revision it built. |
 | `summary_atom_dirty_hour` | Each row queues an atom hour independently of spend summaries. | Successful atom publication removes these keys. |
 | `summary_atom_cell` | Each row holds integer recorded counters, currency and token sums by atom ID, model and hour for Runs v2. Provider and model keys use the value dictionary. | The atom pass replaces these rows. |
@@ -1006,13 +1006,11 @@ Migration 34 adds `summary_run_cell` at `(kind, hour_number, run_key, provider,
 model)`, with typed step/token/count columns and exact currency/reason maps.
 It shares the existing hour revisions, dirty triggers, reducer, publication row
 budget and audit; summary format 2 requires rebuilding old hours before reuse.
-The key/time index supports whole-key totals and batched fallback maxima; the
-activity index supports newest-first list candidates. Run and flow detail also
-have partial `(run_ref, occurred_at_ms)` and `(flow_ref, occurred_at_ms)` base
-indexes. The relation is disposable, including its undated partition. Runs costs
-exclude adjustments and covered/unpriced/pending money; output tokens include
-reasoning on each event only when output was reported. See the Runs subsection
-of [module surface](module-surface.md#44-runs-cost-reads-usage-runs-v1).
+No operation reads these rows any more: they served the first version of the Runs
+reads, and the hourly rebuild and audit still keep them. The relation is
+disposable, including its undated partition. Its costs exclude adjustments and
+covered/unpriced/pending money; output tokens include reasoning on each event
+only when output was reported.
 
 ### Execution projection for Runs v2
 

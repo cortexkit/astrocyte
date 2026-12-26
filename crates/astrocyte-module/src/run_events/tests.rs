@@ -522,8 +522,7 @@ async fn execution_status_tick_tracks_run_stream_expiry_idle_recovery_and_activi
 
     let initial_revision = read_revision();
     let mut previous = StatusSnapshot::default();
-    let mut watch_v2 = state.open_runs_watch(true).unwrap();
-    let watch_v1 = state.open_runs_watch(false).unwrap();
+    let mut watch = state.open_runs_watch().unwrap();
     let key = dispatch_with_clock(
         &state,
         OP_RUNS_LIST,
@@ -594,14 +593,10 @@ async fn execution_status_tick_tracks_run_stream_expiry_idle_recovery_and_activi
         assert_eq!(refreshed["totals"], listed["totals"]);
         assert_eq!(refreshed["rows"], listed["rows"]);
         assert_eq!(listed["totals"]["executions"], u64::from(running));
-        assert_eq!(watch_v2.has_changed().unwrap(), before != read_revision());
-        let notice = serde_json::to_value(&*watch_v2.borrow_and_update()).unwrap();
+        assert_eq!(watch.has_changed().unwrap(), before != read_revision());
+        let notice = serde_json::to_value(&*watch.borrow_and_update()).unwrap();
         assert_eq!(notice["revision"], refreshed["revision"]);
         assert!(notice["cursor"].as_str().unwrap().starts_with("runs2:"));
-        assert!(
-            !watch_v1.has_changed().unwrap(),
-            "status changes don't alter the v1 watermark"
-        );
     };
 
     async fn advance(duration: Duration) {
@@ -665,7 +660,7 @@ async fn runs_rows_running_filter_moves_a_successful_run_to_left_and_notifies() 
     let before = list("running");
     assert_eq!(before["totals"]["running"], 1);
     let key = before["rows"][0]["key"].clone();
-    let mut watch = state.open_runs_watch(true).unwrap();
+    let mut watch = state.open_runs_watch().unwrap();
     bus.publish(&samples[1].claim_check).await;
     assert_eq!(bus.tick(&state, &runs, &fetcher).await, Duration::ZERO);
     let refreshed = dispatch_with_clock(

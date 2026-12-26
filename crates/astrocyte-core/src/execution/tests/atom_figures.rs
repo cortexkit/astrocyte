@@ -1,6 +1,5 @@
 use super::*;
 use crate::report::{AtomMaintenance, SummaryMaintenance};
-use crate::runs::{self, ListRequest};
 
 const HOUR: i64 = 3_600_000;
 
@@ -305,23 +304,6 @@ fn atom_figures_payer_fill_moves_each_call_once_and_fences_in_flight_builds() {
         )
     };
     let summary_before = (summary_hours(), summary_queue());
-    let v1 = || {
-        serde_json::to_value(
-            runs::list(
-                &conn,
-                &ListRequest {
-                    from_ms: range.0,
-                    to_ms: range.1,
-                    harness: None,
-                    limit: None,
-                    after: None,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap()
-    };
-    let sessions = v1();
     fill_link(&conn, "mirror-head", "turn", "head");
     fill_link(&conn, "mirror-agreement", "turn", "head");
     fill_link(&conn, "mirror-worker", "worker-turn", "worker");
@@ -347,7 +329,6 @@ fn atom_figures_payer_fill_moves_each_call_once_and_fences_in_flight_builds() {
     assert!(earlier().is_empty());
     assert_eq!(read(&conn, "thalamus", "turn", range), dirty_head);
     assert_eq!(read(&conn, "thalamus", "worker-turn", range), dirty_worker);
-    assert_eq!(v1(), sessions);
 
     fill_link(&conn, "mirror-conflict", "another-turn", "head");
     for rebuild in [false, true] {
@@ -364,7 +345,6 @@ fn atom_figures_payer_fill_moves_each_call_once_and_fences_in_flight_builds() {
             0
         );
         assert_eq!(read(&conn, "thalamus", "worker-turn", range), dirty_worker);
-        assert_eq!(v1(), sessions);
     }
     assert_eq!(
         text(

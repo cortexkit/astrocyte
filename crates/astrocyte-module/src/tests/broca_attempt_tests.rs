@@ -2141,7 +2141,7 @@ fn assert_append_only(state: &SharedState, table: &str, identity: &str, rows: i6
 }
 
 #[test]
-fn broca_attempt_runs_keep_warm_segments_and_serve_step_pricing_unit() {
+fn broca_attempt_runs_keep_warm_segments_beside_attempt_steps() {
     let mut rows = sample_rows(RETRIED);
     let mut warm = rows[0].clone();
     warm["fact_id"] = json!("warm-segment");
@@ -2159,23 +2159,22 @@ fn broca_attempt_runs_keep_warm_segments_and_serve_step_pricing_unit() {
         drain(&state, &path);
         price(&state, false, false);
         assert!(set_aside_rows(&state).is_empty());
-        let listed = crate::ops::dispatch(
-            &state,
-            crate::ops::OP_RUNS_LIST,
-            json!({"from_ms":0,"to_ms":3000}),
-        )
-        .unwrap();
-        let detail = crate::ops::dispatch(
+        const COMPUTER: &str = "00000000000000000000000000000001";
+        state.identify_budget_computer(Some(COMPUTER.parse().unwrap()));
+        state
+            .ordered_write(|tx| {
+                astrocyte_core::execution::drain_batch(tx)?;
+                Ok(((), false))
+            })
+            .unwrap();
+        crate::ops::dispatch(
             &state,
             crate::ops::OP_RUNS_DETAIL,
-            json!({"key":{"kind":"run","harness":"broca","run_id":"run"}}),
+            json!({"v":2,"key":{"computer":COMPUTER,"kind":"run","id":{"runner":"broca","run_id":"run"}}}),
         )
-        .unwrap();
-        (listed, detail)
+        .unwrap()
     };
-    let (list, detail) = paid_run(&rows);
-    assert_eq!(list["rows"][0]["pricing_unit"], "step");
-    assert_eq!(detail["pricing_unit"], "step");
+    let detail = paid_run(&rows);
     let items = detail["items"].as_array().unwrap();
     assert_eq!(items.len(), 6);
     assert_eq!(items[0]["segment_ref"], "warm-segment");
@@ -2192,13 +2191,15 @@ fn broca_attempt_runs_keep_warm_segments_and_serve_step_pricing_unit() {
     for segment in &mut rows {
         segment.as_object_mut().unwrap().remove("usage_in_attempts");
     }
-    let (legacy_list, legacy_detail) = paid_run(&rows);
-    assert_eq!(legacy_list["rows"][0]["pricing_unit"], "run_segment");
-    assert_eq!(legacy_detail["pricing_unit"], "run_segment");
-    assert_eq!(detail["totals"]["tokens"], json!({"input":67,"output":6}));
-    assert_eq!(detail["totals"]["cost"]["priced"], json!({"USD":73000}));
-    assert_eq!(detail["totals"], legacy_detail["totals"]);
-    assert_eq!(list["rows"][0]["tokens"], legacy_list["rows"][0]["tokens"]);
+    let legacy = paid_run(&rows);
+    for item in legacy["items"].as_array().unwrap() {
+        assert!(item.get("step_ref").is_none());
+    }
+    for whole in [&detail["row"]["whole"], &legacy["row"]["whole"]] {
+        assert_eq!(whole["tokens"]["input"], 67);
+        assert_eq!(whole["tokens"]["output"], 6);
+        assert_eq!(whole["cost"], json!([{"currency":"USD","nanos":73000}]));
+    }
 }
 
 #[test]

@@ -199,16 +199,6 @@ fn thalamus_payer_run_links_replay_frozen_head_and_worker_attempts() {
     );
 }
 
-fn v1_sessions(state: &SharedState) -> Value {
-    crate::ops::dispatch_with_clock(
-        state,
-        crate::ops::OP_RUNS_LIST,
-        json!({"from_ms":-3_600_000,"to_ms":7_200_000}),
-        || AT,
-    )
-    .unwrap()
-}
-
 #[test]
 fn thalamus_payer_run_links_fill_already_mirrored_rows_and_dirty_only_linked_hours() {
     use rusqlite::types::Value::{Integer, Null};
@@ -244,8 +234,6 @@ fn thalamus_payer_run_links_fill_already_mirrored_rows_and_dirty_only_linked_hou
     const CURSOR: &str = "SELECT through_seq,link_through_seq FROM thalamus_payer_cursor";
     let mirror = rows(&state, MIRROR);
     assert_eq!(mirror.len(), 3);
-    let sessions = v1_sessions(&state);
-    assert_eq!(sessions["totals"]["steps"], 2);
     let calls = rows(&state, "SELECT * FROM usage_event ORDER BY event_key");
     assert!(rows(&state, ATTEMPT_LINKS).is_empty());
     assert_eq!(rows(&state, CURSOR), [vec![Integer(3), Null]]);
@@ -316,7 +304,6 @@ fn thalamus_payer_run_links_fill_already_mirrored_rows_and_dirty_only_linked_hou
         rows(&state, "SELECT * FROM usage_event ORDER BY event_key"),
         calls
     );
-    assert_eq!(v1_sessions(&state), sessions);
 
     state.with_conn(|conn| {
         for sql_text in [

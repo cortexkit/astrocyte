@@ -359,7 +359,7 @@ pub(super) fn params_schema() -> Value {
     let quota = operation_params_schema(super::OP_QUOTA_HISTORY);
     let runs = operation_params_schema(super::OP_RUNS_LIST);
     let detail = operation_params_schema(super::OP_RUNS_DETAIL);
-    let mut list = part_schema(&runs["oneOf"][1], SharePart::RunsList, &integer);
+    let mut list = part_schema(&runs, SharePart::RunsList, &integer);
     list["properties"].as_object_mut().unwrap().remove("after");
     list["properties"]["position"] = closed_object(
         &["sort_start_ms", "kind", "id", "computer"],
@@ -372,8 +372,8 @@ pub(super) fn params_schema() -> Value {
         part_schema(&report, SharePart::Report, &integer),
         part_schema(&quota, SharePart::Quota, &integer),
         list,
+        part_schema(&detail["oneOf"][0], SharePart::RunsDetail, &integer),
         part_schema(&detail["oneOf"][1], SharePart::RunsDetail, &integer),
-        part_schema(&detail["oneOf"][2], SharePart::RunsDetail, &integer),
         part_schema(&closed_object(&["provider","interval_start_ms","interval_end_ms","snapshot_at_ms"], json!({
             "provider": string,
             "interval_start_ms": integer,

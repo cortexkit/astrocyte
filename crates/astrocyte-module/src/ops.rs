@@ -473,17 +473,20 @@ fn operation_params_schema(name: &str) -> Value {
             &["agent_id"],
             json!({"agent_id": string, "project_id": optional_string}),
         ),
-        OP_RUNS_LIST => runs_list_params_schema(i64_value, optional_u32, string, optional_string),
+        OP_RUNS_LIST => closed_object(
+            &["v", "from_ms", "to_ms"],
+            json!({"v":{"enum":[2]},"from_ms":i64_value,"to_ms":i64_value,"limit":optional_u32,
+                "after":optional_string,"computers":computers_member::schema(),
+                "include_unmanaged":{"type":"boolean"},"where":runs_filters_schema(&string, &optional_string)}),
+        ),
         OP_RUNS_ROWS => closed_object(
             &["v", "keys", "from_ms", "to_ms"],
             json!({"v":{"enum":[2]},"keys":{"type":"array","maxItems":200,"items":execution_key_schema()},
                 "from_ms":i64_value,"to_ms":i64_value,"where":runs_filters_schema(&string, &optional_string),
                 "include_unmanaged":{"type":"boolean"}}),
         ),
-        OP_RUNS_DETAIL => {
-            runs_detail_params_schema(i64_value, optional_u32, string, optional_string)
-        }
-        OP_RUNS_SUBSCRIBE => closed_object(&[], json!({"v":{"enum":[1,2]}})),
+        OP_RUNS_DETAIL => runs_detail_params_schema(i64_value, optional_string),
+        OP_RUNS_SUBSCRIBE => closed_object(&["v"], json!({"v":{"enum":[2]}})),
         OP_QUOTA_HISTORY => closed_object(
             &["from_ms", "to_ms", "grain"],
             json!({
@@ -553,66 +556,18 @@ fn execution_key_schema() -> Value {
     ]})
 }
 
-fn runs_detail_params_schema(
-    i64_value: Value,
-    optional_u32: Value,
-    string: Value,
-    optional_string: Value,
-) -> Value {
-    let v1 = closed_object(
-        &["key"],
-        json!({"v":{"enum":[1]},"key":{"oneOf":[
-        closed_object(&["kind","harness","session"],json!({"kind":{"enum":["session"]},"harness":string,"session":string})),
-        closed_object(&["kind","harness","run_id"],json!({"kind":{"enum":["run"]},"harness":string,"run_id":string})),
-        closed_object(&["kind","harness","flow_id"],json!({"kind":{"enum":["flow"]},"harness":string,"flow_id":string}))
-    ]},"limit":optional_u32,"after":optional_string}),
-    );
+/// A detail range has both ends or neither, so there is one form for each.
+fn runs_detail_params_schema(i64_value: Value, optional_string: Value) -> Value {
     let common = json!({"v":{"enum":[2]},"key":execution_key_schema(),"computers":computers_member::schema(),
         "limit":{"type":["integer","null"],"minimum":1,"maximum":200},"after":optional_string});
     let mut ranged = common.clone();
     ranged["from_ms"] = i64_value.clone();
     ranged["to_ms"] = i64_value;
-    let mut schema = closed_object(
-        &["key"],
-        json!({"v":{"enum":[1,2]},"key":{"type":"object"},
-         "limit":optional_u32,"after":optional_string,"from_ms":ranged["from_ms"],"to_ms":ranged["to_ms"],
-         "computers":computers_member::schema()}),
-    );
+    let mut schema = closed_object(&["v", "key"], ranged.clone());
     schema["oneOf"] = json!([
-        v1,
         closed_object(&["v", "key"], common),
         closed_object(&["v", "key", "from_ms", "to_ms"], ranged)
     ]);
-    schema
-}
-
-fn runs_list_params_schema(
-    i64_value: Value,
-    optional_u32: Value,
-    string: Value,
-    optional_string: Value,
-) -> Value {
-    let properties = json!({"v":{"enum":[1,2]},"from_ms":i64_value,"to_ms":i64_value,
-    "harness":optional_string,"limit":optional_u32,"after":optional_string,"computers":computers_member::schema(),
-    "include_unmanaged":{"type":"boolean"},"where":runs_filters_schema(&string, &optional_string)});
-    let variant = |version, required: &[&str], excluded: &[&str]| {
-        let mut properties = properties.as_object().unwrap().clone();
-        for field in excluded {
-            properties.remove(*field);
-        }
-        properties.insert("v".into(), json!({"enum":[version]}));
-        closed_object(required, Value::Object(properties))
-    };
-    let variants = json!([
-        variant(
-            1,
-            &["from_ms", "to_ms"],
-            &["where", "include_unmanaged", "computers"]
-        ),
-        variant(2, &["v", "from_ms", "to_ms"], &["harness"])
-    ]);
-    let mut schema = closed_object(&["from_ms", "to_ms"], properties);
-    schema["oneOf"] = variants;
     schema
 }
 
@@ -643,34 +598,23 @@ pub(crate) fn map_runs_error(error: astrocyte_core::runs::Error) -> (String, Str
         astrocyte_core::runs::Error::Store(error) => map_report_error(error),
     }
 }
-fn runs_v2(params: &mut Value) -> Result<bool, (String, String)> {
-    match params.get("v").map(Value::as_u64) {
-        None => Ok(false),
-        Some(Some(1)) => {
-            params.as_object_mut().unwrap().remove("v");
-            Ok(false)
-        }
-        Some(Some(2)) => Ok(true),
-        _ => Err(map_runs_error(astrocyte_core::runs::Error::Refusal(
-            "invalid_request",
-        ))),
+/// Runs list, detail and watch requests must select version 2. Another version,
+/// or none, is refused before the rest of the request is read, because its
+/// members have a different meaning there.
+pub(crate) fn require_runs_v2(params: &Value, method_params: &str) -> Result<(), (String, String)> {
+    if params.get("v").and_then(Value::as_u64) == Some(2) {
+        Ok(())
+    } else {
+        Err((
+            "invalid_request".into(),
+            format!("{method_params}: only v: 2 is served"),
+        ))
     }
 }
 
 fn op_runs_list(state: &SharedState, mut params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    if runs_v2(&mut params)? {
-        return op_runs_list_v2(state, params, clock());
-    }
-    let request = serde_json::from_value(params)
-        .map_err(|e| ("malformed".into(), format!("runs list params: {e}")))?;
-    read_value(state, |conn| {
-        astrocyte_core::runs::list(conn, &request)
-            .map(|reply| json!(reply))
-            .map_err(map_runs_error)
-    })
-}
-
-fn op_runs_list_v2(state: &SharedState, mut params: Value, now: i64) -> OpResult {
+    require_runs_v2(&params, "runs list v2 params")?;
+    let now = clock();
     let computers = computers_member::take(&mut params, "invalid_request", "runs list v2 params")?;
     if computers == computers_member::Computers::Fleet {
         return crate::fleet::dispatch(state, OP_RUNS_LIST, params, || now);
@@ -696,6 +640,7 @@ fn op_runs_list_v2(state: &SharedState, mut params: Value, now: i64) -> OpResult
         .map_err(map_runs_error)
     })
 }
+
 fn op_runs_rows(state: &SharedState, params: Value, now: i64) -> OpResult {
     let request = serde_json::from_value(params)
         .map_err(|e| ("invalid_request".into(), format!("runs rows params: {e}")))?;
@@ -716,37 +661,23 @@ fn op_runs_rows(state: &SharedState, params: Value, now: i64) -> OpResult {
 }
 
 fn op_runs_detail(state: &SharedState, mut params: Value, clock: impl FnOnce() -> i64) -> OpResult {
-    if runs_v2(&mut params)? {
-        let computers =
-            computers_member::take(&mut params, "invalid_request", "runs detail v2 params")?;
-        if computers == computers_member::Computers::Fleet {
-            return crate::fleet::dispatch(state, OP_RUNS_DETAIL, params, clock);
-        }
-        let request = serde_json::from_value(params).map_err(|e| {
-            (
-                "invalid_request".into(),
-                format!("runs detail v2 params: {e}"),
-            )
-        })?;
-        let now = clock();
-        let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
-        let computer = state.attested_computer();
-        return read_value(state, |conn| {
-            astrocyte_core::execution::read::detail(
-                conn,
-                &request,
-                computer.as_deref(),
-                status,
-                now,
-            )
-            .map(|reply| json!(reply))
-            .map_err(map_runs_error)
-        });
+    require_runs_v2(&params, "runs detail v2 params")?;
+    let computers =
+        computers_member::take(&mut params, "invalid_request", "runs detail v2 params")?;
+    if computers == computers_member::Computers::Fleet {
+        return crate::fleet::dispatch(state, OP_RUNS_DETAIL, params, clock);
     }
-    let request = serde_json::from_value(params)
-        .map_err(|e| ("malformed".into(), format!("runs detail params: {e}")))?;
+    let request = serde_json::from_value(params).map_err(|e| {
+        (
+            "invalid_request".into(),
+            format!("runs detail v2 params: {e}"),
+        )
+    })?;
+    let now = clock();
+    let status = crate::run_status::snapshot(state, now, tokio::time::Instant::now());
+    let computer = state.attested_computer();
     read_value(state, |conn| {
-        astrocyte_core::runs::detail(conn, &request)
+        astrocyte_core::execution::read::detail(conn, &request, computer.as_deref(), status, now)
             .map(|reply| json!(reply))
             .map_err(map_runs_error)
     })
@@ -2284,9 +2215,9 @@ mod tests {
         (OP_MULTIPLIER_RECOMPUTE, "multiplier recompute params: "),
         (OP_CACHE_SESSIONS, "cache sessions params: "),
         (OP_CACHE_STEPS, "cache steps params: "),
-        (OP_RUNS_LIST, "runs list params: "),
+        (OP_RUNS_LIST, "runs list v2 params: "),
         (OP_RUNS_ROWS, "runs rows params: "),
-        (OP_RUNS_DETAIL, "runs detail params: "),
+        (OP_RUNS_DETAIL, "runs detail v2 params: "),
         (OP_RUNS_SUBSCRIBE, "runs subscribe params: "),
         (OP_QUOTA_HISTORY, "quota history params: "),
         (OP_STEPS_SUBSCRIBE, "steps subscribe params: "),
@@ -2299,7 +2230,14 @@ mod tests {
     fn decode_refusal_code(name: &str) -> &'static str {
         if name == OP_WATERMARK_GET {
             "invalid_params"
-        } else if name == OP_RUNS_ROWS {
+        } else if [
+            OP_RUNS_LIST,
+            OP_RUNS_ROWS,
+            OP_RUNS_DETAIL,
+            OP_RUNS_SUBSCRIBE,
+        ]
+        .contains(&name)
+        {
             "invalid_request"
         } else if name == OP_SHARE_READ {
             "not_permitted"
@@ -2560,8 +2498,8 @@ mod tests {
             ),
             sample(
                 OP_RUNS_SUBSCRIBE,
-                vec![json!({}), json!({"v":2})],
-                json!({"after":"old"}),
+                vec![json!({"v":2})],
+                json!({"v":2,"after":"old"}),
             ),
             sample(
                 OP_STEPS_READ,
@@ -2578,11 +2516,11 @@ mod tests {
             sample(
                 OP_RUNS_LIST,
                 vec![
-                    json!({"from_ms":0,"to_ms":1}),
-                    json!({"from_ms":0,"to_ms":1,"harness":null,"limit":50,"after":null}),
+                    json!({"v":2,"from_ms":0,"to_ms":1}),
+                    json!({"v":2,"from_ms":0,"to_ms":1,"limit":50,"after":null}),
                     json!({"v":2,"from_ms":0,"to_ms":1,"where":{"status":["stopped"]},"include_unmanaged":true,"computers":"this"}),
                 ],
-                json!({"from_ms":"bad","to_ms":1}),
+                json!({"v":2,"from_ms":"bad","to_ms":1}),
             ),
             sample(
                 OP_QUOTA_HISTORY,
@@ -2604,12 +2542,11 @@ mod tests {
             sample(
                 OP_RUNS_DETAIL,
                 vec![
-                    json!({"key":{"kind":"session","harness":"opencode","session":"ses_synthetic"}}),
-                    json!({"key":{"kind":"run","harness":"broca","run_id":"run-sid-Synthetic"},"limit":200,"after":null}),
-                    json!({"key":{"kind":"flow","harness":"broca","flow_id":"flow-synthetic"}}),
+                    json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"thalamus","turn_id":"turn"}}}),
+                    json!({"v":2,"key":{"computer":"fixture","kind":"job","id":{"job_kind":"seat","id":"attempt"}},"limit":200,"after":null}),
                     json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","run_id":"run"}},"from_ms":0,"to_ms":1,"computers":"this"}),
                 ],
-                json!({"key":{"kind":"run","harness":"broca","session":"wrong"}}),
+                json!({"v":2,"key":{"computer":"fixture","kind":"run","id":{"runner":"broca","turn_id":"wrong"}}}),
             ),
             // Watermark has no request members, so an unknown member is the
             // refusal sample, matching the capability's vectors.
@@ -2805,12 +2742,38 @@ mod tests {
             .map(|(_, marker)| *marker)
             .unwrap_or_else(|| panic!("{name} has no handler marker"));
         match dispatch(state, name, params.clone()) {
-            Err((code, message))
-                if code == decode_refusal_code(name) && message.starts_with(marker) =>
-            {
-                Some(message)
-            }
+            Err((_, message)) if message.starts_with(marker) => Some(message),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn runs_requests_without_version_two_are_refused_naming_it() {
+        let state = test_state();
+        for (name, params) in [
+            (OP_RUNS_LIST, json!({"from_ms":0,"to_ms":300})),
+            (
+                OP_RUNS_DETAIL,
+                json!({"key":{"kind":"session","harness":"pi","session":"fixture"}}),
+            ),
+            (OP_RUNS_SUBSCRIBE, json!({})),
+        ] {
+            let schema = operation_params_schema(name);
+            for version in [None, Some(json!(1)), Some(json!(3)), Some(json!("2"))] {
+                for computers in [None, Some("fleet")] {
+                    let mut params = params.clone();
+                    if let Some(version) = &version {
+                        params["v"] = version.clone();
+                    }
+                    if let Some(computers) = computers {
+                        params["computers"] = json!(computers);
+                    }
+                    assert!(schema_accepts(&schema, &params).is_err(), "{name} {params}");
+                    let (code, message) = dispatch(&state, name, params.clone()).unwrap_err();
+                    assert_eq!(code, "invalid_request", "{name} {params}");
+                    assert!(message.contains("v: 2"), "{name} {params}: {message}");
+                }
+            }
         }
     }
 

@@ -584,9 +584,9 @@ Rules that affect what is recorded:
   context tier the call is priced in.
   A compaction is not a step of the chat. Its prompt differs from the replies', so
   among the steps it would look as if the chat had lost its cache. The step feed
-  and the cache reads therefore leave it out (`cache_diagnostics.rs`). Runs
-  includes its tokens and cost and lists it among the session's items, but
-  doesn't count it as a step (`runs.rs`).
+  and the cache reads therefore leave it out (`cache_diagnostics.rs`). The
+  stored hourly run totals include its tokens and cost but don't count it as a
+  step (`runs.rs`).
   The rows of a declared store are skipped, because the payer records already
   carry its compactions (see the
   [payer-records contract](thalamus-payer-records-contract.md)).

@@ -25,20 +25,16 @@ const WATERMARK: &str = "SELECT COALESCE((SELECT MAX(event_key) FROM usage_event
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Notice {
     pub(crate) cursor: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    revision: Option<i64>,
-}
-
-#[derive(PartialEq, Eq)]
-struct Mark {
-    ledger: (i64, i64, u64),
     revision: i64,
 }
 
+/// The newest event and charge keys, the rebuilt summary hours counted since
+/// the process started, and the execution revision.
+type Mark = (i64, i64, u64, i64);
+
 pub(crate) struct Hub {
     summary: AtomicU64,
-    v1: watch::Sender<Notice>,
-    v2: watch::Sender<Notice>,
+    notices: watch::Sender<Notice>,
     last: Mutex<Option<Mark>>,
 }
 
@@ -46,8 +42,7 @@ impl Default for Hub {
     fn default() -> Self {
         Self {
             summary: AtomicU64::new(0),
-            v1: watch::channel(Notice::default()).0,
-            v2: watch::channel(Notice::default()).0,
+            notices: watch::channel(Notice::default()).0,
             last: Mutex::new(None),
         }
     }
@@ -56,7 +51,7 @@ impl Default for Hub {
 impl Hub {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn subscribers(&self) -> usize {
-        self.v1.receiver_count() + self.v2.receiver_count()
+        self.notices.receiver_count()
     }
     fn snapshot(&self, conn: &Connection) -> Result<(), String> {
         let (event, charge, revision): (i64, i64, i64) = conn
@@ -69,23 +64,14 @@ impl Hub {
             .last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mark = Mark {
-            ledger: (event, charge, summary),
-            revision,
-        };
+        let mark = (event, charge, summary, revision);
         if last.as_ref() != Some(&mark) {
             // This is a process-held watch, not a durable resume position. The
             // summary counter restarts with the process and can repeat a cursor;
             // subscribers reconnect and re-read rather than resume across restarts.
-            if last.as_ref().is_none_or(|last| last.ledger != mark.ledger) {
-                self.v1.send_replace(Notice {
-                    cursor: format!("runs1:{event:016x}:{charge:016x}:{summary:016x}"),
-                    revision: None,
-                });
-            }
-            self.v2.send_replace(Notice {
+            self.notices.send_replace(Notice {
                 cursor: format!("runs2:{event:016x}:{charge:016x}:{summary:016x}:{revision:016x}"),
-                revision: Some(revision),
+                revision,
             });
             *last = Some(mark);
         }
@@ -93,7 +79,7 @@ impl Hub {
     }
 
     pub(crate) fn committed(&self, conn: &Connection) {
-        if self.v1.receiver_count() == 0 && self.v2.receiver_count() == 0 {
+        if self.notices.receiver_count() == 0 {
             return;
         }
         if let Err(error) = self.snapshot(conn) {
@@ -106,38 +92,22 @@ impl Hub {
         self.committed(conn);
     }
 
-    pub(crate) fn open(
-        &self,
-        conn: &Connection,
-        v2: bool,
-    ) -> Result<watch::Receiver<Notice>, String> {
+    pub(crate) fn open(&self, conn: &Connection) -> Result<watch::Receiver<Notice>, String> {
         self.snapshot(conn)?;
-        Ok(if v2 { &self.v2 } else { &self.v1 }.subscribe())
+        Ok(self.notices.subscribe())
     }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
-    #[serde(default = "v1")]
-    v: u32,
-}
-
-fn v1() -> u32 {
-    1
+    #[serde(rename = "v")]
+    _version: u32,
 }
 
 impl Request {
     pub(crate) fn parse(params: Value) -> Result<Self, (String, String)> {
-        if params
-            .get("v")
-            .is_some_and(|v| !matches!(v.as_u64(), Some(1 | 2)))
-        {
-            return Err((
-                "invalid_request".into(),
-                "runs subscribe version must be 1 or 2".into(),
-            ));
-        }
+        crate::ops::require_runs_v2(&params, "runs subscribe params")?;
         serde_json::from_value(params).map_err(|error| {
             (
                 "malformed".into(),
@@ -160,10 +130,9 @@ pub async fn subscribe(
     sink: &dyn NoticeSink,
     mut stopping: watch::Receiver<bool>,
 ) -> HandlerOutcome {
-    let request = match Request::parse(params) {
-        Ok(request) => request,
-        Err((code, message)) => return refusal(&code, message),
-    };
+    if let Err((code, message)) = Request::parse(params) {
+        return refusal(&code, message);
+    }
     if *stopping.borrow() {
         return refusal(
             "draining",
@@ -176,7 +145,7 @@ pub async fn subscribe(
             format!("at most {MAX_FEED_SUBSCRIPTIONS} feed subscriptions may be open"),
         );
     };
-    let mut notices = match state.open_runs_watch(request.v == 2) {
+    let mut notices = match state.open_runs_watch() {
         Ok(notices) => notices,
         Err(error) => return refusal("internal", error),
     };

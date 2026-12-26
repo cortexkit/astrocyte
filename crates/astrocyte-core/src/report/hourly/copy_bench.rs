@@ -333,22 +333,6 @@ fn analytics_report_copy_measurement() {
             );
             tx.commit().unwrap();
         }
-        let started = Instant::now();
-        let list = crate::runs::list(
-            conn,
-            &crate::runs::ListRequest {
-                from_ms: from,
-                to_ms: to,
-                harness: None,
-                limit: None,
-                after: None,
-            },
-        )
-        .unwrap();
-        emit(
-            serde_json::json!({"mode":"analytics_runs_list","state":label,"seconds":started.elapsed().as_secs_f64(),"rows":list.rows.len()}),
-        );
-        json(&list)
     };
     if !rebuild {
         measure(&reader(&path), "supplied");
@@ -358,7 +342,7 @@ fn analytics_report_copy_measurement() {
     store::migrate_store(&store).unwrap();
     store.with_conn(|conn|conn.execute_batch("UPDATE summary_hour SET format_version=4; UPDATE summary_audit_state SET next_due_ms=9223372036854775807")).unwrap();
     let conn = reader(&path);
-    let stale = measure(&conn, "all_stale");
+    measure(&conn, "all_stale");
     let stale_count = || {
         conn.query_row(&format!("SELECT COUNT(*) FROM summary_hour WHERE built_revision IS NOT revision OR format_version IS NOT {FORMAT} OR EXISTS(SELECT 1 FROM summary_dirty_hour d WHERE d.kind=summary_hour.kind AND d.hour_number=summary_hour.hour_number)"),[],|r|read_sql_integer::<u64>(r, 0)).unwrap()
     };
@@ -380,11 +364,7 @@ fn analytics_report_copy_measurement() {
     emit(
         serde_json::json!({"mode":"analytics_full_rebuild","seconds":started.elapsed().as_secs_f64(),"hours":hours,"format":FORMAT}),
     );
-    assert_eq!(
-        stale,
-        measure(&conn, "clean"),
-        "Runs must survive the shared-format rebuild unchanged"
-    );
+    measure(&conn, "clean");
 }
 
 fn emit(value: serde_json::Value) {

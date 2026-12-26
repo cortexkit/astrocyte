@@ -87,7 +87,7 @@ fn runs_reads_and_notices_stay_current_between_open_hour_rebuilds() {
     assert_eq!(open_dirty(), None);
     assert_eq!(read()["tokens"]["input"], 12);
 
-    let notices = state.open_runs_watch(true).unwrap();
+    let notices = state.open_runs_watch().unwrap();
     ingest("second", HOUR + 2, 20);
     assert!(
         notices.has_changed().unwrap(),

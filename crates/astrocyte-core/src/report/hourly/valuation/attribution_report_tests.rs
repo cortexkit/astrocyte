@@ -116,27 +116,6 @@ fn runs_v2_backfill_keeps_spend_report_on_clean_summaries() {
     };
     let ordinary_before = read(&unfiltered);
     let filtered_before = read(&filtered);
-    let runs_v1 = || {
-        super::perf_tests::captured(&conn, || {
-            let reply = crate::runs::list(
-                &conn,
-                &crate::runs::ListRequest {
-                    from_ms: 0,
-                    to_ms: DAY_MS,
-                    harness: None,
-                    limit: None,
-                    after: None,
-                },
-            )
-            .unwrap();
-            assert!(!reply.rows.is_empty());
-            serde_json::to_vec(&reply).unwrap()
-        })
-    };
-    let (runs_before, runs_sql_before, _) = runs_v1();
-    assert!(runs_sql_before
-        .iter()
-        .any(|sql| sql.contains("summary_run_cell")));
     assert!(ordinary_before
         .1
         .iter()
@@ -168,8 +147,6 @@ fn runs_v2_backfill_keeps_spend_report_on_clean_summaries() {
         filtered_before,
         "the migration changed the filtered report or its query path"
     );
-    let (runs_after, runs_sql_after, _) = runs_v1();
-    assert_eq!((runs_after, runs_sql_after), (runs_before, runs_sql_before));
 }
 
 fn broca_call(conn: &mut Connection, id: &str, at: i64, run: &str) {
@@ -594,28 +571,19 @@ fn unknown_basis_derived_and_stored_heads_have_identical_reader_replies() {
             subscription_report(old, &SubscriptionReportRequest {}).unwrap(),
             subscription_report(new, &SubscriptionReportRequest {}).unwrap(),
         );
-        let list = runs::ListRequest {
-            from_ms: 0,
-            to_ms: DAY_MS,
-            harness: None,
-            limit: None,
-            after: None,
+        let items = |db: &Connection| {
+            let keys: Vec<i64> = db
+                .prepare("SELECT event_key FROM usage_event ORDER BY event_id")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            runs::detail_items(db, &keys).unwrap()
         };
-        let detail = runs::DetailRequest {
-            key: runs::RunKey::Session {
-                harness: "opencode".into(),
-                session: "session-a".into(),
-            },
-            limit: None,
-            after: None,
-        };
-        let listed = runs::list(new, &list).unwrap();
-        assert!(!listed.rows.is_empty());
-        same_bytes(runs::list(old, &list).unwrap(), listed);
-        same_bytes(
-            runs::detail(old, &detail).unwrap(),
-            runs::detail(new, &detail).unwrap(),
-        );
+        let derived = items(new);
+        assert!(!derived.is_empty());
+        same_bytes(items(old), derived);
         if rebuilt {
             for grouping in [json!(["alfonso"]), json!(["plan"])] {
                 let request = request(json!({"grouping":grouping}));

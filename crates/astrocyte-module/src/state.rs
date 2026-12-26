@@ -1219,9 +1219,8 @@ impl SharedState {
 
     pub(crate) fn open_runs_watch(
         &self,
-        v2: bool,
     ) -> Result<tokio::sync::watch::Receiver<crate::runs_feed::Notice>, String> {
-        self.with_conn(|conn| self.0.runs_feed.open(conn, v2))
+        self.with_conn(|conn| self.0.runs_feed.open(conn))
     }
 
     pub(crate) fn runs_totals(&self) -> &astrocyte_core::execution::read::TotalsCache {

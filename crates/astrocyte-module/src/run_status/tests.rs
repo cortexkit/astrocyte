@@ -63,15 +63,16 @@ fn execution_backfill_startup_serves_with_fifty_thousand_atoms_still_queued() {
     assert!(!backfill_tick(&state));
     // The served read works without requiring any projection work, and the
     // first post-registration read can see exactly what remains to catch up.
+    state.identify_budget_computer(Some("00000000000000000000000000000001".parse().unwrap()));
     state.acknowledge_module_hello();
     let response = crate::ops::dispatch_with_clock(
         &state,
         crate::ops::OP_RUNS_LIST,
-        json!({"from_ms":0,"to_ms":20}),
+        json!({"v":2,"from_ms":0,"to_ms":20}),
         || 20,
     )
     .unwrap();
-    assert_eq!(response["totals"]["steps"], 1);
+    assert_eq!(response["totals"]["executions"], 0);
     assert_eq!(queue_len(&state), 50_001);
     assert_eq!(
         state

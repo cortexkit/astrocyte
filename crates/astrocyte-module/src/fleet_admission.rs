@@ -66,7 +66,7 @@ fn requests_fleet(method: &str, params: &Value) -> bool {
     params.get("computers").and_then(Value::as_str) == Some("fleet")
         && match method {
             ops::OP_REPORT | ops::OP_QUOTA_HISTORY => true,
-            // Runs v1 still lets its closed decoder refuse the unknown member.
+            // A Runs request without `v: 2` is refused for its version later.
             ops::OP_RUNS_LIST | ops::OP_RUNS_DETAIL => {
                 params.get("v").and_then(Value::as_u64) == Some(2)
             }
@@ -329,7 +329,7 @@ mod tests {
         ]
     }
 
-    async fn assert_runs_v1_refuses_fleet(route: &mut ServingRoute, channel: u16) {
+    async fn assert_fleet_runs_need_v2(route: &mut ServingRoute, channel: u16) {
         for (method, mut params) in [
             (ops::OP_RUNS_LIST, json!({"from_ms":0,"to_ms":300})),
             (
@@ -339,10 +339,10 @@ mod tests {
         ] {
             params["computers"] = json!("fleet");
             let reply = route.call(channel, method, &params).await;
-            assert_refused(&reply, "malformed", method);
+            assert_refused(&reply, "invalid_request", method);
             params["v"] = json!(1);
             let reply = route.call(channel, method, &params).await;
-            assert_refused(&reply, "malformed", method);
+            assert_refused(&reply, "invalid_request", method);
         }
     }
 
@@ -447,7 +447,7 @@ mod tests {
                 assert_refused(&reply, code, method);
             }
         }
-        assert_runs_v1_refuses_fleet(&mut route, 5).await;
+        assert_fleet_runs_need_v2(&mut route, 5).await;
 
         let mut params = json!({"v":2,"from_ms":0,"to_ms":300});
         let absent = route.call(5, ops::OP_RUNS_LIST, &params).await;

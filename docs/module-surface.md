@@ -134,10 +134,10 @@ Test: `every_operation_name_reaches_its_own_handler`.
 | `spend.multiplier.pace` | read | `quota_provider`, `from_ms`, `to_ms`, `plan?`, `pool?` |
 | `usage.cache.sessions` | read | `since_ms?`, `harness?`, `limit?` |
 | `usage.cache.steps` | read | `harness`, `session`, `limit?`, `after_cursor?` or `before_cursor?` |
-| `usage.runs.list` | read | `v?`, `from_ms`, `to_ms`, `limit?`, `after?`; `harness?` in v1, `where?`, `include_unmanaged?`, `computers?` in v2 |
+| `usage.runs.list` | read | `v: 2`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?`, `limit?`, `after?`, `computers?` |
 | `usage.runs.rows` | read | `v: 2`, `keys`, `from_ms`, `to_ms`, `where?`, `include_unmanaged?` |
-| `usage.runs.detail` | read | `v?`, `key`, `limit?`, `after?`; optional `from_ms` and `to_ms` together, and `computers?`, in v2 |
-| `usage.runs.subscribe` | read, watch | `v?` |
+| `usage.runs.detail` | read | `v: 2`, `key`, `limit?`, `after?`, `computers?`; optional `from_ms` and `to_ms` together |
+| `usage.runs.subscribe` | read, watch | `v: 2` |
 | `spend.quota.history` | read | `from_ms`, `to_ms`, `grain`, `quota_providers?`, `computers?` |
 | `usage.steps.subscribe` | read, watch | `harness?`, `session?` |
 | `usage.steps.read` | read | `after?`, `limit?`, `harness?`, `session?` |
@@ -414,8 +414,8 @@ Reads never write. A refusal on a read is one of the codes below.
 
 ### Fleet reads
 
-`spend.report`, `spend.quota.history`, `usage.runs.list` (v2) and
-`usage.runs.detail` (v2) accept `computers: "this"` or `computers: "fleet"`.
+`spend.report`, `spend.quota.history`, `usage.runs.list` and
+`usage.runs.detail` accept `computers: "this"` or `computers: "fleet"`.
 Omitting `computers` is the same as `"this"`: the reply is byte-for-byte the
 local reply, and no discovery or peer request runs. `"fleet"` needs this
 computer's attested box ID and a successful Connected Devices roster. If
@@ -1655,124 +1655,29 @@ Absent, excluded and newly appearing payer stores are covered by
 `payer_watermark_excluded_source_serves_only_session_progress` and
 `payer_watermark_store_appearing_after_absence_cannot_pass_its_uncommitted_first_row`.
 
-### 4.4 Runs cost reads (`usage-runs-v1`)
+### 4.4 Runs cost reads
 
-These reads serve machine-wide session, BROCA run and BROCA flow costs from the
-ledger, never from client-side pricing. They share the live feed's admission
+These reads serve machine-wide costs of agent runs and jobs from the ledger,
+never from client-side pricing. They share the live feed's admission
 check: `Principal::Direct` and reserved `callosum` routes with a `fed-phone:`
 or `fed-app:` identity harness. Every other caller is refused `not_permitted` before operation-specific parameters are decoded.
 The Callosum declaration exposes all three Runs reads to paired phones and
-desktop apps. List and detail can select the fleet in v2; rows reads only this
+desktop apps. List and detail can select the fleet; rows reads only this
 computer.
 Each reply is the response frame's `result`, read from one SQLite snapshot.
 
-**Keys** are closed tagged objects:
+List, rows, detail and subscribe requests carry `v: 2`. A list, detail or
+subscribe request without `v`, or with any other version, is refused
+`invalid_request` with a message that names `v: 2`. Version 1 listed sessions,
+runs and flows separately and is no longer served. Test:
+`runs_requests_without_version_two_are_refused_naming_it`.
 
-- `{"kind":"session","harness":h,"session":s}`: `(producer, session)`, not
-  the ledger's optional hosting-harness attribution. Harnesses are `opencode`
-  (both versions), `claude-code`, `codex`, `pi`, `gemini`, `goose`, `omp`, `kimi`.
-- `{"kind":"run","harness":"broca","run_id":r}`: BROCA `run_ref`, verbatim.
-- `{"kind":"flow","harness":"broca","flow_id":f}`: BROCA batch `flow_ref`.
-
-Run rows also carry `session` when any fact of the run records its label, even
-if that fact is outside the requested range. It is absent for unlabelled runs;
-no label is fabricated and no run is dropped. Flow rows carry `work_class` when
-recorded; no additional flow-launcher identity is inferred.
-
-**`usage.runs.list` request:** `{from_ms, to_ms, harness?, limit?, after?}`.
-The half-open range must satisfy `from_ms < to_ms` and span at most 31 days.
-`limit` defaults to 50 and must be 1–200. `harness` filters the key's harness.
-`after` is the opaque `next` from a previous page with the same range/filter.
-
-Reply: `{rows, totals:{rows, steps, tokens, cost}, next?}`. Range totals are on
-**every** page and cover the entire filtered range. Each row is
-`{key, first_at_ms, last_at_ms, steps, tokens, cost, pricing_unit, models}`;
-models are `{provider, model, steps, tokens, cost}` splits of exactly the same
-figures. Missing provider/model identity is `null`. Every figure counts only
-facts with `occurred_at_ms` in the range. Undated facts are not listed.
-Rows sort by newest `last_at_ms`, then canonical key; the cursor resumes after
-that pair. `next` is absent on the last page. A concurrently active key may move
-to the first page: restart paging on a feed notice rather than merging snapshots.
-
-**`usage.runs.detail` request:** `{key, limit?, after?}`. `limit` defaults to 200
-and must be 1–1000. Reply: `{key, pricing_unit, items, totals:{tokens,cost}, next?}`.
-Totals cover the entire key, not just the page or the list's time range. Items
-sort oldest first, with undated (`occurred_at_ms: null`) items first and stable
-ledger order for ties. Harness items are
-`{step_ref, occurred_at_ms, provider, model, measurements}`: `step_ref` is the
-verbatim producer reference also used by the feed for step-based harnesses.
-A summary that OpenCode 2 asked a model for is an item too. Its `step_ref` starts
-with `compaction:`, it is in no feed, and `steps` doesn't count it, so a row's
-`steps` can be 0.
-Goose's reference identifies one request, or the total of a chat, not a feed call.
-BROCA attempt items carry a `step_ref` identifying the attempt share in the
-ledger, not its live feed step id. Other BROCA items carry `segment_ref`, the
-fact id.
-
-Pricing units are `step` for ordinary harnesses and BROCA runs with any attempt
-calls, `run_segment` for other BROCA runs and flows, and `session_total` for a
-Goose chat while some of its usage is recorded only as a total. A Goose chat with
-nothing but single requests is `step`. A BROCA `step` run can still have
-`segment_ref` items for unmarked segments such as warm calls. The detail of a
-`session_total` chat has one item for that total and one for each later request.
-Segment/session-total costs belong to the run/session as a whole; clients must
-not divide them over feed calls.
-
-**Tokens** have optional `input`, `output`, `reasoning`, `cache_read`, and
-`cache_write` integer members. Missing is not zero: a role is absent when no
-included event reports an exact whole-token quantity. A role total too large to
-represent is also left out, just like an unknown total. Exact decimal encodings
-are normalized (100 × 10^-1 contributes 10). Genuinely fractional quantities
-are omitted from integer totals without rounding and preserved exactly in detail. `output` includes reasoning, as on the feed;
-`reasoning` is its breakdown. Stored detail roles remain disjoint.
-
-**Cost** is `{priced, covered_measurements, unpriced_measurements,
-unpriced_by_reason, pending_measurements}`. `priced` maps currency to signed
-integer nanos and includes only current `priced` charges; it is `{}` if none.
-Covered/unpriced/pending counts are never folded into money. Reasons are the
-ledger's closed set, including `no_rate`, `no_catalog_coverage`, `rate_tiered`
-(the prompt is unknown, or it is above a context threshold and the event can sum up
-several requests; one request above a threshold is priced at that tier),
-`rate_inherited`, and `stated_zero_requires_policy` (the provider states the rate
-as zero and none of its own token rates for the model is above zero).
-Observed measurements count as unpriced under `unpriced_by_reason.observed_only`,
-never as pending or free.
-A billed measurement with no charge head is `unpriced` with reason
-`charge_basis_unknown` if the event's basis is unknown, and `pending` otherwise.
-All-zero counts plus empty `priced` means no measurements.
-
-Each detail measurement is `{role, unit, quantity, state, amount_nanos?,
-currency?, reason?}`. `quantity` is `{units, exponent}` (decimal ledger quantity),
-or `null` when unreported. State is `priced`, `covered`, `unpriced`, or `pending`.
-Only priced measurements carry amount/currency, and only unpriced measurements
-carry reason. Current means no charge row supersedes it, so repricing replaces
-figures rather than adding historical charges. List money excludes adjustments.
-
-List refusals: `malformed`, `invalid_range`, `range_too_large`, `invalid_request`
-(bad limit, harness or cursor/request mismatch), `not_permitted`. Detail refusals:
-`malformed`, `invalid_request`, `not_found` (no fact has that key), `not_permitted`.
-Pricing may lag ingestion; pending counts expose that lag. Subscribe to
-`usage.runs.subscribe` to re-read when calls or their recorded prices change.
-
-List totals use rebuildable key/model/hour cells maintained by the existing
-hourly dirty triggers, revision fence, bounded reducer, atomic publication and
-audit. Clean complete hours use cells; dirty/missing/partial hours use indexed
-base ranges in the same snapshot. Detail pages use key/time indexes with LIMIT;
-whole-key totals combine clean cells and dirty-hour base reductions.
-
-Synthetic vectors and SHA-256 checksums are published under
-`crates/astrocyte-module/test-vectors/usage-runs-v1/`. Tests regenerate frame bodies
-through the real dispatch and the serving path's shared permission refusal.
-
-#### Runs v2
-
-Select v2 with `v: 2`. Omitting `v` on list, detail or subscribe selects v1.
-V2 lists one row per execution: a job with its member runs, or one standalone
+The list has one row per execution: a job with its member runs, or one standalone
 run. Keys are `{computer, kind, id}`. A job ID is `{job_kind, id}` with kind
 `worker`, `seat` or `sidekick`; a run ID is `{runner:"broca", run_id}` or
 `{runner:"thalamus", turn_id}`. `kind` is `job` or `run` respectively.
 
-V2 list and rows take the same half-open range (at most 31 days), optional
+List and rows take the same half-open range (at most 31 days), optional
 `include_unmanaged` (default false) and `where`. Filter fields are arrays:
 `alfonso`, `project_id` and `workspace` accept names or `null` for unassigned;
 `work` accepts `{workload, task?}`, and `runner` accepts `{runner, harness?}`.
@@ -1808,7 +1713,7 @@ only when both are available from the same payer row. `host_harness` is the
 payer's exact harness string, not the Tracker's runner harness name. A job's
 `transcript.runs` uses the same locator for each Thalamus member.
 
-In v2 detail, each run's transcript locator can also carry `chat` (the
+In a detail, each run's transcript locator can also carry `chat` (the
 runner's `harness` and `session`), `system_mid`, `start_mid` and
 `first_reply_mid`. A job's detail gives each member its own references.
 `chat` identifies the chat to open, independently of the payer fields
@@ -1843,19 +1748,45 @@ appear in `left`. Totals always cover the entire filtered range, as on list.
 A malformed key, more than 200 keys, an unsupported version or an unknown
 status is `invalid_request`. A range over 31 days is `range_too_large`.
 
-Detail returns `{v, row, items, next?}` for the whole execution; items retain
-the v1 shape and order. The optional range adds `range` figures to the row and
-each model without filtering items. Without a range those figures are omitted;
-`whole` is always present. V2 detail and list default to 50 items and allow
-1–200. Continue with the same key and range on detail or the same range and
-filters on list; a mismatched cursor is `invalid_request`.
+Detail returns `{v, row, items, next?}` for the whole execution. The optional
+range adds `range` figures to the row and each model without filtering items.
+Without a range those figures are omitted; `whole` is always present. Detail and
+list default to 50 items and allow 1–200. Continue with the same key and range
+on detail or the same range and filters on list; a mismatched cursor is
+`invalid_request`. Detail refuses a key with no execution as `not_found`.
 
-V2 list and detail accept `computers`. With `"fleet"`, both add the
+Items are `{step_ref | segment_ref, reply_mid?, occurred_at_ms, provider, model,
+measurements}`, sorted oldest first, with undated (`occurred_at_ms: null`) items
+first and stable ledger order for ties. Missing provider or model identity is
+`null`. `step_ref` is the verbatim producer reference also used by the feed for
+step-based harnesses. The `step_ref` of a summary that OpenCode 2 asked a model
+for starts with `compaction:` and is in no feed. A BROCA attempt's
+`step_ref` identifies the attempt share in the ledger, not its live feed step id.
+Other BROCA items carry `segment_ref`, the fact id, instead: they cover a part of
+the run, so clients must not divide their cost over feed calls.
+
+Each measurement is `{role, unit, quantity, state, amount_nanos?, currency?,
+reason?}`. `quantity` is `{units, exponent}` (the exact decimal ledger quantity),
+or `null` when unreported. State is `priced`, `covered`, `unpriced` or `pending`.
+Only priced measurements carry amount and currency, and only unpriced
+measurements carry a reason from the ledger's closed set, including `no_rate`,
+`no_catalog_coverage`, `rate_tiered` (the prompt is unknown, or it is above a
+context threshold and the event can sum up several requests; one request above a
+threshold is priced at that tier), `rate_inherited`, and
+`stated_zero_requires_policy` (the provider states the rate as zero and none of
+its own token rates for the model is above zero). An observed measurement is
+`unpriced` with reason `observed_only`. A billed measurement with no charge head
+is `unpriced` with reason `charge_basis_unknown` if the event's basis is unknown,
+and `pending` otherwise. No charge row supersedes the one shown, so repricing
+replaces figures rather than adding historical charges. Stored roles are
+disjoint: `reasoning` is not part of `output` here, while token figures on rows
+and totals count it in `output`, as the feed does.
+
+List and detail accept `computers`. With `"fleet"`, both add the
 [fleet entries](#fleet-reads) and can refuse `fleet_unavailable` or
 `not_permitted` as described there. An invalid `computers` value (including
-null) is `invalid_request`. V1 list and detail, including requests that omit
-`v`, refuse a `computers` member as `malformed`. `usage.runs.rows` and
-`usage.runs.subscribe` do not have fleet forms.
+null) is `invalid_request`. `usage.runs.rows` and `usage.runs.subscribe` do not
+have fleet forms.
 
 Fleet list merges executions in descending start, kind and ID order, breaking
 equal sort tuples by ascending box ID. Its opaque cursor binds the request
@@ -1886,10 +1817,9 @@ sample sets; requests for both sets use `v: 2`.
 
 #### `usage.runs.subscribe`
 
-For `{}` or `{v: 1}`, each StreamData body is only `{"cursor":"<opaque>"}`.
-For `{v: 2}` the body is `{cursor, revision}` and lifecycle, attribution,
-membership and status-tick changes to the execution revision also send notices.
-The cursor advances within the process when a committed call, a new or superseding
+Each StreamData body is `{cursor, revision}`. Lifecycle, attribution, membership
+and status-tick changes to the execution revision send notices.
+The cursor also advances within the process when a committed call, a new or superseding
 charge head (the current recorded price row for a measurement), or a rebuilt
 run-summary hour could change Runs reads. A replacement charge preserves the
 earlier row and becomes the new head. The cursor is a change
@@ -1902,12 +1832,11 @@ Admission is exactly the Runs reads' admission: local apps and Callosum phone
 and desktop routes, not flows. The watch shares the step watch's 16 subscription slots and
 held-request pool. Opening refusals are `not_permitted`, `subscription_capacity`,
 `draining`, `malformed` (unknown parameters), and `invalid_request` (unsupported
-version). Cancellation ends with the same
+version, or none). Cancellation ends with the same
 `cancelled` error as the step watch; route closure and module shutdown end the
 stream. A slow subscriber receives the newest coalesced token rather than a
-queue of intermediate tokens. Synthetic request, notice and refusal vectors with
-checksums are in `crates/astrocyte-module/test-vectors/usage-runs-subscribe-v1/`.
-See also the [v2 watch vectors](../crates/astrocyte-module/test-vectors/usage-runs-subscribe-v2/README.md).
+queue of intermediate tokens. See the [synthetic request and
+notice](../crates/astrocyte-module/test-vectors/usage-runs-subscribe-v2/README.md).
 
 ### 4.5 Quota history (`spend.quota.history`)
 
