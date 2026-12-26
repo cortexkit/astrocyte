@@ -12,7 +12,7 @@ macro_rules! vector {
     ($name:literal) => {
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/test-vectors/colliculus-spend-limit-v1/astro/",
+            "/test-vectors/colliculus-spend-limit-v1.1/astro/",
             $name
         ))
     };
@@ -23,11 +23,11 @@ fn colliculus_spend_limit_vectors_match_upstream_checksums() {
     use sha2::{Digest, Sha256};
 
     let directory =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/colliculus-spend-limit-v1");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/colliculus-spend-limit-v1.1");
     let manifest = std::fs::read(directory.join("SHA256SUMS")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&manifest)),
-        "46c1ed76545bb216f0e070fe5a7b5c6c5a1114eae668b57cd91ec9379bbdcaf2"
+        "f2480fccfe773335d609f3e39ee0d47cfdf8d2854bf1d87244585f903a90db0a"
     );
     let listed: Vec<_> = std::str::from_utf8(&manifest)
         .unwrap()
@@ -50,6 +50,8 @@ fn colliculus_spend_limit_vectors_match_upstream_checksums() {
             "astro/job.usage.json",
             "astro/stream.requests.jsonl",
             "astro/stream.usage.json",
+            "astro/two-keys-no-room.requests.jsonl",
+            "astro/two-keys-room.requests.jsonl",
             "astro/unsent-job.requests.jsonl",
         ]
     );
@@ -64,12 +66,18 @@ fn verdict(state: &SharedState, params: &Value, now: i64) -> crate::ops::OpResul
     budget_verdict_for_module_with_clock(state, params, SOURCE_KEY, || now)
 }
 
-fn replay(name: &str, requests: &str) -> (SharedState, String, bool) {
+fn limited(limits: Value) -> SharedState {
     let state = test_state();
     let mut config = state.desired_config();
-    config.spend_limits = serde_json::from_value(json!({"overall":{"day_usd":1}})).unwrap();
+    config.spend_limits = serde_json::from_value(limits).unwrap();
     state.publish_desired(config, 1);
     state.reconcile_budget_in_utc_for_test(START);
+    state
+}
+
+/// `their_hold` is the hold ID that the recording got from its own Tracker.
+fn replay(name: &str, requests: &str, their_hold: &str) -> (SharedState, String, bool) {
+    let state = limited(json!({"overall":{"day_usd":1}}));
 
     let mut placement = String::new();
     let mut hold = String::new();
@@ -84,8 +92,7 @@ fn replay(name: &str, requests: &str) -> (SharedState, String, bool) {
             assert!(params.get("hold_id").is_none(), "{name}");
             placement = params["request_id"].as_str().unwrap().into();
         } else {
-            let fixture = if name == "unsent-job" { "unsent" } else { name };
-            assert_eq!(params["hold_id"], format!("example-{fixture}-hold"));
+            assert_eq!(params["hold_id"], their_hold);
             params["hold_id"] = json!(hold);
         }
         // A live extension is sent one minute after placement. Releases are
@@ -222,7 +229,7 @@ impl CatalogConnection for SpendLimitCatalog {
     ) -> Result<fusiform_protocol::StatusResponse, CatalogCallError> {
         Ok(serde_json::from_value(json!({
             "source":"spend-limit-fixture", "catalog_version":1,
-            "history_begins_at_ms":0, "model_count":2, "era_count":2, "recent_polls":[]
+            "history_begins_at_ms":0, "model_count":3, "era_count":3, "recent_polls":[]
         }))
         .unwrap())
     }
@@ -231,7 +238,7 @@ impl CatalogConnection for SpendLimitCatalog {
         &self,
         request: fusiform_protocol::CatalogGetRequest,
     ) -> Result<fusiform_protocol::CatalogGetResponse, CatalogCallError> {
-        // Price both models above their holds so status can show the full reservation cleared.
+        // Price the models above their holds so status can show the full reservation cleared.
         let per_second = |units: i64| {
             json!({"state":"priced", "units":units, "exponent":9, "currency":"USD",
                 "per":1, "increment":{"kind":"none"}, "minimum_quantity":{"kind":"none"},
@@ -241,7 +248,11 @@ impl CatalogConnection for SpendLimitCatalog {
             "source":"spend-limit-fixture", "resolved_at_ms":request.at_ms, "catalog_version":1,
             "models":{
                 "fixture/fixture-model":{"rate.input_audio.per_second":per_second(1_000_000)},
-                "openai/gpt-live-transcribe":{"rate.input_audio.per_second":per_second(12_000_000)}
+                "openai/gpt-live-transcribe":{"rate.input_audio.per_second":per_second(12_000_000)},
+                "openai/gpt-live-1.2":{
+                    "rate.input_audio.per_second":per_second(12_000_000),
+                    "rate.input_video.per_second":per_second(10_000_000)
+                }
             },
             "withheld":[], "uncertain":[], "overridden":[]
         }))
@@ -312,8 +323,9 @@ fn assert_priced_hold(
     drain_usage(state, record, 2);
     assert_link(state, placement, record, credential);
     assert_stamp(state, record);
-    assert_eq!(count(state, "measurement"), 1);
-    assert_eq!(count(state, "priced_charge"), 1);
+    let measured = i64::try_from(record["measurements"].as_array().unwrap().len()).unwrap();
+    assert_eq!(count(state, "measurement"), measured);
+    assert_eq!(count(state, "priced_charge"), measured);
     assert_eq!(count(state, "pricing_pending"), 0);
     state.reconcile_budget_in_utc_for_test(USAGE_AT);
     assert_priced_scopes(&status(state, USAGE_AT), priced, sign_in, caller_agent);
@@ -321,15 +333,27 @@ fn assert_priced_hold(
 
 #[test]
 fn colliculus_spend_limit_job_samples_link_usage_to_the_placement() {
-    let (state, placement, released) = replay("job", vector!("job.requests.jsonl"));
+    let (state, placement, released) = replay("job", vector!("job.requests.jsonl"), "");
     assert!(!released);
     let record = serde_json::from_str(vector!("job.usage.json")).unwrap();
-    assert_priced_hold(&state, &placement, &record, 100_000, 1_000_000, None, None);
+    assert_priced_hold(
+        &state,
+        &placement,
+        &record,
+        100_000,
+        1_000_000,
+        Some("fixture-credential"),
+        None,
+    );
 }
 
 #[test]
 fn colliculus_spend_limit_unsent_job_sample_releases_without_usage() {
-    let (state, _, released) = replay("unsent-job", vector!("unsent-job.requests.jsonl"));
+    let (state, _, released) = replay(
+        "unsent-job",
+        vector!("unsent-job.requests.jsonl"),
+        "example-unsent-hold",
+    );
     assert!(released);
     assert_eq!(count(&state, "usage_event"), 0);
     assert_eq!(count(&state, "budget_event_stamp"), 0);
@@ -339,7 +363,11 @@ fn colliculus_spend_limit_unsent_job_sample_releases_without_usage() {
 
 #[test]
 fn colliculus_spend_limit_stream_samples_extend_link_and_count_without_an_alfonso() {
-    let (state, placement, released) = replay("stream", vector!("stream.requests.jsonl"));
+    let (state, placement, released) = replay(
+        "stream",
+        vector!("stream.requests.jsonl"),
+        "example-stream-hold",
+    );
     assert!(released);
     let record = serde_json::from_str(vector!("stream.usage.json")).unwrap();
     assert_priced_hold(
@@ -357,29 +385,29 @@ fn colliculus_spend_limit_stream_samples_extend_link_and_count_without_an_alfons
 fn colliculus_spend_limit_call_samples_extend_and_link_with_or_without_an_alfonso() {
     let requests = vector!("call.requests.jsonl");
     let record: Value = serde_json::from_str(vector!("call.usage.json")).unwrap();
-    let (state, placement, released) = replay("call", requests);
+    let (state, placement, released) = replay("call", requests, "fixture-hold");
     assert!(released);
     // The call's usage record names a caller agent even though the hold did not.
     assert_priced_hold(
         &state,
         &placement,
         &record,
-        12_000_000,
-        225_000_000,
-        Some("invented-credential"),
+        140_000_160,
+        250_000_000,
+        Some("fixture-credential"),
         Some("invented-agent"),
     );
 
-    let (state, placement, _) = replay("call", requests);
+    let (state, placement, _) = replay("call", requests, "fixture-hold");
     let mut anonymous = record;
     anonymous.as_object_mut().unwrap().remove("caller");
     assert_priced_hold(
         &state,
         &placement,
         &anonymous,
-        12_000_000,
-        225_000_000,
-        Some("invented-credential"),
+        140_000_160,
+        250_000_000,
+        Some("fixture-credential"),
         None,
     );
 }
@@ -416,8 +444,76 @@ fn colliculus_spend_limit_usage_without_budget_id_keeps_caller_and_pricing() {
     price_usage(&state);
     assert_priced_scopes(
         &status(&state, USAGE_AT),
-        225_000_000,
-        Some("invented-credential"),
+        250_000_000,
+        Some("fixture-credential"),
         Some("invented-agent"),
+    );
+}
+
+fn two_keys(requests: &str) -> Vec<Value> {
+    let requests: Vec<Value> = requests
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let (first, second) = (&requests[0]["params"], &requests[1]["params"]);
+    let mut named = first.clone();
+    named["credential_id"] = json!("fixture-credential");
+    assert_eq!(second, &named, "the repeat only adds the key");
+    requests
+}
+
+/// Only the chosen key has a limit, so the first question gets no hold and the repeat
+/// gets one. With a limit on everything, both answers have the same hold.
+#[test]
+fn colliculus_spend_limit_key_chosen_later_is_held_to_its_limit() {
+    let requests = two_keys(vector!("two-keys-room.requests.jsonl"));
+    let key = json!({"fixture-credential":{"day_usd":1}});
+    for (limits, first_has_hold) in [
+        (json!({"sign_in":key}), false),
+        (json!({"overall":{"day_usd":1}, "sign_in":key}), true),
+    ] {
+        let state = limited(limits);
+        let ask = |index: usize| verdict(&state, &requests[index]["params"], START).unwrap();
+        let (first, second) = (ask(0), ask(1));
+        assert_eq!(first["decision"], "allow");
+        assert_eq!(first.get("hold_id").is_some(), first_has_hold);
+        assert_eq!(second["decision"], "allow");
+        assert!(second["hold_id"].is_string());
+        if first_has_hold {
+            assert_eq!(second["hold_id"], first["hold_id"]);
+        }
+        let held = &status(&state, START)["sign_in"]["fixture-credential"]["day"]["held_nanos"];
+        assert_eq!(held, 100_000);
+    }
+}
+
+#[test]
+fn colliculus_spend_limit_key_without_room_refuses_and_gives_the_hold_back() {
+    let requests = two_keys(vector!("two-keys-no-room.requests.jsonl"));
+    let state = limited(json!({
+        "overall":{"day_usd":1}, "sign_in":{"fixture-credential":{"day_usd":0}}
+    }));
+    let first = verdict(&state, &requests[0]["params"], START).unwrap();
+    let refused = verdict(&state, &requests[1]["params"], START).unwrap();
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["scope"], "sign_in");
+    assert_eq!(refused["limit"]["id"], "fixture-credential");
+    assert_eq!(
+        status(&state, START)["sign_in"]["fixture-credential"]["day"]["held_nanos"],
+        0
+    );
+
+    assert_eq!(requests[2]["method"], OP_BUDGET_RELEASE);
+    assert_eq!(requests[2]["params"]["hold_id"], "example-job-hold");
+    let release = json!({"hold_id":first["hold_id"]});
+    assert_eq!(
+        dispatch_with_clock(&state, OP_BUDGET_RELEASE, release, || START).unwrap(),
+        json!({"released":true})
+    );
+    assert_priced_scopes(
+        &status(&state, START + 2 * MINUTE),
+        0,
+        Some("fixture-credential"),
+        None,
     );
 }

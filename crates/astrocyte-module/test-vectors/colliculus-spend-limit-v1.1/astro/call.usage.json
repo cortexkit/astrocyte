@@ -7,9 +7,9 @@
     "device": null
   },
   "charge_basis": "vendor",
-  "credential_ref": "invented-credential",
+  "credential_ref": "fixture-credential",
   "decision_id": "invented-decision",
-  "finished_at_ms": 61000,
+  "finished_at_ms": 61003,
   "measurements": [
     {
       "measure": "billed",
@@ -17,13 +17,20 @@
       "role": "input_audio",
       "source": "vendor_reply",
       "unit": "second"
+    },
+    {
+      "measure": "billed",
+      "quantity": "2.5",
+      "role": "input_video",
+      "source": "caller_reported",
+      "unit": "second"
     }
   ],
-  "model": "gpt-live-transcribe",
-  "principal": "reader",
+  "model": "gpt-live-1.2",
+  "principal": "reserved:callosum",
   "provider": "openai",
-  "record_id": "call:5b862f5e26ceb512ad86ec71468187693e4ab86ae5d2d3a509cba679fe292d81",
+  "record_id": "call:720569de3355eb15c4524a5fc98a1a5f66f67c187df5b2e545ea7a72b1f37c66",
   "selectors": {},
-  "started_at_ms": 1000,
+  "started_at_ms": 1003,
   "status": "ended"
 }
