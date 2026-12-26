@@ -187,7 +187,8 @@ pub struct GooseReadCounts {
     /// Session payloads decoded, including rows with unreadable counters.
     pub rows_read: u64,
     /// Session rows with a counter that is not a non-negative integer (a real,
-    /// a text, a negative). Not read further and not ingested.
+    /// a text, a negative), and sessions from before the ledger with a request
+    /// that can't be read. Not read further and not ingested.
     pub unreadable_rows: u64,
 }
 
@@ -395,6 +396,33 @@ fn read_request(
     id: i64,
     provider: Option<String>,
 ) -> rusqlite::Result<Result<GooseRequest, String>> {
+    let counters = match request_counters(row)? {
+        Ok(counters) => counters,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let Some(session_id) = text(row, "session_id")?.filter(|id| !id.is_empty()) else {
+        return Ok(Err("session_id is not a text".to_string()));
+    };
+    let (created_at_s, created_at_ms) = match request_time(row)? {
+        Ok(created) => created,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    Ok(Ok(GooseRequest {
+        id,
+        session_id,
+        created_at_s,
+        created_at_ms,
+        project_root: text(row, "working_dir")?
+            .as_deref()
+            .and_then(normalize_workspace_key),
+        provider,
+        model: non_blank(text(row, "model")?),
+        usage: GooseUsage::of_request(counters),
+    }))
+}
+
+/// The counters of a `usage_ledger` row, or why they can't be read.
+fn request_counters(row: &Row<'_>) -> rusqlite::Result<Result<Counters, String>> {
     let mut values = [None; 4];
     for (slot, column) in values.iter_mut().zip([
         "input_tokens",
@@ -408,35 +436,24 @@ fn read_request(
         }
     }
     let [input, output, cache_read, cache_write] = values;
-    let Some(session_id) = text(row, "session_id")?.filter(|id| !id.is_empty()) else {
-        return Ok(Err("session_id is not a text".to_string()));
-    };
+    Ok(Ok(Counters {
+        input,
+        output,
+        cache_read,
+        cache_write,
+    }))
+}
+
+/// When a `usage_ledger` row was made, in seconds and in milliseconds, or why
+/// that can't be read.
+fn request_time(row: &Row<'_>) -> rusqlite::Result<Result<(i64, i64), String>> {
     let created = match row.get::<_, Value>("created_timestamp")? {
         Value::Integer(seconds) if seconds >= 0 => seconds
             .checked_mul(1000)
             .map(|milliseconds| (seconds, milliseconds)),
         _ => None,
     };
-    let Some((created_at_s, created_at_ms)) = created else {
-        return Ok(Err("created_timestamp is not a time in seconds".to_string()));
-    };
-    Ok(Ok(GooseRequest {
-        id,
-        session_id,
-        created_at_s,
-        created_at_ms,
-        project_root: text(row, "working_dir")?
-            .as_deref()
-            .and_then(normalize_workspace_key),
-        provider,
-        model: non_blank(text(row, "model")?),
-        usage: GooseUsage::of_request(Counters {
-            input,
-            output,
-            cache_read,
-            cache_write,
-        }),
-    }))
+    Ok(created.ok_or_else(|| "created_timestamp is not a time in seconds".to_string()))
 }
 
 /// What `usage_ledger` says about one chat.
@@ -462,10 +479,8 @@ impl<'conn> LedgerSums<'conn> {
             Ok(Some(Self {
                 since_ms: parse_timestamp_ms(since.as_deref()),
                 requests: connection.prepare(&format!(
-                    "SELECT COUNT(*) AS requests, SUM(input_tokens) AS input_tokens,
-                            SUM(output_tokens) AS output_tokens,
-                            SUM(cache_read_tokens) AS cache_read_tokens,
-                            SUM(cache_write_tokens) AS cache_write_tokens
+                    "SELECT created_timestamp,input_tokens,output_tokens,cache_read_tokens,
+                            cache_write_tokens
                      FROM usage_ledger WHERE session_id=?1 AND cost_source IS NOT {NO_REQUEST}"
                 ))?,
             }))
@@ -474,41 +489,49 @@ impl<'conn> LedgerSums<'conn> {
     }
 
     /// Whether the chat has requests, and `total` without them. Goose adds
-    /// each row's counters to the total, NULL as zero. `Err` when a sum is not
-    /// an integer.
+    /// each row's counters to the total, NULL as zero. `Err` when a request is
+    /// one that [`read_request`] sets aside: nobody knows what it added to the
+    /// total, so nobody knows the rest either.
+    ///
+    /// The rows are added up here and not in SQLite, whose sum fails the whole
+    /// read when one chat's counters exceed its integers.
     fn without_requests(
         &mut self,
         session_id: &str,
         total: Counters,
     ) -> rusqlite::Result<(bool, Result<Counters, ()>)> {
-        self.requests.query_row([session_id], |row| {
-            let has_requests = row.get::<_, i64>("requests")? > 0;
-            let rest = |total: Option<u64>, column: &str| -> rusqlite::Result<Result<_, ()>> {
-                let requests = match row.get::<_, Value>(column)? {
-                    Value::Null => 0,
-                    Value::Integer(sum) => sum,
-                    _ => return Ok(Err(())),
-                };
-                let rest = |total: u64| {
-                    let rest = i128::from(total) - i128::from(requests);
-                    u64::try_from(rest.max(0)).map_err(|_| ())
-                };
-                Ok(total.map(rest).transpose())
+        let mut has_requests = false;
+        let [mut input, mut output, mut cache_read, mut cache_write] = [0_u128; 4];
+        let mut rows = self.requests.query([session_id])?;
+        while let Some(row) = rows.next()? {
+            has_requests = true;
+            let (Ok(request), Ok(_)) = (request_counters(row)?, request_time(row)?) else {
+                return Ok((true, Err(())));
             };
-            let input = rest(total.input, "input_tokens")?;
-            let output = rest(total.output, "output_tokens")?;
-            let cache_read = rest(total.cache_read, "cache_read_tokens")?;
-            let cache_write = rest(total.cache_write, "cache_write_tokens")?;
-            let rest = || {
-                Ok(Counters {
-                    input: input?,
-                    output: output?,
-                    cache_read: cache_read?,
-                    cache_write: cache_write?,
-                })
-            };
-            Ok((has_requests, rest()))
-        })
+            for (sum, counter) in [
+                (&mut input, request.input),
+                (&mut output, request.output),
+                (&mut cache_read, request.cache_read),
+                (&mut cache_write, request.cache_write),
+            ] {
+                *sum += u128::from(counter.unwrap_or(0));
+            }
+        }
+        let rest = |total: Option<u64>, requests: u128| {
+            total.map(|total| {
+                // More requests than total leave nothing.
+                u64::try_from(requests).map_or(0, |requests| total.saturating_sub(requests))
+            })
+        };
+        Ok((
+            has_requests,
+            Ok(Counters {
+                input: rest(total.input, input),
+                output: rest(total.output, output),
+                cache_read: rest(total.cache_read, cache_read),
+                cache_write: rest(total.cache_write, cache_write),
+            }),
+        ))
     }
 }
 

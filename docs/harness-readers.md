@@ -786,7 +786,10 @@ Rules that affect what is recorded:
   redelivery with a different payload; it is never summed into a second event.
   A chat created after its database got the ledger has no such event: usage that
   its requests don't explain came in with an import, and the exported chat counts
-  it. Tests: `a_continued_old_chat_counts_its_old_part_once`,
+  it. A request that can't be read makes the old part unknown, because its
+  counters are in the total. The old part is then left out until the request is
+  repaired. Tests: `a_continued_old_chat_counts_its_old_part_once`,
+  `a_damaged_request_holds_back_the_old_part_until_it_is_repaired`,
   `an_imported_chat_is_left_out_but_its_new_requests_count`,
   `a_session_is_one_event_once_its_quiet_window_has_passed`,
   `a_session_that_grows_after_being_recorded_is_quarantined_not_re_summed`.

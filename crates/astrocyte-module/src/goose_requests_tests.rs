@@ -369,6 +369,69 @@ fn a_continued_old_chat_counts_its_old_part_once() {
     assert_nothing_refused(&state);
 }
 
+/// An old chat with a damaged request says nothing of what it used before the
+/// ledger: the damaged counters are part of the chat's total.
+#[test]
+fn a_damaged_request_holds_back_the_old_part_until_it_is_repaired() {
+    for (damage, repair) in [
+        ("output_tokens=-1", "output_tokens=50"),
+        ("output_tokens='many'", "output_tokens=50"),
+        ("created_timestamp='never'", "created_timestamp=1785542490"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let goose = Goose::old(&dir);
+        goose.chat("20260731_1", "openai", LEDGER - DAY);
+        goose.set_total("20260731_1", usage(5000, 400, 0, 0), LEDGER - 60);
+        goose.upgrade();
+        goose.request("20260731_1", usage(1000, 50, 0, 0), LEDGER + 90);
+        goose.request("20260731_1", usage(2000, 60, 0, 0), LEDGER + 95);
+        let set = |change: &str| {
+            let sql = format!("UPDATE usage_ledger SET {change} WHERE id=2");
+            goose.db.execute_batch(&sql).unwrap();
+        };
+        set(damage);
+
+        let state = test_state();
+        let source = goose.source();
+        let good = format!("20260731_1:{}:3", LEDGER + 95);
+        assert_eq!(drain(&source, &state, LEDGER + 100).rows_recorded, 1);
+        assert_eq!(refs(&state), [good.as_str()], "{damage}");
+        assert_eq!(recorded(&state, "output"), 60, "{damage}");
+        assert_set_aside(&state, "goose", 1);
+
+        set(repair);
+        drain(&source, &state, LEDGER + 130);
+        assert_eq!(refs(&state), ["20260731_1", good.as_str()], "{damage}");
+        assert_eq!(recorded(&state, "output"), 460, "{damage}");
+        assert_eq!(recorded(&state, "input"), 7000, "{damage}");
+        assert_nothing_refused(&state);
+    }
+}
+
+/// The counters of each chat are valid, but one chat's add up to more than an
+/// integer in the database holds.
+#[test]
+fn one_chats_overflow_does_not_stop_the_others() {
+    let dir = TempDir::new().unwrap();
+    let goose = Goose::new(&dir);
+    for chat in ["20260801_1", "20260801_2"] {
+        goose.chat(chat, "openai", LEDGER + 60);
+        goose.request(chat, usage(1000, 50, 0, 0), LEDGER + 90);
+    }
+    // Ids 1 and 3 are the first chat's, id 2 the other's.
+    goose.request("20260801_1", usage(1000, 50, 0, 0), LEDGER + 95);
+    goose
+        .db
+        .execute(
+            "UPDATE usage_ledger SET output_tokens=?1 WHERE session_id='20260801_1'",
+            [i64::MAX],
+        )
+        .unwrap();
+    let state = test_state();
+    drain(&goose.source(), &state, LEDGER + 100);
+    assert!(refs(&state).contains(&format!("20260801_2:{}:2", LEDGER + 90)));
+}
+
 /// Continuing a chat turns its absent cache counters into zero and can change
 /// its provider. The recorded total still stands and is not delivered again.
 #[test]
