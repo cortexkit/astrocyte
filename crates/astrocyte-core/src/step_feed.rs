@@ -164,7 +164,7 @@ impl FeedFilter {
     }
 }
 
-// Both page queries leave out expired rows themselves. After the wall clock
+// All page queries leave out expired rows themselves. After the wall clock
 // stepped back, an expired row can follow a live one, beyond the point up to
 // which cursors are refused. The unary plus keeps SQLite from choosing the index
 // on `committed_at_ms`, with which it would sort a whole day for one page.
@@ -174,15 +174,20 @@ impl FeedFilter {
 // supersedes the older runner row for the same step.
 macro_rules! read_sql {
     ($filter:literal) => {
+        read_sql!("step_feed f", "f.feed_cursor", concat!(
+            $filter,
+            " AND EXISTS (SELECT 1 FROM unmanaged_feed_step u WHERE u.feed_cursor=f.feed_cursor)=?6"
+        ))
+    };
+    ($from:literal, $cursor:literal, $filter:expr) => {
         concat!(
             "WITH page AS MATERIALIZED (
-                SELECT f.feed_cursor,f.row_json,f.harness,f.step_ref FROM step_feed f
-                WHERE f.feed_cursor>?1 AND f.feed_cursor<=?2 AND +f.committed_at_ms>=?4 ",
+                SELECT f.feed_cursor,f.row_json,f.harness,f.step_ref FROM ", $from,
+            " WHERE ", $cursor, ">?1 AND ", $cursor, "<=?2 AND +f.committed_at_ms>=?4 ",
             $filter,
-            " AND EXISTS (SELECT 1 FROM unmanaged_feed_step u WHERE u.feed_cursor=f.feed_cursor)=?6
-              AND NOT EXISTS (SELECT 1 FROM step_feed n WHERE n.harness=f.harness
+            " AND NOT EXISTS (SELECT 1 FROM step_feed n WHERE n.harness=f.harness
                     AND n.step_ref=f.step_ref AND n.feed_cursor>f.feed_cursor AND n.feed_cursor<=?2)
-                ORDER BY f.feed_cursor LIMIT ?3
+                ORDER BY ", $cursor, " LIMIT ?3
             )
             SELECT page.feed_cursor,page.row_json,e.runner,e.facts_json,t.value,s.value,
                 (SELECT cause FROM step_cause WHERE harness=page.harness AND step_ref=page.step_ref
@@ -199,6 +204,13 @@ macro_rules! read_sql {
 
 const READ_SQL: &str = read_sql!("");
 const FILTERED_READ_SQL: &str = read_sql!("AND f.harness=?7 AND f.session=?8");
+// For one chat, start at that chat's cursor index. For all unmanaged steps,
+// start with just their cursors: a whole day may contain only one of them.
+const UNMANAGED_READ_SQL: &str = read_sql!(
+    "unmanaged_feed_step u CROSS JOIN step_feed f ON f.feed_cursor=u.feed_cursor",
+    "u.feed_cursor",
+    ""
+);
 
 /// One `usage.steps.read` reply.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1138,6 +1150,8 @@ pub fn read(
     let unmanaged = request.origin == StepOrigin::Unmanaged;
     let mut statement = conn.prepare_cached(if filter.is_some() {
         FILTERED_READ_SQL
+    } else if unmanaged {
+        UNMANAGED_READ_SQL
     } else {
         READ_SQL
     })?;
@@ -1152,6 +1166,8 @@ pub fn read(
             filter.harness,
             filter.session
         ])?
+    } else if unmanaged {
+        statement.query(params![after, through, fetch, window_start, evidence_start])?
     } else {
         statement.query(params![
             after,

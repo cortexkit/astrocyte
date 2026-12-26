@@ -420,6 +420,7 @@ fn step_feed_read_joins_evidence_after_bounded_page() {
     let conn = conn();
     for (sql, values) in [
         (READ_SQL, params![0, 100, 3, 0, 0, false]),
+        (UNMANAGED_READ_SQL, params![0, 100, 3, 0, 0]),
         (
             FILTERED_READ_SQL,
             params![0, 100, 3, 0, 0, false, "pi", "chosen"],
@@ -434,6 +435,19 @@ fn step_feed_read_joins_evidence_after_bounded_page() {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
+        if sql == UNMANAGED_READ_SQL {
+            assert!(
+                plan.iter().any(|(_, detail)| detail
+                    .contains("SEARCH u USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)")),
+                "{plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|(_, detail)| detail
+                        .contains("SEARCH f USING INTEGER PRIMARY KEY (rowid=?)")),
+                "{plan:?}"
+            );
+        }
         for expected in [
             "MATERIALIZE page",
             "SCAN page",
