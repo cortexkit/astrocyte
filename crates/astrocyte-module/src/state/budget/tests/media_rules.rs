@@ -304,6 +304,41 @@ fn media_rules_ordinary_refusal_wins_and_crossed_project_names_its_rule() {
 }
 
 #[test]
+fn media_check_reports_current_room_after_a_refusal_and_release() {
+    let state = prepared();
+    settings(
+        &state,
+        json!({"alfonso_default":{"day_usd":5},"at_limit":"refuse"}),
+    );
+    let held = verdict(&state, request("first", "stack", 3 * DOLLAR), NOW);
+    let second = request("second", "stack", 3 * DOLLAR);
+    let denied = verdict(&state, second.clone(), NOW + 1);
+    assert_eq!(denied["decision"], "refuse");
+    let balance = |at| {
+        let body = dispatch_with_clock(
+            &state,
+            OP_LIMITS_MEDIA_CHECK,
+            json!({"agent_id":AGENT}),
+            || at,
+        )
+        .unwrap();
+        let limits = body["ordinary_limits"].as_array().unwrap();
+        assert_eq!(limits.len(), 1);
+        let row = &limits[0];
+        assert_eq!(row["scope"], "alfonso");
+        assert_eq!(row["reached"], true, "the refusal is still in the history");
+        row["remaining_nanos"].as_u64().unwrap()
+    };
+    assert_eq!(balance(NOW + 1), 2 * DOLLAR);
+    assert!(state.budget_release(held["hold_id"].as_str().unwrap(), NOW + 2));
+    let expired = NOW + 2 + 120_000;
+    assert_eq!(balance(expired - 1), 2 * DOLLAR);
+    assert_eq!(balance(expired), 5 * DOLLAR);
+    assert_eq!(verdict(&state, second, expired)["decision"], "allow");
+    assert_eq!(balance(expired), 2 * DOLLAR);
+}
+
+#[test]
 fn media_rules_stack_keeps_ordinary_limits_and_missing_cards_fail_closed() {
     let state = test_state();
     state.reconcile_budget_at(NOW, zone("UTC"));

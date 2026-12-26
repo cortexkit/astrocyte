@@ -2669,7 +2669,10 @@ in `stop` mode.
   `default: true`, and every matching allowance in `limits` (the same rows as
    status, omitting `by_computer` and adding `remaining_nanos`, never negative;
    one-off rows keep `since_ms`). `ordinary_limits` lists the
-  applicable overall, Fonso and project limits, also with remaining spend.
+  applicable overall, Fonso and project limits. `remaining_nanos` is the limit
+  minus current priced, held and estimated amounts, never less than zero. An
+  earlier refusal can leave `reached` true while money is available again.
+  Test: `media_check_reports_current_room_after_a_refusal_and_release`.
   Sign-in limits need the credential from the actual verdict and are not
   listed by this check. The check neither places holds nor requests cards.
 - `spend.limits.events` returns `{rows, through}`. `through` is the newest

@@ -203,11 +203,11 @@ impl SharedState {
         let mut add = |scope: &str, id: Option<&str>, row: StatusRow| {
             for (period, row) in [("day", row.day), ("month", row.month)] {
                 if let Some(cap) = row.limit_nanos {
-                    let remaining = if row.reached {
-                        0
-                    } else {
-                        cap.saturating_sub(wire_amount(row.totals.counted()).unwrap_or(MAX_NANOS))
-                    };
+                    // A past refusal keeps `reached` true even after the
+                    // reservation that caused it has ended. Only current
+                    // amounts reduce the balance available for another job.
+                    let remaining =
+                        cap.saturating_sub(wire_amount(row.totals.counted()).unwrap_or(MAX_NANOS));
                     let mut value = json!(row);
                     value["period"] = json!(period);
                     value["scope"] = json!(scope);
