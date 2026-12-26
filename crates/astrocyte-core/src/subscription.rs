@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog_client::CatalogClient;
+use crate::charge_basis::ChargeBasisFacts;
 use crate::fact::ChargeBasis;
 use crate::pricing::{self, PricingError, RepriceOutcome, RepricePlan, ResolvedReprice};
 
@@ -837,6 +838,12 @@ impl SubscriptionRepricePlan {
     pub fn charge_basis(&self) -> ChargeBasis {
         self.pricing.subscription_coverage_identity().charge_basis
     }
+
+    /// Whether the price needs the Model Catalog's credit billing timeline; see
+    /// [`resolve_reprice_with_credit_billing`].
+    pub fn needs_credit_billing(&self) -> bool {
+        self.pricing.needs_credit_billing()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -931,18 +938,29 @@ pub fn resolve_reprice(
     plan: &SubscriptionRepricePlan,
     catalog: &CatalogClient,
 ) -> Result<ResolvedSubscriptionReprice, SubscriptionError> {
-    resolve_reprice_with_catalog(plan, Some(catalog))
+    resolve_reprice_with_catalog(plan, Some(catalog), None)
+}
+
+/// Like [`resolve_reprice`], and prices a call paid with plan credit by the
+/// credit billing rule that `facts` hold for its time.
+pub fn resolve_reprice_with_credit_billing(
+    plan: &SubscriptionRepricePlan,
+    catalog: &CatalogClient,
+    facts: &ChargeBasisFacts,
+) -> Result<ResolvedSubscriptionReprice, SubscriptionError> {
+    resolve_reprice_with_catalog(plan, Some(catalog), Some(facts))
 }
 
 pub fn resolve_reprice_without_catalog(
     plan: &SubscriptionRepricePlan,
 ) -> Result<ResolvedSubscriptionReprice, SubscriptionError> {
-    resolve_reprice_with_catalog(plan, None)
+    resolve_reprice_with_catalog(plan, None, None)
 }
 
 fn resolve_reprice_with_catalog(
     plan: &SubscriptionRepricePlan,
     catalog: Option<&CatalogClient>,
+    facts: Option<&ChargeBasisFacts>,
 ) -> Result<ResolvedSubscriptionReprice, SubscriptionError> {
     // Coverage wins before the catalog is consulted: a subscription in force at
     // the event's instant already answers what the charge was (zero, and the
@@ -955,7 +973,12 @@ fn resolve_reprice_with_catalog(
             pricing::resolve_subscription_coverage(&plan.pricing, currency)?
         }
         (CoverageExpectation::NotApplicable | CoverageExpectation::Missing, Some(catalog)) => {
-            pricing::resolve_reprice(&plan.pricing, catalog)?
+            match facts {
+                Some(facts) => {
+                    pricing::resolve_reprice_with_credit_billing(&plan.pricing, catalog, facts)?
+                }
+                None => pricing::resolve_reprice(&plan.pricing, catalog)?,
+            }
         }
         (CoverageExpectation::NotApplicable | CoverageExpectation::Missing, None) => {
             pricing::resolve_reprice_without_catalog(&plan.pricing)?

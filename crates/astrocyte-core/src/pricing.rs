@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 
 use fusiform_protocol::money::{Increment, MinimumQuantity};
 use fusiform_protocol::{
-    Amount, Floor, RateValue, UnpricedReason as ProtocolUnpricedReason, NANO_EXPONENT,
+    Amount, CreditBillingWire, Floor, RateValue, UnpricedReason as ProtocolUnpricedReason,
+    NANO_EXPONENT,
 };
 use rusqlite::{named_params, params, types::Type, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -22,15 +23,19 @@ use crate::catalog_client::{
     token_rate_key, CatalogClient, CatalogClientError, CatalogLookup, CatalogSnapshot, RATE_ROLES,
     RATE_UNITS,
 };
+use crate::charge_basis::ChargeBasisFacts;
 use crate::fact::ChargeBasis;
 use crate::ingest::INCLUSIVE_OUTPUT_SOURCE;
 use crate::money::{round_nano_num, MoneyError, NUMERATOR_SCALE};
 use crate::multiplier::{decode_rates, ModelResolution, UnreadableRate};
-use crate::plan_credit::PlanCredit;
+use crate::plan_credit::{self, PlanCredit};
 use crate::valuation::{is_one_request, RateSelection, EVENT_ONE_REQUEST_SQL};
 
+mod credit;
 pub(crate) mod first_price;
 mod time_window;
+
+use credit::{CreditRate, CreditSelection};
 
 pub use time_window::{
     enqueue_rescheduled_in_tx, enqueue_time_band_seed_in_tx, ScheduledEra, WindowRates,
@@ -411,6 +416,29 @@ impl RepricePlan {
             charge_basis: self.charge_basis,
         }
     }
+
+    /// Whether a dated credit billing rule decides the price. Without the Model
+    /// Catalog's credit timeline such a call can only be refused.
+    pub(crate) fn needs_credit_billing(&self) -> bool {
+        self.is_paid_with_credit()
+            && self.occurred_at_ms.is_some()
+            && self
+                .targets
+                .iter()
+                .any(|measurement| measurement.quantity_units.is_some())
+            && self.credit_sign_in().is_some()
+    }
+
+    fn is_paid_with_credit(&self) -> bool {
+        self.charge_basis == ChargeBasis::MeteredApi
+            && self.plan_credit.is_some_and(|credit| credit.is_paid())
+    }
+
+    /// The provider and sign-in method whose credit paid for the call, from the
+    /// recorded payer alone.
+    fn credit_sign_in(&self) -> Option<(&str, &'static str)> {
+        plan_credit::eligible_sign_in(self.provider.as_deref(), self.paying_credential.as_deref())
+    }
 }
 
 /// The event facts subscription coverage is decided from.
@@ -442,6 +470,24 @@ enum ChargeDecision {
         resolved_at_ms: Option<i64>,
         catalog_entry: Option<Value>,
     },
+}
+
+impl ChargeDecision {
+    /// What the catalog sent for the rate, if the charge keeps any of it.
+    fn catalog_entry_mut(&mut self) -> Option<&mut Value> {
+        match self {
+            Self::Priced { catalog_entry, .. }
+            | Self::Unpriced {
+                catalog_entry: Some(catalog_entry),
+                ..
+            } => Some(catalog_entry),
+            Self::Covered { .. }
+            | Self::Unpriced {
+                catalog_entry: None,
+                ..
+            } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,7 +746,18 @@ pub fn resolve_reprice(
     plan: &RepricePlan,
     catalog: &CatalogClient,
 ) -> Result<ResolvedReprice, PricingError> {
-    resolve_reprice_with_catalog(plan, Some(catalog))
+    resolve_reprice_with_catalog(plan, Some(catalog), None)
+}
+
+/// Like [`resolve_reprice`], and prices a call paid with plan credit by the
+/// credit billing rule that `facts` hold for its time. The other entry points
+/// know no such rule and refuse the call.
+pub fn resolve_reprice_with_credit_billing(
+    plan: &RepricePlan,
+    catalog: &CatalogClient,
+    facts: &ChargeBasisFacts,
+) -> Result<ResolvedReprice, PricingError> {
+    resolve_reprice_with_catalog(plan, Some(catalog), Some(facts))
 }
 
 /// Resolves a stable plan when no fusiform connection is configured. Local
@@ -709,12 +766,13 @@ pub fn resolve_reprice(
 pub fn resolve_reprice_without_catalog(
     plan: &RepricePlan,
 ) -> Result<ResolvedReprice, PricingError> {
-    resolve_reprice_with_catalog(plan, None)
+    resolve_reprice_with_catalog(plan, None, None)
 }
 
 fn resolve_reprice_with_catalog(
     plan: &RepricePlan,
     catalog: Option<&CatalogClient>,
+    facts: Option<&ChargeBasisFacts>,
 ) -> Result<ResolvedReprice, PricingError> {
     // Undated events are refused before any coverage gap compares dates.
     let Some(occurred_at_ms) = plan.occurred_at_ms else {
@@ -760,9 +818,20 @@ fn resolve_reprice_with_catalog(
             None,
         ));
     }
-    if let Some(credit) = plan.plan_credit.filter(PlanCredit::is_paid) {
-        return Ok(refuse_missing_credit_billing(plan, credit));
-    }
+    let credit_rule = match plan.plan_credit.filter(PlanCredit::is_paid) {
+        None => None,
+        Some(credit) => {
+            let rule = facts
+                .zip(plan.credit_sign_in())
+                .and_then(|(facts, (provider, method))| {
+                    facts.credit_at(provider, method, occurred_at_ms)
+                });
+            if rule.is_none() {
+                return Ok(refuse_missing_credit_billing(plan, credit));
+            }
+            rule
+        }
+    };
     let Some((provider, model)) =
         crate::rate_era::catalog_identity(plan.provider.as_deref(), plan.model.as_deref())
     else {
@@ -828,7 +897,9 @@ fn resolve_reprice_with_catalog(
             None,
         )),
         CatalogLookup::NoCoverage => Ok(without_row(rest)),
-        CatalogLookup::Resolved(snapshot) => resolve_catalog_snapshot(rest, snapshot, window),
+        CatalogLookup::Resolved(snapshot) => {
+            resolve_catalog_snapshot(rest, snapshot, window, credit_rule)
+        }
     };
     // Without a row no rate waits for a price window, so that comes first.
     let mut resolved = if read.has_no_row() {
@@ -843,12 +914,7 @@ fn resolve_reprice_with_catalog(
     };
     if evidence.is_some() || first_price_ms.is_some() {
         for measurement in &mut resolved.measurements {
-            if let ChargeDecision::Priced { catalog_entry, .. }
-            | ChargeDecision::Unpriced {
-                catalog_entry: Some(catalog_entry),
-                ..
-            } = &mut measurement.decision
-            {
+            if let Some(catalog_entry) = measurement.decision.catalog_entry_mut() {
                 if let Some(evidence) = &evidence {
                     catalog_entry["mode_name"] = evidence.clone();
                 }
@@ -1120,6 +1186,10 @@ fn requeue_if_first_price_came(
     plan: &RepricePlan,
     resolved: &ResolvedReprice,
 ) -> rusqlite::Result<()> {
+    // Plan credit never takes a first price, so the call would be refused again.
+    if plan.is_paid_with_credit() {
+        return Ok(());
+    }
     let refused = resolved.measurements.iter().any(|measurement| {
         matches!(
             measurement.decision,
@@ -1497,10 +1567,24 @@ fn unreadable_rate_error(
     }
 }
 
+/// Every prompt threshold among `keys`. A key that cannot be read fails the
+/// lookup, because it could decide the call's rate.
+fn readable_thresholds<'a>(
+    snapshot: &CatalogSnapshot,
+    mut keys: impl Iterator<Item = &'a String> + Clone,
+) -> Result<std::collections::BTreeSet<u64>, CatalogClientError> {
+    tier_thresholds(keys.clone()).map_err(|_| {
+        let key = keys.find(|key| tier_thresholds([*key]).is_err());
+        let unreadable = UnreadableRate::Key(key.cloned().unwrap_or_default());
+        unreadable_rate_error(snapshot, unreadable)
+    })
+}
+
 fn resolve_catalog_snapshot(
     plan: &RepricePlan,
     snapshot: &CatalogSnapshot,
     window: &WindowAt,
+    credit_rule: Option<&CreditBillingWire>,
 ) -> Result<ResolvedReprice, PricingError> {
     // A call above a context threshold is priced at the tier's rates when it is
     // one request. An event above one is refused as `rate_tiered` when it can
@@ -1518,15 +1602,29 @@ fn resolve_catalog_snapshot(
     // An unreadable threshold must neither select the base rate nor refuse the
     // call for good: a later version may read it. CatalogClient checks the keys
     // of served facts, but not those of withheld ones.
-    let mut keys = snapshot.facts.keys().chain(snapshot.withheld_facts.keys());
-    let Ok(thresholds) = tier_thresholds(keys.clone()) else {
-        let key = keys.find(|key| tier_thresholds([*key]).is_err());
-        let unreadable = UnreadableRate::Key(key.cloned().unwrap_or_default());
-        return Err(unreadable_rate_error(snapshot, unreadable).into());
+    let thresholds = readable_thresholds(
+        snapshot,
+        snapshot.facts.keys().chain(snapshot.withheld_facts.keys()),
+    )?;
+    let refuse_tiered = || {
+        unpriced_all(
+            plan,
+            UnpricedReason::RateTiered,
+            Some(snapshot.source.clone()),
+            Some(snapshot.resolved_at_ms),
+            None,
+        )
+    };
+    let credit = match credit_rule {
+        None => None,
+        Some(rule) => match CreditSelection::new(plan, snapshot, rule)? {
+            Some(selection) => Some(selection),
+            None => return Ok(refuse_tiered()),
+        },
     };
     // The call's prompt and the model's rates, when the prompt crosses a threshold.
     let mut crossed = None;
-    if !thresholds.is_empty() {
+    if credit.is_none() && !thresholds.is_empty() {
         // The threshold is tested against the whole prompt, measured from
         // every measurement of the event, not only the ones being priced
         // now. An unknown prompt cannot be placed below a threshold.
@@ -1566,13 +1664,7 @@ fn resolve_catalog_snapshot(
         // A sum below every threshold leaves no request above one, so the base
         // rates price it.
         if crossed.is_none() && prompt.as_ref().is_none_or(crosses) {
-            return Ok(unpriced_all(
-                plan,
-                UnpricedReason::RateTiered,
-                Some(snapshot.source.clone()),
-                Some(snapshot.resolved_at_ms),
-                None,
-            ));
+            return Ok(refuse_tiered());
         }
     }
 
@@ -1614,11 +1706,25 @@ fn resolve_catalog_snapshot(
             }
             role => role,
         };
-        let choice = match &selection {
-            Some(selection) => RateChoice::tiered(snapshot, selection, measurement, window_name),
-            None => RateChoice::recorded(snapshot, measurement, rate_role, mode, window_name),
+        let credit = credit.as_ref().map(|credit| {
+            let CreditRate {
+                choice,
+                is_estimate,
+            } = credit.rate_for(measurement, mode, window_name);
+            (credit, choice, is_estimate)
+        });
+        let (choice, credit) = match (credit, &selection) {
+            (Some((credit, choice, is_estimate)), _) => (choice, Some((credit, is_estimate))),
+            (None, Some(selection)) => (
+                RateChoice::tiered(snapshot, selection, measurement, window_name),
+                None,
+            ),
+            (None, None) => (
+                RateChoice::recorded(snapshot, measurement, rate_role, mode, window_name),
+                None,
+            ),
         };
-        let decision = match priced_quantity(plan, measurement) {
+        let mut decision = match priced_quantity(plan, measurement) {
             None => ChargeDecision::Unpriced {
                 reason: UnpricedReason::MissingQuantity,
                 catalog_source: Some(snapshot.source.clone()),
@@ -1658,6 +1764,9 @@ fn resolve_catalog_snapshot(
                 }
             }
         };
+        if let Some((credit, is_estimate)) = credit {
+            credit.record_rule(&mut decision, is_estimate);
+        }
         measurements.push(ResolvedMeasurement {
             role: measurement.role.clone(),
             unit: measurement.unit.clone(),
@@ -1675,15 +1784,22 @@ fn has_selected_variant(
     mode: Option<&str>,
     window: Option<&str>,
 ) -> bool {
-    let Some(key) = measurement_rate_key(snapshot, measurement, &measurement.role, mode, window)
-    else {
+    let role = &measurement.role;
+    let key = measurement_rate_key(snapshot, measurement, role, mode, window);
+    states_own_rate(snapshot, role, key.as_deref())
+}
+
+/// Whether the catalog says something about the conditional rate `key` of
+/// `role`, so that the rule which bills the role as another does not apply.
+fn states_own_rate(snapshot: &CatalogSnapshot, role: &str, key: Option<&str>) -> bool {
+    let Some(key) = key else {
         // An ambiguous selection is a refusal, not an absent price.
         return true;
     };
-    rate_fact_key(&measurement.role, "token") != Some(key.as_str())
-        && (snapshot.withheld_facts.contains_key(&key)
-            || snapshot.uncertain_facts.contains_key(&key)
-            || snapshot.facts.get(&key).is_some_and(|entry| {
+    rate_fact_key(role, "token") != Some(key)
+        && (snapshot.withheld_facts.contains_key(key)
+            || snapshot.uncertain_facts.contains_key(key)
+            || snapshot.facts.get(key).is_some_and(|entry| {
                 !matches!(
                     serde_json::from_value::<RateValue>(entry.clone()),
                     Ok(RateValue::Unpriced {
@@ -1814,7 +1930,7 @@ pub(crate) fn measurement_list_numerator(
 /// which is also the currency of the event's rows priced from the same reply.
 fn price_stated_zero(
     snapshot: &CatalogSnapshot,
-    choice: &RateChoice<'_>,
+    choice: &RateChoice,
     window: Option<&ActiveWindow>,
     (quantity_units, quantity_exponent): (i64, i32),
     mut entry: Value,
@@ -1887,28 +2003,24 @@ fn own_token_rate_above_zero(snapshot: &CatalogSnapshot) -> Option<Amount> {
 }
 
 /// The rate key that prices one measurement.
-struct RateChoice<'a> {
-    /// The role of the rate: another one than measured when a billing rule
-    /// names it.
-    role: &'a str,
+struct RateChoice {
     /// `None` when no key can describe the measurement, or two keys do.
     key: Option<String>,
     /// The key that would price it outside any price window.
     base_key: Option<String>,
 }
 
-impl<'a> RateChoice<'a> {
+impl RateChoice {
     /// By the conditions the record states, for a prompt below every threshold.
     fn recorded(
         snapshot: &CatalogSnapshot,
         measurement: &MeasurementPlan,
-        role: &'a str,
+        role: &str,
         mode: Option<&str>,
         window: Option<&str>,
     ) -> Self {
         let key = |window| measurement_rate_key(snapshot, measurement, role, mode, window);
         Self {
-            role,
             key: key(window),
             base_key: key(None),
         }
@@ -1916,7 +2028,7 @@ impl<'a> RateChoice<'a> {
 
     /// For a prompt above a threshold, by the same selection as the list value.
     /// A call that is also inside a price window needs a rate that names both.
-    fn tiered(
+    fn tiered<'a>(
         snapshot: &CatalogSnapshot,
         selection: &RateSelection<'a>,
         measurement: &'a MeasurementPlan,
@@ -1931,7 +2043,6 @@ impl<'a> RateChoice<'a> {
             in_window.insert("window".into(), window.into());
         }
         Self {
-            role: selected.role,
             key: key(in_window),
             base_key: key(selected.selectors),
         }
@@ -1959,7 +2070,7 @@ fn is_token_measurement(role: &str, unit: &str) -> bool {
 fn resolve_measurement(
     snapshot: &CatalogSnapshot,
     measurement: &MeasurementPlan,
-    choice: &RateChoice<'_>,
+    choice: &RateChoice,
     recorded_mode: Option<&str>,
     window: Option<&ActiveWindow>,
     quantity_units: i64,
@@ -2046,7 +2157,9 @@ fn resolve_measurement(
         ..
     } = &rate
     {
-        let is_token = is_token_measurement(choice.role, &measurement.unit);
+        // The measured role, because a cache write keeps its lifetime unit even
+        // when it is billed at the input rate.
+        let is_token = is_token_measurement(&measurement.role, &measurement.unit);
         if (is_token && per.is_some())
             || (!is_token && !per.is_some_and(|per| per > 0))
             || matches!(increment, Increment::Quantum { quantity: 0 })
@@ -2318,18 +2431,25 @@ fn round_rational_nanos(numerator: i128, divisor: i128) -> Result<i64, MoneyErro
     round_nano_num(normalized)
 }
 
-fn measurement_rate_key(
-    snapshot: &CatalogSnapshot,
-    measurement: &MeasurementPlan,
+/// The rate of a role in the measurement's unit before any condition but the
+/// cache lifetime, which the unit states.
+struct UnconditionalRate<'a> {
+    key: String,
+    /// `None` for a rate per million tokens.
+    unit: Option<&'a str>,
+    ttl: Option<&'static str>,
+}
+
+/// `None` when no rate key can describe the measurement as `role`.
+fn unconditional_rate<'a>(
+    measurement: &'a MeasurementPlan,
     role: &str,
-    recorded_mode: Option<&str>,
-    window: Option<&str>,
-) -> Option<String> {
+) -> Option<UnconditionalRate<'a>> {
     let ttl = (role == "cache_write")
         .then(|| cache_write_ttl(&measurement.unit))
         .flatten();
     let token = measurement.unit == "token" || ttl.is_some();
-    let base = if token {
+    let key = if token {
         // The prompt size and cache-write unit, not the producer's media
         // labels, determine the context and lifetime conditions.
         if measurement.price_selectors.contains_key("above_context")
@@ -2347,6 +2467,18 @@ fn measurement_rate_key(
         }
         format!("rate.{role}.per_{}", measurement.unit)
     };
+    let unit = (!token).then_some(measurement.unit.as_str());
+    Some(UnconditionalRate { key, unit, ttl })
+}
+
+fn measurement_rate_key(
+    snapshot: &CatalogSnapshot,
+    measurement: &MeasurementPlan,
+    role: &str,
+    recorded_mode: Option<&str>,
+    window: Option<&str>,
+) -> Option<String> {
+    let UnconditionalRate { key, unit, ttl } = unconditional_rate(measurement, role)?;
     let mut selectors = measurement.price_selectors.clone();
     if let Some(ttl) = ttl {
         selectors.insert("ttl".into(), ttl.into());
@@ -2362,11 +2494,10 @@ fn measurement_rate_key(
     // selector (`rate.input.above_context.<n>.mode.fast.window.peak`), and
     // the absent key below is spelled the same way because the selectors are
     // kept in name order.
-    if let Some(window) = window.filter(|_| token) {
+    if let Some(window) = window.filter(|_| unit.is_none()) {
         selectors.insert("window".into(), window.into());
     }
-    let unit = (!token).then_some(measurement.unit.as_str());
-    served_rate_key(snapshot, role, unit, &base, selectors)
+    served_rate_key(snapshot, role, unit, &key, selectors)
 }
 
 /// The catalog's key for exactly these conditions. When it serves none, the
@@ -2414,7 +2545,7 @@ fn served_rate_key(
 /// catalog_entry.
 fn window_base_mismatch(
     snapshot: &CatalogSnapshot,
-    choice: &RateChoice<'_>,
+    choice: &RateChoice,
     window: &ActiveWindow,
     amount: &Amount,
 ) -> Option<Value> {
@@ -2554,6 +2685,13 @@ impl PromptSize {
     pub(crate) fn exceeds(self, threshold: u64) -> bool {
         self.scaled_tokens > i128::from(threshold) * 10_i128.pow(PROMPT_SCALE_EXPONENT)
     }
+
+    /// The prompt in whole tokens, rounded up. It exceeds a whole threshold
+    /// exactly when the prompt itself does.
+    fn rounded_up(self) -> Option<u64> {
+        let scale = 10_i128.pow(PROMPT_SCALE_EXPONENT);
+        u64::try_from(self.scaled_tokens.checked_add(scale - 1)? / scale).ok()
+    }
 }
 
 /// The prompt of one request: the sum of its `input`, `cache_read` and
@@ -2681,6 +2819,7 @@ mod tests {
     include!("pricing/mode_name_tests.rs");
     include!("pricing/stated_zero_tests.rs");
     include!("pricing/context_tier_tests.rs");
+    include!("pricing/credit_tests.rs");
 
     #[test]
     fn corrupt_head_outcome_names_the_stored_value() {

@@ -6,8 +6,16 @@
 //! credential. A mark for one share of a request does not imply that the
 //! other shares used the same payment method.
 
+use fusiform_protocol::ChargeAuthMethod;
+
 use crate::charge_basis;
 use crate::ingest::EventRecordRequest;
+
+/// Matches a recorded attempt whose evidence says that it is paid, as
+/// [`PlanCredit::is_paid`] decides. `event` is a row of `usage_event`.
+pub(crate) const PAID_EVENT_SQL: &str = "EXISTS (SELECT 1 FROM plan_credit credit
+    WHERE credit.event_key=event.event_key
+      AND COALESCE(credit.provider_paid_credits,credit.paid_credits)=1)";
 
 /// The credit marks observed for one physical attempt.
 ///
@@ -111,14 +119,23 @@ pub fn evidence_for_event(
 }
 
 pub(crate) fn is_eligible_pair(provider: Option<&str>, credential: Option<&str>) -> bool {
-    let Some(credential) = credential else {
-        return false;
+    eligible_sign_in(provider, credential).is_some()
+}
+
+/// The provider and sign-in method of an eligible pair, as the Model Catalog's
+/// credit billing rules name them. Any other pair has none: a rule for another
+/// provider or sign-in says nothing about it.
+pub(crate) fn eligible_sign_in<'a>(
+    provider: Option<&'a str>,
+    credential: Option<&str>,
+) -> Option<(&'a str, &'static str)> {
+    let provider = provider?;
+    let method = match provider {
+        "openai" => ChargeAuthMethod::CHATGPT,
+        "anthropic" => ChargeAuthMethod::OAUTH,
+        _ => return None,
     };
-    match provider {
-        Some("openai") => is_sign_in_credential(credential, "chatgpt", "openai"),
-        Some("anthropic") => is_sign_in_credential(credential, "oauth", "anthropic"),
-        _ => false,
-    }
+    is_sign_in_credential(credential?, method, provider).then_some((provider, method))
 }
 
 /// Whether `credential` has the vault sign-in form `<method>:<provider>` or

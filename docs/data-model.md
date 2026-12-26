@@ -1885,7 +1885,11 @@ exact replay keeps the corrected basis. Tests:
 `plan_credit_never_shared_across_users_keys_plan_switches_runs_or_workers`.
 
 A paid attempt with effective basis `metered_api` needs a credit billing rule;
-an ordinary API list rate is not a substitute. When the rule is missing, dated
+an ordinary API list rate is not a substitute. The Model Catalog dates each rule
+and names the provider and sign-in method that it is for. The rule must be in
+force at the time of the call for exactly the provider and sign-in method of the
+stored paying credential. A rule for another sign-in, or one of a kind that this
+version does not know, does not count. When the rule is missing, dated
 measurements with a quantity receive `no_rate`, not zero cost. The unpriced
 charge has no catalog source or resolution time. Its `catalog_entry` records
 the ledger reason `missing_credit_billing` and the attempt's true markers, not
@@ -1893,5 +1897,47 @@ a catalog response. Measurements without a quantity still receive
 `missing_quantity` after the ordinary date and basis checks. Publishing an
 ordinary first list price for the model does not requeue this refusal.
 If an operator changes the basis to `subscription_included`, normal plan
-coverage applies; changing it back restores the refusal while the rule is
-missing. Neither correction changes the call's original credit evidence.
+coverage applies; changing it back looks for the rule again and restores the
+refusal while it is missing. Neither correction changes the call's original
+credit evidence.
+
+A rule that is in force takes the model's ordinary list rates at the time of the
+call. The protocol library's selector (`CreditBillingWire::rate_key`) names the
+rate key of each measurement, after the model's own billing rule, such as
+reasoning billed as output. A rule can bill one class as another: ChatGPT credit
+bills a cache write of any lifetime as input. It can also keep the base price for
+a long prompt. Price windows, withheld and borrowed rates, quantity rules and
+rounding are the same as for an API call, and so is the refusal of a combination
+that has no price: the other measurements of the call keep their charges.
+`catalog_entry` is the evidence of an ordinary charge with a `credit_billing`
+member, which holds the rule's `provider_id`, `auth_method` and
+`established_at_ms`, and `price_is_estimated`. That flag is true when the amount
+relies on something that the vendor does not state, such as the price of a long
+prompt. It says nothing about who paid.
+
+If a part of the prompt was not counted, or the event can sum up several
+requests, a rule that keeps the base price at every prompt size still prices the
+counted measurements. `price_is_estimated` is then true for each class whose
+rate a prompt threshold could concern. A rule that follows the thresholds refuses
+such a call with `rate_tiered`, as for an API call.
+
+The rules come with the charge-basis facts in `charge_basis_cache`, so they also
+decide after a restart without the catalog. Until a complete reply with the
+credit rules has been read, a paid call stays in the queue without a charge, and
+the other calls are priced as usual. Facts saved by a version that did not read
+the rules count as unread. A complete reply without any rule is an answer: the
+call is refused as above. A call refused for want of a rule is priced again only
+when an operator reprices it. A model's first price never counts for plan credit.
+Tests: `plan_credit_rule_changes_only_the_paid_call_of_a_long_fast_prompt`,
+`plan_credit_without_exceptions_follows_the_price_list_exactly`,
+`plan_credit_rule_starts_and_ends_exactly_at_its_dates`,
+`plan_credit_places_a_fractional_prompt_strictly_above_the_threshold`,
+`plan_credit_prices_an_unknown_prompt_only_when_its_size_decides_no_price`,
+`plan_credit_keeps_the_catalogs_refusals_and_rules`,
+`plan_credit_does_not_price_other_units_as_tokens`,
+`plan_credit_takes_the_price_of_the_calls_window`,
+`plan_credit_in_force_never_takes_or_waits_for_a_first_price`,
+`plan_credit_waits_for_the_first_timeline_without_holding_up_other_calls`,
+`plan_credit_is_priced_by_saved_rules_after_a_bad_reply_and_a_restart`,
+`plan_credit_is_not_decided_by_the_rules_of_a_withdrawn_catalog`,
+`plan_credit_is_not_priced_by_a_rule_that_was_replaced_during_the_lookup`.

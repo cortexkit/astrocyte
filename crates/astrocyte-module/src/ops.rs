@@ -751,12 +751,9 @@ fn op_event_reprice(state: &SharedState, params: Value) -> OpResult {
         })
         .map_err(|error| ("internal".into(), error))?
         .map_err(map_subscription_error)?;
-    let catalog = state.catalog_client();
-    let resolved = match catalog.as_ref() {
-        Some(catalog) => astrocyte_core::subscription::resolve_reprice(&plan, catalog),
-        None => astrocyte_core::subscription::resolve_reprice_without_catalog(&plan),
-    }
-    .map_err(map_subscription_error)?;
+    let resolved = state
+        .resolve_charges_for_operator(&plan)
+        .map_err(map_subscription_error)?;
     let recorded_at_ms = now_ms();
     state.ordered_op_write(|tx| {
         let outcome = astrocyte_core::subscription::commit_reprice_in_tx(
@@ -781,12 +778,9 @@ fn op_basis_correct(state: &SharedState, params: Value) -> OpResult {
         })
         .map_err(|error| ("internal".into(), error))?
         .map_err(map_subscription_error)?;
-    let catalog = state.catalog_client();
-    let resolved = match catalog.as_ref() {
-        Some(catalog) => astrocyte_core::subscription::resolve_reprice(&plan, catalog),
-        None => astrocyte_core::subscription::resolve_reprice_without_catalog(&plan),
-    }
-    .map_err(map_subscription_error)?;
+    let resolved = state
+        .resolve_charges_for_operator(&plan)
+        .map_err(map_subscription_error)?;
     state.ordered_op_write(|tx| {
         let outcome = astrocyte_core::ingest::correct_basis_in_tx(tx, &plan, &resolved, now_ms())
             .map_err(map_subscription_error)?;

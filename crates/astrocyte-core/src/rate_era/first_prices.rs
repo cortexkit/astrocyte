@@ -3,6 +3,7 @@
 //! first price counts for is decided in `pricing/first_price.rs`.
 
 use super::*;
+use crate::plan_credit::PAID_EVENT_SQL;
 use crate::pricing::first_price::{
     is_own_price, FirstPrice, REACH_MS, REFUSED_AS_ABSENT_SQL, REFUSED_WITHOUT_A_ROW_SQL,
 };
@@ -88,7 +89,8 @@ enum Look {
 
 /// Put back in the pricing queue the metered calls of one recorded name that were
 /// refused because the catalog had no row, and that have a price now. Pricing
-/// appends a charge that supersedes the refusal.
+/// appends a charge that supersedes the refusal. A call paid with plan credit
+/// never takes a first price, so pricing it again would only repeat its refusal.
 ///
 /// The partial index of metered calls by time bounds each read to a few days.
 fn enqueue_name(
@@ -119,6 +121,7 @@ fn enqueue_name(
              WHERE event.charge_basis='metered_api'
                AND event.occurred_at_ms>=?1 AND event.occurred_at_ms<?2
                AND event.provider=?3 AND event.model=?4
+               AND NOT {PAID_EVENT_SQL}
                AND EXISTS (
                  SELECT 1 FROM priced_charge charge
                  WHERE charge.event_key=event.event_key

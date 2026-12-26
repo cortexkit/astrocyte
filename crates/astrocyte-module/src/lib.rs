@@ -13,6 +13,7 @@ mod cache_steps_vectors;
 mod capacity_map;
 mod catalog_trust;
 mod charge_basis_cache;
+mod charge_resolution;
 pub mod config;
 mod event_wakes;
 mod fleet;

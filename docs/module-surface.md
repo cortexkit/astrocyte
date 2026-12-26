@@ -351,6 +351,10 @@ appends a new head for every billed measurement, replacing any existing head.
 Both resolve against the catalog (or the subscription in force) before the write
 transaction, then re-check that nothing moved. Reply: `event_id`,
 `pricing_generation`, `measurements_repriced`, `measurements_preserved`.
+A catalog that cannot answer gives `internal` and nothing is written, so the same
+request can succeed later. The same holds for a call paid with plan credit while
+the catalog's [credit billing rules](data-model.md#schema-116-credit-marks-on-plan-sign-in-calls)
+have not been read.
 
 | Code | Condition |
 |---|---|
@@ -871,6 +875,10 @@ dropping a successful computer.
   `provider_paid_credits: true` or `false` when the provider explicitly answered
   for the call. Absent markers are omitted. `payer_is_estimated` is true exactly
   when the provider answer is absent; a balance does not confirm the payer.
+  A charge priced by the Model Catalog's credit billing rule has
+  `catalog_entry.credit_billing`: the rule's `provider_id`, `auth_method` and
+  `established_at_ms`, and `price_is_estimated`, which is true or false. The two
+  estimates are independent.
   A charge at a new model's
   [first price](data-model.md#the-first-price-of-a-new-model) names the time of that
   price in `catalog_entry.first_price_from_ms`, which is later than the call.

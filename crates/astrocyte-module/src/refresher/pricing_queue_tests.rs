@@ -10,6 +10,9 @@ use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
 use std::sync::Mutex;
 
+#[path = "plan_credit_pricing_tests.rs"]
+mod plan_credit;
+
 /// Call number `n` happened this long plus `n` milliseconds after the epoch,
 /// so a catalog lookup, which names the instant, says which call it is for.
 const FIRST_MS: i64 = 1_800_000_000_000;
@@ -101,7 +104,15 @@ impl Rig {
         Self::with_state(test_state(), group_events, tick_events)
     }
 
+    /// The catalog's credit timeline has been read and holds no rule.
     fn with_state(state: SharedState, group_events: usize, tick_events: usize) -> Self {
+        let rig = Self::with_saved_facts(state, group_events, tick_events);
+        plan_credit::read_credit_timeline(&rig.state, 1, serde_json::json!([])).unwrap();
+        rig
+    }
+
+    /// Nothing but what the store kept is known of the charge-basis facts.
+    fn with_saved_facts(state: SharedState, group_events: usize, tick_events: usize) -> Self {
         let peer = Arc::new(Peer {
             rates: LateCatalog::warming(0),
             tried: Mutex::default(),
