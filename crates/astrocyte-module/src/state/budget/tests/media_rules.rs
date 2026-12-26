@@ -542,16 +542,37 @@ async fn media_rules_approved_cards_cannot_both_spend_the_last_dollar() {
     assert_eq!(overall_held(&state, later), DOLLAR);
 }
 
+/// An approval answers the limits that its card named. It was given without the
+/// device check when the card named none, so it doesn't pass a limit that other
+/// spending has reached since.
 #[tokio::test]
-async fn media_rules_approved_card_does_not_ask_again_at_a_limit_that_asks() {
-    let state = prepared();
+async fn media_rules_a_limit_reached_after_the_approval_is_asked_about() {
+    let state = prepared_with_presence(true);
     settings(&state, json!({"overall":{"day_usd":1},"at_limit":"card"}));
     approved(&state, "first").await;
-    approved(&state, "second").await;
-    for id in ["first", "second"] {
-        let reply = verdict(&state, request(id, "alfonso", DOLLAR), NOW);
-        assert_eq!(reply["decision"], "allow", "{id}: {reply}");
-    }
+    let silent = approved(&state, "second").await;
+    let first = verdict(&state, request("first", "alfonso", DOLLAR), NOW);
+    assert_eq!(first["decision"], "allow", "{first}");
+
+    let body = request("second", "alfonso", DOLLAR);
+    let again = verdict(&state, body.clone(), NOW);
+    assert_eq!(again["decision"], "ask", "{again}");
+    let card = again["card_id"].as_str().unwrap();
+    assert_ne!(card, silent);
+    state.with_budget_ledger(|ledger, _, _| {
+        assert_eq!(ledger.cards()[&silent].state, "abandoned");
+        let card = &ledger.cards()[card];
+        assert!(card.require_presence);
+        let named = &card.media_context.as_ref().unwrap().crossed_ordinary;
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0]["scope"], "overall");
+        assert_eq!(named[0]["period"], "day");
+    });
+    assert_eq!(overall_held(&state, NOW), DOLLAR);
+
+    // This card named the limit, so its approval passes it without another.
+    cards::tests::approve_once(&state, card, NOW).await;
+    assert_eq!(verdict(&state, body, NOW)["decision"], "allow");
     assert_eq!(overall_held(&state, NOW), 2 * DOLLAR);
 }
 

@@ -20,28 +20,30 @@ impl Published {
                 .media_context
                 .as_ref()
                 .ok_or_else(|| malformed("media"))?;
-            if card.state == "approved" {
-                let owner = HoldOwner {
-                    agent_id: card.agent_id.clone(),
-                    project_id: card.project_id.clone(),
-                    credential_id: card.credential_id.clone(),
-                };
-                request.credential_id.clone_from(&owner.credential_id);
-                let terms = context.terms.clone();
-                // Other spending can have used the room since the card was shown. The
-                // retry repeats the reviewed costs, so its estimate is the reviewed one.
-                // The approval answers a limit that asks, but not one that refuses. A
-                // refusal leaves the card approved for a later retry.
-                if let ControlFlow::Break(refusal) =
-                    self.ordinary_crossings(settings, &request, &owner, spender, now)
-                {
-                    return Ok(refusal);
-                }
-                return self
-                    .grant_increment(request, owner, None, Some(card), Some(terms), now)
-                    .map_err(internal);
+            if card.state != "approved" {
+                return card_reply(&card, context);
             }
-            return card_reply(&card, context);
+            let owner = HoldOwner {
+                agent_id: card.agent_id.clone(),
+                project_id: card.project_id.clone(),
+                credential_id: card.credential_id.clone(),
+            };
+            request.credential_id.clone_from(&owner.credential_id);
+            // Other spending can have used the room since the card was shown. The
+            // retry repeats the reviewed costs, so its estimate is the reviewed one.
+            // A refusal leaves the card approved for a later retry.
+            match self.ordinary_crossings(settings, &request, &owner, spender, now) {
+                ControlFlow::Break(refusal) => return Ok(refusal),
+                ControlFlow::Continue(crossed) if names_limits(context, &crossed) => {
+                    let terms = context.terms.clone();
+                    return self
+                        .grant_increment(request, owner, None, Some(card), Some(terms), now)
+                        .map_err(internal);
+                }
+                // The card said nothing about this limit and didn't ask for the
+                // device check that passing one needs. A new card does both.
+                ControlFlow::Continue(_) => self.ledger.abandon_card(card, now),
+            }
         }
 
         let owner = HoldOwner {
@@ -253,6 +255,18 @@ impl Published {
         );
         verdict
     }
+}
+
+/// Whether the card named each of these limits to the person.
+fn names_limits(context: &CardContext, crossed: &[SpendLimit]) -> bool {
+    crossed.iter().all(|limit| {
+        let limit = json!(limit);
+        context.crossed_ordinary.iter().any(|named| {
+            ["scope", "id", "period"]
+                .into_iter()
+                .all(|member| named.get(member) == limit.get(member))
+        })
+    })
 }
 
 fn card_reply(card: &BudgetCard, context: &CardContext) -> VerdictResult {
