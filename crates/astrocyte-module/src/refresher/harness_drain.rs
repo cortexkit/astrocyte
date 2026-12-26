@@ -316,7 +316,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use astrocyte_core::ingest::{
-    CacheWriteParts, EventRecordRequest, MeasurementInput, RecordDisposition,
+    CacheWriteParts, EventRecordRequest, IngestError, MeasurementInput, RecordDisposition,
 };
 use astrocyte_readers::sessions::jsonl_resume::{PartLimit, PrefixCheck};
 use astrocyte_readers::sessions::roles::DerivedRole;
@@ -326,7 +326,7 @@ use rusqlite::params;
 use super::forked_copies::{log_skipped, CopyRule};
 use super::SourceDrainError;
 use crate::harness_paths::{real_path, session_folders, OtherFolders, SessionFolders, Unlisted};
-use crate::state::SharedState;
+use crate::state::{CallDelivery, SharedState};
 use read_batches::{read_in_batches, with_cache, BatchReader, FilePart, ReadPass, StagedFiles};
 
 #[derive(Default)]
@@ -1157,8 +1157,8 @@ pub(crate) fn record_events_in_tx(
             }
         }
         let result = state
-            .record_read_event_in_tx(tx, request, recorded_at_ms)
-            .map_err(|error| format!("record {label} event: {error:?}"))?;
+            .record_call_in_tx(tx, request, recorded_at_ms, CallDelivery::Transcript)
+            .map_err(|error| format!("record {label} event: {:?}", IngestError::from(error)))?;
         dispositions.push(result.disposition);
     }
     Ok(dispositions)

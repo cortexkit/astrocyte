@@ -12,7 +12,7 @@ use astrocyte_core::{
     attempt_usage::{decode_attempt_usage, decode_stopped_attempt_usage, StoppedAttemptUsage},
     claude_part,
     fact::{event_id, ChargeBasis},
-    ingest::{EventRecordRequest, StepDetail},
+    ingest::{EventRecordRequest, IngestError, StepDetail},
     opencode_provider,
 };
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -21,7 +21,7 @@ use super::{
     harness_drain::{self, DrainMode, HarnessSource},
     read_marks, SetAsideRecord, SourceDrainError,
 };
-use crate::state::SharedState;
+use crate::state::{CallDelivery, SharedState};
 
 #[path = "thalamus_payer_reread.rs"]
 mod reread;
@@ -866,8 +866,8 @@ fn record_row(
             },
         };
         state
-            .record_read_event_in_tx(tx, &request, at)
-            .map_err(|error| format!("record payer call: {error:?}"))?;
+            .record_call_in_tx(tx, &request, at, CallDelivery::Transcript)
+            .map_err(|error| format!("record payer call: {:?}", IngestError::from(error)))?;
     }
     Ok(None)
 }

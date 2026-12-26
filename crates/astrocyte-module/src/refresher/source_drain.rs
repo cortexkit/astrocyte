@@ -1,9 +1,10 @@
 //! Source page validation and drain health live here, apart from the loop that orders stages.
 
 use super::*;
+use crate::state::{CallDelivery, CallRecordError};
 use astrocyte_core::{
     broca::{self, CallKind},
-    ingest::{DeliveryPath, RecordDisposition},
+    ingest::RecordDisposition,
     run_event::learn_run_end,
 };
 
@@ -185,14 +186,12 @@ pub(crate) fn record_broca_facts(
         let keep_stamp = match fact {
             broca_source::BrocaFact::Attempt(attempt, _) => {
                 let outcome = broca::record_attempt_with_in_tx(tx, attempt, now_ms, |event| {
-                    let outcome = state.record_credential_event_in_tx(
+                    let outcome = state.record_call_in_tx(
                         tx,
                         event,
                         now_ms,
-                        DeliveryPath::Read,
+                        CallDelivery::ModelRunner(CallKind::ModelAttempt),
                     )?;
-                    let request = hold_request(event, CallKind::ModelAttempt);
-                    state.link_budget_event(tx, &outcome, request, now_ms)?;
                     recorded.new_calls +=
                         usize::from(outcome.disposition == RecordDisposition::Recorded);
                     Ok(outcome)
@@ -269,21 +268,6 @@ pub(crate) fn record_broca_facts(
     Ok(recorded)
 }
 
-/// The request ID that placed the spending hold of a Model Runner call. That is the
-/// run ID, unless the run asked again and got a second hold: then the fact names it.
-///
-/// A batch or decision call that names no hold has none. It runs beside its run's
-/// step, so its price must not end what the step reserved.
-fn hold_request(event: &EventRecordRequest, kind: CallKind) -> Option<&str> {
-    let of_run = || {
-        event
-            .run_ref
-            .as_deref()
-            .filter(|_| kind != CallKind::SystemOne)
-    };
-    event.budget_request_id.as_deref().or_else(of_run)
-}
-
 fn record_read_call(
     state: &SharedState,
     tx: &Transaction<'_>,
@@ -294,11 +278,13 @@ fn record_read_call(
     // Re-reading a local store is not a producer redelivery and does not write
     // redelivery_log. A conflicting payload is still quarantined.
     let outcome = state
-        .record_credential_event_in_tx(tx, event, now_ms, DeliveryPath::Read)
-        .map_err(|error| format!("record producer event: {error:?}"))?;
-    state
-        .link_budget_event(tx, &outcome, hold_request(event, kind), now_ms)
-        .map_err(|error| format!("link Model Runner event to budget hold: {error}"))?;
+        .record_call_in_tx(tx, event, now_ms, CallDelivery::ModelRunner(kind))
+        .map_err(|error| match error {
+            CallRecordError::Record(error) => format!("record producer event: {error:?}"),
+            CallRecordError::Link(error) => {
+                format!("link Model Runner event to budget hold: {error}")
+            }
+        })?;
     Ok(outcome.disposition)
 }
 

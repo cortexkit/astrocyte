@@ -3,7 +3,7 @@ use crate::refresher::{
     harness_drain::HarnessSource,
     thalamus_payer_join::{PayerReads, WaitQueue, WaitingCall},
 };
-use crate::state::{test_state, SharedState};
+use crate::state::{test_state, CallDelivery, SharedState};
 use crate::test_support::{
     record_run_event_for_test,
     thalamus_payer::{insert_recorded_row, open_store},
@@ -106,7 +106,7 @@ fn transcript_call(state: &SharedState, row: &Value, owner_session: &str, at: i6
             let [request] = <[_; 1]>::try_from(result.ready).expect("one transcript call");
             assert_eq!(request.auth_selection.as_deref(), Some("cred-1"));
             state
-                .record_read_event_in_tx(tx, &request, AT)
+                .record_call_in_tx(tx, &request, AT, CallDelivery::Transcript)
                 .map_err(|error| format!("record transcript call: {error:?}"))?;
             Ok(((), true))
         })

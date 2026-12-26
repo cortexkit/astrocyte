@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use astrocyte_core::fact::event_id;
-use astrocyte_core::ingest::{EventRecordRequest, RecordDisposition};
+use astrocyte_core::ingest::{EventRecordRequest, IngestError, RecordDisposition};
 use astrocyte_core::opencode_compaction;
 use astrocyte_readers::file_identity::{file_identity, same_identity};
 use astrocyte_readers::read_io;
@@ -39,7 +39,7 @@ use super::opencode_calls::{map_message, producer_ref};
 use super::opencode_position::{OpenRow, OpenRows, Position, HOUR_MS, OPEN_CAP, OPEN_DAYS_MS};
 use super::thalamus_payer_join::{self, Resolution, WaitQueue, WaitingCall};
 use super::{SetAsideRecord, SourceDrainError};
-use crate::state::SharedState;
+use crate::state::{CallDelivery, SharedState};
 
 /// What one page reads at most. OpenCode's write-ahead log grows while the read
 /// transaction is open, and pages also run between ticks, so each stays short.
@@ -1064,8 +1064,10 @@ impl Follower {
                     continue;
                 }
                 let result = state
-                    .record_read_event_in_tx(tx, request, now)
-                    .map_err(|error| format!("record an OpenCode call: {error:?}"))?;
+                    .record_call_in_tx(tx, request, now, CallDelivery::Transcript)
+                    .map_err(|error| {
+                        format!("record an OpenCode call: {:?}", IngestError::from(error))
+                    })?;
                 match result.disposition {
                     RecordDisposition::Recorded => {
                         outcome.recorded += 1;

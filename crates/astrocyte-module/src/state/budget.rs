@@ -8,9 +8,7 @@ use astrocyte_core::budget_holds::{store, MatchedByRequest};
 use astrocyte_core::budget_hours::{install_hour_marks, take_hour_marks, Hour, HourlySpend};
 use astrocyte_core::budget_periods::{previous_month_start_ms, BudgetPeriods, BudgetTimezone};
 use astrocyte_core::budget_totals::{read_billed, read_priced, BudgetTotals};
-use astrocyte_core::ingest::{
-    DeliveryPath, EventRecordOutcome, EventRecordRequest, IngestError, RecordDisposition,
-};
+use astrocyte_core::ingest::{EventRecordOutcome, RecordDisposition};
 use rusqlite::{Connection, Transaction};
 
 use super::{now_ms, SharedState, StateStore, StoreFailure};
@@ -328,20 +326,8 @@ impl SharedState {
         }
     }
 
-    /// Record a reader's event and link its hold before the reader commits progress.
-    pub(crate) fn record_read_event_in_tx(
-        &self,
-        tx: &Transaction<'_>,
-        request: &EventRecordRequest,
-        at: i64,
-    ) -> Result<EventRecordOutcome, IngestError> {
-        let outcome = self.record_credential_event_in_tx(tx, request, at, DeliveryPath::Read)?;
-        self.link_budget_event(tx, &outcome, request.budget_request_id.as_deref(), at)?;
-        Ok(outcome)
-    }
-
     /// Snapshot the owner from the in-memory hold, even if it is closed or not yet durable.
-    pub(crate) fn link_budget_event(
+    pub(super) fn link_budget_event(
         &self,
         tx: &Transaction<'_>,
         outcome: &EventRecordOutcome,

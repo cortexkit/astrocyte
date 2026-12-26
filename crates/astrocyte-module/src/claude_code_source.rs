@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use astrocyte_core::fact::ChargeBasis;
-use astrocyte_core::ingest::EventRecordRequest;
+use astrocyte_core::ingest::{EventRecordRequest, IngestError};
 use astrocyte_readers::provider_identity::inferred_provider_from_model;
 use astrocyte_readers::sessions::claudecode::{
     parse_claude_file_part, ClaudeCodeCall, ClaudeFileOptions, ClaudeParseCounts,
@@ -29,7 +29,7 @@ use crate::refresher::harness_drain::read_batches::{
 use crate::refresher::harness_drain::{keep_file_state, Coverage, DrainMode, ResumeCache};
 use crate::refresher::thalamus_payer_join::{self, WaitQueue, WaitingCall};
 use crate::refresher::SourceDrainError;
-use crate::state::SharedState;
+use crate::state::{CallDelivery, SharedState};
 
 pub(crate) const CLAUDE_CODE_SOURCE_KEY: &str = "claude-code";
 /// Raise this when the reader learns to take something from files that it has
@@ -1006,8 +1006,10 @@ fn record_requests_with_coverage(
             }
             super::thalamus_payer_source::link_part_to_run(tx, request)?;
             let result = state
-                .record_read_event_in_tx(tx, request, recorded_at_ms)
-                .map_err(|error| format!("record Claude Code event: {error:?}"))?;
+                .record_call_in_tx(tx, request, recorded_at_ms, CallDelivery::Transcript)
+                .map_err(|error| {
+                    format!("record Claude Code event: {:?}", IngestError::from(error))
+                })?;
             if result.disposition
                 == astrocyte_core::ingest::RecordDisposition::QuarantinedRedelivery
             {
