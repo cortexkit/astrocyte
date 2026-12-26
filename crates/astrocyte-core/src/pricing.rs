@@ -26,6 +26,7 @@ use crate::fact::ChargeBasis;
 use crate::ingest::INCLUSIVE_OUTPUT_SOURCE;
 use crate::money::{round_nano_num, MoneyError, NUMERATOR_SCALE};
 use crate::multiplier::{decode_rates, ModelResolution, UnreadableRate};
+use crate::plan_credit::PlanCredit;
 use crate::valuation::{is_one_request, RateSelection, EVENT_ONE_REQUEST_SQL};
 
 pub(crate) mod first_price;
@@ -382,6 +383,7 @@ pub struct RepricePlan {
     paying_credential: Option<String>,
     occurred_at_ms: Option<i64>,
     charge_basis: ChargeBasis,
+    plan_credit: Option<PlanCredit>,
     currency: Option<String>,
     pricing_generation: u64,
     /// Whether the event is exactly one request to the provider, so that its
@@ -506,19 +508,20 @@ fn read_plan_in_tx(
     if event_id.is_empty() {
         return Err(PricingError::Refused(PricingRefusal::Malformed));
     }
-    let event = query_row_cached(
-        tx,
-        &format!(
+    let event_sql = |credit_fields, credit_join| {
+        format!(
             "SELECT e.provider,e.model,e.account_ref,e.occurred_at_ms,e.charge_basis,e.currency,
                     e.pricing_generation,e.producer,e.event_key,e.media_facts,
                     COALESCE(e.resolved_credential,e.auth_selection),{EVENT_PRICING_MODE_SQL},
-                    {EVENT_ONE_REQUEST_SQL}
+                    {EVENT_ONE_REQUEST_SQL},{credit_fields}
              FROM usage_event e LEFT JOIN broca_attempt_detail b USING(event_key)
              LEFT JOIN event_requested_mode r USING(event_key)
+             {credit_join}
              WHERE e.event_id=?1"
-        ),
-        [event_id],
-        |row| {
+        )
+    };
+    let read_event = |sql: &str| {
+        query_row_cached(tx, sql, [event_id], |row| {
             let basis = row.get::<_, String>(4)?;
             let generation = row.get::<_, i64>(6)?;
             Ok((
@@ -547,11 +550,32 @@ fn read_plan_in_tx(
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, Option<String>>(11)?,
                 row.get::<_, bool>(12)?,
+                PlanCredit::read_joined(row, 13)?,
             ))
-        },
-    )
-    .optional()?
-    .ok_or(PricingError::Refused(PricingRefusal::NotFound))?;
+        })
+    };
+    let event = read_event(&event_sql(
+        "c.paid_credits,c.provider_paid_credits",
+        "LEFT JOIN plan_credit c USING(event_key)",
+    ));
+    // Migration tests also price calls on a ledger that predates credit evidence.
+    #[cfg(test)]
+    let event = match event {
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref message)))
+            if message == "no such table: plan_credit"
+                && tx.query_row(
+                    "SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace='astrocyte'",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                ).is_ok_and(|version| version.is_some_and(|version| version < 116)) =>
+        {
+            read_event(&event_sql("NULL,NULL", ""))
+        }
+        other => other,
+    };
+    let event = event
+        .optional()?
+        .ok_or(PricingError::Refused(PricingRefusal::NotFound))?;
 
     if corrected_basis == Some(event.4) {
         // A correction that changes nothing is refused rather than recorded.
@@ -635,11 +659,15 @@ fn read_plan_in_tx(
     }
     let measurements_preserved = all_measurements.len() - targets.len();
     let charge_basis = corrected_basis.unwrap_or(event.4);
+    let plan_credit = event.13;
     let first_price_ms = match (
         crate::rate_era::catalog_identity(event.0.as_deref(), event.1.as_deref()),
         event.3,
     ) {
-        (Some((provider, model)), Some(at_ms)) if charge_basis == ChargeBasis::MeteredApi => {
+        (Some((provider, model)), Some(at_ms))
+            if charge_basis == ChargeBasis::MeteredApi
+                && !plan_credit.is_some_and(|credit| credit.is_paid()) =>
+        {
             crate::rate_era::first_price_for(tx, provider, model, at_ms)?
         }
         _ => None,
@@ -656,6 +684,7 @@ fn read_plan_in_tx(
         paying_credential: event.10,
         occurred_at_ms: event.3,
         charge_basis,
+        plan_credit,
         currency: event.5,
         pricing_generation: event.6,
         mode,
@@ -730,6 +759,9 @@ fn resolve_reprice_with_catalog(
             None,
             None,
         ));
+    }
+    if let Some(credit) = plan.plan_credit.filter(PlanCredit::is_paid) {
+        return Ok(refuse_missing_credit_billing(plan, credit));
     }
     let Some((provider, model)) =
         crate::rate_era::catalog_identity(plan.provider.as_deref(), plan.model.as_deref())
@@ -856,17 +888,43 @@ fn dated_read<'a>(
     Ok((read, None))
 }
 
+fn refuse_missing_credit_billing(plan: &RepricePlan, credit: PlanCredit) -> ResolvedReprice {
+    // The local refusal carries the evidence that ruled out ordinary API rates.
+    let mut entry = credit.flags_payload();
+    entry["reason"] = json!("missing_credit_billing");
+    ResolvedReprice::for_plan(
+        plan,
+        plan.targets
+            .iter()
+            .map(|measurement| {
+                let (reason, catalog_entry) = if measurement.quantity_units.is_none() {
+                    (UnpricedReason::MissingQuantity, None)
+                } else {
+                    (UnpricedReason::NoRate, Some(entry.clone()))
+                };
+                ResolvedMeasurement {
+                    role: measurement.role.clone(),
+                    unit: measurement.unit.clone(),
+                    supersedes: head_id(measurement),
+                    decision: ChargeDecision::Unpriced {
+                        reason,
+                        catalog_source: None,
+                        resolved_at_ms: None,
+                        catalog_entry,
+                    },
+                }
+            })
+            .collect(),
+    )
+}
+
 /// Refuse a coverage gap's token measurements with its `reason`, and resolve
 /// the event's other measurements with `rest` as a plan of their own.
 ///
-/// No catalog_entry on the refused rows: the reply served nothing that prices
-/// them, and the column holds what a catalog sent. The first version wrote a
-/// synthesised object there and it is the only unpriced reason in production
-/// that does — 80 rows against 197,000 that correctly hold NULL — which made a
-/// local opinion indistinguishable from a producer's payload for anyone
-/// reading the column. The reason enum carries what the row needs; the missing
-/// axis is for the reader of `CATALOG_COVERAGE_GAPS`. The refused rows carry
-/// no catalog source or instant either, as before the refusal followed a read.
+/// The refused rows carry no catalog entry, source or instant: the reply served
+/// nothing that prices them, and the reason enum carries what the row needs.
+/// The missing credit billing rule is a separate refusal; it explicitly keeps
+/// the marks that prevented ordinary API pricing.
 ///
 /// The gap covers only token-priced measurements. An event with none is
 /// resolved whole by `rest`; an event with only token measurements is refused
@@ -3133,6 +3191,220 @@ mod tests {
         let outcome = commit_reprice_in_tx(&tx, &plan, &resolved, recorded_at_ms, origin)?;
         tx.commit()?;
         Ok(outcome)
+    }
+
+    fn record_credit_fixture(
+        conn: &mut Connection,
+        name: &str,
+        at_ms: Option<i64>,
+        model: Option<&str>,
+        credit: Option<PlanCredit>,
+        measurements: Vec<MeasurementInput>,
+    ) -> String {
+        let mut event: EventRecordRequest = serde_json::from_value(json!({
+            "producer": "broca", "producer_ref": name,
+            "provider": "anthropic", "model": model, "account_ref": "account",
+            "auth_selection": "oauth:anthropic:personal",
+            "charge_basis": "metered_api", "occurred_at_ms": at_ms,
+            "measurements": measurements,
+        }))
+        .unwrap();
+        event.plan_credit = credit;
+        let tx = conn.transaction().unwrap();
+        let recorded = crate::ingest::record_event_in_tx(
+            &tx,
+            &event,
+            1_000,
+            crate::ingest::DeliveryPath::Read,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        recorded.event_id
+    }
+
+    #[test]
+    fn plan_credit_pricing_refusal_order_and_exact_entries() {
+        let mut conn = conn();
+        for (name, credit, entry) in [
+            (
+                "routing",
+                PlanCredit::new(true, None),
+                json!({"reason":"missing_credit_billing","paid_credits":true}),
+            ),
+            (
+                "provider",
+                PlanCredit::new(false, Some(true)),
+                json!({"reason":"missing_credit_billing","provider_paid_credits":true}),
+            ),
+            (
+                "both",
+                PlanCredit::new(true, Some(true)),
+                json!({"reason":"missing_credit_billing","paid_credits":true,"provider_paid_credits":true}),
+            ),
+        ] {
+            // Neither absent catalog identity nor an unconfigured catalog can
+            // turn this into an ordinary metered call.
+            for model in [None, Some("claude")] {
+                let id = record_credit_fixture(
+                    &mut conn,
+                    &format!("{name}-{model:?}"),
+                    Some(700),
+                    model,
+                    credit,
+                    vec![measurement("input", Some(10)), measurement("output", None)],
+                );
+                let plan = read_reprice(&conn, &id).unwrap();
+                assert_eq!(plan.plan_credit, credit);
+                let resolved = resolve_reprice_without_catalog(&plan).unwrap();
+                let tx = conn.transaction().unwrap();
+                commit_reprice_in_tx(&tx, &plan, &resolved, 1_000, PricingOrigin::PricingPass)
+                    .unwrap();
+                let rows = tx
+                    .prepare(
+                        "SELECT role,outcome,unpriced_reason,catalog_entry,
+                                charge_nanos IS NULL AND catalog_source IS NULL AND resolved_at_ms IS NULL
+                         FROM priced_charge JOIN usage_event USING(event_key)
+                         WHERE event_id=?1 ORDER BY role",
+                    )
+                    .unwrap()
+                    .query_map([&id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(
+                    rows,
+                    [
+                        (
+                            "input".into(),
+                            "unpriced".into(),
+                            "no_rate".into(),
+                            Some(entry.to_string()),
+                            true
+                        ),
+                        (
+                            "output".into(),
+                            "unpriced".into(),
+                            "missing_quantity".into(),
+                            None,
+                            true
+                        ),
+                    ]
+                );
+                tx.commit().unwrap();
+            }
+        }
+
+        for (at_ms, basis, reason) in [
+            (
+                None,
+                Some(ChargeBasis::Unknown),
+                UnpricedReason::UndatedEvent,
+            ),
+            (
+                Some(700),
+                Some(ChargeBasis::Unknown),
+                UnpricedReason::ChargeBasisUnknown,
+            ),
+            (
+                Some(700),
+                Some(ChargeBasis::SubscriptionIncluded),
+                UnpricedReason::NoSubscriptionInForce,
+            ),
+            (Some(700), None, UnpricedReason::MissingQuantity),
+        ] {
+            let id = record_credit_fixture(
+                &mut conn,
+                reason.as_str(),
+                at_ms,
+                None,
+                PlanCredit::new(true, None),
+                vec![measurement("input", None)],
+            );
+            let tx = conn.transaction().unwrap();
+            let plan = read_plan_in_tx(&tx, &id, basis).unwrap();
+            let resolved = resolve_reprice_without_catalog(&plan).unwrap();
+            assert_eq!(
+                resolved.measurements[0].decision,
+                ChargeDecision::Unpriced {
+                    reason,
+                    catalog_source: None,
+                    resolved_at_ms: None,
+                    catalog_entry: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn plan_credit_pricing_skips_first_price_lookup_even_when_it_would_error() {
+        let mut conn = conn();
+        let record = |conn: &mut Connection, name, credit| {
+            record_credit_fixture(
+                conn,
+                name,
+                Some(700),
+                Some("claude"),
+                credit,
+                vec![measurement("input", Some(10))],
+            )
+        };
+        let paid = record(&mut conn, "paid", PlanCredit::new(true, None));
+        let ordinary = record(&mut conn, "ordinary", None);
+        crate::rate_era::publish(
+            &conn,
+            &crate::rate_era::FetchedModel {
+                provider: "anthropic".into(),
+                model: "claude".into(),
+                reference: None,
+                segments: serde_json::from_value(json!({"rate.input": [
+                    {"from_ms":500,"until_ms":900,"state":"absent"},
+                    crate::test_support::priced_era(900, None, 3_000)
+                ]}))
+                .unwrap(),
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            read_reprice(&conn, &ordinary).unwrap().first_price_ms,
+            Some(900)
+        );
+        assert_eq!(read_reprice(&conn, &paid).unwrap().first_price_ms, None);
+        // A missing rate table makes a lookup fail, not merely return None.
+        conn.execute("ALTER TABLE rate_era RENAME TO inaccessible_rate_era", [])
+            .unwrap();
+        assert!(matches!(
+            read_reprice(&conn, &ordinary),
+            Err(PricingError::Store(_))
+        ));
+        assert_eq!(read_reprice(&conn, &paid).unwrap().first_price_ms, None);
+    }
+
+    #[test]
+    fn plan_credit_pricing_errors_if_current_schema_loses_evidence_table() {
+        let mut conn = conn();
+        let id = record_credit_fixture(
+            &mut conn,
+            "paid",
+            Some(700),
+            Some("claude"),
+            PlanCredit::new(true, None),
+            vec![measurement("input", Some(10))],
+        );
+        conn.execute_batch(
+            "CREATE TABLE cortexkit_schema_version(namespace TEXT, version INTEGER);
+             INSERT INTO cortexkit_schema_version VALUES ('astrocyte',116);
+             ALTER TABLE plan_credit RENAME TO inaccessible_plan_credit;",
+        )
+        .unwrap();
+        assert!(matches!(
+            read_reprice(&conn, &id),
+            Err(PricingError::Store(rusqlite::Error::SqliteFailure(_, Some(message))))
+                if message == "no such table: plan_credit"
+        ));
     }
 
     /// Derives event state from measurement current heads. Row charges are summed

@@ -2877,6 +2877,8 @@ pub struct ExplainedTransition {
 pub struct ChargeExplanation {
     pub event: UsageEvent,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_credit: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode_source: Option<ModeSource>,
@@ -2893,9 +2895,14 @@ pub fn explain_charge(
     if request.event_id.is_empty() {
         return Err(ReportError::Refused(ReportRefusal::MissingEventId));
     }
-    let event = load_event(conn, &request.event_id)?.ok_or_else(|| {
+    let (event, credit) = load_event(conn, &request.event_id)?.ok_or_else(|| {
         ReportError::Refused(ReportRefusal::EventNotFound(request.event_id.clone()))
     })?;
+    let plan_credit = credit.map(|credit| {
+        let mut flags = credit.flags_payload();
+        flags["payer_is_estimated"] = serde_json::json!(credit.provider_paid_credits.is_none());
+        flags
+    });
     let mode_with_source = if event.producer == "broca" {
         broca::read_mode_with_source(conn, &request.event_id)?
     } else {
@@ -2945,6 +2952,7 @@ pub fn explain_charge(
         .optional()?;
     Ok(ChargeExplanation {
         event,
+        plan_credit,
         mode,
         mode_source,
         measurements,
@@ -3056,14 +3064,18 @@ fn load_explained_adjustments(
         .map_err(ReportError::Store)
 }
 
-fn load_event(conn: &Connection, event_id: &str) -> Result<Option<UsageEvent>, ReportError> {
+fn load_event(
+    conn: &Connection,
+    event_id: &str,
+) -> Result<Option<(UsageEvent, Option<crate::plan_credit::PlanCredit>)>, ReportError> {
     conn.query_row(
         "SELECT event_id,producer,producer_lineage,producer_ref,prior_event_ref,harness,
                 project_root,session,run_ref,work_class,occurred_at_ms,emitted_at_ms,
                 recorded_at_ms,terminal_status,attempt_ordinal,vendor_request_id,provider,
                 model,account_ref,charge_basis,pricing_generation,currency,auth_selection,media_facts,
-                EXISTS(SELECT 1 FROM media_job_incomplete j WHERE j.event_key=usage_event.event_key)
-         FROM usage_event WHERE event_id=?1",
+                EXISTS(SELECT 1 FROM media_job_incomplete j WHERE j.event_key=usage_event.event_key),
+                c.paid_credits,c.provider_paid_credits
+         FROM usage_event LEFT JOIN plan_credit c USING(event_key) WHERE event_id=?1",
         [event_id],
         |row| {
             let charge_basis = parse_charge_basis(required_text_column(row, 19)?, 19)?;
@@ -3072,7 +3084,7 @@ fn load_event(conn: &Connection, event_id: &str) -> Result<Option<UsageEvent>, R
                 .map(u32::try_from)
                 .transpose()
                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            Ok(UsageEvent {
+            let event = UsageEvent {
                 event_id: row.get(0)?,
                 producer: row.get(1)?,
                 producer_lineage: row.get(2)?,
@@ -3099,7 +3111,8 @@ fn load_event(conn: &Connection, event_id: &str) -> Result<Option<UsageEvent>, R
                 pricing_generation: u64::try_from(row.get::<_, i64>(20)?)
                     .map_err(|_| rusqlite::Error::InvalidQuery)?,
                 currency: row.get(21)?,
-            })
+            };
+            Ok((event, crate::plan_credit::PlanCredit::read_joined(row, 25)?))
         },
     )
     .optional()

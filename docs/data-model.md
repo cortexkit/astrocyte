@@ -749,7 +749,9 @@ has no row for its model at the time of the call. The catalog says that in two
 ways: it refuses the dated read of a model that it never saw, without identifying a
 history boundary, and its reply is empty for a model that it learned after the
 call. Both store no catalog source and no entry. Up to version 0.1.0 an empty reply
-was stored as `no_rate`; now `no_rate` means that a row exists without the rate.
+was stored as `no_rate`; now `no_rate` names a missing rate, not a missing catalog
+row. A [missing credit billing rule](#schema-116-credit-marks-on-plan-sign-in-calls)
+also uses `no_rate`.
 A new model's [first price](#the-first-price-of-a-new-model) can still count for
 such an event. Fusiform can extend its history
 backwards, so `catalog_pre_history` requires a status read in the pricing pass
@@ -1881,3 +1883,15 @@ exact replay keeps the corrected basis. Tests:
 `plan_credit_exact_repeat_after_plan_change_and_restart_keeps_everything`,
 `plan_credit_operator_correction_keeps_evidence_and_repeats_stay_exact`,
 `plan_credit_never_shared_across_users_keys_plan_switches_runs_or_workers`.
+
+A paid attempt with effective basis `metered_api` needs a credit billing rule;
+an ordinary API list rate is not a substitute. When the rule is missing, dated
+measurements with a quantity receive `no_rate`, not zero cost. The unpriced
+charge has no catalog source or resolution time. Its `catalog_entry` records
+the ledger reason `missing_credit_billing` and the attempt's true markers, not
+a catalog response. Measurements without a quantity still receive
+`missing_quantity` after the ordinary date and basis checks. Publishing an
+ordinary first list price for the model does not requeue this refusal.
+If an operator changes the basis to `subscription_included`, normal plan
+coverage applies; changing it back restores the refusal while the rule is
+missing. Neither correction changes the call's original credit evidence.

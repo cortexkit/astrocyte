@@ -158,6 +158,81 @@ fn unresolved_this_month(conn: &Connection) -> i64 {
     durable::count_unresolved_unmatched(conn, periods(NOW)).unwrap()
 }
 
+#[test]
+fn plan_credit_pricing_refusal_keeps_positive_usage_reservation_unresolved() {
+    use crate::{plan_credit::PlanCredit, pricing::PricingOrigin, subscription};
+
+    let conn = crate::test_support::conn();
+    let mut index = HoldIndex::default();
+    index
+        .place("hold".into(), owner(), grant("request", 7, "a", NOW))
+        .unwrap();
+    let hold = index.release("hold", NOW + 1).unwrap();
+    let after_close = hold.deadline_ms();
+    let mut request: EventRecordRequest = serde_json::from_value(json!({
+        "producer":"broca", "producer_ref":"paid-attempt", "occurred_at_ms":NOW,
+        "provider":"openai", "model":"model", "account_ref":"account",
+        "auth_selection":"chatgpt:openai", "charge_basis":"subscription_included",
+        "measurements":[crate::test_support::measurement("input", Some(10))],
+    }))
+    .unwrap();
+    request.plan_credit = PlanCredit::new(true, None);
+
+    let tx = conn.unchecked_transaction().unwrap();
+    subscription::set_subscription_in_tx(
+        &tx,
+        &subscription::SetSubscriptionRequest {
+            account_ref: "account".into(),
+            provider: "openai".into(),
+            plan_name: "plan".into(),
+            recurring_cost_minor: 100,
+            currency: "USD".into(),
+            amount_exponent: 2,
+            period: subscription::SubscriptionPeriod::Month,
+            effective_from: NOW - DAY,
+        },
+        None,
+    )
+    .unwrap();
+    durable::save_hold(&tx, hold).unwrap();
+    let id = record_event_in_tx(&tx, &request, NOW, DeliveryPath::Read)
+        .unwrap()
+        .event_id;
+    let key = tx
+        .query_row(
+            "SELECT event_key FROM usage_event WHERE event_id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    durable::save_link(&tx, key, "request", &owner(), NOW).unwrap();
+    tx.commit().unwrap();
+
+    let plan = subscription::read_reprice(&conn, &id).unwrap();
+    let resolved = subscription::resolve_reprice_without_catalog(&plan).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    subscription::commit_reprice_in_tx(&tx, &plan, &resolved, NOW + 1, PricingOrigin::PricingPass)
+        .unwrap();
+    tx.commit().unwrap();
+
+    let matched = durable::read_matched(&conn).unwrap();
+    assert_eq!(matched["request"].earliest_unresolved_ms, Some(NOW));
+    assert_eq!(matched["request"].priced_nanos, 0);
+    let counted = reload(&conn)
+        .reservations(&matched, periods(after_close), after_close)
+        .unwrap();
+    assert_eq!(
+        counted[&Scope::Overall].day.estimated_nanos,
+        i128::from(7 * DOLLAR)
+    );
+    let refusal: String = conn
+        .query_row("SELECT unpriced_reason FROM priced_charge", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(refusal, "no_rate");
+}
+
 /// A run used three dollars of input and reports a cache read that has no
 /// price. A cache read of zero tokens costs nothing at any price, so the run
 /// closes at its exact amount.

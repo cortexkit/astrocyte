@@ -41,7 +41,7 @@ impl PlanCredit {
         self.provider_paid_credits.unwrap_or(self.paid_credits)
     }
 
-    /// The observed flags for quarantine payloads, with absent flags omitted.
+    /// The observed flags, with absent flags omitted.
     pub(crate) fn flags_payload(&self) -> serde_json::Value {
         let mut flags = serde_json::Map::new();
         if self.paid_credits {
@@ -54,6 +54,24 @@ impl PlanCredit {
             );
         }
         serde_json::Value::Object(flags)
+    }
+
+    /// Reads the flags of an optional evidence row joined to a stored event.
+    pub(crate) fn read_joined(
+        row: &rusqlite::Row<'_>,
+        paid: usize,
+    ) -> rusqlite::Result<Option<Self>> {
+        let flag = |index| match row.get::<_, Option<i64>>(index)? {
+            None => Ok(None),
+            Some(0) => Ok(Some(false)),
+            Some(1) => Ok(Some(true)),
+            Some(other) => Err(rusqlite::Error::IntegralValueOutOfRange(index, other)),
+        };
+        match (flag(paid)?, flag(paid + 1)?) {
+            (None, None) => Ok(None),
+            (Some(mark), answer) if mark || answer.is_some() => Ok(Self::new(mark, answer)),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
     }
 }
 

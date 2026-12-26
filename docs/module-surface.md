@@ -866,6 +866,11 @@ dropping a successful computer.
   and `mode: "flex"` even though its charges use standard rates. If there is no
   non-standard mode, both members are omitted. A call priced from the base of
   its `<base>-<mode>` model name shows that mode as `requested`.
+  A call with recorded credit evidence also has `plan_credit`. It contains
+  `paid_credits: true` when routing selected paid credit and
+  `provider_paid_credits: true` or `false` when the provider explicitly answered
+  for the call. Absent markers are omitted. `payer_is_estimated` is true exactly
+  when the provider answer is absent; a balance does not confirm the payer.
   A charge at a new model's
   [first price](data-model.md#the-first-price-of-a-new-model) names the time of that
   price in `catalog_entry.first_price_from_ms`, which is later than the call.

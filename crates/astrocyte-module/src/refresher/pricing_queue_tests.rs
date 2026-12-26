@@ -7,7 +7,7 @@ use crate::refresher::tests::{LateCatalog, NEVER_STOP};
 use crate::state::test_state;
 use astrocyte_core::catalog_client::CatalogCallError;
 use fusiform_protocol::{CatalogGetRequest, CatalogGetResponse};
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
 use std::sync::Mutex;
 
 /// Call number `n` happened this long plus `n` milliseconds after the epoch,
@@ -31,6 +31,7 @@ struct Peer {
     rates: LateCatalog,
     tried: Mutex<Vec<i64>>,
     failing: Mutex<BTreeSet<i64>>,
+    first_row_ms: AtomicI64,
     expire_after: AtomicUsize,
     stop_after: AtomicUsize,
     elapsed_ms: AtomicU64,
@@ -70,7 +71,11 @@ impl CatalogConnection for Peer {
                 message: "injected failure".into(),
             });
         }
-        self.rates.catalog_get(request)
+        let mut reply = self.rates.catalog_get(request)?;
+        if at < self.first_row_ms.load(Ordering::SeqCst) {
+            reply.models.clear();
+        }
+        Ok(reply)
     }
 }
 
@@ -93,11 +98,15 @@ struct Rig {
 
 impl Rig {
     fn new(group_events: usize, tick_events: usize) -> Self {
-        let state = test_state();
+        Self::with_state(test_state(), group_events, tick_events)
+    }
+
+    fn with_state(state: SharedState, group_events: usize, tick_events: usize) -> Self {
         let peer = Arc::new(Peer {
             rates: LateCatalog::warming(0),
             tried: Mutex::default(),
             failing: Mutex::default(),
+            first_row_ms: AtomicI64::new(i64::MIN),
             expire_after: AtomicUsize::new(0),
             stop_after: AtomicUsize::new(0),
             elapsed_ms: AtomicU64::new(0),
@@ -223,6 +232,258 @@ impl Rig {
         let expected: BTreeMap<_, _> = (1..=self.recorded).map(|call| (call, (1, 1))).collect();
         assert_eq!(self.charges(), expected);
     }
+}
+
+fn record_credit_call(
+    state: &SharedState,
+    call: i64,
+    basis: &str,
+    credit: Option<astrocyte_core::plan_credit::PlanCredit>,
+) -> String {
+    use astrocyte_core::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest};
+    use serde_json::json;
+
+    let mut request: EventRecordRequest = serde_json::from_value(json!({
+        "producer":"broca", "producer_ref":format!("attempt-{call}"),
+        "provider":"anthropic", "model":"claude", "account_ref":ACCOUNT,
+        "auth_selection":"oauth:anthropic:personal",
+        "occurred_at_ms":FIRST_MS + call, "charge_basis":basis,
+        "measurements":[{"role":"input","unit":"token","kind":"raw","source":"usage",
+                         "quantity_units":1_000_000,"quantity_exponent":0}]
+    }))
+    .unwrap();
+    request.plan_credit = credit;
+    state
+        .ordered_write(|tx| {
+            let result = record_event_in_tx(tx, &request, FIRST_MS, DeliveryPath::Read)
+                .map_err(|error| format!("{error:?}"))?;
+            Ok((result.event_id, true))
+        })
+        .unwrap()
+}
+
+#[test]
+fn plan_credit_pricing_automatic_and_operator_skip_api_rates_and_keep_original_evidence() {
+    use crate::ops::{
+        dispatch, OP_BASIS_CORRECT, OP_CHARGE_EXPLAIN, OP_EVENT_REPRICE, OP_SUBSCRIPTION_SET,
+    };
+    use astrocyte_core::plan_credit::PlanCredit;
+    use serde_json::json;
+
+    let mut rig = Rig::new(8, 8);
+    dispatch(
+        &rig.state,
+        OP_SUBSCRIPTION_SET,
+        json!({
+            "account_ref":ACCOUNT,"provider":"anthropic","plan_name":"plan",
+            "recurring_cost_minor":100,"currency":"USD","amount_exponent":2,
+            "period":"month","effective_from":1
+        }),
+    )
+    .unwrap();
+    let paid = record_credit_call(
+        &rig.state,
+        1,
+        "subscription_included",
+        PlanCredit::new(true, None),
+    );
+    let ordinary = record_credit_call(&rig.state, 2, "metered_api", None);
+    let covered = record_credit_call(&rig.state, 3, "subscription_included", None);
+    let provider_denied = record_credit_call(
+        &rig.state,
+        4,
+        "metered_api",
+        PlanCredit::new(true, Some(false)),
+    );
+    rig.recorded = 4;
+    assert_eq!(rig.queued(), [1, 2, 3, 4]);
+    assert_eq!(
+        rig.pass(Limit::None),
+        [2],
+        "only the ordinary metered call reads rates"
+    );
+    rig.state
+        .with_conn(|conn| {
+            let rows = conn
+                .prepare("SELECT outcome,charge_nanos FROM priced_charge ORDER BY event_key")
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                rows,
+                [
+                    ("unpriced".into(), None),
+                    ("priced".into(), Some(3_000)),
+                    ("covered".into(), Some(0)),
+                    ("covered".into(), Some(0)),
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
+    rig.assert_each_call_priced_once();
+    assert!(rig.pass(Limit::None).is_empty());
+    rig.assert_each_call_priced_once();
+
+    // The multiplier's real capture includes only the unmarked plan call,
+    // despite equal usage, model and payer on the two metered calls.
+    use astrocyte_core::multiplier::fleet::{read_multiplier_hours, MultiplierHoursRequest};
+    let hours = rig
+        .state
+        .with_conn(|conn| {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|error| error.to_string())?;
+            read_multiplier_hours(
+                &tx,
+                &MultiplierHoursRequest {
+                    provider: "anthropic".into(),
+                    interval_start_ms: FIRST_MS,
+                    interval_end_ms: FIRST_MS + 4,
+                    snapshot_at_ms: FIRST_MS + 4,
+                    cuts_ms: Vec::new(),
+                },
+                FIRST_MS + 4,
+            )
+            .map_err(|error| error.message())
+        })
+        .unwrap();
+    assert_eq!(hours.slices.len(), 1);
+    assert_eq!(hours.slices[0].usage.tokens.input, 1_000_000);
+
+    let explain =
+        |id: &str| dispatch(&rig.state, OP_CHARGE_EXPLAIN, json!({"event_id":id})).unwrap();
+    let paid_explain = explain(&paid);
+    assert_eq!(
+        paid_explain["plan_credit"],
+        json!({"paid_credits":true,"payer_is_estimated":true})
+    );
+    assert_eq!(
+        explain(&provider_denied)["plan_credit"],
+        json!({"paid_credits":true,"provider_paid_credits":false,"payer_is_estimated":false})
+    );
+    for id in [&ordinary, &covered] {
+        assert!(explain(id).get("plan_credit").is_none());
+    }
+
+    let mut original = paid_explain["measurements"][0]["charges"][0].clone();
+    assert_eq!(original["unpriced_reason"], "no_rate");
+    assert_eq!(
+        original["catalog_entry"],
+        json!({"reason":"missing_credit_billing","paid_credits":true})
+    );
+
+    // Operator repricing and both directions of basis correction leave the
+    // ordinary rates untouched, while covered spend follows the real plan.
+    dispatch(&rig.state, OP_EVENT_REPRICE, json!({"event_id":paid})).unwrap();
+    for basis in ["subscription_included", "metered_api"] {
+        dispatch(
+            &rig.state,
+            OP_BASIS_CORRECT,
+            json!({
+                "event_id":paid,"corrected_basis":basis,"reason":"operator payer evidence"
+            }),
+        )
+        .unwrap();
+    }
+    assert!(rig.peer.tried.lock().unwrap().is_empty());
+    let corrected = explain(&paid);
+    assert_eq!(corrected["plan_credit"], paid_explain["plan_credit"]);
+    let charges = corrected["measurements"][0]["charges"].as_array().unwrap();
+    assert_eq!(charges.len(), 4);
+    original["current"] = json!(false);
+    assert_eq!(charges[0], original);
+    assert_eq!(charges[1]["unpriced_reason"], "no_rate");
+    assert_eq!(charges[2]["outcome"], "covered");
+    assert_eq!(charges[3]["unpriced_reason"], "no_rate");
+    assert_eq!(charges[3]["catalog_entry"], original["catalog_entry"]);
+    assert!(charges[3]["charge_nanos"].is_null());
+
+    let operator_control = record_credit_call(&rig.state, 5, "metered_api", None);
+    dispatch(
+        &rig.state,
+        OP_EVENT_REPRICE,
+        json!({"event_id":operator_control}),
+    )
+    .unwrap();
+    assert_eq!(*rig.peer.tried.lock().unwrap(), [5]);
+    assert_eq!(
+        explain(&operator_control)["measurements"][0]["charges"][0]["charge_nanos"],
+        3_000
+    );
+}
+
+#[test]
+fn plan_credit_pricing_refusal_is_not_requeued_by_first_price_or_restart() {
+    use crate::state::leased_test_state;
+    use astrocyte_core::{plan_credit::PlanCredit, rate_era};
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut rig = Rig::with_state(leased_test_state(&directory), 8, 8);
+    let paid = record_credit_call(
+        &rig.state,
+        1,
+        "metered_api",
+        PlanCredit::new(false, Some(true)),
+    );
+    record_credit_call(&rig.state, 2, "metered_api", None);
+    let first = FIRST_MS + 10;
+    rig.peer.first_row_ms.store(first, Ordering::SeqCst);
+    assert_eq!(rig.pass(Limit::None), [2]);
+    assert_eq!(rig.charges(), BTreeMap::from([(1, (1, 1)), (2, (1, 1))]));
+    assert!(rig.queued().is_empty());
+
+    rig.write(|tx| {
+        let timeline = rate_era::FetchedModel {
+            provider: "anthropic".into(),
+            model: "claude".into(),
+            reference: None,
+            segments: serde_json::from_value(json!({"rate.input": [
+                {"from_ms":FIRST_MS,"until_ms":first,"state":"absent"},
+                {"from_ms":first,"state":"value","value":{
+                    "state":"priced","units":3000,"exponent":9,"currency":"USD",
+                    "unit_provenance":{"kind":"stated"}
+                }}
+            ]}))
+            .unwrap(),
+        };
+        assert!(rate_era::publish(tx, &timeline, 2).map_err(|error| error.message())?);
+        Ok(())
+    });
+    assert_eq!(
+        rig.queued(),
+        [2],
+        "publication requeues only the call that lacked a list price"
+    );
+    drop(rig);
+
+    let mut restarted = Rig::with_state(leased_test_state(&directory), 8, 8);
+    restarted.peer.first_row_ms.store(first, Ordering::SeqCst);
+    assert_eq!(restarted.pass(Limit::None), [2, 10]);
+    assert!(restarted.queued().is_empty());
+    assert_eq!(
+        restarted.charges(),
+        BTreeMap::from([(1, (1, 1)), (2, (2, 1))])
+    );
+    let explanation = crate::ops::dispatch(
+        &restarted.state,
+        crate::ops::OP_CHARGE_EXPLAIN,
+        json!({"event_id":paid}),
+    )
+    .unwrap();
+    assert_eq!(
+        explanation["plan_credit"],
+        json!({"provider_paid_credits":true,"payer_is_estimated":false})
+    );
+    assert_eq!(
+        explanation["measurements"][0]["charges"][0]["unpriced_reason"],
+        "no_rate"
+    );
 }
 
 /// Selecting a group costs the same however many calls wait behind it. SQLite
