@@ -264,3 +264,32 @@ undated, unpriced counts by reason for events and for measurements, records
 set aside per source, ingest freshness, rate staleness and capacity state.
 Use it before and after each act above to confirm the change moved the count
 you expected. There is nothing to reverse.
+
+## 7. Read health
+
+`ck health astrocyte` shows one sentence about the most important problem, if there
+is one. `ck health astrocyte --verbose` shows them all as `degradedReason`.
+
+For the first ten minutes after a start, only problems that keep the module from
+doing its work make the status `degraded`: unreadable records, refused settings, or
+spending limits that can't be brought up to date. Histories that aren't read again
+yet, an app whose records can't be read, and modules that aren't up yet are named
+while the status stays `ok`. `ck upgrade` waits three minutes for a healthy module
+and then takes an update back, and reading long histories again can take longer.
+Test: `a_start_does_not_degrade_health_until_its_time_is_up`.
+
+## 8. After an update was taken back
+
+`ck upgrade --undo`, and an update that takes itself back, put the store back as it
+was when the update began. The sources are read again from there. What only the
+newer store knew is gone:
+
+- calls of chats whose files were deleted in between. Third-Party Harnesses deletes
+  the files of a finished job after about an hour, once the Spending Tracker has read
+  them, and the records of who paid as well;
+- media, web searches and embeddings, because their sender serves an acknowledged
+  record once;
+- quota readings, which leaves a gap in what a subscription is worth.
+
+Spending limits don't count what is missing, here and on the person's other
+computers. So more can be spent this day and month than the limit says.

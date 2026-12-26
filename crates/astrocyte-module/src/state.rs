@@ -2,8 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    sync::{Arc, Mutex, OnceLock, RwLock},
+    time::{Duration, Instant},
 };
 
 use astrocyte_core::{
@@ -18,6 +18,7 @@ use crate::config::{self, AstrocyteConfig};
 
 mod budget;
 mod charge_basis;
+mod health_summary;
 pub use budget::BudgetLedger;
 mod read_pool;
 use read_pool::ReadPool;
@@ -92,6 +93,8 @@ struct Inner {
     multiplier_plan_refusal: Mutex<Option<String>>,
     multiplier_reopened_days: Mutex<BTreeSet<(String, String)>>,
     crash: tokio::sync::watch::Sender<Option<String>>,
+    /// Until when problems that a start can cause don't degrade health.
+    starting_until: OnceLock<Instant>,
     /// Last observed store presence per source, kept after an absent store deletes
     /// its runtime row so the change is logged only once.
     source_discovery: Mutex<HashMap<String, bool>>,
@@ -116,7 +119,7 @@ struct Inner {
     #[cfg(test)]
     recent_steps_now: Mutex<Option<i64>>,
     #[cfg(any(test, feature = "test-support"))]
-    dispatch_now: std::sync::OnceLock<i64>,
+    dispatch_now: OnceLock<i64>,
     /// Test-only hold on the refresher loop's pricing pass, scoped to this
     /// state so a held test never silences the pass of a test running beside
     /// it. See `hold_pricing_pass_for_test` in refresher.rs.
@@ -459,6 +462,7 @@ impl SharedState {
             writer: Mutex::new(()),
             budget: budget::BudgetState::new(config.spend_limits.configured_timezone()),
             crash: tokio::sync::watch::channel(None).0,
+            starting_until: OnceLock::new(),
             desired: RwLock::new(DesiredSnapshot {
                 config,
                 generation,
@@ -498,7 +502,7 @@ impl SharedState {
             #[cfg(test)]
             recent_steps_now: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
-            dispatch_now: std::sync::OnceLock::new(),
+            dispatch_now: OnceLock::new(),
             #[cfg(any(test, feature = "test-support"))]
             pricing_pass_hold: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -1135,6 +1139,21 @@ impl SharedState {
             .cloned()
     }
 
+    /// Keep health at "ok" for `period` while the histories are read again and
+    /// other modules come up. `ck upgrade` waits three minutes for a module to be
+    /// healthy and then takes the update back, and a long history on a slow disk
+    /// takes longer than that. The problem is still named.
+    pub fn begin_start(&self, period: Duration) {
+        let _ = self.0.starting_until.set(Instant::now() + period);
+    }
+
+    fn is_starting(&self) -> bool {
+        self.0
+            .starting_until
+            .get()
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
     fn refresh_projection_or_mark_stale(&self) {
         if let Err(error) = self.refresh_projection() {
             tracing::error!(target: "astrocyte", %error, "health projection refresh failed");
@@ -1292,7 +1311,7 @@ impl SharedState {
         use crate::recent_steps::RecentSteps;
 
         let now_ms = self.recent_steps_now_ms();
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let stopping: crate::abandoned_read::CallerGone = {
             let stop = Arc::clone(stop);
             Arc::new(move || stop.load(std::sync::atomic::Ordering::Relaxed))
@@ -1411,6 +1430,8 @@ pub struct PublicProjection(SharedState);
 pub struct Health {
     pub status: SpendHealth,
     pub degraded_reason: Option<String>,
+    /// The same problem in one sentence for a person.
+    pub summary: Option<String>,
     pub capacity_runtime: Value,
     pub spend_last_attempt_ms: Option<i64>,
     pub multiplier_plan_refusal: Option<String>,
@@ -1493,14 +1514,21 @@ impl PublicProjection {
             .saturating_mul(1_000)
             .saturating_mul(4);
         let wakes = &self.0 .0.event_wakes;
-        let cold = projection.source_runtime.iter().any(|source| {
-            let horizon_ms = wakes
-                .freshness_horizon_ms(&source.source_key)
-                .unwrap_or(horizon_ms);
-            source
-                .last_success_ms
-                .is_none_or(|last_success_ms| now_ms.saturating_sub(last_success_ms) > horizon_ms)
-        });
+        let late_sources = projection
+            .source_runtime
+            .iter()
+            .filter(|source| {
+                let horizon_ms = wakes
+                    .freshness_horizon_ms(&source.source_key)
+                    .unwrap_or(horizon_ms);
+                source.last_success_ms.is_none_or(|last_success_ms| {
+                    now_ms.saturating_sub(last_success_ms) > horizon_ms
+                })
+            })
+            .map(|source| source.source_key.as_str())
+            .collect::<Vec<_>>();
+        let cold = !late_sources.is_empty();
+        let (summary, fails_work) = self.problem(&desired, late_sources, now_ms);
         let degraded_reason = desired
             .degraded
             .clone()
@@ -1546,12 +1574,13 @@ impl PublicProjection {
             (other, unread) => other.or(unread),
         };
         Health {
-            status: if degraded_reason.is_some() {
+            status: if fails_work || (degraded_reason.is_some() && !self.0.is_starting()) {
                 SpendHealth::Degraded
             } else {
                 SpendHealth::Ok
             },
             degraded_reason,
+            summary,
             capacity_runtime: projection
                 .capacity_runtime
                 .as_ref()
@@ -1592,6 +1621,38 @@ impl PublicProjection {
                 .clone(),
             catalog_trust: self.0.catalog_trust().report(),
         }
+    }
+
+    /// The sentence for a person, and whether the problem keeps the module from
+    /// doing its work.
+    fn problem(
+        &self,
+        desired: &DesiredSnapshot,
+        late_sources: Vec<&str>,
+        now_ms: i64,
+    ) -> (Option<String>, bool) {
+        let state = &self.0;
+        let failed = state
+            .0
+            .producer_degraded
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut reasons = health_summary::Reasons {
+            records_unreadable: state
+                .0
+                .projection_degraded
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some(),
+            settings_refused: desired.degraded.is_some(),
+            stopped_without_peers: state.fleet_sync_degraded(&desired.config.spend_limits, now_ms),
+            unread: state.set_aside_watch().unread_sources(now_ms),
+            failed_source: failed.keys().next().map(String::as_str),
+            late_sources,
+            ..Default::default()
+        };
+        state.0.budget.name_problems(&mut reasons);
+        (health_summary::sentence(&reasons), reasons.fails_work())
     }
 }
 
@@ -1637,7 +1698,6 @@ fn hydrate_config(conn: &Connection) -> Result<(AstrocyteConfig, u64), String> {
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_state() -> SharedState {
     use rusqlite::backup::{Backup, StepResult};
-    use std::sync::OnceLock;
 
     // Running all migrations takes longer than most tests, so they run once per
     // process and every caller gets its own copy of the result.

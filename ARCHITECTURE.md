@@ -107,8 +107,8 @@ and acknowledges only after commit. A gap, new epoch, bad digest or missing body
 asks for a full `usage.get`, which also runs at least every ten minutes, and on
 every tick while events are not flowing. The reader follows runners' live
 `step.finished.v1` events into the step feed, never the ledger.
-The hub publisher uses daemon credentials to put totals under the machine ID
-at most once a second, refreshing them within a minute. A key-value watch and
+The hub publisher puts totals under the machine ID at most once a second,
+refreshing them within a minute. A key-value watch and
 30-second direct reads feed peer totals into memory. Saved totals survive hub
 changes and restarts. Verdicts read totals from memory.
 
@@ -215,8 +215,8 @@ The [module surface](docs/module-surface.md) lists the peer calls.
 
 ## Health
 
-Health reads memory, not the store. Degraded configuration, a failed projection
-refresh or source drain, mostly unreadable new records, or no successful drain
-for a source within four poll intervals degrades health. Colliculus goes stale
-after 20 minutes while the bus reader is attached. Quota freshness, multiplier
-retries and catalog trust are reported but never degrade it.
+Health reads memory. Degraded configuration, a failed projection refresh or source
+drain, mostly unreadable new records, or a source not drained within four poll
+intervals degrades it (colliculus: 20 minutes while the bus reader is attached).
+For ten minutes after a start, only configuration, projection and limit failures
+do. Quota freshness, multiplier retries and catalog trust never do.

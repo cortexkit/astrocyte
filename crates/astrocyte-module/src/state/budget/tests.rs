@@ -26,6 +26,27 @@ mod unknown_payer;
 mod verdict;
 
 #[test]
+fn health_says_what_is_wrong_with_the_limits_in_one_sentence() {
+    let state = test_state();
+    let says = |start: &str| {
+        let summary = state.public_projection().health(NOW).summary.unwrap();
+        assert!(summary.starts_with(start), "{summary}");
+    };
+    let publish = |change: fn(&mut Published)| {
+        change(&mut state.0.budget.published.write().unwrap());
+    };
+    publish(|published| {
+        published.zone = BudgetTimezone::UtcFallback;
+        published.detail = published.zone.health_detail().map(str::to_owned);
+    });
+    says("The time zone of this computer is unknown");
+    publish(|published| published.card_unavailable = true);
+    says("You can't be asked at a spending limit");
+    publish(|published| published.detail = Some("Spend limit reconciliation failed: disk".into()));
+    says("Spending limits could not be brought up to date");
+}
+
+#[test]
 fn budget_time_zone_is_live_optional_and_refuses_invalid_updates() {
     let state = test_state();
     let apply = |limits| crate::managed_settings::apply(&state, json!({"spend_limits": limits}));

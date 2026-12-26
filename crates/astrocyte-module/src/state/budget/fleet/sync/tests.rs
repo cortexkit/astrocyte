@@ -458,6 +458,10 @@ fn budget_fleet_no_hub_serves_local_spend_and_only_stop_degrades_health() {
         health().degraded_reason.as_deref(),
         Some("spend_totals_unsynced")
     );
+    assert!(health()
+        .summary
+        .unwrap()
+        .starts_with("Paid work under a spending limit is stopped"));
     assert_eq!(
         verdict(&state, "no-hub", 1, NOW)["limit"]["reason"],
         "totals_unsynced"

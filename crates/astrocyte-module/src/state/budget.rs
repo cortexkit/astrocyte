@@ -249,6 +249,20 @@ impl BudgetState {
         )
     }
 
+    /// Which of its problems the budget part of health has, for the sentence
+    /// that people see.
+    pub(super) fn name_problems(&self, reasons: &mut super::health_summary::Reasons<'_>) {
+        let published = self
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reasons.approvals_missing = published.card_unavailable;
+        // The time zone's note is the only detail that isn't a failed attempt.
+        reasons.time_zone_unknown = published.detail.is_some()
+            && published.detail.as_deref() == published.zone.health_detail();
+        reasons.limits_failed = published.detail.is_some() && !reasons.time_zone_unknown;
+    }
+
     fn wait(&self, deadline: Instant) -> Option<bool> {
         let signal = self
             .signal

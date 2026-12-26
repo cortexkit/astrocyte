@@ -93,16 +93,9 @@ impl SetAsideWatch {
     /// so a source that went quiet clears too.
     pub(crate) fn degraded_reason(&self, now_ms: i64) -> Option<String> {
         let sentences = self
-            .sources()
-            .iter()
-            .filter_map(|(source_key, buckets)| {
-                let mut hour = Counts::default();
-                for (_, counts) in buckets.iter().filter(|(at, _)| in_window(**at, now_ms)) {
-                    hour.missing = hour.missing.saturating_add(counts.missing);
-                    hour.recorded = hour.recorded.saturating_add(counts.recorded);
-                }
-                hour.degraded().then(|| sentence(source_key, hour))
-            })
+            .unread(now_ms)
+            .into_iter()
+            .map(|(source_key, hour)| sentence(&source_key, hour))
             .collect::<Vec<_>>();
         (!sentences.is_empty()).then(|| {
             format!(
@@ -110,6 +103,28 @@ impl SetAsideWatch {
                 sentences.join(" ")
             )
         })
+    }
+
+    /// The sources whose spending of the last hour is mostly missing.
+    pub(crate) fn unread_sources(&self, now_ms: i64) -> Vec<String> {
+        self.unread(now_ms)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    fn unread(&self, now_ms: i64) -> Vec<(String, Counts)> {
+        self.sources()
+            .iter()
+            .filter_map(|(source_key, buckets)| {
+                let mut hour = Counts::default();
+                for (_, counts) in buckets.iter().filter(|(at, _)| in_window(**at, now_ms)) {
+                    hour.missing = hour.missing.saturating_add(counts.missing);
+                    hour.recorded = hour.recorded.saturating_add(counts.recorded);
+                }
+                hour.degraded().then(|| (source_key.clone(), hour))
+            })
+            .collect()
     }
 
     fn sources(&self) -> MutexGuard<'_, BTreeMap<String, Buckets>> {
@@ -146,7 +161,7 @@ fn sentence(source_key: &str, hour: Counts) -> String {
 }
 
 /// The name a person knows a source by. A source without one shows its key.
-fn display_name(source_key: &str) -> &str {
+pub(crate) fn display_name(source_key: &str) -> &str {
     match source_key {
         "broca" => "Model Runner",
         "claude-code" => "Claude Code",

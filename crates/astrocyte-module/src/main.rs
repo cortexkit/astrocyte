@@ -374,12 +374,16 @@ impl ModuleConfig {
     }
 }
 
+/// How long a start may take to read every history again.
+const START_PERIOD: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 async fn run(
     config: ModuleConfig,
     state: Arc<SharedState>,
     process_started_at_ms: i64,
 ) -> Result<LoopEnd, ModuleError> {
     let startup_state = Arc::clone(&state);
+    state.begin_start(START_PERIOD);
     connect_after_startup(
         move || astrocyte_module::hydrate_startup(&startup_state),
         || async move {
@@ -1222,7 +1226,7 @@ fn health_report(public_projection: &PublicProjection) -> HealthReport {
         status,
         detail: health.degraded_reason,
         metrics: Some(metrics),
-        summary: None,
+        summary: health.summary,
     }
 }
 

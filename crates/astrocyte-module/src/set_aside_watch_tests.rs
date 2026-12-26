@@ -39,6 +39,7 @@ fn health_reason(state: &SharedState, at: i64) -> Option<String> {
             "ok"
         }
     );
+    assert_eq!(health.summary.is_some(), health.degraded_reason.is_some());
     health.degraded_reason
 }
 

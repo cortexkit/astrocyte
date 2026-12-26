@@ -123,9 +123,9 @@ Spending Tracker has no `ck` commands of its own. `ck health astrocyte` shows it
 
 - **Analytics is empty after the first start:** the history of your AI apps is still being read. With a very long history that takes several minutes, and the figures grow meanwhile.
 - **An app's calls are missing:** check that it isn't skipped under **Settings → Spending Tracker**, and that its session files are in their usual folder. If a variable moved them, set it for the CortexKit service: on macOS with `launchctl setenv`, on Linux in a file in `~/.config/environment.d/`, on Windows as a variable of your user account. Then restart the service.
-- **Health says that new records could not be read:** an app or module changed the way it writes its records, and this version doesn't know the new form yet. Spending is missing until it does. Update CortexKit; the message ends by itself.
+- **Health says that new records of an app could not be read:** the app or module changed the way it writes its records, and this version doesn't know the new form yet. Spending is missing until it does. Update CortexKit; the message ends by itself.
 - **A call has no price:** the Model Catalog has none for that model or that kind of usage. Once it has one, new calls are priced; the count on the Budgets page covers this month.
 - **A subscription shows as pay-per-use:** the Credential Vault doesn't know the plan of that sign-in. Set it there.
 - **Paid work was refused although money is left:** another limit applies as well, for example the one for its project or sign-in. The message names the limit.
 - **The totals of another computer are missing:** it is off or not connected. Its last known totals still count.
-- **After `ck upgrade --undo` some calls are missing:** the calls since the update are read again from your apps' histories. Those of chats that were deleted in between can't be, nor can media, web searches and embeddings.
+- **After `ck upgrade --undo` some calls are missing:** the calls since the update are read again from your apps' histories. Those of chats that were deleted in between can't be, nor can media, web searches and embeddings. CortexKit itself deletes the files of its finished jobs after about an hour. **Limits don't count what is missing,** so more can be spent this day and month than you set. Lower a limit by that amount if it matters.
