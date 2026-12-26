@@ -15,7 +15,7 @@ fn request(limit: u32, filtered: bool) -> FeedReadRequest {
         limit: Some(limit),
         harness: filtered.then(|| "pi".into()),
         session: filtered.then(|| "chosen".into()),
-        origin: StepOrigin::Cortexkit,
+        origin: Origin::CortexKit,
     }
 }
 

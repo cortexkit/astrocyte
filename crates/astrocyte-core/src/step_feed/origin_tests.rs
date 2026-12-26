@@ -58,9 +58,9 @@ fn outside_cursors(conn: &Connection) -> Vec<i64> {
 #[test]
 fn step_feed_origin_request_defaults_only_when_omitted() {
     for (json, expected) in [
-        (json!({}), StepOrigin::Cortexkit),
-        (json!({"origin":"cortexkit"}), StepOrigin::Cortexkit),
-        (json!({"origin":"unmanaged"}), StepOrigin::Unmanaged),
+        (json!({}), Origin::CortexKit),
+        (json!({"origin":"cortexkit"}), Origin::CortexKit),
+        (json!({"origin":"unmanaged"}), Origin::Unmanaged),
     ] {
         assert_eq!(
             serde_json::from_value::<FeedReadRequest>(json)
@@ -71,6 +71,39 @@ fn step_feed_origin_request_defaults_only_when_omitted() {
     }
     for invalid in [json!(null), json!(false), json!("outside")] {
         assert!(serde_json::from_value::<FeedReadRequest>(json!({"origin":invalid})).is_err());
+    }
+}
+
+#[test]
+fn step_feed_and_reports_agree_on_every_app_before_and_after_upgrade() {
+    use crate::usage_origin::{classify, UNMANAGED_PRODUCERS};
+
+    let c = Connection::open_in_memory().unwrap();
+    initialize_connection(&c).unwrap();
+    let (before, split) = crate::store::migration_parts(115);
+    for migration in before {
+        c.execute_batch(migration.statements).unwrap();
+    }
+    let mut expected = Vec::new();
+    for phase in ["existing", "new"] {
+        for producer in
+            UNMANAGED_PRODUCERS
+                .into_iter()
+                .chain(["broca", "thalamus-harness", "magic-context"])
+        {
+            for runner in [None, Some("thalamus")] {
+                let id = format!("{producer}:{phase}:{runner:?}");
+                record(&c, &event(producer, &id, "one-chat", NOW, runner));
+                add_row(&c, producer, &id, "one-chat", FeedSource::File, NOW);
+                if classify(producer, runner) == Origin::Unmanaged {
+                    expected.push(through(&c).unwrap());
+                }
+            }
+        }
+        if phase == "existing" {
+            c.execute_batch(split.statements).unwrap();
+        }
+        assert_eq!(outside_cursors(&c), expected, "{phase}");
     }
 }
 
@@ -319,11 +352,11 @@ fn step_feed_origin_filters_before_lookahead_and_after_supersession() {
     assert_eq!(outside_cursors(&conn), [2, 4, 5, 7]);
 
     for filtered in [false, true] {
-        for origin in [StepOrigin::Cortexkit, StepOrigin::Unmanaged] {
+        for origin in [Origin::CortexKit, Origin::Unmanaged] {
             let expected: &[&str] = match (origin, filtered) {
-                (StepOrigin::Cortexkit, _) => &["c3", "c6"],
-                (StepOrigin::Unmanaged, true) => &["c2", "c4", "c7"],
-                (StepOrigin::Unmanaged, false) => &["c2", "c4", "c5", "c7"],
+                (Origin::CortexKit, _) => &["c3", "c6"],
+                (Origin::Unmanaged, true) => &["c2", "c4", "c7"],
+                (Origin::Unmanaged, false) => &["c2", "c4", "c5", "c7"],
             };
             let mut request = FeedReadRequest {
                 after: None,
@@ -353,8 +386,8 @@ fn step_feed_origin_filters_before_lookahead_and_after_supersession() {
 fn step_feed_origin_keeps_managed_and_unmanaged_recorded_corrections() {
     let conn = conn();
     for (id, runner, origin) in [
-        ("managed", Some("thalamus"), StepOrigin::Cortexkit),
-        ("outside", None, StepOrigin::Unmanaged),
+        ("managed", Some("thalamus"), Origin::CortexKit),
+        ("outside", None, Origin::Unmanaged),
     ] {
         let mut call = event("pi", id, id, NOW, runner);
         record(&conn, &call);

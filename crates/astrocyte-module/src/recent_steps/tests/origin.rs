@@ -17,7 +17,7 @@ fn mixed_origin_cache_pages_use_only_the_managed_window_in_memory() {
     };
     let managed_query = query("shared", 2);
     let outside_query = StepsQuery {
-        origin: StepOrigin::Unmanaged,
+        origin: Origin::Unmanaged,
         ..managed_query.clone()
     };
     let managed = json!({"harness":"pi","session":"shared","limit":2});

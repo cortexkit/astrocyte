@@ -15,8 +15,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use astrocyte_core::cache_diagnostics::{
-    self as cache, Lead, StepCounts, StepOrigin, StepRow, StepsQuery, StepsReply,
+    self as cache, Lead, StepCounts, StepRow, StepsQuery, StepsReply,
 };
+use astrocyte_core::usage_origin::Origin;
 use rusqlite::Connection;
 
 /// Steps kept per session: the most `usage.cache.steps` serves.
@@ -170,7 +171,7 @@ impl RecentSteps {
             now_ms.saturating_sub(cache::RECENT_WINDOW_MS),
             None,
             MAX_SESSIONS,
-            StepOrigin::Cortexkit,
+            Origin::CortexKit,
         )? {
             memory.load(conn, producer, session)?;
         }
@@ -326,7 +327,7 @@ impl RecentSteps {
     /// exactly the reply the store would.
     pub(crate) fn answer(&self, query: &StepsQuery) -> Option<StepsReply> {
         // Memory holds only a session's newest CortexKit steps.
-        if !self.ready || query.origin != StepOrigin::Cortexkit || query.before_cursor.is_some() {
+        if !self.ready || query.origin != Origin::CortexKit || query.before_cursor.is_some() {
             return None;
         }
         let window = self
@@ -578,7 +579,7 @@ mod tests {
 
     fn query(session: &str, limit: usize) -> StepsQuery {
         StepsQuery {
-            origin: StepOrigin::Cortexkit,
+            origin: Origin::CortexKit,
             producer: "pi".into(),
             session: session.into(),
             limit,

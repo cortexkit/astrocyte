@@ -1795,9 +1795,8 @@ still identify each call on a repeat read. Test:
 An app can run both on its own and through CortexKit in the same hour.
 The Tracker stores separate attribution totals for the two sets of calls,
 even when neither has a known owner. Migration 114 queues hours that contain
-unmanaged calls or have
-no clean summary yet. Until the new totals are ready, reports use the recorded
-calls for those hours. The ledger does not change. Test:
+unmanaged calls or have no clean summary yet. Until the new totals are ready,
+reports use the recorded calls for those hours. The ledger does not change. Test:
 `migration_114_advances_only_qualifying_attribution_revisions_and_queues_runs`.
 
 ## Schema 115: separate unmanaged steps in the live feed and chat history

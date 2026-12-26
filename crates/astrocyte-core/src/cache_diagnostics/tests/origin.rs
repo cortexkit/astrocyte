@@ -23,7 +23,7 @@ fn mixed_origin_feed_uses_the_same_cache_baseline_as_history() {
     ] {
         record(&mut conn, &[next]);
         append_changes(&conn, at + 10, &[]).unwrap();
-        for origin in [StepOrigin::Cortexkit, StepOrigin::Unmanaged] {
+        for origin in [Origin::CortexKit, Origin::Unmanaged] {
             let q = StepsQuery {
                 origin,
                 ..query(harness, session, 10, None)
@@ -103,8 +103,8 @@ fn origin_filters_the_chat_before_paging_and_summary() {
                 },
             )
         };
-        let managed = StepOrigin::Cortexkit;
-        let unmanaged = StepOrigin::Unmanaged;
+        let managed = Origin::CortexKit;
+        let unmanaged = Origin::Unmanaged;
         let m = page(managed, primary, 2, None, None).unwrap();
         let u = page(unmanaged, primary, 2, None, None).unwrap();
         let refs = |reply: &StepsReply| {
@@ -203,7 +203,7 @@ fn antigravity_is_never_an_outside_chat() {
     let managed = steps_from_store(&conn, &query).unwrap();
     assert_eq!(managed.steps.len(), 1);
     let mut query = StepsQuery {
-        origin: StepOrigin::Unmanaged,
+        origin: Origin::Unmanaged,
         ..query
     };
     assert!(steps_from_store(&conn, &query).unwrap().steps.is_empty());
@@ -213,7 +213,7 @@ fn antigravity_is_never_an_outside_chat() {
         Err(CacheError::Refused(CacheRefusal::InvalidRequest(_)))
     ));
     assert!(
-        active_sessions_by_origin(&conn, 0, None, 10, StepOrigin::Unmanaged)
+        active_sessions_by_origin(&conn, 0, None, 10, Origin::Unmanaged)
             .unwrap()
             .is_empty()
     );
@@ -310,7 +310,7 @@ fn mixed_origin_pages_seek_to_their_own_history() {
             })
             .collect();
         record(&mut conn, &steps);
-        for origin in [StepOrigin::Cortexkit, StepOrigin::Unmanaged] {
+        for origin in [Origin::CortexKit, Origin::Unmanaged] {
             let sql = origin_session_sql("opencode", origin).unwrap();
             let plan = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {}", sql.window))
@@ -329,7 +329,7 @@ fn mixed_origin_pages_seek_to_their_own_history() {
         }
         let mut m = query("opencode", shared, 5, None);
         let mut u = StepsQuery {
-            origin: StepOrigin::Unmanaged,
+            origin: Origin::Unmanaged,
             ..m.clone()
         };
         let (_, newest_managed) = vm_steps(&conn, || steps_from_store(&conn, &m).unwrap());
@@ -361,7 +361,7 @@ fn mixed_origin_pages_seek_to_their_own_history() {
                 CacheSessionsRequest {
                     since_ms: Some(200_050),
                     harness: None,
-                    origin: StepOrigin::Cortexkit,
+                    origin: Origin::CortexKit,
                     limit: Some(1),
                 },
                 200_060,

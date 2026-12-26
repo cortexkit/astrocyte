@@ -2340,7 +2340,7 @@ mod tests {
         after_cursor: Option<i64>,
     ) -> astrocyte_core::cache_diagnostics::StepsQuery {
         astrocyte_core::cache_diagnostics::StepsQuery {
-            origin: astrocyte_core::cache_diagnostics::StepOrigin::Unmanaged,
+            origin: astrocyte_core::usage_origin::Origin::Unmanaged,
             producer: "pi".into(),
             session: "cache-session".into(),
             limit,

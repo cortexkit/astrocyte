@@ -403,7 +403,7 @@ fn a_before_cursor_that_is_no_step_of_the_chat_is_refused() {
     }
 
     let request = |after_cursor, before_cursor| CacheStepsRequest {
-        origin: StepOrigin::Cortexkit,
+        origin: Origin::CortexKit,
         harness: "pi".into(),
         session: CHAT.into(),
         limit: None,
@@ -424,7 +424,7 @@ fn a_before_cursor_that_is_no_step_of_the_chat_is_refused() {
 fn only_the_steps_read_serves_model_runner() {
     assert!(!CACHE_HARNESSES.contains(&MODEL_RUNNER));
     let request = |harness: &str| CacheStepsRequest {
-        origin: StepOrigin::Cortexkit,
+        origin: Origin::CortexKit,
         harness: harness.into(),
         session: CHAT.into(),
         limit: None,
@@ -435,7 +435,7 @@ fn only_the_steps_read_serves_model_runner() {
     let steps = request("goose").validate().unwrap_err().message();
     assert!(steps.ends_with(", broca"), "{steps}");
     let sessions = CacheSessionsRequest {
-        origin: StepOrigin::Cortexkit,
+        origin: Origin::CortexKit,
         since_ms: None,
         harness: Some(MODEL_RUNNER.into()),
         limit: None,
@@ -462,7 +462,7 @@ fn model_runner_attempts_cannot_be_requested_as_unmanaged() {
     let managed = page(&conn, MODEL_RUNNER, 10, None).unwrap();
     assert_eq!(managed.steps.len(), 1);
     let mut unmanaged = StepsQuery {
-        origin: StepOrigin::Unmanaged,
+        origin: Origin::Unmanaged,
         ..query(MODEL_RUNNER, CHAT, 10, None)
     };
     assert!(steps_from_store(&conn, &unmanaged)

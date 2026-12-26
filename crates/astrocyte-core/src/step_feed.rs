@@ -20,10 +20,11 @@ use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::cache_diagnostics::{self as cache, CacheStep, StepOrigin};
+use crate::cache_diagnostics::{self as cache, CacheStep};
 use crate::rewrite_evidence::{self as evidence, Evidence};
 use crate::step_tier;
 use crate::step_turn::{self, Recorded};
+use crate::usage_origin::Origin;
 
 /// How long the feed keeps a row after it was committed, and how old a step
 /// may be when it is committed and still enter the feed.
@@ -141,7 +142,7 @@ pub struct FeedReadRequest {
     #[serde(default)]
     pub session: Option<String>,
     #[serde(default)]
-    pub origin: StepOrigin,
+    pub origin: Origin,
 }
 
 /// Selects feed rows by their exact `harness` and `session` values.
@@ -537,7 +538,7 @@ pub fn append_runner_step(
             .iter()
             .any(|row| row.counts.cache_read.is_some_and(|read| read > 0))
         && (!cache::CACHE_HARNESSES.contains(&harness)
-            || !cache::session_reads_cache(conn, harness, session, StepOrigin::Cortexkit)?);
+            || !cache::session_reads_cache(conn, harness, session, Origin::CortexKit)?);
     let mut served =
         cache::unrecorded_step(conn, harness, session, step.step.clone(), &unrecorded)?;
     served.estimated = step.estimates().map(|(name, _)| name.to_owned()).collect();
@@ -932,7 +933,7 @@ pub fn append_changes(
             changed.earliest_ms.max(window_start)
         };
         appended += append_session(conn, now_ms, producer, session, origin, since)?;
-        if flipped && origin == StepOrigin::Cortexkit {
+        if flipped && origin == Origin::CortexKit {
             // File rows above already replaced any matching runner rows. Rejudge
             // the retained runner-only steps that just gained session cache evidence.
             appended += refresh_unknown_runner_steps(conn, now_ms, producer, session, i64::MAX)?;
@@ -971,7 +972,7 @@ pub fn append_unserved_steps(conn: &Connection, now_ms: i64) -> rusqlite::Result
             now_ms,
             harness,
             &session,
-            StepOrigin::Cortexkit,
+            Origin::CortexKit,
             window_start,
         )?;
     }
@@ -985,7 +986,7 @@ fn append_session(
     now_ms: i64,
     harness: &str,
     session: &str,
-    origin: StepOrigin,
+    origin: Origin,
     since_ms: i64,
 ) -> rusqlite::Result<usize> {
     let to_sql = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
@@ -1147,7 +1148,7 @@ pub fn read(
     }
     let fetch = i64::from(limit) + 1;
     let evidence_start = now_ms.saturating_sub(evidence::EVIDENCE_WINDOW_MS);
-    let unmanaged = request.origin == StepOrigin::Unmanaged;
+    let unmanaged = request.origin == Origin::Unmanaged;
     let mut statement = conn.prepare_cached(if filter.is_some() {
         FILTERED_READ_SQL
     } else if unmanaged {
@@ -2114,7 +2115,7 @@ mod tests {
                             limit,
                             harness: harness.clone(),
                             session: session.clone(),
-                            origin: StepOrigin::Cortexkit,
+                            origin: Origin::CortexKit,
                         },
                     )
                     .unwrap();
@@ -2166,7 +2167,7 @@ mod tests {
                 limit: None,
                 harness: None,
                 session: None,
-                origin: StepOrigin::Cortexkit,
+                origin: Origin::CortexKit,
             };
             // Before the window, and from a newer ledger that a backup has replaced.
             let [refused, ahead] =
