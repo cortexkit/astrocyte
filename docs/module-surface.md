@@ -728,7 +728,10 @@ dropping a successful computer.
   The asker then reconciles overlapping records for the same sign-in and
   spreads each resolved plan's fee across the included computers' matched
   weights. A hand plan can shadow a vault plan; different vault terms are
-  treated as a plan change. For conflicting records involving a hand plan,
+  treated as a plan change. A sign-in and person have one subscription, so all their
+  calls of a day share its fee: if a computer's own record doesn't count on that day,
+  its calls go to the plan that does, first to one with the same price (test:
+  `fleet_fees_the_computer_that_was_off_shares_every_days_fee`). For conflicting records involving a hand plan,
   only the canonical fee for the day counts, as unspread, and the conflict is
   reported in `deduced_conflict_plans`. A pool-day with a non-current hour
   holding pool calls on any included computer is pending for the fleet.

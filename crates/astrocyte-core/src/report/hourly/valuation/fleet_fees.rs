@@ -43,7 +43,41 @@ pub struct FleetFeePart<'a> {
     pub day_weights: &'a DayWeights,
 }
 
-type Rekeys = BTreeMap<String, BTreeMap<PlanMember, PlanMember>>;
+/// Per computer, who takes the calls matched to each of its records.
+type Rekeys = BTreeMap<String, BTreeMap<PlanMember, Takers>>;
+
+/// The plans that can take a record's calls. A sign-in and person have one
+/// subscription, and every call they made on a day shares that day's fee, on
+/// whichever computer. Which computer's record won decides only how large the fee
+/// is. A record whose own plan doesn't cover a day therefore hands its calls of that
+/// day to the plan of the same sign-in and person that does.
+struct Takers {
+    own: PlanMember,
+    /// The own plan, then those with equal terms, then the others, each by their
+    /// start: of several plans on one day, the one in force when it begins comes first.
+    by_preference: Vec<Taker>,
+}
+
+struct Taker {
+    from_ms: i64,
+    until_ms: Option<i64>,
+    key: PlanMember,
+}
+
+impl Takers {
+    fn on(&self, day_start_ms: i64) -> &PlanMember {
+        let day_end_ms = day_start_ms.saturating_add(DAY_MS);
+        self.by_preference
+            .iter()
+            .find(|plan| {
+                plan.from_ms < day_end_ms
+                    && plan
+                        .until_ms
+                        .is_none_or(|until| day_start_ms < until && plan.from_ms < until)
+            })
+            .map_or(&self.own, |plan| &plan.key)
+    }
+}
 
 pub struct FleetFees {
     allocation: Allocation,
@@ -200,12 +234,12 @@ fn nonzero_members(fees: &FeeDays) -> impl Iterator<Item = &PlanMember> {
 fn add_weights<'a>(
     target: &mut Weights,
     source: impl Iterator<Item = (&'a DayMember, &'a i128)>,
-    rekeys: Option<&BTreeMap<PlanMember, PlanMember>>,
+    rekeys: Option<&BTreeMap<PlanMember, Takers>>,
 ) -> Result<(), ReportError> {
     for (key, &weight) in source {
         let mut key = key.clone();
-        if let Some(canonical) = rekeys.and_then(|keys| keys.get(&key.member)) {
-            key.member = canonical.clone();
+        if let Some(takers) = rekeys.and_then(|keys| keys.get(&key.member)) {
+            key.member = takers.on(key.day_start_ms).clone();
         } else if let Some(record) = &mut key.member.record {
             // A record outside the reported fee days cannot receive any fee,
             // but its presence can still make a row pending.
@@ -563,9 +597,10 @@ impl<'a> Resolution<'a> {
         }
     }
 
-    fn vault_takeovers(&mut self) {
+    /// The vault plans of each sign-in and person.
+    fn vault_plans(&self) -> BTreeMap<(SignIn<'a>, Option<&'a str>), Vec<usize>> {
         let reported = self.reported;
-        let mut groups = BTreeMap::<(SignIn<'_>, Option<&str>), Vec<usize>>::new();
+        let mut groups = BTreeMap::<_, Vec<usize>>::new();
         for (i, plan) in self.plans.iter().enumerate() {
             if plan.record.is_vault() {
                 let origin = &reported[plan.origin];
@@ -575,7 +610,12 @@ impl<'a> Resolution<'a> {
                     .push(i);
             }
         }
-        for mut group in groups.into_values() {
+        groups
+    }
+
+    fn vault_takeovers(&mut self) {
+        let reported = self.reported;
+        for mut group in self.vault_plans().into_values() {
             let plans = &mut self.plans;
             group.sort_by_key(|&i| reported[plans[i].origin].order());
             let mut winners: Vec<usize> = Vec::new();
@@ -608,31 +648,69 @@ impl<'a> Resolution<'a> {
     }
 
     fn allocation_keys(&self) -> (Rekeys, BTreeMap<PlanMember, PlanMember>) {
-        let mut locals = BTreeMap::new();
+        let mut locals = BTreeMap::<_, Vec<usize>>::new();
         let mut groups = Components::new(self.plans.len());
-        for (entry, &i) in self.reported.iter().zip(&self.reported_to_plan) {
-            if i == usize::MAX {
+        for (record, (entry, &plan)) in self.reported.iter().zip(&self.reported_to_plan).enumerate()
+        {
+            if plan == usize::MAX {
                 continue;
             }
-            if let Some(old) = locals.insert((entry.computer, &entry.member), i) {
+            let records = locals.entry((entry.computer, &entry.member)).or_default();
+            if let Some(&first) = records.first() {
                 // The share supplies just one weight when local opening-account
                 // remapping gave multiple records the same key. Keep their shared
                 // denominator and let Allocation add the fee coefficients.
-                groups.join(old, i);
+                groups.join(self.reported_to_plan[first], plan);
             }
+            records.push(record);
         }
+        let keys: Vec<PlanMember> = (0..self.plans.len())
+            .map(|plan| self.plans[groups.root(plan)].key.clone())
+            .collect();
+        let vault_plans = self.vault_plans();
         let mut rekeys = Rekeys::new();
-        for ((computer, local), i) in locals {
+        for ((computer, local), records) in locals {
+            let own = self.reported_to_plan[records[0]];
+            let mut by_preference: Vec<usize> = records
+                .iter()
+                .map(|&record| self.reported_to_plan[record])
+                .collect();
+            for record in records {
+                let entry = &self.reported[record];
+                // The hand plan that covers a vault plan takes its calls.
+                if !entry.plan.record.is_vault() || self.shadowed.contains(&record) {
+                    continue;
+                }
+                let own_terms = terms(&entry.plan.record);
+                let mut plans = vault_plans[&(entry.sign_in(), entry.seat)].clone();
+                plans.sort_by_key(|&plan| {
+                    let record = &self.plans[plan].record;
+                    let terms = terms(record);
+                    (terms != own_terms, record.start(), terms)
+                });
+                by_preference.extend(plans);
+            }
+            let takers = Takers {
+                own: keys[own].clone(),
+                by_preference: by_preference
+                    .into_iter()
+                    .map(|plan| Taker {
+                        from_ms: self.plans[plan].record.start(),
+                        until_ms: self.plans[plan].record.end(),
+                        key: keys[plan].clone(),
+                    })
+                    .collect(),
+            };
             rekeys
                 .entry(computer.to_owned())
                 .or_default()
-                .insert(local.clone(), self.plans[groups.root(i)].key.clone());
+                .insert(local.clone(), takers);
         }
         let key_map = self
             .plans
             .iter()
-            .enumerate()
-            .map(|(i, plan)| (plan.key.clone(), self.plans[groups.root(i)].key.clone()))
+            .map(|plan| plan.key.clone())
+            .zip(keys)
             .collect();
         (rekeys, key_map)
     }
@@ -1015,8 +1093,10 @@ mod tests {
         }
     }
 
+    /// Which of two prices counts decides the size of the fee. The calls of both
+    /// computers used the one subscription, so all of them share it.
     #[test]
-    fn fleet_fees_equal_start_vault_loser_does_not_get_the_winners_share() {
+    fn fleet_fees_equal_start_shares_the_winners_fee_by_the_calls_of_both() {
         let a = record(true, 0, None, 62, "USD");
         let b = record(true, 0, None, 31, "USD");
         assert_eq!(a.record.member(), b.record.member());
@@ -1029,9 +1109,114 @@ mod tests {
             DAY_MS,
         )
         .unwrap();
-        assert_eq!(fee(&fleet, "a", &a_weights), Fraction::default());
-        assert_eq!(fee(&fleet, "b", &b_weights), Fraction::new(1, 1).unwrap());
+        assert_eq!(fee(&fleet, "a", &a_weights), Fraction::new(9, 10).unwrap());
+        assert_eq!(fee(&fleet, "b", &b_weights), Fraction::new(1, 10).unwrap());
+        assert_eq!(totals(&fleet).deduced_unspread_nanos, Some(0));
         assert_eq!(totals(&fleet).deduced_conflict_plans, 0);
+    }
+
+    /// The fees of computer A, which saw every price, and of B, which was off and
+    /// kept its first record, with the rest that no call takes. The computers' order
+    /// must not matter, neither as parts nor by name.
+    fn fees_of_a_and_b(
+        a: (&[FleetPlanRecord], &DayWeights),
+        b: (&[FleetPlanRecord], &DayWeights),
+        days: i64,
+    ) -> (Fraction, Fraction, Option<i64>) {
+        let mut results = Vec::new();
+        for (a_name, b_name) in [("1", "2"), ("2", "1")] {
+            for swapped in [false, true] {
+                let mut parts = [part(a_name, a.0, a.1), part(b_name, b.0, b.1)];
+                if swapped {
+                    parts.reverse();
+                }
+                let fleet = FleetFees::new(&parts, (0, days * DAY_MS), days * DAY_MS).unwrap();
+                results.push((
+                    fee(&fleet, a_name, a.1),
+                    fee(&fleet, b_name, b.1),
+                    totals(&fleet).deduced_unspread_nanos,
+                ));
+            }
+        }
+        let first = results[0].clone();
+        assert!(results.iter().all(|result| *result == first), "{results:?}");
+        first
+    }
+
+    /// B was off while the plan cost more. Its calls share the fee of every day, also
+    /// after the return to its own price and on the day of the higher one.
+    #[test]
+    fn fleet_fees_the_computer_that_was_off_shares_every_days_fee() {
+        let whole = |numerator| Fraction::new(numerator, 1).unwrap();
+        let a = [
+            record(true, 0, Some(DAY_MS), 31, "USD"),
+            record(true, DAY_MS, Some(2 * DAY_MS), 62, "USD"),
+            record(true, 2 * DAY_MS, None, 31, "USD"),
+        ];
+        let b = [record(true, 0, None, 31, "USD")];
+        let a_weights = weights(&[(&a[0], 0, 3), (&a[1], DAY_MS, 3), (&a[2], 2 * DAY_MS, 3)]);
+        let b_weights = weights(&[(&b[0], 0, 1), (&b[0], DAY_MS, 1), (&b[0], 2 * DAY_MS, 1)]);
+        let none = DayWeights::default();
+        assert_eq!(
+            fees_of_a_and_b((&a, &none), (&b, &b_weights), 3),
+            (whole(0), whole(4), Some(0))
+        );
+        assert_eq!(
+            fees_of_a_and_b((&a, &a_weights), (&b, &b_weights), 3),
+            (whole(3), whole(1), Some(0))
+        );
+    }
+
+    /// Both changes at noon. B's calls of the second day take the half day at their
+    /// own price, although the higher price was in force when the day began.
+    #[test]
+    fn fleet_fees_equal_terms_take_the_calls_of_a_day_with_two_prices() {
+        let whole = |numerator| Fraction::new(numerator, 1).unwrap();
+        let a = [
+            record(true, 0, Some(HALF), 31, "USD"),
+            record(true, HALF, Some(DAY_MS + HALF), 62, "USD"),
+            record(true, DAY_MS + HALF, None, 31, "USD"),
+        ];
+        let b = [record(true, 0, None, 31, "USD")];
+        let a_weights = weights(&[
+            (&a[0], 0, 1),
+            (&a[1], 0, 1),
+            (&a[1], DAY_MS, 1),
+            (&a[2], DAY_MS, 1),
+            (&a[2], 2 * DAY_MS, 1),
+        ]);
+        let b_weights = weights(&[(&b[0], 0, 1), (&b[0], DAY_MS, 1), (&b[0], 2 * DAY_MS, 1)]);
+        let none = DayWeights::default();
+        // The two half days at the higher price have no calls.
+        assert_eq!(
+            fees_of_a_and_b((&a, &none), (&b, &b_weights), 3),
+            (whole(0), whole(2), Some(2))
+        );
+        assert_eq!(
+            fees_of_a_and_b((&a, &a_weights), (&b, &b_weights), 3),
+            (whole(3), whole(1), Some(0))
+        );
+    }
+
+    /// Neither price of the second day is B's own. The one in force when the day
+    /// began takes its calls.
+    #[test]
+    fn fleet_fees_of_two_other_prices_the_first_of_the_day_takes_the_calls() {
+        let whole = |numerator| Fraction::new(numerator, 1).unwrap();
+        for (first, second, taken, left) in [(62, 124, 1, 2), (124, 62, 2, 1)] {
+            let a = [
+                record(true, 0, Some(DAY_MS), 31, "USD"),
+                record(true, DAY_MS, Some(DAY_MS + HALF), first, "USD"),
+                record(true, DAY_MS + HALF, None, second, "USD"),
+            ];
+            let b = [record(true, 0, None, 31, "USD")];
+            let none = DayWeights::default();
+            let b_weights = weights(&[(&b[0], 0, 1), (&b[0], DAY_MS, 1)]);
+            assert_eq!(
+                fees_of_a_and_b((&a, &none), (&b, &b_weights), 2),
+                (whole(0), whole(1 + taken), Some(left))
+            );
+        }
     }
 
     #[test]
@@ -1242,6 +1427,27 @@ mod tests {
                 "{sign_in}"
             );
         }
+    }
+
+    /// Ann's plan at the losing price hands its calls to her other plan, not to
+    /// Bob's, which costs the same.
+    #[test]
+    fn fleet_fees_calls_never_move_to_another_persons_plan() {
+        let one = [seat("a", Some("ann"), 0, 62), seat("b", Some("bob"), 1, 31)];
+        let two = [seat("a", Some("ann"), 0, 31)];
+        let ann = weights(&[(&one[0], DAY_MS, 1)]);
+        let bob = weights(&[(&one[1], DAY_MS, 3)]);
+        let both = weights(&[(&one[0], DAY_MS, 1), (&one[1], DAY_MS, 3)]);
+        let none = DayWeights::default();
+        let fleet = FleetFees::new(
+            &[part("one", &one, &both), part("two", &two, &none)],
+            (DAY_MS, 2 * DAY_MS),
+            2 * DAY_MS,
+        )
+        .unwrap();
+        assert_eq!(fee(&fleet, "one", &ann), Fraction::new(1, 1).unwrap());
+        assert_eq!(fee(&fleet, "one", &bob), Fraction::new(1, 1).unwrap());
+        assert_eq!(totals(&fleet).deduced_unspread_nanos, Some(0));
     }
 
     #[test]
