@@ -259,6 +259,30 @@ fn a_kimi_code_folder_that_cannot_be_listed_costs_only_its_own_sessions() {
 }
 
 #[test]
+fn a_relative_kimi_path_does_not_stop_the_other_program() {
+    for bad in ["KIMI_CODE_HOME", "KIMI_SHARE_DIR"] {
+        let home = Home::new();
+        let state = test_state();
+        home.file(CLI_WIRE, &cli_call());
+        home.agent("ses-1", "main", &[step(AT, [1, 2, 3, 4])]);
+        let source = KimiSource::from_env(
+            &TestEnv::default()
+                .set("HOME", home.0.path().as_os_str())
+                .set("USERPROFILE", home.0.path().as_os_str())
+                .set(bad, "relative"),
+        );
+        let problem = source
+            .drain_for_health(&state, LATER, &NEVER_STOP)
+            .unwrap_err();
+        assert!(problem.to_string().contains(bad), "{problem}");
+        assert_eq!(rows(&state, EVENTS).len(), 1, "{bad}");
+        let recovered = drain(&home.source(), &state, LATER + 1);
+        assert_eq!(recovered.rows_recorded, 1);
+        assert_eq!(rows(&state, EVENTS).len(), 2);
+    }
+}
+
+#[test]
 fn a_relative_kimi_code_home_is_refused_by_name() {
     let home = Home::new();
     let state = test_state();

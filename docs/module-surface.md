@@ -456,7 +456,12 @@ dropping a successful computer.
 | `busy` | The peer refused `fed_busy`. |
 | `timeout` | The computer's deadline passed. |
 | `older_build` | The peer refused `unknown_method` or `malformed` with a message starting `share_part_unsupported`. |
-| `error` | The peer replied with undecodable data or another error, including `reply_too_large` or `not_permitted`, or it refused `fed_not_exposed` while Connected Devices doesn't know its modules yet (`modules_known: false`, or an empty `modules`). It may share its spending all the same, so it isn't `not_shared`. |
+| `error` | The peer replied with undecodable data or another error, including `reply_too_large` or `not_permitted`, or it refused `fed_not_exposed` while Connected Devices doesn't know its modules yet. |
+
+ `modules_known: false` means the list is not ready. Without that field an empty
+ list can also mean the computer shares nothing. The Tracker waits for two
+ fresh, reachable empty listings at least two minutes apart before reporting
+ `not_shared`. A failed discovery or offline listing restarts that wait.
 
 ### Spending and other reads
 

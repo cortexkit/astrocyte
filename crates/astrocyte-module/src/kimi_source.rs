@@ -107,11 +107,10 @@ impl KimiLine {
 /// A process-local incremental view over the `wire.jsonl` files of Kimi CLI and
 /// Kimi Code.
 pub(crate) struct KimiSource {
-    /// Kimi CLI's sessions.
+    /// The first resolvable folder, normally Kimi CLI's.
     root: KimiRoot,
-    /// Kimi Code's sessions; `None` in fixtures of one folder, and when a path
-    /// can't be resolved.
-    code: Option<PathBuf>,
+    /// The other folder or its path error. Neither program depends on the other.
+    other: Option<KimiRoot>,
     unlisted: LastingProblem,
     cache: Mutex<ResumeCache<KimiPoint>>,
     pub(crate) pass: ReadPass<KimiDrainOutcome>,
@@ -134,13 +133,17 @@ impl KimiSource {
             crate::harness_paths::kimi(env),
             crate::harness_paths::kimi_code(env),
         );
-        let (root, code) = match paths {
-            (Ok(cli), Ok(code)) => (KimiRoot::Path(cli), Some(code)),
-            (Err(error), _) | (_, Err(error)) => (KimiRoot::Unresolved(error.to_string()), None),
+        let (root, other) = match paths {
+            (Ok(cli), Ok(code)) => (KimiRoot::Path(cli), Some(KimiRoot::Path(code))),
+            (Ok(path), Err(error)) | (Err(error), Ok(path)) => (
+                KimiRoot::Path(path),
+                Some(KimiRoot::Unresolved(error.to_string())),
+            ),
+            (Err(cli), Err(code)) => (KimiRoot::Unresolved(format!("{cli}; {code}")), None),
         };
         Self {
             root,
-            code,
+            other,
             unlisted: LastingProblem::default(),
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
@@ -164,7 +167,7 @@ impl KimiSource {
         };
         Self {
             root,
-            code: None,
+            other: None,
             unlisted: LastingProblem::default(),
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
@@ -177,7 +180,7 @@ impl KimiSource {
     pub(crate) fn at(sessions_root: impl Into<PathBuf>) -> Self {
         Self {
             root: KimiRoot::Path(sessions_root.into()),
-            code: None,
+            other: None,
             unlisted: LastingProblem::default(),
             cache: Mutex::new(ResumeCache::default()),
             pass: ReadPass::default(),
@@ -202,10 +205,10 @@ impl KimiSource {
         stop: &AtomicBool,
         mode: DrainMode,
     ) -> Result<KimiDrainOutcome, SourceDrainError> {
-        let others = OtherFolders {
-            folders: self.code.iter().cloned().collect(),
-            unlisted: Vec::new(),
-        };
+        let mut others = OtherFolders::default();
+        if let Some(KimiRoot::Path(path)) = &self.other {
+            others.folders.push(path.clone());
+        }
         let wait_for_project = recorded_at_ms
             .saturating_sub(PAYER_WAIT_MS)
             .saturating_add(1)..=recorded_at_ms;
@@ -288,6 +291,11 @@ impl KimiSource {
             );
         }
         if mode.is_full() {
+            if let Some(KimiRoot::Unresolved(reason)) = &self.other {
+                // Surface the bad setting even if the working folder is absent.
+                mode.ensure_runtime(state, KIMI_SOURCE_KEY)?;
+                return Err(reason.clone().into());
+            }
             self.unlisted.note(
                 KIMI_SOURCE_KEY,
                 unlisted_reason(&outcome.unlisted),

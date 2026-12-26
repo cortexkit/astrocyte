@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use astrocyte_core::fleet_runs::{Computer, Reason, RosterComputer, Unavailable};
 use serde::Deserialize;
+use tokio::time::Instant;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct DiscoveryReply {
@@ -19,13 +20,8 @@ struct DiscoveredComputer {
     modules: BTreeSet<String>,
     /// False when Connected Devices hasn't learned the computer's modules yet.
     /// Versions before this member leave `modules` empty then.
-    #[serde(default = "yes")]
-    modules_known: bool,
+    modules_known: Option<bool>,
     away_since_ms: Option<String>,
-}
-
-fn yes() -> bool {
-    true
 }
 
 /// Whether a computer lets others read its spending.
@@ -44,6 +40,9 @@ pub(crate) struct Remote {
     name: Option<String>,
     reachable: bool,
     sharing: Sharing,
+    /// First reachable, empty listing from a Connected Devices version that
+    /// doesn't distinguish an unknown list from a known empty one.
+    empty_since: Option<Instant>,
     away_since_ms: Option<i64>,
 }
 
@@ -82,7 +81,11 @@ pub(crate) struct Roster {
 }
 
 impl Roster {
-    pub(super) fn decode(reply: DiscoveryReply) -> Option<Self> {
+    pub(super) fn decode(
+        reply: DiscoveryReply,
+        previous: Option<&Self>,
+        now: Instant,
+    ) -> Option<Self> {
         let mut computers = BTreeMap::new();
         let mut fingerprints = BTreeSet::new();
         for peer in reply.computers {
@@ -100,19 +103,37 @@ impl Roster {
             {
                 return None;
             }
+            // Connected Devices 0.1.0 also returns an empty list just after
+            // connecting. Require a second fresh observation two minutes later.
+            // An explicit unknown, an offline observation or a different peer
+            // breaks that sequence. Never age an explicit unknown into a fact.
+            let empty_since = (peer.reachable
+                && peer.modules.is_empty()
+                && peer.modules_known.is_none())
+            .then(|| {
+                previous
+                    .and_then(|roster| roster.computers.get(&id))
+                    .filter(|old| old.fingerprint == peer.fingerprint)
+                    .and_then(|old| old.empty_since)
+                    .unwrap_or(now)
+            });
+            let sharing = if peer.modules.contains("astrocyte") {
+                Sharing::Yes
+            } else if peer.modules_known.unwrap_or(!peer.modules.is_empty())
+                || empty_since.is_some_and(|first| now.duration_since(first).as_secs() >= 120)
+            {
+                Sharing::No
+            } else {
+                Sharing::Unknown
+            };
             computers.insert(
                 id,
                 Remote {
                     fingerprint: peer.fingerprint,
                     name: peer.name,
                     reachable: peer.reachable,
-                    sharing: if peer.modules.contains("astrocyte") {
-                        Sharing::Yes
-                    } else if peer.modules_known && !peer.modules.is_empty() {
-                        Sharing::No
-                    } else {
-                        Sharing::Unknown
-                    },
+                    sharing,
+                    empty_since,
                     away_since_ms,
                 },
             );
@@ -162,5 +183,49 @@ impl Roster {
                     revision: None,
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn fleet_empty_roster_distinguishes_startup_from_a_computer_sharing_nothing() {
+        let start = Instant::now();
+        let read = |previous: Option<&Roster>,
+                    seconds,
+                    reachable,
+                    known: Option<bool>,
+                    fingerprint: &str| {
+            let mut row = json!({"box_id":"peer","fingerprint":fingerprint,"reachable":reachable,"modules":[]});
+            if let Some(flag) = known {
+                row["modules_known"] = json!(flag);
+            }
+            let reply = serde_json::from_value(json!({"version":"1","computers":[row]})).unwrap();
+            Roster::decode(reply, previous, start + Duration::from_secs(seconds)).unwrap()
+        };
+        let initial = read(None, 0, true, None, "a");
+        assert!(initial.computers["peer"].sharing_is_unknown());
+        let second = read(Some(&initial), 119, true, None, "a");
+        assert!(second.computers["peer"].sharing_is_unknown());
+        let known = read(Some(&second), 120, true, None, "a");
+        assert_eq!(known.unavailable("peer").unwrap().reason, Reason::NotShared);
+        for interrupted in [
+            read(Some(&known), 121, false, None, "a"),
+            read(Some(&known), 121, true, None, "b"),
+            read(Some(&known), 121, true, Some(false), "a"),
+        ] {
+            assert!(interrupted.computers["peer"].sharing_is_unknown());
+            let again = read(Some(&interrupted), 250, true, None, "a");
+            assert!(again.computers["peer"].sharing_is_unknown());
+        }
+        let stated = read(None, 0, true, Some(true), "a");
+        assert_eq!(
+            stated.unavailable("peer").unwrap().reason,
+            Reason::NotShared
+        );
     }
 }

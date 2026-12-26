@@ -129,7 +129,7 @@ impl FleetClient {
                     return Discovery::Roster(Arc::clone(roster));
                 }
             }
-            *cached = None;
+            let previous = cached.take();
             let reply = exchange(
                 access,
                 "callosum".into(),
@@ -141,7 +141,13 @@ impl FleetClient {
             )
             .await;
             match reply {
-                Ok(mut replies) => match replies.pop().and_then(Roster::decode) {
+                Ok(mut replies) => match replies.pop().and_then(|reply| {
+                    Roster::decode(
+                        reply,
+                        previous.as_ref().map(|(_, roster)| roster.as_ref()),
+                        Instant::now(),
+                    )
+                }) {
                     Some(roster) => {
                         self.note_discovery(None);
                         let roster = Arc::new(roster);
