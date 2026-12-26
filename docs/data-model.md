@@ -132,7 +132,6 @@ of one.
 | `summary_quantity` | Each row holds exact quantities for a cell, role, unit and exponent, including covered population, observation counts and stated-quantity counts. | Rebuilds replace these rows. |
 | `summary_money` | Each row holds current-head or adjustment contributions in their actual currency, together with a presence count. | Rebuilds replace these rows. |
 | `summary_cost_frequency` | Each row counts an exact current-head value in the dated, complete, currency-known work-class sample. | Rebuilds replace these rows. |
-| `summary_run_cell` | The rows that version 0.1.0 and earlier left: step counts, tokens and costs per run key, provider, model and hour. They are outdated and mean nothing. | Nothing reads, writes or deletes these rows. A later migration drops the table. |
 | `summary_atom_hour` | Each row tracks the current and built revisions of an atom hour. | Ledger writes and payer links advance the revision; the atom pass records the revision it built. |
 | `summary_atom_dirty_hour` | Each row queues an atom hour independently of spend summaries. | Successful atom publication removes these keys. |
 | `summary_atom_cell` | Each row holds integer recorded counters, currency and token sums by atom ID, model and hour for Runs v2. Provider and model keys use the value dictionary. | The atom pass replaces these rows. |
@@ -1010,18 +1009,7 @@ Stale hours rebuild in the background without waiting for the daily audit.
 
 Migration 34 added `summary_run_cell`, which held steps, tokens and costs by run
 key, provider, model and hour for the first version of the Runs reads. Version
-0.1.0 was the last to write it. Later versions neither read nor write the table,
-and the audit doesn't look at it. Its rows are therefore outdated: they miss
-newer calls and prices, and nothing may use them. No migration has deleted them
-yet. A later one drops the table with its indexes `summary_run_key_time` and
-`summary_run_activity`.
-
-Going back to 0.1.0 repairs the table without help. That version's daily audit
-compares the rows with the ledger, logs each hour that differs as a mismatch and
-rebuilds it once. Until its first audit pass is through, which starts up to a day
-after the last pass ended, the first version of its Runs reads can return
-outdated figures for these hours. The other reads don't use the table. Test:
-`old_run_cells_queue_no_rebuild_and_stay_as_they_are`.
+0.1.0 was the last to use it, and migration 110 drops it with its indexes.
 
 ### Execution projection for Runs v2
 
@@ -1577,5 +1565,8 @@ not evidence of calls or charges. They do not change recorded spend.
 
 Migration 110 adds the empty tables `budget_hour_saved` and `budget_hour_saved_for`
 and the triggers that delete a saved hour when a link or an owner stamp of its calls
-changes. See [spend-limit totals](#spend-limit-totals). It changes no recorded row.
-The first start after it still reads every paid call.
+changes. See [spend-limit totals](#spend-limit-totals). It
+also drops `summary_run_cell`, which nothing has read since version 0.1.0. It changes
+no recorded call, quantity or charge. The first start after it still reads every
+paid call. Test:
+`budget_saved_hours_migration_110_starts_empty_and_follows_links_and_stamps`.

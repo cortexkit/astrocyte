@@ -434,4 +434,8 @@ CREATE TRIGGER budget_hour_saved_stamp AFTER INSERT ON budget_event_stamp BEGIN
         SELECT occurred_at_ms IS NULL,COALESCE(occurred_at_ms/3600000-(occurred_at_ms%3600000<0),0)
         FROM usage_event WHERE event_key=NEW.event_id);
 END;
+
+-- Version 0.1.0 was the last to use this table, for the first version of the
+-- Runs reads. Its indexes go with it.
+DROP TABLE summary_run_cell;
 "#;

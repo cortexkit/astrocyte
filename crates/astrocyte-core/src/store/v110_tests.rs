@@ -16,7 +16,9 @@ fn budget_saved_hours_migration_110_starts_empty_and_follows_links_and_stamps() 
                    (3,'three','fixture','three',7200000,1,'metered_api'),
                    (4,'undated','fixture','undated',NULL,1,'metered_api');
                  INSERT INTO budget_event_link(event_id,request_id,linked_at_ms) VALUES(2,'request',1);
-                 INSERT INTO budget_event_stamp(event_id,agent_id) VALUES(3,'agent');",
+                 INSERT INTO budget_event_stamp(event_id,agent_id) VALUES(3,'agent');
+                 INSERT INTO summary_run_cell(kind,hour_number,run_key,provider,model,first_ms,last_ms,steps,priced,covered,unpriced,pending,reasons)
+                   VALUES(0,0,'run','null','null',1,1,1,'{}',0,0,0,'{}');",
             )?;
             Ok(EVIDENCE.map(|table| table_rows(conn, table)))
         })
@@ -31,6 +33,12 @@ fn budget_saved_hours_migration_110_starts_empty_and_follows_links_and_stamps() 
             for table in ["budget_hour_saved", "budget_hour_saved_for"] {
                 assert!(table_rows(conn, table).is_empty(), "{table}");
             }
+            let old_runs: i64 = conn.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE tbl_name='summary_run_cell'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(old_runs, 0, "the unused table and its indexes are dropped");
             let hours = [(0, -1), (0, 0), (0, 2), (1, 0)];
             for (change, dropped) in [
                 ("INSERT INTO budget_event_link(event_id,request_id,linked_at_ms) VALUES(1,'request',1)", (0, -1)),

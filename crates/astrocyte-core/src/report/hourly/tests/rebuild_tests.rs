@@ -48,52 +48,6 @@ fn built_hour(conn: &mut Connection) -> Hour {
     Hour { kind: 0, number: 0 }
 }
 
-/// Earlier versions kept a row per run, model and hour in `summary_run_cell`.
-/// Nothing uses the rows they left, so an outdated or damaged one must not cost
-/// a rebuild, and a rebuild must not touch them.
-#[test]
-fn old_run_cells_queue_no_rebuild_and_stay_as_they_are() {
-    let mut conn = conn();
-    let hour = built_hour(&mut conn);
-    conn.execute_batch(
-        r#"INSERT INTO summary_run_cell(kind,hour_number,run_key,provider,model,first_ms,last_ms,
-               steps,priced,covered,unpriced,pending,reasons)
-           VALUES(0,0,'{"kind":"session","harness":"pi","session":"old"}','"provider"','"model"',
-                  1,1,3,'{"USD":5}',0,0,0,'{}'),
-                 (0,0,'damaged','damaged','damaged',-1,-1,-1,'damaged',-1,-1,-1,'damaged');"#,
-    )
-    .unwrap();
-    let old_rows = |conn: &Connection| -> Vec<String> {
-        conn.prepare(
-            "SELECT json_array(kind,hour_number,run_key,provider,model,first_ms,last_ms,
-                 steps,priced,covered,unpriced,pending,reasons)
-             FROM summary_run_cell ORDER BY run_key",
-        )
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
-    };
-    let left = old_rows(&conn);
-    assert_eq!(left.len(), 2);
-
-    let before = revision(&conn, hour).unwrap();
-    assert_eq!(
-        payer_tests::audit(&conn, || ()),
-        (BTreeSet::new(), 0),
-        "the audit judged the hour by its old run cells"
-    );
-    assert_eq!(revision(&conn, hour).unwrap(), before);
-
-    let id = record(&mut conn, "second", Some(2), ChargeBasis::MeteredApi, None);
-    priced(&mut conn, &id, "USD", 50);
-    assert_eq!(dirty(&conn), 1);
-    rebuild(&mut conn);
-    assert_eq!(stored(&conn, hour).unwrap().events, 2);
-    assert_eq!(old_rows(&conn), left, "a rebuild changed old run cells");
-}
-
 #[test]
 fn the_audit_requeues_an_hour_with_a_damaged_summary_row() {
     let mut conn = conn();
