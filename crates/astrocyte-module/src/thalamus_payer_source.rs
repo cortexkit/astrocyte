@@ -1099,16 +1099,48 @@ pub(crate) fn payer_match(
     session: &str,
     step: &str,
 ) -> Result<PayerMatch, String> {
+    match_payer_rows(tx, harness, session, step, true)
+}
+
+/// A stopped Pi replay compares counters and estimates. In the original
+/// session, a late disagreement about the routing or provider plan-credit
+/// flags does not invalidate matching counters. A copy in another session
+/// still needs agreement on all payer facts.
+pub(crate) fn stopped_usage_for_recorded_pi_copy(
+    tx: &Transaction<'_>,
+    session: &str,
+    step: &str,
+    same_session: bool,
+) -> Result<Option<Box<StoppedAttemptUsage>>, String> {
+    Ok(
+        match match_payer_rows(tx, "pi", session, step, !same_session)? {
+            PayerMatch::Found { stopped_usage, .. } => stopped_usage,
+            PayerMatch::Conflict | PayerMatch::Missing => None,
+        },
+    )
+}
+
+fn match_payer_rows(
+    tx: &Transaction<'_>,
+    harness: &str,
+    session: &str,
+    step: &str,
+    compare_credit: bool,
+) -> Result<PayerMatch, String> {
     let rows = payer_rows(tx, harness, session, step)?;
     let Some(first) = rows.first() else {
         return Ok(PayerMatch::Missing);
     };
     let requested_mode = &first.usage.requested_mode;
-    let plan_credit = first.eligible_credit();
+    let plan_credit = if compare_credit {
+        first.eligible_credit()
+    } else {
+        None
+    };
     if rows.iter().any(|row| {
         (&row.charge, &row.auth, &row.account) != (&first.charge, &first.auth, &first.account)
             || &row.usage.requested_mode != requested_mode
-            || row.eligible_credit() != plan_credit
+            || (compare_credit && row.eligible_credit() != plan_credit)
     }) {
         return Ok(PayerMatch::Conflict);
     }

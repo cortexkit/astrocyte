@@ -393,6 +393,66 @@ fn thalamus_stopped_opencode2_sample_uses_payer_counts() {
 }
 
 #[test]
+fn thalamus_payer_credit_applies_to_a_stopped_call_with_a_local_provider_alias() {
+    let ledger = tempfile::tempdir().unwrap();
+    let mut replay = Replay::new();
+    replay.state = crate::state::leased_test_state(&ledger);
+    let mut row = sample("opencode2.json")["payer_row"].clone();
+    row["provider"] = json!("anthropic-platform");
+    row["model"] = json!("vendor-model");
+    row["auth_selection"] = json!("oauth:anthropic:personal");
+    row["charge_basis"] = json!("subscription_included");
+    replay.declare_payer(text(&row, "harness"), text(&row, "session"));
+    replay.payer(&row);
+    replay
+        .db
+        .execute_batch(
+            "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER;
+         UPDATE payer_record SET paid_credits=1;
+         UPDATE payer_session SET owner_principal=NULL;",
+        )
+        .unwrap();
+
+    let mut transcript = row;
+    transcript["provider"] = json!("local-provider");
+    transcript["model"] = json!("local-model");
+    let _host = replay.host(&transcript, json!({"input":0,"output":0}), None);
+    replay.drain(&replay.payer, AT);
+    assert!(replay
+        .column("SELECT producer_ref FROM usage_event")
+        .is_empty());
+
+    replay
+        .db
+        .execute_batch(
+            "UPDATE payer_record SET paid_credits=NULL;
+         UPDATE payer_meta SET value='restored' WHERE key='incarnation';",
+        )
+        .unwrap();
+    drop(replay.state);
+    replay.state = crate::state::leased_test_state(&ledger);
+    replay.payer = ThalamusPayerSource::from_data_home(replay.home.clone());
+    replay.drain(&replay.payer, AT + 1);
+    replay.drain(
+        &OpenCodeThalamusSource::from_data_home(replay.home.clone()),
+        AT + 1,
+    );
+    assert_usage(&replay, OPENCODE_COUNTS);
+    assert_eq!(
+        replay.column(
+            "SELECT e.charge_basis || ':' || e.provider || ':' || e.model || ':' || c.paid_credits
+             FROM usage_event e JOIN plan_credit c USING(event_key)
+             WHERE c.provider_paid_credits IS NULL"
+        ),
+        ["metered_api:anthropic:local-model:1"]
+    );
+    assert_eq!(
+        replay.column("SELECT producer_basis FROM charge_basis_decision"),
+        ["subscription_included"]
+    );
+}
+
+#[test]
 fn thalamus_stopped_opencode2_sample_with_tier_keeps_both_mode_and_estimated_counts() {
     let replay = Replay::new();
     // Derive a Fast stopped row from the pinned OpenCode 2 sample by adding
@@ -880,6 +940,94 @@ fn thalamus_stopped_pi_restart_replay_accepts_matching_evidence_not_a_conflictin
         [text(&row, "step_ref")]
     );
     assert_usage(&replay, PI_COUNTS);
+}
+
+#[test]
+fn thalamus_payer_credit_ignores_a_late_conflict_and_a_pi_transcript_copy() {
+    let replay = Replay::new();
+    let mut row = sample("pi.json")["payer_row"].clone();
+    row["provider"] = json!("anthropic");
+    row["auth_selection"] = json!("oauth:anthropic:personal");
+    row["charge_basis"] = json!("subscription_included");
+    replay.declare_payer("pi", text(&row, "session"));
+    replay.payer(&row);
+    replay
+        .db
+        .execute_batch(
+            "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER;
+         ALTER TABLE payer_record ADD COLUMN provider_paid_credits INTEGER;
+         UPDATE payer_record SET paid_credits=1;",
+        )
+        .unwrap();
+    let host = replay.host(&row, json!({"input":11,"output":0}), Some("aborted"));
+    replay.drain(&replay.payer, AT);
+    replay.drain(host.as_ref(), AT);
+    assert_usage(&replay, PI_COUNTS);
+    crate::charge_basis_cache::read_credit_timeline(&replay.state, 1, json!([])).unwrap();
+    assert_eq!(replay.price(AT), 1);
+    assert_eq!(
+        replay.column(
+            "SELECT unpriced_reason FROM priced_charge WHERE charge_nanos IS NULL
+             AND json_extract(catalog_entry,'$.reason')='missing_credit_billing'",
+        ),
+        ["no_rate", "no_rate"]
+    );
+    let snapshot = immutable_snapshot(&replay);
+
+    let mut late = row.clone();
+    late["attempt_id"] = json!("late-answer");
+    replay.payer(&late);
+    replay
+        .db
+        .execute(
+            "UPDATE payer_record SET provider_paid_credits=0 WHERE attempt_id='late-answer'",
+            [],
+        )
+        .unwrap();
+    replay.drain(&replay.payer, AT + 1);
+    // The restarted reader needs the payer's estimates again: the transcript
+    // has zero output tokens, but the recorded stopped call has three.
+    let restarted = PiThalamusSource::from_data_home(replay.home.clone());
+    replay.drain(&restarted, AT + 1);
+    let mut other = row.clone();
+    other["session"] = json!("00000000-0000-4000-8000-000000000004");
+    replay.declare_payer("pi", text(&other, "session"));
+    let copy = replay.host(&other, json!({"input":11,"output":3}), Some("aborted"));
+    replay.drain(&replay.payer, AT + 2);
+    replay.drain(copy.as_ref(), AT + 2);
+    assert_eq!(replay.price(AT + 2), 0);
+    assert_eq!(immutable_snapshot(&replay), snapshot);
+    assert_eq!(
+        replay.column("SELECT identity FROM thalamus_payer_coverage WHERE kind='late'"),
+        ["late-answer"]
+    );
+    assert_eq!(
+        replay.column("SELECT locator FROM set_aside_record ORDER BY locator"),
+        ["payer.db:attempt:late-answer", "payer.db:attempt:pi-cut"]
+    );
+
+    row["attempt_id"] = json!("late-counter");
+    let mut usage: Value = serde_json::from_str(text(&row, "usage_json")).unwrap();
+    usage["usage"]["output_tokens"] = json!(8);
+    row["usage_json"] = json!(usage.to_string());
+    replay.payer(&row);
+    replay.drain(&replay.payer, AT + 3);
+    let counter_conflict = replay.host(&row, json!({"input":11,"output":0}), Some("aborted"));
+    let issue = counter_conflict
+        .drain_for_health(&replay.state, AT + 3, &STOP)
+        .unwrap()
+        .unwrap();
+    assert!(
+        issue.contains("Pi token measurements disagree with a recorded call"),
+        "{issue}"
+    );
+    assert_eq!(immutable_snapshot(&replay), snapshot);
+    assert_eq!(replay.column(
+        "SELECT e.charge_basis || ':' || c.paid_credits FROM usage_event e JOIN plan_credit c USING(event_key)
+         WHERE c.provider_paid_credits IS NULL"), ["metered_api:1"]);
+    assert!(replay
+        .column("SELECT incoming_payload FROM rejected_delivery")
+        .is_empty());
 }
 
 #[test]

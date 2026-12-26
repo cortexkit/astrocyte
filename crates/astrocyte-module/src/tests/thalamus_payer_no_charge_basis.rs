@@ -365,7 +365,7 @@ fn count(state: &SharedState, table: &str) -> i64 {
 /// Writes the pinned rows to a fresh payer store beside the transcripts they
 /// join to, then drains the payer reader, the Claude Code and OpenCode
 /// readers and the pricer twice. Returns the calls recorded.
-fn replay(with_catalog_facts: bool) -> Vec<Call> {
+fn replay(with_catalog_facts: bool, mark_plugin_row: bool) -> Vec<Call> {
     let temp = TempDir::new().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
     let rows: Vec<Value> = ROWS.into_iter().map(load).collect();
@@ -384,6 +384,14 @@ fn replay(with_catalog_facts: bool) -> Vec<Call> {
     }
     for row in &rows {
         insert_recorded_row(&store, row);
+    }
+    if mark_plugin_row {
+        store
+            .execute_batch(
+                "ALTER TABLE payer_record ADD COLUMN paid_credits INTEGER;
+                 UPDATE payer_record SET paid_credits=1 WHERE auth_selection='cred-1';",
+            )
+            .unwrap();
     }
     drop(store);
     write_claude_sessions(&home, &rows);
@@ -444,10 +452,24 @@ fn replay(with_catalog_facts: bool) -> Vec<Call> {
         "set_aside_record",
         "rejected_delivery",
         "thalamus_payer_coverage",
+        "plan_credit",
     ] {
         assert_eq!(count(&state, table), 0, "{table}");
     }
     assert_eq!(count(&state, "thalamus_payer_record"), 6);
+    state
+        .with_conn(|conn| {
+            let flag: Option<i64> = conn
+                .query_row(
+                    "SELECT paid_credits FROM thalamus_payer_record WHERE auth_selection='cred-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(flag, mark_plugin_row.then_some(1));
+            Ok(())
+        })
+        .unwrap();
     calls
 }
 
@@ -619,17 +641,24 @@ fn assert_plugin_basis_stands(calls: &[Call]) {
 
 #[test]
 fn no_charge_basis_rows_are_decided_without_catalog_facts() {
-    let calls = replay(false);
+    let calls = replay(false, false);
     assert_vault_decided_calls(&calls);
     assert_plugin_basis_stands(&calls);
 }
 
 #[test]
 fn no_charge_basis_rows_are_decided_with_catalog_facts() {
-    let calls = replay(true);
+    let calls = replay(true, false);
     // The vault's answers still decide every vault credential's calls.
     assert_vault_decided_calls(&calls);
     assert_plugin_basis_stands(&calls);
+}
+
+#[test]
+fn thalamus_payer_credit_does_not_change_the_plugin_selection_or_plan_coverage() {
+    let marked = replay(true, true);
+    assert_plugin_basis_stands(&marked);
+    assert_eq!(marked, replay(true, false));
 }
 
 /// A keep-warm that read the cache still extends the cache's life, so a

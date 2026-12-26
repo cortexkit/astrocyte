@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use astrocyte_core::{
+    charge_basis::paying_credential,
     claude_part,
     fact::{event_id, ChargeBasis},
     ingest::{EventRecordRequest, PI_CACHE_WRITE},
+    plan_credit,
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 
@@ -400,18 +402,21 @@ impl WaitQueue {
                     basis,
                     auth,
                     account,
+                    plan_credit,
                     ..
                 } if response.is_some() => {
                     ready.charge_basis = basis;
                     ready.auth_selection = Some(auth);
                     ready.account_ref = account;
+                    ready.plan_credit =
+                        plan_credit::evidence_for_event(&ready, plan_credit.map(|credit| credit.1));
                 }
                 PayerMatch::Found {
                     basis,
                     auth,
                     account,
                     admission_id,
-                    plan_credit: _,
+                    plan_credit,
                     cache_split,
                     stopped_usage,
                     provider_model,
@@ -434,6 +439,19 @@ impl WaitQueue {
                             && ready.model.as_ref().is_some_and(|model| !model.is_empty())
                         {
                             ready.model = Some(model);
+                        }
+                    }
+                    if let Some(credit) = plan_credit {
+                        let (provider, credit) = *credit;
+                        if let Some(credit) = plan_credit::evidence_for(
+                            Some(&provider),
+                            paying_credential(&ready),
+                            Some(credit),
+                        ) {
+                            // The payer names the billed provider even when the host uses a
+                            // local alias. Keep the existing rules for model and speed above.
+                            ready.provider = Some(provider);
+                            ready.plan_credit = Some(credit);
                         }
                     }
                     if let Some(usage) = stopped_usage {
