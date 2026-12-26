@@ -1480,7 +1480,9 @@ people for it. Its readings then go to `person_window_sample`, and
 `window_sample`, also when the reply names one person, so a series by account
 always means the account as a whole. Readings of the two forms are never joined,
 added or compared. A reply that doesn't list all of a provider's accounts can't
-end a split; only a complete one or an entry without a person can. Within a
+end a split; only a complete one or an entry without a person can. That also
+holds for the first reply after a start: an account whose newest stored reading
+is a person's counts as split until then. Within a
 split account, an entry without a person and two entries for the same person are
 discarded with a warning, and the other people's readings are kept.
 

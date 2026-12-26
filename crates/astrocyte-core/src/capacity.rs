@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 /// The model coverage stated by the quota producer, not inferred from a window's name.
@@ -142,6 +142,85 @@ pub struct WindowlessEntry {
 
 /// The people that a response names for each `(provider, account)`.
 pub type AccountPeople = BTreeMap<(String, String), BTreeSet<String>>;
+
+const NEXT_ACCOUNT_SQL: &str = "SELECT provider,account_ref FROM person_window_sample
+     WHERE provider=?1 AND account_ref>?2 ORDER BY account_ref LIMIT 1";
+const NEXT_PROVIDER_SQL: &str = "SELECT provider,account_ref FROM person_window_sample
+     WHERE provider>?1 ORDER BY provider,account_ref LIMIT 1";
+const PEOPLE_SQL: &str = "WITH RECURSIVE person(id) AS (
+         SELECT (SELECT person_id FROM person_window_sample
+                 WHERE provider=?1 AND account_ref=?2 ORDER BY person_id LIMIT 1)
+         UNION ALL
+         SELECT (SELECT person_id FROM person_window_sample
+                 WHERE provider=?1 AND account_ref=?2 AND person_id>id ORDER BY person_id LIMIT 1)
+         FROM person WHERE id IS NOT NULL)
+     SELECT id FROM person WHERE id IS NOT NULL";
+
+/// The newest reading of one account in `table`, whose index must hold each
+/// pool's readings in the order of their time.
+fn newest_reading_sql(table: &str) -> String {
+    format!(
+        "WITH RECURSIVE pool(id) AS (
+             SELECT (SELECT pool_key FROM {table}
+                     WHERE provider=?1 AND account_ref=?2 ORDER BY pool_key LIMIT 1)
+             UNION ALL
+             SELECT (SELECT pool_key FROM {table}
+                     WHERE provider=?1 AND account_ref=?2 AND pool_key>id ORDER BY pool_key LIMIT 1)
+             FROM pool WHERE id IS NOT NULL)
+         SELECT MAX((SELECT fetched_at_instant FROM {table}
+                     WHERE provider=?1 AND account_ref=?2 AND pool_key=id
+                     ORDER BY fetched_at_instant DESC LIMIT 1))
+         FROM pool WHERE id IS NOT NULL"
+    )
+}
+
+/// The accounts that were split when Astrocyte stopped: those whose newest
+/// stored reading is one person's. A first reply after a start that doesn't list
+/// all of a provider's accounts can name one person of such an account, and
+/// this is all that says that its reading isn't the whole account's.
+///
+/// People who left long ago can be among the result. Only whether there are two
+/// or more matters: until a complete reply, no other one can end the split.
+///
+/// The histories hold a reading per minute, so every statement seeks an index
+/// for the next account, person or pool instead of walking over the readings.
+pub fn split_accounts_on_file(conn: &Connection) -> rusqlite::Result<AccountPeople> {
+    let newest_of_a_person =
+        newest_reading_sql("person_window_sample INDEXED BY person_window_sample_by_time");
+    let newest_of_the_whole = newest_reading_sql("window_sample");
+    let newest = |sql: &str, key: &(String, String)| {
+        conn.prepare_cached(sql)?
+            .query_row([&key.0, &key.1], |row| row.get::<_, Option<i64>>(0))
+    };
+    let next = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
+        conn.prepare_cached(sql)?
+            .query_row(params, |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+    };
+    let mut split = AccountPeople::new();
+    let mut found: Option<(String, String)> = next(NEXT_PROVIDER_SQL, &[&""])?;
+    while let Some(key) = found {
+        found = match next(NEXT_ACCOUNT_SQL, &[&key.0, &key.1])? {
+            Some(account) => Some(account),
+            None => next(NEXT_PROVIDER_SQL, &[&key.0])?,
+        };
+        if newest(&newest_of_a_person, &key)? < newest(&newest_of_the_whole, &key)? {
+            continue;
+        }
+        let mut people = conn
+            .prepare_cached(PEOPLE_SQL)?
+            .query_map([&key.0, &key.1], |row| row.get(0))?
+            .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+        if people.len() == 1 {
+            // A reading is stored by person only in a split account, but the
+            // others may never have had a usable one. No person's ID is empty,
+            // so this stands for somebody whose name isn't known.
+            people.insert(String::new());
+        }
+        split.insert(key, people);
+    }
+    Ok(split)
+}
 
 /// One person's window in an account that the response splits by person.
 #[derive(Debug, Clone, PartialEq)]
@@ -1654,6 +1733,81 @@ mod tests {
             Some("anthropic"),
             "the canonical-provider axis must be written so curve readers can join historically"
         );
+    }
+
+    fn stored(conn: &Connection, account: &str, person: Option<&str>, pool: &str, at: i64) {
+        match person {
+            Some(person) => conn.execute(
+                "INSERT INTO person_window_sample
+                 (provider,account_ref,person_id,pool_key,fetched_at_instant,used_percent)
+                 VALUES('codex',?1,?2,?3,?4,1)",
+                params![account, person, pool, at],
+            ),
+            None => conn.execute(
+                "INSERT INTO window_sample
+                 (provider,account_ref,pool_key,fetched_at_instant,used_percent)
+                 VALUES('codex',?1,?2,?3,1)",
+                params![account, pool, at],
+            ),
+        }
+        .unwrap();
+    }
+
+    #[test]
+    fn an_account_is_split_on_file_while_its_newest_reading_is_a_persons() {
+        let conn = conn();
+        assert!(split_accounts_on_file(&conn).unwrap().is_empty());
+        for (account, person, pool, at) in [
+            ("merged-again", Some("ann"), "primary", 10),
+            ("merged-again", Some("bob"), "primary", 11),
+            ("merged-again", None, "secondary", 12),
+            ("never-split", None, "primary", 20),
+            ("one-usable", Some("ann"), "primary", 10),
+            ("split", None, "primary", 11),
+            ("split", None, "secondary", 11),
+            ("split", Some("ann"), "primary", 9),
+            ("split", Some("bob"), "primary", 10),
+            // Only this pool shows that the account is split now.
+            ("split", Some("bob"), "secondary", 12),
+        ] {
+            stored(&conn, account, person, pool, at);
+        }
+        conn.execute(
+            "INSERT INTO person_window_sample
+             (provider,account_ref,person_id,pool_key,fetched_at_instant,used_percent)
+             VALUES('claude','split','eve','primary',1,1)",
+            [],
+        )
+        .unwrap();
+        let of = |provider: &str, account: &str, people: [&str; 2]| {
+            (
+                (provider.to_owned(), account.to_owned()),
+                BTreeSet::from(people.map(str::to_owned)),
+            )
+        };
+        assert_eq!(
+            split_accounts_on_file(&conn).unwrap(),
+            AccountPeople::from([
+                of("claude", "split", ["", "eve"]),
+                of("codex", "one-usable", ["", "ann"]),
+                of("codex", "split", ["ann", "bob"]),
+            ])
+        );
+    }
+
+    #[test]
+    fn finding_split_accounts_on_file_does_not_walk_over_the_readings() {
+        let steps = [100, 10_000].map(|readings| {
+            let conn = conn();
+            for at in 0..readings {
+                stored(&conn, "account", Some("ann"), "primary", at);
+                stored(&conn, "account", None, "primary", at - 1);
+            }
+            let counter = crate::store::VmCounter::start(&conn);
+            assert_eq!(split_accounts_on_file(&conn).unwrap().len(), 1);
+            counter.steps()
+        });
+        assert!(steps[1] < steps[0] + 100, "{steps:?}");
     }
 
     #[test]

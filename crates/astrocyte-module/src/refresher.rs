@@ -385,10 +385,20 @@ pub(crate) fn configured_capacity(
     config: &config::AstrocyteConfig,
     access: Option<crate::peer_exchange::PeerAccess>,
 ) -> Result<Option<Arc<dyn CapacitySource>>, String> {
-    let source = access
-        .map(crate::qta_client::QtaClient::new)
-        .transpose()?
-        .map(|client| Arc::new(client) as Arc<dyn CapacitySource>);
+    let source = match access {
+        Some(access) => {
+            let client = crate::qta_client::QtaClient::new(access)?;
+            let split = state
+                .with_read_op(|conn| {
+                    astrocyte_core::capacity::split_accounts_on_file(conn)
+                        .map_err(|error| ("internal".into(), error.to_string()))
+                })
+                .map_err(|(_, error)| format!("read the split quota accounts: {error}"))?;
+            client.remember_split_accounts(split);
+            Some(Arc::new(client) as Arc<dyn CapacitySource>)
+        }
+        None => None,
+    };
     state.configure_capacity_runtime(
         source.is_some(),
         config.poll_interval_ms(),

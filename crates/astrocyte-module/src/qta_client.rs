@@ -48,7 +48,8 @@ pub struct QtaClient {
     runtime: tokio::runtime::Runtime,
     live: tokio::sync::Mutex<Option<SubcConsumer>>,
     /// The people of the last decoded reply, for a later one that doesn't list
-    /// all of a provider's accounts.
+    /// all of a provider's accounts. Before the first reply, those of the split
+    /// accounts in the store.
     people: std::sync::Mutex<AccountPeople>,
 }
 
@@ -70,6 +71,12 @@ impl QtaClient {
             live: tokio::sync::Mutex::new(None),
             people: std::sync::Mutex::default(),
         })
+    }
+
+    /// Take over which accounts were split when Astrocyte stopped, before the
+    /// first poll.
+    pub(crate) fn remember_split_accounts(&self, people: AccountPeople) {
+        *self.people.lock().unwrap_or_else(|p| p.into_inner()) = people;
     }
 
     #[cfg(test)]
@@ -537,6 +544,84 @@ mod tests {
             drop(self.task.take());
             let _ = std::fs::remove_file(&self.connection_file_path);
         }
+    }
+
+    /// Reads one reply of a peer as a newly started Tracker does.
+    fn first_poll_after_a_start(state: &crate::state::SharedState, reply: Value) {
+        let peer = ResponsePeer::start(reply);
+        let capacity = configured_capacity(
+            state,
+            &AstrocyteConfig {
+                poll_interval_secs: 3,
+                harness_ingest: crate::config::HarnessIngest::all_on(),
+                spend_limits: crate::config::SpendLimits::default(),
+            },
+            Some(PeerAccess::Fixture(peer.connection_file_path.clone())),
+        )
+        .unwrap();
+        run_iteration_with_capacity(state, &[], capacity.as_deref(), &AtomicBool::new(false));
+        peer.finish();
+    }
+
+    #[test]
+    fn a_partial_first_reply_after_a_start_keeps_a_split_account_split() {
+        let seat = |person: &str, minute: u32, used: f64| {
+            json!({
+                "provider": "codex",
+                "apiProvider": "openai",
+                "account": "workspace",
+                "personId": person,
+                "source": "vault",
+                "fetchedAt": format!("2026-12-01T10:{minute:02}:00Z"),
+                "usage": { "primary": { "usedPercent": used } }
+            })
+        };
+        let state = test_state();
+        let stored = || -> (Vec<(String, f64)>, i64, i64) {
+            state
+                .with_conn(|conn| {
+                    let people = conn
+                        .prepare(
+                            "SELECT person_id,used_percent FROM person_window_sample
+                             ORDER BY fetched_at_instant,person_id",
+                        )
+                        .unwrap()
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    let count = |table: &str| {
+                        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                            row.get(0)
+                        })
+                        .unwrap()
+                    };
+                    Ok((people, count("window_sample"), count("capacity_window")))
+                })
+                .unwrap()
+        };
+        first_poll_after_a_start(
+            &state,
+            json!({
+                "result": [seat("ann", 0, 10.0), seat("bob", 0, 60.0)],
+                "completeProviders": ["codex"]
+            }),
+        );
+        let before = [("ann".to_owned(), 10.0), ("bob".to_owned(), 60.0)];
+        assert_eq!(stored(), (before.to_vec(), 0, 0));
+
+        // Bob's sign-in is broken, so the provider isn't listed completely.
+        first_poll_after_a_start(&state, json!({ "result": [seat("ann", 5, 12.0)] }));
+        let mut after = before.to_vec();
+        after.push(("ann".to_owned(), 12.0));
+        assert_eq!(stored(), (after.clone(), 0, 0));
+
+        // A complete reply still ends the split: Bob has left.
+        first_poll_after_a_start(
+            &state,
+            json!({ "result": [seat("ann", 6, 13.0)], "completeProviders": ["codex"] }),
+        );
+        assert_eq!(stored(), (after, 1, 1));
     }
 
     #[test]
