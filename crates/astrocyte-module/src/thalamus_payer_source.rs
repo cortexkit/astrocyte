@@ -1447,17 +1447,11 @@ mod tests {
         source
             .drain_for_health(&state, 100_000, &AtomicBool::new(false))
             .unwrap();
-        let result = crate::ops::dispatch(
-            &state,
-            crate::ops::OP_CHARGE_BASIS_COMPARE,
-            json!({"from_ms":0, "to_ms":100_001}),
-        )
-        .unwrap();
         assert_eq!(
-            result["rows"],
+            crate::state::charge_basis_decisions(&state),
             json!([{
                 "producer":"thalamus-harness", "provider":"anthropic", "sign_in_method":"oauth",
-                "producer_basis":"unknown", "decided_basis":"subscription_included", "source":"vault:plan", "count":1, "disagrees":true
+                "producer_basis":"unknown", "decided_basis":"subscription_included", "source":"vault:plan"
             }])
         );
         let event_id = state

@@ -11,12 +11,10 @@ use crate::fact::ChargeBasis;
 use crate::ingest::EventRecordRequest;
 
 mod cache;
-mod comparison;
 mod deferred;
 mod unknown_keys;
 pub(crate) use cache::retire_vault_answers_in_tx;
 pub use cache::{load_vault_answers, replace_vault_answers};
-pub use comparison::{compare, CompareRequest, CompareRow};
 pub use deferred::{deferred_calls, deferred_count, resolve_deferred_in_tx, DeferredCall};
 pub use unknown_keys::{count_unknown_calls, unknown_key_uses, KeyUse};
 

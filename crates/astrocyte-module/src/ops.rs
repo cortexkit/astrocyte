@@ -67,7 +67,6 @@ pub const OP_SUBSCRIPTION_CLOSE: &str = "spend.subscription.close";
 pub const OP_SUBSCRIPTION_REPORT: &str = "spend.subscription.report";
 pub const OP_WORKCLASS_REPORT: &str = "spend.workclass.report";
 pub const OP_LEDGER_COVERAGE: &str = "spend.ledger.coverage";
-pub const OP_CHARGE_BASIS_COMPARE: &str = "spend.charge_basis.compare";
 pub const OP_CHARGE_EXPLAIN: &str = "spend.charge.explain";
 pub const OP_RECONCILE: &str = "spend.reconcile";
 pub const OP_EVENT_REPRICE: &str = "spend.event.reprice";
@@ -146,7 +145,7 @@ const fn same_str(left: &str, right: &str) -> bool {
 
 /// The closed public surface consumed by dispatch, the manifest, and the schema
 /// artifact. Exact name-set parity prevents a same-sized but incorrect surface.
-pub const PUBLIC_OPERATION_NAMES: [&str; 38] = [
+pub const PUBLIC_OPERATION_NAMES: [&str; 37] = [
     OP_VERDICT,
     OP_BUDGET_RELEASE,
     OP_BUDGET_WITHDRAW,
@@ -166,7 +165,6 @@ pub const PUBLIC_OPERATION_NAMES: [&str; 38] = [
     OP_SUBSCRIPTION_REPORT,
     OP_WORKCLASS_REPORT,
     OP_LEDGER_COVERAGE,
-    OP_CHARGE_BASIS_COMPARE,
     OP_CHARGE_EXPLAIN,
     OP_RECONCILE,
     OP_EVENT_REPRICE,
@@ -405,10 +403,6 @@ fn operation_params_schema(name: &str) -> Value {
         OP_SUBSCRIPTION_REPORT | OP_WORKCLASS_REPORT | OP_LEDGER_COVERAGE => {
             closed_object(&[], json!({}))
         }
-        OP_CHARGE_BASIS_COMPARE => closed_object(
-            &["from_ms", "to_ms"],
-            json!({"from_ms": i64_value, "to_ms": i64_value}),
-        ),
         OP_CHARGE_EXPLAIN | OP_EVENT_REPRICE => {
             closed_object(&["event_id"], json!({"event_id": string}))
         }
@@ -797,7 +791,6 @@ pub(crate) fn dispatch_with_clock(
         OP_SUBSCRIPTION_REPORT => op_subscription_report(state, params),
         OP_WORKCLASS_REPORT => op_workclass_report(state, params),
         OP_LEDGER_COVERAGE => op_ledger_coverage(state, params, clock),
-        OP_CHARGE_BASIS_COMPARE => op_charge_basis_compare(state, params),
         OP_CHARGE_EXPLAIN => op_charge_explain(state, params),
         OP_RECONCILE => op_reconcile(state, params),
         OP_EVENT_REPRICE => op_event_reprice(state, params),
@@ -1313,27 +1306,6 @@ fn op_charge_explain(state: &SharedState, params: Value) -> OpResult {
         astrocyte_core::report::explain_charge(conn, &request)
             .map(|value| json!(value))
             .map_err(map_report_error)
-    })
-}
-
-fn op_charge_basis_compare(state: &SharedState, params: Value) -> OpResult {
-    let request: astrocyte_core::charge_basis::CompareRequest = serde_json::from_value(params)
-        .map_err(|error| {
-            (
-                "malformed".into(),
-                format!("charge basis comparison params: {error}"),
-            )
-        })?;
-    if request.from_ms >= request.to_ms {
-        return Err((
-            "malformed".into(),
-            "from_ms must be earlier than to_ms".into(),
-        ));
-    }
-    read_value(state, |conn| {
-        astrocyte_core::charge_basis::compare(conn, &request)
-            .map(|rows| json!({"rows": rows}))
-            .map_err(|error| map_report_error(error.into()))
     })
 }
 
@@ -2158,7 +2130,6 @@ mod tests {
             "budget.withdraw",
             "spend.basis.correct",
             "spend.charge.explain",
-            "spend.charge_basis.compare",
             "spend.chargeability.settle",
             "spend.correction.ingest",
             "spend.event.ingest",
@@ -2215,7 +2186,7 @@ mod tests {
     #[test]
     fn every_operation_name_reaches_its_own_handler() {
         // Each operation is paired with the marker its own handler writes.
-        const ROUTES: [(&str, &str); 35] = HANDLER_MARKERS;
+        const ROUTES: [(&str, &str); 34] = HANDLER_MARKERS;
 
         // The markers only discriminate while none of them is a prefix of
         // another: three of these begin with the word "subscription", and if
@@ -2287,7 +2258,7 @@ mod tests {
     /// request-decoding error. A refusal with code `malformed` and a message
     /// starting with that literal came from the decoder; any other answer
     /// means the decoder accepted the params.
-    const HANDLER_MARKERS: [(&str, &str); 35] = [
+    const HANDLER_MARKERS: [(&str, &str); 34] = [
         (OP_LIMITS_STATUS, "limits status params: "),
         (OP_ALLOWANCE_LEFT, "allowance left params: "),
         (OP_LIMITS_MEDIA_CHECK, "media check params: "),
@@ -2304,7 +2275,6 @@ mod tests {
         (OP_SUBSCRIPTION_REPORT, "subscription report params: "),
         (OP_WORKCLASS_REPORT, "workclass report params: "),
         (OP_LEDGER_COVERAGE, "coverage params: "),
-        (OP_CHARGE_BASIS_COMPARE, "charge basis comparison params: "),
         (OP_CHARGE_EXPLAIN, "charge params: "),
         (OP_RECONCILE, "reconcile params: "),
         (OP_EVENT_REPRICE, "reprice params: "),
@@ -2508,11 +2478,6 @@ mod tests {
                 OP_LEDGER_COVERAGE,
                 vec![json!({})],
                 json!({"astrocyte_probe": 1}),
-            ),
-            sample(
-                OP_CHARGE_BASIS_COMPARE,
-                vec![json!({"from_ms": 10, "to_ms": 20})],
-                json!({"from_ms": 10}),
             ),
             sample(
                 OP_CHARGE_EXPLAIN,
@@ -2997,7 +2962,7 @@ mod tests {
         };
         set_vault_basis(ChargeBasis::SubscriptionIncluded);
         let event = json!({
-            "producer":"comparison-fixture", "producer_ref":"call-1", "provider":"anthropic",
+            "producer":"pushed-fixture", "producer_ref":"call-1", "provider":"anthropic",
             "model":"claude", "account_ref":"fixture",
             "auth_selection":"apikey:anthropic:fixture", "occurred_at_ms":1000,
             "measurements":[
@@ -3040,22 +3005,14 @@ mod tests {
         let redelivery = dispatch(&state, OP_EVENT_INGEST, event).unwrap();
         assert_eq!(redelivery["event_id"], recorded["event_id"]);
         assert_eq!(redelivery["disposition"], "exact_redelivery");
-        let rows = |from, to| {
-            dispatch(
-                &state,
-                OP_CHARGE_BASIS_COMPARE,
-                json!({"from_ms":from,"to_ms":to}),
-            )
-            .unwrap()
-        };
-        assert_eq!(rows(999, 1000), json!({"rows": []}));
+        let decided = json!({
+            "producer":"pushed-fixture", "provider":"anthropic", "sign_in_method":"apikey",
+            "producer_basis":"unknown", "decided_basis":"subscription_included",
+            "source":"vault:override"
+        });
         assert_eq!(
-            rows(1000, 1001),
-            json!({"rows":[{
-                "producer":"comparison-fixture", "provider":"anthropic", "sign_in_method":"apikey",
-                "producer_basis":"unknown", "decided_basis":"subscription_included",
-                "source":"vault:override", "count":2, "disagrees":true
-            }]})
+            crate::state::charge_basis_decisions(&state),
+            json!([decided, decided])
         );
     }
 

@@ -1622,6 +1622,37 @@ pub fn test_state() -> SharedState {
     state
 }
 
+/// What was decided at intake about how each call is billed (per use, covered by
+/// a plan, or unknown), in the order the calls were recorded.
+#[cfg(any(test, feature = "test-support"))]
+pub fn charge_basis_decisions(state: &SharedState) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = state
+        .with_conn(|conn| {
+            conn.prepare(
+                "SELECT e.producer,e.provider,d.sign_in_method,d.producer_basis,d.decided_basis,
+                        d.source
+                 FROM charge_basis_decision d JOIN usage_event e USING(event_key)
+                 ORDER BY event_key",
+            )
+            .and_then(|mut statement| {
+                let rows = statement.query_map([], |row| {
+                    Ok(serde_json::json!({
+                        "producer": row.get::<_, String>(0)?,
+                        "provider": row.get::<_, Option<String>>(1)?,
+                        "sign_in_method": row.get::<_, String>(2)?,
+                        "producer_basis": row.get::<_, String>(3)?,
+                        "decided_basis": row.get::<_, String>(4)?,
+                        "source": row.get::<_, String>(5)?,
+                    }))
+                })?;
+                rows.collect()
+            })
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    serde_json::Value::Array(rows)
+}
+
 /// A state over a real leased, migrated store in `directory`: the arm
 /// production runs, with its separate reader connection. Tests that need two
 /// connections to one database use this, since `test_state`'s in-memory

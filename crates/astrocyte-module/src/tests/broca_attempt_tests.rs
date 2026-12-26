@@ -1456,19 +1456,14 @@ fn charge_basis_model_runner_attempts_each_record_one_decision() {
     );
     drain(&state, &path);
     drain(&state, &path);
-    let result = crate::ops::dispatch(
-        &state,
-        crate::ops::OP_CHARGE_BASIS_COMPARE,
-        json!({"from_ms":0, "to_ms":3001}),
-    )
-    .unwrap();
+    let decided = json!({
+        "producer":"broca", "provider":"anthropic", "sign_in_method":"apikey",
+        "producer_basis":"metered_api", "decided_basis":"subscription_included",
+        "source":"vault:method"
+    });
     assert_eq!(
-        result["rows"],
-        json!([{
-            "producer":"broca", "provider":"anthropic", "sign_in_method":"apikey",
-            "producer_basis":"metered_api", "decided_basis":"subscription_included",
-            "source":"vault:method", "count":2, "disagrees":true
-        }])
+        crate::state::charge_basis_decisions(&state),
+        json!([decided, decided])
     );
     assert_eq!(
         read_rows(
@@ -1673,21 +1668,13 @@ fn charge_basis_model_runner_plan_prices_unknown_as_covered_and_replays_producer
         before,
         [("covered".into(), Some(0)), ("covered".into(), Some(0))]
     );
-    let comparison = || {
-        crate::ops::dispatch(
-            &state,
-            crate::ops::OP_CHARGE_BASIS_COMPARE,
-            json!({"from_ms":at, "to_ms":at + 1}),
-        )
-        .unwrap()["rows"]
-            .clone()
-    };
+    let decisions = || crate::state::charge_basis_decisions(&state);
     let original_decision = json!([{
         "producer":"broca", "provider":"anthropic", "sign_in_method":"oauth",
         "producer_basis":"unknown", "decided_basis":"subscription_included",
-        "source":"catalog:plan:anthropic/pro", "count":1, "disagrees":true
+        "source":"catalog:plan:anthropic/pro"
     }]);
-    assert_eq!(comparison(), original_decision);
+    assert_eq!(decisions(), original_decision);
 
     reply["plan_charge_basis"][0]["basis"] = json!("metered_api");
     refresh(reply, 2);
@@ -1717,7 +1704,7 @@ fn charge_basis_model_runner_plan_prices_unknown_as_covered_and_replays_producer
     assert_eq!(replay().quarantined_redeliveries, 1);
     assert_eq!(count(&state, "rejected_delivery"), 1);
     assert_eq!(count(&state, "usage_event"), 1);
-    assert_eq!(comparison(), original_decision);
+    assert_eq!(decisions(), original_decision);
     assert_eq!(charges(), before);
 }
 
@@ -1762,18 +1749,12 @@ fn charge_basis_model_runner_go_uses_the_resolved_vault_credential_without_catal
         r.get::<_, String>(0)
     });
     assert_eq!(rows, ["subscription_included"]);
-    let result = crate::ops::dispatch(
-        &state,
-        crate::ops::OP_CHARGE_BASIS_COMPARE,
-        json!({"from_ms":0, "to_ms":3001}),
-    )
-    .unwrap();
     assert_eq!(
-        result["rows"],
+        crate::state::charge_basis_decisions(&state),
         json!([{
             "producer":"broca", "provider":"opencode-go", "sign_in_method":"apikey",
             "producer_basis":"metered_api", "decided_basis":"subscription_included",
-            "source":"vault:override", "count":1, "disagrees":true
+            "source":"vault:override"
         }])
     );
 }

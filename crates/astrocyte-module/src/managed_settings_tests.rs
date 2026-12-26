@@ -75,18 +75,12 @@ fn charge_basis_stored_config_ignores_retired_key_without_losing_other_settings(
         "producer":"pushed-fixture", "producer_ref":"fresh", "provider":"anthropic",
         "auth_selection":"oauth:anthropic:fixture", "occurred_at_ms":1000, "charge_basis":"metered_api"
     })).unwrap();
-    let rows = crate::ops::dispatch(
-        &state,
-        crate::ops::OP_CHARGE_BASIS_COMPARE,
-        json!({"from_ms":0, "to_ms":1001}),
-    )
-    .unwrap();
     assert_eq!(
-        rows["rows"],
+        state::charge_basis_decisions(&state),
         json!([{
             "producer":"pushed-fixture", "provider":"anthropic", "sign_in_method":"oauth",
             "producer_basis":"metered_api", "decided_basis":"metered_api",
-            "source":"producer", "count":1, "disagrees":false
+            "source":"producer"
         }])
     );
 }

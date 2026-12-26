@@ -222,17 +222,20 @@ fn charge_basis_reads_the_paying_logins_vault_plan_not_a_hand_plan() {
         .unwrap();
     }
     tx.commit().unwrap();
-    let rows = compare(
-        &conn,
-        &CompareRequest {
-            from_ms: TRANSITION,
-            to_ms: TRANSITION + 1,
-        },
-    )
-    .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].count, 2);
-    assert_eq!(rows[0].source, "catalog:plan:openai/plus");
-    assert_eq!(rows[0].decided_basis, "subscription_included");
-    assert!(rows[0].disagrees);
+    let rows: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT producer_basis,decided_basis,source FROM charge_basis_decision
+             ORDER BY event_key",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let decided = (
+        "metered_api".to_string(),
+        "subscription_included".to_string(),
+        "catalog:plan:openai/plus".to_string(),
+    );
+    assert_eq!(rows, [decided.clone(), decided]);
 }
