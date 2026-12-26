@@ -44,7 +44,7 @@ pub struct Attempt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttemptDetail {
-    pub attempt_id: String,
+    pub attempt_id: Option<String>,
     pub step_id: i64,
     pub attempt: i64,
     pub outcome: String,
@@ -462,12 +462,9 @@ pub fn record_attempt_with_in_tx<'a>(
             segment_check::requeue_checked_segment(tx, segment)?;
         }
     }
-    crate::step_feed::revise_attempt_levels(
-        tx,
-        recorded_at_ms,
-        &detail.attempt_id,
-        &attempt.fact_id,
-    )?;
+    if let Some(id) = &detail.attempt_id {
+        crate::step_feed::revise_attempt_levels(tx, recorded_at_ms, id, &attempt.fact_id)?;
+    }
     Ok(AttemptRecordOutcome {
         disposition: RecordDisposition::Recorded,
         skipped_shares,
@@ -493,7 +490,7 @@ mod tests {
         Attempt {
             fact_id: "attempt-1".into(),
             detail: AttemptDetail {
-                attempt_id: "request-1".into(),
+                attempt_id: Some("request-1".into()),
                 step_id: 1,
                 attempt: 0,
                 outcome: "complete".into(),

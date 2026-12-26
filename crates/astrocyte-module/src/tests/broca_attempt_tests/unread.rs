@@ -25,8 +25,8 @@ fn readable(_: &mut Value) {}
 
 /// A renamed member, which this version can't decode.
 fn renamed(row: &mut Value) {
-    let id = row.as_object_mut().unwrap().remove("attempt_id").unwrap();
-    row["request_id"] = id;
+    let id = row.as_object_mut().unwrap().remove("step_id").unwrap();
+    row["turn_index"] = id;
 }
 
 /// One transaction for all rows, because the tests write thousands.

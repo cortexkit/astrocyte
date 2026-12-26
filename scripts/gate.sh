@@ -27,7 +27,7 @@ if [ -x target/astrocyte-gate-python/bin/python ]; then
 fi
 "$gate_python" scripts/check_train_preconditions.py
 step "overview doc references"
-python3 scripts/check_doc_references.py
+"$gate_python" scripts/check_doc_references.py
 step "nothing internal tracked under .cortexkit"
 scripts/check-cortexkit-layout.sh
 step "no path dependency outside the repo"

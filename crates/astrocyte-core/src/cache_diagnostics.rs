@@ -132,12 +132,13 @@ macro_rules! any_step_sql {
 /// carry cache reads too, so every read that looks for a step must pass over
 /// them. An attempt that the provider handed to another model is recorded as
 /// one call per model, and none of those calls is the step the attempt was.
+/// A call without an attempt id has no step reference to serve.
 macro_rules! whole_attempt_sql {
     ($key:literal) => {
         concat!(
             "EXISTS (SELECT 1 FROM broca_attempt_detail b WHERE b.event_key=",
             $key,
-            " AND NOT EXISTS (SELECT 1 FROM broca_attempt_detail o",
+            " AND b.attempt_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM broca_attempt_detail o",
             " WHERE o.fact_id=b.fact_id AND o.share_index>0))"
         )
     };

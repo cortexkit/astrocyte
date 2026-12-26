@@ -76,7 +76,7 @@ fn record_attempts(conn: &mut Connection, session: &str, attempts: &[Try]) {
         let recorded = Attempt {
             fact_id: fact_id.clone(),
             detail: AttemptDetail {
-                attempt_id: tried.id.clone(),
+                attempt_id: Some(tried.id.clone()),
                 step_id: seq,
                 attempt: 0,
                 outcome: tried.outcome.into(),

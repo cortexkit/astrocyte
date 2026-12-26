@@ -1068,9 +1068,11 @@ Rules that affect what is recorded:
   `a_cache_write_lifetime_split_is_recorded_per_lifetime`.
 - A BROCA `model_attempt` fact describes one provider request. Each share in
   `usage_by_model` records its own call at `sent_at_ms`, using its provider,
-  model and usage. A missing `sent_at_ms` means the request was never sent; the
-  call uses `recorded_at_ms` instead. Even repeated shares of the same model
-  stay distinct. If
+  model and usage. Without `sent_at_ms`, the call uses `recorded_at_ms` instead.
+  A recovered call can have neither a send time nor a dated run end. With no
+  `attempt_id` and a recording time of zero, such a call remains undated.
+  `auth_selection` and `attempt_id` can be absent independently. Neither is
+  part of the call's identity. Even repeated shares of the same model stay distinct. If
   `usage_by_model` is absent, the request is recorded without measurements or
   charges. The outcome is kept verbatim and does not affect pricing. Attempt
   shares use the same credential and cache-write mapping as session facts.

@@ -53,6 +53,9 @@ python3 scripts/check-path-deps.py
 scripts/check-cortexkit-layout.sh
 ```
 
+- The documentation check applies all migrations and needs SQLite 3.53 or
+  newer. If Python links an older SQLite on Linux, install `pysqlite3==0.6.2`
+  in the same environment as `PyYAML==6.0.2`.
 - Build the whole workspace (`--workspace`), not one crate.
 - The workspace denies lossy numeric casts (`cast_possible_truncation`,
   `cast_possible_wrap`, `cast_sign_loss`), `float_cmp` and

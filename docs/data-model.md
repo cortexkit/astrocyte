@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 112.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 113.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -372,8 +372,8 @@ removes abandoned BROCA diagnostic storage and rebuilds the cursor table with
 only event keys. It preserves every cursor and the sequence high water, even
 when that high water exceeds every surviving cursor. The migration refuses
 stores containing BROCA diagnostic cursor rows rather than discarding them.
-A step of a chat on Model Runner is a BROCA call with a row in
-`broca_attempt_detail`, and has the cursor of its event. The cursor mapping is
+A step of a chat on Model Runner is a single-share BROCA attempt with an
+`attempt_id` in `broca_attempt_detail`. It has the cursor of its event. The cursor mapping is
 separate from spend and survives process restarts.
 
 `cache_read_session` and `cache_read_step` (migration 44) are a derived
@@ -1779,3 +1779,11 @@ It then drops `declared_store_cursor`, and from
 `source_runtime` the columns `open_row_floor`, `open_row_floor_id`, `sweep_mark_rowid`,
 `sweep_mark_id` and `file_identity`. It changes no recorded call, quantity or charge.
 Test: `migration_112_opencode_2_upgrade_keeps_the_place_in_each_store`.
+
+## Schema 113: usage without an attempt ID
+
+Model Runner can recover usage without the ID of the original request.
+Migration 113 lets `broca_attempt_detail.attempt_id` be null. It leaves old
+rows and their protections intact. The fact ID and the position of each share
+still identify each call on a repeat read. Test:
+`migration_113_preserves_attempt_ids_and_allows_missing_ones`.

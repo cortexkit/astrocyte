@@ -36,6 +36,16 @@ import sqlite3
 import subprocess
 import sys
 
+# Migration 113 uses ALTER COLUMN. Ubuntu's Python links an older SQLite
+# than the one the Tracker ships, so use the same version from a wheel there.
+if sqlite3.sqlite_version_info < (3, 53, 0):
+    try:
+        import pysqlite3 as sqlite3
+    except ImportError:
+        sys.exit("The schema check needs SQLite 3.53 or newer. Install pysqlite3==0.6.2 in the gate environment.")
+    if sqlite3.sqlite_version_info < (3, 53, 0):
+        sys.exit(f"The schema check needs SQLite 3.53 or newer, found {sqlite3.sqlite_version}.")
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STORE = ROOT / "crates/astrocyte-core/src/store.rs"
 OPS = ROOT / "crates/astrocyte-module/src/ops.rs"

@@ -687,3 +687,9 @@ ALTER TABLE source_runtime DROP COLUMN sweep_mark_rowid;
 ALTER TABLE source_runtime DROP COLUMN sweep_mark_id;
 ALTER TABLE source_runtime DROP COLUMN file_identity;
 "#;
+
+// Model Runner can recover usage without the request identifier. The unique
+// key for redelivery is still (fact_id, share_index), not attempt_id.
+pub(in crate::store) const V113: &str = r#"
+ALTER TABLE broca_attempt_detail ALTER COLUMN attempt_id DROP NOT NULL;
+"#;

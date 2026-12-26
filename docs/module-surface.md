@@ -1047,7 +1047,9 @@ Antigravity reports none. Calls recorded before Antigravity was served are
 served too. Synthetic replies of all four step reads for one Antigravity chat are in
 `crates/astrocyte-module/test-vectors/usage-cache-steps-antigravity-v1/`.
 
-A step of a chat on Model Runner is one recorded provider attempt. An attempt
+A step of a chat on Model Runner is one recorded provider attempt with an
+`attempt_id`. Without this ID its usage still counts, but there is no step
+reference to show in the cache history. An attempt
 split into one call per model has no single call to serve and is left out. Calls
 recorded before attempts were (November 2026) are sums of whole runs. They are no
 steps, count in no verdict and are not counted in `undated_steps`. Only the history

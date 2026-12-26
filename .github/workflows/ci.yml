@@ -51,10 +51,10 @@ jobs:
       - name: Checkout astrocyte
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Install pinned YAML parser
+      - name: Install pinned YAML parser and SQLite for the schema check
         run: |
           python3 -m venv "$RUNNER_TEMP/astrocyte-python"
-          "$RUNNER_TEMP/astrocyte-python/bin/python" -m pip install --disable-pip-version-check 'PyYAML==6.0.2'
+          "$RUNNER_TEMP/astrocyte-python/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: 'PyYAML==6.0.2' 'pysqlite3==0.6.2'
 
       # First, before any toolchain setup: the train-branch preconditions are
       # properties of this file, verified once at adoption and then trusted
@@ -69,7 +69,7 @@ jobs:
       # code changes, not only readers. The check needs only git, Python and
       # SQLite. Unpiped, so its exit status is the step's.
       - name: Overview docs name only things that exist
-        run: python3 scripts/check_doc_references.py
+        run: '"$RUNNER_TEMP/astrocyte-python/bin/python" scripts/check_doc_references.py'
 
       # Internal material lives under .cortexkit/ and stays out of git; only the
       # allowed folders and WORKER.md may be tracked there. The script checks that

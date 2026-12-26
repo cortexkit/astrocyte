@@ -50,6 +50,58 @@ fn calls(state: &SharedState) -> Vec<(String, String)> {
 }
 
 #[test]
+fn an_old_attempt_without_an_id_is_recovered_once_from_its_original_position() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("run-index.db");
+    create_store(&path, "attempt-vectors", 1);
+    let mut attempt = sample_rows(RETRIED)
+        .into_iter()
+        .find(|row| row["kind"] == "model_attempt" && row["usage_by_model"].is_array())
+        .unwrap();
+    attempt.as_object_mut().unwrap().remove("attempt_id");
+    attempt["sent_at_ms"] = json!(47);
+    attempt["recorded_at_ms"] = json!(98);
+    attempt["usage_by_model"] = json!([{
+        "provider":"example", "model":"one", "segment_fact_id":"prior",
+        "usage":{"input_tokens":81, "output_tokens":17}
+    }]);
+    append_values(&path, &[attempt.clone()]);
+    let state = test_state();
+    set_aside_all(&state, &path, 1);
+    let evidence = set_aside_rows(&state);
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(source(&path).reread_page(&state, 100).unwrap(), 1);
+    assert_eq!(source(&path).reread_page(&state, 101).unwrap(), 0);
+    assert_eq!(set_aside_rows(&state), evidence);
+    assert_eq!(count(&state, "usage_event"), 1);
+    assert_eq!(count(&state, "rejected_delivery"), 0);
+    let quantities = read_rows(
+        &state,
+        "SELECT m.role,m.quantity_units FROM measurement m JOIN usage_event e USING(event_key)
+         JOIN broca_attempt_detail a USING(event_key)
+         WHERE a.attempt_id IS NULL AND e.occurred_at_ms=47 AND a.recorded_at_ms=98 ORDER BY m.role",
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    );
+    assert_eq!(quantities, [("input".into(), 81), ("output".into(), 17)]);
+
+    // A changed identity is a contradiction, not permission to reassign the call.
+    attempt["attempt_id"] = json!("unexpected");
+    let store = Connection::open(&path).unwrap();
+    store
+        .execute(
+            "UPDATE export_facts SET segment_json=?1",
+            [attempt.to_string()],
+        )
+        .unwrap();
+    store
+        .execute("UPDATE export_meta SET source_epoch=2", [])
+        .unwrap();
+    assert_eq!(drain(&state, &path).quarantined_redeliveries, 1);
+    assert_eq!(count(&state, "usage_event"), 1);
+    assert_eq!(count(&state, "rejected_delivery"), 1);
+}
+
+#[test]
 fn facts_that_were_set_aside_are_recorded_exactly_once() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("run-index.db");

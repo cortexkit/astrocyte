@@ -16,7 +16,7 @@ pub(crate) struct WireModelAttempt {
     session: WireBindIdentity,
     step_id: u64,
     attempt: u64,
-    attempt_id: String,
+    attempt_id: Option<String>,
     reply_mid: Option<String>,
     outcome: String,
     http_status: Option<u16>,
@@ -38,7 +38,7 @@ pub(crate) struct WireModelAttempt {
     served_speed: Option<String>,
     content_received: bool,
     response_bytes: u64,
-    auth_selection: String,
+    auth_selection: Option<String>,
     resolved_credential_id: Option<String>,
     account_ref: Option<String>,
     served_account_ref: Option<String>,
@@ -139,8 +139,11 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
         }
     }
     let occurred_at = match wire.sent_at_ms {
-        Some(sent_at) => stored_integer(sent_at, "sent_at_ms")?,
-        None => stored_integer(wire.recorded_at_ms, "recorded_at_ms")?,
+        Some(sent_at) => Some(stored_integer(sent_at, "sent_at_ms")?),
+        // A reconstructed attempt can have neither a send time nor a dated
+        // run end. Its zero recording time is not a call on 1 January 1970.
+        None if wire.attempt_id.is_none() && wire.recorded_at_ms == 0 => None,
+        None => Some(stored_integer(wire.recorded_at_ms, "recorded_at_ms")?),
     };
     let sent_service_tier = wire
         .service_tier_applied
@@ -197,7 +200,7 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
                 flow_ref: None,
                 runner: Some(BROCA_PRODUCER.into()),
                 work_class: None,
-                occurred_at_ms: Some(occurred_at),
+                occurred_at_ms: occurred_at,
                 emitted_at_ms: None,
                 terminal_status: None,
                 attempt_ordinal: None,
@@ -205,7 +208,7 @@ pub(crate) fn map_attempt(wire: WireModelAttempt) -> Result<Attempt, String> {
                 provider: Some(provider.clone()),
                 model: Some(model.clone()),
                 account_ref: wire.account_ref.clone(),
-                auth_selection: Some(wire.auth_selection.clone()),
+                auth_selection: wire.auth_selection.clone(),
                 resolved_credential: wire.resolved_credential_id.clone(),
                 budget_request_id: wire.admission_id.clone(),
                 owner: None,
