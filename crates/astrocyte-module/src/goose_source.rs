@@ -968,6 +968,11 @@ mod tests {
         );
         assert_eq!(idle.counts.rows_read, 1);
         assert_eq!(idle.sessions_emitted, 0);
+        // A new reader must resume at the same inclusive boundary. Counting
+        // only recorded calls would hide a repeat read of all 129 sessions.
+        let restarted = drain(&GooseSource::at(&path), &state, QUIET + 1);
+        assert_eq!(restarted.counts.rows_read, 1);
+        assert_eq!(restarted.rows_recorded, 0);
         for index in 0..3 {
             conn.execute("INSERT INTO sessions(id,working_dir,created_at,updated_at,provider_name,model_config_json,accumulated_input_tokens,accumulated_output_tokens) VALUES (?1,'/work','2026-07-11 00:00:00','2026-07-11 14:54:30','provider','{\"model_name\":\"model\"}',1,2)", [format!("tie-{index}")]).unwrap();
         }

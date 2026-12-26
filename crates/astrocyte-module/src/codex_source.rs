@@ -1331,6 +1331,21 @@ mod tests {
     }
 
     #[test]
+    fn read_history_once_codex_saves_an_idle_file_only_when_due() {
+        let temp = TempDir::new().unwrap();
+        write_file(temp.path(), "sessions/a.jsonl", &session_meta(THREAD, None));
+        let state = test_state();
+        let source = CodexSource::at(temp.path());
+        let marks = || count(&state, "SELECT COUNT(*) FROM harness_file");
+        assert_eq!(drain(&source, &state, 100).rows_recorded, 0);
+        assert_eq!(marks(), 0);
+        drain(&source, &state, 600_099);
+        assert_eq!(marks(), 0);
+        drain(&source, &state, 600_100);
+        assert_eq!(marks(), 1);
+    }
+
+    #[test]
     fn pending_request_waits_across_empty_drains_and_terminal_settlement_is_not_double_counted() {
         let temp = TempDir::new().unwrap();
         let usage = [100, 60, 0, 30, 12];
@@ -1352,6 +1367,9 @@ mod tests {
                 now
             );
         }
+        // A complete last line is not enough: the usage is still pending.
+        crate::refresher::harness_drain::HarnessSource::flush_history(&source, &state).unwrap();
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM harness_file"), 0);
         append(&path, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\",\"turn_id\":\"other\"}}\n");
         assert_eq!(drain(&source, &state, 250).rows_recorded, 0);
         append(
