@@ -183,6 +183,7 @@ impl SharedState {
             local: &local,
             ledger: &published.ledger,
             fleet: &published.fleet,
+            now,
         };
         let alfonso = rows.row(
             &Scope::Alfonso(agent.clone()),
@@ -349,6 +350,7 @@ impl Published {
                 ledger: &self.ledger,
                 local: &local,
                 fleet: &self.fleet,
+                now,
             }
             .row(key, caps, default)
         };
@@ -424,6 +426,7 @@ struct RowSpend<'a> {
     ledger: &'a BudgetLedger,
     local: &'a LocalSpend<'a>,
     fleet: &'a FleetTotals,
+    now: i64,
 }
 
 impl RowSpend<'_> {
@@ -446,7 +449,7 @@ impl RowSpend<'_> {
             if let Some(own) = self.fleet.own() {
                 by_computer.insert(own.clone(), totals);
             }
-            for (computer, spend) in self.fleet.contributions(key, &kind, periods) {
+            for (computer, spend) in self.fleet.contributions(key, &kind, periods, self.now) {
                 totals = totals.add(spend);
                 by_computer.insert(computer.clone(), spend);
             }

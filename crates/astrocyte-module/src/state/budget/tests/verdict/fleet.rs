@@ -336,6 +336,49 @@ fn budget_fleet_verdict_counts_stale_totals_whenever_local_mode_permits_checking
     }
 }
 
+/// A hold ends by itself 30 minutes after its last question, also on a computer that
+/// sleeps and can't say so. What it had spent goes on counting.
+#[test]
+fn budget_fleet_reservations_of_a_sleeping_computer_end_after_thirty_minutes() {
+    let state = tracked_state();
+    limits(
+        &state,
+        json!({"overall":{"day_usd":10,"month_usd":10}, "at_limit":"refuse"}),
+    );
+    let spend = amounts(1, 6, 2);
+    let scopes = vec![json!({"scope":"overall", "day":spend, "month":spend})];
+    assert!(receive(&state, &record(PEER, NOW, scopes.clone()), NOW).unwrap());
+    let ended = NOW + 30 * 60_000;
+    for (now, held) in [(ended - 1, 6), (ended, 0)] {
+        let status = status(&state, now);
+        for period in ["day", "month"] {
+            let row = &status["overall"][period];
+            assert_eq!(row["held_nanos"], held * DOLLAR, "{period}");
+            assert_eq!(row["by_computer"][PEER], amounts(1, held, 2), "{period}");
+        }
+    }
+    let refused = verdict(&state, request("before", 2), ended - 1);
+    assert_eq!(refused["decision"], "refuse");
+    assert_eq!(refused["limit"]["spent_nanos"], 9 * DOLLAR);
+    let refused = verdict(&state, request("after", 8), ended);
+    assert_eq!(refused["limit"]["spent_nanos"], 3 * DOLLAR);
+    // Under `stop`, the refusal without current totals names the same sum.
+    limits(
+        &state,
+        json!({"overall":{"day_usd":10}, "when_unreachable":"stop"}),
+    );
+    let unsynced = verdict(&state, request("unsynced", 1), ended);
+    assert_eq!(unsynced["limit"]["reason"], "totals_unsynced");
+    assert_eq!(unsynced["limit"]["spent_nanos"], 3 * DOLLAR);
+
+    limits(&state, json!({"overall":{"day_usd":10}}));
+    hold(&verdict(&state, request("fits", 7), ended));
+    // Once the computer is awake again, its new record says what it holds.
+    assert!(receive(&state, &record(PEER, ended, scopes), ended).unwrap());
+    let status = status(&state, ended);
+    assert_eq!(status["overall"]["day"]["held_nanos"], 13 * DOLLAR);
+}
+
 #[test]
 fn budget_fleet_excludes_old_periods_independently_and_ignores_own_id() {
     let state = tracked_state();

@@ -29,7 +29,7 @@ pub(in crate::state::budget::tests) fn without_unlimited_scopes(record: Vec<u8>)
     [&text[..start], &text[end..]].concat().into_bytes()
 }
 
-fn original_scenarios() -> Vec<(&'static str, Vec<u8>)> {
+pub(super) fn original_scenarios() -> Vec<(&'static str, Vec<u8>)> {
     let (state, _) = fixture();
     state.identify_budget_computer(Some(MachineId::parse(OWN).unwrap()));
     state.reset_budget_watch_clock_for_test();
@@ -159,6 +159,23 @@ fn without_computer_zones(mut reply: Value) -> Value {
     reply
 }
 
+/// The reply as it was when a computer's reservations counted for as long as its
+/// record did. The published samples in `budget-fleet-v1.1` to `v1.3` have that
+/// reply, and those in `budget-fleet-v1.6` have the present one.
+fn with_reservations_of_old_records(reply: &[u8]) -> Vec<u8> {
+    let mut reply: Value = serde_json::from_slice(reply).unwrap();
+    let month = &mut reply["result"]["overall"]["month"];
+    for path in [
+        "/held_nanos".to_owned(),
+        format!("/by_computer/{PEER}/held_nanos"),
+    ] {
+        let held = month.pointer_mut(&path).unwrap();
+        assert_eq!(held.take(), json!(0));
+        *held = json!(DOLLAR);
+    }
+    reply_bytes(reply["result"].take())
+}
+
 // Older status replies had neither an empty media list nor a zone per computer.
 fn check_v1_1_set(dir: &Path, live: &BTreeMap<&str, Vec<u8>>) {
     for (name, bytes) in live {
@@ -192,6 +209,8 @@ fn budget_fleet_vectors_match_real_dispatch_and_sha256sums() {
         "09d6d0663d96eea8f11f889af01d41b9f06a651905eb5650666abbe6b81be5ab",
     );
     let mut live: BTreeMap<_, _> = original_scenarios().into_iter().collect();
+    let rollover = live.get_mut("status-stale-rollover.reply.json").unwrap();
+    *rollover = with_reservations_of_old_records(rollover);
     check_v1_1_set(&sample_dir("budget-fleet-v1.1"), &live);
     let mut previous = live.clone();
     for (name, bytes) in &mut previous {

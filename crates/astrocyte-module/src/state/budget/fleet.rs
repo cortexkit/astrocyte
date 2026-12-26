@@ -342,6 +342,7 @@ impl FleetTotals {
         key: &'a Scope,
         period: &'a Period,
         periods: BudgetPeriods,
+        now: i64,
     ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
         self.counted_remotes()
             .filter_map(move |(computer, record)| {
@@ -355,12 +356,18 @@ impl FleetTotals {
                     }
                     _ => return None,
                 };
-                Some((computer, spend.unwrap_or_default()))
+                Some((computer, record.still_held(spend.unwrap_or_default(), now)))
             })
     }
 
-    pub(super) fn counted(&self, key: &Scope, period: Period, periods: BudgetPeriods) -> i128 {
-        self.contributions(key, &period, periods)
+    pub(super) fn counted(
+        &self,
+        key: &Scope,
+        period: Period,
+        periods: BudgetPeriods,
+        now: i64,
+    ) -> i128 {
+        self.contributions(key, &period, periods, now)
             .map(|(_, spend)| spend.counted())
             .sum()
     }
@@ -370,6 +377,7 @@ impl FleetTotals {
         rule_id: &'a str,
         rule_digest: &'a str,
         window_start_ms: i64,
+        now: i64,
     ) -> impl Iterator<Item = (&'a MachineId, Spend)> {
         self.counted_remotes()
             .filter_map(move |(computer, record)| {
@@ -381,7 +389,7 @@ impl FleetTotals {
                             && row.rule_digest == rule_digest
                             && row.window_start_ms == window_start_ms
                     })
-                    .map(|row| (computer, row.amounts()))
+                    .map(|row| (computer, record.still_held(row.amounts(), now)))
             })
     }
 

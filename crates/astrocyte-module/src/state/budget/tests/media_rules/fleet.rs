@@ -178,7 +178,7 @@ fn media_record_at_month_boundary(mode: &Value) -> Value {
         JANUARY_FIRST,
     );
     assert_eq!(hold["decision"], "allow");
-    let record: Value = serde_json::from_slice(
+    let mut record: Value = serde_json::from_slice(
         &peer
             .fleet_totals_record(JANUARY_FIRST, None)
             .unwrap()
@@ -193,7 +193,46 @@ fn media_record_at_month_boundary(mode: &Value) -> Value {
         assert_eq!(*window, JANUARY_FIRST);
     }
     assert_eq!(record["media"][0]["held_nanos"], 4 * DOLLAR);
+    // The video was made and priced. A reservation alone would have ended long before
+    // these tests read the record again.
+    record["media"][0]["held_nanos"] = json!(0);
+    record["media"][0]["priced_nanos"] = json!(4 * DOLLAR);
     record
+}
+
+/// A one-off allowance would otherwise count what a sleeping computer had reserved
+/// for good.
+#[test]
+fn media_fleet_reservations_of_a_sleeping_computer_end_after_thirty_minutes() {
+    let own = computer(OWN);
+    let peer = computer(PEER);
+    for state in [&own, &peer] {
+        settings(
+            state,
+            json!({"media":[rule("video", json!({"overall":true}), "video", once(6, NOW))]}),
+        );
+    }
+    let held = verdict(&peer, request("peer", "alfonso", 3 * DOLLAR), NOW);
+    assert_eq!(held["decision"], "allow");
+    let mut record: Value =
+        serde_json::from_slice(&peer.fleet_totals_record(NOW, None).unwrap().unwrap()).unwrap();
+    record["media"][0]["priced_nanos"] = json!(DOLLAR);
+    record["media"][0]["estimated_nanos"] = json!(DOLLAR);
+    receive(&own, &record, NOW);
+    for (id, now, held, decision) in [
+        ("before", NOW + 30 * 60_000 - 1, 3, "ask"),
+        ("after", NOW + 30 * 60_000, 0, "allow"),
+    ] {
+        let media = &status(&own, now)["media"][0];
+        assert_eq!(media["held_nanos"], held * DOLLAR);
+        assert_eq!(media["spent_nanos"], (held + 2) * DOLLAR);
+        assert_eq!(
+            media["by_computer"][PEER],
+            json!({"priced_nanos":DOLLAR,"held_nanos":held*DOLLAR,"estimated_nanos":DOLLAR})
+        );
+        let reply = verdict(&own, request(id, "alfonso", 4 * DOLLAR), now);
+        assert_eq!(reply["decision"], decision, "{reply}");
+    }
 }
 
 fn configure_retention(state: &SharedState, mode: &Value) {
@@ -222,7 +261,7 @@ fn media_fleet_restart_keeps_one_off_from_an_ended_month_at_a_calendar_boundary(
     own.reconcile_budget_at(FEBRUARY_TENTH, zone("UTC"));
     let totals = status(&own, FEBRUARY_TENTH);
     assert_eq!(
-        totals["media"][0]["by_computer"][PEER]["held_nanos"],
+        totals["media"][0]["by_computer"][PEER]["priced_nanos"],
         4 * DOLLAR
     );
     assert_eq!(totals["media"][0]["spent_nanos"], 4 * DOLLAR);

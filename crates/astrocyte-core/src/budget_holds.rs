@@ -9,7 +9,8 @@ use crate::budget_totals::Scope;
 
 pub mod store;
 
-const IDLE_MS: i64 = 30 * 60 * 1_000;
+/// How long a hold stays open after its last grant if nothing else ends it.
+pub const IDLE_MS: i64 = 30 * 60 * 1_000;
 const RELEASE_GRACE_MS: i64 = 2 * 60 * 1_000;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

@@ -2320,7 +2320,12 @@ period are available, a limited request with a positive estimate refuses
 without recording a card or event.
 
 Under `keep_going`, stale records still count when their period starts match,
-including the monthly allowance usage they report.
+including the monthly allowance usage they report. What a record says is held stops
+counting, here and in `spend.limits.status`, once the record is 30 minutes old,
+because every hold has ended by then unless its computer has written again; spent and
+estimated amounts go on counting. Tests:
+`budget_fleet_reservations_of_a_sleeping_computer_end_after_thirty_minutes`,
+`media_fleet_reservations_of_a_sleeping_computer_end_after_thirty_minutes`.
 Under `stop`, a limited request with a positive estimate also refuses when this
 computer has not both published its totals and read the fleet totals within the
 last 60 seconds. This refusal reports the most specific applicable limit, its
@@ -2517,7 +2522,8 @@ in `stop` mode.
   `priced_nanos`, `held_nanos`, `estimated_nanos`, `resets_at_ms`, `reached`
   and `limit_nanos` if set. Each period's amounts are fleet totals. Its
   `by_computer` object maps every computer counted for that period to its
-  priced, held and estimated amounts, including zeros and this computer. A
+  priced, held and estimated amounts, including zeros and this computer. The held
+  amount of a computer whose record is 30 minutes old is zero. A
   computer missing from a period did not count for that period: its day may
   be absent while its month still matches and contributes. If the daemon does not
   supply the local machine ID, Astrocyte uses only local totals and leaves

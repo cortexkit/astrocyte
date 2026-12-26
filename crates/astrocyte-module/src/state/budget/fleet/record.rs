@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use astrocyte_core::{allowance, budget_totals::Scope};
+use astrocyte_core::{allowance, budget_holds::IDLE_MS, budget_totals::Scope};
 use cortexkit_role_budget::MAX_NANOS;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -376,6 +376,19 @@ impl Record {
         let record: Self = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         record.validate_metadata()?;
         Ok(record)
+    }
+
+    /// What an amount of this record still counts at `now`. Every hold ends by itself
+    /// some time after its last grant, but a computer that sleeps can't say so.
+    /// Spending that has happened doesn't end, whatever the record's age.
+    pub(super) fn still_held(&self, amounts: Spend, now: i64) -> Spend {
+        if now.saturating_sub(self.written_at_ms) < IDLE_MS {
+            return amounts;
+        }
+        Spend {
+            held_nanos: 0,
+            ..amounts
+        }
     }
 
     /// Usage this record reports for one allowance in the current month, or `None`

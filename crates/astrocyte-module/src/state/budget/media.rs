@@ -479,9 +479,9 @@ impl Published {
         let digest = window.rule_digest(rule);
         let (mut priced, mut held, mut estimated) =
             (local.priced_nanos, local.held_nanos, local.estimated_nanos);
-        for (computer, spend) in self
-            .fleet
-            .media_contributions(&rule.id, &digest, window.start)
+        for (computer, spend) in
+            self.fleet
+                .media_contributions(&rule.id, &digest, window.start, now)
         {
             priced = priced.saturating_add(i128::from(spend.priced_nanos));
             held = held.saturating_add(i128::from(spend.held_nanos));
