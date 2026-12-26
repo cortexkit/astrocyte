@@ -1201,7 +1201,8 @@ pub(crate) fn map_message(record: PiUsageRecord) -> Result<EventRecordRequest, S
             .as_ref()
             .map_or(Some(message.provider_id), |operation| {
                 operation.provider.clone()
-            }),
+            })
+            .map(astrocyte_core::opencode_provider::vendor),
         model: operation.map_or(Some(message.model_id), |operation| operation.model),
         account_ref: None,
         auth_selection: None,

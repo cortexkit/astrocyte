@@ -408,7 +408,7 @@ impl EventPayload {
     /// When a correction left no record of the producer's charge basis, that
     /// field is not compared. Every other field must still match.
     ///
-    /// An OpenCode call stored under OpenCode's name for a paid account, such as
+    /// A call stored under its harness's name for a paid account, such as
     /// `google-platform`, is restated by the same call under the vendor's name,
     /// which is how the readers map it now. See [`crate::opencode_provider`].
     ///
@@ -3445,10 +3445,10 @@ mod tests {
         );
     }
 
-    /// OpenCode calls recorded under OpenCode's name for a paid account agree
-    /// with the vendor's name they are read under now. Nothing else does.
+    /// Calls recorded under a harness's name for a paid account agree with the
+    /// vendor's name they are read under now. Nothing else does.
     #[test]
-    fn only_an_opencode_call_stored_under_a_paid_account_name_accepts_the_vendor() {
+    fn only_a_call_stored_under_a_paid_account_name_accepts_the_vendor() {
         let exact = RecordDisposition::ExactRedelivery;
         let quarantined = RecordDisposition::QuarantinedRedelivery;
         for (producer, stored, incoming, expected) in [
@@ -3458,7 +3458,9 @@ mod tests {
             ("opencode", "google-platform", "openai", quarantined),
             ("opencode", "google", "google-platform", quarantined),
             ("opencode", "other-platform", "other", quarantined),
-            ("pi", "google-platform", "google", quarantined),
+            ("pi", "openai-platform", "openai", exact),
+            ("thalamus-harness", "openai-platform", "openai", exact),
+            ("broca", "openai-platform", "openai", quarantined),
         ] {
             let mut conn = conn();
             let mut call = request("call", None, vec![measurement("input", Some(1))]);

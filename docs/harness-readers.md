@@ -1041,17 +1041,22 @@ has no provider. This includes Codestral and Devstral in the Mistral family.
 Pi operations and Kimi CLI keep missing model and provider fields absent.
 
 When a subscription of a vendor is configured beside a paid key of the same vendor,
-OpenCode sends the paid key's calls as `anthropic-platform`, `google-platform` or
-`openai-platform`. The Model Catalog knows only the vendor's name, so both OpenCode
-readers record `anthropic`, `google` or `openai` for exactly these three. Calls
-recorded before the readers did so keep OpenCode's name. Reading such a call again
+OpenCode and Pi send the paid key's calls as `anthropic-platform`, `google-platform`
+or `openai-platform`. Their chats hold that name, and so do Thalamus's payer records
+of such calls. The Model Catalog knows only the vendor's name, so the OpenCode and
+Pi readers and the payer reader record `anthropic`, `google` or `openai` for exactly
+these three. Otherwise the calls would have no price and would not count toward a
+spending limit. The mirrored payer record keeps the name as it was written. Calls
+recorded before the readers did so keep the other name. Reading such a call again
 is an exact redelivery, not a contradiction, and a copy of it in a forked session is
 still recognised. Tests:
 `an_opencode_call_of_a_paid_account_is_recorded_under_the_vendor`,
 `an_opencode_2_call_of_a_paid_account_is_recorded_under_the_vendor`,
+`a_call_with_a_paid_key_is_recorded_under_the_vendors_name`,
+`a_rowless_call_with_a_paid_key_is_recorded_under_the_vendors_name`,
 `an_opencode_call_stored_under_a_paid_account_name_is_read_again_and_forked`,
 `an_opencode_2_call_stored_under_a_paid_account_name_is_read_again_and_forked`,
-`only_an_opencode_call_stored_under_a_paid_account_name_accepts_the_vendor`.
+`only_a_call_stored_under_a_paid_account_name_accepts_the_vendor`.
 
 ### The speed of Codex and Claude Code calls
 

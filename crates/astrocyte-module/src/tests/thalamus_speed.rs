@@ -51,8 +51,21 @@ fn thalamus_speed_vectors_match_upstream_checksums() {
 }
 
 fn native_transcript(home: &Path, name: &str) {
+    transcript_naming(home, name, None);
+}
+
+/// The transcript of a sample, with another provider name if one is given.
+fn transcript_naming(home: &Path, name: &str, provider: Option<&str>) {
     let mut entry: Value =
         serde_json::from_slice(&fs::read(vectors().join(name)).unwrap()).unwrap();
+    if let Some(provider) = provider {
+        let named = if name == ULTRAFAST {
+            "/entry/message/provider"
+        } else {
+            "/data/model/providerID"
+        };
+        *entry.pointer_mut(named).unwrap() = provider.into();
+    }
     if name == ULTRAFAST {
         let session = entry["session"].as_str().unwrap();
         let journal = json!({"journal":[
@@ -398,6 +411,53 @@ fn assert_replay(
         before,
         "identical {name} redelivery changed the ledger"
     );
+}
+
+/// OpenCode and Pi name a paid key `openai-platform`, in the chat and in the payer
+/// row. The catalog has prices only for `openai`, so without the vendor's name such
+/// a call would cost nothing and pass every spending limit.
+#[test]
+fn a_call_with_a_paid_key_is_recorded_under_the_vendors_name() {
+    for (name, mode) in [
+        (FAST, Some("fast")),
+        (ULTRAFAST, Some("ultrafast")),
+        (FAST, None),
+        (ULTRAFAST, None),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let state = test_state();
+        let payer = payer(&home);
+        let db = rusqlite::Connection::open(&payer.path).unwrap();
+        db.execute("UPDATE payer_record SET provider='openai-platform'", [])
+            .unwrap();
+        if mode.is_none() {
+            db.execute("UPDATE payer_record SET usage_json=NULL", [])
+                .unwrap();
+        }
+        drop(db);
+        transcript_naming(&home, name, Some("openai-platform"));
+        drain(&state, &payer, AT);
+        drain(&state, host(&home, name).as_ref(), AT);
+        assert_eq!(
+            query(
+                &state,
+                "SELECT provider,model,auth_selection FROM usage_event",
+                |row| Ok([row.get(0)?, row.get(1)?, row.get::<_, String>(2)?])
+            ),
+            [["openai", MODEL, "chatgpt:openai:speed-sample"]],
+            "{name}, {mode:?}"
+        );
+        assert_eq!(
+            query(&state, "SELECT mode FROM event_requested_mode", |row| {
+                row.get::<_, String>(0)
+            }),
+            mode.into_iter().collect::<Vec<_>>()
+        );
+        let before = snapshot(&state);
+        reread(&state, &home, name, AT + 1);
+        assert_eq!(snapshot(&state), before, "{name}, {mode:?}: read again");
+    }
 }
 
 #[test]

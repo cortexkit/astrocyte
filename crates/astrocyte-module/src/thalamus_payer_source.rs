@@ -12,6 +12,7 @@ use astrocyte_core::{
     attempt_usage::{decode_attempt_usage, decode_stopped_attempt_usage, StoppedAttemptUsage},
     fact::{event_id, ChargeBasis},
     ingest::{EventRecordRequest, StepDetail},
+    opencode_provider,
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 
@@ -690,7 +691,8 @@ fn record_row(
             terminal_status: record.outcome.clone(),
             attempt_ordinal: None,
             vendor_request_id: record.provider_request_id.clone(),
-            provider: Some(record.provider.clone()),
+            // The mirrored record keeps the name as Thalamus wrote it.
+            provider: Some(opencode_provider::vendor(record.provider.clone())),
             model: Some(usage.model),
             account_ref: record.account_ref.clone(),
             auth_selection: Some(record.auth_selection.clone()),
@@ -834,7 +836,7 @@ fn payer_rows(
             charge: row.get(1).map_err(sql)?,
             auth: row.get(2).map_err(sql)?,
             account: row.get(3).map_err(sql)?,
-            provider: row.get(5).map_err(sql)?,
+            provider: opencode_provider::vendor(row.get(5).map_err(sql)?),
             model: row.get(6).map_err(sql)?,
             admission_id: row.get(7).map_err(sql)?,
             usage,
@@ -1237,6 +1239,29 @@ mod tests {
             assert_eq!(conn.query_row("SELECT through_seq FROM thalamus_payer_cursor",[],|r|r.get::<_,i64>(0)).unwrap(),1);
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn a_rowless_call_with_a_paid_key_is_recorded_under_the_vendors_name() {
+        let (_home, source, store, state) = fixture();
+        insert(&store, "attempt-a");
+        store
+            .execute("UPDATE payer_record SET provider='anthropic-platform'", [])
+            .unwrap();
+        source
+            .drain_for_health(&state, 100_000, &AtomicBool::new(false))
+            .unwrap();
+        let names: (String, String) = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT e.provider,p.provider FROM usage_event e,thalamus_payer_record p",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(sql)
+            })
+            .unwrap();
+        assert_eq!(names, ("anthropic".into(), "anthropic-platform".into()));
     }
 
     const CLAUDE_CODE_SESSION: &str = "6f1c2a4e-0000-4000-8000-000000000001";
