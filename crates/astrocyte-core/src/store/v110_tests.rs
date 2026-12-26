@@ -30,7 +30,7 @@ fn budget_saved_hours_migration_110_starts_empty_and_follows_links_and_stamps() 
     store
         .with_conn(|conn| {
             assert_eq!(EVIDENCE.map(|table| table_rows(conn, table)), evidence);
-            for table in ["budget_hour_saved", "budget_hour_saved_for", "opencode_store_picture"] {
+            for table in ["budget_hour_saved", "budget_hour_saved_for", "opencode_store_picture", "media_entry_held"] {
                 assert!(table_rows(conn, table).is_empty(), "{table}");
             }
             let old_runs: i64 = conn.query_row(

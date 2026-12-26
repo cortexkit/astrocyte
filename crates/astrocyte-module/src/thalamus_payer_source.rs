@@ -23,6 +23,9 @@ use super::{
 };
 use crate::state::SharedState;
 
+#[path = "thalamus_payer_reread.rs"]
+mod reread;
+
 pub(crate) const SOURCE_KEY: &str = "thalamus-payer";
 const PAGE_LIMIT: i64 = 512;
 #[cfg(test)]
@@ -53,6 +56,7 @@ fn stamp(path: &Path) -> Result<Stamp, String> {
 pub(crate) struct ThalamusPayerSource {
     path: PathBuf,
     last_read: Mutex<Option<Stamp>>,
+    reread: Mutex<reread::Queue>,
 }
 
 impl ThalamusPayerSource {
@@ -60,6 +64,7 @@ impl ThalamusPayerSource {
         Self {
             path: home.join("cortexkit/thalamus-harness/payer/payer.db"),
             last_read: Mutex::default(),
+            reread: Mutex::default(),
         }
     }
 
@@ -213,6 +218,14 @@ impl HarnessSource for ThalamusPayerSource {
         at: i64,
         stop: &AtomicBool,
     ) -> Result<Option<String>, SourceDrainError> {
+        let mut pending = self
+            .reread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(error) = reread::page(state, &mut pending, at) {
+            tracing::warn!(source = SOURCE_KEY, %error, "reading set-aside records again failed");
+        }
+        drop(pending);
         self.drain(state, at, stop, DrainMode::Full)?;
         Ok(None)
     }
@@ -278,6 +291,33 @@ struct Record {
 struct RunLink {
     turn_id: String,
     run_id: Option<String>,
+}
+
+impl Record {
+    /// Without the run link: the columns up to `admission_id`, in the order of the
+    /// payer store and of the mirror.
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            seq: row.get(0)?,
+            attempt_id: row.get(1)?,
+            harness: row.get(2)?,
+            session: row.get(3)?,
+            request_kind: row.get(4)?,
+            step_ref: row.get(5)?,
+            recorded_at: row.get(6)?,
+            provider: row.get(7)?,
+            model: row.get(8)?,
+            charge_basis: row.get(9)?,
+            auth_selection: row.get(10)?,
+            account_ref: row.get(11)?,
+            outcome: row.get(12)?,
+            provider_request_id: row.get(13)?,
+            provider_response_id: row.get(14)?,
+            usage_json: row.get(15)?,
+            admission_id: row.get(16)?,
+            run_link: None,
+        })
+    }
 }
 
 struct Cursor {
@@ -401,29 +441,7 @@ fn read_page(
         if read == PAGE_LIMIT {
             through = seq;
         }
-        let decoded = (|| {
-            Ok::<_, rusqlite::Error>(Record {
-                seq,
-                attempt_id: row.get(1)?,
-                harness: row.get(2)?,
-                session: row.get(3)?,
-                request_kind: row.get(4)?,
-                step_ref: row.get(5)?,
-                recorded_at: row.get(6)?,
-                provider: row.get(7)?,
-                model: row.get(8)?,
-                charge_basis: row.get(9)?,
-                auth_selection: row.get(10)?,
-                account_ref: row.get(11)?,
-                outcome: row.get(12)?,
-                provider_request_id: row.get(13)?,
-                provider_response_id: row.get(14)?,
-                usage_json: row.get(15)?,
-                admission_id: row.get(16)?,
-                run_link: None,
-            })
-        })();
-        match decoded {
+        match Record::from_row(row) {
             Ok(mut record) => {
                 match read_run_link(row) {
                     Ok(link) => record.run_link = link,
@@ -533,40 +551,32 @@ fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> 
         return Ok(());
     };
 
+    let mut calls = call_references(
+        &record.attempt_id,
+        (&harness, &session),
+        &kind,
+        step.as_deref(),
+        usage.as_deref(),
+        &model,
+    );
+    if let Some((claude_part::PRODUCER, None, step)) = calls.first() {
+        // Calls inside the response that were recorded before this link.
+        let parts = recorded_parts(tx, step)?;
+        calls.extend(
+            parts
+                .into_iter()
+                .map(|part| (claude_part::PRODUCER, None, part)),
+        );
+    }
     let mut identities = tx
         .prepare_cached("INSERT INTO thalamus_payer_call_identity VALUES (?1,?2)")
         .map_err(sql)?;
-    let mut add_identity = |producer: &str, lineage: Option<&str>, reference: &str| {
-        let event = event_id(producer, lineage, reference)
+    for (producer, lineage, reference) in calls {
+        let event = event_id(producer, lineage, &reference)
             .map_err(|error| format!("derive linked payer call identity: {error:?}"))?;
         identities
             .execute(params![record.attempt_id, event])
             .map_err(sql)?;
-        Ok::<_, String>(())
-    };
-    if supported_harness(&harness) {
-        let rowless = rowless_kind(&harness, &kind);
-        if kind == "main" && !rowless && main_usage(usage.as_deref()).is_ok() {
-            if let Some(step) = &step {
-                // Pi and Claude can store the owner's session on the event,
-                // so the stable producer step identifies the transcript call.
-                add_identity(&harness, None, step)?;
-                if harness == claude_part::PRODUCER {
-                    // Calls inside the response that were recorded before this link.
-                    for part in recorded_parts(tx, step)? {
-                        add_identity(&harness, None, &part)?;
-                    }
-                }
-            }
-        } else if rowless && step.is_none() && !record.attempt_id.is_empty() {
-            if let Some(decoded) = usage.and_then(|usage| decode_attempt_usage(&usage, &model).ok())
-            {
-                for index in 0..decoded.models.len() {
-                    let reference = rowless_ref(&record.attempt_id, decoded.by_model, index);
-                    add_identity("thalamus-harness", Some(&session), &reference)?;
-                }
-            }
-        }
     }
     tx.execute(
         "INSERT INTO thalamus_payer_run_link(attempt_id,turn_id,run_id) VALUES (?1,?2,?3)",
@@ -580,6 +590,43 @@ fn record_run_link(tx: &Transaction<'_>, record: &Record) -> Result<(), String> 
     )
     .map_err(sql)?;
     Ok(())
+}
+
+/// Producer, lineage and reference of the calls that a payer row stands for: the
+/// transcript's call for a `main` row with a step, or the row's own calls. Empty for
+/// a row that can't be read.
+fn call_references<'a>(
+    attempt: &str,
+    (harness, session): (&'a str, &'a str),
+    kind: &str,
+    step: Option<&str>,
+    usage: Option<&str>,
+    model: &str,
+) -> Vec<(&'a str, Option<&'a str>, String)> {
+    if !supported_harness(harness) {
+        return Vec::new();
+    }
+    let rowless = rowless_kind(harness, kind);
+    if kind == "main" && !rowless && main_usage(usage).is_ok() {
+        // Pi and Claude can store the owner's session on the event, so the stable
+        // producer step identifies the transcript call.
+        return step
+            .map(|step| (harness, None, step.to_owned()))
+            .into_iter()
+            .collect();
+    }
+    if !rowless || step.is_some() || attempt.is_empty() {
+        return Vec::new();
+    }
+    let decoded = usage.and_then(|usage| decode_attempt_usage(usage, model).ok());
+    decoded.map_or_else(Vec::new, |decoded| {
+        (0..decoded.models.len())
+            .map(|index| {
+                let reference = rowless_ref(attempt, decoded.by_model, index);
+                ("thalamus-harness", Some(session), reference)
+            })
+            .collect()
+    })
 }
 
 /// The recorded calls whose reference begins with a response's reference and a

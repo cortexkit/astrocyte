@@ -2653,8 +2653,8 @@ HELLO always declares Colliculus as a peer and `astrocyte-colliculus-usage-read`
 as a conditional self-signal. A reload changes whether astrocyte ingests
 Colliculus usage, not what the connection declares.
 The signal declares that the refresher polls `usage.read` to observe the feed
-on each full tick. `usage.ack` follows each committed page. For feeds with an
-ID, pending acknowledgments survive restart. Before retrying one, Astrocyte
+on each full tick. `usage.ack` follows each committed page, up to just before an
+entry that couldn't be read. For feeds with an ID, pending acknowledgments survive restart. Before retrying one, Astrocyte
 reads again and checks that the feed ID matches and its head is at or beyond
 the committed sequence.
 

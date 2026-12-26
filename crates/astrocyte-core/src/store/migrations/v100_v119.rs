@@ -532,4 +532,13 @@ END;
 UPDATE rate_model SET catalog_version=NULL
     WHERE provider='deepseek'
        OR provider IN (SELECT provider FROM rate_era WHERE fact_key GLOB 'rate.*.window.*');
+
+-- Media entries that this version could not read, by their place in the current
+-- feed. The acknowledgement stops before the oldest one, because Voice and Media
+-- never serves an acknowledged entry again. `seq` has 20 digits, so that the text
+-- sorts like the unsigned number.
+CREATE TABLE media_entry_held (
+    seq TEXT PRIMARY KEY CHECK(length(seq)=20),
+    held_since_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
 "#;

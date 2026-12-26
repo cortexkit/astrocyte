@@ -1526,6 +1526,21 @@ renumbered records. Valid records on the same page are still recorded; the
 evidence and cursor commit together before the page is acknowledged.
 Invalid page structure instead fails the page without advancing or acknowledging it.
 
+Voice and Media serves a read from the later of the requested position and the
+acknowledged one, so an acknowledged entry never comes again. It never deletes an
+unacknowledged entry while a Spending Tracker is installed. The reader therefore
+goes on past an entry of an identified feed that it can't read, but acknowledges
+only up to just before the oldest such entry (`media_entry_held`). Each start reads
+the held entries once more, from the oldest one to the committed position, and
+moves neither position. An entry that can be read now is recorded and released. When
+none is held any more, or after 30 days, the acknowledgement catches up in one step.
+A feed that starts again clears what is held. An entry that Voice and Media calls
+`oversize` has no content and is never held. The set-aside rows stay as evidence.
+Entries that a version before 0.1.1 set aside were acknowledged and can't be read
+again. Tests: `an_unreadable_media_entry_is_read_again_by_the_next_start`,
+`a_media_entry_that_stays_unreadable_holds_the_acknowledgement_for_thirty_days`,
+`media_feed_identity_retains_one_evidence_row_per_redelivered_record`.
+
 The contract admits a quantity only when it has at most nine fractional digits and
 its coefficient (the digits without the point) fits a signed 64-bit integer, which
 is exactly what the store can hold. So every published refused vector, including
@@ -1581,6 +1596,13 @@ zero usage. A fallback array becomes one call per model entry, in stored order,
 with references `<attempt_id>#1`, `<attempt_id>#2` and so on. Each is priced using
 its own model. An unreadable row is mirrored where its columns decode and set
 aside with its location and reason; the next row still reads.
+
+After each start, full reads try the set-aside rows of the mirror once more, 1,000 at
+a time, so a row in a form that an earlier version didn't know becomes a call as
+soon as this one can read it, also if THALAMUS has deleted it since. A row whose
+columns didn't decode isn't in the mirror and stays lost. The set-aside rows stay as
+evidence, and calls that were recorded meanwhile are not changed. Test:
+`a_payer_row_that_was_set_aside_is_recorded_once_after_an_update`.
 
 A completed transcript call in a mirrored payer session joins by harness and
 its existing producer reference: Claude Code's `requestId` (or its message id

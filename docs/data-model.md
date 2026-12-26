@@ -84,6 +84,7 @@ of one.
 | `desired_config` | The row records the committed desired-configuration generation. | one row |
 | `source_runtime` | Each row records a producer's cursor, lineage, last successful drain and whether anything is left to read. A full tick writes the rows of the sources that had nothing new in one transaction; `thalamus-payer` writes its own at once, because the transcripts read after it depend on it. OpenCode stores the device and inode (volume serial and file index on Windows) in `file_identity` on full-pass commits. | upsert |
 | `media_feed_cursor` | The row records colliculus's committed unsigned feed sequence, last seen feed id, skipped-local count and `pending_ack` flag for an identified feed. | upsert with each page or feed reset; clear the flag after acknowledgment |
+| `media_entry_held` | Position in the current media feed of each entry that could not be read, as 20 digits, and since when. The acknowledgement stops before the oldest one for at most 30 days (migration 110). | insert with the page; delete when a later start reads the entry, when the acknowledgement passes it, or when the feed starts again |
 | `thalamus_payer_cursor` | The row records the payer store incarnation, committed sequence and the separate progress of the run-link backfill. | upsert with each mirror page |
 | `thalamus_payer_session` | Each row preserves the declared owner of a THALAMUS session. | insert once per harness and session |
 | `thalamus_payer_record` | Each row preserves one payer attempt, including its original usage JSON, after THALAMUS deletes its copy. | insert only |
@@ -1630,7 +1631,8 @@ not evidence of calls or charges. They do not change recorded spend.
 Migration 110 adds the empty tables `budget_hour_saved` and `budget_hour_saved_for`
 and the triggers that delete a saved hour when a link or an owner stamp of its calls
 changes. See [spend-limit totals](#spend-limit-totals). It adds the empty table
-`opencode_store_picture`, so the first start after it still reads each OpenCode store. It
+`opencode_store_picture`, so the first start after it still reads each OpenCode store,
+and the empty table `media_entry_held`. It
 also drops `summary_run_cell`, which nothing has read since version 0.1.0. It changes
 no recorded call, quantity or charge. The first start after it still reads every
 paid call. Test:

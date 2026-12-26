@@ -1,5 +1,6 @@
 //! Acknowledged media usage, drained only on full refresher ticks.
 
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +27,9 @@ use crate::refresher::{
     SetAsideRecord, SourceDrainError,
 };
 use crate::state::SharedState;
+
+#[path = "colliculus_source/held.rs"]
+mod held;
 
 pub(crate) const SOURCE_KEY: &str = "colliculus";
 const BUDGET: Duration = Duration::from_secs(10);
@@ -204,6 +208,76 @@ fn check_page_structure(page: &ReadPage) -> Result<(), FeedError> {
     Ok(())
 }
 
+/// What became of one entry of the feed.
+enum Entry {
+    Recorded(RecordDisposition),
+    /// Work done on this computer, which costs nothing.
+    Local,
+    Unreadable {
+        record: SetAsideRecord,
+        /// Whether a later version can read it. An entry that Voice and Media
+        /// found too large to serve has no content.
+        may_improve: bool,
+    },
+}
+
+fn record_entry(
+    state: &SharedState,
+    tx: &rusqlite::Transaction<'_>,
+    entry: ReadEntry,
+    identified_feed: bool,
+    now: i64,
+) -> Result<Entry, String> {
+    let locator = entry.evidence_locator(identified_feed)?;
+    let unreadable = |reason: String, may_improve: bool| Entry::Unreadable {
+        record: SetAsideRecord {
+            locator,
+            reason,
+            spending_missing: true,
+        },
+        may_improve,
+    };
+    let entry = match entry.decode() {
+        Ok(entry) => entry,
+        Err(error) => {
+            return Ok(unreadable(
+                format!("undecodable media entry: {error}"),
+                true,
+            ))
+        }
+    };
+    if let Err(error) = usage::check_usage_entry(&entry) {
+        return Ok(unreadable(format!("invalid media entry: {error}"), true));
+    }
+    let Some(record) = &entry.record else {
+        // A checked entry has either a record or its raw bytes.
+        let oversize = (entry.raw.as_ref()).is_some_and(|raw| raw.reason == "oversize");
+        return Ok(unreadable(raw_entry_reason(&entry.raw)?, !oversize));
+    };
+    let (event, media) = match astrocyte_core::media::map_record(record) {
+        Ok(Some(mapped)) => mapped,
+        Ok(None) => return Ok(Entry::Local),
+        Err(reason) => {
+            let reason = format!("record {}: {reason}", record.record_id);
+            return Ok(unreadable(reason, true));
+        }
+    };
+    let outcome = state
+        .record_call_in_tx(
+            tx,
+            &event,
+            now,
+            DeliveryPath::Read,
+            Some(&media),
+            astrocyte_core::media::charge_basis_sign_in_method(record),
+        )
+        .map_err(|error| format!("record media event: {error:?}"))?;
+    state
+        .link_budget_event(tx, &outcome, event.budget_request_id.as_deref(), now)
+        .map_err(|error| format!("link media budget event: {error}"))?;
+    Ok(Entry::Recorded(outcome.disposition))
+}
+
 struct Route {
     consumer: SubcConsumer,
     handle: RouteHandle,
@@ -336,6 +410,11 @@ pub(crate) struct ColliculusSource {
     fixture_connection: Option<PathBuf>,
     transient_logged: AtomicBool,
     legacy_ack: Mutex<Option<u64>>,
+    /// The last position acknowledged since the start, so that a held entry
+    /// doesn't send the same acknowledgement with every page.
+    acknowledged: Mutex<Option<u64>>,
+    /// Up to where the entries held at the start were read again; `None` once done.
+    reread_from: Mutex<Option<u64>>,
     absent: Mutex<AbsentBackoff>,
 }
 
@@ -346,6 +425,8 @@ impl ColliculusSource {
             fixture_connection: None,
             transient_logged: AtomicBool::new(false),
             legacy_ack: Mutex::new(None),
+            acknowledged: Mutex::new(None),
+            reread_from: Mutex::new(Some(0)),
             absent: Mutex::new(AbsentBackoff::default()),
         }
     }
@@ -367,34 +448,182 @@ impl ColliculusSource {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Acknowledge what was committed up to `through_seq`, or up to the oldest entry
+    /// that is held. Returns whether nothing is left to acknowledge.
     async fn acknowledge(
         &self,
         state: &SharedState,
         route: &mut Route,
         through_seq: u64,
         feed_id: Option<&str>,
+        now: i64,
         stop: &AtomicBool,
-    ) -> Result<(), FeedError> {
+    ) -> Result<bool, FeedError> {
         if feed_id.is_none() {
             *self.legacy_ack() = Some(through_seq);
         }
         if stop.load(Ordering::Relaxed) {
             return Err(FeedError::Stopped);
         }
+        let target = state.with_conn(|conn| held::acknowledge_through(conn, through_seq, now))?;
+        if target < through_seq {
+            if target > 0 && self.acknowledged().replace(target) != Some(target) {
+                route
+                    .ack(target)
+                    .await
+                    .inspect_err(|_| *self.acknowledged() = None)?;
+            }
+            return Ok(false);
+        }
         route.ack(through_seq).await?;
         if let Some(feed_id) = feed_id {
             state.ordered_write(|tx| {
+                // Only entries that are too old can be left here.
+                let expired = held::release_through(tx, through_seq)?;
                 let changed = tx.execute(
                     "UPDATE media_feed_cursor SET pending_ack=NULL
                      WHERE source_key=?1 AND through_seq=?2 AND feed_id=?3 AND pending_ack IS NOT NULL",
                     params![SOURCE_KEY, through_seq.to_string(), feed_id],
                 ).map_err(|error| error.to_string())?;
-                Ok(((), changed != 0))
+                Ok(((), changed != 0 || expired))
             })?;
         } else {
             *self.legacy_ack() = None;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn acknowledged(&self) -> MutexGuard<'_, Option<u64>> {
+        self.acknowledged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reread_from(&self) -> MutexGuard<'_, Option<u64>> {
+        self.reread_from
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The rest of a drain that has reached the end of the feed. Returns whether it
+    /// has to go on in the next one.
+    async fn reread_and_catch_up(
+        &self,
+        state: &SharedState,
+        route: &mut Route,
+        cursor: u64,
+        feed_id: &str,
+        now: i64,
+        stop: &AtomicBool,
+    ) -> Result<bool, FeedError> {
+        if self.reread_from().is_none() {
+            return Ok(false);
+        }
+        let more = match self
+            .reread_held(state, route, cursor, feed_id, now, stop)
+            .await
+        {
+            Ok(more) => more,
+            Err(FeedError::Stopped) => return Err(FeedError::Stopped),
+            // The feed itself was read. A route that is away is tried again.
+            Err(FeedError::Absent | FeedError::Transient(_)) => return Ok(false),
+            Err(FeedError::Failed(error)) => {
+                *self.reread_from() = None;
+                tracing::warn!(source = SOURCE_KEY, %error, "reading set-aside records again failed");
+                return Ok(false);
+            }
+        };
+        if !more {
+            self.acknowledge(state, route, cursor, Some(feed_id), now, stop)
+                .await?;
+        }
+        Ok(more)
+    }
+
+    /// Read the entries again that were held when this program started. Each start
+    /// tries them once, and an entry that can be read now is recorded and released.
+    /// Moves neither the committed position nor the acknowledgement. Returns whether
+    /// more pages are left.
+    async fn reread_held(
+        &self,
+        state: &SharedState,
+        route: &mut Route,
+        cursor: u64,
+        feed_id: &str,
+        now: i64,
+        stop: &AtomicBool,
+    ) -> Result<bool, FeedError> {
+        for _ in 0..PAGES_PER_DRAIN {
+            let Some(from) = *self.reread_from() else {
+                return Ok(false);
+            };
+            let next = state.with_conn(|conn| held::next_after(conn, from, now))?;
+            let Some(first) = next.filter(|seq| *seq <= cursor) else {
+                *self.reread_from() = None;
+                return Ok(false);
+            };
+            if stop.load(Ordering::Relaxed) {
+                return Err(FeedError::Stopped);
+            }
+            let page: ReadPage = route
+                .request(
+                    "usage.read",
+                    json!(UsageReadRequest::new(LIMIT).with_after_seq(first - 1)),
+                )
+                .await?;
+            check_page_structure(&page)?;
+            let same = |feed: &UsageFeed| feed.id == feed_id && feed.head_seq >= cursor;
+            if !page.feed.as_ref().is_some_and(same) {
+                // The next ordinary read sees the replaced feed and starts over.
+                return Ok(false);
+            }
+            let last = page.last_seq.map_or(cursor, |last| last.min(cursor));
+            let mut stopped = false;
+            let committed = state.ordered_tail_write(|tx| {
+                let mut entries: BTreeMap<u64, ReadEntry> = page
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.seq, entry))
+                    .collect();
+                let (mut recorded, mut local) = (0_usize, 0_i64);
+                for seq in held::between(tx, first, last)? {
+                    if stop.load(Ordering::Relaxed) {
+                        stopped = true;
+                        return Err("media ingest stopped".into());
+                    }
+                    // An entry that isn't in the page is gone from the feed.
+                    if let Some(entry) = entries.remove(&seq) {
+                        match record_entry(state, tx, entry, true, now)? {
+                            Entry::Recorded(disposition) => {
+                                recorded += usize::from(disposition == RecordDisposition::Recorded);
+                            }
+                            Entry::Local => local += 1,
+                            Entry::Unreadable { record, .. } => {
+                                let record = std::slice::from_ref(&record);
+                                harness_drain::record_set_aside_in_tx(tx, SOURCE_KEY, record, now)?;
+                                continue;
+                            }
+                        }
+                    }
+                    held::release(tx, seq)?;
+                }
+                write_cursor(tx, cursor, Some(feed_id), local, true)?;
+                Ok((recorded, true))
+            });
+            let recorded = match committed {
+                Err(_) if stopped => return Err(FeedError::Stopped),
+                other => other?,
+            };
+            if recorded != 0 {
+                tracing::info!(
+                    source = SOURCE_KEY,
+                    calls = recorded,
+                    "recorded calls that were set aside before"
+                );
+            }
+            *self.reread_from() = Some(last);
+        }
+        Ok(true)
     }
 
     async fn drain(
@@ -415,6 +644,13 @@ impl ColliculusSource {
         let mut route = self.open(state, stop).await?;
         if stop.load(Ordering::Relaxed) {
             return Err(FeedError::Stopped);
+        }
+        let nothing_held = state
+            .with_conn(|conn| held::next_after(conn, 0, now))?
+            .is_none();
+        if nothing_held {
+            // What this program sets aside itself, it can't read any better.
+            *self.reread_from() = None;
         }
         let mut unhealthy = false;
         let mut more = true;
@@ -441,7 +677,10 @@ impl ColliculusSource {
                 // The probe used the old cursor, so its entries may start after
                 // unseen records in the replacement feed. Discard it and go to zero.
                 *self.legacy_ack() = None;
+                *self.acknowledged() = None;
                 state.ordered_write(|tx| {
+                    // The entries that were held are gone, or come again as new ones.
+                    held::release_through(tx, u64::MAX)?;
                     write_cursor(tx, 0, Some(&feed.id), 0, false)?;
                     Ok(((), true))
                 })?;
@@ -456,11 +695,11 @@ impl ColliculusSource {
             // feed. Retry a committed ack only after a read confirms its identity.
             let legacy_ack = self.legacy_ack().take();
             if pending_ack && page_feed_id.is_some() && page_feed_id == feed_id {
-                self.acknowledge(state, &mut route, cursor, page_feed_id.as_deref(), stop)
+                pending_ack = !self
+                    .acknowledge(state, &mut route, cursor, feed_id.as_deref(), now, stop)
                     .await?;
-                pending_ack = false;
             } else if page_feed_id.is_none() && legacy_ack == Some(cursor) {
-                self.acknowledge(state, &mut route, cursor, None, stop)
+                self.acknowledge(state, &mut route, cursor, None, now, stop)
                     .await?;
             }
             let observed_cursor = page.last_seq.is_some_and(|last| last >= cursor);
@@ -487,69 +726,28 @@ impl ColliculusSource {
                         stopped = true;
                         return Err("media ingest stopped".into());
                     }
-                    let locator = entry.evidence_locator(page_feed_id.is_some())?;
-                    let entry = match entry.decode() {
-                        Ok(entry) => entry,
-                        Err(error) => {
-                            evidence.push(SetAsideRecord {
-                                locator,
-                                reason: format!("undecodable media entry: {error}"),
-                                spending_missing: true,
-                            });
+                    let seq = entry.seq;
+                    match record_entry(state, tx, entry, page_feed_id.is_some(), now)? {
+                        Entry::Recorded(disposition) => {
+                            newly_recorded +=
+                                usize::from(disposition == RecordDisposition::Recorded);
+                            quarantined |= disposition == RecordDisposition::QuarantinedRedelivery;
+                        }
+                        Entry::Local => local += i64::from(seq > cursor),
+                        Entry::Unreadable {
+                            record,
+                            may_improve,
+                        } => {
+                            evidence.push(record);
+                            // Without a feed ID the number may name another entry later.
+                            if may_improve && page_feed_id.is_some() {
+                                held::hold(tx, seq, now)?;
+                            }
                             continue;
                         }
-                    };
-                    if let Err(error) = usage::check_usage_entry(&entry) {
-                        evidence.push(SetAsideRecord {
-                            locator,
-                            reason: format!("invalid media entry: {error}"),
-                            spending_missing: true,
-                        });
-                        continue;
                     }
-                    if let Some(record) = &entry.record {
-                        match astrocyte_core::media::map_record(record) {
-                            Ok(Some((event, media))) => {
-                                let outcome = state
-                                    .record_call_in_tx(
-                                        tx,
-                                        &event,
-                                        now,
-                                        DeliveryPath::Read,
-                                        Some(&media),
-                                        astrocyte_core::media::charge_basis_sign_in_method(record),
-                                    )
-                                    .map_err(|error| format!("record media event: {error:?}"))?;
-                                state
-                                    .link_budget_event(
-                                        tx,
-                                        &outcome,
-                                        event.budget_request_id.as_deref(),
-                                        now,
-                                    )
-                                    .map_err(|error| format!("link media budget event: {error}"))?;
-                                newly_recorded +=
-                                    usize::from(outcome.disposition == RecordDisposition::Recorded);
-                                quarantined |=
-                                    outcome.disposition == RecordDisposition::QuarantinedRedelivery;
-                            }
-                            Ok(None) => {
-                                if entry.seq > cursor {
-                                    local += 1;
-                                }
-                            }
-                            Err(reason) => evidence.push(SetAsideRecord {
-                                locator,
-                                reason: format!("record {}: {reason}", record.record_id),
-                                spending_missing: true,
-                            }),
-                        }
-                    } else if let Some(raw) = &entry.raw {
-                        evidence.push(SetAsideRecord {
-                            locator,
-                            reason: raw_entry_reason(raw)?,
-                            spending_missing: true,
-                        });
+                    if seq <= cursor {
+                        held::release(tx, seq)?;
                     }
                 }
                 if stop.load(Ordering::Relaxed) {
@@ -586,15 +784,28 @@ impl ColliculusSource {
             }
             if !has_entries {
                 more = false;
+                if let Some(id) = page_feed_id.as_deref() {
+                    more = self
+                        .reread_and_catch_up(state, &mut route, cursor, id, now, stop)
+                        .await?;
+                }
                 break;
             }
             // The write returns only after SQLite commits events, evidence,
             // coverage and the cursor. No acknowledgement can precede that act.
             if should_ack {
-                self.acknowledge(state, &mut route, cursor, page_feed_id.as_deref(), stop)
+                let caught_up = self
+                    .acknowledge(
+                        state,
+                        &mut route,
+                        cursor,
+                        page_feed_id.as_deref(),
+                        now,
+                        stop,
+                    )
                     .await?;
                 if page_feed_id.is_some() {
-                    pending_ack = false;
+                    pending_ack = !caught_up;
                 }
             }
             // Yield between pages, leaving the committed cursor and pending

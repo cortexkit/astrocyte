@@ -4,6 +4,8 @@ struct FeedFixture {
     id: Option<&'static str>,
     entries: Vec<Value>,
     fail_ack_once: bool,
+    /// Like Voice and Media, the fixture never serves an acknowledged entry again.
+    acked: u64,
 }
 
 impl FeedFixture {
@@ -12,6 +14,7 @@ impl FeedFixture {
             id,
             entries,
             fail_ack_once: false,
+            acked: 0,
         }
     }
 
@@ -26,6 +29,7 @@ impl FeedFixture {
             match request["method"].as_str().unwrap() {
                 "usage.read" => {
                     let after = request["params"]["after_seq"].as_u64().unwrap();
+                    let after = after.max(producer.acked);
                     let mut answer = page(
                         producer
                             .entries
@@ -47,7 +51,9 @@ impl FeedFixture {
                     if std::mem::take(&mut producer.fail_ack_once) {
                         return (FrameType::Error, json!({"code":"temporary_vendor_error"}));
                     }
-                    result(json!({"acked_through_seq":request["params"]["through_seq"]}))
+                    let through = request["params"]["through_seq"].as_u64().unwrap();
+                    producer.acked = producer.acked.max(through);
+                    result(json!({"acked_through_seq":producer.acked}))
                 }
                 other => panic!("unexpected method {other}"),
             }
@@ -206,18 +212,133 @@ fn media_feed_identity_retains_one_evidence_row_per_redelivered_record() {
     assert_eq!(count(&state, "usage_event"), 1);
     assert_eq!(count(&state, "rejected_delivery"), 0);
     assert_eq!(count(&state, "set_aside_record"), 3);
+    // Only the entries of the current feed hold the acknowledgement back.
+    assert_eq!(count(&state, "media_entry_held"), 3);
     assert_feed_calls(
         &peer,
         &[
             ("usage.read", 0),
-            ("usage.ack", 3),
+            ("usage.ack", 1),
             ("usage.read", 3),
             ("usage.read", 3),
             ("usage.read", 0),
+            ("usage.read", 4),
+            ("usage.read", 4),
+            ("usage.read", 0),
+            ("usage.read", 4),
+        ],
+    );
+}
+
+/// The next version can read the entry. Here the entry changes instead.
+#[test]
+fn an_unreadable_media_entry_is_read_again_by_the_next_start() {
+    let state = test_state();
+    let mut entries = named_entries(&["one", "two", "three"]);
+    entries[1] = rejected_entry(2, "two");
+    let (peer, feed) = FeedFixture::new(Some("feed"), entries).serve();
+    let source = peer.source();
+    tick(&state, &source);
+    assert_feed_cursor(&state, 3, Some("feed"));
+
+    // New entries go on as before, and nothing that is held comes with them.
+    feed.lock().unwrap().entries.push(named_entry(4, "four"));
+    feed.lock().unwrap().entries[1] = named_entry(2, "two");
+    tick(&state, &source);
+    tick(&state, &source);
+    assert_eq!(count(&state, "usage_event"), 3);
+    assert_feed_calls(
+        &peer,
+        &[
+            ("usage.read", 0),
+            ("usage.ack", 1),
+            ("usage.read", 3),
+            ("usage.read", 3),
+            ("usage.read", 4),
+            ("usage.read", 4),
+        ],
+    );
+
+    peer.requests.lock().unwrap().clear();
+    let restarted = peer.source();
+    tick(&state, &restarted);
+    tick(&state, &restarted);
+    assert_eq!(count(&state, "usage_event WHERE producer_ref='two'"), 1);
+    assert_eq!(count(&state, "usage_event"), 4);
+    assert_eq!(count(&state, "rejected_delivery"), 0);
+    assert_eq!(count(&state, "set_aside_record"), 1, "the evidence stays");
+    assert_eq!(count(&state, "media_entry_held"), 0);
+    assert_feed_cursor(&state, 4, Some("feed"));
+    // An old record doesn't count as what the last hour brought.
+    assert_eq!(state.set_aside_watch().counted(SOURCE_KEY), (1, 3));
+    assert_feed_calls(
+        &peer,
+        &[
+            ("usage.read", 4),
+            ("usage.ack", 1),
+            ("usage.read", 1),
             ("usage.ack", 4),
             ("usage.read", 4),
-            ("usage.read", 4),
+        ],
+    );
+}
+
+#[test]
+fn a_media_entry_that_stays_unreadable_holds_the_acknowledgement_for_thirty_days() {
+    let state = test_state();
+    let mut entries = named_entries(&["one", "two", "three", "four"]);
+    entries[1] = rejected_entry(2, "two");
+    entries[3] = rejected_entry(4, "four");
+    let (peer, feed) = FeedFixture::new(Some("feed"), entries).serve();
+    tick(&state, &peer.source());
+    let restarted = peer.source();
+    tick(&state, &restarted);
+    tick(&state, &restarted);
+    assert_eq!(count(&state, "usage_event"), 2);
+    assert_eq!(count(&state, "media_entry_held"), 2);
+    assert_feed_calls(
+        &peer,
+        &[
             ("usage.read", 0),
+            ("usage.ack", 1),
+            ("usage.read", 4),
+            // Once more for this start, and not with every read.
+            ("usage.read", 4),
+            ("usage.ack", 1),
+            ("usage.read", 1),
+            ("usage.read", 4),
+        ],
+    );
+
+    let age = |seq: u64, age: i64| {
+        let since = crate::state::now_ms() - age;
+        state
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE media_entry_held SET held_since_ms=?1 WHERE seq=?2",
+                    params![since, format!("{seq:020}")],
+                )
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+    };
+    const DAY: i64 = 86_400_000;
+    peer.requests.lock().unwrap().clear();
+    age(2, 30 * DAY);
+    age(4, 29 * DAY);
+    tick(&state, &restarted);
+    // Also if the clock ran far ahead when the entry was set aside.
+    age(4, -31 * DAY);
+    tick(&state, &restarted);
+    tick(&state, &restarted);
+    assert_eq!(count(&state, "media_entry_held"), 0);
+    assert_eq!(feed.lock().unwrap().acked, 4);
+    assert_feed_calls(
+        &peer,
+        &[
+            ("usage.read", 4),
+            ("usage.ack", 3),
+            ("usage.read", 4),
             ("usage.ack", 4),
             ("usage.read", 4),
         ],
@@ -266,7 +387,7 @@ fn media_feed_identity_commits_id_with_cursor_or_neither() {
         &[
             ("usage.read", 0),
             ("usage.read", 0),
-            ("usage.ack", 2),
+            ("usage.ack", 1),
             ("usage.read", 2),
         ],
     );
