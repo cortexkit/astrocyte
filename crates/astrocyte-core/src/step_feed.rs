@@ -128,6 +128,15 @@ pub enum RunnerAppend {
     OutsideWindow,
 }
 
+/// Selects CortexKit steps or steps recorded outside CortexKit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepOrigin {
+    #[default]
+    Cortexkit,
+    Unmanaged,
+}
+
 /// `usage.steps.read` params.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +149,8 @@ pub struct FeedReadRequest {
     pub harness: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
+    #[serde(default)]
+    pub origin: StepOrigin,
 }
 
 /// Selects feed rows by their exact `harness` and `session` values.
@@ -168,6 +179,8 @@ impl FeedFilter {
 // on `committed_at_ms`, with which it would sort a whole day for one page.
 // Select the bounded page before joining any evidence. The outer ordering can
 // then sort at most one page and its lookahead, never the retained feed.
+// Test for a newer row regardless of its origin: a hidden file row still
+// supersedes the older runner row for the same step.
 macro_rules! read_sql {
     ($filter:literal) => {
         concat!(
@@ -175,7 +188,8 @@ macro_rules! read_sql {
                 SELECT f.feed_cursor,f.row_json,f.harness,f.step_ref FROM step_feed f
                 WHERE f.feed_cursor>?1 AND f.feed_cursor<=?2 AND +f.committed_at_ms>=?4 ",
             $filter,
-            " AND NOT EXISTS (SELECT 1 FROM step_feed n WHERE n.harness=f.harness
+            " AND EXISTS (SELECT 1 FROM unmanaged_feed_step u WHERE u.feed_cursor=f.feed_cursor)=?6
+              AND NOT EXISTS (SELECT 1 FROM step_feed n WHERE n.harness=f.harness
                     AND n.step_ref=f.step_ref AND n.feed_cursor>f.feed_cursor AND n.feed_cursor<=?2)
                 ORDER BY f.feed_cursor LIMIT ?3
             )
@@ -193,7 +207,7 @@ macro_rules! read_sql {
 }
 
 const READ_SQL: &str = read_sql!("");
-const FILTERED_READ_SQL: &str = read_sql!("AND f.harness=?6 AND f.session=?7");
+const FILTERED_READ_SQL: &str = read_sql!("AND f.harness=?7 AND f.session=?8");
 
 /// One `usage.steps.read` reply.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1073,8 +1087,8 @@ fn expired_through(conn: &Connection, window_start: i64) -> rusqlite::Result<i64
 }
 
 /// One `usage.steps.read` page, read in one snapshot. Superseded rows (an
-/// identity with a newer row) are left out; the newer row is in this page or
-/// a later one. Rows that expired before `now_ms` are not served.
+/// identity with a newer row) are left out, even when the newer row is hidden
+/// by the origin filter. Rows that expired before `now_ms` are not served.
 pub fn read(
     conn: &Connection,
     now_ms: i64,
@@ -1120,6 +1134,7 @@ pub fn read(
     }
     let fetch = i64::from(limit) + 1;
     let evidence_start = now_ms.saturating_sub(evidence::EVIDENCE_WINDOW_MS);
+    let unmanaged = request.origin == StepOrigin::Unmanaged;
     let mut statement = conn.prepare_cached(if filter.is_some() {
         FILTERED_READ_SQL
     } else {
@@ -1132,11 +1147,19 @@ pub fn read(
             fetch,
             window_start,
             evidence_start,
+            unmanaged,
             filter.harness,
             filter.session
         ])?
     } else {
-        statement.query(params![after, through, fetch, window_start, evidence_start])?
+        statement.query(params![
+            after,
+            through,
+            fetch,
+            window_start,
+            evidence_start,
+            unmanaged
+        ])?
     };
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut rows = Vec::new();
@@ -1226,6 +1249,9 @@ fn set_read_cause(row: &mut Map<String, Value>, cause: Option<Cause>) {
 
 #[cfg(test)]
 mod read_tests;
+
+#[cfg(test)]
+mod origin_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2041,6 +2067,7 @@ mod tests {
                             limit,
                             harness: harness.clone(),
                             session: session.clone(),
+                            origin: StepOrigin::Cortexkit,
                         },
                     )
                     .unwrap();
@@ -2092,6 +2119,7 @@ mod tests {
                 limit: None,
                 harness: None,
                 session: None,
+                origin: StepOrigin::Cortexkit,
             };
             // Before the window, and from a newer ledger that a backup has replaced.
             let [refused, ahead] =
@@ -2171,7 +2199,7 @@ mod tests {
         let plan = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {FILTERED_READ_SQL}"))
             .unwrap()
-            .query_map(params![0, 100, 3, 0, 0, "pi", "chosen"], |row| {
+            .query_map(params![0, 100, 3, 0, 0, false, "pi", "chosen"], |row| {
                 row.get::<_, String>(3)
             })
             .unwrap()

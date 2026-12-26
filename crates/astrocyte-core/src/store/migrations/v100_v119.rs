@@ -727,3 +727,45 @@ OR EXISTS (
       AND d.hour_number=attribution_hour.hour_number
 );
 "#;
+
+pub(in crate::store) const V115: &str = r#"
+-- Keep only the retained feed cursors whose records belong to an app, not to
+-- a runner. A file can hold both, and an announcement or a run ID is not a
+-- substitute for the recorded event's runner.
+CREATE TABLE unmanaged_feed_step (
+    feed_cursor INTEGER PRIMARY KEY REFERENCES step_feed(feed_cursor) ON DELETE CASCADE
+);
+
+-- Only the app step producers in Runs' unmanaged list qualify. For these
+-- producers the served harness is the exact producer name. Antigravity's
+-- payer records (thalamus-harness) and broca are not app step producers.
+-- CASE protects the backfill from malformed retained bodies, independently
+-- of the order SQLite chooses to evaluate the WHERE clauses.
+INSERT INTO unmanaged_feed_step(feed_cursor)
+SELECT f.feed_cursor FROM step_feed f
+WHERE f.source='file'
+  AND f.harness IN ('claude-code','codex','opencode','opencode-v2','pi','gemini','goose','omp','kimi')
+  AND EXISTS (
+    SELECT 1 FROM usage_event e INDEXED BY usage_event_session_time
+    WHERE e.session=f.session
+      AND e.occurred_at_ms=CASE WHEN json_valid(f.row_json) THEN
+          CASE WHEN json_type(f.row_json,'$.occurred_at_ms')='integer' THEN
+              json_extract(f.row_json,'$.occurred_at_ms') END END
+      AND e.producer=f.harness AND e.producer_ref=f.step_ref AND e.runner IS NULL
+  );
+
+CREATE TRIGGER step_feed_index_unmanaged AFTER INSERT ON step_feed
+WHEN NEW.source='file'
+  AND NEW.harness IN ('claude-code','codex','opencode','opencode-v2','pi','gemini','goose','omp','kimi')
+BEGIN
+    INSERT INTO unmanaged_feed_step(feed_cursor)
+    SELECT NEW.feed_cursor WHERE EXISTS (
+        SELECT 1 FROM usage_event e INDEXED BY usage_event_session_time
+        WHERE e.session=NEW.session
+          AND e.occurred_at_ms=CASE WHEN json_valid(NEW.row_json) THEN
+              CASE WHEN json_type(NEW.row_json,'$.occurred_at_ms')='integer' THEN
+                  json_extract(NEW.row_json,'$.occurred_at_ms') END END
+          AND e.producer=NEW.harness AND e.producer_ref=NEW.step_ref AND e.runner IS NULL
+    );
+END;
+"#;

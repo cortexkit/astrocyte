@@ -372,17 +372,22 @@ impl FeedHub {
         let mut fed = Vec::new();
         if through > before {
             let mut statement = conn.prepare_cached(
-                "SELECT harness,session,step_ref,source,row_json FROM step_feed
-                 WHERE feed_cursor>?1 ORDER BY feed_cursor",
+                "SELECT f.harness,f.session,f.step_ref,f.source,f.row_json,f.feed_cursor,
+                        CASE WHEN u.feed_cursor IS NOT NULL
+                             THEN json_extract(f.row_json,'$.occurred_at_ms') END
+                 FROM step_feed f LEFT JOIN unmanaged_feed_step u ON u.feed_cursor=f.feed_cursor
+                 WHERE f.feed_cursor>?1 ORDER BY f.feed_cursor",
             )?;
             let mut rows = statement.query([before])?;
             while let Some(row) = rows.next()? {
                 let harness: String = row.get(0)?;
                 fed.extend(FedStep::decode(
+                    row.get(5)?,
                     harness.clone(),
                     row.get(2)?,
                     row.get_ref(3)?.as_str()?,
                     row.get_ref(4)?.as_str()?,
+                    row.get(6)?,
                 ));
                 changed.push(FeedFilter {
                     harness,
@@ -663,6 +668,17 @@ pub fn record_steps_for_test(
     steps: &[TestStep<'_>],
     fail: bool,
 ) -> Result<(), String> {
+    record_steps_with_runner_for_test(state, producer, steps, fail, Some("thalamus"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn record_steps_with_runner_for_test(
+    state: &SharedState,
+    producer: &str,
+    steps: &[TestStep<'_>],
+    fail: bool,
+    runner: Option<&str>,
+) -> Result<(), String> {
     use astrocyte_core::fact::ChargeBasis;
     use astrocyte_core::ingest::{
         record_event_in_tx, DeliveryPath, EventRecordRequest, MeasurementInput, StepDetail,
@@ -693,7 +709,7 @@ pub fn record_steps_for_test(
             session: Some(step.session.into()),
             run_ref: None,
             flow_ref: None,
-            runner: None,
+            runner: runner.map(Into::into),
             work_class: None,
             occurred_at_ms: Some(step.occurred_at_ms),
             emitted_at_ms: None,

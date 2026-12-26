@@ -248,7 +248,17 @@ fn file_feed_message_ids_come_from_host_messages() {
         .unwrap();
     }
     corpus.full(&state, now);
-    let page = crate::ops::dispatch(&state, crate::ops::OP_STEPS_READ, json!({})).unwrap();
+    let managed = crate::ops::dispatch(&state, crate::ops::OP_STEPS_READ, json!({})).unwrap();
+    assert_eq!(managed["rows"], json!([]));
+    let read_unmanaged = || {
+        crate::ops::dispatch(
+            &state,
+            crate::ops::OP_STEPS_READ,
+            json!({"origin":"unmanaged"}),
+        )
+        .unwrap()
+    };
+    let page = read_unmanaged();
     let rows = page["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 4, "{page}");
     for (harness, session, step_ref, message_id) in [
@@ -293,7 +303,7 @@ fn file_feed_message_ids_come_from_host_messages() {
     .unwrap();
     corpus.full(&state, now);
     assert_eq!(
-        crate::ops::dispatch(&state, crate::ops::OP_STEPS_READ, json!({})).unwrap(),
+        read_unmanaged(),
         page,
         "re-reading a call with a newly available host id does not backfill the feed"
     );
@@ -310,7 +320,7 @@ fn fresh_steps_are_served_and_unknown_broca_facts_are_set_aside_on_the_next_fast
         crate::ops::dispatch(
             &state,
             crate::ops::OP_CACHE_STEPS,
-            json!({"harness":harness,"session":session}),
+            json!({"harness":harness,"session":session,"origin":"unmanaged"}),
         )
         .unwrap()
     };
@@ -364,7 +374,7 @@ fn fresh_v2_only_completed_row_is_served_on_the_next_fast_interval() {
         crate::ops::dispatch(
             &state,
             crate::ops::OP_CACHE_STEPS,
-            json!({"harness":"opencode","session":"oc-v2-session"}),
+            json!({"harness":"opencode","session":"oc-v2-session","origin":"unmanaged"}),
         )
         .unwrap()
     };
@@ -777,7 +787,7 @@ fn sqlite_store_replacement_between_cycles_recovers_on_the_next_full_tick() {
             let reply = crate::ops::dispatch(
                 &state,
                 crate::ops::OP_CACHE_STEPS,
-                json!({"harness":"opencode","session":session}),
+                json!({"harness":"opencode","session":session,"origin":"unmanaged"}),
             )
             .unwrap();
             let steps = reply["steps"].as_array().unwrap();

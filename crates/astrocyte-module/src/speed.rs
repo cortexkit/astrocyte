@@ -8,8 +8,8 @@
 //!
 //! - a runner's `step.finished.v1` event, counted before the event waits for
 //!   the store's writer (`announced`);
-//! - every row the live step feed gains, which brings in the steps that only a
-//!   harness file knows, recorded counts and service levels (`fed`);
+//! - live step feed rows, which bring in the managed steps that only a harness
+//!   file knows, recorded counts and service levels (`fed`);
 //! - the feed's last hour, once after a start (`load`), while the other two
 //!   already add steps.
 //!
@@ -56,24 +56,24 @@ const MIN_ANSWERS: u64 = 3;
 /// The feed's harness name of both OpenCode versions.
 const OPENCODE: &str = "opencode";
 
-/// Sources whose records never become feed rows: the Model Runner's store and
-/// the media feed hold no harness steps, and Goose's requests don't go to the
-/// feed. How far they are read says nothing about missing steps.
-const SOURCES_WITHOUT_STEPS: [&str; 3] = ["broca", "colliculus", "goose"];
+/// Only sources that record CortexKit steps can fill a hole in the speed
+/// window. The Thalamus readers include the shared stores. `pending_unknown`
+/// and the ordinals can lag while a history is read again, even if all the
+/// newest steps have already been read.
+const MANAGED_READERS_SQL: &str = "SELECT last_success_ms,pending_known FROM source_runtime
+     WHERE source_key IN ('claude-code-thalamus','pi-thalamus','opencode-thalamus','thalamus-payer')";
 
-/// The sources that have not finished a read begun after `?1`, or left known
-/// records behind in it. `pending_unknown` doesn't count: it stays set for hours
-/// while a large history is read again, and says nothing about new steps, which
-/// are read meanwhile. `consumed_ordinal` isn't compared with
-/// `high_water_ordinal` either, because during such a read it stays far behind
-/// until the last page.
-const BEHIND_SQL: &str = "SELECT source_key FROM source_runtime
-     WHERE last_success_ms IS NULL OR last_success_ms<?1 OR pending_known>0";
-
-const LAST_HOUR_SQL: &str = "SELECT f.harness,f.step_ref,f.source,f.row_json,e.facts_json
+const LAST_HOUR_SQL: &str =
+    "SELECT f.harness,f.step_ref,f.source,f.row_json,e.facts_json,f.feed_cursor,
+           CASE WHEN u.feed_cursor IS NOT NULL THEN json_extract(f.row_json,'$.occurred_at_ms') END
      FROM step_feed f
+     LEFT JOIN unmanaged_feed_step u ON u.feed_cursor=f.feed_cursor
      LEFT JOIN step_evidence e ON e.harness=f.harness AND e.step_ref=f.step_ref
-     WHERE f.committed_at_ms>=?1 ORDER BY f.committed_at_ms DESC,f.feed_cursor DESC";
+         AND u.feed_cursor IS NULL
+     WHERE f.committed_at_ms>=?1
+       AND NOT EXISTS (SELECT 1 FROM step_feed n WHERE n.harness=f.harness
+           AND n.step_ref=f.step_ref AND n.feed_cursor>f.feed_cursor)
+     ORDER BY f.committed_at_ms DESC,f.feed_cursor DESC";
 
 /// The `usage.speed.read` params: none.
 #[derive(Debug, Deserialize)]
@@ -184,8 +184,11 @@ struct Step {
     /// never streamed. The time between the first and the last content would
     /// miss that, and is nearly zero for a reply that arrives in one piece.
     answer_ms: Reported,
-    /// Index into `Rows`.
-    row: u32,
+    /// Index into `Rows`, or none for an unmanaged step that keeps a replayed
+    /// runner announcement from being counted.
+    row: Option<u32>,
+    /// Newest feed version applied; zero for a step only announced on the bus.
+    feed_cursor: i64,
     /// The counts come from the recorded step, which outranks the event's.
     recorded: bool,
     /// A request that only kept a cache alive. It is kept so that its recorded
@@ -317,25 +320,44 @@ fn cut_short(finish: &str) -> bool {
 
 /// A row the live step feed gained.
 pub(crate) struct FedStep {
+    cursor: i64,
     harness: String,
     step_ref: String,
-    from_file: bool,
-    row: FeedRow,
+    row: FedRow,
+}
+
+enum FedRow {
+    Managed(Box<FeedRow>, bool),
+    Unmanaged(i64),
+}
+
+impl FedRow {
+    fn decode(source: &str, row_json: &str, unmanaged_at: Option<i64>) -> Option<Self> {
+        if let Some(at) = unmanaged_at {
+            return Some(Self::Unmanaged(at));
+        }
+        Some(Self::Managed(
+            Box::new(serde_json::from_str(row_json).ok()?),
+            source == "file",
+        ))
+    }
 }
 
 impl FedStep {
     /// The feed row stored as `row_json`, or `None` when it does not decode.
     pub(crate) fn decode(
+        cursor: i64,
         harness: String,
         step_ref: String,
         source: &str,
         row_json: &str,
+        unmanaged_at: Option<i64>,
     ) -> Option<Self> {
         Some(Self {
+            cursor,
             harness,
             step_ref,
-            from_file: source == "file",
-            row: serde_json::from_str(row_json).ok()?,
+            row: FedRow::decode(source, row_json, unmanaged_at)?,
         })
     }
 }
@@ -425,15 +447,36 @@ impl Memory {
         if facts.recorded || event_counts {
             step.prompt = facts.prompt;
         }
-        step.row = self.rows.moved(step.row, facts, outranks);
+        step.row = step.row.map(|row| self.rows.moved(row, facts, outranks));
     }
 
     /// Take over what a feed row says about the step `known`.
-    fn correct(&mut self, key: StepKey, mut known: Step, row: &FeedRow, from_file: bool, now: i64) {
-        self.learn(&mut known, &row.facts(from_file), from_file);
+    fn correct(&mut self, known: &mut Step, row: &FeedRow, from_file: bool, cursor: i64) {
+        self.learn(known, &row.facts(from_file), from_file);
         known.recorded |= from_file;
         known.whole_answer &= !row.cut_short();
-        self.put(key, known, now);
+        known.feed_cursor = cursor;
+    }
+
+    fn hide(&mut self, key: StepKey, at_ms: i64, cursor: i64, now: i64) {
+        self.put(
+            key,
+            Step {
+                at_ms,
+                output: Reported::UNKNOWN,
+                prompt: Prompt {
+                    tokens: Reported::UNKNOWN,
+                    cached: Reported::UNKNOWN,
+                },
+                answer_ms: Reported::UNKNOWN,
+                row: None,
+                feed_cursor: cursor,
+                recorded: true,
+                warm_up: false,
+                whole_answer: false,
+            },
+            now,
+        );
     }
 
     fn new_step(&mut self, at_ms: i64, facts: &Facts<'_>) -> Step {
@@ -442,11 +485,12 @@ impl Memory {
             output: facts.output.into(),
             prompt: facts.prompt,
             answer_ms: Reported::UNKNOWN,
-            row: self.rows.id(RowName {
+            row: Some(self.rows.id(RowName {
                 provider: facts.provider.map(str::to_owned),
                 model: facts.model.map(str::to_owned),
                 service_tier: facts.level.and_then(unusual_level),
-            }),
+            })),
+            feed_cursor: 0,
             recorded: facts.recorded,
             warm_up: false,
             whole_answer: false,
@@ -461,11 +505,12 @@ impl Memory {
         // window to the next longer one.
         let mut sums = vec![[RowSums::default(); WINDOWS_MS.len()]; self.rows.names.len()];
         for step in self.steps.values() {
+            let Some(row) = step.row else { continue };
             if step.warm_up || step.at_ms > now_ms {
                 continue;
             }
             if let Some(window) = starts.iter().position(|start| step.at_ms > *start) {
-                sums[usize::try_from(step.row).expect("u32 fits usize")][window].count(step);
+                sums[usize::try_from(row).expect("u32 fits usize")][window].count(step);
             }
         }
         for row in &mut sums {
@@ -691,12 +736,15 @@ impl Speed {
         let key = self.key(&step.harness, &step.step.step_ref);
         let mut memory = self.lock();
         let mut counted = match memory.steps.get(&key).copied() {
-            Some(mut known) => {
+            Some(known) if known.row.is_none() && known.at_ms > now.saturating_sub(HOUR_MS) => {
+                return;
+            }
+            Some(mut known) if known.row.is_some() => {
                 let outranks = !known.recorded;
                 memory.learn(&mut known, &facts, outranks);
                 known
             }
-            None => memory.new_step(now, &facts),
+            _ => memory.new_step(now, &facts),
         };
         counted.describe(
             &step.harness,
@@ -721,15 +769,29 @@ impl Speed {
         let mut memory = self.lock();
         for step in steps {
             let key = self.key(&step.harness, &step.step_ref);
-            if let Some(known) = memory.steps.get(&key).copied() {
-                memory.correct(key, known, &step.row, step.from_file, now);
-            } else if step.from_file {
-                let at = memory.recorded_at(step.row.occurred_at_ms, now).min(now);
-                let new = memory.new_step(at, &step.row.facts(true));
-                memory.put(key, new, now);
+            let known = memory.steps.get(&key).copied();
+            if known.is_some_and(|known| known.feed_cursor >= step.cursor) {
+                continue;
             }
-            // A runner's row without an entry is a step that ended too long
-            // ago: its event was already seen by `announced`.
+            match &step.row {
+                FedRow::Unmanaged(own_ms) => {
+                    let at = memory.recorded_at(*own_ms, now).min(now);
+                    memory.hide(key, at, step.cursor, now);
+                }
+                FedRow::Managed(row, from_file) => {
+                    if let Some(mut known) = known.filter(|known| known.row.is_some()) {
+                        memory.correct(&mut known, row, *from_file, step.cursor);
+                        memory.put(key, known, now);
+                    } else if *from_file {
+                        let at = memory.recorded_at(row.occurred_at_ms, now).min(now);
+                        let mut new = memory.new_step(at, &row.facts(true));
+                        new.feed_cursor = step.cursor;
+                        memory.put(key, new, now);
+                    }
+                }
+            }
+            // A runner-only row cannot add a step: its event was already seen
+            // by `announced`, which can also have suppressed it.
         }
     }
 
@@ -745,20 +807,18 @@ impl Speed {
                 _ => return Ok(()),
             }
         };
-        let mut statement = conn.prepare_cached(BEHIND_SQL)?;
-        let mut behind = statement.query([attached])?;
-        while let Some(source) = behind.next()? {
-            if !SOURCES_WITHOUT_STEPS.contains(&source.get_ref(0)?.as_str()?) {
+        let mut statement = conn.prepare_cached(MANAGED_READERS_SQL)?;
+        let mut readers = statement.query([])?;
+        let mut any_read = false;
+        while let Some(reader) = readers.next()? {
+            let last_success: Option<i64> = reader.get(0)?;
+            if last_success.is_none_or(|last| last < attached) || reader.get::<_, i64>(1)? > 0 {
                 return Ok(());
             }
+            any_read = true;
         }
         // A source has a row only once it was found, so before the first read
         // no source is behind either.
-        let any_read: bool = conn
-            .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM source_runtime WHERE last_success_ms>=?1)",
-            )?
-            .query_row([attached], |row| row.get(0))?;
         if !any_read {
             return Ok(());
         }
@@ -783,12 +843,17 @@ impl Speed {
         let from = now.saturating_sub(HOUR_MS);
         let mut statement = conn.prepare_cached(LAST_HOUR_SQL)?;
         let mut rows = statement.query([from])?;
-        // Newest first, so the first row of a step is the one that counts.
+        // The query selects only the newest row for each identity, including
+        // unmanaged rows so neither a stale feed row nor a replay can count.
         while let Some(row) = rows.next()? {
             let (harness, step_ref) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
             let key = self.key(harness, step_ref);
-            let from_file = row.get_ref(2)?.as_str()? == "file";
-            let Ok(stored) = serde_json::from_str::<FeedRow>(row.get_ref(3)?.as_str()?) else {
+            let cursor = row.get(5)?;
+            let Some(stored) = FedRow::decode(
+                row.get_ref(2)?.as_str()?,
+                row.get_ref(3)?.as_str()?,
+                row.get(6)?,
+            ) else {
                 continue;
             };
             let evidence = match row.get_ref(4)?.as_str_or_null()? {
@@ -796,16 +861,34 @@ impl Speed {
                 None => Evidence::default(),
             };
             let mut memory = self.lock();
-            if let Some(known) = memory.steps.get(&key).copied() {
-                if from_file && !known.recorded {
-                    memory.correct(key, known, &stored, true, now);
-                }
+            let known = memory.steps.get(&key).copied();
+            if known.is_some_and(|known| known.feed_cursor >= cursor) {
                 continue;
             }
-            let mut step =
-                memory.new_step(stored.occurred_at_ms.min(now), &stored.facts(from_file));
-            step.describe(harness, &evidence, None, stored.occurred_at_ms, now);
-            step.whole_answer = !stored.cut_short();
+            let (stored, from_file) = match stored {
+                FedRow::Unmanaged(own_ms) => {
+                    memory.hide(key, own_ms.min(now), cursor, now);
+                    continue;
+                }
+                FedRow::Managed(row, from_file) => (row, from_file),
+            };
+            let step = if let Some(mut known) = known.filter(|known| known.row.is_some()) {
+                if !from_file {
+                    continue;
+                }
+                memory.correct(&mut known, &stored, true, cursor);
+                known
+            } else {
+                if known.is_some() && !from_file {
+                    continue;
+                }
+                let mut step =
+                    memory.new_step(stored.occurred_at_ms.min(now), &stored.facts(from_file));
+                step.describe(harness, &evidence, None, stored.occurred_at_ms, now);
+                step.whole_answer = !stored.cut_short();
+                step.feed_cursor = cursor;
+                step
+            };
             memory.put(key, step, now);
         }
         let mut memory = self.lock();

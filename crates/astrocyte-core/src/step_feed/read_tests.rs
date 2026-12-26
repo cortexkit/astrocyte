@@ -15,6 +15,7 @@ fn request(limit: u32, filtered: bool) -> FeedReadRequest {
         limit: Some(limit),
         harness: filtered.then(|| "pi".into()),
         session: filtered.then(|| "chosen".into()),
+        origin: StepOrigin::Cortexkit,
     }
 }
 
@@ -189,11 +190,12 @@ fn step_feed_read_evidence_matches_legacy_reply_bytes() {
     }
 
     let tx = conn.unchecked_transaction().unwrap();
-    let event: EventRecordRequest = serde_json::from_value(json!({
+    let mut event: EventRecordRequest = serde_json::from_value(json!({
         "producer": "pi", "producer_ref": "replaced", "session": "chosen",
         "occurred_at_ms": NOW, "run_ref": "ledger-run", "charge_basis": "unknown"
     }))
     .unwrap();
+    event.runner = Some("thalamus".into());
     record_event_in_tx(&tx, &event, NOW, DeliveryPath::Read).unwrap();
     tx.commit().unwrap();
 
@@ -417,8 +419,11 @@ fn step_feed_read_rejects_invalid_body_without_source() {
 fn step_feed_read_joins_evidence_after_bounded_page() {
     let conn = conn();
     for (sql, values) in [
-        (READ_SQL, params![0, 100, 3, 0, 0]),
-        (FILTERED_READ_SQL, params![0, 100, 3, 0, 0, "pi", "chosen"]),
+        (READ_SQL, params![0, 100, 3, 0, 0, false]),
+        (
+            FILTERED_READ_SQL,
+            params![0, 100, 3, 0, 0, false, "pi", "chosen"],
+        ),
     ] {
         let plan = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

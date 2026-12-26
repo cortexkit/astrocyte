@@ -11,6 +11,8 @@ use crate::state::{now_ms, test_state};
 use crate::step_feed::{record_steps_for_test, TestStep};
 use crate::test_support::HANG_GUARD;
 
+mod origin;
+
 /// Far enough ahead that the step feed's 24-hour window never drops a step.
 const NOW: i64 = 4_000_000_000_000;
 const MINUTE: usize = 0;
@@ -215,7 +217,7 @@ fn speed_keeps_recorded_counts_before_the_feed_confirms_them() {
     speed.set_now_for_test(NOW);
     let row = json!({"occurred_at_ms": NOW - 5_000, "provider": "recorded-ai",
         "model": "recorded-model", "input": 10, "cache_read": 100, "output": 70});
-    let recorded = FedStep::decode("pi".into(), "s".into(), "file", &row.to_string());
+    let recorded = FedStep::decode(1, "pi".into(), "s".into(), "file", &row.to_string(), None);
     speed.fed(&[recorded.unwrap()]);
     let step = runner_step("s", NOW - 1_000, |body| {
         body["output_tokens"] = json!(500);
@@ -248,7 +250,14 @@ fn speed_never_fills_a_recorded_prompt_from_an_event() {
         row.as_object_mut()
             .unwrap()
             .extend(counts.as_object().unwrap().clone());
-        let recorded = FedStep::decode("pi".into(), step_ref.into(), "file", &row.to_string());
+        let recorded = FedStep::decode(
+            1,
+            "pi".into(),
+            step_ref.into(),
+            "file",
+            &row.to_string(),
+            None,
+        );
         speed.fed(&[recorded.unwrap()]);
         let step = runner_step(step_ref, NOW - 1_000, |body| {
             body["input_tokens"] = json!(10);
@@ -267,6 +276,10 @@ fn speed_never_fills_a_recorded_prompt_from_an_event() {
 /// first, and the same after a restart.
 #[test]
 fn speed_takes_a_prompt_and_its_cached_part_from_one_source() {
+    use crate::refresher::harness_drain::DrainMode;
+    use crate::refresher::pi_source::{map_message, PiFileState};
+    use astrocyte_core::ingest::{record_event_in_tx, DeliveryPath};
+
     let state = test_state();
     // Feed rows are committed at the real time, so the clock has to be real.
     let now = now_ms();
@@ -297,13 +310,29 @@ fn speed_takes_a_prompt_and_its_cached_part_from_one_source() {
         answer("cached", json!({"input": 10, "output": 7, "cacheRead": 30})),
     ];
     let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("session.jsonl");
     let lines: String = journal.iter().map(|entry| format!("{entry}\n")).collect();
-    std::fs::write(root.path().join("session.jsonl"), lines).unwrap();
+    std::fs::write(&path, lines).unwrap();
 
     announce(&state, "pi:response:event-first", now - 1_000, counts);
     assert_eq!(read(&state)["windows"][0]["cached_input_tokens"], 60);
-    crate::refresher::pi_source::PiSource::at(root.path())
-        .drain(&state, now, &std::sync::atomic::AtomicBool::new(false))
+    let parsed = PiFileState::default()
+        .read(&path, now, DrainMode::Full, false, || true)
+        .unwrap()
+        .parsed
+        .unwrap();
+    assert!(parsed.set_aside.is_empty());
+    state
+        .ordered_write(|tx| {
+            for message in parsed.messages {
+                let mut request = map_message(message)?;
+                // These are the recorded counterparts of managed runner steps.
+                request.runner = Some("thalamus".into());
+                record_event_in_tx(tx, &request, now, DeliveryPath::Read)
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+            Ok(((), true))
+        })
         .unwrap();
     announce(&state, "pi:response:file-first", now - 1_000, counts);
     announce(&state, "pi:response:cached", now - 1_000, counts);
@@ -448,17 +477,17 @@ fn speed_covers_the_time_before_attaching_once_the_readers_caught_up() {
     let _attached = state.speed().attach();
     state.speed().set_now_for_test(NOW + 10_000);
     // A step from the hole keeps its own time, though it just happened.
-    record(&state, "codex", "missed", NOW - 30_000, Some(4_000));
+    record(&state, "opencode", "missed", NOW - 30_000, Some(4_000));
     assert_eq!(totals(&read(&state), HOUR), (0, 0));
 
-    // `progress` is Codex's `pending_known`, `pending_unknown`, consumed
-    // position and newest known position.
+    // `progress` is the Thalamus OpenCode reader's `pending_known`,
+    // `pending_unknown`, consumed position and newest known position.
     let write = |progress: Option<[i64; 4]>, source: Option<(&str, i64)>| {
         state
             .ordered_write(|tx| {
-                tx.execute("DELETE FROM source_runtime WHERE source_key NOT IN ('pi','codex','colliculus')", [])
+                tx.execute("DELETE FROM source_runtime WHERE source_key NOT IN ('pi-thalamus','opencode-thalamus','codex','colliculus')", [])
                     .map_err(|error| error.to_string())?;
-                for key in ["pi", "codex", "colliculus"] {
+                for key in ["pi-thalamus", "opencode-thalamus", "codex", "colliculus"] {
                     ensure_runtime_row_in_tx(tx, key).map_err(|error| error.to_string())?;
                 }
                 if let Some((key, at)) = source {
@@ -468,7 +497,7 @@ fn speed_covers_the_time_before_attaching_once_the_readers_caught_up() {
                     tx.execute(
                         "UPDATE source_runtime SET lineage='lineage',pending_known=?1,
                            pending_unknown=?2,consumed_ordinal=?3,high_water_ordinal=?4
-                         WHERE source_key='codex'",
+                          WHERE source_key='opencode-thalamus'",
                         progress,
                     )
                     .map_err(|error| error.to_string())?;
@@ -480,14 +509,14 @@ fn speed_covers_the_time_before_attaching_once_the_readers_caught_up() {
     };
     let succeed = |source| write(None, source);
     assert_eq!(succeed(None), [10_000; 3]);
-    assert_eq!(succeed(Some(("pi", NOW + 1_000))), [10_000; 3]);
-    assert_eq!(succeed(Some(("codex", NOW - 1))), [10_000; 3]);
+    assert_eq!(succeed(Some(("pi-thalamus", NOW + 1_000))), [10_000; 3]);
+    assert_eq!(succeed(Some(("opencode-thalamus", NOW - 1))), [10_000; 3]);
     // Records that are known and weren't read yet can be new steps.
-    let codex = Some(("codex", NOW + 2_000));
-    assert_eq!(write(Some([1, 1, 4, 5]), codex), [10_000; 3]);
+    let opencode = Some(("opencode-thalamus", NOW + 2_000));
+    assert_eq!(write(Some([1, 1, 4, 5]), opencode), [10_000; 3]);
     // While OpenCode 2 reads a large history again, its row looks like this
     // for hours. The new steps are read meanwhile.
-    assert_eq!(write(Some([0, 1, 0, 1_000_000]), codex), WINDOWS_MS);
+    assert_eq!(write(Some([0, 1, 0, 1_000_000]), opencode), WINDOWS_MS);
     let reply = read(&state);
     assert_eq!(totals(&reply, MINUTE), (1, 4_000));
     assert_eq!(totals(&read_at(&state, NOW + 30_000), MINUTE), (0, 0));
