@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use super::*;
 use crate::config::MediaRuleMode;
 use astrocyte_core::budget_holds::store::LimitKey;
@@ -26,6 +28,15 @@ impl Published {
                 };
                 request.credential_id.clone_from(&owner.credential_id);
                 let terms = context.terms.clone();
+                // Other spending can have used the room since the card was shown. The
+                // retry repeats the reviewed costs, so its estimate is the reviewed one.
+                // The approval answers a limit that asks, but not one that refuses. A
+                // refusal leaves the card approved for a later retry.
+                if let ControlFlow::Break(refusal) =
+                    self.ordinary_crossings(settings, &request, &owner, spender, now)
+                {
+                    return Ok(refusal);
+                }
                 return self
                     .grant_increment(request, owner, None, Some(card), Some(terms), now)
                     .map_err(internal);
@@ -38,63 +49,12 @@ impl Published {
             project_id: request.project_id.clone(),
             credential_id: request.credential_id.clone(),
         };
-        let sign_ins = request.credential_id.as_deref().into_iter().collect();
-        let ordinary_limits = configured_limits(settings, &owner, sign_ins);
+        let ordinary = match self.ordinary_crossings(settings, &request, &owner, spender, now) {
+            ControlFlow::Continue(crossed) => crossed,
+            ControlFlow::Break(refusal) => return Ok(refusal),
+        };
         let periods = BudgetPeriods::at(now, self.zone.zone());
         let totals = self.current_totals(now);
-        let ordinary = if let Some(first) = ordinary_limits
-            .first()
-            .filter(|_| request.estimate != Some(0))
-        {
-            if settings.when_unreachable == WhenUnreachable::Stop && !self.fleet.synced(now) {
-                let spent = periods.map_or(0, |periods| {
-                    self.counted_for_unsynced_refusal(first, periods, now)
-                });
-                return Ok(refuse_totals_unsynced(first.wire(periods, spent)));
-            }
-            let Some(totals) = totals else {
-                return Ok(Verdict::Refuse {
-                    limit: first.wire(periods, 0),
-                });
-            };
-            let current = totals.periods;
-            let projected = self.crossings(
-                totals,
-                &ordinary_limits,
-                None,
-                &BTreeSet::new(),
-                &request,
-                now,
-            );
-            match projected {
-                Ok(limits) if settings.at_limit == AtLimit::Card => limits,
-                Ok(limits) => {
-                    if let Some(limit) = limits.into_iter().next() {
-                        return Ok(self.record_media_ordinary(
-                            Verdict::Refuse { limit },
-                            current,
-                            &request,
-                            spender,
-                            &owner,
-                            now,
-                        ));
-                    }
-                    Vec::new()
-                }
-                Err(limit) => {
-                    return Ok(self.record_media_ordinary(
-                        Verdict::Refuse { limit },
-                        current,
-                        &request,
-                        spender,
-                        &owner,
-                        now,
-                    ))
-                }
-            }
-        } else {
-            Vec::new()
-        };
 
         let kind = terms
             .alfonso_kind()
@@ -227,6 +187,51 @@ impl Published {
             );
         }
         Ok(reply)
+    }
+
+    /// Check a request against the ordinary spending limits. Continues with the
+    /// limits it crosses when crossing one asks for approval, and with none when
+    /// it fits. Breaks with the refusal to return otherwise.
+    fn ordinary_crossings(
+        &mut self,
+        settings: &SpendLimits,
+        request: &Ask,
+        owner: &HoldOwner,
+        spender: &str,
+        now: i64,
+    ) -> ControlFlow<Verdict, Vec<SpendLimit>> {
+        let sign_ins = request.credential_id.as_deref().into_iter().collect();
+        let limits = configured_limits(settings, owner, sign_ins);
+        let Some(first) = limits.first().filter(|_| request.estimate != Some(0)) else {
+            return ControlFlow::Continue(Vec::new());
+        };
+        let periods = BudgetPeriods::at(now, self.zone.zone());
+        if settings.when_unreachable == WhenUnreachable::Stop && !self.fleet.synced(now) {
+            let spent = periods.map_or(0, |periods| {
+                self.counted_for_unsynced_refusal(first, periods, now)
+            });
+            return ControlFlow::Break(refuse_totals_unsynced(first.wire(periods, spent)));
+        }
+        let Some(totals) = self.current_totals(now) else {
+            return ControlFlow::Break(Verdict::Refuse {
+                limit: first.wire(periods, 0),
+            });
+        };
+        let current = totals.periods;
+        let limit = match self.crossings(totals, &limits, None, &BTreeSet::new(), request, now) {
+            Ok(crossed) if settings.at_limit == AtLimit::Card => {
+                return ControlFlow::Continue(crossed);
+            }
+            Ok(crossed) => match crossed.into_iter().next() {
+                Some(limit) => limit,
+                None => return ControlFlow::Continue(Vec::new()),
+            },
+            Err(limit) => limit,
+        };
+        let refusal = Verdict::Refuse { limit };
+        ControlFlow::Break(
+            self.record_media_ordinary(refusal, current, request, spender, owner, now),
+        )
     }
 
     fn record_media_ordinary(

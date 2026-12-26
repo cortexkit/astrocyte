@@ -2158,7 +2158,15 @@ the card still describes the media request. One card lists the crossed media
 and ordinary limits. The same request ID replays that card until it is approved
 (`allow` with a hold) or denied (`declined` after `ask`, `refuse` after
 `pending`). Approval covers only that request; its spend still counts
-toward every applicable limit. If approvals are unavailable when a new card is
+toward every applicable limit. Before the first grant of an approved card, the
+ordinary limits are checked again as for a new request, because other spending
+can have used the room since the card was shown. The approval answers an
+ordinary limit that asks, so crossing one doesn't ask twice. A limit that
+refuses, `totals_unsynced` under `stop`, and totals that don't cover the current
+period yet return `refuse` without a hold. The card stays approved, and the same
+request ID is allowed once there is room. Media allowances aren't checked again,
+and a hold that was already granted is replayed without a check.
+If approvals are unavailable when a new card is
 needed, the operation returns `unavailable` without placing a hold or filing a
 card; the spender must not proceed without a verdict. Budget examples are in
 `crates/astrocyte-module/test-vectors/budget-media-v1.1/`.

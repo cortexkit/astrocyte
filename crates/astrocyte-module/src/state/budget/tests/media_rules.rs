@@ -479,6 +479,118 @@ async fn media_rules_default_card_approves_once_and_pins_exact_request_across_re
     );
 }
 
+/// Ask for `id` at a dollar, approve its card and return the card's ID. The
+/// request itself isn't repeated yet, so nothing is granted.
+async fn approved(state: &SharedState, id: &str) -> String {
+    let ask = verdict(state, request(id, "alfonso", DOLLAR), NOW);
+    assert_eq!(ask["decision"], "ask", "{ask}");
+    let card = ask["card_id"].as_str().unwrap().to_owned();
+    cards::tests::approve_once_without_presence(state, &card, NOW).await;
+    card
+}
+
+/// The request of an approved card was refused: it has no hold, and its card
+/// still waits for a retry.
+fn assert_still_approved(state: &SharedState, id: &str, card: &str) {
+    state.with_budget_ledger(|ledger, _, _| {
+        assert!(ledger.holds.by_request(id).is_none());
+        assert_eq!(ledger.cards()[card].state, "approved");
+    });
+}
+
+fn overall_held(state: &SharedState, now: i64) -> Value {
+    status(state, now)["overall"]["day"]["held_nanos"].clone()
+}
+
+#[tokio::test]
+async fn media_rules_approved_cards_cannot_both_spend_the_last_dollar() {
+    let state = prepared();
+    settings(&state, json!({"overall":{"day_usd":1}}));
+    // Neither card holds money, so each request fits when it is asked.
+    approved(&state, "first").await;
+    let waiting = approved(&state, "second").await;
+
+    let first = verdict(&state, request("first", "alfonso", DOLLAR), NOW);
+    assert_eq!(first["decision"], "allow");
+    let refused = verdict(&state, request("second", "alfonso", DOLLAR), NOW);
+    assert_eq!(refused["decision"], "refuse", "{refused}");
+    assert_eq!(refused["limit"]["scope"], "overall");
+    assert_eq!(refused["limit"]["period"], "day");
+    assert_eq!(refused["limit"]["spent_nanos"], DOLLAR);
+    assert_still_approved(&state, "second", &waiting);
+    state.with_budget_ledger(|ledger, _, _| {
+        let events: Vec<_> = ledger
+            .events()
+            .values()
+            .map(|event| (event.request_id.as_str(), event.decision.as_str()))
+            .collect();
+        assert_eq!(events, [("second", "refuse")]);
+    });
+
+    // The granted hold is replayed although the limit is now reached.
+    assert_eq!(
+        verdict(&state, request("first", "alfonso", DOLLAR), NOW),
+        first
+    );
+    assert_eq!(overall_held(&state, NOW), DOLLAR);
+
+    // Unused money comes back at most two minutes after a release.
+    assert!(state.budget_release(first["hold_id"].as_str().unwrap(), NOW));
+    let later = NOW + 2 * 60_000;
+    let second = verdict(&state, request("second", "alfonso", DOLLAR), later);
+    assert_eq!(second["decision"], "allow", "{second}");
+    assert_eq!(overall_held(&state, later), DOLLAR);
+}
+
+#[tokio::test]
+async fn media_rules_approved_card_does_not_ask_again_at_a_limit_that_asks() {
+    let state = prepared();
+    settings(&state, json!({"overall":{"day_usd":1},"at_limit":"card"}));
+    approved(&state, "first").await;
+    approved(&state, "second").await;
+    for id in ["first", "second"] {
+        let reply = verdict(&state, request(id, "alfonso", DOLLAR), NOW);
+        assert_eq!(reply["decision"], "allow", "{id}: {reply}");
+    }
+    assert_eq!(overall_held(&state, NOW), 2 * DOLLAR);
+}
+
+#[tokio::test]
+async fn media_rules_approved_card_waits_for_current_and_synced_totals() {
+    let tomorrow = NOW + 24 * 60 * 60_000;
+    let state = prepared();
+    settings(&state, json!({"overall":{"day_usd":5}}));
+    let card = approved(&state, "new-day").await;
+    let body = request("new-day", "alfonso", DOLLAR);
+    let refused = verdict(&state, body.clone(), tomorrow);
+    assert_eq!(refused["decision"], "refuse", "{refused}");
+    assert_eq!(refused["limit"]["spent_nanos"], 0);
+    assert_still_approved(&state, "new-day", &card);
+    state.reconcile_budget_at(tomorrow, zone("UTC"));
+    assert_eq!(verdict(&state, body, tomorrow)["decision"], "allow");
+
+    let state = fleet::computer(fleet::OWN);
+    settings(
+        &state,
+        json!({"overall":{"day_usd":5},"when_unreachable":"stop"}),
+    );
+    let sync = |at| {
+        state.note_fleet_totals_published(at, at, None);
+        state.note_fleet_totals_read(at);
+    };
+    sync(NOW);
+    let card = approved(&state, "unsynced").await;
+    let body = request("unsynced", "alfonso", DOLLAR);
+    let later = NOW + 61_000;
+    let refused = verdict(&state, body.clone(), later);
+    assert_eq!(refused["decision"], "refuse", "{refused}");
+    assert_eq!(refused["limit"]["reason"], "totals_unsynced");
+    assert_still_approved(&state, "unsynced", &card);
+    state.with_budget_ledger(|ledger, _, _| assert!(ledger.events().is_empty()));
+    sync(later);
+    assert_eq!(verdict(&state, body, later)["decision"], "allow");
+}
+
 #[tokio::test]
 async fn media_rules_allowance_card_does_not_grant_without_verified_presence() {
     let state = prepared_with_presence(true);
