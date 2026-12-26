@@ -734,6 +734,42 @@ mod tests {
         assert_eq!((lineage.as_str(), provider.as_str()), (SESSION, "google"));
     }
 
+    /// Gemini CLI writes a subagent's calls only to the subagent's own recording,
+    /// in a folder named after the main chat. The two recordings share a message
+    /// id here, so only the session id keeps their calls apart.
+    #[test]
+    fn a_subagents_nested_recording_is_read_as_its_own_session() {
+        let temp = TempDir::new().unwrap();
+        let main = recording(&[message("m1", [100, 5, 60, 2, 0])]);
+        write_file(temp.path(), LINES, &main);
+        write_file(
+            temp.path(),
+            "proj/chats/57e27a2a-1/6b3c-2.jsonl",
+            &main
+                .replace("57e27a2a-1", "6b3c-2")
+                .replace(r#""kind":"main""#, r#""kind":"subagent""#),
+        );
+        let state = test_state();
+        let outcome = drain(&GeminiSource::at(temp.path()), &state, 0);
+        assert_eq!((outcome.files_found, outcome.rows_recorded), (2, 2));
+        let sessions: Vec<String> = state
+            .with_conn(|conn| {
+                let mut statement = conn
+                    .prepare(
+                        "SELECT session FROM usage_event WHERE producer='gemini' ORDER BY session",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let sessions = statement
+                    .query_map([], |row| row.get(0))
+                    .map_err(|error| error.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| error.to_string());
+                sessions
+            })
+            .unwrap();
+        assert_eq!(sessions, ["57e27a2a-1", "6b3c-2"]);
+    }
+
     #[test]
     fn oversized_gemini_call_keeps_other_calls_and_commits_the_file_cache() {
         let temp = TempDir::new().unwrap();

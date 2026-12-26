@@ -8,7 +8,8 @@
 // into `UnifiedMessage` totals for reporting. Astrocyte prices each API call
 // as its own ledger row, so this copy keeps only the chat-recording shapes
 // (`GeminiSession`, `GeminiMessage`, the `tokens` block), the layout filter
-// (a `session-*` file, or a file in a `chats/` directory), the JSONL
+// (a `session-*` file, or a file in a `chats/` directory or in a directory
+// right below one, which upstream doesn't accept), the JSONL
 // recording's header and message lines, and the replace-by-message-id rule
 // (as a refusal of a changed copy rather than a silent replace). It adds:
 // counters that stay absent instead of decoding as zero, disjoint roles
@@ -28,8 +29,11 @@
 //! `<project>/chats/session-*.json`, a JSON document Gemini CLI rewrites in
 //! full as the chat grows, and the newer `<project>/chats/session-*.jsonl`,
 //! a header line followed by appended message lines and `{"$set":...}`
-//! updates. Every message of type `gemini` that carries `tokens` is one
-//! model response, one [`GeminiCall`].
+//! updates. A subagent's recording is
+//! `<project>/chats/<session id of the main chat>/<own session id>.jsonl` and
+//! has the same form. Its header carries its own session id, and the main
+//! chat's recording doesn't repeat its tokens. Every message of type `gemini`
+//! that carries `tokens` is one model response, one [`GeminiCall`].
 //!
 //! Token convention, measured 2026-09-24 on the development machine (24
 //! files, 7 messages with `tokens`, all in JSON documents; too few to rule
@@ -271,9 +275,12 @@ impl GeminiParseState {
     }
 }
 
-/// Whether `path` is a chat recording upstream's layout filter accepts: a
-/// `.json` or `.jsonl` file named `session-*`, or any such file directly in
-/// a `chats/` directory. `logs.json` and other project files are not.
+/// Whether `path` is a chat recording: a `.json` or `.jsonl` file named
+/// `session-*`, any such file directly in a `chats/` directory, or one in a
+/// directory directly below `chats/`, where Gemini CLI writes the recordings of
+/// a chat's subagents (`chatRecordingService.ts` in Gemini CLI v0.74.1; a
+/// subagent's own subagents are written there too, not one level deeper).
+/// `logs.json` and other project files are not.
 pub fn is_gemini_chat_recording(path: &Path) -> bool {
     let extension_ok = path
         .extension()
@@ -283,9 +290,11 @@ pub fn is_gemini_chat_recording(path: &Path) -> bool {
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("session-"));
     let in_chats = path
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == "chats");
+        .ancestors()
+        .skip(1)
+        .take(2)
+        .filter_map(Path::file_name)
+        .any(|name| name == "chats");
     extension_ok && (named_session || in_chats)
 }
 
@@ -671,6 +680,17 @@ mod tests {
         assert!(is_gemini_chat_recording(Path::new(
             "/h/.gemini/tmp/p/session-1.json"
         )));
+        for subagent in ["6b3c.jsonl", "6b3c.json"] {
+            let path = Path::new("/h/.gemini/tmp/p/chats/2fd93fbe").join(subagent);
+            assert!(is_gemini_chat_recording(&path), "{}", path.display());
+        }
+        for other in [
+            "/h/.gemini/tmp/p/chats/2fd93fbe/6b3c.txt",
+            "/h/.gemini/tmp/p/chats/2fd93fbe/deeper/6b3c.jsonl",
+            "/h/.gemini/tmp/p/2fd93fbe/6b3c.jsonl",
+        ] {
+            assert!(!is_gemini_chat_recording(Path::new(other)), "{other}");
+        }
         assert!(!is_gemini_chat_recording(Path::new(
             "/h/.gemini/tmp/p/logs.json"
         )));

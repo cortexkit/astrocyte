@@ -476,7 +476,7 @@ The `thalamus-payer` source records row-less calls as producer `thalamus-harness
 | `thalamus-payer` | THALAMUS payer facts and calls absent from transcripts | `<data home>/cortexkit/thalamus-harness/payer/payer.db` |
 | `pi` | Pi | `PI_CODING_AGENT_SESSION_DIR`, else `<PI_CODING_AGENT_DIR or ~/.pi/agent>/sessions/**/*.jsonl` |
 | `pi-thalamus` | Pi sessions declared by thalamus-harness | Every `*.jsonl` under each declared private Pi session folder |
-| `gemini` | Gemini CLI | `<GEMINI_CLI_HOME or ~>/.gemini/tmp/`, `session-*.json(l)` and files under `chats/` |
+| `gemini` | Gemini CLI | `<GEMINI_CLI_HOME or ~>/.gemini/tmp/`, `session-*.json(l)`, files in `chats/`, and subagents' files in `chats/<session>/` |
 | `goose` | Goose | `GOOSE_PATH_ROOT/data/`, else the platform data directory, `sessions/sessions.db`, tables `usage_ledger` and `sessions` |
 | `omp` | Oh My Pi | `~/.omp/agent/sessions/**/*.jsonl` |
 | `kimi` | Kimi CLI | `<KIMI_SHARE_DIR or ~/.kimi>/sessions/<group>/<session>/wire.jsonl` |
