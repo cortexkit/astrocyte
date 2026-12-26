@@ -405,7 +405,7 @@ fn media_rules_once_counts_only_matched_alfonso_spend_since_creation_across_prun
         json!({"media":[allowance(8,NOW)],"overall":{"month_usd":100}}),
     );
     let future = NOW + 68 * 24 * 60 * 60 * 1_000;
-    state.reconcile_budget_inner(future, Some(zone("UTC")), true);
+    state.reconcile_budget_inner(future, Some(zone("UTC")), PRUNE);
     assert!(state.flush_budget_mirror().unwrap());
     state.reload_budget().unwrap();
     state.reconcile_budget_at(future, zone("UTC"));

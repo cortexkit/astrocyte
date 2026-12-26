@@ -1481,8 +1481,9 @@ of another format are ignored, and the next save deletes them. `FORMAT` in
 `budget_hours/saved.rs` must rise whenever the same calls would give an hour other
 contents.
 
-Without saved hours the first pass reads every paid call. The worker's first pass, and
-one pass an hour after that, also adds up the ledger with the full queries. If the two results
+Without saved hours the first pass reads every paid call. An hour after a start, and
+once a day after that, a pass also adds up the ledger with the full queries. It isn't
+done more often because it reads every paid call from the disk. If the two results
 differ, the full one is published, every entry is read again, a warning names
 the hours that differed, and they are saved anew. In tests every pass makes this comparison and fails on a
 difference.

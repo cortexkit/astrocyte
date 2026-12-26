@@ -27,9 +27,13 @@ pub use mirror::BudgetLedger;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const MIRROR_INTERVAL: Duration = Duration::from_secs(1);
-/// How often a pass also drops old holds and checks the totals kept in memory
-/// against the whole ledger.
-const HOURLY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often a pass also drops old holds.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often a pass also checks the totals kept in memory against the whole ledger,
+/// and how long the first check waits after a start. It reads every paid call, which
+/// is gigabytes on a ledger with months of them.
+const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const FIRST_CHECK_AFTER: Duration = Duration::from_secs(60 * 60);
 /// How often the running budget thread saves the hours kept in memory.
 const SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// While it runs, only hours that ended this long ago are saved. A later hour
@@ -39,6 +43,15 @@ const SAVE_AFTER_MS: i64 = 2 * 60 * 60 * 1_000;
 /// writes for long.
 const SAVE_HOURS: usize = 500;
 const EVENT_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
+
+/// What a pass does beside bringing the totals up to date.
+#[derive(Clone, Copy, Default)]
+struct Upkeep {
+    /// Drop old holds.
+    prune: bool,
+    /// Compare the totals kept in memory with the whole ledger.
+    check: bool,
+}
 
 pub(super) fn install_writer_marker(conn: &Connection) -> rusqlite::Result<()> {
     // The marker follows transaction and savepoint rollback. Keep its table
@@ -175,6 +188,8 @@ pub(super) struct BudgetState {
     /// Turn it off to run the passes as the service does.
     #[cfg(test)]
     check_every_pass: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    checks: std::sync::atomic::AtomicU64,
 }
 
 impl BudgetState {
@@ -194,6 +209,8 @@ impl BudgetState {
             marked_hours: Mutex::default(),
             #[cfg(test)]
             check_every_pass: true.into(),
+            #[cfg(test)]
+            checks: 0.into(),
         }
     }
 
@@ -469,7 +486,7 @@ impl SharedState {
     }
 
     pub(crate) fn reconcile_budget(&self) {
-        self.reconcile_budget_inner(now_ms(), None, false);
+        self.reconcile_budget_inner(now_ms(), None, Upkeep::default());
     }
 
     #[cfg(test)]
@@ -479,14 +496,14 @@ impl SharedState {
 
     #[cfg(test)]
     fn reconcile_budget_at(&self, now: i64, zone: BudgetTimezone) {
-        self.reconcile_budget_inner(now, Some(zone), false);
+        self.reconcile_budget_inner(now, Some(zone), Upkeep::default());
     }
 
     fn reconcile_budget_inner(
         &self,
         now: i64,
         zone_override: Option<BudgetTimezone>,
-        hourly: bool,
+        upkeep: Upkeep,
     ) {
         let configured = self
             .0
@@ -520,7 +537,7 @@ impl SharedState {
                 }
                 self.with_budget_reader(|conn| {
                     let (spend, allowances) =
-                        self.read_ledger_spend(conn, &mut hours, periods, zone, now, hourly)?;
+                        self.read_ledger_spend(conn, &mut hours, periods, zone, now, upkeep.check)?;
                     let keys = allowances.fractions();
                     let billing = billing(&keys, periods, zone);
                     let charges = store::read_billed_media_charges(conn, billing.as_ref())?;
@@ -551,7 +568,7 @@ impl SharedState {
                     .ledger
                     .holds
                     .reservations(matched, totals.periods, now)?;
-            if hourly {
+            if upkeep.prune {
                 let cutoff = previous_month_start_ms(now, zone.zone())
                     .ok_or("could not resolve the budget retention cutoff")?;
                 let requests =
@@ -623,6 +640,11 @@ impl SharedState {
             unresolved_unmatched: hours.unresolved_unmatched(periods)?,
         };
         if check {
+            #[cfg(test)]
+            self.0
+                .budget
+                .checks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let whole = LedgerSpend {
                 totals: match billing {
                     Some(billing) => read_billed(conn, periods, billing)?,
@@ -710,10 +732,11 @@ impl<'a> BudgetWorker<'a> {
 
     fn run(state: &SharedState, interval: Duration) {
         let mut reconcile_at = Instant::now() + interval;
-        let mut hourly_at = Instant::now();
-        let mut flush_at = hourly_at;
-        let mut unknown_payers_at = hourly_at;
-        let mut save_at = hourly_at;
+        let mut prune_at = Instant::now();
+        let mut check_at = prune_at + FIRST_CHECK_AFTER;
+        let mut flush_at = prune_at;
+        let mut unknown_payers_at = prune_at;
+        let mut save_at = prune_at;
         let mut save_failing = false;
         let mut new_day = NewDay::default();
         let mut save = |stopping| {
@@ -728,15 +751,21 @@ impl<'a> BudgetWorker<'a> {
         while let Some(pending) = state
             .0
             .budget
-            .wait(reconcile_at.min(flush_at).min(hourly_at))
+            .wait(reconcile_at.min(flush_at).min(prune_at))
         {
-            let hourly = Instant::now() >= hourly_at;
+            let upkeep = Upkeep {
+                prune: Instant::now() >= prune_at,
+                check: Instant::now() >= check_at,
+            };
             let new_day = new_day.first_seen(state, now_ms());
-            if pending || hourly || new_day || Instant::now() >= reconcile_at {
-                state.reconcile_budget_inner(now_ms(), None, hourly);
+            if pending || upkeep.prune || new_day || Instant::now() >= reconcile_at {
+                state.reconcile_budget_inner(now_ms(), None, upkeep);
                 reconcile_at = Instant::now() + next_reconcile_delay(state, interval, now_ms());
-                if hourly {
-                    hourly_at = Instant::now() + HOURLY_INTERVAL;
+                if upkeep.prune {
+                    prune_at = Instant::now() + PRUNE_INTERVAL;
+                }
+                if upkeep.check {
+                    check_at = Instant::now() + CHECK_INTERVAL;
                 }
                 if Instant::now() >= save_at {
                     save(false);

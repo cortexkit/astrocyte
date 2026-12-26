@@ -7,7 +7,7 @@ fn computer(id: &str, limits: Value) -> SharedState {
     let state = test_state();
     state.identify_budget_computer(Some(MachineId::parse(id).unwrap()));
     crate::managed_settings::apply(&state, json!({"spend_limits": limits})).unwrap();
-    state.reconcile_budget_inner(NOW, None, false);
+    state.reconcile_budget_inner(NOW, None, Upkeep::default());
     state.reset_budget_watch_clock_for_test();
     state
 }

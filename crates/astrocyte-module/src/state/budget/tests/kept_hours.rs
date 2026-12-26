@@ -70,14 +70,31 @@ fn budget_status_counts_unpriced_calls_of_this_month_only() {
 }
 
 #[test]
-fn budget_hourly_pass_replaces_kept_hours_that_missed_a_write_and_names_them() {
+fn a_started_budget_worker_does_not_read_the_whole_ledger() {
+    let state = test_state();
+    let budget = &state.0.budget;
+    budget.check_every_pass.store(false, Ordering::Relaxed);
+    ingest(&state, "call", now_ms(), "metered_api");
+    let _worker = BudgetWorker::start(&state, Duration::from_millis(1)).unwrap();
+    wait_until("the budget worker's first pass", || unresolved(&state) == 1);
+    ingest(&state, "later", now_ms(), "metered_api");
+    wait_until("a later pass", || unresolved(&state) == 2);
+    assert_eq!(budget.checks.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_check_replaces_kept_hours_that_missed_a_write_and_names_them() {
     let state = test_state();
     let budget = &state.0.budget;
     budget.check_every_pass.store(false, Ordering::Relaxed);
     let id = ingest(&state, "unpriced", NOW, "metered_api");
     ingest(&state, "unchanged", NOW - 3_600_000, "metered_api");
-    let pass = |hourly| {
-        state.reconcile_budget_inner(NOW, Some(zone("UTC")), hourly);
+    let pass = |check| {
+        let upkeep = Upkeep {
+            prune: false,
+            check,
+        };
+        state.reconcile_budget_inner(NOW, Some(zone("UTC")), upkeep);
         unresolved(&state)
     };
     assert_eq!(pass(false), 2);

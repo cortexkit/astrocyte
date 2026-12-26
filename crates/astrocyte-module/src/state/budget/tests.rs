@@ -16,6 +16,10 @@ use crate::test_support::{wait_until, HANG_GUARD};
 
 const NOW: i64 = 1_767_340_800_000;
 const PRICE: i64 = 5_000_000_000;
+const PRUNE: Upkeep = Upkeep {
+    prune: true,
+    check: false,
+};
 
 mod allowances;
 mod kept_hours;
@@ -52,14 +56,14 @@ fn budget_time_zone_is_live_optional_and_refuses_invalid_updates() {
     let apply = |limits| crate::managed_settings::apply(&state, json!({"spend_limits": limits}));
     let status = || state.read_budget_status(NOW).unwrap();
     apply(json!({})).unwrap();
-    state.reconcile_budget_inner(NOW, None, false);
+    state.reconcile_budget_inner(NOW, None, Upkeep::default());
     assert_eq!(
         status()["time_zone"],
         BudgetTimezone::system().zone().name()
     );
 
     apply(json!({"time_zone":"Europe/Madrid"})).unwrap();
-    state.reconcile_budget_inner(NOW, None, false);
+    state.reconcile_budget_inner(NOW, None, Upkeep::default());
     assert_eq!(status()["time_zone"], "Europe/Madrid");
     let periods = BudgetPeriods::at(NOW, zone("Europe/Madrid").zone()).unwrap();
     assert_eq!(
@@ -79,7 +83,7 @@ fn budget_time_zone_is_live_optional_and_refuses_invalid_updates() {
     assert!(state.0.desired.read().unwrap().degraded.is_some());
 
     apply(json!({})).unwrap();
-    state.reconcile_budget_inner(NOW, None, false);
+    state.reconcile_budget_inner(NOW, None, Upkeep::default());
     assert_eq!(
         status()["time_zone"],
         BudgetTimezone::system().zone().name()

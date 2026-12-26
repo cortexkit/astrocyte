@@ -57,7 +57,7 @@ pub(in crate::state::budget::tests) fn zone_samples(
                 rule("video-day", json!({"overall":true}), "video", json!({"period":"day","limit":10}))
             ]}),
         );
-        state.reconcile_budget_inner(NOW, None, false);
+        state.reconcile_budget_inner(NOW, None, Upkeep::default());
         let reply = verdict(&state, request(id, "alfonso", spend * DOLLAR), NOW);
         assert_eq!(reply["decision"], "allow");
         assert!(reply["hold_id"].is_string());

@@ -578,7 +578,7 @@ fn budget_verdict_right_after_a_time_zone_change_does_not_use_the_old_day() {
     let call = ingest(&state, "late", NOW - 510 * 60_000, "metered_api");
     price(&state, &call);
     apply("UTC", 5);
-    state.reconcile_budget_inner(NOW, None, false);
+    state.reconcile_budget_inner(NOW, None, Upkeep::default());
     let counted = |totals: &BudgetTotals| totals.scopes[&Scope::Overall].day_nanos;
     assert_eq!(counted(&state.budget_totals().unwrap()), 0);
 
@@ -591,7 +591,7 @@ fn budget_verdict_right_after_a_time_zone_change_does_not_use_the_old_day() {
     assert_no_acknowledgement(&state, "run");
 
     // Paris has the same days as Madrid, so the totals still fit there.
-    state.reconcile_budget_inner(NOW, None, false);
+    state.reconcile_budget_inner(NOW, None, Upkeep::default());
     assert_eq!(counted(&state.budget_totals().unwrap()), i128::from(PRICE));
     let refused = verdict(&state, request("run", 1), NOW);
     assert_eq!(refused["decision"], "refuse");

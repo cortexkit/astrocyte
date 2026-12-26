@@ -106,7 +106,7 @@ fn budget_fleet_counts_every_computer_whose_day_starts_at_the_same_moment() {
             &state,
             json!({"time_zone":time_zone,"overall":{"day_usd":10}}),
         );
-        state.reconcile_budget_inner(NOW, None, false);
+        state.reconcile_budget_inner(NOW, None, Upkeep::default());
         state
     };
     let own = computer(OWN, "Europe/Madrid");
@@ -197,7 +197,7 @@ fn budget_fleet_zones_that_part_later_this_month_still_differ() {
             &state,
             json!({"time_zone":time_zone,"overall":{"month_usd":10}}),
         );
-        state.reconcile_budget_inner(now, None, false);
+        state.reconcile_budget_inner(now, None, Upkeep::default());
         state
     };
     let own = computer(OWN, "Europe/Madrid");
