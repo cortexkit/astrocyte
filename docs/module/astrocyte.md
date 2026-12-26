@@ -128,4 +128,4 @@ Spending Tracker has no `ck` commands of its own. `ck health astrocyte` shows it
 - **A subscription shows as pay-per-use:** the Credential Vault doesn't know the plan of that sign-in. Set it there.
 - **Paid work was refused although money is left:** another limit applies as well, for example the one for its project or sign-in. The message names the limit.
 - **The totals of another computer are missing:** it is off or not connected. Its last known totals still count.
-- **After `ck upgrade --undo` some calls are missing:** the calls since the update are read again from your apps' histories. Those of chats that were deleted in between can't be.
+- **After `ck upgrade --undo` some calls are missing:** the calls since the update are read again from your apps' histories. Those of chats that were deleted in between can't be, nor can media, web searches and embeddings.

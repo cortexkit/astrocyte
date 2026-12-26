@@ -274,13 +274,16 @@ impl FleetTotals {
             && self.read_at_ms.is_some_and(fresh)
     }
 
-    pub(super) fn computers(
-        &self,
-        settings: &SpendLimits,
+    /// This computer and the others. A computer that a person has removed isn't
+    /// announced to us, and its last record stays on the message bus. So another
+    /// computer is listed only while its record can still count.
+    pub(super) fn computers<'a>(
+        &'a self,
+        settings: &'a SpendLimits,
         time_zone: &'static str,
         periods: BudgetPeriods,
         now: i64,
-    ) -> impl Iterator<Item = ComputerStatus> + '_ {
+    ) -> impl Iterator<Item = ComputerStatus> + 'a {
         let fingerprint = settings.fingerprint();
         let compared = settings.compared();
         let stale = move |written_at_ms| is_stale(written_at_ms, now);
@@ -302,19 +305,23 @@ impl FleetTotals {
                     differs: None,
                 }
             })
-            .chain(self.counted_remotes().map(move |(_, record)| {
-                let same_calendar = same_calendar(&record.time_zone, periods, now);
-                ComputerStatus {
-                    computer: record.computer.clone(),
-                    name: record.name.clone(),
-                    this: false,
-                    time_zone: record.time_zone.clone(),
-                    written_at_ms: Some(record.written_at_ms),
-                    stale: stale(record.written_at_ms),
-                    limits_match: record.limits_fingerprint == fingerprint && same_calendar,
-                    differs: differences(&compared, time_zone, same_calendar, record),
-                }
-            }))
+            .chain(
+                self.counted_remotes()
+                    .filter(move |(_, record)| persist::still_counts(record, now, settings))
+                    .map(move |(_, record)| {
+                        let same_calendar = same_calendar(&record.time_zone, periods, now);
+                        ComputerStatus {
+                            computer: record.computer.clone(),
+                            name: record.name.clone(),
+                            this: false,
+                            time_zone: record.time_zone.clone(),
+                            written_at_ms: Some(record.written_at_ms),
+                            stale: stale(record.written_at_ms),
+                            limits_match: record.limits_fingerprint == fingerprint && same_calendar,
+                            differs: differences(&compared, time_zone, same_calendar, record),
+                        }
+                    }),
+            )
     }
 
     pub(super) fn scopes(&self, periods: BudgetPeriods) -> impl Iterator<Item = &Scope> {
@@ -383,7 +390,8 @@ impl FleetTotals {
     /// Reported usage counts whatever its record's age, as reported spend does.
     /// Dropping it when a computer goes to sleep would make other computers'
     /// later calls look free and reopen a limit that was already reached. A stale
-    /// computer may have used more since, so it is also listed as missing.
+    /// computer may have used more since, so it is also listed as missing. A record
+    /// of a month long over names a computer only if it is still paired.
     pub(super) fn allowance_usage(
         &self,
         id: &str,
@@ -403,7 +411,7 @@ impl FleetTotals {
             let usage = record.usage_in_month(id, unit, periods);
             if usage.is_some() && !is_stale(record.written_at_ms, now) {
                 missing.remove(id_of_peer.as_str());
-            } else {
+            } else if persist::month_can_count(record, now) {
                 missing.insert(id_of_peer.as_str().to_owned());
             }
             for (day, quantity) in usage.into_iter().flatten() {

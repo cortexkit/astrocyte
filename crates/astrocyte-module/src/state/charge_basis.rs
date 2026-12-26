@@ -266,6 +266,7 @@ impl SharedState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn vault_answers_retired(&self) -> bool {
         let vault = self.0.vault.read().unwrap();
         vault.answers.values().any(|answer| answer.retired)

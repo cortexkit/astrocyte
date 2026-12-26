@@ -2367,7 +2367,11 @@ in `stop` mode.
   publish and read), or null when either has never succeeded. `computers` has
    entries with `computer`, `this`, `time_zone`, `written_at_ms`, `stale`, `limits_match`, and
   an optional `name` from Connected Devices. The local entry's `written_at_ms`
-  is null until it publishes. An entry is stale after five minutes.
+  is null until it publishes. An entry is stale after five minutes. Another
+  computer is listed until 32 days after the start of the month of its last
+  record, or while a one-off media allowance still counts its use: nothing says
+  that it was removed. Test:
+  `budget_fleet_computer_without_a_record_for_over_a_month_is_not_listed`.
    `limits_match` compares the settings fingerprints, and whether the current day
    and month start and end at the same moments in both time zones. What
    happens at a limit only counts as a difference when a limit is set.
@@ -2411,7 +2415,8 @@ in `stop` mode.
   synced. It then counts for the rest of the month, even when the record is stale
   or its computer's clock is ahead. `computers_missing` lists the computers whose
   usage may be incomplete: those with no matching record and those whose record
-  is stale (more than five minutes old). `spend.limits.status` and
+  is stale (more than five minutes old). A record whose month started over 32
+  days ago names its computer only while that is paired. `spend.limits.status` and
   `budget.verdict` use the same usage, which is kept in memory and brought up to
   date after each recorded paid call.
 

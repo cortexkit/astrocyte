@@ -14,8 +14,13 @@ pub(in crate::state::budget) struct StoredFleet {
     last_error: Option<String>,
 }
 
-pub(super) fn still_counts(record: &Record, now: i64, settings: &SpendLimits) -> bool {
+/// Whether the month of `record` can still be the current one in some time zone.
+pub(super) fn month_can_count(record: &Record, now: i64) -> bool {
     now.saturating_sub(record.month_start_ms) <= MAX_MONTH_AGE_MS
+}
+
+pub(super) fn still_counts(record: &Record, now: i64, settings: &SpendLimits) -> bool {
+    month_can_count(record, now)
         || record.media.iter().any(|row| {
             settings
                 .media

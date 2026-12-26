@@ -163,6 +163,25 @@ fn budget_fleet_counts_every_computer_whose_day_starts_at_the_same_moment() {
     );
 }
 
+/// Nothing tells this computer that a person has removed another one. Its spend of
+/// this month still counts, and it is listed until a month can't count any more.
+#[test]
+fn budget_fleet_computer_without_a_record_for_over_a_month_is_not_listed() {
+    let state = tracked_state();
+    receive(&state, &record(PEER, NOW, vec![]), NOW).unwrap();
+    let listed = |days: i64| {
+        let at = NOW + days * 86_400_000;
+        status(&state, at)["computers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|computer| computer["computer"] == PEER)
+    };
+    assert!(listed(0));
+    assert!(listed(1));
+    assert!(!listed(33));
+}
+
 /// Two zones can share today's midnight and still end the month at different
 /// moments. Then the month's spend counts from its common start, and `differs`
 /// says that the calendars aren't the same.

@@ -538,7 +538,8 @@ fn allowance_usage_counts_only_for_a_month_that_started_at_the_same_moment() {
     let mut other_month = record;
     other_month["month_start_ms"] =
         json!(other_month["month_start_ms"].as_i64().unwrap() - 31 * 86_400_000);
-    for record in [other_zone, other_month] {
+    // Nobody said that the second one is still paired. It may have been removed.
+    for (record, missing) in [(other_zone, json!([PEER])), (other_month, json!([]))] {
         let (local, _) = computers_sharing_an_allowance(now);
         assert!(local
             .receive_fleet_totals(
@@ -550,7 +551,7 @@ fn allowance_usage_counts_only_for_a_month_that_started_at_the_same_moment() {
         local.reconcile_budget_at(now, zone("UTC"));
         let left = read(&local, OP_ALLOWANCE_LEFT, json!({"credentials":[KEY]}), now);
         assert_eq!(left["keys"][0]["used"], "6");
-        assert_eq!(left["keys"][0]["computers_missing"], json!([PEER]));
+        assert_eq!(left["keys"][0]["computers_missing"], missing);
         let status = read(&local, OP_LIMITS_STATUS, json!({}), now);
         assert_eq!(status["overall"]["month"]["priced_nanos"], 0);
     }

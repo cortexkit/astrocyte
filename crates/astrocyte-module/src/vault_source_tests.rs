@@ -1116,7 +1116,7 @@ fn vault_lists_again_and_applies_it_right_after_a_catalog_trust_refresh() {
     assert_eq!(state.check_catalog_trust(), None);
     assert!(usable().is_none());
     crate::test_support::wait_until("answers listed again", || {
-        stage.follow_trust(&state, None, 102);
+        stage.between_ticks(&state, None, 102);
         usable().is_some()
     });
     assert_eq!(peer.count("credential.list_scoped"), 3);

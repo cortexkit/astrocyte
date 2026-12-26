@@ -919,6 +919,8 @@ fn run_loop_full_with_clock(
         #[cfg(test)]
         state.note_interval_wait_for_test();
         while !stop.load(Ordering::Relaxed) && elapsed() < full_due {
+            // Before the fast lane, which records calls.
+            vault.between_ticks(&state, multiplier.plan_prices.as_deref(), current_time_ms());
             fast_lane_if_due(
                 &state,
                 &producers,
@@ -930,7 +932,6 @@ fn run_loop_full_with_clock(
             );
             crate::quota_events::drain(&state, &stop);
             catalog_trust_wake_tick(&state);
-            vault.follow_trust(&state, multiplier.plan_prices.as_deref(), current_time_ms());
             catalog_wake_tick(&state, &mut pending_catalog, &mut multiplier, &stop, false);
             attribution_source::drain_all(&state, &stop, false);
             for source in &file_sources.harnesses {

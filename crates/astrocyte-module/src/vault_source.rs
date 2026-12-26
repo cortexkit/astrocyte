@@ -574,10 +574,12 @@ impl Stage {
         self.apply(state, snapshots, source, now);
     }
 
-    /// Between full ticks: ask for a listing as soon as the Model Catalog's
-    /// trust period changes, and apply it as soon as it arrives. Until then the
-    /// vault's retired answers decide nothing.
-    pub(crate) fn follow_trust(
+    /// Between full ticks: apply a listing as soon as it arrives. A person can save
+    /// a key and use it at once, and how a call is paid is decided only once, when
+    /// the call is recorded. Also ask for a listing as soon as the Model Catalog's
+    /// trust period changes: until it arrives, the vault's retired answers decide
+    /// nothing. A failed read alone waits for the full tick, see [`Self::apply`].
+    pub(crate) fn between_ticks(
         &mut self,
         state: &SharedState,
         source: Option<&dyn PlanPriceSource>,
@@ -586,11 +588,16 @@ impl Stage {
         if self.reader.asked_epoch.load(Ordering::Relaxed) != state.catalog_trust().epoch() {
             self.reader.ask(state);
         }
-        if state.vault_answers_retired() {
-            let snapshots = self.reader.take();
-            if !snapshots.is_empty() {
-                self.apply(state, snapshots, source, now);
+        let arrived = {
+            let mut snapshots = self.reader.snapshots.lock().unwrap();
+            if snapshots.iter().any(Result::is_ok) {
+                std::mem::take(&mut *snapshots)
+            } else {
+                Vec::new()
             }
+        };
+        if !arrived.is_empty() {
+            self.apply(state, arrived, source, now);
         }
     }
 
@@ -604,8 +611,8 @@ impl Stage {
         // A failure that a later listing in the same batch has already made good
         // isn't worth a warning, and every start has one. The first read leaves
         // before the daemon has verified this process, so the vault refuses it.
-        // When the daemon has done so, the reader asks again, all before the next
-        // tick applies the answers.
+        // When the daemon has done so, the reader asks again. Between ticks a
+        // failure waits for that second answer.
         let last_listing = snapshots.iter().rposition(Result::is_ok);
         for (index, snapshot) in snapshots.into_iter().enumerate() {
             match snapshot {

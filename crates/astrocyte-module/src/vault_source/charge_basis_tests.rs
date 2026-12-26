@@ -185,6 +185,32 @@ fn vault_charge_basis_without_any_matching_fact_is_unknown() {
     );
 }
 
+/// Somebody saves a key, says that he pays per use, and starts his first chat. The
+/// next full tick can be half a minute away. A failed read before the listing stays
+/// quiet, and one without a listing waits for the tick.
+#[test]
+fn vault_listing_decides_the_first_call_of_a_new_key_before_the_next_full_tick() {
+    let state = test_state();
+    state.refresh_charge_basis(&Catalog, 1).unwrap();
+    let mut stage = stage();
+    apply(&mut stage, &state, vault_listing(KEY, None, None, None));
+    let new = "apikey:new-provider:mine";
+    let (_listening, problems) = crate::test_support::listen_to_problems();
+    let waiting = Arc::clone(&stage.reader.snapshots);
+    waiting.lock().unwrap().push(Err("vault_starting".into()));
+    stage.between_ticks(&state, None, OCCURRED_AT);
+    assert_eq!(waiting.lock().unwrap().len(), 1);
+
+    let reply = vault_listing(new, None, Some("metered_api"), Some("override"));
+    let listing = decode_listing(reply, OCCURRED_AT).unwrap();
+    waiting.lock().unwrap().push(Ok(listing));
+    stage.between_ticks(&state, None, OCCURRED_AT);
+    assert!(waiting.lock().unwrap().is_empty());
+    let id = record(&state, "first", new);
+    assert_decision(&state, &id, "metered_api", "metered_api", "vault:override");
+    assert!(problems.lock().unwrap().is_empty());
+}
+
 #[test]
 fn vault_charge_basis_cold_cache_keeps_producer_basis_without_vault_answer() {
     let state = test_state();
