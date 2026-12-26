@@ -1979,8 +1979,8 @@ Samples, generated through the real handler and pinned by test, are in
 This is a single-hop, read-only operation from one computer's Spending Tracker
 to another through Connected Devices. The manifest declares it as the only
 operation in the `peer-sharing/v1` share `spending-figures`, labeled
-“See this computer's spending figures for combined Analytics”. The share is
-off until the person turns it on. The route must have principal
+“See this computer's spending figures for combined Analytics”. Paired computers
+share it automatically, and the person can turn it off per computer. The route must have principal
 `reserved:callosum`, a `fed-computer:` harness and a federated scope of peer
 class `computer`. A flow or any other caller (including phone and paired-app
 routes) is refused `not_permitted` before the params are decoded.
