@@ -1,0 +1,57 @@
+
+#[test]
+fn budget_saved_hours_migration_110_starts_empty_and_follows_links_and_stamps() {
+    let (_directory, store) = migration_store();
+    let (before, _) = migration_parts(110);
+    assert_eq!(store.migrate("astrocyte", before).unwrap().recorded, 109);
+    const EVIDENCE: [&str; 5] =
+        ["usage_event", "budget_event_link", "budget_event_stamp", "summary_hour", "attribution_hour"];
+    let evidence = store
+        .with_conn(|conn| {
+            // The hours are -1, 0, 2 and the undated calls.
+            conn.execute_batch(
+                "INSERT INTO usage_event(event_key,event_id,producer,producer_ref,occurred_at_ms,recorded_at_ms,charge_basis) VALUES
+                   (1,'one','fixture','one',-1,1,'metered_api'),
+                   (2,'two','fixture','two',1,1,'metered_api'),
+                   (3,'three','fixture','three',7200000,1,'metered_api'),
+                   (4,'undated','fixture','undated',NULL,1,'metered_api');
+                 INSERT INTO budget_event_link(event_id,request_id,linked_at_ms) VALUES(2,'request',1);
+                 INSERT INTO budget_event_stamp(event_id,agent_id) VALUES(3,'agent');",
+            )?;
+            Ok(EVIDENCE.map(|table| table_rows(conn, table)))
+        })
+        .unwrap();
+
+    let through_v110 = &MIGRATIONS[..=before.len()];
+    let outcome = store.migrate("astrocyte", through_v110).unwrap();
+    assert_eq!((outcome.applied, outcome.recorded), (1, 110));
+    store
+        .with_conn(|conn| {
+            assert_eq!(EVIDENCE.map(|table| table_rows(conn, table)), evidence);
+            for table in ["budget_hour_saved", "budget_hour_saved_for"] {
+                assert!(table_rows(conn, table).is_empty(), "{table}");
+            }
+            let hours = [(0, -1), (0, 0), (0, 2), (1, 0)];
+            for (change, dropped) in [
+                ("INSERT INTO budget_event_link(event_id,request_id,linked_at_ms) VALUES(1,'request',1)", (0, -1)),
+                ("DELETE FROM budget_event_link WHERE event_id=2", (0, 0)),
+                ("INSERT INTO budget_event_stamp(event_id,agent_id) VALUES(4,'agent')", (1, 0)),
+            ] {
+                for (kind, number) in hours {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO budget_hour_saved VALUES(?1,?2,1,0,0,'{}')",
+                        [kind, number],
+                    )?;
+                }
+                conn.execute_batch(change)?;
+                let left: Vec<(i64, i64)> = conn
+                    .prepare("SELECT kind,hour_number FROM budget_hour_saved ORDER BY 1,2")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let expected: Vec<_> = hours.into_iter().filter(|hour| *hour != dropped).collect();
+                assert_eq!(left, expected, "{change}");
+            }
+            Ok(())
+        })
+        .unwrap();
+}

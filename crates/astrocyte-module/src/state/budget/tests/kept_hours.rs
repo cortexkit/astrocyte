@@ -100,6 +100,97 @@ fn budget_hourly_pass_replaces_kept_hours_that_missed_a_write_and_names_them() {
     assert_eq!(*logs.0.lock().unwrap(), ["2026-01-02T08Z"]);
 }
 
+const HOUR_MS: i64 = 3_600_000;
+
+fn saved_rows(state: &SharedState) -> i64 {
+    state
+        .with_conn(|conn| {
+            conn.query_row("SELECT count(*) FROM budget_hour_saved", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())
+        })
+        .unwrap()
+}
+
+/// How many hours the first pass took over, and how many it read.
+fn first_pass(state: &SharedState) -> (usize, usize) {
+    state.reconcile_budget_at(NOW, zone("UTC"));
+    let reads = state.0.budget.hours.lock().unwrap().reads();
+    (reads.saved, reads.hours)
+}
+
+#[test]
+fn budget_restart_reads_only_hours_that_were_not_saved_or_were_linked_meanwhile() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&directory);
+    let linked = ingest(&state, "linked", NOW - 6 * HOUR_MS, "metered_api");
+    ingest(&state, "unchanged", NOW - 5 * HOUR_MS, "metered_api");
+    ingest(&state, "current", NOW, "metered_api");
+    assert_eq!(first_pass(&state), (0, 3));
+
+    // Memory doesn't know this link when the hours are saved.
+    link(&state, &linked);
+    assert_eq!(state.0.budget.wait(Instant::now()), Some(true));
+    state.save_budget_hours(NOW, false).unwrap();
+    assert_eq!(saved_rows(&state), 1);
+    let pending = state.0.budget.signal.lock().unwrap().pending;
+    assert!(!pending, "a save must not cause another pass");
+    drop(state);
+
+    let state = leased_test_state(&directory);
+    assert_eq!(first_pass(&state), (1, 2));
+    assert_eq!(unresolved(&state), 2);
+    state.save_budget_hours(NOW, true).unwrap();
+    assert_eq!(saved_rows(&state), 3);
+    drop(state);
+
+    let state = leased_test_state(&directory);
+    assert_eq!(first_pass(&state), (3, 0));
+    assert_eq!(unresolved(&state), 2);
+}
+
+#[test]
+fn budget_worker_saves_the_current_hour_when_it_stops() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = leased_test_state(&directory);
+    ingest(&state, "current", now_ms(), "metered_api");
+    crate::hydrate_startup(&state);
+    drop(BudgetWorker::start(&state, Duration::from_secs(3_600)).unwrap());
+    assert_eq!(saved_rows(&state), 1);
+    drop(state);
+
+    let state = leased_test_state(&directory);
+    crate::hydrate_startup(&state);
+    let reads = state.0.budget.hours.lock().unwrap().reads();
+    assert_eq!((reads.saved, reads.measurements), (1, 0));
+}
+
+#[test]
+fn budget_failed_save_leaves_the_store_and_the_totals_alone() {
+    let state = test_state();
+    let id = ingest(&state, "call", NOW - 5 * HOUR_MS, "metered_api");
+    price(&state, &id);
+    assert_eq!(first_pass(&state), (0, 1));
+    let run = |sql: &str| {
+        state
+            .with_conn(|conn| conn.execute_batch(sql).map_err(|error| error.to_string()))
+            .unwrap();
+    };
+    run(
+        "CREATE TRIGGER reject_test_hour BEFORE INSERT ON budget_hour_saved
+         BEGIN SELECT RAISE(ABORT,'hour rejected'); END;",
+    );
+    let error = state.save_budget_hours(NOW, false).unwrap_err();
+    assert!(error.contains("hour rejected"), "{error}");
+    assert_eq!(saved_rows(&state), 0);
+    reconcile_and_compare(&state);
+
+    run("DROP TRIGGER reject_test_hour");
+    state.save_budget_hours(NOW, false).unwrap();
+    assert_eq!(saved_rows(&state), 1);
+}
+
 /// The `hours` field of each warning logged on this thread.
 #[derive(Clone, Default)]
 struct Warnings(Arc<Mutex<Vec<String>>>);

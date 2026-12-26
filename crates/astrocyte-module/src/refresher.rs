@@ -295,7 +295,7 @@ pub struct DrainOutcome {
 
 pub fn hydrate_startup(state: &SharedState) {
     state.use_production_cadence();
-    state.reconcile_budget();
+    state.load_budget();
     if let Err(error) = read_marks::drop_at_start(state) {
         tracing::warn!(%error, "could not delete the read watermarks of the last run");
     }

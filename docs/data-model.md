@@ -1,7 +1,7 @@
 # Data model
 
 astrocyte keeps one SQLite ledger at `<data home>/cortexkit/astrocyte/store.db`.
-The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 109.
+The schema is the `MIGRATIONS` chain in `crates/astrocyte-core/src/store.rs`, now at version 110.
 A schema change appends a migration; an applied
 migration is never edited. A binary refuses to serve a store whose schema is
 ahead of its own chain (test: `store_ahead_of_binary_refuses_startup_by_name`).
@@ -33,6 +33,8 @@ of one.
 | `budget_increment` | Each row records a granted placement or extension, its estimate in USD nanodollars and its sign-in. `request_terms` keeps the terms a repeat must match; a null `est_cost_nanos` there means the price was unknown, and that increment reserves zero without changing the prior grants. | derived; pruned with the hold |
 | `budget_card` | Each row records a limit challenge, its bound grant terms and the card's delivery and answer state. | derived; updated and pruned |
 | `spend_limit_event` | Each row records the first refusal or pending decision for a scope, period and limit value, with a durable cursor. | derived; prunable |
+| `budget_hour_saved` | What the [spend limits](#spend-limit-totals) keep in memory for an hour with paid calls, as JSON, with the revisions of the hour it was read at (migration 110). | derived; saved every ten minutes and at a graceful stop, deleted by trigger when a link or an owner stamp of the hour's calls changes |
+| `budget_hour_saved_for` | The format, time zone and allowance units that every row of `budget_hour_saved` was computed for. | one row; replaced together with all saved hours |
 | `fleet_spend_record` | The last saved totals record per peer, with its receipt time. This is a copy, not evidence. | upsert on a refresher tick; delete when it no longer counts |
 | `ledger_computer` | The computer IDs this ledger has used, keyed by when each became current. | append on a change of ID |
 | `measurement` | Each row records one immutable event quantity for a role and unit. | insert only |
@@ -1390,8 +1392,8 @@ A missing quantity stays open, and so does a measurement that no pricing pass ha
 examined. The status counts only the calls of the current local month.
 
 Hours that ended both before this month and more than 30 days ago keep only the
-priced spend and earliest unresolved call of each budget request. The entries are never stored, because the ledger is their only
-authority.
+priced spend and earliest unresolved call of each budget request. The ledger is the
+only authority for the entries.
 
 Each pass reads all rows' `summary_hour.revision` and `attribution_hour.revision`
 in the same read snapshot as the calls, and reads again only the hours where either
@@ -1410,13 +1412,32 @@ once to that day's sum over all hours, so the result is rounded exactly as a sca
 of the whole ledger would round it. Entries group by local date inside each hour,
 so a day boundary in the middle of a UTC hour needs no special case.
 
-The first pass reads the whole ledger. The worker's first pass, and one pass an hour
-after that, also adds up the ledger with the full queries. If the two results
-differ, the full one is published, every entry is read again and a warning names
-the hours that differed. In tests every pass makes this comparison and fails on a
+`budget_hour_saved` keeps the entries between two starts. The first pass of a process
+takes them over and then reads, like every pass, only the hours whose revisions
+moved, that have no saved row, or whose row lacks details that the current window
+needs. Hours without paid calls are never saved, and looking for their calls reads
+no measurement or charge. The log line `spend limits loaded` says how many hours came
+from the store and how many were read.
+
+The budget thread saves after a pass, at most every ten minutes and at most 500 hours
+in one transaction. While it runs it leaves out the undated calls and hours that ended
+less than two hours ago; a graceful stop saves those too. An hour is left out of a save when its revisions
+in the store differ from the ones in memory, or when a link or stamp of one of its
+calls was committed that no pass has seen. Durable triggers delete the saved row of an
+hour for the same writes that the TEMP triggers record. So a row whose revisions match
+is always current, and a missing, old or damaged row only costs reading that hour.
+Rows for another time zone, for other allowance units or of another format are ignored,
+and the next save deletes them. `FORMAT` in `budget_hours/saved.rs` must rise whenever
+the same calls would give an hour other contents.
+
+Without saved hours the first pass reads every paid call. The worker's first pass, and
+one pass an hour after that, also adds up the ledger with the full queries. If the two results
+differ, the full one is published, every entry is read again, a warning names
+the hours that differed, and they are saved anew. In tests every pass makes this comparison and fails on a
 difference.
 
-The implementation is in `crates/astrocyte-core/src/budget_hours.rs`, and
+The implementation is in `crates/astrocyte-core/src/budget_hours.rs` and
+`budget_hours/saved.rs`, and
 `crates/astrocyte-module/src/state/budget.rs` runs the passes. The queries that
 adding up the whole ledger uses are in `budget_totals.rs`, `budget_holds/store.rs`
 and `allowance/usage.rs`.
@@ -1551,3 +1572,10 @@ peers which earlier totals no longer count.
 
 These tables hold copies of peer totals or bookkeeping about the local ledger,
 not evidence of calls or charges. They do not change recorded spend.
+
+## Schema 110: keep the spend-limit hours between starts
+
+Migration 110 adds the empty tables `budget_hour_saved` and `budget_hour_saved_for`
+and the triggers that delete a saved hour when a link or an owner stamp of its calls
+changes. See [spend-limit totals](#spend-limit-totals). It changes no recorded row.
+The first start after it still reads every paid call.

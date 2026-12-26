@@ -8,6 +8,8 @@ use crate::budget_totals::{read_billed, read_priced};
 use crate::ingest::{record_event_in_tx, DeliveryPath, EventRecordRequest, MeasurementInput};
 use rusqlite::{OptionalExtension, Transaction};
 
+mod restarts;
+
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * HOUR_MS;
 
@@ -174,6 +176,8 @@ struct World<'a> {
     tx: &'a Transaction<'a>,
     random: Random,
     spend: HourlySpend,
+    /// Hours of writes that the kept hours don't know of yet.
+    marked: BTreeSet<Hour>,
     now: i64,
     zone: Tz,
     /// Each allowance's unit, amount and the usage other computers report for it.
@@ -189,6 +193,10 @@ struct World<'a> {
 #[derive(Debug, Default)]
 struct Seen {
     hours_kept: usize,
+    /// Hours a restart took over from the store, and those it read again
+    /// although some were saved.
+    hours_from_store: usize,
+    hours_read_beside_saved: usize,
     /// Days whose billed share differs when each hour is rounded by itself.
     rounded: usize,
     matched: usize,
@@ -420,6 +428,45 @@ impl World<'_> {
         }
     }
 
+    fn unlink(&mut self, event: i64) {
+        self.tx
+            .prepare_cached("DELETE FROM budget_event_link WHERE event_id=?1")
+            .unwrap()
+            .execute([event])
+            .unwrap();
+    }
+
+    fn adjust(&mut self, event: i64) {
+        self.tx
+            .prepare_cached(
+                "INSERT INTO adjustment(adjustment_id,event_key,currency,amount_nanos,reason,
+                     occurred_at_ms,recorded_at_ms,origin)
+                 SELECT 'adjustment-'||(SELECT count(*) FROM adjustment),event_key,currency,-1,
+                     'refund',1,1,'operator'
+                 FROM usage_event WHERE event_key=?1 AND currency IS NOT NULL",
+            )
+            .unwrap()
+            .execute([event])
+            .unwrap();
+    }
+
+    /// Save as the budget thread does: ended hours while it runs, all of them
+    /// when it stops.
+    fn save(&mut self) {
+        let ended_by = self.random.one_in(2).then(|| self.now - 2 * HOUR_MS);
+        let unsaved = self.spend.unsaved(self.tx, ended_by).unwrap();
+        for hours in unsaved.chunks(4) {
+            let saved = self.spend.save(self.tx, hours, &self.marked).unwrap();
+            self.spend.mark_saved(&saved);
+        }
+    }
+
+    /// A new process has neither the kept hours nor the marks.
+    fn restart(&mut self) {
+        self.spend = HourlySpend::default();
+        self.marked.clear();
+    }
+
     fn write(&mut self) {
         let event = if self.events.is_empty() {
             return self.new_call();
@@ -427,7 +474,7 @@ impl World<'_> {
             let index = self.random.below(self.events.len() as u64);
             self.events[usize::try_from(index).unwrap()]
         };
-        match self.random.below(16) {
+        match self.random.below(18) {
             0..=5 => self.new_call(),
             6..=8 => self.reprice(event),
             9 => self.link(event),
@@ -437,14 +484,16 @@ impl World<'_> {
                 let (one, other) = (self.random.pick(SESSIONS), self.random.pick(SESSIONS));
                 append_aliases(self.tx, "broca", "broca", one, &[other]).unwrap();
             }
-            _ => {
+            15 => {
                 store::prune(self.tx, &[], self.now - self.random.between(0, 2 * DAY)).unwrap();
             }
+            16 => self.unlink(event),
+            _ => self.adjust(event),
         }
     }
 
     fn step(&mut self) {
-        match self.random.below(16) {
+        match self.random.below(20) {
             0 => self.now += self.random.between(0, 2 * DAY),
             1 => self.now += self.random.between(0, 3 * HOUR_MS),
             2 => self.now -= self.random.between(0, 2 * HOUR_MS),
@@ -471,11 +520,15 @@ impl World<'_> {
                 self.facts.truncate(facts);
                 self.seen.rolled_back += 1;
             }
+            8 => self.save(),
+            9 => self.restart(),
+            10 => {
+                self.save();
+                self.restart();
+            }
             _ => self.write(),
         }
-        for hour in take_hour_marks(self.tx).unwrap() {
-            self.spend.forget(hour);
-        }
+        self.marked.extend(take_hour_marks(self.tx).unwrap());
     }
 
     fn compare(&mut self) {
@@ -486,6 +539,9 @@ impl World<'_> {
             .iter()
             .map(|(key, (unit, _, _))| (key.clone(), *unit))
             .collect();
+        for hour in std::mem::take(&mut self.marked) {
+            self.spend.forget(hour);
+        }
         let read = self
             .spend
             .refresh(tx, periods, self.zone, now, &units)
@@ -573,6 +629,11 @@ impl World<'_> {
 
         let seen = &mut self.seen;
         seen.hours_kept += self.spend.hours.len() - read;
+        let reads = self.spend.reads();
+        seen.hours_from_store += reads.saved;
+        if reads.saved > 0 {
+            seen.hours_read_beside_saved += reads.hours;
+        }
         seen.rounded += rounded;
         seen.matched += usize::from(matched.values().any(|spend| spend.priced_nanos > 0));
         seen.unresolved += usize::from(unresolved > 0);
@@ -598,6 +659,7 @@ fn simulate(seeds: std::ops::Range<u64>, steps: usize) {
             tx: &tx,
             random,
             spend: HourlySpend::default(),
+            marked: BTreeSet::new(),
             allowances: BTreeMap::from([("key-a".to_owned(), ("token", 2 * UNIT_SCALE, 0))]),
             holds: HoldIndex::default(),
             events: Vec::new(),
@@ -621,6 +683,8 @@ fn simulate(seeds: std::ops::Range<u64>, steps: usize) {
     }
     let Seen {
         hours_kept,
+        hours_from_store,
+        hours_read_beside_saved,
         rounded,
         matched,
         unresolved,
@@ -634,6 +698,8 @@ fn simulate(seeds: std::ops::Range<u64>, steps: usize) {
     assert!(
         [
             hours_kept,
+            hours_from_store,
+            hours_read_beside_saved,
             rounded,
             matched,
             unresolved,

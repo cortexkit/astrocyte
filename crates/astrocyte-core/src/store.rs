@@ -760,6 +760,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 109,
         statements: migrations::v100_v119::V109,
     },
+    Migration {
+        version: 110,
+        statements: migrations::v100_v119::V110,
+    },
 ];
 
 #[cfg(test)]
@@ -850,6 +854,7 @@ mod tests {
     include!("store/v103_tests.rs");
     include!("store/v106_tests.rs");
     include!("store/v107_tests.rs");
+    include!("store/v110_tests.rs");
 
     #[test]
     fn vm_counter_measures_transaction_before_connection_closes() {
@@ -1451,7 +1456,8 @@ mod tests {
             Ok(table_rows(conn, "usage_event"))
         }).unwrap();
 
-        let outcome = store.migrate("astrocyte", MIGRATIONS).unwrap();
+        let through_v109 = &MIGRATIONS[..=before.len()];
+        let outcome = store.migrate("astrocyte", through_v109).unwrap();
         assert_eq!((outcome.applied, outcome.recorded), (1, 109));
         store
             .with_conn(|conn| {

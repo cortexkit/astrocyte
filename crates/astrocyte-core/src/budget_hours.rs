@@ -9,6 +9,9 @@
 //! Budget links and owner stamps advance neither revision, so
 //! [`install_hour_marks`] records the hours those writes touch.
 //!
+//! `budget_hours/saved.rs` keeps the hours in the store between two starts, so a start
+//! reads only the hours that changed since the last one.
+//!
 //! Each hour holds list-price sums. Rounding depends on a whole day's usage of a
 //! free allowance, so it is applied to the sums over all hours, exactly as the
 //! full scans in `budget_totals`, `budget_holds::store` and `allowance` do.
@@ -31,6 +34,8 @@ use crate::budget_holds::{MatchedByRequest, MatchedSpend};
 use crate::budget_periods::BudgetPeriods;
 use crate::budget_totals::{self, BudgetTotals, PricedSpend, Scope};
 use crate::calendar::local_date;
+
+mod saved;
 
 const HOUR_MS: i64 = 3_600_000;
 
@@ -64,6 +69,13 @@ impl Hour {
     fn ends_by(self, at_ms: i64) -> bool {
         self.is_dated() && self.start_ms().saturating_add(HOUR_MS) <= at_ms
     }
+
+    /// Whether details that were read from `held_from_ms` on are all that a
+    /// window from `from_ms` on needs of this hour. The window normally moves
+    /// forward. It moves back when the clock does.
+    fn has_details(self, held_from_ms: i64, from_ms: i64) -> bool {
+        held_from_ms <= from_ms || self.ends_by(from_ms)
+    }
 }
 
 impl fmt::Display for Hour {
@@ -82,7 +94,9 @@ impl fmt::Display for Hour {
 type Revisions = (i64, i64);
 
 /// Record the hours touched by the writes that advance no stored revision. The
-/// marks live in a TEMP table, so a rolled-back write leaves none behind.
+/// marks live in a TEMP table, so a rolled-back write leaves none behind. The
+/// store's `budget_hour_saved_*` triggers cover the same writes for the saved
+/// hours; a further kind of write must be added to both.
 pub fn install_hour_marks(conn: &Connection) -> rusqlite::Result<()> {
     let mark = |event: &str| {
         format!(
@@ -163,6 +177,9 @@ struct Entry {
     revisions: Revisions,
     /// Calls before this are left out of `charges`, `usage` and `unresolved`.
     detail_from_ms: i64,
+    /// Whether the hour has a paid call with a measurement. It can have one and
+    /// still hold nothing, when the call is older than the detail window.
+    paid: bool,
     charges: Box<[(ChargeKey, i128)]>,
     usage: Box<[(Arc<str>, HourUsage)]>,
     matched: Box<[(MatchedKey, MatchedSpend)]>,
@@ -173,10 +190,14 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(revisions: Revisions, detail_from_ms: i64, built: Building) -> Self {
+    /// `built` is `None` when the ledger has no paid call in the hour.
+    fn new(revisions: Revisions, detail_from_ms: i64, built: Option<Building>) -> Self {
+        let paid = built.is_some();
+        let built = built.unwrap_or_default();
         Self {
             revisions,
             detail_from_ms,
+            paid,
             charges: built.charges.into_iter().collect(),
             usage: built
                 .usage
@@ -193,9 +214,7 @@ impl Entry {
     }
 
     fn is_current(&self, hour: Hour, revisions: Revisions, detail_from_ms: i64) -> bool {
-        self.revisions == revisions
-            // The window normally moves forward. It moves back when the clock does.
-            && (self.detail_from_ms <= detail_from_ms || hour.ends_by(detail_from_ms))
+        self.revisions == revisions && hour.has_details(self.detail_from_ms, detail_from_ms)
     }
 
     fn same_facts(&self, other: &Self) -> bool {
@@ -213,9 +232,29 @@ pub struct HourlySpend {
     /// The unit of each credential's free allowance.
     units: BTreeMap<String, String>,
     hours: BTreeMap<Hour, Entry>,
+    /// Hours whose saved row is wrong or damaged although its revisions can be
+    /// right. They are saved again.
+    outdated: BTreeSet<Hour>,
+    reads: Reads,
+}
+
+/// What a refresh took.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Reads {
+    /// Hours that the first refresh took over from the store.
+    pub saved: usize,
+    /// Hours whose paid calls were read from the ledger.
+    pub hours: usize,
+    /// Rows of `measurement` read for them, each with its charge.
+    pub measurements: usize,
 }
 
 impl HourlySpend {
+    /// What the last successful refresh took.
+    pub fn reads(&self) -> Reads {
+        self.reads
+    }
+
     /// Re-read an hour on the next refresh even if its revisions stand still.
     pub fn forget(&mut self, hour: Hour) {
         self.hours.remove(&hour);
@@ -224,6 +263,8 @@ impl HourlySpend {
     /// Bring every hour up to the caller's read snapshot, and return how many
     /// hours were read from the ledger. After an error the hours already held
     /// still carry the revisions they were read at, so the next call retries.
+    ///
+    /// The first refresh starts from the hours that an earlier process saved.
     pub fn refresh(
         &mut self,
         conn: &Connection,
@@ -238,6 +279,7 @@ impl HourlySpend {
                 .iter()
                 .zip(units)
                 .all(|((id, unit), (other, other_unit))| id == other && unit == other_unit);
+        let first = self.zone.is_none();
         if self.zone != Some(zone) || !same_units {
             // Dates and allowance quantities are fixed when an hour is read.
             self.hours.clear();
@@ -247,11 +289,18 @@ impl HourlySpend {
                 .map(|(id, unit)| (id.clone(), (*unit).to_owned()))
                 .collect();
         }
+        if first {
+            if let Err(error) = self.load(conn) {
+                tracing::warn!(%error, "saved spend-limit hours not usable; reading their calls");
+                self.hours.clear();
+            }
+        }
         let from = recent_window_start_ms(now).min(periods.month.start_ms);
         let revisions = read_revisions(conn)?;
         let mut stale = Vec::<(Hour, Revisions)>::new();
         let mut runs = Vec::<std::ops::Range<usize>>::new();
         let mut previous_stale = None;
+        let mut reads = Reads::default();
         for (index, &(hour, revision)) in revisions.iter().enumerate() {
             if let Some(entry) = self.hours.get_mut(&hour) {
                 if entry.is_current(hour, revision, from) {
@@ -261,6 +310,7 @@ impl HourlySpend {
                         entry.usage = Box::default();
                         entry.unresolved = Box::default();
                     }
+                    reads.saved += usize::from(first);
                     continue;
                 }
             }
@@ -281,16 +331,19 @@ impl HourlySpend {
             units: &self.units,
             resolver: Resolver::default(),
             names: BTreeSet::new(),
+            measurements: 0,
         };
         for run in runs {
             let run = &stale[run];
             let mut built = reader.read(run[0].0, run[run.len() - 1].0)?;
+            reads.hours += built.len();
             for &(hour, revision) in run {
-                let building = built.remove(&hour).unwrap_or_default();
                 self.hours
-                    .insert(hour, Entry::new(revision, from, building));
+                    .insert(hour, Entry::new(revision, from, built.remove(&hour)));
             }
         }
+        reads.measurements = reader.measurements;
+        self.reads = reads;
         if self.hours.len() != revisions.len() {
             self.hours.retain(|hour, _| {
                 revisions
@@ -470,9 +523,18 @@ impl HourlySpend {
             .iter()
             .map(|(id, unit)| (id.clone(), unit.as_str()))
             .collect();
-        let mut fresh = Self::default();
+        // With the zone set this is not a first refresh, so it takes over no
+        // saved hour.
+        let mut fresh = Self {
+            zone: self.zone,
+            units: self.units.clone(),
+            ..Self::default()
+        };
         fresh.refresh(conn, periods, zone, now, &units)?;
         let differing = self.differing(&fresh);
+        // What was wrong in memory may have been saved, or come from there.
+        fresh.outdated.clone_from(&self.outdated);
+        fresh.outdated.extend(differing.iter().copied());
         *self = fresh;
         Ok(differing)
     }
@@ -532,21 +594,24 @@ impl ScopeKind {
     }
 }
 
+const REVISIONS: &str = "SELECT s.kind,s.hour_number,s.revision,a.revision
+    FROM summary_hour s LEFT JOIN attribution_hour a USING(kind,hour_number)";
+
+/// Decode a row of [`REVISIONS`].
+fn hour_revisions(row: &Row<'_>) -> rusqlite::Result<(Hour, Revisions)> {
+    Ok((
+        Hour {
+            kind: row.get(0)?,
+            number: row.get(1)?,
+        },
+        (row.get(2)?, row.get::<_, Option<i64>>(3)?.unwrap_or(-1)),
+    ))
+}
+
 fn read_revisions(conn: &Connection) -> Result<Vec<(Hour, Revisions)>, String> {
-    let mut statement = sql(conn.prepare_cached(
-        "SELECT s.kind,s.hour_number,s.revision,a.revision
-         FROM summary_hour s LEFT JOIN attribution_hour a USING(kind,hour_number)
-         ORDER BY s.kind,s.hour_number",
-    ))?;
-    let rows = sql(statement.query_map([], |row| {
-        Ok((
-            Hour {
-                kind: row.get(0)?,
-                number: row.get(1)?,
-            },
-            (row.get(2)?, row.get::<_, Option<i64>>(3)?.unwrap_or(-1)),
-        ))
-    }))?;
+    let mut statement =
+        sql(conn.prepare_cached(&format!("{REVISIONS} ORDER BY s.kind,s.hour_number")))?;
+    let rows = sql(statement.query_map([], hour_revisions))?;
     rows.map(sql).collect()
 }
 
@@ -604,6 +669,7 @@ struct CallReader<'a> {
     resolver: Resolver,
     /// Owners and credentials repeat across calls, so the hours share their text.
     names: BTreeSet<Arc<str>>,
+    measurements: usize,
 }
 
 impl CallReader<'_> {
@@ -629,6 +695,7 @@ impl CallReader<'_> {
         let mut current: Option<Call> = None;
         let mut rows = sql(statement.query(parameters))?;
         while let Some(row) = sql(rows.next())? {
+            self.measurements += 1;
             let event_key: i64 = sql(row.get(15))?;
             if current
                 .as_ref()
@@ -765,14 +832,18 @@ impl CallReader<'_> {
     }
 
     fn name(&mut self, text: Option<&str>) -> Option<Arc<str>> {
-        let text = text?;
-        if let Some(known) = self.names.get(text) {
-            return Some(known.clone());
-        }
-        let name: Arc<str> = text.into();
-        self.names.insert(name.clone());
-        Some(name)
+        Some(intern(&mut self.names, text?))
     }
+}
+
+/// The shared copy of `text` in `names`.
+fn intern(names: &mut BTreeSet<Arc<str>>, text: &str) -> Arc<str> {
+    if let Some(known) = names.get(text) {
+        return known.clone();
+    }
+    let name: Arc<str> = text.into();
+    names.insert(name.clone());
+    name
 }
 
 impl Call {

@@ -30,6 +30,14 @@ const MIRROR_INTERVAL: Duration = Duration::from_secs(1);
 /// How often a pass also drops old holds and checks the totals kept in memory
 /// against the whole ledger.
 const HOURLY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often the running budget thread saves the hours kept in memory.
+const SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// While it runs, only hours that ended this long ago are saved. A later hour
+/// and the undated calls still grow, and each call would make the row old again.
+const SAVE_AFTER_MS: i64 = 2 * 60 * 60 * 1_000;
+/// The most hours one transaction saves, so that a save never holds up other
+/// writes for long.
+const SAVE_HOURS: usize = 500;
 const EVENT_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 
 pub(super) fn install_writer_marker(conn: &Connection) -> rusqlite::Result<()> {
@@ -157,8 +165,9 @@ pub(super) struct BudgetState {
     unknown_payers: Mutex<Option<unknown_payer::Counts>>,
     signal: Mutex<Signal>,
     ready: Condvar,
-    /// The spend inputs kept between passes. Only a pass takes this lock, and it
-    /// holds it from before its read snapshot opens until the results are ready.
+    /// The spend inputs kept between passes. Only a pass and a save take this
+    /// lock. A pass holds it from before its read snapshot opens until the results
+    /// are ready, and a save takes the writer lock while holding it.
     hours: Mutex<HourlySpend>,
     /// Hours committed writes marked since the last pass took them.
     marked_hours: Mutex<BTreeSet<Hour>>,
@@ -393,6 +402,56 @@ impl SharedState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .totals
             .clone()
+    }
+
+    /// The first pass of a process, before it connects.
+    pub(crate) fn load_budget(&self) {
+        let started = Instant::now();
+        self.reconcile_budget();
+        let reads = self
+            .0
+            .budget
+            .hours
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reads();
+        tracing::info!(
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            hours_from_store = reads.saved,
+            hours_read = reads.hours,
+            "spend limits loaded"
+        );
+    }
+
+    /// Save the hours kept in memory, so that the next start reads only the hours
+    /// that changed after this. `stopping` saves all of them, with the current
+    /// one; otherwise what doesn't fit into one transaction waits for the next save.
+    fn save_budget_hours(&self, now: i64, stopping: bool) -> Result<(), String> {
+        let budget = &self.0.budget;
+        let mut hours = budget
+            .hours
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ended_by = (!stopping).then(|| now.saturating_sub(SAVE_AFTER_MS));
+        let unsaved = self.with_budget_reader(|conn| hours.unsaved(conn, ended_by))?;
+        for batch in unsaved.chunks(SAVE_HOURS) {
+            // A write commits and leaves its marks under the lock that this
+            // transaction holds, so `marked` misses none that is committed.
+            let saved = self.ordered_tail_write(|tx| {
+                let marked = budget
+                    .marked_hours
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // `false`: saving changes nothing that is served, so it must neither
+                // refresh the health copy nor wake this thread for another pass.
+                hours.save(tx, batch, &marked).map(|saved| (saved, false))
+            })?;
+            hours.mark_saved(&saved);
+            if !stopping {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn reconcile_budget(&self) {
@@ -640,6 +699,17 @@ impl<'a> BudgetWorker<'a> {
         let mut hourly_at = Instant::now();
         let mut flush_at = hourly_at;
         let mut unknown_payers_at = hourly_at;
+        let mut save_at = hourly_at;
+        let mut save_failing = false;
+        let mut save = |stopping| {
+            let saved = state.save_budget_hours(now_ms(), stopping);
+            if let Err(error) = &saved {
+                if !save_failing {
+                    tracing::warn!(%error, "could not save the spend limit hours; the next start reads their calls again");
+                }
+            }
+            save_failing = saved.is_err();
+        };
         while let Some(pending) = state
             .0
             .budget
@@ -651,6 +721,10 @@ impl<'a> BudgetWorker<'a> {
                 reconcile_at = Instant::now() + next_reconcile_delay(state, interval, now_ms());
                 if hourly {
                     hourly_at = Instant::now() + HOURLY_INTERVAL;
+                }
+                if Instant::now() >= save_at {
+                    save(false);
+                    save_at = Instant::now() + SAVE_INTERVAL;
                 }
             }
             if Instant::now() >= flush_at {
@@ -673,6 +747,8 @@ impl<'a> BudgetWorker<'a> {
                 }
             }
         }
+        // After the flush, which can remove old links.
+        save(true);
     }
 }
 

@@ -45,7 +45,7 @@ against fusiform. It serves spend and usage diagnostics over subc.
 ## Durable state
 
 The leased SQLite store uses WAL, FULL synchronization and foreign keys, with a
-5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 109; an older
+5000 ms busy timeout. `store.rs` owns `MIGRATIONS`, now at version 110; an older
 binary refuses a newer store. Immutable-table triggers reject rewrites even
 through `INSERT OR REPLACE`. Internal row IDs are not exposed. The
 [data model](docs/data-model.md#tables) describes the tables.
@@ -141,8 +141,8 @@ Details: [data model](docs/data-model.md#hourly-summaries).
 Runs v2 combines Model Runner events, payer links and job facts into executions.
 See the [data model](docs/data-model.md#execution-projection-for-runs-v2).
 
-A budget thread keeps metered spend in memory by UTC hour and re-reads only
-changed hours: see [spend-limit totals](docs/data-model.md#spend-limit-totals).
+A budget thread keeps metered spend by UTC hour, also between starts, and re-reads
+only changed hours: see [spend-limit totals](docs/data-model.md#spend-limit-totals).
 
 ## Subscription multiplier
 

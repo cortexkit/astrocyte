@@ -394,3 +394,44 @@ CREATE TABLE ledger_computer (
     computer TEXT NOT NULL CHECK(computer<>'')
 ) STRICT;
 "#;
+
+pub(in crate::store) const V110: &str = r#"
+-- What the spend limits keep in memory for an hour with paid calls, saved so
+-- that a start reads only the hours that changed since. All of it is derived
+-- from the ledger: without a row, the hour's calls are read again.
+CREATE TABLE budget_hour_saved (
+    kind INTEGER NOT NULL CHECK(kind IN (0,1)),
+    hour_number INTEGER NOT NULL,
+    summary_revision INTEGER NOT NULL,
+    attribution_revision INTEGER NOT NULL,
+    detail_from_ms INTEGER NOT NULL,
+    body TEXT NOT NULL CHECK(json_valid(body)),
+    PRIMARY KEY(kind,hour_number)
+) STRICT, WITHOUT ROWID;
+-- What every saved body was computed under. Under anything else they are void.
+CREATE TABLE budget_hour_saved_for (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    format INTEGER NOT NULL,
+    zone TEXT NOT NULL,
+    units TEXT NOT NULL CHECK(json_valid(units))
+) STRICT, WITHOUT ROWID;
+
+-- These writes change what an hour holds but advance no revision of it, so
+-- nothing else would tell that its saved row is old. The writer's temporary
+-- marks for the hours in memory cover the same writes.
+CREATE TRIGGER budget_hour_saved_link AFTER INSERT ON budget_event_link BEGIN
+    DELETE FROM budget_hour_saved WHERE (kind,hour_number) IN (
+        SELECT occurred_at_ms IS NULL,COALESCE(occurred_at_ms/3600000-(occurred_at_ms%3600000<0),0)
+        FROM usage_event WHERE event_key=NEW.event_id);
+END;
+CREATE TRIGGER budget_hour_saved_unlink AFTER DELETE ON budget_event_link BEGIN
+    DELETE FROM budget_hour_saved WHERE (kind,hour_number) IN (
+        SELECT occurred_at_ms IS NULL,COALESCE(occurred_at_ms/3600000-(occurred_at_ms%3600000<0),0)
+        FROM usage_event WHERE event_key=OLD.event_id);
+END;
+CREATE TRIGGER budget_hour_saved_stamp AFTER INSERT ON budget_event_stamp BEGIN
+    DELETE FROM budget_hour_saved WHERE (kind,hour_number) IN (
+        SELECT occurred_at_ms IS NULL,COALESCE(occurred_at_ms/3600000-(occurred_at_ms%3600000<0),0)
+        FROM usage_event WHERE event_key=NEW.event_id);
+END;
+"#;
