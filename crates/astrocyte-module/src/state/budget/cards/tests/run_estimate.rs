@@ -15,7 +15,7 @@ fn served(state: &SharedState, params: &Value, now: i64) -> Value {
 async fn budget_model_cleanup_neither_files_nor_consumes_a_pending_card() {
     let now = FIRST_OF_MONTH;
     let state = test_state();
-    prepare(&state, 5, 50);
+    prepare(&state, 0, 50);
     let cleanup = |id| json!({"request_id":id,"kind":"model","est_cost_nanos":0,"card":"never"});
     let mut placed = request("run", 7, None);
     placed["est_covers"] = json!("run");

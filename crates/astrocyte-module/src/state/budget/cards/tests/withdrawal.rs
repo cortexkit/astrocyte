@@ -392,14 +392,35 @@ fn peer_state(peer: &Fake, card: &str) -> Value {
     peer.0.lock().unwrap().records[card]["state"].clone()
 }
 
-/// Ways in which a card stops mattering without an answer. Approvals must not
-/// go on showing it, also when it can't be reached at that moment or the program
-/// starts again in between.
+#[tokio::test]
+async fn budget_card_settings_change_retires_only_the_question_that_changed() {
+    let state = test_state();
+    prepare(&state, 5, 100);
+    let step = request("same-day", 9, None);
+    let pending = verdict(&state, step.clone(), NOW);
+    let id = pending_id(&pending);
+    let peer = Fake::default();
+    flush_and_file(&state, &peer, NOW).await;
+    state.reload_budget().unwrap();
+
+    limits(&state, 5, 200);
+    state.retire_changed_questions(&state.desired_config().spend_limits, NOW + 1);
+    assert_eq!(pending_id(&verdict(&state, step.clone(), NOW + 1)), id);
+    assert!(state.cards_to_take_back(NOW + 1).is_empty());
+
+    limits(&state, 50, 200);
+    state.retire_changed_questions(&state.desired_config().spend_limits, NOW + 2);
+    assert_eq!(state.cards_to_take_back(NOW + 2).len(), 1);
+    assert_eq!(verdict(&state, step, NOW + 2)["decision"], "allow");
+}
+
+/// A withdrawal must reach Approvals even if it is offline or the Tracker
+/// restarts between retiring the question and sending the withdrawal.
 #[tokio::test]
 async fn budget_card_that_no_longer_matters_is_taken_back() {
     let day = 24 * 60 * 60 * 1_000;
     let noon = NOW + day / 2;
-    for reason in ["refuse", "released", "midnight"] {
+    for reason in ["raised", "removed", "refuse", "released", "midnight"] {
         let temp = tempfile::tempdir().unwrap();
         let state = leased_test_state(&temp);
         prepare(&state, 5, 100);
@@ -414,6 +435,20 @@ async fn budget_card_that_no_longer_matters_is_taken_back() {
 
         let mut now = noon + 60_000;
         match reason {
+            "raised" | "removed" => {
+                let mut config = state.desired_config();
+                let day = if reason == "raised" {
+                    json!({"day_usd":50})
+                } else {
+                    json!({})
+                };
+                config.spend_limits = serde_json::from_value(json!({
+                    "at_limit":"card", "overall":day
+                }))
+                .unwrap();
+                state.publish_desired(config, state.desired_generation());
+                assert_eq!(verdict(&state, step, now)["decision"], "allow");
+            }
             "refuse" => {
                 let mut config = state.desired_config();
                 config.spend_limits.at_limit = AtLimit::Refuse;
@@ -460,7 +495,12 @@ async fn budget_card_that_was_answered_or_expired_is_not_taken_back() {
     let pending = verdict(&state, request("old", 2, None), NOW);
     let card = pending_id(&pending).to_owned();
     file(&state, &peer).await;
-    state.disable_budget_cards(NOW);
+    limits(&state, 50, 100);
+    state.retire_changed_questions(&state.desired_config().spend_limits, NOW);
+    assert_eq!(
+        verdict(&state, request("old", 2, None), NOW)["decision"],
+        "allow"
+    );
     assert_eq!(
         state.cards_to_take_back(NOW + CARD_LIFETIME_MS - 1).len(),
         1

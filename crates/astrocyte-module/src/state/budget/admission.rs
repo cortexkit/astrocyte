@@ -487,7 +487,12 @@ impl Published {
         )
     }
 
-    fn same_challenge(&self, card: &BudgetCard, settings: &SpendLimits, now: i64) -> bool {
+    pub(super) fn same_challenge(
+        &self,
+        card: &BudgetCard,
+        settings: &SpendLimits,
+        now: i64,
+    ) -> bool {
         let Some(periods) = BudgetPeriods::at(now, self.zone.zone()) else {
             return true;
         };

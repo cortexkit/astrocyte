@@ -135,27 +135,19 @@ impl BudgetLedger {
         }
     }
 
-    pub(super) fn abandon_ordinary_cards(&mut self, now: i64) {
-        let active: Vec<_> = self
-            .active_cards
+    pub(super) fn ordinary_cards(&self) -> impl Iterator<Item = &BudgetCard> {
+        self.active_cards
             .values()
             .filter_map(|id| self.cards.get(id))
             .filter(|card| !super::media::is_alfonso_card(card))
-            .cloned()
-            .collect();
-        for card in active {
-            self.abandon_card(card, now);
-        }
     }
 
     /// Put aside the cards about a day or a month that is over. The next question of
     /// their request is about the new one.
     pub(super) fn abandon_ended_cards(&mut self, periods: BudgetPeriods, now: i64) {
         let ended: Vec<_> = self
-            .active_cards
-            .values()
-            .filter_map(|id| self.cards.get(id))
-            .filter(|card| card.state == "pending" && !super::media::is_alfonso_card(card))
+            .ordinary_cards()
+            .filter(|card| card.state == "pending")
             .filter(|card| {
                 let current = if card.limit.period_kind == "day" {
                     periods.day.start_ms

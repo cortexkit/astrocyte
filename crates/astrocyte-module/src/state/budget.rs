@@ -302,15 +302,30 @@ impl SharedState {
         self.0.budget.published.read().unwrap().zone
     }
 
-    pub(super) fn disable_budget_cards(&self, now: i64) {
+    /// Settings, not a repeat from a spender, retire a question about an old limit.
+    pub(super) fn retire_changed_questions(&self, settings: &crate::config::SpendLimits, now: i64) {
         let mut published = self
             .0
             .budget
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        published.ledger.abandon_ordinary_cards(now);
-        published.card_unavailable = false;
+        let disabled = settings.at_limit == crate::config::AtLimit::Refuse;
+        let obsolete: Vec<_> = published
+            .ledger
+            .ordinary_cards()
+            .filter(|card| {
+                disabled
+                    || (card.state == "pending" && !published.same_challenge(card, settings, now))
+            })
+            .cloned()
+            .collect();
+        for card in obsolete {
+            published.ledger.abandon_card(card, now);
+        }
+        if disabled {
+            published.card_unavailable = false;
+        }
     }
 
     /// Record a reader's event and link its hold before the reader commits progress.

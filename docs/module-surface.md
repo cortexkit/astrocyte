@@ -2422,7 +2422,7 @@ extensions still have to pass the limit check.
 hold or `{"released":false}` otherwise. It abandons its open cards.
 
 A card that stops mattering without an answer is also withdrawn from Cingulate
-with `consent.withdraw`: its limit no longer asks, its day or month
+with `consent.withdraw`: its limit changed or no longer asks, its day or month
 ended, or its hold was released. If Cingulate can't be reached, that is tried
 again every two seconds, also after a restart, until the card has expired there.
 Test: `budget_card_that_no_longer_matters_is_taken_back`.

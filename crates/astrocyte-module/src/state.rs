@@ -452,6 +452,8 @@ impl SharedState {
             }
         }
         state.reload_budget()?;
+        // A restart can fall between saving new settings and saving withdrawals.
+        state.retire_changed_questions(&state.desired_config().spend_limits, now_ms());
         state.load_fleet_totals()?;
         state.refresh_projection()?;
         state.advance_recent_steps(&FeedWrites::default());
@@ -1053,14 +1055,12 @@ impl SharedState {
                 .desired
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if desired.config.spend_limits.at_limit == config::AtLimit::Card
-                && config.spend_limits.at_limit == config::AtLimit::Refuse
-            {
-                self.disable_budget_cards(now_ms());
-            }
             let zone = config.spend_limits.configured_timezone();
             if zone != desired.config.spend_limits.configured_timezone() {
                 self.0.budget.update_timezone(zone);
+            }
+            if desired.config.spend_limits != config.spend_limits {
+                self.retire_changed_questions(&config.spend_limits, now_ms());
             }
             *desired = DesiredSnapshot {
                 config,
