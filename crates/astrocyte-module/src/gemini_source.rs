@@ -24,13 +24,14 @@ use astrocyte_readers::provider_identity::inferred_provider_from_model;
 #[cfg(test)]
 use astrocyte_readers::sessions::gemini::{documents_decoded, parse_gemini_json_document};
 use astrocyte_readers::sessions::gemini::{
-    is_gemini_chat_recording, try_parse_gemini_jsonl_resumable, GeminiCall, GeminiDocument,
-    GeminiParseCounts, GeminiResumePoint,
+    is_gemini_chat_recording, recording_session, try_parse_gemini_jsonl_resumable, GeminiCall,
+    GeminiDocument, GeminiParseCounts, GeminiResumePoint,
 };
 use astrocyte_readers::sessions::jsonl_resume::PartLimit;
 
 use crate::refresher::harness_drain::read_batches::{
-    read_in_batches, retain_paths, with_cache, BatchReader, FilePart, ReadPass, StagedFiles,
+    read_in_batches, retain_paths, with_cache, BatchReader, FilePart, ReadPass, RecentFirst,
+    StagedFiles,
 };
 use crate::refresher::harness_drain::{
     derived_measurement, files_below, health_reason, present_root_in_lane,
@@ -84,6 +85,7 @@ struct DocumentMark {
 struct GeminiCache {
     jsonl: ResumeCache<GeminiResumePoint>,
     documents: HashMap<PathBuf, DocumentMark>,
+    recent_first: RecentFirst,
 }
 
 /// A process-local incremental view over Gemini CLI's chat recordings.
@@ -189,11 +191,20 @@ impl GeminiSource {
             });
         };
         with_cache(&self.cache, "Gemini CLI", |cache| {
-            let files = mode
+            let mut files = mode
                 .files(&cache.jsonl.windows, recorded_at_ms, || {
                     files_below(root, &is_gemini_chat_recording)
                 })
                 .map_err(|error| format!("read Gemini CLI root {}: {error}", root.display()))?;
+            if mode.is_full() {
+                files = cache.recent_first.order(
+                    state,
+                    GEMINI_SOURCE_KEY,
+                    files,
+                    |path| recording_session(path).map(|session| session_start(&session)),
+                    session_in_name,
+                )?;
+            }
             let mut reader = GeminiFiles {
                 state,
                 cache,
@@ -415,11 +426,28 @@ impl BatchReader for GeminiFiles<'_> {
 
     fn complete(&mut self, files: &[PathBuf]) {
         if self.mode.is_full() {
+            self.cache.recent_first.finish();
             let files = files.iter().collect();
             self.cache.jsonl.retain_files(&files);
             retain_paths(&mut self.cache.documents, &files);
         }
     }
+}
+
+/// As much of a session id as Gemini CLI puts into a file name. One session can
+/// be saved in several files, which are read in one order (see [`RecentFirst`]).
+fn session_start(session: &str) -> String {
+    session.chars().take(8).collect()
+}
+
+/// The end of `session-<time>-<start of the session id>`, or the start of a
+/// subagent's file name, which is its whole session id.
+fn session_in_name(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let session = stem
+        .strip_prefix("session-")
+        .map_or(stem, |rest| rest.rsplit('-').next().unwrap_or(rest));
+    Some(session_start(session))
 }
 
 type DocumentCalls = (Vec<GeminiCall>, GeminiParseCounts);

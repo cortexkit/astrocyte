@@ -73,6 +73,28 @@ pub fn is_codex_archive(path: &Path) -> bool {
             .is_some_and(|extension| extension == "jsonl")
 }
 
+/// The thread that a plain rollout records, if its first line says that this is
+/// a conversation of its own. `None` for a fork or a subagent, whose rollout
+/// starts with a copy of another thread's history, and if the line can't tell.
+pub fn independent_thread(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    // The line also holds Codex's instructions, tens of kilobytes of text.
+    const FIRST_LINE_LIMIT: u64 = 1024 * 1024;
+    let mut line = Vec::new();
+    let file = crate::read_io::open(path).ok()?;
+    BufReader::new(file.take(FIRST_LINE_LIMIT))
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    let entry: CodexEntry = serde_json::from_slice(&line).ok()?;
+    let payload = entry.payload?;
+    if entry.entry_type != "session_meta" || fork_parent(&payload).is_some() {
+        return None;
+    }
+    let thread = payload.id.or_else(|| payload.session_id.clone())?;
+    let own_session = payload.session_id.is_none_or(|session| session == thread);
+    own_session.then_some(thread)
+}
+
 /// Bytes of the already-consumed prefix that a [`CodexPrefixCheck::Window`]
 /// resume re-hashes.
 ///
@@ -1381,6 +1403,30 @@ mod tests {
         format!(
             r#"{{"timestamp":"2026-07-09T21:12:27.672Z","ordinal":0,"type":"session_meta","payload":{{"session_id":"{session_id}","id":"{id}","cwd":"/work/a.b-c","originator":"Codex Desktop","cli_version":"0.144.0","model_provider":"openai"{fork}}}}}"#
         ) + "\n"
+    }
+
+    #[test]
+    fn only_an_independent_thread_may_be_read_early() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rollout.jsonl");
+        let first_line = |line: &str| {
+            std::fs::write(&path, format!("{line}{}", task_started(1, TURN))).unwrap();
+            independent_thread(&path)
+        };
+        let own = session_meta(THREAD, THREAD, None);
+        assert_eq!(first_line(&own).as_deref(), Some(THREAD));
+        let unnamed = own.replace(&format!(r#""session_id":"{THREAD}","#), "");
+        assert_ne!(unnamed, own);
+        assert_eq!(first_line(&unnamed).as_deref(), Some(THREAD));
+        assert_eq!(first_line(&session_meta(THREAD, "parent", None)), None);
+        assert_eq!(
+            first_line(&session_meta(THREAD, THREAD, Some("parent"))),
+            None
+        );
+        assert_eq!(first_line(""), None, "no session_meta");
+        assert_eq!(first_line("{\"type\": oops\n"), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(independent_thread(&path), None);
     }
 
     fn task_started(ordinal: u64, turn: &str) -> String {

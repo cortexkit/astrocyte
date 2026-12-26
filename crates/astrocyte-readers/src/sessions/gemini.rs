@@ -298,6 +298,38 @@ pub fn is_gemini_chat_recording(path: &Path) -> bool {
     extension_ok && (named_session || in_chats)
 }
 
+/// The `sessionId` of a chat recording, in either format, without reading the
+/// messages after it. `None` if it isn't near the start.
+pub fn recording_session(path: &Path) -> Option<String> {
+    use std::io::{BufReader, Read};
+    const START_BYTES: u64 = 64 * 1024;
+
+    /// Keeps the session id and then ends the read with an error.
+    struct FindSession<'a>(&'a mut Option<String>);
+    impl<'de> serde::de::Visitor<'de> for FindSession<'_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a chat recording")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "sessionId" {
+                    *self.0 = Some(map.next_value()?);
+                    return Err(serde::de::Error::custom("found"));
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut session = None;
+    let start = BufReader::new(crate::read_io::open(path).ok()?.take(START_BYTES));
+    let mut json = serde_json::Deserializer::from_reader(start);
+    let _ = serde::Deserializer::deserialize_map(&mut json, FindSession(&mut session));
+    session.filter(|id| !id.is_empty())
+}
+
 /// Result of one [`GeminiDocument::parse`] call.
 #[derive(Debug, Default)]
 pub struct GeminiDocumentParse {
@@ -552,6 +584,30 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, contents).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn a_recordings_session_is_read_from_its_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session-test.json");
+        for (text, session) in [
+            (
+                r#"{"sessionId":"s-1","projectHash":"p","messages":[{"id""#,
+                Some("s-1"),
+            ),
+            (r#"{"kind":{"a":[1]},"sessionId":"s-2"}"#, Some("s-2")),
+            (
+                "{\"projectHash\":\"p\"}\n{\"sessionId\":\"later line\"}\n",
+                None,
+            ),
+            (r#"{"sessionId":""}"#, None),
+            (r#"{"sessionId":7}"#, None),
+            ("[]", None),
+            ("", None),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(recording_session(&path).as_deref(), session, "{text}");
+        }
     }
 
     /// Cached input is inside `input` and subtracted; thoughts are outside

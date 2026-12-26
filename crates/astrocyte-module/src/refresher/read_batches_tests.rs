@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::BatchLimits;
+use super::{BatchLimits, RecentFirst};
 use crate::refresher::claude_code_source::ClaudeCodeSource;
 use crate::refresher::codex_source::CodexSource;
 use crate::refresher::gemini_source::GeminiSource;
@@ -922,6 +922,140 @@ fn a_pass_pauses_at_its_time_limit_only_while_history_is_unread() {
         assert!(!source.has_unread_history(), "{kind:?}");
         assert_eq!(progress(&state, kind), (Some(105), false), "{kind:?}");
     }
+}
+
+fn set_modified_ms(path: &Path, at: i64) {
+    let at = std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(at).unwrap());
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(at))
+        .unwrap();
+}
+
+/// After a start, the calls of the files changed since the last success are
+/// recorded before the rest of the history. A source without a success keeps
+/// its order, and so do two files of one session.
+#[test]
+fn a_start_reads_the_files_changed_since_the_last_success_first() {
+    const LAST: i64 = 1_790_000_000_000;
+    const HOUR: i64 = 60 * 60 * 1_000;
+    for kind in [Kind::Codex, Kind::Gemini] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut files = one_call_files(kind, temp.path(), 6);
+        for (file, modified) in files.iter_mut().zip([
+            LAST - 72 * HOUR,
+            LAST - 48 * HOUR,
+            // The same session as the next file, whose call says otherwise.
+            LAST - HOUR,
+            LAST + 2 * HOUR,
+            LAST + HOUR,
+            LAST - 25 * HOUR,
+        ]) {
+            let name = file.path.file_stem().unwrap().to_str().unwrap();
+            let letter = name.chars().last().unwrap();
+            file.session = format!("{}-session", letter.to_string().repeat(8));
+            if letter == 'd' {
+                file.session = "cccccccc-session".into();
+                file.lines = vec![Line::Call {
+                    id: "call-c".into(),
+                    input: 99,
+                    second: 2,
+                    finish: "stop",
+                }];
+            }
+            file.save(kind);
+            set_modified_ms(&file.path, modified);
+        }
+        let state = test_state();
+        let never = AtomicBool::new(false);
+        let sessions = || -> Vec<String> {
+            state
+                .with_conn(|conn| {
+                    conn.prepare("SELECT substr(session,1,1) FROM usage_event ORDER BY event_key")
+                        .and_then(|mut rows| {
+                            rows.query_map([], |row| row.get(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                        })
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap()
+        };
+        let source = kind.open(temp.path(), PIECES);
+        source.drain_for_health(&state, LAST, &never).unwrap();
+        assert_eq!(sessions(), ["a"], "{kind:?}: never read before");
+        assert_eq!(progress(&state, kind), (Some(LAST), true));
+
+        // The start ends the first pass early. Its batches move the last success,
+        // which must not change the order for the rest of the pass.
+        let source = kind.open(temp.path(), PIECES);
+        for (drain, expected) in [
+            (1, vec!["a", "c"]),
+            (2, vec!["a", "c"]),
+            (3, vec!["a", "c", "e"]),
+            (4, vec!["a", "c", "e"]),
+            (5, vec!["a", "c", "e", "b"]),
+            (6, vec!["a", "c", "e", "b", "f"]),
+        ] {
+            let now = LAST + 48 * HOUR + drain;
+            source.drain_for_health(&state, now, &never).unwrap();
+            assert_eq!(sessions(), expected, "{kind:?} after drain {drain}");
+        }
+        assert!(!source.has_unread_history(), "{kind:?}");
+        assert_eq!(
+            (
+                count(&state, "SELECT COUNT(*) FROM rejected_delivery"),
+                count(&state, "SELECT SUM(quantity_units) FROM measurement JOIN usage_event USING(event_key) WHERE role='input' AND session='cccccccc-session'"),
+            ),
+            (1, 12),
+            "{kind:?}: the first copy by path is the one recorded"
+        );
+    }
+}
+
+/// A changed file takes along the files that carry its session in their name,
+/// and one whose session can't be told keeps its place.
+#[test]
+fn a_changed_file_moves_with_its_unchanged_twin() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = test_state();
+    state
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO source_runtime(source_key,source_module,desired_generation,
+                     pending_known,pending_unknown,last_success_ms)
+                 SELECT 'twins','twins',generation,0,0,1790000000000 FROM desired_config",
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    let paths: Vec<PathBuf> = ["a", "b-twin", "c-unknown", "d", "e-twin"]
+        .iter()
+        .map(|name| temp.path().join(name))
+        .collect();
+    for (path, modified) in paths
+        .iter()
+        .zip([1, 1, 1_790_000_000_002, 1, 1_790_000_000_001])
+    {
+        std::fs::write(path, "").unwrap();
+        set_modified_ms(path, modified);
+    }
+    let in_name = |path: &Path| {
+        let name = path.file_name()?.to_str()?;
+        Some(name.split_once('-')?.1.to_owned())
+    };
+    let ordered = RecentFirst::default()
+        .order(
+            &state,
+            "twins",
+            paths.clone(),
+            |path| in_name(path).filter(|name| name != "unknown"),
+            in_name,
+        )
+        .unwrap();
+    let expected = [1, 4, 0, 2, 3].map(|index| paths[index].clone());
+    assert_eq!(ordered, expected);
 }
 
 /// A drain can fail before it reaches any file. The loop must then wait for the

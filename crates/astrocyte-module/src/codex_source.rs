@@ -18,13 +18,14 @@ use std::sync::{Arc, Mutex};
 use astrocyte_core::fact::ChargeBasis;
 use astrocyte_core::ingest::{EventRecordRequest, MeasurementInput, StepDetail};
 use astrocyte_readers::sessions::codex::{
-    is_codex_archive, parse_codex_file_with_stop, CodexCall, CodexDerived, CodexParseCounts,
-    CodexResumePoint,
+    independent_thread, is_codex_archive, parse_codex_file_with_stop, CodexCall, CodexDerived,
+    CodexParseCounts, CodexResumePoint,
 };
 use astrocyte_readers::sessions::jsonl_resume::{PartLimit, PrefixCheck};
 
 use crate::refresher::harness_drain::read_batches::{
-    read_in_batches, retain_paths, with_cache, BatchReader, FilePart, ReadPass, StagedFiles,
+    read_in_batches, retain_paths, with_cache, BatchReader, FilePart, ReadPass, RecentFirst,
+    StagedFiles,
 };
 use crate::refresher::harness_drain::{DrainMode, ResumeCache};
 use crate::refresher::SourceDrainError;
@@ -79,6 +80,7 @@ struct CodexCache {
     /// Offsets and scheduling metadata publish only after that write commits.
     files: ResumeCache<Arc<CodexResumePoint>>,
     failed_archives: HashMap<PathBuf, FailedArchive>,
+    recent_first: RecentFirst,
 }
 
 #[derive(Debug, Clone)]
@@ -235,7 +237,7 @@ impl CodexSource {
         }
         let mut files_by_directory = BTreeMap::new();
         let mut outcome = with_cache(&self.cache, "Codex", |cache| {
-            let files = mode
+            let mut files = mode
                 .files(&cache.files.windows, recorded_at_ms, || {
                     let mut files = Vec::new();
                     for (directory, root) in &present {
@@ -251,6 +253,22 @@ impl CodexSource {
                     Ok(files)
                 })
                 .map_err(|error| error.to_string())?;
+            if mode.is_full() {
+                let live = home.join(SESSION_DIRECTORIES[0]);
+                files = cache.recent_first.order(
+                    state,
+                    CODEX_SOURCE_KEY,
+                    files,
+                    // An archived or compressed rollout has ended, and is only
+                    // read earlier together with its live twin.
+                    |path| {
+                        (path.starts_with(&live) && !is_codex_archive(path))
+                            .then(|| independent_thread(path))
+                            .flatten()
+                    },
+                    thread_in_name,
+                )?;
+            }
             let mut reader = CodexFiles {
                 state,
                 cache,
@@ -498,6 +516,7 @@ impl BatchReader for CodexFiles<'_> {
 
     fn complete(&mut self, files: &[PathBuf]) {
         if self.mode.is_full() {
+            self.cache.recent_first.finish();
             let files = files.iter().collect();
             self.cache.files.retain_files(&files);
             retain_paths(&mut self.cache.failed_archives, &files);
@@ -543,6 +562,18 @@ impl crate::refresher::harness_drain::HarnessSource for CodexSource {
         ));
         Ok((!problems.is_empty()).then(|| problems.join("; ")))
     }
+}
+
+/// The thread id at the end of `rollout-<time>-<thread id>.jsonl`, also of an
+/// archived one.
+fn thread_in_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name
+        .strip_suffix(".zst")
+        .unwrap_or(name)
+        .strip_suffix(".jsonl")?;
+    let id = stem.get(stem.len().checked_sub(36)?..)?;
+    Some(id.to_owned())
 }
 
 /// Sorted JSONL files, without following symlinks.

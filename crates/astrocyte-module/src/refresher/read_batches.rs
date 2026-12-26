@@ -17,6 +17,9 @@
 //! pass already settled, so a continued pass neither checks them again nor
 //! forgets what they reported.
 //!
+//! The first pass after a start can take minutes, so where the order of the
+//! files decides nothing, [`RecentFirst`] puts the changed ones at the front.
+//!
 //! Cutting a pass changes no ledger row. Every reader compares a call with the
 //! rows already in the ledger, inside the transaction that writes it, and calls
 //! arrive in the same order as in one large transaction. A reader that also
@@ -27,13 +30,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use astrocyte_readers::sessions::jsonl_resume::PartLimit;
+use rusqlite::OptionalExtension;
 
 use super::{DrainMode, FileStat, ResumeCache};
 use crate::harness_paths::Unlisted;
 use crate::refresher::SourceDrainError;
+use crate::state::SharedState;
 
 /// When a full pass writes what it collected, and when it stops for now.
 #[derive(Debug, Clone, Copy)]
@@ -151,6 +156,120 @@ impl<O: Default> ReadPass<O> {
         // a panic is safe to use.
         self.progress.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Files changed up to this long before the source's last success count as
+/// changed since. A file's own time can come from another clock than the
+/// ledger's, and a read covers no line written after it.
+const CHANGED_MARGIN_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The order of a source's first pass in this process: files changed since the
+/// source was last read come first, newest first. A start reads every file
+/// again, so in path order today's calls would wait for years of history.
+///
+/// Two files can hold the same call with different content, and the first one
+/// read is the one recorded. Such files belong to one lineage, and a lineage
+/// moves as a whole, in its old order. A source in which copies of a call can
+/// have different owners must not use this.
+#[derive(Debug, Default)]
+pub(crate) enum RecentFirst {
+    #[default]
+    Unstarted,
+    Reading {
+        changed_after_ms: i64,
+        /// For each listed file: when it changed and its lineage, if it changed
+        /// after that time and may move. Each file is looked at once.
+        changed: HashMap<PathBuf, Option<(i64, String)>>,
+    },
+    /// The first pass is over, or the source was never read before.
+    Done,
+}
+
+impl RecentFirst {
+    /// Order the files of a full drain. `lineage` names the lineage of a changed
+    /// file from its first lines; without an answer the file keeps its place.
+    /// `lineage_in_name` names it from the path alone, for the files that didn't
+    /// change but belong to one that did.
+    pub(crate) fn order(
+        &mut self,
+        state: &SharedState,
+        key: &str,
+        mut files: Vec<PathBuf>,
+        lineage: impl Fn(&Path) -> Option<String>,
+        lineage_in_name: impl Fn(&Path) -> Option<String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        if matches!(self, Self::Unstarted) {
+            // The first batch will overwrite this time.
+            *self = match last_success_ms(state, key)? {
+                Some(at) => Self::Reading {
+                    changed_after_ms: at.saturating_sub(CHANGED_MARGIN_MS),
+                    changed: HashMap::new(),
+                },
+                None => Self::Done,
+            };
+        }
+        let Self::Reading {
+            changed_after_ms,
+            changed,
+        } = self
+        else {
+            return Ok(files);
+        };
+        for path in &files {
+            if !changed.contains_key(path) {
+                let found = modified_ms(path)
+                    .filter(|modified| *modified >= *changed_after_ms)
+                    .and_then(|modified| Some((modified, lineage(path)?)));
+                changed.insert(path.clone(), found);
+            }
+        }
+        let mut newest: HashMap<String, i64> = HashMap::new();
+        for path in &files {
+            if let Some((modified, lineage)) = &changed[path] {
+                let at = newest.entry(lineage.clone()).or_insert(*modified);
+                *at = (*at).max(*modified);
+            }
+        }
+        if !newest.is_empty() {
+            // The sort is stable: a lineage's files share one key.
+            files.sort_by_cached_key(|path| {
+                let lineage = match &changed[path] {
+                    Some((_, lineage)) => Some(lineage.clone()),
+                    None => lineage_in_name(path),
+                };
+                let at = lineage.and_then(|lineage| newest.get(&lineage).copied());
+                (at.is_none(), std::cmp::Reverse(at))
+            });
+        }
+        Ok(files)
+    }
+
+    /// A pass has read every file once, so later passes only check them.
+    pub(crate) fn finish(&mut self) {
+        *self = Self::Done;
+    }
+}
+
+fn last_success_ms(state: &SharedState, key: &str) -> Result<Option<i64>, String> {
+    state.with_conn(|connection| {
+        connection
+            .query_row(
+                "SELECT last_success_ms FROM source_runtime WHERE source_key=?1",
+                [key],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(|error| format!("read the last success of {key}: {error}"))
+    })
+}
+
+fn modified_ms(path: &Path) -> Option<i64> {
+    let modified = astrocyte_readers::read_io::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?;
+    i64::try_from(modified.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
 /// Where one read of a file stopped.

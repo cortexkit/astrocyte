@@ -93,6 +93,25 @@ ends a pass early and does not count as unread history. After a failed drain
 full ticks the fast lane, described below, reads only lines appended to files
 that changed recently; it commits them in one transaction.
 
+After a start every file is read again. Codex and Gemini then read the files first
+that changed after the source's last success minus a day, newest first, so today's
+calls don't wait for years of history (`RecentFirst`). A source that never
+succeeded keeps its usual order, and so does every pass after the first one. In
+both harnesses a call's identity contains its session, so the order can't change
+which session owns a call. It can decide which of two contradicting copies in one
+session is recorded, so files of one session keep their order among themselves
+and move together. The session is read from the start of a changed file and from
+the names of the others. In Codex only live rollouts of independent
+conversations move: a fork's or subagent's rollout starts with a copy of its
+parent's history and keeps its place, as do archived and compressed ones without a
+live twin. The other JSONL readers keep their order, because it decides who owns
+a call that two sessions contain: Pi ranks its files by header time, an Oh My Pi
+or Kimi fork repeats calls under a new session, and a Claude Code fork repeats
+request ids that carry no session. Tests:
+`a_start_reads_the_files_changed_since_the_last_success_first`,
+`a_changed_file_moves_with_its_unchanged_twin`,
+`only_an_independent_thread_may_be_read_early`.
+
 Batches don't change what is recorded. Claude Code, Codex, Oh My Pi, Kimi and
 Gemini compare each call only with the ledger, in file order. Pi gives a call
 that several files contain to the best-ranked session: earliest header time,
